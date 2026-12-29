@@ -17,6 +17,7 @@ import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
 import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.ApprovalFeedState
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.network.di.NetworkModule
@@ -34,15 +35,18 @@ import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.components.HostPressureKind
 import com.agentflow.mobile.ui.components.HostResourcesSheet
+import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.UsageScreen
+import com.agentflow.mobile.ui.screens.visiblePendingConfirmCount
 import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.HostResourcesViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -167,18 +171,19 @@ class UiRefinementsServerTest : WiringServerCase() {
         compose.onNodeWithText("3분 전 확인").assertIsDisplayed()
     }
 
+    private fun dashboard(device: Device) = HomeViewModel(
+        loadHomeDashboard = LoadHomeDashboardUseCase(device.snapshots, OrderApprovalsNarrowFirstUseCase()),
+        hostRepository = InMemoryHostRepository(listOf(device.host)),
+        sessionExpiry = SessionExpiry(),
+        onSnapshotAlerts = {},
+        onClearAlerts = {},
+        onSyncPush = {},
+        pollIntervalMs = 600_000L,
+    )
+
     @Test
     fun stoppedServerShowsOneHeaderLineAndReconnectRecovers() {
-        val device = owner()
-        val home = HomeViewModel(
-            loadHomeDashboard = LoadHomeDashboardUseCase(device.snapshots, OrderApprovalsNarrowFirstUseCase()),
-            hostRepository = InMemoryHostRepository(listOf(device.host)),
-            sessionExpiry = SessionExpiry(),
-            onSnapshotAlerts = {},
-            onClearAlerts = {},
-            onSyncPush = {},
-            pollIntervalMs = 600_000L,
-        )
+        val home = dashboard(owner())
         compose.setContent {
             val state by home.state.collectAsState()
             AgentFlowTheme(darkTheme = false) {
@@ -217,6 +222,92 @@ class UiRefinementsServerTest : WiringServerCase() {
         compose.onNodeWithText("다시 연결").performClick()
         await { !home.state.value.isHostOffline }
         compose.onAllNodesWithTag("host-connection-line").assertCountEquals(0)
+        home.setForeground(false)
+        compose.waitForIdle()
+    }
+
+    @Test
+    fun boardReconnectShowsOnlyApprovalsStillPendingOnTheServer() {
+        val botId = call(
+            "POST",
+            "/api/bots",
+            """{"slug":"board-review","displayName":"검토 봇","role":"ops"}""",
+        ).getValue("bot").jsonObject.text("botId")
+        fun request(target: String): String {
+            val runId = call("POST", "/api/bots/$botId/runs", """{"domain":"custom"}""").text("runId")
+            return call(
+                "POST",
+                "/api/bots/$botId/approvals",
+                """{"runId":"$runId","actionId":"docs.review","tool":"docs.review","target":"$target"}""",
+            ).text("approvalId")
+        }
+        val pending = request("keep.md")
+        val resolved = request("done.md")
+        val home = dashboard(owner())
+        var opened: String? = null
+        compose.setContent {
+            val state by home.state.collectAsState()
+            AgentFlowTheme(darkTheme = false) {
+                BoardScreen(
+                    state = state,
+                    unreadCount = 0,
+                    estopActive = false,
+                    nowMs = System.currentTimeMillis(),
+                    onSelectFilter = home::selectFilter,
+                    onOpenSettings = {},
+                    onOpenNotifications = {},
+                    onOpenHalt = {},
+                    onOpenCard = { opened = it.approvalId },
+                    onRetry = if (state.isHostOffline) home::reconnect else home::refresh,
+                    onOpenPairing = {},
+                )
+            }
+        }
+        await { home.state.value.snapshot != null }
+        val cached = requireNotNull(home.state.value.snapshot)
+        assertEquals(setOf(pending, resolved), cached.approvals.map { it.approvalId }.toSet())
+        assertEquals(2, home.state.value.visiblePendingConfirmCount())
+        compose.onNodeWithText("docs.review → keep.md").assertIsDisplayed()
+        compose.onNodeWithText("docs.review → done.md").assertIsDisplayed()
+
+        desks.first().process.destroy()
+        assertTrue(desks.first().process.waitFor(10, TimeUnit.SECONDS))
+        fun assertOffline() {
+            assertEquals(cached.boardCards, home.state.value.snapshot?.boardCards)
+            assertEquals(0, home.state.value.visiblePendingConfirmCount())
+            compose.onAllNodesWithTag("host-connection-line").assertCountEquals(1)
+            compose.onNodeWithText("최신 상태를 받지 못했습니다").assertDoesNotExist()
+            compose.onNodeWithText("다시 시도").assertDoesNotExist()
+            compose.onNodeWithText("docs.review → keep.md").assertDoesNotExist()
+            compose.onNodeWithText("docs.review → done.md").assertDoesNotExist()
+            compose.onNodeWithText("확인할 항목이 없습니다").assertDoesNotExist()
+        }
+        home.refresh()
+        await { home.state.value.failedLoads == 1 }
+        assertOffline()
+        compose.onNodeWithText("Live Desk에 다시 연결하는 중").assertIsDisplayed()
+        compose.onNodeWithText("다시 연결").assertDoesNotExist()
+        home.refresh()
+        await { home.state.value.failedLoads == 2 }
+        assertOffline()
+        compose.onNodeWithText("연결이 끊겼어요").assertIsDisplayed()
+        compose.onNodeWithText("다시 연결").performClick()
+        await { home.state.value.failedLoads == 3 }
+        assertOffline()
+
+        restartDesk()
+        val denied = call("POST", "/api/bots/$botId/approvals/$resolved/deny", "{}")
+        assertEquals("denied", denied.text("status"))
+        assertOffline()
+        compose.onNodeWithText("다시 연결").performClick()
+        await { !home.state.value.isHostOffline && !home.state.value.isLoading }
+        val feed = home.state.value.snapshot?.approvalFeedState as ApprovalFeedState.Loaded
+        assertEquals(listOf(pending), feed.items.map { it.approvalId })
+        assertEquals(1, home.state.value.visiblePendingConfirmCount())
+        compose.onAllNodesWithTag("host-connection-line").assertCountEquals(0)
+        compose.onNodeWithText("docs.review → done.md").assertDoesNotExist()
+        compose.onNodeWithText("docs.review → keep.md").assertIsDisplayed().performClick()
+        assertEquals(pending, opened)
         home.setForeground(false)
         compose.waitForIdle()
     }

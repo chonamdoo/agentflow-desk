@@ -282,7 +282,7 @@ pub(super) fn verify_mobile_allow_account_management_real_server_e2e(
         p.active_tab = SettingsTab::Models;
         cx.notify();
     });
-    measure_rendered_live_settings_pane(&pane, window, cx)?;
+    measure_rendered_live_settings_pane(&pump, window, cx)?;
     #[cfg(feature = "gallery-observe")]
     {
         let en_nodes = observe_models_tab_en(&pane, window, cx);

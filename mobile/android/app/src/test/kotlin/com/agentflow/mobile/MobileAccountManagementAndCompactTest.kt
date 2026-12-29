@@ -81,6 +81,7 @@ import com.agentflow.mobile.viewmodel.AccountManagementViewModel
 import com.agentflow.mobile.viewmodel.BriefingViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
+import com.agentflow.mobile.viewmodel.SessionCompactionPhase
 import java.io.File
 import java.io.FileOutputStream
 import kotlinx.collections.immutable.persistentListOf
@@ -124,7 +125,7 @@ private fun host(scope: MobileScope = MobileScope.MOBILE_STANDARD) = HostProfile
     pairedAtEpochMs = 500L,
 )
 
-private fun directory(supportsCompact: Boolean = true) = ProviderDirectory(
+private fun directory(supportsCompact: Boolean? = true) = ProviderDirectory(
     persistentListOf(
         ProviderEntry(
             id = futureProvider,
@@ -253,7 +254,7 @@ private class CompactSessions(
 
 private class IdleQuickInstructions : QuickInstructionRepository {
     override suspend fun resolveSession(): Result<ProjectSessionSummary> = error("unused")
-    override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = error("unused")
+    override suspend fun loadSession(sessionId: String) = CompactSessions().loadSession(sessionId)
     override suspend fun send(sessionId: String?, text: String, selection: ChatModelOption?): Result<HomeInstructionReceipt> =
         error("compact must not be sent as a message")
     override suspend fun sendHomeProjectRequest(input: HomeProjectRequestInput): Result<HomeProjectRequestResult> =
@@ -267,10 +268,12 @@ private class IdleQuickInstructions : QuickInstructionRepository {
 private class CompactRecorder : SessionParityRepository {
     val focuses = mutableListOf<String?>()
     var gate: CompletableDeferred<Unit>? = null
+    var failure: ParityFailureException? = null
 
     override suspend fun compactSession(host: HostProfile, sessionId: String, focus: String?): Result<SessionCompactReceipt> {
         focuses += focus
         gate?.await()
+        failure?.let { return Result.failure(it) }
         return Result.success(SessionCompactReceipt(ok = true, seq = 1L, sessionId = sessionId, threadId = "th", turnId = null, itemId = null, status = "idle"))
     }
 
@@ -528,6 +531,9 @@ class MobileAccountManagementAndCompactViewModelTest {
         val refusals = listOf(
             Triple(host(MobileScope.MOBILE_READONLY), directory(), "/compact 결정") to CompactCommand.READ_ONLY_REFUSAL,
             Triple(host(), directory(supportsCompact = false), "/compact") to CompactCommand.UNSUPPORTED_REFUSAL,
+            Triple(host(), directory(supportsCompact = false), "/compact 결정") to CompactCommand.UNSUPPORTED_REFUSAL,
+            Triple(host(), directory(supportsCompact = null), "/compact 결정") to CompactCommand.UNSUPPORTED_REFUSAL,
+            Triple(host(), ProviderDirectory(), "/compact 결정") to CompactCommand.UNSUPPORTED_REFUSAL,
             Triple(host(), directory(), "/compact ${"가".repeat(171)}") to CompactCommand.FOCUS_TOO_LONG_REFUSAL,
         )
         for ((input, notice) in refusals) {
@@ -542,6 +548,7 @@ class MobileAccountManagementAndCompactViewModelTest {
                 runCurrent()
                 assertEquals(notice, vm.state.value.composerNotice)
                 assertEquals(draft, vm.state.value.inputText)
+                assertEquals(SessionCompactionPhase.IDLE, vm.state.value.compaction.phase)
                 assertEquals(emptyList<String?>(), recorder.focuses)
             } finally {
                 vm.closeSession()
@@ -553,15 +560,74 @@ class MobileAccountManagementAndCompactViewModelTest {
         try {
             vm.openSession("s1")
             runCurrent()
-            vm.editInput("/compact ${"a".repeat(512)}")
+            val focus = "a".repeat(512)
+            val gate = CompletableDeferred<Unit>()
+            recorder.gate = gate
+            vm.editInput("/compact $focus")
             vm.sendMessage(directory())
             runCurrent()
+            assertEquals(SessionCompactionPhase.BUSY, vm.state.value.compaction.phase)
+            val pending = vm.state.value.compaction
+            vm.requestManualCompact(directory(supportsCompact = false))
+            assertEquals(pending, vm.state.value.compaction)
+            assertEquals("/compact $focus", vm.state.value.inputText)
+            assertNull(vm.state.value.composerNotice)
+            gate.complete(Unit)
+            runCurrent()
+            assertEquals(SessionCompactionPhase.DONE, vm.state.value.compaction.phase)
+            assertEquals(focus, vm.state.value.compaction.focus)
+            assertEquals("", vm.state.value.inputText)
             vm.editInput("/COMPACT")
             vm.sendMessage(directory())
             runCurrent()
-            assertEquals(listOf("a".repeat(512), null), recorder.focuses)
+            assertEquals(listOf(focus, null), recorder.focuses)
             assertEquals("", vm.state.value.inputText)
-            assertEquals(CompactCommand.REQUESTED_NOTICE, vm.state.value.composerNotice)
+            assertEquals(SessionCompactionPhase.DONE, vm.state.value.compaction.phase)
+            assertNull(vm.state.value.compaction.focus)
+            assertNull(vm.state.value.composerNotice)
+
+            recorder.failure = ParityFailureException("forbidden", "압축 권한이 없습니다.", 403)
+            val draft = "/compact  결정  유지 "
+            vm.editInput(draft)
+            vm.sendMessage(directory())
+            runCurrent()
+            assertEquals(listOf(focus, null, "결정 유지"), recorder.focuses)
+            assertEquals(SessionCompactionPhase.FAILED, vm.state.value.compaction.phase)
+            assertEquals("압축 권한이 없습니다.", vm.state.value.compaction.error)
+            assertEquals(draft, vm.state.value.inputText)
+            assertNull(vm.state.value.composerNotice)
+
+            recorder.failure = null
+            vm.retryCompaction(directory(supportsCompact = false))
+            runCurrent()
+            assertEquals(listOf(focus, null, "결정 유지"), recorder.focuses)
+            assertEquals(CompactCommand.UNSUPPORTED_REFUSAL, vm.state.value.compaction.error)
+            assertEquals(draft, vm.state.value.inputText)
+            val retryGate = CompletableDeferred<Unit>()
+            recorder.gate = retryGate
+            vm.editInput("다른 요청")
+            vm.retryCompaction(directory())
+            runCurrent()
+            assertEquals(listOf(focus, null, "결정 유지", "결정 유지"), recorder.focuses)
+            assertEquals(SessionCompactionPhase.BUSY, vm.state.value.compaction.phase)
+            assertEquals("다른 요청", vm.state.value.inputText)
+            vm.editInput("이어서 쓸 내용")
+            retryGate.complete(Unit)
+            runCurrent()
+            assertEquals(SessionCompactionPhase.DONE, vm.state.value.compaction.phase)
+            assertEquals("이어서 쓸 내용", vm.state.value.inputText)
+
+            vm.sendFollowup("/compact", directory(supportsCompact = false))
+            runCurrent()
+            assertEquals(CompactCommand.UNSUPPORTED_REFUSAL, vm.state.value.composerNotice)
+            assertEquals("/compact", vm.state.value.inputText)
+            assertEquals(listOf(focus, null, "결정 유지", "결정 유지"), recorder.focuses)
+            vm.sendFollowup("/compact", directory())
+            runCurrent()
+            assertEquals(listOf(focus, null, "결정 유지", "결정 유지", null), recorder.focuses)
+            assertEquals(SessionCompactionPhase.DONE, vm.state.value.compaction.phase)
+            assertNull(vm.state.value.composerNotice)
+            assertEquals("", vm.state.value.inputText)
         } finally {
             vm.closeSession()
         }
@@ -580,6 +646,14 @@ class MobileAccountManagementAndCompactViewModelTest {
         vm.send("s1", emptyList(), host(), directory(), compactLockNotice = "전체 정지 중")
         runCurrent()
         assertEquals("전체 정지 중", vm.state.value.resultMessage)
+        assertEquals("/compact 홈", vm.state.value.input)
+        assertEquals(emptyList<String?>(), recorder.focuses)
+
+        vm.syncSession(connected = true, snapshotSessionId = "s1")
+        runCurrent()
+        vm.send("s1", emptyList(), host(), directory(supportsCompact = false))
+        runCurrent()
+        assertEquals(CompactCommand.UNSUPPORTED_REFUSAL, vm.state.value.resultMessage)
         assertEquals("/compact 홈", vm.state.value.input)
         assertEquals(emptyList<String?>(), recorder.focuses)
 

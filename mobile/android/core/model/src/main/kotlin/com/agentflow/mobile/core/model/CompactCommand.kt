@@ -60,12 +60,11 @@ object CompactCommand {
         provider: String?,
         providers: ProviderDirectory,
     ): String? {
-        val entry = providers.entry(providers.idOf(provider)?.wire)
         return when {
             !writable -> READ_ONLY_REFUSAL
             hasLinkedTarget -> LINKED_TARGET_REFUSAL
             hasAttachments -> ATTACHMENT_REFUSAL
-            entry?.supportsCompact == false -> UNSUPPORTED_REFUSAL
+            providers.entry(provider)?.supportsCompact != true -> UNSUPPORTED_REFUSAL
             focus.toByteArray(Charsets.UTF_8).size > FOCUS_MAX_BYTES -> FOCUS_TOO_LONG_REFUSAL
             else -> null
         }

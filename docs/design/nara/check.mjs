@@ -1484,9 +1484,9 @@ const composer = async ([device, width, height, light]) => {
     const show = (where, f) => {
       start(f);
       const comp = document.querySelector(".comp"), text = comp.querySelector("textarea"), r = box(comp);
-      const skin = () => { const s = getComputedStyle(comp); return [s.borderTopWidth, s.outlineStyle, s.boxShadow, s.backgroundColor].join(" "); };
+      const skin = () => { const s = getComputedStyle(comp); return [s.borderTopWidth, s.outlineStyle, s.outlineWidth, s.outlineOffset, s.boxShadow, s.backgroundColor].join(" "); };
       const rest = skin(); text.focus();
-      if (rest !== skin() || !rest.startsWith("0px none none") || getComputedStyle(text).outlineStyle !== "none") say(where, `테두리나 초점 선이 있음 ${rest} / ${skin()}`);
+      if (rest !== skin() || !rest.startsWith("0px solid 1px -1px none") || getComputedStyle(text).outlineStyle !== "none") say(where, `공통 입력창 바깥선 불일치 ${rest} / ${skin()}`);
       if (/읽기 전용|제한 적용|보기만|전체 허용/.test(comp.innerText) || comp.querySelector('[data-a="sheet:n_host"], .shd')) say(where, "권한이나 컴퓨터가 입력창에 있음");
       for (const e of comp.querySelectorAll(".bar > button")) { const q = box(e); if (q.width && (q.left < r.left || q.right > r.right || q.bottom > r.bottom)) say(where, `버튼이 밖으로 나감 ${e.className}`); }
       if (comp.scrollWidth > comp.clientWidth) say(where, "옆으로 넘침");
@@ -1543,6 +1543,15 @@ const composer = async ([device, width, height, light]) => {
       guard.remove();
     }
     S.tab = "gal"; draw();
+    for (const [part, state] of [["input", 4], ["input", 5], ["msg", 5]]) {
+      const sample = "#pc-" + part;
+      document.querySelector(sample + ' [data-a="st:' + part + ':' + state + '"]').click();
+      const frame = document.querySelector(sample + ' [data-part="input"]');
+      const style = getComputedStyle(frame);
+      if (style.outlineStyle !== "solid" || style.outlineWidth !== "1px" || style.outlineOffset !== "-1px"
+        || frame.dataset.theme !== (l ? "light" : "dark") || frame.querySelector("textarea").value !== "실제 기기에서도 실행해 봐"
+        || frame.querySelector(".send").disabled !== (state === 5)) say(part + " " + state, "전송 실패 또는 연결 끊김 표시 오류");
+    }
     for (const e of $$(".smp .comp")) if (getComputedStyle(e).boxShadow !== "none") say("부품", "입력창에 그림자가 있음");
     return { out, count };
   }, [device, light, width]);
@@ -1942,6 +1951,7 @@ const usage = async ([device, width, height, light]) => {
   return count;
 };
 
+const inputLine = JSON.parse(readFileSync(new URL("../../../design/tokens/colors.json", import.meta.url))).tokens.find(t => t.id === "line");
 const fresh = async (device, width, height, light, touch) => {
   const errors = [];
   const page = await newPage(width, touch ? { hasTouch: true, isMobile: true } : {});
@@ -1950,14 +1960,23 @@ const fresh = async (device, width, height, light, touch) => {
   await page.goto(`${page0}?bare=1`);
   await page.addStyleTag({ content: "*{animation-name:none!important}" });
   await page.evaluate(spacingSource);
-  await page.evaluate(([d, l, source]) => {
+  await page.evaluate(([d, l, source, color]) => {
     window.CHECK = eval(`(${source})`);
+    const probe = document.body.appendChild(document.createElement("span"));
+    probe.style.color = color;
+    const edge = getComputedStyle(probe).color;
+    probe.remove();
     window.box = e => e.getBoundingClientRect();
     window.$$ = q => [...document.querySelectorAll(`.f ${q}`)];
     window.lines = (roots, nested = true) => (nested ? roots.flatMap(r => [r, ...r.querySelectorAll("*")]) : roots).filter(e => {
       if (e.closest("svg") || e.matches("i")) return false;
       const s = getComputedStyle(e), clear = c => /^rgba\(\d+, \d+, \d+, 0\)$/.test(c), side = k => parseFloat(s[`border${k}Width`]) > 0 && s[`border${k}Style`] !== "none" && !clear(s[`border${k}Color`]);
       const ring = s.boxShadow !== "none" && s.boxShadow.split(/,(?![^(]*\))/).some(x => { const [, , blur, spread] = (x.replace(/[a-z]+\([^)]*\)/, "").match(/-?[\d.]+(?=px)/g) || []).map(Number); return blur === 0 && spread !== 0 && !clear(x.match(/[a-z]+\([^)]*\)/)?.[0] || ""); });
+      if (e.matches(".comp:not(.qsi)")) {
+        return e.dataset.part !== "input" || e.dataset.theme !== (l ? "light" : "dark")
+          || s.borderStyle !== "none" || s.boxShadow !== "none" || s.outlineStyle !== "solid"
+          || s.outlineWidth !== "1px" || s.outlineOffset !== "-1px" || s.outlineColor !== edge;
+      }
       return ["Top", "Right", "Bottom", "Left"].some(side) || ring || s.outlineStyle !== "none" && !e.matches(":focus-visible");
     }).map(e => String(e.className || e.tagName));
     window.wide = () => {
@@ -1970,7 +1989,7 @@ const fresh = async (device, width, height, light, touch) => {
     };
     window.show = (qt, more = {}) => { S.dev = d; S.light = l; HD.sxgo(SIT.findIndex(x => x.qt === qt)); S.dev = d; S.light = l; Object.assign(S, more); draw(); };
     window.plain = (more = {}) => { reset(); S.dev = d; S.light = l; S.tab = "job"; S.job = "J05"; S.mo = 1; Object.assign(S, more); draw(); };
-  }, [device, light, measure.toString()]);
+  }, [device, light, measure.toString(), inputLine[light ? "light" : "dark"].web]);
   return [page, errors];
 };
 
@@ -3377,11 +3396,11 @@ const groups = {
   mirror: async () => `열린 기기 표시, 미러링 바와 메뉴, 전체 화면, 작은 화면, 옆 칸 3종 ${await sum(mirrorViews.flatMap(v => [0, 1].map(l => mirror([...v, l]))))}번 확인, 겹침 0px, 잘림 0px, 무채색 통과`,
   vault: async () => `비밀 값 카드, 계정 자동 전환, 휴대폰 세 화면 ${await sum(vaultViews.flatMap(v => [0, 1].map(l => vault([...v, l]))))}번 확인, 겹침 0px, 잘림 0px, 버튼 차례 통과`,
   remote: async () => { const [n] = await Promise.all([sum(remoteViews.flatMap(v => [0, 1].map(l => remote([...v, l])))), remoteLive()]); return `실행 컴퓨터와 원격 로그인 ${n}번 확인, 휴대폰 로그인 끔과 켬, 겹침 0px, 잘림 0px, 무채색 통과`; },
-  composer: async () => `입력창 ${await sum(composerViews.flatMap(([d, w, h = 0]) => [0, 1].map(l => composer([d, w, h, l]))))}번 확인, 테두리 없음, 넘침 0px, 근거 세 줄 가림 0px`,
+  composer: async () => `입력창 ${await sum(composerViews.flatMap(([d, w, h = 0]) => [0, 1].map(l => composer([d, w, h, l]))))}번 확인, 안쪽 선 1px, 넘침 0px, 근거 세 줄 가림 0px`,
   model: async () => `모델과 옵션 창 ${await sum(modelViews.flatMap(v => [0, 1].map(l => models([...v, l]))))}번 확인, 새 대화와 시작한 대화 같음, 넘침 0px, 방패는 전체 허용만`,
   usage: async () => `사용량 창과 앱 아이콘 ${await sum(usageViews.flatMap(v => [0, 1].map(l => usage([...v, l]))))}번 확인, 한도·비용·토큰, 휴대폰은 AI마다 카드 하나와 알약 탭과 접는 거르기, 속도, 마지막 값 알림, 테두리 없음, 겹침 0px, 넘침 0px, 빨간색은 0% 남음만, 두 테마 같은 아이콘`,
   question: async () => { const [n] = await Promise.all([sum(questionViews.flatMap(([d, w, h, t = 0]) => [0, 1].map(l => question([d, w, h, t, l])))), contract()]); return `질문 카드 ${n}번 확인, 화면 ${questionViews.length}가지와 두 테마, 하나·여러 개 고르기, 접고 펴기, 키보드, 보내는 값, README의 예와 같음, 넘침 0px, 테두리 없음`; },
-  tiers: async () => `폭에 따른 틀 ${await sum(tierViews.map(tiers))}번 확인, 세 단·두 단·한 단, 서랍, 옆 칸 접고 되돌리기, 넘침 0px, 테두리 없음`,
+  tiers: async () => `폭에 따른 틀 ${await sum(tierViews.map(tiers))}번 확인, 세 단·두 단·한 단, 서랍, 옆 칸 접고 되돌리기, 넘침 0px, 공통 입력창에만 안쪽 선 1px`,
   lists: async () => { await Promise.all([listStates(0), listStates(1)]); return "왼쪽 목록 상태와 부품 강조 통과"; },
   suggestions: async () => { await suggestions(); return "추천 문구 통과"; },
   load: async () => { await Promise.all([...devices.map(firstLoad), widened()]); return "막 연 화면 통과"; },

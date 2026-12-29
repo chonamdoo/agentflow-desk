@@ -8049,6 +8049,120 @@ mod tests {
     }
 
     #[test]
+    fn calendar_and_scheduler_candidates_preserve_existing_timezone_differences() {
+        use super::latest_routine_occurrence_in_window;
+
+        fn compare(
+            after: &str,
+            preset: serde_json::Value,
+            cron: &str,
+            calendar: [i64; 3],
+            bot: [i64; 3],
+            automation: Option<[i64; 3]>,
+        ) {
+            let after = ts_ms(after);
+            let end = after + super::UPCOMING_LOOKAHEAD_MS;
+            let timezone = preset["timezone"].as_str();
+            let custom = json!({"cron": cron, "timezone": timezone});
+            for meta in [&preset, &custom] {
+                let upcoming = |offset| expand_routine_occurrences(meta, after + 1, end, offset, 3);
+                assert_eq!(upcoming(540), calendar, "calendar {meta}");
+                assert_eq!(upcoming(0), bot, "bot {meta}");
+                let latest = |start, end| latest_routine_occurrence_in_window(meta, start, end, 0);
+                let mut start = after + 1;
+                for slot in bot {
+                    assert_eq!(latest(start, slot - 1), None, "before {slot} {meta}");
+                    assert_eq!(latest(start, slot), Some(slot), "at {slot} {meta}");
+                    start = slot + 1;
+                }
+            }
+
+            let parsed = ParsedCron::parse(cron).expect("valid cron");
+            let preview = parsed.expand_in_range_tz(after + 1, end, timezone, 3);
+            if let Some(expected) = automation {
+                assert_eq!(preview, expected, "automation preview {custom}");
+            } else {
+                assert_eq!(preview.len(), 3);
+                for &slot in &preview {
+                    let (hour, minute, _) = super::local_hour_minute_for_tz(slot, None).unwrap();
+                    assert_eq!((hour, minute), (9, 0), "local automation {slot}");
+                }
+            }
+            for (index, slot) in preview.into_iter().enumerate() {
+                let due = parsed.latest_due_in_range_tz(after, slot, timezone);
+                assert_eq!(due, (Some(slot), index + 1), "automation due {custom}");
+            }
+        }
+
+        let slots =
+            |days: [&str; 3], time: &str| days.map(|day| ts_ms(&format!("2026-{day}T{time}:00Z")));
+        let july = ["07-15", "07-16", "07-17"];
+        let seoul = slots(july, "00:00");
+        let india = slots(july, "03:30");
+        let utc = slots(july, "09:00");
+        for (zone, calendar, bot, automation) in [
+            (Some("Asia/Seoul"), seoul, seoul, Some(seoul)),
+            (Some("Asia/Kolkata"), seoul, utc, Some(india)),
+            (Some("UTC+05:30"), india, india, Some(india)),
+            (None, seoul, utc, None),
+            (Some("Missing/Zone"), seoul, utc, Some(utc)),
+        ] {
+            let mut preset = json!({"timeOfDay": "09:00"});
+            if let Some(zone) = zone {
+                preset["timezone"] = json!(zone);
+            }
+            compare(
+                "2026-07-14T23:59:00Z",
+                preset,
+                "0 9 * * *",
+                calendar,
+                bot,
+                automation,
+            );
+        }
+
+        let ny = "America/New_York";
+        let weekdays = ["07-17", "07-20", "07-21"];
+        let summer = slots(weekdays, "14:00");
+        compare(
+            "2026-07-16T23:59:00Z",
+            json!({"scheduleMode": "weekdays", "timeOfDay": "09:00", "timezone": ny}),
+            "0 9 * * 1-5",
+            summer,
+            summer,
+            Some(slots(weekdays, "13:00")),
+        );
+        let after_midnight = ["07-18", "07-21", "07-25"];
+        let weekly = slots(after_midnight, "01:30");
+        compare(
+            "2026-07-16T23:59:00Z",
+            json!({"daysOfWeek": ["mon", "fri"], "timeOfDay": "20:30", "timezone": ny}),
+            "30 20 * * 1,5",
+            weekly,
+            weekly,
+            Some(slots(after_midnight, "00:30")),
+        );
+        let spring = slots(["03-08", "03-09", "03-10"], "07:30");
+        compare(
+            "2026-03-07T23:59:00Z",
+            json!({"timeOfDay": "02:30", "timezone": ny}),
+            "30 2 * * *",
+            spring,
+            spring,
+            Some(slots(["03-09", "03-10", "03-11"], "06:30")),
+        );
+        let fall = slots(["11-01", "11-02", "11-03"], "06:30");
+        compare(
+            "2026-10-31T23:59:00Z",
+            json!({"timeOfDay": "01:30", "timezone": ny}),
+            "30 1 * * *",
+            fall,
+            fall,
+            Some([ts_ms("2026-11-01T05:30:00Z"), fall[0], fall[1]]),
+        );
+    }
+
+    #[test]
     fn budget_days_follow_the_zone_across_midnight_and_clock_changes() {
         let utc = |raw: &str| {
             DateTime::parse_from_rfc3339(raw)

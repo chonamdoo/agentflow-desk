@@ -174,8 +174,11 @@ fun BoardScreen(
     val snapshot = state.snapshot
     val approvalReadState = state.approvalReadState()
     val countsAvailable = approvalReadState is ApprovalScreenReadState.Authoritative
-    val shownCards = snapshot?.boardCards?.filter { countsAvailable || it.approvalId == null }
-    val hidesStaleApprovals = snapshot != null && shownCards != null && shownCards.size != snapshot.boardCards.size
+    val feed = snapshot?.approvalFeedState
+    val shownCards = remember(snapshot?.boardCards, feed, countsAvailable) {
+        snapshot?.let { visibleBoardCards(it.boardCards, it.confirmedApprovalIds(countsAvailable)) }
+    }
+    val hidesStaleApprovals = !countsAvailable && snapshot?.boardCards?.any { it.approvalId != null } == true
     val view = shownCards?.let { BoardProjection.project(it, state.filter) }
     var filterSheetOpen by remember { mutableStateOf(false) }
 
@@ -205,7 +208,7 @@ fun BoardScreen(
                 onOpenDetail = onOpenHostDetail,
             )
         }
-        val showStaleConnectionLine = state.activeHost != null && !state.authExpired && snapshot != null && (state.connectionLost || state.isHostOffline)
+        val showStaleConnectionLine = snapshot != null && state.isHostOffline
         if (showStaleConnectionLine) {
             item(key = "board-connection-loss") {
                 val notice = remember(state.activeHost?.displayName, state.isReconnecting, snapshot.generatedAt, nowMs) {
@@ -260,7 +263,7 @@ fun BoardScreen(
             }
             return@ScreenList
         }
-        if (view == null || approvalReadState == ApprovalScreenReadState.Loading) {
+        if (view == null || (!showStaleConnectionLine && approvalReadState == ApprovalScreenReadState.Loading)) {
             item {
                 DsCard(contentPadding = 18) {
                     Row(
@@ -300,8 +303,8 @@ fun BoardScreen(
             }
         }
 
-        (snapshot.approvalFeedState as? ApprovalFeedState.Error)?.takeIf {
-            state.errorMessage == null && approvalReadState != ApprovalScreenReadState.Loading
+        (feed as? ApprovalFeedState.Error)?.takeIf {
+            !showStaleConnectionLine && state.errorMessage == null && approvalReadState != ApprovalScreenReadState.Loading
         }?.let { feedError ->
             item {
                 EmptyStateCard(

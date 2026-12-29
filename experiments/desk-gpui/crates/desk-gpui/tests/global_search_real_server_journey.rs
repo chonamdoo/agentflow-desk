@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use desk_protocol::recall::{MemoryStatus, QuoteRef};
 use desk_protocol::{
     DeskClient, DeskConfig, DeskError, ServerTranscriptSearchHit, ServerTranscriptSearchQuery,
-    StartSessionOutcome, StartSessionRequest, WhenBusy,
+    WhenBusy,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, AsyncApp, Bounds, Entity, EntityInputHandler,
@@ -464,36 +464,39 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<RecallStage, Str
         .map_err(|e| format!("project snapshot: {e}"))?;
     snapshot.projects.retain(|p| ids.contains(&p.id));
     verify_project_picker(cx, &snapshot.projects, &last_id)?;
-    let session_id = rt.block_on(async {
-        let outcome = client
-            .start_session_with_input(
-                &StartSessionRequest {
-                    provider: Some("claude".to_string()),
-                    project_id: Some(last_id.clone()),
-                    purpose: Some("Search E2E".to_string()),
-                    title: Some("G21 Search Session".to_string()),
-                    create_worktree: Some(false),
-                    ..Default::default()
-                },
-                Some("G21-E2E-MATCH item #00"),
-                &[],
-            )
-            .await
-            .map_err(|e| format!("start_session_with_input: {e}"))?;
-        let sid = match outcome {
-            StartSessionOutcome::Started { session_id, .. }
-            | StartSessionOutcome::Queued { session_id, .. }
-            | StartSessionOutcome::Joined { session_id } => session_id,
-            other => return Err(format!("unexpected StartSessionOutcome: {other:?}")),
-        };
+    let created = super::composer_real_server_journey::http_post_json(
+        &base_url,
+        token,
+        "/api/sessions",
+        &serde_json::json!({
+            "projectId": last_id,
+            "provider": "claude",
+            "role": "agent",
+            "purpose": "Search E2E",
+            "title": "G21 Search Session",
+            "workspace": { "mode": "repo_root" },
+            "input": {
+                "text": "G21-E2E-MATCH item #00",
+                "attachments": []
+            }
+        }),
+    );
+    if created["session"]["role"].as_str() != Some("agent") {
+        return Err(format!("expected normal agent session, got {created}"));
+    }
+    let session_id = created["sessionId"]
+        .as_str()
+        .ok_or_else(|| format!("missing sessionId: {created}"))?
+        .to_string();
+    rt.block_on(async {
         for idx in 1..=54usize {
             let msg = format!("G21-E2E-MATCH item #{idx:02}");
             client
-                .send_session_message(&sid, &msg, WhenBusy::Queue)
+                .send_session_message(&session_id, &msg, WhenBusy::Queue)
                 .await
                 .map_err(|e| format!("send_session_message #{idx}: {e}"))?;
         }
-        Ok::<_, String>(sid)
+        Ok::<_, String>(())
     })?;
 
     rt.block_on(async {

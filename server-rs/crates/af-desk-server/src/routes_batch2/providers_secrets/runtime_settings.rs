@@ -175,6 +175,38 @@ fn validate_optional_host_code(
     Ok(())
 }
 
+fn extract_optional_host_field<'a>(
+    body: &'a Value,
+    key: &str,
+    ctx: &Batch2Context<'_>,
+) -> Result<Option<&'a str>, Response<Full<Bytes>>> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            &format!("{key} must be a string."),
+            ctx.csp_host,
+            ctx.skip_csp,
+        )),
+    }
+}
+
+pub(super) fn validate_optional_host_body(
+    body: &Value,
+    ctx: &Batch2Context<'_>,
+) -> Result<(), Response<Full<Bytes>>> {
+    let host_kind = extract_optional_host_field(body, "hostKind", ctx)?;
+    let host_id = extract_optional_host_field(body, "hostId", ctx)?;
+    let has_kind = host_kind.map(str::trim).is_some_and(|s| !s.is_empty());
+    let has_id = host_id.map(str::trim).is_some_and(|s| !s.is_empty());
+    if !has_kind && !has_id {
+        return Ok(());
+    }
+    validate_optional_host_fields(host_kind, host_id, ctx)
+}
+
 pub(super) fn validate_optional_host_fields(
     req_host_kind: Option<&str>,
     req_host_id: Option<&str>,

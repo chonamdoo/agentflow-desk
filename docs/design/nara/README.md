@@ -116,7 +116,7 @@
 
 ## 입력창
 
-입력창은 테두리가 없는 면 하나입니다. 초점을 받아도 상자는 그대로이고, 글자 커서만 깜빡입니다.
+입력창은 공통 면 위에 1dp 안쪽 선을 하나만 둡니다. 초점을 받아도 선은 그대로이고, 글자 커서만 깜빡입니다. [시안 공통 부품](composer.js)과 [스타일](composer.css)은 생성된 색상·치수·여백 토큰과 공용 버튼을 씁니다. [녹음 중](Nara-설정-비교.html?platform=mac&layout=b&screen=listen&recording=1)에는 예시 파형을 표시합니다. 마이크를 사용하거나 메시지를 보내지 않습니다.
 
 | 자리 | 있는 것 | 두지 않는 것 |
 | --- | --- | --- |
@@ -143,12 +143,12 @@
 
 앱마다 입력창 컴포넌트는 하나만 둡니다. 새 대화, 대화, 봇, 그룹 대화, PM, 사이드 챗이 같은 컴포넌트를 쓰고, 다른 점은 값으로 넘깁니다. 화면마다 상자, 여백, 테두리, 아랫줄을 다시 그리지 않습니다. 모양을 바꿀 때는 그 컴포넌트 하나만 고칩니다.
 
-| 앱 | 하나로 쓸 컴포넌트 |
+| 앱 | [등록된 공통 입력창](../../../design/tokens/shared-parts.json) |
 | --- | --- |
-| Mac | `desk-gpui`의 `render_composer_card`를 키운 공통 입력창 |
-| 웹 | `ComposerBox` |
+| Mac | `composer_chrome` |
+| 웹 | `ComposerFrame` |
 | iPhone | `UnifiedChatComposer` |
-| Android | `UnifiedChatComposer` |
+| Android | `NaraComposerContainer` |
 
 ## 질문 카드
 
@@ -918,6 +918,19 @@ Mac 앱의 왼쪽 목록 맨 윗줄은 높이 40이고, 창 위에서 6 아래�
 - 계약 문장을 정하는 중: 사이드 챗에서 본 대화로 전하기([#3296](https://github.com/chonamdoo/agentflow-desk/issues/3296)).
 - 사람이 써 보는 테스트는 하지 않았습니다.
 
+## 크기별 시안
+
+[피처맵](Nara-피처맵.html)에서 크기와 테마를 고른 뒤 화면을 연다. [메인 시안](Nara-설정-비교.html)에서도 같은 크기를 고를 수 있다. ‘화면별 기본 크기’를 쓰면 각 화면의 원래 크기로 열린다. 크기를 지정하면 해당 크기로 그린 동작 시안을 연다. 캡션의 백분율은 현재 창에 맞춘 표시 배율이다.
+
+두 HTML은 각자 열 수 있어야 한다. 크기를 추가할 때는 양쪽 크기 목록을 함께 고치고 아래 두 검사를 실행한다. 화면이 없는 서버·정책·노출 제한·제외 항목은 피처맵에서 사유를 보여 준다.
+
+```sh
+node docs/design/nara/check-feature-links.mjs sizes
+node docs/design/nara/check-feature-links.mjs
+```
+
+첫 검사는 화면별 주소, 기기, 테마와 크기 전달을 대조하고 설정과 질문 시안에서 실제 표시 영역을 잰다. 질문을 두 번째로 넘긴 뒤 선택지와 입력칸이 가려지는지, 크기를 바꿔도 두 초안이 남는지 확인한다. 둘째 검사는 피처맵의 행과 동작, 이전 주소를 확인한다. 전체 주소의 조합 수와 사람이 직접 확인한 화면 수는 별도로 기록한다.
+
 ## 검사
 
 웹 의존성과 Playwright Chromium을 설치한 뒤 저장소 루트에서 실행합니다.
@@ -928,7 +941,7 @@ node docs/design/nara/check.mjs
 
 한 묶음만 볼 때는 이름을 붙입니다. 예: `node docs/design/nara/check.mjs host stack`. 묶음은 `v2Rubric`, `pins`, `scrollDock`, `ergonomics`, `scenarios`, `screens`, `spacing`, `geometry`, `stack`, `host`, `ux`, `mirror`, `vault`, `remote`, `composer`, `model`, `usage`, `question`, `tiers`, `lists`, `suggestions`, `load`입니다. 시안을 변경해 올리기 전에는 이름 없이 모두 실행합니다.
 
-`load`는 [PARTS.md](PARTS.md)의 부품 제목에 적은 ID 21개와 [data.js](data.js)의 `PARTS`를 대조합니다. 새 스크립트를 `components.html`에 연결할 때는 [로컬 QA](../../../tools/local-verification/qa-execute.mjs)의 `designFiles`에도 등록합니다. 로컬 QA의 검색·연결 검사는 시안 전체 검사와 별개입니다.
+`load`는 [PARTS.md](PARTS.md)의 부품 제목에 적은 ID 21개와 [data.js](data.js)의 `PARTS`를 대조합니다. 새 스크립트를 `components.html`에 연결할 때는 [로컬 QA](../../../tools/local-verification/qa-execute.mjs)의 `designFiles`에도 등록합니다. 메인 시안 전용 스크립트는 `catalogFiles`에 등록합니다. 공용 스타일과 참조하는 생성 파일은 `sharedDesignStyles`에 등록해 두 시안을 함께 검사합니다. 로컬 QA의 검색·연결 검사는 시안 전체 검사와 별개입니다.
 
 시나리오를 Mac, 웹, iPhone, Android, 모바일 웹에서 끝까지 누르고, 모든 화면의 다크와 라이트에서 대비 4.5:1, 누르는 곳 크기(휴대폰 44, 컴퓨터 28), 잘린 글자, 없는 화면으로 가는 버튼, 눌러도 반응이 없는 버튼과 누른 뒤에 나온 버튼, 없는 아이콘, 걸리는 곳이 없는 휴대폰 잠금 규칙, 기능 찾기의 링크, 추천 문구의 키 동작, 지난 시간의 표기, 한도의 방향과 색, 끊겼을 때의 한 줄과 멈춘 표시를 봅니다.
 

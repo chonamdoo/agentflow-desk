@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::bots_pane::{BotListItemView, BotsPane, BotsPaneCallbacks, LayoutProbe};
 use crate::model_picker::{ModelSelection, PickerModelOption, PickerProvider};
-use crate::theme::{ThemeMode, space};
+use crate::theme::{ThemeMode, composer_layout, space};
 use crate::thread_pane::ThreadPane;
 
 const EPS: f32 = 1.5;
@@ -576,6 +576,25 @@ fn caret_bounds_thread(
         .expect("ThreadPane caret bounds_for_range")
 }
 
+fn measured_input_edges(
+    tag: &str,
+    input: Bounds<Pixels>,
+    card: Bounds<Pixels>,
+    failures: &mut Vec<String>,
+) -> (f32, f32) {
+    check_inside(tag, "input", input, card, failures);
+    let left = px_f(input.left());
+    let right = right_of(input);
+    let expected_left = px_f(card.left()) + composer_layout::FIELD_INSET;
+    let expected_right = right_of(card) - composer_layout::FIELD_INSET;
+    if (left - expected_left).abs() > EPS || (right - expected_right).abs() > EPS {
+        failures.push(format!(
+            "{tag}: input_bounds [{left:.2}..{right:.2}] != expected [{expected_left:.2}..{expected_right:.2}]"
+        ));
+    }
+    (left, right)
+}
+
 fn verify_caret_clamped(
     tag: &str,
     stage: &str,
@@ -625,15 +644,13 @@ fn verify_bots_composer_surface(
     }
     check_inside(tag, card_key, card, viewport, failures);
 
+    let (input_left, input_right) =
+        measured_input_edges(tag, map["bots-composer-input"], card, failures);
     let empty_caret = caret_bounds_bots(any_win, pane, cx);
-    let expected_input_left = px_f(card.origin.x) + 1.0 + space::S3_5U;
-    let expected_input_right = right_of(card) - 1.0 - space::S3_5U;
     let empty_x = px_f(empty_caret.origin.x);
-    if (empty_x - expected_input_left).abs() > EPS {
+    if (empty_x - input_left).abs() > EPS {
         failures.push(format!(
-            "{tag}/empty: wrapper inset mismatch empty_caret_x={empty_x:.2} expected={expected_input_left:.2} (card_left={:.2}, S3_5U={:.1}, PAD_X=0.0)",
-            px_f(card.origin.x),
-            space::S3_5U
+            "{tag}/empty: empty_caret_x={empty_x:.2} != input_left={input_left:.2}"
         ));
     }
 
@@ -649,8 +666,8 @@ fn verify_bots_composer_surface(
         tag,
         "ascii_kr",
         mid_type_caret,
-        expected_input_left,
-        expected_input_right,
+        input_left,
+        input_right,
         failures,
     );
     if mid_type_x <= empty_x + 10.0 {
@@ -674,8 +691,8 @@ fn verify_bots_composer_surface(
             tag,
             &format!("right_edge_step_{step}"),
             c,
-            expected_input_left,
-            expected_input_right,
+            input_left,
+            input_right,
             failures,
         );
         if cx_clamped < prev_x - 50.0 {
@@ -687,7 +704,7 @@ fn verify_bots_composer_surface(
     }
     if !wrapped_before_limit {
         failures.push(format!(
-            "{tag}/right_edge: expected line wrap before 80 chars (max_line1_x={right_edge_caret_x:.2}, input_right={expected_input_right:.2})"
+            "{tag}/right_edge: expected line wrap before 80 chars (max_line1_x={right_edge_caret_x:.2}, input_right={input_right:.2})"
         ));
     }
 
@@ -698,14 +715,14 @@ fn verify_bots_composer_surface(
         });
     });
     let wrapped_map = draw_focused_bots(any_win, pane, probe, cx);
-    let wrapped_card = wrapped_map.get(card_key).copied().unwrap_or_default();
+    let wrapped_card = anchored_card(&wrapped_map, card_key);
     let end_caret = caret_bounds_bots(any_win, pane, cx);
     let end_x = verify_caret_clamped(
         tag,
         "wrapped_end",
         end_caret,
-        expected_input_left,
-        expected_input_right,
+        input_left,
+        input_right,
         failures,
     );
 
@@ -714,19 +731,12 @@ fn verify_bots_composer_surface(
     });
     let _ = draw_focused_bots(any_win, pane, probe, cx);
     let home_caret = caret_bounds_bots(any_win, pane, cx);
-    let home_x = verify_caret_clamped(
-        tag,
-        "home",
-        home_caret,
-        expected_input_left,
-        expected_input_right,
-        failures,
-    );
-    if (home_x - expected_input_left).abs() > EPS
+    let home_x = verify_caret_clamped(tag, "home", home_caret, input_left, input_right, failures);
+    if (home_x - input_left).abs() > EPS
         || px_f(home_caret.origin.y) >= px_f(end_caret.origin.y) - 4.0
     {
         failures.push(format!(
-            "{tag}/home: expected x={expected_input_left:.2} and y<{:.2}, got ({home_x:.2}, {:.2})",
+            "{tag}/home: expected x={input_left:.2} and y<{:.2}, got ({home_x:.2}, {:.2})",
             px_f(end_caret.origin.y) - 4.0,
             px_f(home_caret.origin.y)
         ));
@@ -739,14 +749,7 @@ fn verify_bots_composer_surface(
     }
     let _ = draw_focused_bots(any_win, pane, probe, cx);
     let mid_caret = caret_bounds_bots(any_win, pane, cx);
-    let mid_x = verify_caret_clamped(
-        tag,
-        "middle",
-        mid_caret,
-        expected_input_left,
-        expected_input_right,
-        failures,
-    );
+    let mid_x = verify_caret_clamped(tag, "middle", mid_caret, input_left, input_right, failures);
     if mid_x <= home_x + 4.0 {
         failures.push(format!(
             "{tag}/middle: expected caret to advance right from {home_x:.2}, got {mid_x:.2}"
@@ -763,8 +766,8 @@ fn verify_bots_composer_surface(
         tag,
         "key_end",
         final_end_caret,
-        expected_input_left,
-        expected_input_right,
+        input_left,
+        input_right,
         failures,
     );
     if (final_end_x - end_x).abs() > EPS
@@ -778,6 +781,7 @@ fn verify_bots_composer_surface(
     }
 
     check_inside(tag, "final_card", final_card, viewport, failures);
+    measured_input_edges(tag, final_map["bots-composer-input"], final_card, failures);
     if card_key == "bots-room-composer-card" {
         let hint = final_map.get("bots-room-hint").copied().unwrap_or_default();
         let submit = final_map
@@ -830,13 +834,13 @@ fn verify_bots_composer_surface(
         .flatten();
     let text_len = typed_len.as_ref().map(|s| s.len()).unwrap_or(0);
     println!(
-        "COMPOSER_JOURNEY|surface={tag}|card={:.1}x{:.1}@({:.1},{:.1})|input=[{expected_input_left:.1}..{expected_input_right:.1}]|pad_x=0.0|wrapper_inset={:.1}|caret_empty={empty_x:.1}|caret_home={home_x:.1}|caret_mid={mid_x:.1}|caret_right_edge={right_edge_caret_x:.1}|caret_end={final_end_x:.1}|clamped_max={:.1}|chars={text_len}|clipping=0|overlap=0",
+        "COMPOSER_JOURNEY|surface={tag}|card={:.1}x{:.1}@({:.1},{:.1})|input=[{input_left:.1}..{input_right:.1}]|pad_x=0.0|wrapper_inset={:.1}|caret_empty={empty_x:.1}|caret_home={home_x:.1}|caret_mid={mid_x:.1}|caret_right_edge={right_edge_caret_x:.1}|caret_end={final_end_x:.1}|clamped_max={:.1}|chars={text_len}|clipping=0|overlap=0",
         px_f(wrapped_card.size.width),
         px_f(wrapped_card.size.height),
         px_f(wrapped_card.origin.x),
         px_f(wrapped_card.origin.y),
-        space::S3_5U,
-        expected_input_right - space::S0_5U,
+        input_left - px_f(card.left()),
+        input_right - space::S0_5U,
     );
 }
 
@@ -1712,7 +1716,7 @@ fn verify_thread_draft_helpers(
     failures: &mut Vec<String>,
 ) {
     pane.update(cx, |pane, cx| {
-        pane.composer.clear();
+        pane.discard_active_draft();
         pane.set_composer_prefill("   ", cx);
         if pane.has_unsent_draft() {
             failures.push("thread_draft: blank prefill created a draft".to_string());
@@ -1732,8 +1736,8 @@ fn verify_thread_draft_helpers(
                 "thread_draft: merge overwrote or duplicated the draft: {merged:?}"
             ));
         }
-        pane.composer.clear();
-        if pane.has_unsent_draft() {
+        pane.discard_active_draft();
+        if pane.has_unsent_draft() || !pane.inline_composer.serialize_text().is_empty() {
             failures.push("thread_draft: cleared composer still reports a draft".to_string());
         }
         cx.notify();
@@ -1761,22 +1765,9 @@ fn verify_thread_composer_surface(
     });
     let map = draw_focused_thread(any_win, pane, probe, cx);
     let card = anchored_card(&map, "thread-composer-card");
-    let input_bounds = map
-        .get("thread-composer-input")
-        .copied()
-        .unwrap_or_default();
     check_inside(tag, "card", card, viewport, failures);
-    check_inside(tag, "input", input_bounds, card, failures);
-
-    let input_left = px_f(input_bounds.origin.x);
-    let input_right = right_of(input_bounds);
-    let expected_left = px_f(card.origin.x) + 1.0 + space::S4U;
-    let expected_right = right_of(card) - 1.0 - space::S4U;
-    if (input_left - expected_left).abs() > EPS || (input_right - expected_right).abs() > EPS {
-        failures.push(format!(
-            "{tag}: input_bounds [{input_left:.2}..{input_right:.2}] != expected [{expected_left:.2}..{expected_right:.2}]"
-        ));
-    }
+    let (input_left, input_right) =
+        measured_input_edges(tag, map["thread-composer-input"], card, failures);
 
     let empty_caret = caret_bounds_thread(any_win, pane, cx);
     let empty_x = px_f(empty_caret.origin.x);
@@ -1919,7 +1910,7 @@ fn verify_thread_composer_surface(
     }
 
     check_inside(tag, "final_card", final_card, viewport, failures);
-    check_inside(tag, "final_input", final_input, final_card, failures);
+    measured_input_edges(tag, final_input, final_card, failures);
     check_inside(tag, "hints", hints, final_card, failures);
     check_inside(tag, "actions", actions, final_card, failures);
     check_inside(tag, "send", send, final_card, failures);
@@ -1937,7 +1928,7 @@ fn verify_thread_composer_surface(
         px_f(final_card.size.height),
         px_f(final_card.origin.x),
         px_f(final_card.origin.y),
-        space::S4U,
+        input_left - px_f(card.left()),
         input_right - space::S0_5U,
     );
 }
@@ -2562,6 +2553,7 @@ fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
 
 fn verify_issue_3382_compact_and_effective_autonomy_real_server(
     server: RecoveryServerTarget<'_>,
+    room_id: &str,
     any_win: AnyWindowHandle,
     pane: &Entity<ThreadPane>,
     probe: &LayoutProbe,
@@ -2842,7 +2834,9 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
         );
     });
     let still_locked = pane.read_with(cx, |p, _| {
-        p.is_compact_pending() && p.error_message.as_deref() != Some("stale")
+        p.is_compact_pending()
+            && p.active_compaction_error().is_none()
+            && p.error_message.as_deref() != Some("stale")
     });
     if !still_locked {
         failures.push("issue3382: stale completion cleared compact_pending".to_string());
@@ -2877,12 +2871,27 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
             cx,
         );
     });
-    let (unlocked_err, err_msg) = pane.read_with(cx, |p, _| {
-        (!p.is_compact_pending(), p.error_message.clone())
-    });
-    if !unlocked_err || err_msg.as_deref() != Some("compact failed") {
+    let failed_map = draw_focused_thread(any_win, pane, probe, cx);
+    let viewport = Bounds::new(
+        point(px(0.0), px(0.0)),
+        size(px(VIEWPORT_W), px(VIEWPORT_H)),
+    );
+    for id in ["thread-compaction-error", "thread-compaction-retry"] {
+        let bounds = failed_map.get(id).copied().unwrap_or_default();
+        check_inside("issue3382", id, bounds, viewport, failures);
+    }
+    let failed = pane.read(cx);
+    if failed.is_compact_pending()
+        || !failed.can_retry_manual_compact()
+        || failed.active_compaction_error() != Some("compact failed")
+        || failed.error_message.is_some()
+    {
         failures.push(format!(
-            "issue3382: compact error did not unlock/surface unlocked={unlocked_err} err={err_msg:?}"
+            "issue3382: expected one retryable compaction error, pending={} retryable={} status={:?} global={:?}",
+            failed.is_compact_pending(),
+            failed.can_retry_manual_compact(),
+            failed.active_compaction_error(),
+            failed.error_message,
         ));
     }
 
@@ -3106,32 +3115,37 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
                 .to_string(),
         );
     }
-    let mut saw_rooms_loaded = false;
+    let mut rooms_reload = None;
     let open_deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < open_deadline {
-        match ui_rx.try_recv() {
-            Ok(crate::backend::BackendMsg::RoomsLoaded(_)) => {
-                saw_rooms_loaded = true;
+        match ui_rx.try_recv().map(|msg| msg.for_connection(gen_before)) {
+            Ok(Some(crate::backend::BackendMsg::RoomsLoaded(result))) => {
+                rooms_reload = Some(result);
             }
-            Ok(
+            Ok(Some(
                 crate::backend::BackendMsg::ConnectionSnapshotUpdated(_, _)
                 | crate::backend::BackendMsg::StateUpdated(_),
-            ) => {
+            )) => {
                 failures.push(
                     "issue3309: clean Disconnected->Open emitted redundant snapshot".to_string(),
                 );
             }
             Ok(_) => {}
             Err(_) => {
-                if saw_rooms_loaded {
+                if rooms_reload.is_some() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
     }
-    if !saw_rooms_loaded {
-        failures.push("issue3309: clean Disconnected->Open did not reload rooms".to_string());
+    match rooms_reload {
+        Some(Ok(rooms)) if rooms.iter().any(|room| room.room_id == room_id) => {}
+        Some(Ok(_)) => failures.push(format!("issue3309: reloaded rooms missing {room_id}")),
+        Some(Err(error)) => failures.push(format!("issue3309: room reload failed: {error}")),
+        None => {
+            failures.push("issue3309: clean Disconnected->Open did not reload rooms".to_string())
+        }
     }
 
     desk_app.update(cx, |app, cx| {
@@ -3170,13 +3184,14 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
             let p = app.thread_pane.read(cx);
             (
                 !p.is_session_compact_pending(&session_id),
-                p.error_message.clone(),
+                [p.active_compaction_error(), p.error_message.as_deref()]
+                    .contains(&Some("old connection error")),
                 !app.sessions_meta.contains_key(&session_id),
             )
         });
     if !locked_before_reconnect
         || !unlocked_after_reconnect
-        || err_after_reconnect.as_deref() == Some("old connection error")
+        || err_after_reconnect
         || !stale_snapshot_ignored
     {
         failures.push(format!(
@@ -3717,6 +3732,7 @@ pub fn run() {
                     token: &token_for_recovery,
                     repo_root: &root_for_recovery,
                 },
+                &room_id,
                 any_win,
                 &thread_pane,
                 &thread_probe,

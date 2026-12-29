@@ -4,12 +4,13 @@ import {
   type LiveSurfaceTicketResponse,
 } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import {
   formatLiveSurfaceChipText,
   LiveSurfaceChip,
+  LiveSurfaceMirrorHost,
   LiveSurfaceMirrorPanel,
   LiveSurfaceSessionBody,
   LiveSurfaceSessionEntry,
@@ -19,10 +20,16 @@ import { ResizeHandle } from "@/components/shell/resize-handle";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import * as liveSurfaceApi from "@/lib/live-surface-api";
-import { buildLiveSurfaceWsUrl, LiveSurfaceApiError } from "@/lib/live-surface-api";
+import {
+  buildLiveSurfaceWsUrl,
+  LiveSurfaceApiError,
+  liveSurfacesQueryKey,
+} from "@/lib/live-surface-api";
 import { LiveSurfaceConnection, type LiveSurfaceSocketLike } from "@/lib/live-surface-ws";
 import { snapshotKey } from "@/lib/queries";
 import { resolveResponsiveSnapshot, stepResponsiveShellFold } from "@/lib/responsive-tier";
+import { useComposerStore } from "@/stores/composer";
+import { useLayoutStore } from "@/stores/layout";
 import {
   canFitThreePaneWithMirrorCollapsed,
   resolveLiveMirrorPanelLayout,
@@ -2004,5 +2011,729 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
     expect(screen.getByTestId("live-surface-options-menu").className).toContain(
       "env(safe-area-inset-top)+52px",
     );
+  });
+
+  it("recovers server reconnecting frames with ack, keeps pending claim across screen restriction, and clears stale state on revoke or disconnect", async () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: Array<ReturnType<typeof makeMockSocket>> = [];
+      const revoked: string[] = [];
+      let urlCounter = 0;
+      const onTerminalSurface = vi.fn();
+      const ticket: LiveSurfaceTicketResponse = {
+        surfaceId: "surf-revoke",
+        ticket: "lst_revoke",
+        wsPath: "/ws/live-surface",
+        expiresAt: "2026-12-30T10:00:00Z",
+        ttlSecs: 30,
+        ticketScope: "live_surface",
+        canControl: true,
+      };
+      const issueTicket = vi.fn(async () => ticket);
+      const makeConn = () =>
+        new LiveSurfaceConnection({
+          issueTicket,
+          createSocket: () => {
+            const entry = makeMockSocket();
+            sockets.push(entry);
+            return entry.socket;
+          },
+          createObjectUrl: () => `blob:revoke-${++urlCounter}`,
+          revokeObjectUrl: (url) => {
+            revoked.push(url);
+          },
+          onTerminalSurface,
+          wsOrigin: "http://127.0.0.1:4318",
+          reconnectDelayMs: 50,
+          maxReconnectAttempts: 2,
+        });
+
+      const conn1 = makeConn();
+      await conn1.open("surf-revoke");
+      const entry1 = sockets.at(-1);
+      if (!entry1) throw new Error("expected socket");
+      const { socket: sock1, sent: sent1 } = entry1;
+      sock1.triggerOpen();
+      sock1.triggerMessage(
+        JSON.stringify({
+          type: "ready",
+          surfaceId: "surf-revoke",
+          kind: "android",
+          state: "live",
+          generation: 1,
+          controlEpoch: 1,
+          controlOwner: "none",
+          canControl: true,
+          actions: { ...makeSurface().actions, unicodeText: true },
+          maxInFlightFrames: 1,
+        }),
+      );
+      const observedFrameUrls: Array<string | null> = [];
+      const unsub1 = conn1.subscribe(() => {
+        observedFrameUrls.push(conn1.getSnapshot().frameUrl);
+      });
+      sock1.triggerMessage(makeFakeFrameBytes(1, 1));
+      expect(conn1.getSnapshot().frameUrl).toBe("blob:revoke-1");
+      sock1.triggerMessage(makeFakeFrameBytes(1, 2));
+      expect(conn1.getSnapshot().frameUrl).toBe("blob:revoke-1");
+      const sentBeforeReconnect = sent1.length;
+
+      sock1.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "reconnecting",
+          generation: 1,
+          reasonCode: "capture_failed",
+        }),
+      );
+      expect(conn1.getSnapshot().frameUrl).toBeNull();
+      expect(revoked).toContain("blob:revoke-1");
+      expect(observedFrameUrls).toEqual(["blob:revoke-1", null]);
+      expect(sent1.slice(sentBeforeReconnect).map((raw) => JSON.parse(raw))).toEqual([
+        { type: "frame.ack", generation: 1, frameSeq: 1 },
+        { type: "frame.ack", generation: 1, frameSeq: 2 },
+      ]);
+      unsub1();
+
+      sock1.triggerMessage(makeFakeFrameBytes(1, 3));
+      expect(conn1.getSnapshot().frameUrl).toBe("blob:revoke-2");
+      expect(conn1.getSnapshot().frameHeader?.frameSeq).toBe(3);
+
+      sock1.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "live",
+          generation: 1,
+        }),
+      );
+      expect(conn1.getSnapshot().state).toBe("live");
+      expect(conn1.getSnapshot().frameUrl).toBe("blob:revoke-2");
+      expect(conn1.ackFrame(1, 3)).toBe(true);
+      expect(JSON.parse(sent1.at(-1) ?? "{}")).toEqual({
+        type: "frame.ack",
+        generation: 1,
+        frameSeq: 3,
+      });
+
+      expect(conn1.claimControl()).toBe(true);
+      sock1.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "paused",
+          generation: 1,
+          reasonCode: "sensitive_screen_redacted",
+        }),
+      );
+      expect(conn1.getSnapshot().frameUrl).toBeNull();
+      sock1.triggerMessage(
+        JSON.stringify({
+          type: "control.changed",
+          surfaceId: "surf-revoke",
+          controlEpoch: 2,
+          controlOwner: "user",
+          canControl: true,
+        }),
+      );
+      expect(conn1.getSnapshot().holdsLocalControlLease).toBe(true);
+      sock1.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "live",
+          generation: 1,
+        }),
+      );
+      sock1.triggerMessage(makeFakeFrameBytes(1, 3));
+      const txt1 = conn1.sendText("이전 입력", false);
+      sock1.triggerMessage(
+        JSON.stringify({ type: "input.ack", inputId: txt1, controlEpoch: 2, accepted: true }),
+      );
+      expect(conn1.getSnapshot().frameUrl).toBe("blob:revoke-3");
+      expect(conn1.getSnapshot().lastTextAck).toEqual({
+        inputId: txt1,
+        accepted: true,
+        message: null,
+      });
+
+      sock1.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "paused",
+          generation: 1,
+          reasonCode: "permission_revoked",
+        }),
+      );
+      expect(conn1.getSnapshot().state).toBe("ended");
+      expect(conn1.getSnapshot().connected).toBe(false);
+      expect(conn1.getSnapshot().canControl).toBe(false);
+      expect(conn1.getSnapshot().controlOwner).toBe("none");
+      expect(conn1.getSnapshot().holdsLocalControlLease).toBe(false);
+      expect(conn1.getSnapshot().frameUrl).toBeNull();
+      expect(conn1.getSnapshot().lastTextAck).toBeNull();
+      expect(revoked).toContain("blob:revoke-3");
+      sock1.triggerMessage(makeFakeFrameBytes(1, 4));
+      expect(conn1.getSnapshot().frameUrl).toBeNull();
+      expect(onTerminalSurface).toHaveBeenCalledWith("surf-revoke", 403);
+
+      const conn2 = makeConn();
+      await conn2.open("surf-revoke");
+      const entry2 = sockets.at(-1);
+      if (!entry2) throw new Error("expected socket");
+      const { socket: sock2 } = entry2;
+      sock2.triggerOpen();
+      sock2.triggerMessage(
+        JSON.stringify({
+          type: "ready",
+          surfaceId: "surf-revoke",
+          kind: "android",
+          state: "live",
+          generation: 1,
+          controlEpoch: 3,
+          controlOwner: "none",
+          canControl: true,
+          actions: { ...makeSurface().actions, unicodeText: true },
+          maxInFlightFrames: 1,
+        }),
+      );
+      conn2.claimControl();
+      sock2.triggerMessage(
+        JSON.stringify({
+          type: "control.changed",
+          surfaceId: "surf-revoke",
+          controlEpoch: 4,
+          controlOwner: "user",
+          canControl: true,
+        }),
+      );
+      sock2.triggerMessage(makeFakeFrameBytes(1, 1));
+      const txt2 = conn2.sendText("재연결 전 입력", false);
+      sock2.triggerMessage(
+        JSON.stringify({ type: "input.ack", inputId: txt2, controlEpoch: 4, accepted: true }),
+      );
+      sock2.onerror?.(new Event("error"));
+      expect(conn2.getSnapshot().frameUrl).toBeNull();
+      expect(conn2.getSnapshot().lastTextAck).toBeNull();
+      sock2.triggerClose();
+      issueTicket.mockRejectedValueOnce(new LiveSurfaceApiError(403, "forbidden", "Denied"));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(conn2.getSnapshot().state).toBe("ended");
+      expect(conn2.getSnapshot().canControl).toBe(false);
+      expect(conn2.getSnapshot().controlOwner).toBe("none");
+      expect(conn2.getSnapshot().holdsLocalControlLease).toBe(false);
+      expect(conn2.getSnapshot().lastTextAck).toBeNull();
+
+      const conn3 = makeConn();
+      await conn3.open("surf-revoke");
+      const entry3 = sockets.at(-1);
+      if (!entry3) throw new Error("expected socket");
+      const { socket: sock3, sent: sent3 } = entry3;
+      sock3.triggerOpen();
+      sock3.triggerMessage(
+        JSON.stringify({
+          type: "ready",
+          surfaceId: "surf-revoke",
+          kind: "android",
+          state: "live",
+          generation: 1,
+          controlEpoch: 5,
+          controlOwner: "none",
+          canControl: true,
+          actions: { ...makeSurface().actions, unicodeText: true },
+          maxInFlightFrames: 1,
+        }),
+      );
+      conn3.claimControl();
+      sock3.triggerMessage(
+        JSON.stringify({
+          type: "control.changed",
+          surfaceId: "surf-revoke",
+          controlEpoch: 6,
+          controlOwner: "user",
+          canControl: true,
+        }),
+      );
+      const txt3 = conn3.sendText("권한 상실 전", false);
+      sock3.triggerMessage(
+        JSON.stringify({ type: "input.ack", inputId: txt3, controlEpoch: 6, accepted: true }),
+      );
+      sock3.triggerMessage(
+        JSON.stringify({
+          type: "control.changed",
+          surfaceId: "surf-revoke",
+          controlEpoch: 7,
+          controlOwner: "none",
+          canControl: false,
+        }),
+      );
+      expect(conn3.getSnapshot().lastTextAck).toBeNull();
+      sock3.triggerMessage(makeFakeFrameBytes(1, 7));
+      sock3.triggerMessage(makeFakeFrameBytes(1, 8));
+      const sentBeforeError = sent3.length;
+      sock3.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "error",
+          generation: 1,
+          reasonCode: "capture_failed",
+        }),
+      );
+      expect(sent3.slice(sentBeforeError).map((raw) => JSON.parse(raw))).toEqual([
+        { type: "frame.ack", generation: 1, frameSeq: 7 },
+        { type: "frame.ack", generation: 1, frameSeq: 8 },
+      ]);
+      expect(conn3.getSnapshot().frameUrl).toBeNull();
+      expect(conn3.getSnapshot().lastTextAck).toBeNull();
+      expect(conn3.getSnapshot().holdsLocalControlLease).toBe(false);
+      expect(conn3.getSnapshot().canControl).toBe(false);
+      expect(conn3.getSnapshot().controlOwner).toBe("none");
+
+      const conn4 = makeConn();
+      await conn4.open("surf-revoke");
+      const entry4 = sockets.at(-1);
+      if (!entry4) throw new Error("expected socket");
+      const { socket: sock4 } = entry4;
+      sock4.triggerOpen();
+      sock4.triggerMessage(
+        JSON.stringify({
+          type: "ready",
+          surfaceId: "surf-revoke",
+          kind: "android",
+          state: "live",
+          generation: 1,
+          controlEpoch: 1,
+          controlOwner: "none",
+          canControl: true,
+          actions: { ...makeSurface().actions, unicodeText: true },
+          maxInFlightFrames: 1,
+        }),
+      );
+      conn4.claimControl();
+      sock4.triggerMessage(
+        JSON.stringify({
+          type: "control.changed",
+          surfaceId: "surf-revoke",
+          controlEpoch: 2,
+          controlOwner: "user",
+          canControl: true,
+        }),
+      );
+      const lockedTxt = conn4.sendText("잠금 충돌", false);
+      expect(lockedTxt).toBeTruthy();
+      sock4.triggerMessage(
+        JSON.stringify({
+          type: "error",
+          code: "device_locked",
+          inputId: lockedTxt,
+          message: "locked",
+        }),
+      );
+      expect(conn4.getSnapshot().lastTextAck).toBeNull();
+
+      sock4.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "live",
+          generation: 1,
+        }),
+      );
+      const forbiddenTxt = conn4.sendText("권한 충돌", false);
+      expect(forbiddenTxt).toBeTruthy();
+      sock4.triggerMessage(
+        JSON.stringify({
+          type: "error",
+          code: "forbidden",
+          inputId: forbiddenTxt,
+          message: "denied",
+        }),
+      );
+      expect(conn4.getSnapshot().lastTextAck).toBeNull();
+      expect(sock4.readyState).toBe(3);
+
+      sock3.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "ended",
+          generation: 1,
+        }),
+      );
+      expect(sock3.readyState).toBe(3);
+      sock3.triggerMessage(makeFakeFrameBytes(1, 9));
+      sock3.triggerMessage(
+        JSON.stringify({
+          type: "control.changed",
+          surfaceId: "surf-revoke",
+          controlEpoch: 8,
+          controlOwner: "user",
+          canControl: true,
+        }),
+      );
+      sock3.triggerMessage(
+        JSON.stringify({
+          type: "state",
+          surfaceId: "surf-revoke",
+          state: "live",
+          generation: 1,
+        }),
+      );
+      expect(conn3.getSnapshot().state).toBe("ended");
+      expect(conn3.getSnapshot().frameUrl).toBeNull();
+      expect(conn3.getSnapshot().canControl).toBe(false);
+      expect(conn3.getSnapshot().controlOwner).toBe("none");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears controlled mirror input on accepted ack, disconnect resize, and permission revocation while mirror X preserves drafts, tabs, and other sessions", async () => {
+    const surface = makeSurface({
+      surfaceId: "surf-host-1",
+      sessionId: "sess-a",
+      controlOwner: "none",
+      actions: {
+        tap: true,
+        swipe: true,
+        unicodeText: true,
+        home: true,
+        back: true,
+        enter: true,
+      },
+    });
+    const otherSurface = makeSurface({
+      surfaceId: "surf-host-2",
+      sessionId: "sess-b",
+      displayName: "Other Pixel",
+    });
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const capabilities = {
+      schema: 1 as const,
+      items: {
+        "live.surface": { state: "available" as const },
+        "live.android": { state: "available" as const },
+        "live.remote_control": { state: "available" as const },
+      },
+    };
+    const client = {
+      ...baseClient,
+      getSnapshot: async () => ({
+        ...baseSnap,
+        capabilities,
+      }),
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(snapshotKey, {
+      ...baseSnap,
+      capabilities,
+    });
+    queryClient.setQueryData(liveSurfacesQueryKey("sess-a"), {
+      surfaces: [surface],
+      mobileSingleSurfaceEnforced: true,
+    });
+    queryClient.setQueryData(liveSurfacesQueryKey("sess-b"), {
+      surfaces: [otherSurface],
+      mobileSingleSurfaceEnforced: true,
+    });
+
+    const deleteSpy = vi.spyOn(liveSurfaceApi, "deleteLiveSurface");
+    const listSpy = vi.spyOn(liveSurfaceApi, "listLiveSurfaces").mockImplementation(async (sid) => {
+      if (sid === "sess-b") {
+        return { surfaces: [otherSurface], mobileSingleSurfaceEnforced: true };
+      }
+      return { surfaces: [surface], mobileSingleSurfaceEnforced: true };
+    });
+
+    useComposerStore.getState().setText("sess-a", "현재 대화 초안");
+    useComposerStore.getState().setText("sess-b", "다른 대화 초안");
+    useLayoutStore.setState({ rightOpen: true, rightTab: "files" });
+
+    const { socket, sent } = makeMockSocket();
+    const revoked: string[] = [];
+    const conn = useLiveSurfaceStore.getState().openSurface("sess-a", surface.surfaceId, {
+      viewerMode: "expanded",
+      createConnection: () =>
+        new LiveSurfaceConnection({
+          issueTicket: vi.fn(async () => ({
+            surfaceId: surface.surfaceId,
+            ticket: "lst_host",
+            wsPath: "/ws/live-surface",
+            expiresAt: "2026-12-30T10:00:00Z",
+            ttlSecs: 30,
+            ticketScope: "live_surface" as const,
+            canControl: true,
+          })),
+          createSocket: () => socket,
+          createObjectUrl: () => "blob:host-frame-1",
+          revokeObjectUrl: (url) => {
+            revoked.push(url);
+          },
+          wsOrigin: "http://127.0.0.1:4318",
+        }),
+    });
+
+    const renderHost = (mode: "docked" | "fullscreen") => (
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <LiveSurfaceMirrorHost sessionId="sess-a" mode={mode} />
+        </ClientProvider>
+      </QueryClientProvider>
+    );
+
+    const view = render(renderHost("docked"));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      socket.triggerOpen();
+      socket.triggerMessage(
+        JSON.stringify({
+          type: "ready",
+          surfaceId: surface.surfaceId,
+          kind: "android",
+          state: "live",
+          generation: 1,
+          controlEpoch: 1,
+          controlOwner: "none",
+          canControl: true,
+          actions: surface.actions,
+          maxInFlightFrames: 1,
+        }),
+      );
+      conn.claimControl();
+      socket.triggerMessage(
+        JSON.stringify({
+          type: "control.changed",
+          surfaceId: surface.surfaceId,
+          controlEpoch: 2,
+          controlOwner: "user",
+          canControl: true,
+        }),
+      );
+      socket.triggerMessage(makeFakeFrameBytes(1, 1));
+    });
+    expect(screen.getByAltText("Pixel 10 live frame")).toBeTruthy();
+
+    try {
+      fireEvent.click(screen.getByTestId("live-surface-text-toggle"));
+      const input1 = screen.getByTestId("live-surface-text-input") as HTMLInputElement;
+      fireEvent.change(input1, { target: { value: "hello" } });
+      fireEvent.submit(screen.getByTestId("live-surface-text-bar"));
+      const firstTextMsg = JSON.parse(sent.at(-1) ?? "{}");
+      fireEvent.change(input1, { target: { value: "hello world" } });
+      act(() => {
+        socket.triggerMessage(
+          JSON.stringify({
+            type: "input.ack",
+            inputId: firstTextMsg.inputId,
+            controlEpoch: 2,
+            accepted: true,
+          }),
+        );
+      });
+      expect((screen.getByTestId("live-surface-text-input") as HTMLInputElement).value).toBe(
+        "hello world",
+      );
+
+      fireEvent.submit(screen.getByTestId("live-surface-text-bar"));
+      const secondTextMsg = JSON.parse(sent.at(-1) ?? "{}");
+      expect(secondTextMsg.inputId).not.toBe(firstTextMsg.inputId);
+      fireEvent.compositionStart(screen.getByTestId("live-surface-text-input"));
+      act(() => {
+        socket.triggerMessage(
+          JSON.stringify({
+            type: "input.ack",
+            inputId: secondTextMsg.inputId,
+            controlEpoch: 2,
+            accepted: true,
+          }),
+        );
+      });
+      expect((screen.getByTestId("live-surface-text-input") as HTMLInputElement).value).toBe(
+        "hello world",
+      );
+      fireEvent.compositionEnd(screen.getByTestId("live-surface-text-input"));
+
+      fireEvent.change(screen.getByTestId("live-surface-text-input"), {
+        target: { value: "성공할 입력" },
+      });
+      fireEvent.submit(screen.getByTestId("live-surface-text-bar"));
+      const sentTextMsg = JSON.parse(sent.at(-1) ?? "{}");
+      expect(sentTextMsg.inputId).not.toBe(secondTextMsg.inputId);
+      act(() => {
+        socket.triggerMessage(
+          JSON.stringify({
+            type: "input.ack",
+            inputId: sentTextMsg.inputId,
+            controlEpoch: 2,
+            accepted: true,
+          }),
+        );
+      });
+      expect((screen.getByTestId("live-surface-text-input") as HTMLInputElement).value).toBe("");
+
+      fireEvent.change(screen.getByTestId("live-surface-text-input"), {
+        target: { value: "끊김 전 입력" },
+      });
+      act(() => {
+        socket.triggerMessage(
+          JSON.stringify({
+            type: "state",
+            surfaceId: surface.surfaceId,
+            state: "reconnecting",
+            generation: 1,
+          }),
+        );
+      });
+      view.rerender(renderHost("fullscreen"));
+      act(() => {
+        socket.triggerMessage(
+          JSON.stringify({
+            type: "state",
+            surfaceId: surface.surfaceId,
+            state: "live",
+            generation: 1,
+          }),
+        );
+      });
+      expect(screen.queryByTestId("live-surface-text-bar")).toBeNull();
+      fireEvent.click(screen.getByTestId("live-surface-text-toggle"));
+      expect((screen.getByTestId("live-surface-text-input") as HTMLInputElement).value).toBe("");
+
+      fireEvent.change(screen.getByTestId("live-surface-text-input"), {
+        target: { value: "권한 철회 전 입력" },
+      });
+      act(() => {
+        socket.triggerMessage(
+          JSON.stringify({
+            type: "control.changed",
+            surfaceId: surface.surfaceId,
+            controlEpoch: 3,
+            controlOwner: "none",
+            canControl: false,
+          }),
+        );
+        socket.triggerMessage(
+          JSON.stringify({
+            type: "state",
+            surfaceId: surface.surfaceId,
+            state: "reconnecting",
+            generation: 1,
+          }),
+        );
+      });
+      expect(screen.queryByTestId("live-surface-text-bar")).toBeNull();
+      fireEvent.click(screen.getByTestId("live-surface-more"));
+      expect(screen.queryByTestId("live-surface-power-off")).toBeNull();
+      fireEvent.keyDown(screen.getByTestId("live-surface-panel"), { key: "Escape" });
+      act(() => {
+        socket.triggerMessage(
+          JSON.stringify({
+            type: "state",
+            surfaceId: surface.surfaceId,
+            state: "live",
+            generation: 1,
+          }),
+        );
+        socket.triggerMessage(
+          JSON.stringify({
+            type: "control.changed",
+            surfaceId: surface.surfaceId,
+            controlEpoch: 4,
+            controlOwner: "none",
+            canControl: true,
+          }),
+        );
+      });
+      expect(screen.queryByTestId("live-surface-text-bar")).toBeNull();
+      fireEvent.click(screen.getByTestId("live-surface-text-toggle"));
+      expect((screen.getByTestId("live-surface-text-input") as HTMLInputElement).value).toBe("");
+
+      act(() => {
+        conn.claimControl();
+        socket.triggerMessage(
+          JSON.stringify({
+            type: "control.changed",
+            surfaceId: surface.surfaceId,
+            controlEpoch: 5,
+            controlOwner: "user",
+            canControl: true,
+          }),
+        );
+        socket.triggerMessage(makeFakeFrameBytes(1, 2));
+      });
+
+      fireEvent.click(screen.getByTestId("live-surface-close"));
+      expect(useLiveSurfaceStore.getState().open).toBe(false);
+      expect(conn.isDisposed()).toBe(true);
+      expect(socket.readyState).toBe(3);
+      expect(sent.map((raw) => JSON.parse(raw).type).slice(-2)).toEqual([
+        "control.release",
+        "close",
+      ]);
+      expect(revoked).toContain("blob:host-frame-1");
+      expect(deleteSpy).not.toHaveBeenCalled();
+      expect(useComposerStore.getState().drafts["sess-a"]?.text).toBe("현재 대화 초안");
+      expect(useComposerStore.getState().drafts["sess-b"]?.text).toBe("다른 대화 초안");
+      expect(useLayoutStore.getState().rightOpen).toBe(true);
+      expect(useLayoutStore.getState().rightTab).toBe("files");
+      expect(queryClient.getQueryData(liveSurfacesQueryKey("sess-b"))).toEqual({
+        surfaces: [otherSurface],
+        mobileSingleSurfaceEnforced: true,
+      });
+
+      render(
+        <LiveSurfaceMirrorPanel
+          mode="docked"
+          surfaces={[surface]}
+          activeSurface={{ ...surface, canControl: true }}
+          snapshot={{
+            surfaceId: surface.surfaceId,
+            kind: "android",
+            state: "reconnecting",
+            generation: 1,
+            controlEpoch: 5,
+            controlOwner: "none",
+            controlOwnerLabel: null,
+            canControl: false,
+            holdsLocalControlLease: false,
+            actions: surface.actions,
+            geometry: surface.geometry ?? null,
+            frameUrl: null,
+            frameHeader: null,
+            lastFrameAt: null,
+            reasonCode: "permission_revoked",
+            message: null,
+            lastErrorCode: null,
+            lastErrorMessage: null,
+            lastTextAck: null,
+            connected: false,
+          }}
+          readOnly={false}
+          onClose={() => {}}
+          onSelectSurface={() => {}}
+          onClaimControl={() => {}}
+          onReleaseControl={() => {}}
+          onTap={() => {}}
+          onSwipe={() => {}}
+          onScroll={() => {}}
+          onKey={() => {}}
+          onSendText={() => null}
+          onReconnect={() => {}}
+          onPowerOff={() => {}}
+        />,
+      );
+      fireEvent.click(screen.getByTestId("live-surface-more"));
+      expect(screen.queryByTestId("live-surface-power-off")).toBeNull();
+    } finally {
+      deleteSpy.mockRestore();
+      listSpy.mockRestore();
+      useLiveSurfaceStore.getState().closeMirror();
+      useComposerStore.getState().setText("sess-a", "");
+      useComposerStore.getState().setText("sess-b", "");
+    }
   });
 });

@@ -5095,6 +5095,17 @@ impl ThreadPane {
         cx.notify();
     }
 
+    #[cfg(feature = "test-support")]
+    pub(crate) fn active_compaction_error(&self) -> Option<&str> {
+        let status = self
+            .compact_status_sessions
+            .get(self.session_id.as_deref()?)?;
+        match &status.phase {
+            CompactionPhase::Failed(error) => Some(error),
+            _ => None,
+        }
+    }
+
     fn render_compaction_status_bar(
         &self,
         palette: &'static ThemePalette,
@@ -5248,6 +5259,21 @@ impl ThreadPane {
                     .text_size(px(type_scale::XS2))
                     .line_height(px(type_scale::LH_XS2))
                     .text_color(rgb(palette.fg2))
+                    .when_some(
+                        self.layout_probe.as_ref().filter(|_| is_retryable),
+                        |el, probe| {
+                            el.on_children_prepainted(
+                                crate::project_home_starters::record_children(
+                                    probe,
+                                    &[
+                                        "thread-compaction-icon",
+                                        "thread-compaction-label",
+                                        "thread-compaction-retry",
+                                    ],
+                                ),
+                            )
+                        },
+                    )
                     .child(icon_svg(
                         icon_name,
                         component_size::ICON_SM,
@@ -5265,6 +5291,14 @@ impl ThreadPane {
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_XS2))
                         .text_color(rgb(palette.fg3))
+                        .when_some(self.layout_probe.as_ref(), |el, probe| {
+                            el.on_children_prepainted(
+                                crate::project_home_starters::record_children(
+                                    probe,
+                                    &["thread-compaction-error"],
+                                ),
+                            )
+                        })
                         .child(err.to_string()),
                 );
             }

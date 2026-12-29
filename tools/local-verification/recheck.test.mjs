@@ -551,10 +551,14 @@ const plan=JSON.parse(PLAN)
 appendFileSync(USED,JSON.stringify({role,scoped,port})+'\n')
 if (role!=='tools') print({...JSON.parse(args.at(-1).split('\n').find(line=>line.startsWith('{"head_sha"'))),verdict:'approve'})
 else if (args.includes('--plan')) print(plan)
-else if (FAIL) process.exit(1)
 else {
+  if (args[0]!=='verify-change' || args[1]!=='--round' || !/^[1-9]\d*$/.test(args[2]??'') || args[3]!=='--managed' || args.length!==9) {
+    process.stderr.write('verify-change: invalid_arguments\n')
+    process.exit(1)
+  }
+  if (FAIL) process.exit(1)
   const {head_sha:head,base_sha}=plan
-  const [project,run]=args.slice(4,6)
+  const [project,run]=args.slice(5,7)
   const report='d'.repeat(64)
   const name=createHash('sha256').update([project,run,head].join('\0')).digest('hex')
   writeFileSync(folder+'/'+name+'.json',JSON.stringify({target:{project,run,head},regressions:2,report}))
