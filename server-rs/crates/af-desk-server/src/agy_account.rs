@@ -840,7 +840,32 @@ pub fn is_agy_dir_initialized(dir: &Path, kind: AgyDir) -> bool {
                     });
         }
         AgyDir::IsolatedProfileDir => {
-            return std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_dir());
+            let Some(profiles) = dir.parent() else {
+                return false;
+            };
+            let Some(name) = dir.file_name() else {
+                return false;
+            };
+            let has_exact_profile_parent = !dir
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+                && matches!(
+                    profiles.components().next_back(),
+                    Some(std::path::Component::Normal(parent))
+                        if parent == std::ffi::OsStr::new("profiles")
+                )
+                && profiles
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .ends_with(b"profiles")
+                && profiles.join(name).as_os_str().as_encoded_bytes()
+                    == dir.as_os_str().as_encoded_bytes();
+            if !has_exact_profile_parent {
+                return false;
+            }
+            return [profiles, dir].into_iter().all(|path| {
+                std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+            });
         }
         AgyDir::IsolatedProfile | AgyDir::IsolatedCli => {}
     }

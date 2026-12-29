@@ -2848,6 +2848,18 @@ done\n"
             assert_eq!(cache.current_generation(&normalized_id), 1);
             assert_eq!(cache.current_generation(host_key), before_norm + 1);
         }
+        for invalid_dir in [
+            root.clone(),
+            data_dir.join("profiles/sub/../agy-iso-1"),
+            data_dir.join("profiles/./agy-iso-1"),
+            std::path::PathBuf::from(format!("{}/", profile.display())),
+            std::path::PathBuf::from(format!("{}/.", profile.display())),
+        ] {
+            assert!(!crate::agy_account::is_agy_dir_initialized(
+                &invalid_dir,
+                crate::agy_account::AgyDir::IsolatedProfileDir,
+            ));
+        }
 
         let file_profile = data_dir.join("profiles/agy-file");
         fs::write(&file_profile, "").unwrap();
