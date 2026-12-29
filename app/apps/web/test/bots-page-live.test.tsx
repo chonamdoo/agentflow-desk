@@ -911,7 +911,9 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       vi.useRealTimers();
     }
 
-    fireEvent.click(within(screen.getByTestId("bots-status-bar")).getByLabelText("운영 상태 더보기"));
+    fireEvent.click(
+      within(screen.getByTestId("bots-status-bar")).getByLabelText("운영 상태 더보기"),
+    );
     fireEvent.click(await screen.findByTestId("estop-toggle-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 봇 멈춤 활성");
@@ -2097,14 +2099,12 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
   });
 
-  it("guards double-click resume and disables resume/create actions when viewOnly is active", async () => {
-    const patchGate = Promise.withResolvers<Response>();
+  it("shows paused bot rows as status-only navigation and disables create actions when viewOnly is active", async () => {
     const patchCalls: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
       const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
       if (init?.method === "PATCH" && path.startsWith("/api/bots/")) {
         patchCalls.push(path);
-        return patchGate.promise;
       }
       return Promise.resolve(jsonResponse({}));
     });
@@ -2133,33 +2133,15 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
 
     try {
       renderWithClient(<BotsPage initialBots={[pausedBot]} />);
-      const resumeBtn = screen.getByTestId("bots-attention-resume-paused-1");
-      fireEvent.click(resumeBtn);
-      fireEvent.click(resumeBtn);
-      expect(patchCalls).toEqual(["/api/bots/paused-1"]);
-      patchGate.resolve(
-        jsonResponse({
-          bot: {
-            botId: "paused-1",
-            slug: "paused-1",
-            displayName: "멈춘 봇",
-            kind: "specialist",
-            role: "일상을 정리해요",
-            soulSha256: HEX_A,
-            autonomyLevel: 0,
-            execTier: 1,
-            policyEpoch: 1,
-            state: "active",
-          },
-        }),
-      );
+      const pausedRow = screen.getByTestId("bots-attention-paused-paused-1");
+      expect(pausedRow.textContent).toContain("일시정지");
+      expect(screen.queryByTestId("bots-attention-resume-paused-1")).toBeNull();
+      expect(patchCalls).toEqual([]);
 
       cleanup();
       useConnectionStore.setState({ viewOnly: true });
       renderWithClient(<BotsPage initialBots={[pausedBot]} />);
-      expect(
-        (screen.getByTestId("bots-attention-resume-paused-1") as HTMLButtonElement).disabled,
-      ).toBe(true);
+      expect(screen.queryByTestId("bots-attention-resume-paused-1")).toBeNull();
       expect((screen.getByTestId("open-create-bot-btn") as HTMLButtonElement).disabled).toBe(true);
       expect((screen.getByTestId("open-create-room-btn") as HTMLButtonElement).disabled).toBe(true);
     } finally {

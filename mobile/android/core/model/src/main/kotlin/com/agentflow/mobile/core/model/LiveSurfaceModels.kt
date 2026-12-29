@@ -129,12 +129,20 @@ data class LiveSurfaceSummary(
     val reasonCode: String? = null,
     val message: String? = null,
 ) {
+    val shutdownTargetId: String?
+        get() = when (kind) {
+            LiveSurfaceKind.ANDROID -> displayName.takeIf { it.startsWith("emulator-") }
+            LiveSurfaceKind.IOS -> displayName.takeIf { IOS_UDID_REGEX.matches(it) }
+            LiveSurfaceKind.CHROME, LiveSurfaceKind.UNKNOWN -> null
+        }
+
     fun canSendControlInput(
         isReadOnly: Boolean,
         isConnected: Boolean,
         holdsLocalControlLease: Boolean,
     ): Boolean =
         !isReadOnly &&
+            state == LiveSurfaceState.LIVE &&
             canControl &&
             controlOwner == LiveSurfaceControlOwner.USER &&
             holdsLocalControlLease &&
@@ -233,13 +241,19 @@ fun decodeLiveSurfaceFrame(bytes: ByteArray): LiveSurfaceFrame? {
     )
 }
 
+fun formatLiveSurfaceDisplayName(raw: String?, fallback: String = "실행 화면"): String {
+    val clean = raw?.trim().orEmpty()
+    val stripped = if (clean.startsWith("avd:")) clean.removePrefix("avd:").trim() else clean
+    return stripped.ifEmpty { fallback }
+}
+
 fun formatLiveSurfaceChipLabel(
     surfaces: List<LiveSurfaceSummary>,
     activeSurface: LiveSurfaceSummary?,
     reconnecting: Boolean,
     disconnected: Boolean,
 ): String {
-    val label = activeSurface?.displayName ?: surfaces.firstOrNull()?.displayName ?: "실행 화면"
+    val label = formatLiveSurfaceDisplayName(activeSurface?.displayName ?: surfaces.firstOrNull()?.displayName)
     return when {
         reconnecting -> "다시 연결하는 중 · $label"
         disconnected -> "실행 화면 끊김 · $label"
@@ -247,6 +261,8 @@ fun formatLiveSurfaceChipLabel(
         else -> "실행 화면 열림 · $label"
     }
 }
+
+private val IOS_UDID_REGEX = Regex("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
 
 fun formatLiveSurfaceTime(raw: String?): String? {
     val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null

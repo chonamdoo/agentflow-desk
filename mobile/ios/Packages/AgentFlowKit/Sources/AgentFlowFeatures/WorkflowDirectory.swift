@@ -110,7 +110,10 @@ struct WorkflowDirectory: View {
         Divider()
         DirectoryLink(title: "연결 · 채널", detail: "외부 수신과 허용 범위", button: "연결 관리", action: channels)
         Divider()
-        DirectoryLink(title: "예약 작업", detail: "봇별 일정과 자동화", button: "자동화 관리") { router.push(.schedules) }
+        DirectoryLink(title: "예약 작업", detail: "봇별 일정과 자동화", button: "자동화 관리") {
+            router.pendingScheduleRoutineId = nil
+            router.push(.schedules)
+        }
             .sheet(item: $page, onDismiss: {
                 if openChannels { openChannels = false; channels() }
                 if let action = pending {

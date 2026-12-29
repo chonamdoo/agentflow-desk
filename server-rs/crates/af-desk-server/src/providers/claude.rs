@@ -1195,6 +1195,10 @@ pub const CLAUDE_INSTALL_METHODS: &[super::CliInstallMethodSpec] = &[
 ];
 
 impl ProviderAdapter for ClaudeAdapter {
+    const RUNTIME_SAFE_ARGS: &'static [super::runtime_settings::AllowedArgRule] = &[
+        super::runtime_settings::AllowedArgRule::Bool("--verbose"),
+        super::runtime_settings::AllowedArgRule::Bool("--debug"),
+    ];
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::StdioConfig;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =

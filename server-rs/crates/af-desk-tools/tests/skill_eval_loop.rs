@@ -846,7 +846,7 @@ fn real_bundled_skills_app_qa_and_deep_research_offline_layer0() {
             "deep-research",
         ),
         (
-            root.join("skills/desk/control-desk/1.0.5/SKILL.md"),
+            root.join("skills/desk/control-desk/1.0.6/SKILL.md"),
             fixtures_dir().join("control-desk.benchmark.json"),
             "control-desk",
         ),

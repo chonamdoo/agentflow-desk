@@ -113,6 +113,11 @@ interface LayoutState {
     prev: ResponsiveSnapshot,
     next: ResponsiveSnapshot,
     canRestore?: boolean,
+    options?: {
+      readonly preserveInlineRight?: boolean;
+      readonly preserveChanged?: boolean;
+      readonly preserveSideChatSheet?: boolean;
+    },
   ) => boolean;
   autoOpenRightForSession: (sessionId: string) => void;
   openRightTab: (tab: RightTab) => void;
@@ -183,7 +188,7 @@ export const useLayoutStore = create<LayoutState>()(
             },
           };
         }),
-      applyResponsiveFold: (prev, next, canRestore = true) => {
+      applyResponsiveFold: (prev, next, canRestore = true, options) => {
         let shouldCloseNav = false;
         set((s) => {
           const folded = stepResponsiveShellFold(
@@ -196,7 +201,12 @@ export const useLayoutStore = create<LayoutState>()(
               savedRightPanel: s.savedRightPanel,
               navOpen: true,
             },
-            { canRestoreRightPanel: canRestore },
+            {
+              canRestoreRightPanel: canRestore,
+              preserveInlineRight: options?.preserveInlineRight,
+              preserveChanged: options?.preserveChanged,
+              preserveSideChatSheet: options?.preserveSideChatSheet,
+            },
           );
           shouldCloseNav = !folded.navOpen;
           if (
@@ -216,11 +226,7 @@ export const useLayoutStore = create<LayoutState>()(
         });
         return shouldCloseNav;
       },
-      autoOpenRightForSession: (sessionId) =>
-        set((s) => {
-          if (s.dismissedRightForSession[sessionId] || s.rightOpen) return s;
-          return { rightOpen: true };
-        }),
+      autoOpenRightForSession: (_sessionId) => set((s) => s),
       openRightTab: (tab) =>
         set({ rightTab: tab, rightOpen: true, rightSheetOpen: true, savedRightPanel: null }),
       openFileInPanel: (sessionId, path) =>

@@ -1554,6 +1554,131 @@ impl DeskDb {
         self.update_provider_account_inner(id, patch, owner_data_dir, None)
     }
 
+    pub fn update_provider_account_profile_dirs_atomic(
+        &self,
+        updates: &[(String, String)],
+    ) -> Result<Vec<(String, String, i64)>, DbError> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = now_iso();
+        let data_dir = self.data_dir().map(Path::to_path_buf);
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut rows: Vec<(String, String, String, Option<String>)> = Vec::new();
+                {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, provider_kind, profile_isolation, profile_dir
+                         FROM provider_accounts
+                         WHERE archived_at IS NULL",
+                    )?;
+                    let iter = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ))
+                    })?;
+                    for row in iter {
+                        rows.push(row?);
+                    }
+                }
+                let mut next_by_id: std::collections::HashMap<String, String> =
+                    std::collections::HashMap::new();
+                for (aid, raw_dir) in updates {
+                    let Some((_, _, isolation, _)) = rows.iter().find(|(id, _, _, _)| id == aid)
+                    else {
+                        return Err(DbError::NotFound {
+                            code: "not_found",
+                            message: format!("Provider account '{aid}' not found."),
+                        });
+                    };
+                    if isolation != "isolated_dir" {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_profile_dir",
+                            message: "profileDir can only be updated on isolated_dir accounts."
+                                .to_string(),
+                        });
+                    }
+                    let trimmed = raw_dir.trim();
+                    let next_dir = if trimmed.is_empty() {
+                        format!("profiles/{aid}")
+                    } else {
+                        trimmed.to_string()
+                    };
+                    next_by_id.insert(aid.clone(), next_dir);
+                }
+                let effective: Vec<(String, Vec<String>)> = rows
+                    .iter()
+                    .filter(|(_, _, iso, _)| iso == "isolated_dir")
+                    .map(|(id, _, _, existing_dir)| {
+                        let raw = next_by_id
+                            .get(id)
+                            .map(String::as_str)
+                            .or(existing_dir.as_deref())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| format!("profiles/{id}"));
+                        (id.clone(), normalize_profile_dir_key(data_dir.as_deref(), &raw))
+                    })
+                    .collect();
+                for i in 0..effective.len() {
+                    for j in (i + 1)..effective.len() {
+                        let (left_id, left_parts) = &effective[i];
+                        let (right_id, right_parts) = &effective[j];
+                        if !next_by_id.contains_key(left_id) && !next_by_id.contains_key(right_id) {
+                            continue;
+                        }
+                        if !left_parts.is_empty()
+                            && !right_parts.is_empty()
+                            && (left_parts == right_parts
+                                || left_parts.starts_with(right_parts)
+                                || right_parts.starts_with(left_parts))
+                        {
+                            return Err(DbError::Conflict {
+                                code: "profile_dir_conflict",
+                                message:
+                                    "Profile directory is already assigned to another account."
+                                        .to_string(),
+                            });
+                        }
+                    }
+                }
+                let mut changed = Vec::new();
+                for (aid, next_dir) in &next_by_id {
+                    let Some((_, provider_kind, _, prev_dir)) =
+                        rows.iter().find(|(id, _, _, _)| id == aid)
+                    else {
+                        continue;
+                    };
+                    if prev_dir.as_deref() == Some(next_dir.as_str()) {
+                        continue;
+                    }
+                    let next_gen =
+                        crate::multi_account::allocate_provider_account_auth_generation_on_conn(
+                            tx, aid,
+                        )?;
+                    tx.execute(
+                        "UPDATE provider_accounts SET profile_dir = ?1, auth_generation = ?2, updated_at = ?3 WHERE id = ?4",
+                        params![next_dir, next_gen, now, aid],
+                    )?;
+                    let _ = append_providers_updated_on_conn(
+                        tx,
+                        &ProvidersUpdatedDbEvent {
+                            provider: provider_kind,
+                            reason: "account_changed",
+                            enabled: None,
+                            account_id: Some(aid),
+                        },
+                    )?;
+                    changed.push((aid.clone(), provider_kind.clone(), next_gen));
+                }
+                Ok(changed)
+            })
+        })
+    }
+
     pub fn update_provider_account_with_key_rotation(
         &self,
         id: &str,
@@ -1661,6 +1786,79 @@ impl DeskDb {
                         "UPDATE provider_accounts SET default_effort = ?1, updated_at = ?2 WHERE id = ?3",
                         params![v.as_str(), now, aid],
                     )?;
+                }
+                if let Some(raw_dir_val) = patch_clone.get("profileDir") {
+                    let isolation = existing
+                        .get("profileIsolation")
+                        .and_then(Value::as_str)
+                        .unwrap_or("host_default");
+                    if isolation != "isolated_dir" {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_profile_dir",
+                            message: "profileDir can only be updated on isolated_dir accounts."
+                                .to_string(),
+                        });
+                    }
+                    let next_dir = match raw_dir_val {
+                        Value::Null => format!("profiles/{aid}"),
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                format!("profiles/{aid}")
+                            } else {
+                                trimmed.to_string()
+                            }
+                        }
+                        _ => {
+                            return Err(DbError::InvalidInput {
+                                code: "invalid_profile_dir",
+                                message: "profileDir must be a string or null".to_string(),
+                            });
+                        }
+                    };
+                    let cand_parts = normalize_profile_dir_key(self.data_dir(), &next_dir);
+                    if !cand_parts.is_empty() {
+                        let mut stmt = tx.prepare(
+                            "SELECT profile_dir FROM provider_accounts
+                             WHERE archived_at IS NULL
+                               AND id != ?1
+                               AND profile_isolation = 'isolated_dir'
+                               AND profile_dir IS NOT NULL",
+                        )?;
+                        let existing_dirs = stmt.query_map([&aid], |r| r.get::<_, String>(0))?;
+                        for row in existing_dirs {
+                            let other_raw = row?;
+                            let other_parts = normalize_profile_dir_key(self.data_dir(), &other_raw);
+                            if !other_parts.is_empty()
+                                && (cand_parts == other_parts
+                                    || cand_parts.starts_with(&other_parts)
+                                    || other_parts.starts_with(&cand_parts))
+                            {
+                                return Err(DbError::Conflict {
+                                    code: "profile_dir_conflict",
+                                    message:
+                                        "Profile directory is already assigned to another account."
+                                            .to_string(),
+                                });
+                            }
+                        }
+                    }
+                    let prev_dir = existing
+                        .get("profileDir")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let next_parts = normalize_profile_dir_key(self.data_dir(), &next_dir);
+                    let prev_parts = normalize_profile_dir_key(self.data_dir(), prev_dir);
+                    if prev_parts != next_parts || prev_dir != next_dir {
+                        let next_gen =
+                            crate::multi_account::allocate_provider_account_auth_generation_on_conn(
+                                tx, &aid,
+                            )?;
+                        tx.execute(
+                            "UPDATE provider_accounts SET profile_dir = ?1, auth_generation = ?2, updated_at = ?3 WHERE id = ?4",
+                            params![next_dir, next_gen, now, aid],
+                        )?;
+                    }
                 }
                 let _ = append_providers_updated_on_conn(
                     tx,

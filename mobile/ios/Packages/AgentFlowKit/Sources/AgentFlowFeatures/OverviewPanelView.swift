@@ -259,6 +259,7 @@ struct OverviewRightPanelView: View {
     let onClosePanel: () -> Void
     let onOpenHostSwitcher: () -> Void
     let onOpenProjectDiff: (String) -> Void
+    var showCloseButton: Bool = false
 
     @State private var activeSheet: OverviewSheetDestination?
     @State private var lastPresentedSheet: OverviewSheetDestination?
@@ -338,8 +339,6 @@ struct OverviewRightPanelView: View {
         let pressureAlert = visiblePressure.flatMap {
             HostResourcesFormatter.formatPressureAlert(hostResourcesState.hostResources, kind: $0, compact: false)
         }
-        let pendingApprovals = stores.inbox.state.approvals.count
-        let runningSessionCount = stores.projects.state.projects.flatMap(\.sessions).filter { $0.isActiveTurn }.count
         let workCounts = model.workItemCounts
         let diffTotals = model.diffTotals
         let githubCount = model.githubLinks.linkedCount
@@ -348,17 +347,29 @@ struct OverviewRightPanelView: View {
         VStack(spacing: 0) {
             NaraHead(
                 title: title,
-                actions: [
-                    NaraHeadAction(
-                        id: "nara-right-panel-close",
-                        systemImage: "xmark",
-                        label: NaraCopy.closeAction,
-                        action: onClosePanel
-                    )
-                ]
+                actions: showCloseButton
+                    ? [
+                        NaraHeadAction(
+                            id: "nara-right-panel-close",
+                            systemImage: "xmark",
+                            label: NaraCopy.closeAction,
+                            action: onClosePanel
+                        )
+                    ]
+                    : []
             )
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    if let statusLabel = matchedSession?.statusLabelKo, !statusLabel.isEmpty {
+                        NaraRow(
+                            title: "상태",
+                            trailingText: statusLabel,
+                            state: matchedSession?.statusTone == .done ? .done : .normal
+                        ) {
+                            EmptyView()
+                        }
+                        .accessibilityIdentifier("overview-session-status")
+                    }
                     if let hostLine, !hostLine.isEmpty {
                         NaraRow(
                             title: hostLine,
@@ -439,7 +450,6 @@ struct OverviewRightPanelView: View {
                             NaraRow(
                                 title: matchedSession?.title ?? activeSession.title,
                                 subtitle: activeSession.projectName,
-                                trailingText: matchedSession?.statusLabelKo,
                                 state: matchedSession?.statusTone == .done ? .done : .normal
                             ) {
                                 Image(systemName: "bubble.left")
@@ -516,28 +526,6 @@ struct OverviewRightPanelView: View {
                                     .accessibilityHidden(true)
                             }
                             .accessibilityIdentifier("overview-live-surface-row")
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                        SectionHeading(text: "진행 상태")
-                        NaraRow(
-                            title: "실행 중인 대화",
-                            trailingText: "\(runningSessionCount)",
-                            state: .normal
-                        ) {
-                            Image(systemName: "bolt")
-                                .foregroundStyle(palette.fg2)
-                                .accessibilityHidden(true)
-                        }
-                        NaraRow(
-                            title: "기다리는 승인",
-                            trailingText: "\(pendingApprovals)",
-                            state: .normal
-                        ) {
-                            Image(systemName: "checkmark.shield")
-                                .foregroundStyle(palette.fg2)
-                                .accessibilityHidden(true)
                         }
                     }
                 }

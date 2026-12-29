@@ -331,16 +331,7 @@ private fun AdaptiveShellFrame(
                         .background(tokens.s1)
                         .testTag("nara-docked-right-panel"),
                 ) {
-                    NaraHead(
-                        title = rightPaneTitle,
-                        actions = listOf(
-                            com.agentflow.mobile.core.designsystem.components.nara.NaraHeadAction(
-                                contentDescription = "닫기",
-                                icon = DsIcons.Close,
-                                onClick = { onFoldChange(foldState.closeRightPanel()) },
-                            ),
-                        ),
-                    )
+                    NaraHead(title = rightPaneTitle)
                     HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
                     Box(
                         modifier = Modifier

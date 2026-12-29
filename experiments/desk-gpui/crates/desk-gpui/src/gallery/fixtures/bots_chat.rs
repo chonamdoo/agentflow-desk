@@ -632,7 +632,6 @@ fn noop_callbacks() -> BotsPaneCallbacks {
         on_set_browser_capabilities: Arc::new(|_, _, _| {}),
         on_resolve_browser_wall: Arc::new(|_, _, _| {}),
         on_open_routine_modal: Arc::new(|_, _| {}),
-        on_toggle_routine_paused: Arc::new(|_, _, _| {}),
         on_delete_routine: Arc::new(|_, _| {}),
         on_dry_run_routine: Arc::new(|_, _| {}),
         on_open_workflow_modal: Arc::new(|_, _| {}),

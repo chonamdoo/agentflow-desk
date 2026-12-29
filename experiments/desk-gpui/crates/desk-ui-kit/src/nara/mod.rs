@@ -50,9 +50,10 @@ pub use responsive_fold::{NaraDesktopFoldState, NaraDesktopTier, NaraFoldTransit
 pub use shell_parts::{
     NaraDockPanel, NaraHead, NaraPipSpec, NaraSheet, NaraShellFrame, RunningServerActions,
     nara_dock, nara_dock_with_header, nara_filter_capsule_grid, nara_head, nara_host_notice_bar,
-    nara_host_notice_box, nara_host_notice_box_with_snooze, nara_pip_frame, nara_rstack,
-    nara_rstack_with_pip, nara_running_servers_section, nara_running_servers_section_interactive,
-    nara_sheet, nara_shell, running_server_open_url, visible_running_server_count,
+    nara_host_notice_bar_with_actions, nara_host_notice_box, nara_host_notice_box_with_snooze,
+    nara_pip_frame, nara_rstack, nara_rstack_with_pip, nara_running_servers_section,
+    nara_running_servers_section_interactive, nara_sheet, nara_shell, running_server_open_url,
+    visible_running_server_count,
 };
 pub use ui_copy::{UiCopyKey, has_hangul, ui_copy};
 pub use usage_overlay::{

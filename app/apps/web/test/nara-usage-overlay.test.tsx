@@ -928,4 +928,68 @@ describe("NaraUsageOverlay rendering contract", () => {
     expect(screen.queryByTestId("usage-stale-banner")).toBeNull();
     expect((screen.getByTestId("usage-refresh-btn") as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it("suppresses connection and stale banners when shell already shows connection banner", () => {
+    render(
+      <NaraUsageOverlay
+        open
+        isMobile={false}
+        offline
+        connectionLost
+        hasShellConnectionBanner
+        staleErrorTargets={["집 Mac"]}
+        onRefreshLimits={vi.fn()}
+        onClose={vi.fn()}
+        limitsInputs={[]}
+        hosts={[{ id: "mac", name: "집 Mac" }]}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    expect(screen.queryByTestId("usage-connection-notice")).toBeNull();
+    expect(screen.queryByTestId("usage-stale-banner")).toBeNull();
+    expect((screen.getByTestId("usage-refresh-btn") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("shows clickable retry inside desktop overlay when offline and disables limits retry buttons", () => {
+    const onRetryConnection = vi.fn();
+    render(
+      <NaraUsageOverlay
+        open
+        isMobile={false}
+        offline
+        connectionLost
+        limitsError
+        onRetryConnection={onRetryConnection}
+        onRefreshLimits={vi.fn()}
+        onClose={vi.fn()}
+        limitsInputs={[]}
+        hosts={[{ id: "mac", name: "집 Mac" }]}
+        tab="limits"
+        onTabChange={vi.fn()}
+        range="week"
+        onRangeChange={vi.fn()}
+        hostFilter=""
+        onHostFilterChange={vi.fn()}
+        providerFilter=""
+        onProviderFilterChange={vi.fn()}
+        nowMs={BASE_NOW}
+      />,
+    );
+
+    const retryBtn = screen.getByTestId("usage-connection-retry");
+    fireEvent.click(retryBtn);
+    expect(onRetryConnection).toHaveBeenCalledTimes(1);
+    expect((screen.getByTestId("usage-refresh-btn") as HTMLButtonElement).disabled).toBe(true);
+    const errorRetry = screen.getByRole("button", { name: "다시 불러오기" }) as HTMLButtonElement;
+    expect(errorRetry.disabled).toBe(true);
+  });
 });

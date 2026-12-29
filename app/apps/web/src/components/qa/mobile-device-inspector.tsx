@@ -438,7 +438,9 @@ export function MobileDeviceInspector({
               className="text-xs text-[var(--needs)]"
               data-testid="mobile-inspector-android-stopped"
             >
-              {t("qa.inspector.deviceStopped")}
+              {activeDevice?.canBoot === false && activeDevice.bootBlockedReason
+                ? activeDevice.bootBlockedReason
+                : t("qa.inspector.deviceStopped")}
             </p>
           )}
 

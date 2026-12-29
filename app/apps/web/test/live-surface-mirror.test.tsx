@@ -10,17 +10,25 @@ import { describe, expect, it, vi } from "vitest";
 import {
   formatLiveSurfaceChipText,
   LiveSurfaceChip,
-  LiveSurfaceMirrorDialog,
+  LiveSurfaceMirrorPanel,
   LiveSurfaceSessionBody,
   LiveSurfaceSessionEntry,
   mapClientPointToImage,
 } from "@/components/live-surface/live-surface-mirror";
+import { ResizeHandle } from "@/components/shell/resize-handle";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import * as liveSurfaceApi from "@/lib/live-surface-api";
 import { buildLiveSurfaceWsUrl, LiveSurfaceApiError } from "@/lib/live-surface-api";
 import { LiveSurfaceConnection, type LiveSurfaceSocketLike } from "@/lib/live-surface-ws";
 import { snapshotKey } from "@/lib/queries";
+import { resolveResponsiveSnapshot, stepResponsiveShellFold } from "@/lib/responsive-tier";
+import {
+  canFitThreePaneWithMirrorCollapsed,
+  resolveLiveMirrorPanelLayout,
+  resolveWorkspacePaneLayout,
+  useLiveSurfaceStore,
+} from "@/stores/live-surface";
 
 function makeSurface(overrides: Partial<LiveSurfaceSummary> = {}): LiveSurfaceSummary {
   return {
@@ -521,7 +529,7 @@ describe("LiveSurfaceConnection", () => {
   });
 });
 
-describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
+describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
   it("formats chip labels according to mirror.js conventions", () => {
     const android = makeSurface();
     const ios = makeSurface({ surfaceId: "surf-ios-1", kind: "ios", displayName: "iPhone 17" });
@@ -567,8 +575,8 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
     const { rerender } = render(
       <>
         <LiveSurfaceChip surfaces={[android]} activeSurface={android} onOpen={onOpen} />
-        <LiveSurfaceMirrorDialog
-          open
+        <LiveSurfaceMirrorPanel
+          mode="docked"
           surfaces={[android, ios]}
           activeSurface={android}
           snapshot={{
@@ -627,10 +635,10 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
       /^\d{2}:\d{2}:\d{2}$/,
     );
     expect((screen.getByTestId("live-surface-key-home") as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByTestId("live-surface-key-back") as HTMLButtonElement).disabled).toBe(true);
     fireEvent.load(screen.getByAltText("Pixel 10 live frame"));
     expect(onFrameRendered).toHaveBeenCalledWith(1, 7);
     fireEvent.click(screen.getByTestId("live-surface-more"));
+    expect((screen.getByTestId("live-surface-menu-back") as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByTestId("live-surface-text-toggle")).toBeNull();
     fireEvent.click(screen.getByTestId("live-surface-capture"));
     expect(onCapture).toHaveBeenCalledWith("blob:frame-preview");
@@ -638,8 +646,8 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
     rerender(
       <>
         <LiveSurfaceChip surfaces={[android]} activeSurface={android} onOpen={onOpen} />
-        <LiveSurfaceMirrorDialog
-          open
+        <LiveSurfaceMirrorPanel
+          mode="docked"
           surfaces={[android, ios]}
           activeSurface={ios}
           snapshot={{
@@ -685,8 +693,9 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
     expect(screen.queryByTestId("live-surface-key-home")).toBeNull();
     fireEvent.click(screen.getByTestId("live-surface-chip"));
     expect(onOpen).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("live-surface-key-back")).toBeTruthy();
-    fireEvent.click(screen.getByTestId("live-surface-key-back"));
+    fireEvent.click(screen.getByTestId("live-surface-more"));
+    expect(screen.getByTestId("live-surface-menu-back")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("live-surface-menu-back"));
     expect(onKey).toHaveBeenCalledWith("back");
 
     fireEvent.click(screen.getByTestId("live-surface-more"));
@@ -700,8 +709,8 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
     rerender(
       <>
         <LiveSurfaceChip surfaces={[android]} activeSurface={android} onOpen={onOpen} />
-        <LiveSurfaceMirrorDialog
-          open
+        <LiveSurfaceMirrorPanel
+          mode="docked"
           surfaces={[android, ios]}
           activeSurface={ios}
           snapshot={{
@@ -749,8 +758,8 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
     rerender(
       <>
         <LiveSurfaceChip surfaces={[android]} activeSurface={android} onOpen={onOpen} />
-        <LiveSurfaceMirrorDialog
-          open
+        <LiveSurfaceMirrorPanel
+          mode="docked"
           surfaces={[android, ios]}
           activeSurface={ios}
           snapshot={{
@@ -791,18 +800,18 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
       </>,
     );
 
-    expect(screen.queryByTestId("live-surface-key-back")).toBeNull();
     expect(screen.queryByTestId("live-surface-key-home")).toBeNull();
     expect(screen.getByTestId("live-surface-sensitive-notice")).toBeTruthy();
     expect(screen.getByTestId("live-surface-readonly-notice")).toBeTruthy();
     fireEvent.click(screen.getByTestId("live-surface-more"));
-    expect((screen.getByTestId("live-surface-capture") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByTestId("live-surface-menu-back")).toBeNull();
+    expect(screen.queryByTestId("live-surface-capture")).toBeNull();
 
     rerender(
       <>
         <LiveSurfaceChip surfaces={[android]} activeSurface={android} onOpen={onOpen} />
-        <LiveSurfaceMirrorDialog
-          open
+        <LiveSurfaceMirrorPanel
+          mode="docked"
           surfaces={[android, ios]}
           activeSurface={ios}
           snapshot={{
@@ -911,8 +920,8 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
     };
 
     const { rerender } = render(
-      <LiveSurfaceMirrorDialog
-        open
+      <LiveSurfaceMirrorPanel
+        mode="docked"
         surfaces={[android, ios]}
         activeSurface={android}
         snapshot={liveSnapshot}
@@ -958,8 +967,8 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
     expect((screen.getByTestId("live-surface-text-send") as HTMLButtonElement).disabled).toBe(true);
 
     rerender(
-      <LiveSurfaceMirrorDialog
-        open
+      <LiveSurfaceMirrorPanel
+        mode="docked"
         surfaces={[android, ios]}
         activeSurface={ios}
         snapshot={{ ...liveSnapshot, surfaceId: ios.surfaceId, kind: "ios" }}
@@ -989,8 +998,8 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
     expect(screen.getByTestId("live-surface-text-status").textContent).toBe("전송하는 중");
 
     rerender(
-      <LiveSurfaceMirrorDialog
-        open
+      <LiveSurfaceMirrorPanel
+        mode="docked"
         surfaces={[android, ios]}
         activeSurface={ios}
         snapshot={{
@@ -1058,7 +1067,7 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
     );
 
     fireEvent.click(screen.getByTestId("live-surface-chip"));
-    expect(screen.getByTestId("live-surface-dialog")).toBeTruthy();
+    expect(screen.getByTestId("live-surface-panel")).toBeTruthy();
 
     rerender(
       <LiveSurfaceSessionBody
@@ -1072,7 +1081,7 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
 
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(closeSpy).toHaveBeenCalled();
-    expect(screen.queryByTestId("live-surface-dialog")).toBeNull();
+    expect(screen.queryByTestId("live-surface-panel")).toBeNull();
     expect(screen.getByTestId("live-surface-chip").textContent).toContain("iPhone 17");
   });
 
@@ -1110,7 +1119,7 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
     );
 
     fireEvent.click(screen.getByTestId("live-surface-chip"));
-    expect(screen.getByTestId("live-surface-dialog")).toBeTruthy();
+    expect(screen.getByTestId("live-surface-panel")).toBeTruthy();
 
     await new Promise((resolve) => setTimeout(resolve, 10));
     ticketControl.resolve?.({
@@ -1173,5 +1182,736 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
     } finally {
       listSpy.mockRestore();
     }
+  });
+
+  it("releases control lease on close, suppresses duplicate disconnect notices, and guards Korean IME Enter", async () => {
+    const { socket, sent } = makeMockSocket();
+    const conn = new LiveSurfaceConnection({
+      issueTicket: vi.fn(async () => ({
+        surfaceId: "surf-rel",
+        ticket: "lst_rel",
+        wsPath: "/ws/live-surface",
+        expiresAt: "2026-12-29T10:00:00Z",
+        ttlSecs: 30,
+        ticketScope: "live_surface" as const,
+        canControl: true,
+      })),
+      createSocket: () => socket,
+      wsOrigin: "http://127.0.0.1:4318",
+    });
+
+    await conn.open("surf-rel", "expanded", 15);
+    socket.triggerOpen();
+    socket.triggerMessage(
+      JSON.stringify({
+        type: "ready",
+        surfaceId: "surf-rel",
+        kind: "chrome",
+        state: "live",
+        generation: 1,
+        controlEpoch: 4,
+        controlOwner: "none",
+        canControl: true,
+        actions: { tap: true, swipe: true, unicodeText: true, home: true, back: true, enter: true },
+        maxInFlightFrames: 1,
+      }),
+    );
+    conn.claimControl();
+    socket.triggerMessage(
+      JSON.stringify({
+        type: "control.changed",
+        surfaceId: "surf-rel",
+        controlEpoch: 5,
+        controlOwner: "user",
+        canControl: true,
+      }),
+    );
+    conn.close();
+    const types = sent.map((raw) => JSON.parse(raw).type);
+    expect(types.slice(-2)).toEqual(["control.release", "close"]);
+    expect(JSON.parse(sent.at(-2) ?? "{}").controlEpoch).toBe(5);
+
+    const chrome = makeSurface({
+      surfaceId: "surf-chr",
+      kind: "chrome",
+      displayName: "Chrome",
+      controlOwner: "user",
+      actions: { tap: true, swipe: true, unicodeText: true, home: true, back: true, enter: true },
+    });
+    const onSendText = vi.fn(() => "txt-1");
+    const { rerender } = render(
+      <LiveSurfaceMirrorPanel
+        mode="fullscreen"
+        surfaces={[chrome]}
+        activeSurface={chrome}
+        snapshot={{
+          surfaceId: chrome.surfaceId,
+          kind: "chrome",
+          state: "live",
+          generation: 1,
+          controlEpoch: 5,
+          controlOwner: "user",
+          controlOwnerLabel: "You",
+          canControl: true,
+          holdsLocalControlLease: true,
+          actions: chrome.actions,
+          geometry: chrome.geometry ?? null,
+          frameUrl: null,
+          frameHeader: null,
+          lastFrameAt: null,
+          reasonCode: null,
+          message: null,
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          lastTextAck: null,
+          connected: true,
+        }}
+        readOnly={false}
+        onClose={() => {}}
+        onSelectSurface={() => {}}
+        onClaimControl={() => {}}
+        onReleaseControl={() => {}}
+        onTap={() => {}}
+        onSwipe={() => {}}
+        onScroll={() => {}}
+        onKey={() => {}}
+        onSendText={onSendText}
+        onReconnect={() => {}}
+      />,
+    );
+
+    const panel = screen.getByTestId("live-surface-panel");
+    expect(panel.getAttribute("data-mode")).toBe("fullscreen");
+    expect(panel.getAttribute("role")).toBe("dialog");
+    fireEvent.click(screen.getByTestId("live-surface-more"));
+    fireEvent.click(screen.getByTestId("live-surface-text-toggle"));
+    const input = screen.getByTestId("live-surface-text-input");
+    fireEvent.change(input, { target: { value: "한글" } });
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    expect(onSendText).not.toHaveBeenCalled();
+
+    rerender(
+      <LiveSurfaceMirrorPanel
+        mode="docked"
+        surfaces={[chrome]}
+        activeSurface={chrome}
+        snapshot={{
+          surfaceId: chrome.surfaceId,
+          kind: "chrome",
+          state: "error",
+          generation: 1,
+          controlEpoch: 5,
+          controlOwner: "none",
+          controlOwnerLabel: null,
+          canControl: true,
+          holdsLocalControlLease: false,
+          actions: chrome.actions,
+          geometry: chrome.geometry ?? null,
+          frameUrl: "blob:old-frame",
+          frameHeader: null,
+          lastFrameAt: null,
+          reasonCode: null,
+          message: null,
+          lastErrorCode: "reconnect_exhausted",
+          lastErrorMessage: "다시 연결 시도가 만료되었습니다",
+          lastTextAck: null,
+          connected: false,
+        }}
+        readOnly={false}
+        onClose={() => {}}
+        onSelectSurface={() => {}}
+        onClaimControl={() => {}}
+        onReleaseControl={() => {}}
+        onTap={() => {}}
+        onSwipe={() => {}}
+        onScroll={() => {}}
+        onKey={() => {}}
+        onSendText={onSendText}
+        onReconnect={() => {}}
+      />,
+    );
+
+    expect(screen.queryByAltText("Chrome live frame")).toBeNull();
+    expect(screen.getByTestId("live-surface-disconnected-notice")).toBeTruthy();
+    expect(screen.queryByTestId("live-surface-error-notice")).toBeNull();
+  });
+
+  it("shares a single connection in useLiveSurfaceStore, closes on session switch, and supports keyboard resize", () => {
+    const closeSpy1 = vi.fn();
+    const makeConn = () => {
+      const { socket } = makeMockSocket();
+      const conn = new LiveSurfaceConnection({
+        issueTicket: vi.fn(async (surfaceId: string) => ({
+          surfaceId,
+          ticket: "lst_shared",
+          wsPath: "/ws/live-surface",
+          expiresAt: "2026-12-29T10:00:00Z",
+          ttlSecs: 30,
+          ticketScope: "live_surface" as const,
+          canControl: true,
+        })),
+        createSocket: () => socket,
+        wsOrigin: "http://127.0.0.1:4318",
+      });
+      const origClose = conn.close.bind(conn);
+      conn.close = () => {
+        closeSpy1();
+        origClose();
+      };
+      return conn;
+    };
+
+    const store = useLiveSurfaceStore.getState();
+    store.closeMirror();
+    const first = store.openSurface("sess-a", "surf-1", { createConnection: makeConn });
+    const reused = store.openSurface("sess-a", "surf-1", { createConnection: makeConn });
+    expect(reused).toBe(first);
+    expect(closeSpy1).toHaveBeenCalledTimes(0);
+
+    store.syncSession("sess-b");
+    expect(closeSpy1).toHaveBeenCalledTimes(1);
+    expect(useLiveSurfaceStore.getState().open).toBe(false);
+
+    expect(
+      resolveLiveMirrorPanelLayout({
+        viewportWidth: 1440,
+        isPhone: false,
+        sidebarWidth: 260,
+        requestedWidth: 480,
+      }),
+    ).toEqual({ mode: "docked", width: 480, minWidth: 320, maxWidth: 720 });
+    expect(
+      resolveLiveMirrorPanelLayout({
+        viewportWidth: 390,
+        isPhone: true,
+        sidebarWidth: 0,
+        requestedWidth: 480,
+      }),
+    ).toEqual({ mode: "fullscreen" });
+    expect(
+      resolveLiveMirrorPanelLayout({
+        viewportWidth: 640,
+        isPhone: false,
+        sidebarWidth: 0,
+        requestedWidth: 480,
+      }),
+    ).toEqual({ mode: "fullscreen" });
+
+    const onResize = vi.fn();
+    const onReset = vi.fn();
+    render(
+      <ResizeHandle
+        testId="live-surface-resize-handle"
+        label="실행 화면 패널 너비 조절"
+        value={420}
+        min={320}
+        max={720}
+        step={24}
+        direction={-1}
+        onResize={onResize}
+        onReset={onReset}
+      />,
+    );
+    const handle = screen.getByTestId("live-surface-resize-handle");
+    expect(handle.getAttribute("tabindex")).toBe("0");
+    fireEvent.keyDown(handle, { key: "ArrowLeft" });
+    expect(onResize).toHaveBeenLastCalledWith(444);
+    fireEvent.keyDown(handle, { key: "ArrowRight" });
+    expect(onResize).toHaveBeenLastCalledWith(396);
+    fireEvent.keyDown(handle, { key: "Home" });
+    expect(onResize).toHaveBeenLastCalledWith(320);
+    fireEvent.keyDown(handle, { key: "End" });
+    expect(onResize).toHaveBeenLastCalledWith(720);
+    fireEvent.keyDown(handle, { key: "Enter" });
+    expect(onReset).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reuse disposed connection after auto-close, blocks duplicate submit, resets pending text on lease loss, and guards fullscreen Escape/IME/sensitive footer", async () => {
+    const store = useLiveSurfaceStore.getState();
+    store.closeMirror();
+    let createdCount = 0;
+    const makeTrackedConn = () => {
+      createdCount += 1;
+      const { socket } = makeMockSocket();
+      return new LiveSurfaceConnection({
+        issueTicket: vi.fn(async (surfaceId: string) => ({
+          surfaceId,
+          ticket: `lst_auto_${createdCount}`,
+          wsPath: "/ws/live-surface",
+          expiresAt: "2026-12-29T10:00:00Z",
+          ttlSecs: 30,
+          ticketScope: "live_surface" as const,
+          canControl: true,
+        })),
+        createSocket: () => socket,
+        wsOrigin: "http://127.0.0.1:4318",
+      });
+    };
+
+    const conn1 = store.openSurface("sess-auto", "surf-auto", {
+      createConnection: makeTrackedConn,
+    });
+    const unsub = conn1.subscribe(() => {});
+    unsub();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(conn1.isDisposed()).toBe(true);
+    expect(useLiveSurfaceStore.getState().open).toBe(false);
+
+    const conn2 = store.openSurface("sess-auto", "surf-auto", {
+      createConnection: makeTrackedConn,
+    });
+    expect(conn2).not.toBe(conn1);
+    expect(conn2.isDisposed()).toBe(false);
+    store.closeMirror();
+
+    const chrome = makeSurface({
+      surfaceId: "surf-dup",
+      kind: "chrome",
+      displayName: "Chrome",
+      controlOwner: "user",
+      actions: { tap: true, swipe: true, unicodeText: true, home: true, back: true, enter: true },
+    });
+    const onSendText = vi.fn(() => "inp-dup-1");
+    const onClose = vi.fn();
+    const { rerender } = render(
+      <LiveSurfaceMirrorPanel
+        mode="fullscreen"
+        surfaces={[chrome]}
+        activeSurface={chrome}
+        snapshot={{
+          surfaceId: chrome.surfaceId,
+          kind: "chrome",
+          state: "live",
+          generation: 1,
+          controlEpoch: 2,
+          controlOwner: "user",
+          controlOwnerLabel: "You",
+          canControl: true,
+          holdsLocalControlLease: true,
+          actions: chrome.actions,
+          geometry: chrome.geometry ?? null,
+          frameUrl: null,
+          frameHeader: null,
+          lastFrameAt: null,
+          reasonCode: null,
+          message: null,
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          lastTextAck: null,
+          connected: true,
+        }}
+        readOnly={false}
+        onClose={onClose}
+        onSelectSurface={() => {}}
+        onClaimControl={() => {}}
+        onReleaseControl={() => {}}
+        onTap={() => {}}
+        onSwipe={() => {}}
+        onScroll={() => {}}
+        onKey={() => {}}
+        onSendText={onSendText}
+        onReconnect={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("live-surface-more"));
+    fireEvent.click(screen.getByTestId("live-surface-text-toggle"));
+    const input = screen.getByTestId("live-surface-text-input");
+    fireEvent.change(input, { target: { value: "중복 방지" } });
+    fireEvent.submit(screen.getByTestId("live-surface-text-bar"));
+    fireEvent.submit(screen.getByTestId("live-surface-text-bar"));
+    expect(onSendText).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <LiveSurfaceMirrorPanel
+        mode="fullscreen"
+        surfaces={[chrome]}
+        activeSurface={chrome}
+        snapshot={{
+          surfaceId: chrome.surfaceId,
+          kind: "chrome",
+          state: "live",
+          generation: 1,
+          controlEpoch: 3,
+          controlOwner: "none",
+          controlOwnerLabel: null,
+          canControl: true,
+          holdsLocalControlLease: false,
+          actions: chrome.actions,
+          geometry: chrome.geometry ?? null,
+          frameUrl: null,
+          frameHeader: null,
+          lastFrameAt: null,
+          reasonCode: null,
+          message: null,
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          lastTextAck: null,
+          connected: true,
+        }}
+        readOnly={false}
+        onClose={onClose}
+        onSelectSurface={() => {}}
+        onClaimControl={() => {}}
+        onReleaseControl={() => {}}
+        onTap={() => {}}
+        onSwipe={() => {}}
+        onScroll={() => {}}
+        onKey={() => {}}
+        onSendText={onSendText}
+        onReconnect={() => {}}
+      />,
+    );
+
+    rerender(
+      <LiveSurfaceMirrorPanel
+        mode="fullscreen"
+        surfaces={[chrome]}
+        activeSurface={chrome}
+        snapshot={{
+          surfaceId: chrome.surfaceId,
+          kind: "chrome",
+          state: "live",
+          generation: 1,
+          controlEpoch: 4,
+          controlOwner: "user",
+          controlOwnerLabel: "You",
+          canControl: true,
+          holdsLocalControlLease: true,
+          actions: chrome.actions,
+          geometry: chrome.geometry ?? null,
+          frameUrl: null,
+          frameHeader: null,
+          lastFrameAt: null,
+          reasonCode: null,
+          message: null,
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          lastTextAck: null,
+          connected: true,
+        }}
+        readOnly={false}
+        onClose={onClose}
+        onSelectSurface={() => {}}
+        onClaimControl={() => {}}
+        onReleaseControl={() => {}}
+        onTap={() => {}}
+        onSwipe={() => {}}
+        onScroll={() => {}}
+        onKey={() => {}}
+        onSendText={onSendText}
+        onReconnect={() => {}}
+      />,
+    );
+    expect((screen.getByTestId("live-surface-text-send") as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+
+    fireEvent.keyDown(window, { key: "Escape", isComposing: true });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <LiveSurfaceMirrorPanel
+        mode="fullscreen"
+        surfaces={[chrome]}
+        activeSurface={chrome}
+        snapshot={{
+          surfaceId: chrome.surfaceId,
+          kind: "chrome",
+          state: "paused",
+          generation: 1,
+          controlEpoch: 4,
+          controlOwner: "agent",
+          controlOwnerLabel: "Agent",
+          canControl: true,
+          holdsLocalControlLease: false,
+          actions: chrome.actions,
+          geometry: chrome.geometry ?? null,
+          frameUrl: "blob:sensitive",
+          frameHeader: null,
+          lastFrameAt: null,
+          reasonCode: "sensitive_screen_redacted",
+          message: "Paused",
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          lastTextAck: null,
+          connected: true,
+        }}
+        readOnly={false}
+        onClose={onClose}
+        onSelectSurface={() => {}}
+        onClaimControl={() => {}}
+        onReleaseControl={() => {}}
+        onTap={() => {}}
+        onSwipe={() => {}}
+        onScroll={() => {}}
+        onKey={() => {}}
+        onSendText={onSendText}
+        onReconnect={() => {}}
+      />,
+    );
+    expect(screen.getByTestId("live-surface-sensitive-footer")).toBeTruthy();
+    expect(screen.queryByTestId("live-surface-control-toggle")).toBeNull();
+    expect(
+      resolveLiveMirrorPanelLayout({
+        viewportWidth: 1280,
+        isPhone: false,
+        sidebarWidth: 56,
+        rightPanelWidth: 360,
+        requestedWidth: 420,
+      }),
+    ).toEqual({ mode: "docked", width: 420, minWidth: 320, maxWidth: 504 });
+  });
+
+  it("collapses left sidebar first at 1440px/1100px to keep chat-mirror-thread inline and restores fullscreen opener focus", () => {
+    const wide = resolveWorkspacePaneLayout({
+      viewportWidth: 1440,
+      isPhone: false,
+      inlineSidebar: true,
+      railNav: false,
+      sidebarCollapsed: false,
+      sidebarForceExpanded: false,
+      savedSidebarWidth: 248,
+      sheetPanels: false,
+      hasRightPanel: true,
+      rightOpen: true,
+      requestedRightWidth: 450,
+      liveMirrorActive: true,
+      requestedMirrorWidth: 420,
+    });
+    expect(wide.autoCollapseSidebarForMirror).toBe(true);
+    expect(wide.collapsed).toBe(true);
+    expect(wide.rightPanelLayout).toEqual({ mode: "inline", width: 450, maxWidth: 704 });
+    expect(wide.liveMirrorLayout).toEqual({
+      mode: "docked",
+      width: 420,
+      minWidth: 320,
+      maxWidth: 574,
+    });
+
+    const narrow1100 = resolveWorkspacePaneLayout({
+      viewportWidth: 1100,
+      isPhone: false,
+      inlineSidebar: true,
+      railNav: false,
+      sidebarCollapsed: false,
+      sidebarForceExpanded: false,
+      savedSidebarWidth: 248,
+      sheetPanels: true,
+      hasRightPanel: true,
+      rightOpen: true,
+      requestedRightWidth: null,
+      liveMirrorActive: true,
+      requestedMirrorWidth: null,
+    });
+    expect(narrow1100.autoCollapseSidebarForMirror).toBe(true);
+    expect(narrow1100.rightPanelLayout.mode).toBe("inline");
+    expect(narrow1100.liveMirrorLayout.mode).toBe("docked");
+
+    const opener = document.createElement("button");
+    opener.textContent = "기기 열기";
+    document.body.appendChild(opener);
+    opener.focus();
+    expect(document.activeElement).toBe(opener);
+
+    const surface = makeSurface({ surfaceId: "surf-focus", kind: "android", displayName: "Pixel" });
+    const { unmount } = render(
+      <LiveSurfaceMirrorPanel
+        mode="fullscreen"
+        surfaces={[surface]}
+        activeSurface={surface}
+        snapshot={{
+          surfaceId: surface.surfaceId,
+          kind: "android",
+          state: "live",
+          generation: 1,
+          controlEpoch: 1,
+          controlOwner: "agent",
+          controlOwnerLabel: "Agent",
+          canControl: true,
+          holdsLocalControlLease: false,
+          actions: surface.actions,
+          geometry: surface.geometry ?? null,
+          frameUrl: null,
+          frameHeader: null,
+          lastFrameAt: null,
+          reasonCode: null,
+          message: null,
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          lastTextAck: null,
+          connected: true,
+        }}
+        readOnly={false}
+        onClose={() => {}}
+        onSelectSurface={() => {}}
+        onClaimControl={() => {}}
+        onReleaseControl={() => {}}
+        onTap={() => {}}
+        onSwipe={() => {}}
+        onScroll={() => {}}
+        onKey={() => {}}
+        onSendText={() => null}
+        onReconnect={() => {}}
+      />,
+    );
+    expect(document.activeElement).toBe(screen.getByTestId("live-surface-close"));
+    unmount();
+    expect(document.activeElement).toBe(opener);
+    opener.remove();
+  });
+
+  it("preserves right panel across 1440->1100->1440->390->1100 with mirror open while keeping user-hidden state hidden", () => {
+    const tier1440 = resolveResponsiveSnapshot({ width: 1440, height: 900, coarse: false });
+    const tier1100 = resolveResponsiveSnapshot({ width: 1100, height: 800, coarse: false });
+    const tier390 = resolveResponsiveSnapshot({ width: 390, height: 844, coarse: true });
+    expect(canFitThreePaneWithMirrorCollapsed({ viewportWidth: 1100, inlineSidebar: true })).toBe(
+      true,
+    );
+    expect(canFitThreePaneWithMirrorCollapsed({ viewportWidth: 960, inlineSidebar: true })).toBe(
+      false,
+    );
+
+    const openState = {
+      rightOpen: true,
+      rightSheetOpen: false,
+      rightTab: "details" as const,
+      savedRightPanel: null,
+      navOpen: false,
+    };
+    const at1100 = stepResponsiveShellFold(tier1440, tier1100, openState, {
+      canRestoreRightPanel: true,
+      preserveInlineRight: true,
+    });
+    expect(at1100.rightOpen).toBe(true);
+    expect(at1100.rightTab).toBe("details");
+    expect(at1100.savedRightPanel).toBeNull();
+
+    const at390 = stepResponsiveShellFold(tier1100, tier390, at1100, {
+      canRestoreRightPanel: true,
+      preserveInlineRight: false,
+    });
+    expect(at390.rightOpen).toBe(false);
+    expect(at390.savedRightPanel).toBe("details");
+
+    const back1100 = stepResponsiveShellFold(tier390, tier1100, at390, {
+      canRestoreRightPanel: true,
+      preserveInlineRight: true,
+    });
+    expect(back1100.rightOpen).toBe(true);
+    expect(back1100.rightTab).toBe("details");
+    expect(back1100.savedRightPanel).toBeNull();
+
+    const userHidden = {
+      rightOpen: false,
+      rightSheetOpen: false,
+      rightTab: "details" as const,
+      savedRightPanel: null,
+      navOpen: false,
+    };
+    expect(
+      stepResponsiveShellFold(tier390, tier1100, userHidden, {
+        canRestoreRightPanel: true,
+        preserveInlineRight: true,
+      }).rightOpen,
+    ).toBe(false);
+    expect(
+      stepResponsiveShellFold(tier1100, tier1440, userHidden, {
+        canRestoreRightPanel: true,
+        preserveInlineRight: true,
+      }).rightOpen,
+    ).toBe(false);
+
+    const tier1000 = resolveResponsiveSnapshot({ width: 1000, height: 800, coarse: false });
+    const at1000 = stepResponsiveShellFold(tier1440, tier1000, openState, {
+      canRestoreRightPanel: true,
+      preserveInlineRight: false,
+      preserveChanged: true,
+    });
+    expect(at1000.rightOpen).toBe(false);
+    expect(at1000.savedRightPanel).toBe("details");
+    const back1100SameTier = stepResponsiveShellFold(tier1000, tier1100, at1000, {
+      canRestoreRightPanel: true,
+      preserveInlineRight: true,
+      preserveChanged: true,
+    });
+    expect(back1100SameTier.rightOpen).toBe(true);
+    expect(back1100SameTier.rightTab).toBe("details");
+    expect(back1100SameTier.savedRightPanel).toBeNull();
+
+    const keptAfterClose = resolveWorkspacePaneLayout({
+      viewportWidth: 1100,
+      isPhone: false,
+      inlineSidebar: true,
+      railNav: false,
+      sidebarCollapsed: false,
+      sidebarForceExpanded: false,
+      savedSidebarWidth: 248,
+      sheetPanels: true,
+      hasRightPanel: true,
+      rightOpen: true,
+      requestedRightWidth: null,
+      liveMirrorActive: false,
+      requestedMirrorWidth: null,
+      keepRightInlineAfterMirror: true,
+    });
+    expect(keptAfterClose.rightPanelLayout.mode).toBe("inline");
+
+    const forcedSidebar1100 = resolveWorkspacePaneLayout({
+      viewportWidth: 1100,
+      isPhone: false,
+      inlineSidebar: true,
+      railNav: false,
+      sidebarCollapsed: false,
+      sidebarForceExpanded: true,
+      savedSidebarWidth: 248,
+      sheetPanels: true,
+      hasRightPanel: true,
+      rightOpen: true,
+      requestedRightWidth: null,
+      liveMirrorActive: true,
+      requestedMirrorWidth: null,
+    });
+    expect(forcedSidebar1100.liveMirrorLayout.mode).toBe("fullscreen");
+    expect(forcedSidebar1100.rightPanelLayout.mode).toBe("inline");
+
+    const openSideChat = {
+      rightOpen: true,
+      rightSheetOpen: false,
+      rightTab: "side-chat" as const,
+      savedRightPanel: null,
+      navOpen: false,
+    };
+    const sideChatAt390 = stepResponsiveShellFold(tier1440, tier390, openSideChat, {
+      canRestoreRightPanel: true,
+      preserveSideChatSheet: true,
+    });
+    expect(sideChatAt390.rightOpen).toBe(true);
+    expect(sideChatAt390.rightSheetOpen).toBe(true);
+    expect(sideChatAt390.rightTab).toBe("side-chat");
+
+    const sideChatBack1440 = stepResponsiveShellFold(tier390, tier1440, sideChatAt390, {
+      canRestoreRightPanel: true,
+      preserveSideChatSheet: true,
+    });
+    expect(sideChatBack1440.rightOpen).toBe(true);
+    expect(sideChatBack1440.rightSheetOpen).toBe(false);
+    expect(sideChatBack1440.rightTab).toBe("side-chat");
+
+    const hiddenSideChat = {
+      rightOpen: false,
+      rightSheetOpen: false,
+      rightTab: "side-chat" as const,
+      savedRightPanel: null,
+      navOpen: false,
+    };
+    expect(
+      stepResponsiveShellFold(tier1440, tier390, hiddenSideChat, {
+        canRestoreRightPanel: true,
+        preserveSideChatSheet: false,
+      }),
+    ).toMatchObject({ rightOpen: false, rightSheetOpen: false });
   });
 });

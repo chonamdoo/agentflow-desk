@@ -54,7 +54,7 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 108);
+    assert_eq!(releases.len(), 109);
     let retired_ids = [
         "tdd",
         "solid-architecture-review",
@@ -1473,13 +1473,13 @@ fn resolves_app_qa_control_desk_deep_research_and_oncall_repro_without_unrelated
         ),
         (
             "control-desk",
-            "1.0.5",
+            "1.0.6",
             AutoSkillTaskKind::General,
             "control-desk desk-doctor feature map user pov",
         ),
         (
             "control-desk",
-            "1.0.5",
+            "1.0.6",
             AutoSkillTaskKind::Coding,
             "피처 맵 사전 진단 desk-doctor gpui-id",
         ),
