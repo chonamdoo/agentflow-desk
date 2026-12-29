@@ -6,6 +6,7 @@
 <p><a href="Nara-피처맵.html">최신 시안과 피처맵 열기</a></p>
 <script>
 const q = new URLSearchParams(location.search)
+const requestedSize = q.get("size")
 const target = new URL("Nara-피처맵.html", location.href)
 const dev = q.get("dev")
 const mobile = ["Android", "iPhone", "모바일 웹"].includes(dev)
@@ -47,6 +48,7 @@ if (screen || !aliases.has(key) && q.has("screen")) {
     if (dev === "모바일 웹") q.set("device", "web")
   }
 }
+if (requestedSize) q.set("size", requestedSize)
 target.search = q.toString()
 target.hash = restricted || route === null ? "동작 대조" : location.hash
 location.replace(target.href)

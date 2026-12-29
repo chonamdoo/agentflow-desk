@@ -17,6 +17,152 @@ try {
   const catalog = new URL("Nara-피처맵.html", import.meta.url);
   await index.goto(new URL("index.html", import.meta.url).href);
   await index.waitForURL(catalog.href);
+  let dimensions;
+  if (!mode || mode === "sizes") {
+    const instructions = readFileSync(new URL("REQUESTS.md", import.meta.url), "utf8")
+      .split("\n").filter(line => line.startsWith("| ")).slice(2).map(line => {
+        const [title, state, description, links] = line.slice(2, -2).split(" | ");
+        return [state, title, description, [...links.matchAll(/\[#(\d+)\]/g)].map(match => match[1])];
+      });
+    const byTitle = (a, b) => a[1].localeCompare(b[1], "ko");
+    assert.deepEqual((await index.evaluate(() => requests)).sort(byTitle), instructions.sort(byTitle));
+    const sizes = await index.locator("#size option").evaluateAll(options => options.slice(1).map(o => o.value));
+    assert.equal(sizes.length, 30);
+    assert.equal(new Set(sizes).size, sizes.length);
+    const routes = await index.evaluate(() => [
+      ...[...shots, ...steps, ...details].map(row => row[4]),
+      ...map.map(row => row[7]).filter(Boolean),
+    ]);
+    assert.equal(routes.length, 1711 + 509);
+    const target = new URL("Nara-설정-비교.html", catalog);
+    const previews = new Map();
+    for (const href of routes) {
+      const url = new URL(href, catalog);
+      assert.equal(url.pathname, target.pathname);
+      const variant = ["platform", "device", "layout"].map(key => url.searchParams.get(key)).join("/");
+      if (!previews.has(variant)) previews.set(variant, new Set());
+      previews.get(variant).add(url.searchParams.get("screen"));
+    }
+    assert.deepEqual([...previews.keys()].sort(), [
+      "mac//a", "mac//b", "phone//a", "phone//b", "phone/web/b", "web//a", "web//b",
+    ]);
+    const checked = await index.evaluate(({ routes, sizes, themes }) => {
+      const issues = new Set(work.map(row => row[0]));
+      if (issues.size !== work.length) throw Error("중복 이슈");
+      for (const id of [...requests.flatMap(row => row[3]), ...map.map(row => row[4]).filter(Boolean)]) {
+        if (!issues.has(String(id))) throw Error("이슈 누락 #" + id);
+      }
+      const reachable = new Set([...shots, ...steps, ...audit.map(row => labels.get(row[3][0])).filter(Boolean)].map(row => row[3]));
+      for (const id of labels.keys()) {
+        if (!reachable.has(id)) throw Error("시안 진입점 누락 " + id);
+      }
+      let count = 0;
+      for (const color of themes) {
+        theme.value = color;
+        theme.dispatchEvent(new Event("change"));
+        for (const preset of sizes) {
+          size.value = preset;
+          size.dispatchEvent(new Event("change"));
+          for (const raw of routes) {
+            const wanted = new URL(raw, location.href);
+            wanted.searchParams.set("theme", color);
+            wanted.searchParams.set("size", preset);
+            if (previewLink(raw) !== wanted.href) throw Error(raw + " " + preset + " " + color);
+            count++;
+          }
+          const links = document.querySelectorAll("#grid a, #compare");
+          if (links.length < 2) throw Error("시안 링크 누락");
+          for (const link of links) {
+            const url = new URL(link.href);
+            if (url.searchParams.get("size") !== preset || url.searchParams.get("theme") !== color) throw Error(url.href);
+          }
+        }
+      }
+      return count;
+    }, { routes, sizes, themes });
+    let measured = 0;
+    for (const [variant, screens] of previews) {
+      const [platform, device, layout] = variant.split("/");
+      for (const theme of themes) {
+        const url = new URL(target);
+        const screen = platform !== "phone" && layout === "a" ? "accounts" : "answerLong";
+        url.search = new URLSearchParams({ platform, layout, theme, screen, size: "280x280" });
+        if (device) url.searchParams.set("device", device);
+        await index.goto(url.href);
+        const body = index.frameLocator("iframe").locator("body");
+        await body.locator(screen === "accounts" ? ".stage" : ".replyWrite textarea").first().waitFor();
+        const params = new URLSearchParams(await body.evaluate(el => el.ownerDocument.defaultView.naraParams));
+        assert.equal(params.get("screen"), screen, variant);
+        assert.equal(params.get("theme"), theme, variant);
+        assert.equal(params.get("mode"), layout === "a" ? "full" : "overlay", variant);
+        assert.equal(params.has("web"), platform === "web", variant);
+        assert.equal(params.get("phone"), platform === "phone" ? device || (layout === "a" ? "android" : "ios") : null, variant);
+        assert.equal(await index.locator("#size").inputValue(), "280x280");
+        const supported = new Set(await index.locator("#screen option").evaluateAll(options => options.map(o => o.value)));
+        assert.deepEqual([...screens].filter(id => !supported.has(id)), [], variant);
+        if (screen === "answerLong") {
+          await body.locator(".replyContinue").click();
+          await body.getByRole("checkbox").first().waitFor();
+          await body.locator(".replyWrite textarea").fill("직접 쓴 답\n두 번째 줄");
+          await body.getByLabel("메시지", { exact: true }).fill("우선순위가 궁금합니다.");
+        }
+        const frames = await index.evaluate(async question => {
+          const frame = document.querySelector("iframe");
+          const results = [];
+          const doc = frame.contentDocument;
+          const reachable = node => {
+            node.scrollIntoView({ block: "nearest", behavior: "instant" });
+            const r = node.getBoundingClientRect();
+            if (!node.contains(doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))) {
+              throw Error(location.href + " " + node.outerHTML.slice(0, 120));
+            }
+          };
+          for (const option of [...size.options].slice(1)) {
+            size.value = option.value;
+            size.dispatchEvent(new Event("change"));
+            await new Promise(requestAnimationFrame);
+            const view = frame.contentWindow;
+            if (frame.getBoundingClientRect().width <= 0 || !view.document.body.innerText.trim()) throw Error(location.href);
+            if (question) {
+              const card = doc.querySelector(".replyCard");
+              const composer = doc.querySelector(".compose>div,.phonewrite");
+              const attach = composer.querySelector("button[aria-label=첨부]");
+              const message = composer.querySelector("textarea");
+              const answer = card.querySelector(".replyWrite textarea");
+              const choices = card.querySelectorAll("[role=checkbox]");
+              const bounds = card.getBoundingClientRect();
+              const entry = composer.getBoundingClientRect();
+              if (entry.top - bounds.bottom < 4 || attach.getBoundingClientRect().left > entry.left + 26
+                || message.value !== "우선순위가 궁금합니다." || answer.value !== "직접 쓴 답\n두 번째 줄") throw Error(location.href);
+              for (const button of card.querySelectorAll(".replyActions button")) {
+                const r = button.getBoundingClientRect();
+                if (r.bottom > bounds.bottom + 1 || r.top < bounds.top - 1) throw Error(location.href + " " + button.innerText);
+              }
+              [attach, message, card.querySelector(".replyHead button"), choices[0], choices[choices.length - 1],
+                answer, card.querySelector(".replyContinue")].forEach(reachable);
+            }
+            results.push([new URL(location.href).searchParams.get("size"), view.innerWidth + "x" + view.innerHeight]);
+          }
+          return results;
+        }, screen === "answerLong");
+        assert.deepEqual(frames, sizes.map(value => [value, value]), variant + theme);
+        measured += frames.length;
+      }
+    }
+    await index.goto(new URL("index.html?at=ask_q&dev=Android&size=344x882&theme=light", catalog).href);
+    await index.waitForURL(url => url.searchParams.get("screen") === "answerTask");
+    assert.equal(await index.locator("#size").inputValue(), "344x882");
+    for (const [key, value] of [["platform", "mobileWeb"], ["theme", "dark"], ["screen", "answerLong"], ["size", "500x400"]]) {
+      await index.locator("#" + key).selectOption(value);
+    }
+    await index.reload();
+    assert.deepEqual(await index.evaluate(() => [platform.value, theme.value, screenPick.value, size.value]),
+      ["mobileWeb", "dark", "answerLong", "500x400"]);
+    assert.deepEqual(errors, []);
+    dimensions = { routes: routes.length, sizes: sizes.length, themes: themes.length, checked, measured };
+    if (mode === "sizes") console.log(JSON.stringify(dimensions));
+    else await index.goto(catalog.href);
+  }
   if (mode === "pair") {
     await index.locator("#tabs").getByText("피처맵", { exact: true }).click();
     await index.locator("#q").fill(query);
@@ -26,7 +172,7 @@ try {
       targetVisible: await entries.filter({ hasText: "894행" }).isVisible(),
       errors: errors.length,
     }));
-  } else {
+  } else if (mode !== "sizes") {
     const { rows, screens, coverage, requestsCount } = await index.evaluate(() => ({
       rows: map,
       screens: [...shots, ...steps, ...details].map(r => [r[3], address(r)]),
@@ -34,7 +180,7 @@ try {
       coverage: audit,
     }));
     assert.equal(rows.length, 548);
-    assert.equal(requestsCount, 37);
+    assert.equal(requestsCount, 39);
     const tabs = index.locator("#tabs button");
     assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈", "동작 대조"]);
     for (const button of await tabs.all()) {
@@ -50,6 +196,13 @@ try {
       assert.ok(route.searchParams.get("screen"), id);
     }
     const seen = new Set();
+    const expected = new Set();
+    let section;
+    for (const [i, text] of source.entries()) {
+      const heading = text.match(/^#+ (\d+)/);
+      if (heading) section = heading[1];
+      if (section !== "9" && /^\| [^ |:-].*\|$/.test(text) && !/^\|[ :|-]+$/.test(source[i + 1])) expected.add(i + 1);
+    }
     const jobs = [];
     for (const [label, title, criteria, refs, , state, result, href] of rows) {
       const line = Number(label.match(/(\d+)행$/)?.[1]);
@@ -76,6 +229,7 @@ try {
         jobs.push({ label, url: url.href, target: url.searchParams.get("screen"), theme });
       }
     }
+    assert.deepEqual(seen, expected, "정본에서 구버전 홈을 제외한 모든 행을 피처맵과 대조합니다.");
     assert.equal(jobs.length, 509 * themes.length);
     for (const prefix of ["", "browser-", "ios-", "android-", "web-"]) {
       for (const purpose of ["attach", "listen", "inbox"]) {
@@ -616,7 +770,7 @@ try {
     await Promise.all(Array.from({ length: 4 }, verify));
     assert.deepEqual(errors, []);
     const checks = { rows: seen.size, links: jobs.length, screens: ids.size, requests: requestsCount, coverage: coverage.length, features: features.length };
-    console.log(JSON.stringify(mode === "focused" ? { checks, failures: [] } : checks));
+    console.log(JSON.stringify(mode === "focused" ? { checks, failures: [] } : { ...checks, dimensions }));
   }
 } finally {
   await browser.close();
