@@ -572,30 +572,140 @@ final class SessionHtmlArtifactsTests: XCTestCase {
         await model.loadList(scope: scope, refreshToken: 101) { _ in
             throw DomainError.serverRefused(code: "token_revoked", message: "revoked")
         }
+        XCTAssertTrue(model.isAuthRevoked(for: scope))
         XCTAssertTrue(model.previewsByArtifactId.isEmpty)
         XCTAssertNil(model.expandedArtifactId)
         XCTAssertTrue(model.rawModeArtifactIds.isEmpty)
 
+        var extraRequestsAfterRevoke = 0
+        await model.loadList(scope: scope, refreshToken: 102, force: true) { _ in
+            extraRequestsAfterRevoke += 1
+            return [okArtifact]
+        }
+        model.retryList()
+        await model.loadPreview(for: okArtifact, scope: scope, itemId: "m1") { _, _, _ in
+            extraRequestsAfterRevoke += 1
+            return okPreview
+        }
+        XCTAssertEqual(extraRequestsAfterRevoke, 0)
+        XCTAssertTrue(model.groupedByItem.isEmpty)
+        XCTAssertTrue(model.previewsByArtifactId.isEmpty)
+
+        let restoredScope = SessionHtmlArtifactScope(
+            sessionId: "s1",
+            hostId: "host-a",
+            origin: "https://desk.tail.ts.net",
+            hostEnvironmentId: "env-a",
+            authContextKey: "host-a:2:standard:1",
+            pairedGeneration: 2,
+            scope: .standard
+        )
         let art3 = "tres-\(String(repeating: "3", count: 64))"
         let hugeArtifact = makeArtifact(id: art3, name: "huge.html")
-        await model.loadList(scope: scope, refreshToken: 200) { _ in
+        var lastHandledRetryNonce = model.listRetryNonce
+        model.syncScope(restoredScope)
+        XCTAssertFalse(model.isAuthRevoked(for: restoredScope))
+        await model.loadList(scope: restoredScope, refreshToken: 200) { _ in
             throw DomainError.networkFailure("offline")
         }
         XCTAssertNotNil(model.listErrorMessage)
         XCTAssertTrue(model.groupedByItem.isEmpty)
         model.retryList()
-        await model.loadList(scope: scope, refreshToken: 200, force: true) { _ in [hugeArtifact] }
+        let retryNonceAfterManual = model.listRetryNonce
+        XCTAssertEqual(retryNonceAfterManual, lastHandledRetryNonce + 1)
+        let keyBeforeRevoke = SessionHtmlArtifactsLifecycle.refreshKey(
+            scope: restoredScope,
+            refreshToken: 200,
+            listRetryNonce: model.listRetryNonce
+        )
+        let isManualRetry = SessionHtmlArtifactsLifecycle.consumeManualRetry(
+            currentNonce: model.listRetryNonce,
+            lastHandledNonce: &lastHandledRetryNonce
+        )
+        XCTAssertTrue(isManualRetry)
+        await model.loadList(scope: restoredScope, refreshToken: 200, force: isManualRetry) { _ in [hugeArtifact] }
         XCTAssertNil(model.listErrorMessage)
-        await model.loadPreview(for: hugeArtifact, scope: scope, itemId: "m1") { _, _, _ in
+
+        await model.loadPreview(for: hugeArtifact, scope: restoredScope, itemId: "m1") { _, _, _ in
+            throw SessionHtmlArtifactPreviewError.forbidden(code: "token_revoked")
+        }
+        XCTAssertTrue(model.isAuthRevoked(for: restoredScope))
+        XCTAssertEqual(model.listRetryNonce, retryNonceAfterManual)
+        XCTAssertEqual(
+            SessionHtmlArtifactsLifecycle.refreshKey(
+                scope: restoredScope,
+                refreshToken: 200,
+                listRetryNonce: model.listRetryNonce
+            ),
+            keyBeforeRevoke
+        )
+        XCTAssertFalse(
+            SessionHtmlArtifactsLifecycle.consumeManualRetry(
+                currentNonce: model.listRetryNonce,
+                lastHandledNonce: &lastHandledRetryNonce
+            )
+        )
+        model.syncScope(restoredScope)
+        XCTAssertEqual(model.listRetryNonce, retryNonceAfterManual)
+
+        let lateAfterRevoke = AsyncStream<Void>.makeStream()
+        let lateAfterRevokeRelease = AsyncStream<Void>.makeStream()
+        let sessionSwitchArtifact = makeArtifact(id: art3, name: "huge.html", sessionId: "s2")
+        let sessionSwitchScope = SessionHtmlArtifactScope(
+            sessionId: "s2",
+            hostId: "host-a",
+            origin: "https://desk.tail.ts.net",
+            hostEnvironmentId: "env-a",
+            authContextKey: "host-a:2:standard:1",
+            pairedGeneration: 2,
+            scope: .standard
+        )
+        model.syncScope(sessionSwitchScope)
+        lastHandledRetryNonce = model.listRetryNonce
+        XCTAssertFalse(model.isAuthRevoked(for: sessionSwitchScope))
+        await model.loadList(scope: sessionSwitchScope, refreshToken: 0, force: true) { _ in [sessionSwitchArtifact] }
+        let pendingPreview = Task { @MainActor in
+            await model.loadPreview(for: sessionSwitchArtifact, scope: sessionSwitchScope, itemId: "m1") { _, _, _ in
+                lateAfterRevoke.continuation.yield(())
+                lateAfterRevoke.continuation.finish()
+                for await _ in lateAfterRevokeRelease.stream { break }
+                return makePreview(artifactId: art3, sessionId: "s2", title: "huge.html")
+            }
+        }
+        for await _ in lateAfterRevoke.stream { break }
+        model.invalidateForAuthRevocation()
+        XCTAssertTrue(model.isAuthRevoked(for: sessionSwitchScope))
+        XCTAssertEqual(model.listRetryNonce, retryNonceAfterManual)
+        lateAfterRevokeRelease.continuation.finish()
+        await pendingPreview.value
+        XCTAssertTrue(model.previewsByArtifactId.isEmpty)
+        XCTAssertNil(model.expandedArtifactId)
+        XCTAssertTrue(model.rawModeArtifactIds.isEmpty)
+
+        let recoveredScope = SessionHtmlArtifactScope(
+            sessionId: "s2",
+            hostId: "host-a",
+            origin: "https://desk.tail.ts.net",
+            hostEnvironmentId: "env-a",
+            authContextKey: "host-a:3:standard:1",
+            pairedGeneration: 3,
+            scope: .standard
+        )
+        model.syncScope(recoveredScope)
+        lastHandledRetryNonce = model.listRetryNonce
+        XCTAssertFalse(model.isAuthRevoked(for: recoveredScope))
+        await model.loadList(scope: recoveredScope, refreshToken: 200, force: true) { _ in [sessionSwitchArtifact] }
+        await model.loadPreview(for: sessionSwitchArtifact, scope: recoveredScope, itemId: "m1") { _, _, _ in
             throw SessionHtmlArtifactPreviewError.tooLarge
         }
-        await model.loadList(scope: scope, refreshToken: 201) { _ in [hugeArtifact] }
-        XCTAssertEqual(model.errorsByArtifactId[hugeArtifact.id], .tooLarge)
-        model.retryPreview(hugeArtifact.id)
-        XCTAssertEqual(model.errorsByArtifactId[hugeArtifact.id], .tooLarge)
+        await model.loadList(scope: recoveredScope, refreshToken: 201) { _ in [sessionSwitchArtifact] }
+        XCTAssertEqual(model.errorsByArtifactId[sessionSwitchArtifact.id], .tooLarge)
+        model.retryPreview(sessionSwitchArtifact.id)
+        XCTAssertEqual(model.errorsByArtifactId[sessionSwitchArtifact.id], .tooLarge)
 
         model.handleHostDisappear()
         XCTAssertTrue(model.groupedByItem.isEmpty)
         XCTAssertTrue(model.errorsByArtifactId.isEmpty)
+        XCTAssertEqual(model.listRetryNonce, retryNonceAfterManual)
     }
 }

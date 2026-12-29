@@ -20,6 +20,7 @@ public final class SessionHtmlArtifactsModel {
     public private(set) var hasLoadedList = false
     public private(set) var listErrorMessage: String?
     public private(set) var listRetryNonce: UInt64 = 0
+    public private(set) var authRevokedScope: SessionHtmlArtifactScope?
 
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var lastLoadedRefreshToken: UInt64?
@@ -46,12 +47,24 @@ public final class SessionHtmlArtifactsModel {
     }
 
     public func syncScope(_ scope: SessionHtmlArtifactScope) {
+        if let authRevokedScope, authRevokedScope != scope {
+            self.authRevokedScope = nil
+        }
         if currentScope != scope {
             invalidateAll()
             currentScope = scope
         } else if !scope.canLoad {
             invalidateAll()
         }
+    }
+
+    public func isAuthRevoked(for scope: SessionHtmlArtifactScope) -> Bool {
+        authRevokedScope == scope
+    }
+
+    public func invalidateForAuthRevocation() {
+        authRevokedScope = currentScope
+        invalidateAll()
     }
 
     public func invalidateAll() {
@@ -67,12 +80,15 @@ public final class SessionHtmlArtifactsModel {
         isLoadingList = false
         hasLoadedList = false
         listErrorMessage = nil
-        listRetryNonce = 0
         lastLoadedRefreshToken = nil
     }
 
     public func retryList() {
-        guard currentScope?.canLoad == true else { return }
+        guard let currentScope,
+              currentScope.canLoad,
+              !isAuthRevoked(for: currentScope) else {
+            return
+        }
         listErrorMessage = nil
         listRetryNonce &+= 1
     }
@@ -82,7 +98,9 @@ public final class SessionHtmlArtifactsModel {
     }
 
     public func retryPreview(_ artifactId: String) {
-        guard currentScope?.canLoad == true,
+        guard let currentScope,
+              currentScope.canLoad,
+              !isAuthRevoked(for: currentScope),
               let error = errorsByArtifactId[artifactId],
               error.isRetryable else {
             return
@@ -103,6 +121,9 @@ public final class SessionHtmlArtifactsModel {
             invalidateAll()
             return
         }
+        guard !isAuthRevoked(for: scope) else {
+            return
+        }
         if !force, hasLoadedList, lastLoadedRefreshToken == refreshToken {
             return
         }
@@ -113,7 +134,8 @@ public final class SessionHtmlArtifactsModel {
             guard !Task.isCancelled,
                   generation == requestGen,
                   currentScope == scope,
-                  scope.canLoad else {
+                  scope.canLoad,
+                  !isAuthRevoked(for: scope) else {
                 return
             }
             let nextGrouped = SessionHtmlArtifactPolicy.groupByItem(
@@ -136,11 +158,14 @@ public final class SessionHtmlArtifactsModel {
                 isLoadingList = false
             }
         } catch {
-            guard !Task.isCancelled, generation == requestGen, currentScope == scope else {
+            guard !Task.isCancelled,
+                  generation == requestGen,
+                  currentScope == scope,
+                  !isAuthRevoked(for: scope) else {
                 return
             }
             if Self.isAuthLossError(error) {
-                invalidateAll()
+                invalidateForAuthRevocation()
                 return
             }
             listErrorMessage = "HTML 결과 목록을 불러오지 못했어요. 잠시 후 다시 시도해 주세요."
@@ -156,6 +181,7 @@ public final class SessionHtmlArtifactsModel {
     ) async {
         syncScope(scope)
         guard scope.canLoad,
+              !isAuthRevoked(for: scope),
               SessionHtmlArtifactPolicy.isAttributedHtmlTurnArtifact(artifact, sessionId: scope.sessionId),
               artifact.itemId?.trimmingCharacters(in: .whitespacesAndNewlines) == itemId,
               groupedByItem[itemId]?.contains(where: { $0.id == artifact.id }) == true else {
@@ -193,9 +219,9 @@ public final class SessionHtmlArtifactsModel {
                 loadingArtifactIds.remove(artifact.id)
             }
         } catch let previewError as SessionHtmlArtifactPreviewError {
-            if case .unauthorized = previewError {
-                if !Task.isCancelled, generation == requestGen, currentScope == scope {
-                    invalidateAll()
+            if Self.isAuthLossPreviewError(previewError) {
+                if !Task.isCancelled, generation == requestGen, currentScope == scope, !isAuthRevoked(for: scope) {
+                    invalidateForAuthRevocation()
                 }
                 return
             }
@@ -212,8 +238,8 @@ public final class SessionHtmlArtifactsModel {
             errorsByArtifactId[artifact.id] = previewError
         } catch {
             if Self.isAuthLossError(error) {
-                if !Task.isCancelled, generation == requestGen, currentScope == scope {
-                    invalidateAll()
+                if !Task.isCancelled, generation == requestGen, currentScope == scope, !isAuthRevoked(for: scope) {
+                    invalidateForAuthRevocation()
                 }
                 return
             }
@@ -287,7 +313,20 @@ public final class SessionHtmlArtifactsModel {
             && generation == requestGen
             && currentScope == scope
             && scope.canLoad
+            && !isAuthRevoked(for: scope)
             && groupedByItem[itemId]?.contains(where: { $0.id == artifactId }) == true
+    }
+
+    private static func isAuthLossPreviewError(_ error: SessionHtmlArtifactPreviewError) -> Bool {
+        switch error {
+        case .unauthorized:
+            return true
+        case .forbidden(let code):
+            guard let code else { return false }
+            return authLossCodes.contains(code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        default:
+            return false
+        }
     }
 
     private static func isAuthLossError(_ error: Error) -> Bool {
@@ -350,15 +389,36 @@ struct SessionHtmlArtifactsLifecycle: ViewModifier {
     let refreshToken: UInt64
     let workspace: WorkspaceClient?
 
+    static func refreshKey(
+        scope: SessionHtmlArtifactScope,
+        refreshToken: UInt64,
+        listRetryNonce: UInt64
+    ) -> String {
+        "\(scope.identityKey)|\(refreshToken)|\(listRetryNonce)"
+    }
+
+    static func consumeManualRetry(
+        currentNonce: UInt64,
+        lastHandledNonce: inout UInt64
+    ) -> Bool {
+        let isManual = currentNonce != lastHandledNonce
+        lastHandledNonce = currentNonce
+        return isManual
+    }
+
     private var refreshKey: String {
-        "\(scope.identityKey)|\(refreshToken)|\(model.listRetryNonce)"
+        Self.refreshKey(
+            scope: scope,
+            refreshToken: refreshToken,
+            listRetryNonce: model.listRetryNonce
+        )
     }
 
     func body(content: Content) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         content
             .safeAreaInset(edge: .top, spacing: 0) {
-                if scope.canLoad, let listError = model.listErrorMessage {
+                if scope.canLoad, !model.isAuthRevoked(for: scope), let listError = model.listErrorMessage {
                     HStack(spacing: AgentFlowSpace.u2) {
                         Text(listError)
                             .font(AgentFlowFont.xxs)
@@ -382,7 +442,7 @@ struct SessionHtmlArtifactsLifecycle: ViewModifier {
                 }
             }
             .onChange(of: scope, initial: true) { _, nextScope in
-                lastHandledListRetryNonce = 0
+                lastHandledListRetryNonce = model.listRetryNonce
                 model.syncScope(nextScope)
             }
             .onDisappear {
@@ -393,8 +453,14 @@ struct SessionHtmlArtifactsLifecycle: ViewModifier {
                     model.invalidateAll()
                     return
                 }
-                let isManualRetry = model.listRetryNonce != lastHandledListRetryNonce
-                lastHandledListRetryNonce = model.listRetryNonce
+                guard !model.isAuthRevoked(for: scope) else {
+                    lastHandledListRetryNonce = model.listRetryNonce
+                    return
+                }
+                let isManualRetry = Self.consumeManualRetry(
+                    currentNonce: model.listRetryNonce,
+                    lastHandledNonce: &lastHandledListRetryNonce
+                )
                 await model.loadList(
                     scope: scope,
                     refreshToken: refreshToken,
@@ -421,7 +487,7 @@ struct SessionHtmlArtifactCardsView: View {
             SessionHtmlArtifactPolicy.isAttributedHtmlTurnArtifact($0, sessionId: sessionId)
                 && $0.itemId?.trimmingCharacters(in: .whitespacesAndNewlines) == itemId
         }
-        if scope.canLoad, !validArtifacts.isEmpty {
+        if scope.canLoad, !model.isAuthRevoked(for: scope), !validArtifacts.isEmpty {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 ForEach(validArtifacts) { artifact in
                     let cardKey = "\(scope.identityKey)|\(itemId)|\(artifact.id)"
