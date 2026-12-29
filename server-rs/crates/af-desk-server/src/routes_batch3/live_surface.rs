@@ -377,6 +377,7 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
     if let CapState::Unavailable(reason) = capability_state(kind_cap, &probe) {
         return unavailable_response(kind_cap, reason, ctx.csp_host, ctx.skip_csp);
     }
+    let is_project_scoped = request_read_scope(ctx).is_restricted();
     let mut wait_for_android_boot = false;
     let mut android_alias_target_id: Option<String> = None;
     match req.kind {
@@ -418,6 +419,9 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
             #[cfg(not(any(test, feature = "test-support")))]
             let adb_path = qa_tooling::tool_path("adb");
             if serial.starts_with("avd:") {
+                if let Err(err) = qa_mobile::ensure_device_lifecycle_allowed(is_project_scoped) {
+                    return qa_error_response(err, ctx);
+                }
                 let Some(avd) = qa_mobile::parse_android_avd_target(serial) else {
                     return ctx.err(
                         StatusCode::BAD_REQUEST,
@@ -425,6 +429,13 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
                         "Invalid Android AVD device ID",
                     );
                 };
+                if qa_mobile::is_android_avd_shutting_down(avd) {
+                    return ctx.err(
+                        StatusCode::CONFLICT,
+                        "device_shutting_down",
+                        "Android emulator is currently shutting down.",
+                    );
+                }
                 let avd_claim_id = serial.to_owned();
                 if ctx
                     .state
@@ -439,6 +450,13 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
                 }
                 match qa_mobile::find_running_android_avd_serial(avd, &adb_path).await {
                     Ok(Some((existing_serial, boot_completed))) => {
+                        if qa_mobile::is_android_serial_shutting_down(&existing_serial) {
+                            return ctx.err(
+                                StatusCode::CONFLICT,
+                                "device_shutting_down",
+                                "Android emulator is currently shutting down.",
+                            );
+                        }
                         android_alias_target_id = Some(avd_claim_id);
                         req.target_id = Some(existing_serial);
                         wait_for_android_boot = !boot_completed;
@@ -486,6 +504,15 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
                     );
                 }
                 if serial.starts_with("emulator-")
+                    && qa_mobile::is_android_serial_shutting_down(serial)
+                {
+                    return ctx.err(
+                        StatusCode::CONFLICT,
+                        "device_shutting_down",
+                        "Android emulator is currently shutting down.",
+                    );
+                }
+                if serial.starts_with("emulator-")
                     && ctx.state.live_surfaces.has_any_android_avd_claim()
                 {
                     let Some(avd) = qa_mobile::avd_name_with_adb(serial, &adb_path).await else {
@@ -521,6 +548,13 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
                 );
             }
             if req.target_id.is_none() || raw_target.eq_ignore_ascii_case("booted") {
+                if is_project_scoped {
+                    return ctx.err(
+                        StatusCode::FORBIDDEN,
+                        qa_mobile::DEVICE_LIFECYCLE_FORBIDDEN_CODE,
+                        "Project-scoped mobile sessions must specify an explicit booted iOS simulator UDID.",
+                    );
+                }
                 #[cfg(any(test, feature = "test-support"))]
                 let resolved = ios::resolve_booted_ios_udid(
                     &ctx.state.live_surface_bridges.test_tool_overrides(),

@@ -22,6 +22,31 @@ pub use af_desk_core::qa_tooling::{device_tooling_present, ios_input_tooling_pre
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const AVD_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const AVD_LAUNCH_COOLDOWN: Duration = Duration::from_secs(30);
+const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+pub const DEVICE_LIFECYCLE_FORBIDDEN_CODE: &str = "forbidden";
+pub const PROJECT_SCOPED_DEVICE_LIFECYCLE_FORBIDDEN_MESSAGE: &str =
+    "Project-scoped mobile sessions cannot boot or shut down shared host devices.";
+
+pub fn ensure_device_lifecycle_allowed(is_project_scoped: bool) -> QaResult<()> {
+    if is_project_scoped {
+        return Err(QaError::new(
+            hyper::StatusCode::FORBIDDEN,
+            DEVICE_LIFECYCLE_FORBIDDEN_CODE,
+            PROJECT_SCOPED_DEVICE_LIFECYCLE_FORBIDDEN_MESSAGE,
+        ));
+    }
+    Ok(())
+}
+
+pub fn device_lifecycle_blocked_reason(
+    is_project_scoped: bool,
+    state: &str,
+) -> Option<&'static str> {
+    (is_project_scoped && !is_running_state(state))
+        .then_some(PROJECT_SCOPED_DEVICE_LIFECYCLE_FORBIDDEN_MESSAGE)
+}
 const AXE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_INPUT_TEXT_BYTES: usize = 4096;
 const MAX_HIERARCHY_NODES: usize = 512;
@@ -89,6 +114,22 @@ impl Device {
                 "touchBlockedReason".to_string(),
                 Value::String(reason.to_string()),
             );
+        }
+        payload
+    }
+
+    fn json_for_scope(&self, is_project_scoped: bool) -> Value {
+        let mut payload = self.json();
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(reason) = device_lifecycle_blocked_reason(is_project_scoped, &self.state) {
+                obj.insert("canBoot".to_string(), Value::Bool(false));
+                obj.insert(
+                    "bootBlockedReason".to_string(),
+                    Value::String(reason.to_string()),
+                );
+            } else if !is_project_scoped && !is_running_state(&self.state) {
+                obj.insert("canBoot".to_string(), Value::Bool(true));
+            }
         }
         payload
     }
@@ -380,10 +421,19 @@ impl FrameStatsSummary {
 }
 
 pub async fn devices() -> Value {
+    devices_for_scope(false).await
+}
+
+pub async fn devices_for_scope(is_project_scoped: bool) -> Value {
     let (android, ios) = tokio::join!(android_devices(), ios_devices());
     let mut all: Vec<Device> = android.into_iter().chain(ios).collect();
     sort_devices(&mut all);
-    json!({"devices": all.iter().map(Device::json).collect::<Vec<_>>()})
+    json!({
+        "devices": all
+            .iter()
+            .map(|device| device.json_for_scope(is_project_scoped))
+            .collect::<Vec<_>>()
+    })
 }
 
 fn is_running_state(state: &str) -> bool {
@@ -499,14 +549,24 @@ pub async fn find_running_android_avd_serial(
         return Err(QaError::browser("Could not list Android devices"));
     }
     let devices = parse_adb(&String::from_utf8_lossy(&output.stdout));
+    let mut matched: Option<(String, bool)> = None;
+    let mut saw_unknown_emulator = false;
     for device in devices {
         if !device.id.starts_with("emulator-") {
             continue;
         }
         let Some(name) = avd_name_with_adb(&device.id, adb_path).await else {
+            saw_unknown_emulator = true;
             continue;
         };
         if name == avd {
+            if matched.is_some() {
+                return Err(QaError::new(
+                    hyper::StatusCode::CONFLICT,
+                    "ambiguous_device",
+                    "Multiple running Android emulators match this AVD name.",
+                ));
+            }
             let boot_completed = if device.state == "device" {
                 check_android_boot_completed(&device.id, adb_path)
                     .await
@@ -514,13 +574,30 @@ pub async fn find_running_android_avd_serial(
             } else {
                 false
             };
-            if boot_completed {
-                clear_pending_android_avd(avd);
-            } else {
-                note_pending_android_avd_serial(avd, &device.id);
-            }
-            return Ok(Some((device.id, boot_completed)));
+            matched = Some((device.id, boot_completed));
         }
+    }
+    if let Some((serial, boot_completed)) = matched {
+        if saw_unknown_emulator {
+            return Err(QaError::new(
+                hyper::StatusCode::CONFLICT,
+                "ambiguous_device",
+                "An attached Android emulator could not be identified; refusing to select by AVD name.",
+            ));
+        }
+        if boot_completed {
+            clear_pending_android_avd(avd);
+        } else {
+            note_pending_android_avd_serial(avd, &serial);
+        }
+        return Ok(Some((serial, boot_completed)));
+    }
+    if saw_unknown_emulator {
+        return Err(QaError::new(
+            hyper::StatusCode::CONFLICT,
+            "device_identity_unknown",
+            "An attached Android emulator could not be identified; refusing to launch a duplicate.",
+        ));
     }
     Ok(None)
 }
@@ -1630,6 +1707,69 @@ fn note_pending_android_avd_serial(avd: &str, serial: &str) {
     }
 }
 
+#[derive(Default)]
+struct ShuttingDownTargets {
+    serials: HashSet<String>,
+    avds: HashSet<String>,
+}
+
+fn shutting_down_targets() -> &'static StdMutex<ShuttingDownTargets> {
+    static TARGETS: OnceLock<StdMutex<ShuttingDownTargets>> = OnceLock::new();
+    TARGETS.get_or_init(|| StdMutex::new(ShuttingDownTargets::default()))
+}
+
+pub fn is_android_serial_shutting_down(serial: &str) -> bool {
+    shutting_down_targets()
+        .lock()
+        .is_ok_and(|targets| targets.serials.contains(serial))
+}
+
+pub fn is_android_avd_shutting_down(avd: &str) -> bool {
+    shutting_down_targets()
+        .lock()
+        .is_ok_and(|targets| targets.avds.contains(avd))
+}
+
+fn pending_avd_for_serial(serial: &str) -> Option<String> {
+    pending_avd_launches()
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(_, entry)| entry.serial.as_deref() == Some(serial))
+        .map(|(avd, _)| avd.clone())
+}
+
+struct ShutdownGuard {
+    serial: String,
+    avd: Option<String>,
+}
+
+impl ShutdownGuard {
+    fn acquire(serial: &str, avd: Option<String>) -> Self {
+        if let Ok(mut targets) = shutting_down_targets().lock() {
+            targets.serials.insert(serial.to_owned());
+            if let Some(ref name) = avd {
+                targets.avds.insert(name.clone());
+            }
+        }
+        Self {
+            serial: serial.to_owned(),
+            avd,
+        }
+    }
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        if let Ok(mut targets) = shutting_down_targets().lock() {
+            targets.serials.remove(&self.serial);
+            if let Some(ref name) = self.avd {
+                targets.avds.remove(name);
+            }
+        }
+    }
+}
+
 fn clear_pending_android_avd_by_serial(serial: &str) {
     if let Ok(mut guard) = pending_avd_launches().lock() {
         guard.retain(|_, entry| entry.serial.as_deref() != Some(serial));
@@ -1824,6 +1964,13 @@ pub async fn boot_android_avd_cancellable(
     if cancel_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
         return Ok(AndroidAvdBootOutcome::Cancelled);
     }
+    if is_android_avd_shutting_down(avd) {
+        return Err(QaError::new(
+            hyper::StatusCode::CONFLICT,
+            "device_shutting_down",
+            "Android emulator is currently shutting down.",
+        ));
+    }
     let running_probe = tokio::select! {
         biased;
         () = wait_cancel(cancel_rx.as_deref_mut()) => {
@@ -1833,6 +1980,13 @@ pub async fn boot_android_avd_cancellable(
     };
     match running_probe {
         Ok(Some((serial, boot_completed))) => {
+            if is_android_serial_shutting_down(&serial) {
+                return Err(QaError::new(
+                    hyper::StatusCode::CONFLICT,
+                    "device_shutting_down",
+                    "Android emulator is currently shutting down.",
+                ));
+            }
             clear_pending_android_avd(avd);
             return Ok(if boot_completed {
                 AndroidAvdBootOutcome::AlreadyRunning { serial }
@@ -1842,7 +1996,10 @@ pub async fn boot_android_avd_cancellable(
         }
         Ok(None) => {}
         Err(err) => {
-            if mode == AndroidBootMode::MirrorWindowless {
+            if mode == AndroidBootMode::MirrorWindowless
+                || err.code == "ambiguous_device"
+                || err.code == "device_identity_unknown"
+            {
                 return Err(err);
             }
         }
@@ -1941,15 +2098,60 @@ async fn shutdown_android_emulator(serial: &str) -> QaResult<()> {
 }
 
 pub async fn shutdown_android_emulator_with_adb(serial: &str, adb_path: &Path) -> QaResult<()> {
+    shutdown_android_emulator_with_timeout(
+        serial,
+        adb_path,
+        SHUTDOWN_WAIT_TIMEOUT,
+        SHUTDOWN_POLL_INTERVAL,
+    )
+    .await
+}
+
+async fn android_serial_attached(serial: &str, adb_path: &Path) -> Option<bool> {
+    let output = tool_output_with_timeout(adb_path, &["devices", "-l"], AVD_PROBE_TIMEOUT)
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let devices = parse_adb(&String::from_utf8_lossy(&output.stdout));
+    Some(devices.iter().any(|device| device.id == serial))
+}
+
+pub async fn shutdown_android_emulator_with_timeout(
+    serial: &str,
+    adb_path: &Path,
+    wait_timeout: Duration,
+    poll_interval: Duration,
+) -> QaResult<()> {
     check_id(Platform::Android, serial)?;
     if !serial.starts_with("emulator-") {
         return Err(QaError::invalid("Only Android emulators can be shut down"));
     }
-    let resolved_avd = avd_name_with_adb(serial, adb_path).await;
+    let resolved_avd = avd_name_with_adb(serial, adb_path)
+        .await
+        .or_else(|| pending_avd_for_serial(serial));
+    let _shutdown_guard = ShutdownGuard::acquire(serial, resolved_avd.clone());
     let output =
         tool_output_with_timeout(adb_path, &["-s", serial, "emu", "kill"], COMMAND_TIMEOUT).await?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     if output.status.success() || stderr.contains("not found") || stderr.contains("offline") {
+        let deadline = std::time::Instant::now() + wait_timeout;
+        loop {
+            match android_serial_attached(serial, adb_path).await {
+                Some(false) | None => break,
+                Some(true) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(QaError::new(
+                            hyper::StatusCode::CONFLICT,
+                            "device_shutting_down",
+                            "Android emulator is still shutting down.",
+                        ));
+                    }
+                    tokio::time::sleep(poll_interval).await;
+                }
+            }
+        }
         if let Some(avd) = resolved_avd.as_deref() {
             clear_pending_android_avd(avd);
         }
@@ -2988,10 +3190,11 @@ Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,Ani
         write_exec(
             &fake_adb,
             &format!(
-                "#!/bin/sh\nif [ \"$1\" = \"devices\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ] && [ \"$5\" = \"name\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ] && [ \"$4\" = \"getprop\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"kill\" ]; then\n  exit 0\nfi\nexit 0\n",
+                "#!/bin/sh\nif [ \"$1\" = \"devices\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ] && [ \"$5\" = \"name\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ] && [ \"$4\" = \"getprop\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"kill\" ]; then\n  printf 'List of devices attached\\n' > \"{}\"\n  exit 0\nfi\nexit 0\n",
                 adb_devices.display(),
                 adb_avd.display(),
-                adb_boot.display()
+                adb_boot.display(),
+                adb_devices.display()
             ),
         );
         write_exec(
@@ -3087,6 +3290,126 @@ Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,Ani
             2
         );
         clear_pending_android_avd("Booting_Shutdown_AVD");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ambiguous_unknown_avd_shutdown_wait_and_scope_policy_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn write_exec(path: &Path, body: &str) {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let denied = ensure_device_lifecycle_allowed(true).unwrap_err();
+        assert_eq!(denied.status, hyper::StatusCode::FORBIDDEN);
+        assert_eq!(denied.code, DEVICE_LIFECYCLE_FORBIDDEN_CODE);
+        assert_eq!(
+            denied.message,
+            PROJECT_SCOPED_DEVICE_LIFECYCLE_FORBIDDEN_MESSAGE
+        );
+        assert!(ensure_device_lifecycle_allowed(false).is_ok());
+
+        let stopped = Device {
+            platform: Platform::Android,
+            id: "avd:Pixel_Policy".into(),
+            name: "Pixel_Policy".into(),
+            state: "stopped".into(),
+            can_touch: false,
+            touch_blocked_reason: None,
+        };
+        let scoped_json = stopped.json_for_scope(true);
+        assert_eq!(scoped_json["canBoot"], false);
+        assert_eq!(
+            scoped_json["bootBlockedReason"],
+            PROJECT_SCOPED_DEVICE_LIFECYCLE_FORBIDDEN_MESSAGE
+        );
+        let owner_json = stopped.json_for_scope(false);
+        assert_eq!(owner_json["canBoot"], true);
+        assert!(owner_json.get("bootBlockedReason").is_none());
+
+        let dir = std::env::temp_dir().join(format!("qa-mobile-avd-policy-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let emu_log = dir.join("emu.log");
+        let fake_emu = dir.join("emulator");
+        let fake_adb_dup = dir.join("adb_dup");
+        let fake_adb_unknown = dir.join("adb_unknown");
+        let fake_adb_slow_kill = dir.join("adb_slow_kill");
+        let kill_count = dir.join("kill_count");
+
+        write_exec(
+            &fake_emu,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-list-avds\" ]; then\n  printf 'Dup_AVD\\nUnknown_AVD\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+                emu_log.display()
+            ),
+        );
+        write_exec(
+            &fake_adb_dup,
+            "#!/bin/sh\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\nemulator-5554 device model:Dup_AVD\\nemulator-5556 device model:Dup_AVD\\n'\n  exit 0\nfi\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ] && [ \"$5\" = \"name\" ]; then\n  printf 'Dup_AVD\\nOK\\n'\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ] && [ \"$4\" = \"getprop\" ]; then\n  printf '1\\n'\n  exit 0\nfi\nexit 0\n",
+        );
+        write_exec(
+            &fake_adb_unknown,
+            "#!/bin/sh\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\nemulator-5558 device model:Unknown_AVD\\n'\n  exit 0\nfi\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ] && [ \"$5\" = \"name\" ]; then\n  exit 1\nfi\nexit 0\n",
+        );
+        write_exec(
+            &fake_adb_slow_kill,
+            &format!(
+                "#!/bin/sh\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"kill\" ]; then\n  touch \"{}\"\n  exit 0\nfi\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\nemulator-5568 device model:Stuck_AVD\\n'\n  exit 0\nfi\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ] && [ \"$5\" = \"name\" ]; then\n  printf 'Stuck_AVD\\nOK\\n'\n  exit 0\nfi\nexit 0\n",
+                kill_count.display()
+            ),
+        );
+
+        let dup_err = boot_android_avd_with_tools(
+            "Dup_AVD",
+            AndroidBootMode::MirrorWindowless,
+            &fake_adb_dup,
+            &fake_emu,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(dup_err.status, hyper::StatusCode::CONFLICT);
+        assert_eq!(dup_err.code, "ambiguous_device");
+        assert!(!emu_log.exists());
+
+        let unknown_err = boot_android_avd_with_tools(
+            "Unknown_AVD",
+            AndroidBootMode::MirrorWindowless,
+            &fake_adb_unknown,
+            &fake_emu,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unknown_err.status, hyper::StatusCode::CONFLICT);
+        assert_eq!(unknown_err.code, "device_identity_unknown");
+        assert!(!emu_log.exists());
+
+        let unknown_normal = boot_android_avd_with_tools(
+            "Unknown_AVD",
+            AndroidBootMode::Normal,
+            &fake_adb_unknown,
+            &fake_emu,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unknown_normal.code, "device_identity_unknown");
+        assert!(!emu_log.exists());
+
+        let shutdown_wait_err = shutdown_android_emulator_with_timeout(
+            "emulator-5568",
+            &fake_adb_slow_kill,
+            Duration::from_millis(80),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(shutdown_wait_err.status, hyper::StatusCode::CONFLICT);
+        assert_eq!(shutdown_wait_err.code, "device_shutting_down");
+        assert!(kill_count.exists());
+        assert!(!is_android_serial_shutting_down("emulator-5568"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

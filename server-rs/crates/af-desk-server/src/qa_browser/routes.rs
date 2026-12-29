@@ -55,7 +55,9 @@ pub async fn handle(
             },
             Err(err) => Err(err),
         },
-        (&Method::GET, ["mobile", "devices"]) => Ok(Reply::ok(mobile::devices().await)),
+        (&Method::GET, ["mobile", "devices"]) => Ok(Reply::ok(
+            mobile::devices_for_scope(allowed.is_some()).await,
+        )),
         (&Method::GET, ["mobile", "devices", platform, id, "screenshot"]) => {
             mobile_screenshot(platform, id).await
         }
@@ -243,24 +245,13 @@ fn boot_response_payload(
     payload
 }
 
-fn ensure_unscoped_mobile_device_lifecycle(allowed: AllowedProjects<'_>) -> QaResult<()> {
-    if allowed.is_some() {
-        return Err(QaError::new(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Project-scoped mobile sessions cannot boot or shut down shared host devices.",
-        ));
-    }
-    Ok(())
-}
-
 async fn mobile_boot(
     platform: &str,
     id: &str,
     allowed: AllowedProjects<'_>,
     body: &[u8],
 ) -> QaResult<Reply> {
-    ensure_unscoped_mobile_device_lifecycle(allowed)?;
+    mobile::ensure_device_lifecycle_allowed(allowed.is_some())?;
     let platform = Platform::parse(platform)?;
     let windowless = if body.iter().all(u8::is_ascii_whitespace) {
         false
@@ -285,7 +276,7 @@ async fn mobile_shutdown(
     id: &str,
     allowed: AllowedProjects<'_>,
 ) -> QaResult<Reply> {
-    ensure_unscoped_mobile_device_lifecycle(allowed)?;
+    mobile::ensure_device_lifecycle_allowed(allowed.is_some())?;
     let platform = Platform::parse(platform)?;
     mobile::shutdown(platform, id).await?;
     Ok(Reply::ok(json!({

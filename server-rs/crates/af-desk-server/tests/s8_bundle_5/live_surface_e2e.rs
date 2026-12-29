@@ -6285,3 +6285,197 @@ async fn unknown_avd_name_fails_closed_and_scoped_mobile_cannot_boot_or_shutdown
     let _ = fs::remove_dir_all(&tool_dir);
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn option1_project_scoped_mobile_lifecycle_policy_enforced_across_all_routes_e2e() {
+    let fixture: Value =
+        serde_json::from_str(ACCESS_AND_CAPS_FIXTURE).expect("access fixture json");
+    let expected_forbidden = &fixture["projectScopedDeviceLifecycleForbiddenResponse"];
+    let expected_status =
+        StatusCode::from_u16(expected_forbidden["status"].as_u64().expect("status") as u16)
+            .expect("status code");
+    let expected_body = &expected_forbidden["body"];
+
+    let h = TestHarness::start("option1-scoped-lifecycle").await;
+    let owner_auth = format!("Bearer {TOKEN}");
+    let tool_dir = temp_dir("option1-scoped-lifecycle-bin");
+    let fake_emu = tool_dir.join("emulator");
+    let fake_adb = tool_dir.join("adb");
+    let emu_log = tool_dir.join("emu.log");
+    let adb_log = tool_dir.join("adb.log");
+    let frame_file = tool_dir.join("frame.bin");
+    let dump_file = tool_dir.join("dumpsys.txt");
+    fs::write(&frame_file, minimal_png(1080, 2400)).expect("write frame");
+    fs::write(&dump_file, "mDreamingLockscreen=false\n").expect("write dumpsys");
+
+    write_executable(
+        &fake_emu,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-list-avds\" ]; then\n  printf 'Pixel_Policy\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+            emu_log.display()
+        ),
+    );
+    write_executable(
+        &fake_adb,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\nemulator-5570 device model:Existing_Phone\\n'\n  exit 0\nfi\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ] && [ \"$5\" = \"name\" ]; then\n  printf 'Existing_Phone\\nOK\\n'\n  exit 0\nfi\nif [ \"$3\" = \"exec-out\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$4\" = \"dumpsys\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 0\n",
+            adb_log.display(),
+            frame_file.display(),
+            dump_file.display()
+        ),
+    );
+
+    let bridges = &h.server.state().batch3_state.live_surface_bridges;
+    bridges.set_test_tool_path("adb", Some(fake_adb));
+    bridges.set_test_tool_path("emulator", Some(fake_emu));
+
+    let (ts_port, ts_stop) = h.spawn_tailscale_ingress("phone.tailnet.ts.net").await;
+    let (scoped_token, _) = h.issue_mobile_token(
+        "scoped-opt1",
+        "mobile:standard",
+        "phone.tailnet.ts.net",
+        vec![h.allowed_project_id.clone()],
+    );
+    let scoped_auth = format!("Bearer {scoped_token}");
+
+    let (qa_boot_st, qa_boot_body) = http_json(
+        ts_port,
+        Method::POST,
+        "/api/qa/mobile/devices/android/avd:Pixel_Policy/boot",
+        Some(&scoped_auth),
+        Some("phone.tailnet.ts.net"),
+        None,
+        Some(json!({ "windowless": true })),
+    )
+    .await;
+    assert_eq!(qa_boot_st, expected_status, "{qa_boot_body}");
+    assert_eq!(&qa_boot_body, expected_body);
+
+    let (qa_shut_st, qa_shut_body) = http_json(
+        ts_port,
+        Method::POST,
+        "/api/qa/mobile/devices/android/emulator-5570/shutdown",
+        Some(&scoped_auth),
+        Some("phone.tailnet.ts.net"),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(qa_shut_st, expected_status, "{qa_shut_body}");
+    assert_eq!(&qa_shut_body, expected_body);
+
+    let (mirror_avd_st, mirror_avd_body) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&scoped_auth),
+        Some("phone.tailnet.ts.net"),
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "avd:Pixel_Policy",
+            "viewerMode": "mobile_single",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(mirror_avd_st, expected_status, "{mirror_avd_body}");
+    assert_eq!(&mirror_avd_body, expected_body);
+    assert!(!emu_log.exists());
+    assert!(!adb_log.exists());
+
+    let (mirror_ios_booted_st, mirror_ios_booted_body) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&scoped_auth),
+        Some("phone.tailnet.ts.net"),
+        None,
+        Some(json!({
+            "kind": "ios",
+            "targetId": "booted",
+            "viewerMode": "mobile_single",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(
+        mirror_ios_booted_st,
+        StatusCode::FORBIDDEN,
+        "{mirror_ios_booted_body}"
+    );
+
+    let (allow_st, allow_created) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&scoped_auth),
+        Some("phone.tailnet.ts.net"),
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "emulator-5570",
+            "viewerMode": "mobile_single",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(allow_st, StatusCode::CREATED, "{allow_created}");
+    let allow_surface_id = allow_created["surfaceId"]
+        .as_str()
+        .expect("surfaceId")
+        .to_string();
+
+    let (del_st, _) = http_json(
+        ts_port,
+        Method::DELETE,
+        &format!("/api/live-surfaces/{allow_surface_id}"),
+        Some(&scoped_auth),
+        Some("phone.tailnet.ts.net"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(del_st, StatusCode::OK);
+    assert!(
+        !fs::read_to_string(&adb_log)
+            .unwrap_or_default()
+            .contains("emu kill")
+    );
+
+    let (owner_avd_st, owner_avd_created) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "avd:Pixel_Policy",
+            "viewerMode": "docked",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(owner_avd_st, StatusCode::CREATED, "{owner_avd_created}");
+    let owner_surf_id = owner_avd_created["surfaceId"]
+        .as_str()
+        .expect("owner surf id")
+        .to_string();
+    let (owner_del_st, _) = http_json(
+        h.server.port(),
+        Method::DELETE,
+        &format!("/api/live-surfaces/{owner_surf_id}"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(owner_del_st, StatusCode::OK);
+
+    let _ = ts_stop.send(true);
+    let _ = fs::remove_dir_all(&tool_dir);
+    h.shutdown().await;
+}
