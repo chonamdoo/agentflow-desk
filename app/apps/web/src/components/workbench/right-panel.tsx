@@ -175,7 +175,7 @@ export function SessionRightStack({
   showOverview?: boolean;
   className?: string;
 }) {
-  const { lang } = useI18n();
+  const { t, lang } = useI18n();
   const locale = lang === "ko" ? "ko" : "en";
   const client = useClient();
   const session = useSession(sessionId);
@@ -465,8 +465,20 @@ export function SessionRightStack({
   const showStack = showOverview || Boolean(activePip);
   if (!showStack && !liveSurfaces.dialog) return null;
 
+  const sessionStatusLabel = session
+    ? `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`
+    : null;
   const hostHeaderContent = (
     <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
+      {sessionStatusLabel && (
+        <div
+          data-testid="overview-session-status"
+          className="flex min-h-8 items-center justify-between gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-2 py-1 text-[length:var(--t-2xs)]"
+        >
+          <span className="text-[var(--fg3)]">{locale === "ko" ? "상태" : "Status"}</span>
+          <span className="truncate font-medium text-[var(--fg)]">{sessionStatusLabel}</span>
+        </div>
+      )}
       <HostLocationRow projectId={session?.projectId ?? undefined} />
       {pressureKind !== null && <HostResourceNote resources={hostResources} variant="stack" />}
       {showHostSection && (

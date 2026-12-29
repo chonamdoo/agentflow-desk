@@ -366,10 +366,6 @@ struct RecentSessionsSheet: View {
         NaraSheet(title: "최근 대화", onClose: onClose) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 let hasActiveFilter = recentFilter != .all || !recentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                NaraConversationFilterCapsules(
-                    selected: $recentFilter,
-                    counts: projection.counts
-                )
                 WorkspaceSearchField(text: $recentQuery, prompt: "대화 또는 승인 제목 검색") {}
                 if projection.items.isEmpty && !hasActiveFilter {
                     NaraNote(message: "최근 대화가 없어요.", tone: .neutral)

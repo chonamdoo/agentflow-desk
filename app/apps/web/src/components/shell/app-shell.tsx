@@ -37,7 +37,7 @@ import { visitedConversation } from "@/lib/last-conversation";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSession, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { resolveResponsiveSnapshot } from "@/lib/responsive-tier";
-import { hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
+import { hasOverviewPanel, hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import {
   focusParentAfterSheet,
@@ -339,8 +339,11 @@ function Workspace() {
   const hasChild = Boolean(sideChatParentId && layout.childThread?.sessionId === sideChatParentId);
   const hasSessionDock =
     hasWorkbench || (Boolean(params.sessionId) && hasSessionPanel(currentSession));
+  const hasDockPanel = Boolean(sideChatParentId && (hasSessionDock || hasSideChat || hasChild));
   const panel =
-    sideChatParentId && (hasSessionDock || hasSideChat || hasChild) ? sideChatParentId : null;
+    sideChatParentId && (hasDockPanel || hasOverviewPanel(currentSession))
+      ? sideChatParentId
+      : null;
   const sideChatFallback =
     panel && hasSideChat && (!hasSessionDock || layout.rightTab === "side-chat")
       ? panel
@@ -357,8 +360,12 @@ function Workspace() {
   const effectiveBottomChrome =
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
   const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
-  const inlineDockOpen = Boolean(panel && rightPanelLayout.mode === "inline" && layout.rightOpen);
-  const rightOverviewVisible = Boolean(panel && !inlineDockOpen && responsive.showRightOverview);
+  const inlineDockOpen = Boolean(
+    hasDockPanel && rightPanelLayout.mode === "inline" && layout.rightOpen,
+  );
+  const rightOverviewVisible = Boolean(
+    panel && !inlineDockOpen && layout.rightOpen && responsive.showRightOverview,
+  );
   const activeHostProjectId = currentSession?.projectId ?? routeProject?.id;
   const dockWide =
     inlineDockOpen &&
@@ -490,7 +497,7 @@ function Workspace() {
                   <Outlet />
                 </UnifiedHeaderProvider>
               </div>
-              {panel && !inlineDockOpen && !viewport.phone ? (
+              {panel && !inlineDockOpen && layout.rightOpen && !viewport.phone ? (
                 <SessionRightStack sessionId={panel} showOverview={responsive.showRightOverview} />
               ) : null}
             </div>
@@ -547,7 +554,7 @@ function Workspace() {
             </SheetContent>
           </Sheet>
         )}
-        {panel && rightPanelLayout.mode === "inline" && layout.rightOpen && (
+        {hasDockPanel && rightPanelLayout.mode === "inline" && layout.rightOpen && (
           <>
             <ResizeHandle
               label="Resize panel"

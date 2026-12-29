@@ -70,7 +70,7 @@ import { useProject, useSession } from "@/lib/queries";
 import { runnerStatusText } from "@/lib/runner-status";
 import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
 import { isWorkSession } from "@/lib/session-filter";
-import { hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
+import { hasOverviewPanel, hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
@@ -224,7 +224,10 @@ export function ThreadHeader({
 
   const everyday = isEverydaySession(session);
   const hasDetailsPanel = hasRightPanel(session) || (!hideProjectMenu && hasSessionPanel(session));
-  const canTogglePanel = hasDetailsPanel || layout.sideChat?.parentSessionId === session.id;
+  const canTogglePanel =
+    hasDetailsPanel ||
+    hasOverviewPanel(session) ||
+    layout.sideChat?.parentSessionId === session.id;
   const projectMenu = !hideProjectMenu && session.role !== "orchestrator" ? project : undefined;
   const trimmedTitle = session.title?.trim();
   const normalizedTitle =

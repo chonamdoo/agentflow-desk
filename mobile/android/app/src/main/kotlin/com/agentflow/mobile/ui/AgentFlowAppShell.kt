@@ -971,6 +971,9 @@ fun AgentFlowAppShell(
         null
     }
     val overviewBindings = SessionOverviewBindings(
+        sessionStatusLabel = projectSessionState.session
+            ?.takeIf { activeSessionId != null && it.sessionId == activeSessionId }
+            ?.statusLabelKo,
         data = sessionOverviewState.data.takeIf { activeSessionId != null && it.sessionId == activeSessionId }
             ?: com.agentflow.mobile.core.model.SessionOverviewData(),
         workItems = if (activeSessionId != null && projectSessionState.sessionId == activeSessionId) {

@@ -224,10 +224,6 @@ struct ProjectWorkspace: View {
                     .disabled(context.estopActive)
                     .accessibilityIdentifier("project-new-session-button")
                 }
-                NaraConversationFilterCapsules(
-                    selected: $conversationFilter,
-                    counts: projection.counts
-                )
                 WorkspaceSearchField(text: $sessionQuery, prompt: "대화 또는 승인 제목 검색") {}
                 if let pinErrorMessage {
                     NaraNote(

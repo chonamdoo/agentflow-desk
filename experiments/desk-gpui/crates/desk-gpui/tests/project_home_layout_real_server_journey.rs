@@ -1762,7 +1762,6 @@ fn footer_cells(
     footer: gpui::Bounds<gpui::Pixels>,
 ) -> Vec<gpui::Bounds<gpui::Pixels>> {
     let cells: Vec<_> = [
-        "sidebar-footer-stop",
         "sidebar-footer-tools",
         "sidebar-footer-usage",
         "sidebar-footer-settings",

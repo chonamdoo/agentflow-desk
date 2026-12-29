@@ -342,8 +342,7 @@ const SIDEBAR_NAV_PROBE_KEYS: [&str; 3] = [
     "sidebar-nav-confirm",
 ];
 
-const SIDEBAR_FOOTER_PROBE_KEYS: [&str; 4] = [
-    "sidebar-footer-stop",
+const SIDEBAR_FOOTER_PROBE_KEYS: [&str; 3] = [
     "sidebar-footer-tools",
     "sidebar-footer-usage",
     "sidebar-footer-settings",
@@ -2042,123 +2041,6 @@ impl Render for TaskListPane {
 }
 
 impl TaskListPane {
-    fn render_filter_capsules(
-        &self,
-        palette: &ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let counts = self.filter_capsule_counts();
-        let selected = self.conversation_filter;
-        let lang = self.display_lang;
-        let make_capsule = |filter: ConversationFilter, id: &'static str| {
-            let is_selected = selected == filter;
-            let state = if is_selected {
-                RowState::Selected
-            } else {
-                RowState::Normal
-            };
-            let base = div()
-                .flex_1()
-                .min_w(px(nara_layout::ZERO_PX))
-                .h(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
-                .px(px(space::S2U))
-                .rounded(px(space::S3_5U))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(space::S1_5U))
-                .when(!is_selected, |el| el.hover(|s| s.bg(rgba(palette.hov))))
-                .child(
-                    div()
-                        .truncate()
-                        .whitespace_nowrap()
-                        .text_size(px(type_scale::XS2))
-                        .font_weight(if is_selected {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .child(filter.label(lang)),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(type_scale::XS2))
-                        .text_color(if is_selected {
-                            rgb(palette.fg2)
-                        } else {
-                            rgb(palette.fg4)
-                        })
-                        .child(counts.count_for(filter).to_string()),
-                );
-            apply_nara_row_style(base, state, palette)
-                .id(id)
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_conversation_filter(filter, cx);
-                }))
-        };
-        div()
-            .id("sidebar-filter-capsules")
-            .w_full()
-            .flex_shrink_0()
-            .px(px(space::S2U))
-            .pb(px(space::S1_5U))
-            .flex()
-            .flex_col()
-            .gap(px(space::S1U))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S1U))
-                    .child(make_capsule(ConversationFilter::All, "sidebar-flt-all"))
-                    .child(make_capsule(ConversationFilter::Running, "sidebar-flt-run")),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S1U))
-                    .child(make_capsule(
-                        ConversationFilter::Waiting,
-                        "sidebar-flt-wait",
-                    ))
-                    .child(make_capsule(ConversationFilter::Unread, "sidebar-flt-new"))
-                    .child(
-                        div()
-                            .id("sidebar-filter-search-btn")
-                            .flex_shrink_0()
-                            .size(px(nara_layout::FILTER_CAPSULE_HEIGHT_PX))
-                            .rounded(px(radius::SM))
-                            .bg(if self.filter_focused {
-                                rgba(palette.sel)
-                            } else {
-                                crate::theme::transparent()
-                            })
-                            .hover(|s| s.bg(rgba(palette.hov)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.focus_filter(window, cx);
-                            }))
-                            .child(icon_svg(
-                                IconName::Search,
-                                component_size::ICON_SM,
-                                Hsla::from(rgb(if self.filter_focused {
-                                    palette.fg
-                                } else {
-                                    palette.fg3
-                                })),
-                            )),
-                    ),
-            )
-    }
-
     pub(crate) fn sidebar_shell(&self) -> gpui::Div {
         let palette = ThemePalette::for_mode(self.theme_mode);
         let brand_header_pad_left = if crate::theme::TRAFFIC_LIGHT_INSET_PX > nara_layout::ZERO_PX {
@@ -2430,26 +2312,6 @@ impl TaskListPane {
             current: None,
             palette,
         };
-        let (stop_icon, stop_label) = if self.all_stopped {
-            (IconName::Play, UiCopyKey::SidebarStoppedAll.text(lang))
-        } else {
-            (IconName::Stop, UiCopyKey::SidebarStopAll.text(lang))
-        };
-        let on_toggle_stop = self.on_toggle_stop.clone();
-        let stop = render_primary_sidebar_row(
-            "sidebar-footer-stop",
-            stop_icon,
-            stop_label,
-            self.all_stopped,
-            None,
-            palette,
-        )
-        .tab_index(0)
-        .on_click(move |_, _, _| {
-            if let Some(handler) = on_toggle_stop.as_ref() {
-                handler();
-            }
-        });
         let settings = render_primary_sidebar_row(
             "sidebar-footer-settings",
             IconName::Settings,
@@ -2490,12 +2352,8 @@ impl TaskListPane {
                                 map.insert(key, bounds);
                             }
                         } else {
-                            let keys = [
-                                SIDEBAR_FOOTER_PROBE_KEYS[0],
-                                SIDEBAR_FOOTER_PROBE_KEYS[1],
-                                SIDEBAR_FOOTER_PROBE_KEYS[3],
-                            ];
-                            map.remove(SIDEBAR_FOOTER_PROBE_KEYS[2]);
+                            let keys = [SIDEBAR_FOOTER_PROBE_KEYS[0], SIDEBAR_FOOTER_PROBE_KEYS[2]];
+                            map.remove(SIDEBAR_FOOTER_PROBE_KEYS[1]);
                             for (key, bounds) in keys.iter().zip(children) {
                                 map.insert(key, bounds);
                             }
@@ -2503,7 +2361,6 @@ impl TaskListPane {
                     }
                 })
             })
-            .child(footer_cell(true, stop.into_any_element()))
             .child(footer_cell(false, tools.into_any_element()))
             .when_some(usage, |el, row| {
                 el.child(footer_cell(true, row.into_any_element()))
@@ -2652,8 +2509,7 @@ impl TaskListPane {
             .flex()
             .flex_col()
             .child(primary_nav)
-            .when(has_query || self.filter_focused, |el| el.child(filter_box))
-            .child(self.render_filter_capsules(palette, cx));
+            .when(has_query || self.filter_focused, |el| el.child(filter_box));
 
         let nav_probe = self.layout_probe.clone();
         let nav_height = Rc::clone(&self.sidebar_nav_height);
