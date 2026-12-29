@@ -92,7 +92,7 @@ impl SchedulePresetMode {
     pub fn from_wire(raw: Option<&str>) -> Self {
         match raw {
             Some("interval") => Self::Interval,
-            Some("weekly") => Self::Weekly,
+            Some("weekdays" | "weekly") => Self::Weekly,
             Some("monthly") => Self::Monthly,
             Some("custom") => Self::Custom,
             Some("first_chat") => Self::FirstChat,
@@ -339,15 +339,34 @@ impl RoutineModalState {
                     .clone()
                     .unwrap_or_else(|| "*/15 * * * *".to_string()),
                 SchedulePresetMode::Monthly => {
-                    format!(
-                        "{}:{}",
-                        routine.day_of_month.unwrap_or(1),
-                        routine.time_of_day.as_deref().unwrap_or("09:00")
-                    )
+                    let day = routine
+                        .day_of_month
+                        .filter(|&d| (1..=31).contains(&d))
+                        .or_else(|| parse_cron_fixed_dom(routine.cron.as_deref()))
+                        .unwrap_or(1);
+                    let hhmm = routine
+                        .time_of_day
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| parse_hhmm(s).is_some())
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            parse_cron_fixed_time(routine.cron.as_deref())
+                                .map(|(h, m)| format!("{h:02}:{m:02}"))
+                        })
+                        .unwrap_or_else(|| "09:00".to_string());
+                    format!("{day}:{hhmm}")
                 }
                 _ => routine
                     .time_of_day
-                    .clone()
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| parse_hhmm(s).is_some())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        parse_cron_fixed_time(routine.cron.as_deref())
+                            .map(|(h, m)| format!("{h:02}:{m:02}"))
+                    })
                     .unwrap_or_else(|| "09:00".to_string()),
             };
             self.schedule_arg_composer.replace_text_in_range(None, &arg);
@@ -413,6 +432,10 @@ impl RoutineModalState {
                         let mut fields = routine.cron.as_deref()?.split_whitespace();
                         let days = fields.nth(4)?;
                         fields.next().is_none().then(|| days.to_owned())
+                    })
+                    .or_else(|| {
+                        (routine.schedule_mode.as_deref() == Some("weekdays"))
+                            .then(|| "1,2,3,4,5".to_string())
                     })
             } else {
                 None
@@ -626,7 +649,7 @@ impl RoutineModalState {
                     Some((d, rest)) => (d.trim().parse::<u8>().ok()?, rest),
                     None => (1, if arg.is_empty() { "09:00" } else { arg }),
                 };
-                if !(1..=28).contains(&day) {
+                if !(1..=31).contains(&day) {
                     return None;
                 }
                 let (h, m) = parse_hhmm(hhmm)?;
@@ -705,16 +728,23 @@ impl RoutineModalState {
         } else {
             None
         };
-        let time_of_day = if schedule_changed
-            && matches!(
-                self.mode,
-                SchedulePresetMode::Daily | SchedulePresetMode::Weekly
-            ) {
-            Some(if arg.is_empty() {
-                "09:00".to_string()
-            } else {
-                arg.to_owned()
-            })
+        let time_of_day = if schedule_changed {
+            match self.mode {
+                SchedulePresetMode::Daily | SchedulePresetMode::Weekly => Some(if arg.is_empty() {
+                    "09:00".to_string()
+                } else {
+                    arg.to_owned()
+                }),
+                SchedulePresetMode::Monthly => {
+                    let hhmm = match arg.split_once(':') {
+                        Some((_, rest)) => rest,
+                        None if arg.is_empty() => "09:00",
+                        None => arg,
+                    };
+                    parse_hhmm(hhmm).map(|(h, m)| format!("{h:02}:{m:02}"))
+                }
+                _ => None,
+            }
         } else {
             None
         };
@@ -843,6 +873,27 @@ fn parse_hhmm(raw: &str) -> Option<(u8, u8)> {
     }
 }
 
+fn parse_cron_fixed_time(cron: Option<&str>) -> Option<(u8, u8)> {
+    let raw = cron?.trim();
+    let fields: Vec<&str> = raw.split_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
+    }
+    let m = fields[0].parse::<u8>().ok()?;
+    let h = fields[1].parse::<u8>().ok()?;
+    (h <= 23 && m <= 59).then_some((h, m))
+}
+
+fn parse_cron_fixed_dom(cron: Option<&str>) -> Option<u8> {
+    let raw = cron?.trim();
+    let fields: Vec<&str> = raw.split_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
+    }
+    let d = fields[2].parse::<u8>().ok()?;
+    (1..=31).contains(&d).then_some(d)
+}
+
 fn current_utc_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -857,22 +908,10 @@ fn is_dst_observed_zone(raw: &str) -> bool {
             | "america/denver"
             | "america/chicago"
             | "america/new_york"
-            | "america/toronto"
-            | "america/vancouver"
-            | "america/mexico_city"
             | "europe/london"
             | "europe/berlin"
             | "europe/paris"
-            | "europe/amsterdam"
-            | "europe/brussels"
-            | "europe/madrid"
-            | "europe/rome"
-            | "europe/stockholm"
-            | "europe/zurich"
-            | "europe/athens"
-            | "europe/helsinki"
             | "australia/sydney"
-            | "pacific/auckland"
     )
 }
 
@@ -884,27 +923,13 @@ fn resolve_preview_tz_offset_minutes(raw: &str) -> Option<i32> {
     let named = match trimmed.to_ascii_lowercase().as_str() {
         "asia/seoul" | "asia/tokyo" | "kst" | "jst" => Some(540),
         "utc" | "etc/utc" | "gmt" | "europe/london" => Some(0),
-        "america/los_angeles" | "america/vancouver" | "pst" => Some(-480),
-        "america/denver" | "america/phoenix" | "mst" => Some(-420),
-        "america/chicago" | "america/mexico_city" | "cst" => Some(-360),
-        "america/new_york" | "america/toronto" | "est" => Some(-300),
-        "america/sao_paulo" => Some(-180),
-        "europe/berlin" | "europe/paris" | "europe/amsterdam" | "europe/brussels"
-        | "europe/madrid" | "europe/rome" | "europe/stockholm" | "europe/zurich" | "cet" => {
-            Some(60)
-        }
-        "europe/athens" | "europe/helsinki" => Some(120),
-        "europe/moscow" => Some(180),
-        "asia/dubai" => Some(240),
-        "asia/karachi" => Some(300),
-        "asia/kolkata" | "asia/calcutta" | "ist" => Some(330),
-        "asia/dhaka" => Some(360),
-        "asia/bangkok" | "asia/jakarta" | "asia/ho_chi_minh" => Some(420),
-        "asia/shanghai" | "asia/singapore" | "asia/hong_kong" | "asia/taipei" | "asia/manila"
-        | "asia/kuala_lumpur" => Some(480),
+        "america/los_angeles" | "pst" => Some(-480),
+        "america/denver" | "mst" => Some(-420),
+        "america/chicago" | "cst" => Some(-360),
+        "america/new_york" | "est" => Some(-300),
+        "europe/berlin" | "europe/paris" | "cet" => Some(60),
+        "asia/shanghai" | "asia/singapore" | "asia/hong_kong" => Some(480),
         "australia/sydney" => Some(600),
-        "pacific/auckland" => Some(720),
-        "pacific/honolulu" => Some(-600),
         _ => None,
     };
     if named.is_some() {
@@ -1204,6 +1229,8 @@ fn expand_next_cron_runs(
 
 pub type SubmitRoutineHandler = Arc<dyn Fn(RoutineSavePayload) + Send + Sync>;
 pub type CloseRoutineHandler = Arc<dyn Fn() + Send + Sync>;
+pub(crate) type LoadWorkflowsHandler =
+    Arc<dyn Fn(String, async_channel::Sender<Vec<WorkflowDefinitionRecord>>) + Send + Sync>;
 
 pub struct RoutineModal {
     pub focus_handle: FocusHandle,
@@ -1226,6 +1253,7 @@ pub struct RoutineModal {
     on_submit: SubmitRoutineHandler,
     on_close: CloseRoutineHandler,
     pub(crate) read_words: words::ReadWordsHandler,
+    pub(crate) load_workflows: LoadWorkflowsHandler,
 }
 
 impl RoutineModal {
@@ -1255,7 +1283,38 @@ impl RoutineModal {
             on_submit,
             on_close,
             read_words: words::not_connected(),
+            load_workflows: Arc::new(|_, _| {}),
         }
+    }
+
+    fn select_bot(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        if self.state.editing_routine_id.is_some() || self.state.bot_id == bot_id {
+            return;
+        }
+        let needs_fetch = !self.state.workflows_by_bot.contains_key(&bot_id);
+        self.state.select_bot(bot_id.clone());
+        if needs_fetch {
+            let (done, rx) = async_channel::bounded(1);
+            (self.load_workflows)(bot_id.clone(), done);
+            cx.spawn(async move |this, cx| {
+                let Ok(workflows) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |modal, cx| {
+                    if modal.state.editing_routine_id.is_some() || modal.state.bot_id != bot_id {
+                        return;
+                    }
+                    modal
+                        .state
+                        .workflows_by_bot
+                        .insert(bot_id, workflows.clone());
+                    modal.state.available_workflows = workflows;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
     }
 
     fn switch_field(&mut self, target: RoutineField, window: &mut Window, cx: &mut Context<Self>) {
@@ -1910,8 +1969,7 @@ impl Render for RoutineModal {
                         })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state.select_bot(id.clone());
-                            cx.notify();
+                            this.select_bot(id.clone(), cx);
                         }))
                         .child(label),
                 );
@@ -3152,7 +3210,7 @@ mod tests {
             schedule_mode: Some("interval".to_string()),
             interval_hours: Some(2),
             title: Some("2시간 점검".to_string()),
-            timezone: Some("Asia/Kolkata".to_string()),
+            timezone: Some("UTC+05:30".to_string()),
             paused: Some(true),
             ..Default::default()
         };
@@ -3164,9 +3222,9 @@ mod tests {
             false,
         );
         assert_eq!(state.schedule_arg_composer.text(), "120");
-        assert_eq!(state.timezone(), "Asia/Kolkata");
+        assert_eq!(state.timezone(), "UTC+05:30");
         assert_eq!(
-            state.preview_next_runs(now_ms, 3).expect("kolkata 120m"),
+            state.preview_next_runs(now_ms, 3).expect("offset 120m"),
             vec![
                 "2026-12-29 (화) 06:00",
                 "2026-12-29 (화) 08:00",
@@ -3174,6 +3232,26 @@ mod tests {
             ]
         );
 
+        let unsupported_tz = BotRoutineSummary {
+            timezone: Some("Asia/Kolkata".to_string()),
+            ..existing.clone()
+        };
+        state.reset_for_bot(
+            "bot-1".to_string(),
+            Some(&unsupported_tz),
+            Vec::new(),
+            HostMode::Normal,
+            false,
+        );
+        assert!(state.preview_next_runs(now_ms, 3).is_err());
+
+        state.reset_for_bot(
+            "bot-1".to_string(),
+            Some(&existing),
+            Vec::new(),
+            HostMode::Normal,
+            false,
+        );
         state.schedule_arg_composer.clear();
         state
             .schedule_arg_composer
@@ -3196,7 +3274,7 @@ mod tests {
             schedule_mode: Some("weekly".to_string()),
             time_of_day: Some("09:00".to_string()),
             days_of_week: Some(vec!["mon".into(), "wed".into(), "fri".into()]),
-            timezone: Some("Asia/Bangkok".to_string()),
+            timezone: Some("UTC+07:00".to_string()),
             paused: Some(true),
             ..Default::default()
         };
@@ -3205,7 +3283,7 @@ mod tests {
             schedule_mode: Some("weekly".to_string()),
             time_of_day: Some("09:00".to_string()),
             cron: Some("0 9 * * 1,3,5".to_string()),
-            timezone: Some("Asia/Bangkok".to_string()),
+            timezone: Some("UTC+07:00".to_string()),
             paused: Some(true),
             ..Default::default()
         };
@@ -3234,6 +3312,110 @@ mod tests {
                 "2026-12-30 (수) 09:00",
                 "2027-01-01 (금) 09:00",
                 "2027-01-04 (월) 09:00",
+            ]
+        );
+
+        let unsupported_bkk = BotRoutineSummary {
+            timezone: Some("Asia/Bangkok".to_string()),
+            ..routine_named
+        };
+        a.reset_for_bot(
+            "bot".into(),
+            Some(&unsupported_bkk),
+            vec![],
+            HostMode::Normal,
+            false,
+        );
+        assert!(a.preview_next_runs(now_ms, 3).is_err());
+
+        let weekdays_routine = BotRoutineSummary {
+            routine_id: "rt-weekdays".to_string(),
+            schedule_mode: Some("weekdays".to_string()),
+            time_of_day: Some("09:00".to_string()),
+            timezone: Some("UTC".to_string()),
+            paused: Some(true),
+            ..Default::default()
+        };
+        a.reset_for_bot(
+            "bot".into(),
+            Some(&weekdays_routine),
+            vec![],
+            HostMode::Normal,
+            false,
+        );
+        assert_eq!(a.mode, SchedulePresetMode::Weekly);
+        assert_eq!(
+            a.preview_next_runs(now_ms, 5)
+                .expect("weekdays skip sat/sun"),
+            vec![
+                "2026-12-29 (화) 09:00",
+                "2026-12-30 (수) 09:00",
+                "2026-12-31 (목) 09:00",
+                "2027-01-01 (금) 09:00",
+                "2027-01-04 (월) 09:00",
+            ]
+        );
+    }
+
+    #[test]
+    fn monthly_cron_fallback_title_only_edit_time_edit_and_day_31_preview() {
+        let now_ms = 1_798_502_400_000_i64;
+        let monthly_cron_only = BotRoutineSummary {
+            routine_id: "rt-m15".to_string(),
+            schedule_mode: Some("monthly".to_string()),
+            cron: Some("30 8 15 * *".to_string()),
+            timezone: Some("UTC".to_string()),
+            title: Some("월간 보고".to_string()),
+            paused: Some(true),
+            ..Default::default()
+        };
+        let mut state = RoutineModalState::default();
+        state.reset_for_bot(
+            "bot-m".into(),
+            Some(&monthly_cron_only),
+            vec![],
+            HostMode::Normal,
+            false,
+        );
+        assert_eq!(state.schedule_arg_composer.text(), "15:08:30");
+        state.title_composer.clear();
+        state
+            .title_composer
+            .replace_text_in_range(None, "월간 보고 수정");
+        let RoutineSavePayload::Patch { patch, .. } = state.build_payload().expect("title patch")
+        else {
+            panic!("expected patch");
+        };
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            serde_json::json!({"title":"월간 보고 수정"})
+        );
+
+        state.schedule_arg_composer.clear();
+        state
+            .schedule_arg_composer
+            .replace_text_in_range(None, "15:10:00");
+        let RoutineSavePayload::Patch { patch, .. } = state.build_payload().expect("time patch")
+        else {
+            panic!("expected patch");
+        };
+        assert_eq!(patch.time_of_day.as_deref(), Some("10:00"));
+        assert_eq!(patch.day_of_month, Some(15));
+        assert_eq!(patch.cron.as_deref(), Some("0 10 15 * *"));
+
+        state.reset_for_bot("bot-m".into(), None, vec![], HostMode::Normal, false);
+        state.mode = SchedulePresetMode::Monthly;
+        state.schedule_arg_composer.clear();
+        state
+            .schedule_arg_composer
+            .replace_text_in_range(None, "31:09:00");
+        state.timezone_idx = 1;
+        assert_eq!(
+            state.preview_next_runs(now_ms, 3).expect("day 31 runs"),
+            vec![
+                "2026-12-31 (목) 09:00",
+                "2027-01-31 (일) 09:00",
+                "2027-03-31 (수) 09:00",
             ]
         );
     }

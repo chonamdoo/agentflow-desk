@@ -16,6 +16,61 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn normalize_weekday_value(value: &Value) -> Option<String> {
+    let raw = match value {
+        Value::Number(n) => {
+            let num = n.as_u64()?;
+            return match num {
+                0 | 7 => Some("sun".to_string()),
+                1 => Some("mon".to_string()),
+                2 => Some("tue".to_string()),
+                3 => Some("wed".to_string()),
+                4 => Some("thu".to_string()),
+                5 => Some("fri".to_string()),
+                6 => Some("sat".to_string()),
+                _ => None,
+            };
+        }
+        Value::String(s) => s.trim().to_ascii_lowercase(),
+        _ => return None,
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    let normalized = match raw.as_str() {
+        "0" | "7" | "sun" | "sunday" => "sun",
+        "1" | "mon" | "monday" => "mon",
+        "2" | "tue" | "tuesday" => "tue",
+        "3" | "wed" | "wednesday" => "wed",
+        "4" | "thu" | "thursday" => "thu",
+        "5" | "fri" | "friday" => "fri",
+        "6" | "sat" | "saturday" => "sat",
+        other => other,
+    };
+    Some(normalized.to_string())
+}
+
+fn parse_days_of_week_value(value: &Value) -> Option<Vec<String>> {
+    let arr = value.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(day) = normalize_weekday_value(item)
+            && !out.contains(&day)
+        {
+            out.push(day);
+        }
+    }
+    Some(out)
+}
+
+fn deserialize_days_of_week<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(parse_days_of_week_value))
+}
+
 pub(crate) fn deserialize_double_option<'de, D, T>(
     deserializer: D,
 ) -> Result<Option<Option<T>>, D::Error>
@@ -467,7 +522,7 @@ pub struct BotRoutineSummary {
     pub schedule_mode: Option<String>,
     #[serde(default)]
     pub time_of_day: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_days_of_week")]
     pub days_of_week: Option<Vec<String>>,
     #[serde(default)]
     pub day_of_month: Option<u8>,
@@ -531,7 +586,7 @@ impl BotRoutineSummary {
             self.days_of_week = obj
                 .get("daysOfWeek")
                 .or_else(|| obj.get("days_of_week"))
-                .and_then(|v| serde_json::from_value(v.clone()).ok());
+                .and_then(parse_days_of_week_value);
         }
         if self.day_of_month.is_none() {
             self.day_of_month = obj
@@ -4295,5 +4350,48 @@ mod tests {
                 direct: BotDirectWriteScope::WorkspaceWrite
             }))
         );
+    }
+
+    #[test]
+    fn bot_routine_summary_accepts_numeric_and_string_days_of_week() {
+        let numeric: BotRoutineSummary = serde_json::from_value(serde_json::json!({
+            "routineId": "rt-num",
+            "daysOfWeek": [1, 2, 3, 4, 5],
+        }))
+        .expect("numeric daysOfWeek");
+        assert_eq!(
+            numeric.days_of_week,
+            Some(vec![
+                "mon".to_string(),
+                "tue".to_string(),
+                "wed".to_string(),
+                "thu".to_string(),
+                "fri".to_string(),
+            ])
+        );
+
+        let mixed: BotRoutineSummary =
+            serde_json::from_value::<BotRoutineSummary>(serde_json::json!({
+                "routineId": "rt-mix",
+                "meta": { "daysOfWeek": [0, 7, "WED", "fri", 1] },
+            }))
+            .expect("mixed meta daysOfWeek")
+            .resolve_meta_fields();
+        assert_eq!(
+            mixed.days_of_week,
+            Some(vec![
+                "sun".to_string(),
+                "wed".to_string(),
+                "fri".to_string(),
+                "mon".to_string(),
+            ])
+        );
+
+        let empty_null: BotRoutineSummary = serde_json::from_value(serde_json::json!({
+            "routineId": "rt-null",
+            "daysOfWeek": null,
+        }))
+        .expect("null daysOfWeek");
+        assert_eq!(empty_null.days_of_week, None);
     }
 }

@@ -194,6 +194,64 @@ impl Screen<'_> {
             self.routines_for(base_url, second_bot_id)[0]["paused"],
             true
         );
+
+        let (m_status, m_body) = http_json(
+            base_url,
+            "POST",
+            &format!("/api/bots/{second_bot_id}/routines"),
+            Some(self.token),
+            Some(&json!({
+                "title": "월간 정산",
+                "promptMd": "월간 정산을 확인해 줘",
+                "scheduleMode": "monthly",
+                "dayOfMonth": 15,
+                "timeOfDay": "08:30",
+                "timezone": "Asia/Seoul",
+                "paused": true,
+            })),
+        );
+        assert!(
+            matches!(m_status, 200 | 201),
+            "create monthly routine: {m_status} {m_body}"
+        );
+        let monthly_id = m_body["routine"]["routineId"]
+            .as_str()
+            .or_else(|| m_body["routineId"].as_str())
+            .expect("monthly routineId")
+            .to_string();
+        self.open_schedule_detail(cx, second_bot_id, &monthly_id)
+            .await;
+        let (arg, tz) = self
+            .app
+            .read_with(cx, |app, cx| {
+                let s = &app.routine_modal.read(cx).state;
+                (
+                    s.schedule_arg_composer.text().to_string(),
+                    s.timezone().to_string(),
+                )
+            })
+            .expect("read monthly detail");
+        assert_eq!(arg, "15:08:30");
+        assert_eq!(tz, "Asia/Seoul");
+        self.enter(cx, RoutineField::Title, Some("월간 정산 제목 수정"));
+        wait_for(cx, "monthly title edit saved", WAIT, |cx| {
+            self.app
+                .read_with(cx, |app, _| !app.show_routine_modal)
+                .unwrap_or(false)
+        })
+        .await;
+        let after_monthly = self
+            .routines_for(base_url, second_bot_id)
+            .into_iter()
+            .find(|r| r["routineId"].as_str() == Some(monthly_id.as_str()))
+            .expect("monthly routine after title edit");
+        assert_eq!(after_monthly["title"], "월간 정산 제목 수정");
+        assert_eq!(after_monthly["scheduleMode"], "monthly");
+        assert_eq!(after_monthly["dayOfMonth"], 15);
+        assert_eq!(after_monthly["timeOfDay"], "08:30");
+        assert_eq!(after_monthly["timezone"], "Asia/Seoul");
+        assert_eq!(after_monthly["botId"], second_bot_id);
+        assert_eq!(after_monthly["paused"], true);
         eprintln!("SCHEDULE_CONTROLS_VERIFIED_ON_REAL_SERVER");
     }
 

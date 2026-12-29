@@ -6362,9 +6362,24 @@ impl DeskApp {
             )
         });
         let words_backend = backend.clone();
+        let workflows_backend = backend.clone();
         routine_modal.update(cx, |modal, _| {
             modal.read_words =
                 Arc::new(move |text, done| words_backend.read_schedule_words(text, done));
+            modal.load_workflows = Arc::new(move |bot_id, done| {
+                let conn_gen = workflows_backend.connection_generation();
+                let (Some(client), _) = workflows_backend.scoped_client() else {
+                    return;
+                };
+                let live = workflows_backend.realtime_gen.clone();
+                workflows_backend.runtime.spawn(async move {
+                    if let Ok(workflows) = client.list_bot_workflows(&bot_id).await
+                        && live.load(std::sync::atomic::Ordering::Acquire) == conn_gen
+                    {
+                        let _ = done.send(workflows).await;
+                    }
+                });
+            });
         });
         let backend_for_workflow_save = backend.clone();
         let workflow_close_tx = backend.ui_tx.clone();
@@ -18468,7 +18483,10 @@ impl DeskApp {
                             continue;
                         }
                         opts.push((bot.bot_id.clone(), display_bot_title(bot).to_string()));
-                        wf_map.insert(bot.bot_id.clone(), bots_pane.workflows_for_bot(&bot.bot_id));
+                        let cached = bots_pane.workflows_for_bot(&bot.bot_id);
+                        if !cached.is_empty() {
+                            wf_map.insert(bot.bot_id.clone(), cached);
+                        }
                     }
                     (opts, wf_map)
                 };
