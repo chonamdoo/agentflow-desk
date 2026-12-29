@@ -41,7 +41,7 @@ pub fn check_settings_navigation() {
     );
     let current = SettingsLink::current(page);
     assert!(matches!(current.icon(), IconName::Settings));
-    assert_eq!(current.heading(), "개인 설정 · 일반");
+    assert_eq!(current.heading(), "나 · 일반");
     let rail = settings_rail_width(1280., true, false, false);
     assert!(rail > 0.);
     assert_eq!(settings_rail_width(1280., true, false, true), rail);

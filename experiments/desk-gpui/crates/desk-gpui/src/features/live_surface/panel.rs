@@ -34,6 +34,8 @@ const LIST_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 const DEFAULT_MAX_FPS: u8 = 15;
+const SWIPE_MIN_DISTANCE: f64 = 0.04;
+const SWIPE_DURATION_MS: u32 = 250;
 
 pub type PanelOpenHandler = Arc<dyn Fn() + Send + Sync>;
 pub type PanelCloseHandler = Arc<dyn Fn() + Send + Sync>;
@@ -76,6 +78,7 @@ pub struct LiveSurfacePanel {
     on_collapse: Option<PanelCloseHandler>,
     menu_open: bool,
     text_field_open: bool,
+    drag_start: Option<LiveSurfaceNormalizedPoint>,
 }
 
 impl LiveSurfacePanel {
@@ -113,6 +116,7 @@ impl LiveSurfacePanel {
             on_collapse: None,
             menu_open: false,
             text_field_open: false,
+            drag_start: None,
         }
     }
 
@@ -160,6 +164,7 @@ impl LiveSurfacePanel {
         if !self.state.has_live_surface_capability() {
             self.teardown_stream(cx);
             self.stop_list_polling();
+            self.clear_device_input_and_confirm(cx);
             self.state.surfaces.clear();
             self.state.active_surface_id = None;
             self.state.mode = LiveSurfacePanelMode::Hidden;
@@ -170,12 +175,15 @@ impl LiveSurfacePanel {
             cx.notify();
             return;
         }
-        if !self.state.has_remote_control_capability() && self.state.holds_local_control_lease {
-            let epoch = self.state.control_epoch;
-            self.state.holds_local_control_lease = false;
-            self.state.pending_claim_request = false;
-            if let Some(stream) = &self.stream {
-                let _ = stream.release_control(epoch);
+        if !self.state.has_remote_control_capability() {
+            self.clear_device_input_and_confirm(cx);
+            if self.state.holds_local_control_lease {
+                let epoch = self.state.control_epoch;
+                self.state.holds_local_control_lease = false;
+                self.state.pending_claim_request = false;
+                if let Some(stream) = &self.stream {
+                    let _ = stream.release_control(epoch);
+                }
             }
         }
         if self.state.apply_capabilities_filter() {
@@ -254,6 +262,7 @@ impl LiveSurfacePanel {
 
     pub fn collapse_to_pip(&mut self, cx: &mut Context<Self>) {
         self.menu_open = false;
+        self.drag_start = None;
         self.state.collapse_to_pip();
         if let Some(callback) = self.on_collapse.clone() {
             callback();
@@ -263,6 +272,9 @@ impl LiveSurfacePanel {
     }
 
     pub fn close_menu(&mut self) -> bool {
+        if self.state.cancel_delete_confirmation() {
+            return true;
+        }
         let was_open = self.menu_open;
         self.menu_open = false;
         was_open
@@ -271,14 +283,24 @@ impl LiveSurfacePanel {
     pub fn set_menu_suppressed(&mut self, suppressed: bool) {
         if suppressed {
             self.menu_open = false;
+            self.state.cancel_delete_confirmation();
         }
+    }
+
+    fn clear_device_input_and_confirm(&mut self, cx: &mut Context<Self>) {
+        self.text_field_open = false;
+        self.drag_start = None;
+        self.state.text_notice = None;
+        self.state.cancel_delete_confirmation();
+        self.text_field
+            .update(cx, |field, cx| field.set_text("", cx));
     }
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.menu_open = false;
-        self.text_field_open = false;
-        self.state.text_notice = None;
+        self.clear_device_input_and_confirm(cx);
         self.teardown_stream(cx);
+        self.state.error_message = None;
         self.state.dismiss();
         if let Some(callback) = self.on_collapse.clone() {
             callback();
@@ -343,6 +365,7 @@ impl LiveSurfacePanel {
         self.stream_task = None;
         self.reconnect_task = None;
         self.stream_paused_for_hidden = false;
+        self.drag_start = None;
         if let Some(handle) = self.connect_abort.take() {
             handle.abort();
         }
@@ -443,20 +466,21 @@ impl LiveSurfacePanel {
         self.list_task = Some(cx.spawn(async move |this, cx| {
             let outcome = rx.recv().await;
             let _ = this.update(cx, |panel, cx| {
-                if panel.list_gen != req_gen
-                    || panel.state.session_id.as_deref() != Some(&session_id)
-                    || panel.state.connection_generation != req_conn_gen
-                {
+                if !should_accept_list_response(
+                    panel.list_gen,
+                    req_gen,
+                    panel.state.session_id.as_deref(),
+                    &session_id,
+                    panel.state.connection_generation,
+                    req_conn_gen,
+                ) {
                     return;
                 }
                 panel.list_in_flight = false;
                 panel.list_task = None;
                 if let Ok(result) = outcome {
                     match result {
-                        Ok(mut list) => {
-                            if let Some(deleting_id) = panel.deleting_surface_id.as_deref() {
-                                list.surfaces.retain(|s| s.surface_id != deleting_id);
-                            }
+                        Ok(list) => {
                             let active_changed =
                                 panel
                                     .state
@@ -568,6 +592,7 @@ impl LiveSurfacePanel {
                                 panel.connect_abort = None;
                                 panel.stream_task = None;
                                 panel.clear_frame(cx);
+                                panel.clear_device_input_and_confirm(cx);
                                 panel.state.connected = false;
                                 panel.state.holds_local_control_lease = false;
                                 panel.state.pending_claim_request = false;
@@ -611,10 +636,12 @@ impl LiveSurfacePanel {
             stream.close();
         }
         self.clear_frame(cx);
+        self.clear_device_input_and_confirm(cx);
         self.state.connected = false;
         self.state.holds_local_control_lease = false;
         self.state.pending_claim_request = false;
         if self.state.state != LiveSurfaceState::Ended {
+            self.state.error_message = None;
             self.state.state = LiveSurfaceState::Reconnecting;
             self.schedule_reconnect(cx);
         }
@@ -644,12 +671,14 @@ impl LiveSurfacePanel {
                 let effect = self.state.apply_server_event(msg);
                 if effect.discard_frame {
                     self.clear_frame(cx);
+                    self.clear_device_input_and_confirm(cx);
                 }
                 if effect.disconnect {
                     self.connect_abort = None;
                     self.stream_task = None;
                     self.reconnect_task = None;
                     self.stream_paused_for_hidden = false;
+                    self.clear_device_input_and_confirm(cx);
                     if let Some(stream) = self.stream.take() {
                         stream.close();
                     }
@@ -693,6 +722,7 @@ impl LiveSurfacePanel {
                     .to_owned(),
                 );
                 self.clear_frame(cx);
+                self.clear_device_input_and_confirm(cx);
                 self.state.holds_local_control_lease = false;
                 self.state.pending_claim_request = false;
             }
@@ -782,14 +812,30 @@ impl LiveSurfacePanel {
         if self.state.select_surface(&surface_id) {
             self.reconnect_attempts = 0;
             self.teardown_stream(cx);
-            self.text_field
-                .update(cx, |field, cx| field.set_text("", cx));
+            self.clear_device_input_and_confirm(cx);
             self.ensure_stream_connected(cx);
             cx.notify();
         }
     }
 
-    fn delete_active_surface(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn request_delete_confirmation(&mut self, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        if self.state.request_delete_confirmation() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_delete_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.state.cancel_delete_confirmation() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn delete_active_surface(&mut self, cx: &mut Context<Self>) {
+        if self.deleting_surface_id.is_some() || !self.state.confirm_delete_matches_active() {
+            return;
+        }
+        self.state.cancel_delete_confirmation();
         let Some(surface_id) = self.state.active_surface_id.clone() else {
             return;
         };
@@ -800,7 +846,6 @@ impl LiveSurfacePanel {
         let Some((client, runtime)) = self.current_client() else {
             return;
         };
-        self.teardown_stream(cx);
         self.deleting_surface_id = Some(surface_id.clone());
         let (tx, rx) = async_channel::bounded(1);
         let sid = surface_id.clone();
@@ -818,15 +863,25 @@ impl LiveSurfacePanel {
                 }
                 if panel.state.session_id.as_deref() != Some(&req_sid)
                     || panel.state.connection_generation != req_conn_gen
-                    || panel.state.active_surface_id.as_deref() != Some(&surface_id)
                 {
                     return;
                 }
-                match res {
-                    Ok(_) => {
-                        let selected_next = panel.state.remove_surface(&surface_id);
+                let result_ref = res.as_ref().map(|_| ());
+                let (was_active, selected_next) = finish_surface_delete_outcome(
+                    &mut panel.state,
+                    &mut panel.list_gen,
+                    &surface_id,
+                    result_ref,
+                );
+                if res.is_ok() {
+                    if panel.list_in_flight {
+                        panel.list_in_flight = false;
+                        panel.list_task = None;
+                        panel.schedule_next_poll(cx);
+                    }
+                    if was_active {
+                        panel.teardown_stream(cx);
                         if selected_next {
-                            panel.teardown_stream(cx);
                             if panel.state.mode != LiveSurfacePanelMode::Hidden {
                                 panel.ensure_stream_connected(cx);
                             }
@@ -835,9 +890,6 @@ impl LiveSurfacePanel {
                         {
                             callback();
                         }
-                    }
-                    Err(err) => {
-                        panel.state.apply_api_error(&err);
                     }
                 }
                 cx.notify();
@@ -865,22 +917,50 @@ impl LiveSurfacePanel {
         cx.notify();
     }
 
-    fn handle_canvas_click(
+    fn handle_canvas_pointer_down(
         &mut self,
         pos: Point<Pixels>,
         bounds: Option<Bounds<Pixels>>,
         cx: &mut Context<Self>,
     ) {
-        let Some(point) = self.map_event_point(pos, bounds) else {
+        if !self.state.can_send_input() {
+            self.drag_start = None;
+            return;
+        }
+        self.drag_start = self.map_event_point(pos, bounds);
+        cx.notify();
+    }
+
+    fn handle_canvas_pointer_up(
+        &mut self,
+        pos: Point<Pixels>,
+        bounds: Option<Bounds<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(start) = self.drag_start.take() else {
             return;
         };
-        let input_id = self.next_input_id("tap");
-        if let Some(input) = self.state.build_tap_input(point, input_id)
-            && let Some(stream) = &self.stream
+        let Some(end) = self.map_event_point(pos, bounds) else {
+            return;
+        };
+        let swipe_id = self.next_input_id("swipe");
+        let tap_id = self.next_input_id("tap");
+        if let Some(input) = self.state.build_pointer_release_input(
+            start,
+            end,
+            SWIPE_MIN_DISTANCE,
+            SWIPE_DURATION_MS,
+            swipe_id,
+            tap_id,
+        ) && let Some(stream) = &self.stream
         {
             let _ = stream.send_input(input);
         }
         cx.notify();
+    }
+
+    fn cancel_canvas_drag(&mut self) {
+        self.drag_start = None;
     }
 
     fn handle_canvas_scroll(
@@ -1448,14 +1528,6 @@ impl LiveSurfacePanel {
                         this.reconnect(cx);
                     })),
                 )
-                .child(menu_action_row(
-                    "live-surface-app-switch",
-                    lang.text("최근 앱", "Recent apps"),
-                    Some(lang.text("미지원", "N/A")),
-                    false,
-                    false,
-                    palette,
-                ))
                 .child(
                     menu_action_row(
                         "live-surface-rotate",
@@ -1508,7 +1580,7 @@ impl LiveSurfacePanel {
                     }),
                 );
             }
-            if remote_control_allowed {
+            if remote_control_allowed && self.state.actions.unicode_text {
                 menu = menu.child(
                     menu_action_row(
                         "live-surface-text-toggle",
@@ -1533,6 +1605,8 @@ impl LiveSurfacePanel {
                 );
             }
 
+            let can_power_off =
+                self.state.can_power_off_active() && self.deleting_surface_id.is_none();
             menu = menu
                 .child(
                     div()
@@ -1554,20 +1628,21 @@ impl LiveSurfacePanel {
                         this.collapse_to_pip(cx);
                     })),
                 )
-                .child(
-                    menu_action_row(
-                        "live-surface-delete",
-                        lang.text("기기 종료", "End device"),
-                        None,
-                        true,
-                        true,
-                        palette,
+                .when(can_power_off, |m| {
+                    m.child(
+                        menu_action_row(
+                            "live-surface-delete",
+                            lang.text("실행 화면 종료", "End live screen"),
+                            None,
+                            true,
+                            true,
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request_delete_confirmation(cx);
+                        })),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.menu_open = false;
-                        this.delete_active_surface(cx);
-                    })),
-                );
+                });
 
             div()
                 .absolute()
@@ -1579,6 +1654,7 @@ impl LiveSurfacePanel {
 
         let error_banner = self.state.error_message.as_ref().map(|msg| {
             div()
+                .id("live-surface-error-banner")
                 .w_full()
                 .px(px(space::S3U))
                 .py(px(space::S1_5U))
@@ -1590,8 +1666,76 @@ impl LiveSurfacePanel {
                 .child(msg.clone())
         });
 
+        let delete_confirm_bar = self.state.confirm_delete_matches_active().then(|| {
+            let name = self
+                .state
+                .active_surface()
+                .map(|s| s.display_name.clone())
+                .unwrap_or_else(|| lang.text("이 기기", "this device").to_owned());
+            let prompt = lang_format!(
+                lang,
+                "{name} 실행 화면을 종료할까요? 다른 기기와 대화는 유지돼요.",
+                "End {name} live screen? Other devices and the conversation stay open."
+            );
+            div()
+                .id("live-surface-delete-confirm-bar")
+                .w_full()
+                .flex_shrink_0()
+                .px(px(space::S3U))
+                .py(px(space::S2U))
+                .bg(rgb(palette.surface_card))
+                .border_b_1()
+                .border_color(rgb(palette.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.text_primary))
+                        .child(prompt),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(space::S1_5U))
+                        .child(
+                            small_action_button(
+                                "live-surface-delete-cancel",
+                                lang.text("취소", "Cancel"),
+                                true,
+                                palette,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_delete_confirmation(cx);
+                            })),
+                        )
+                        .child(
+                            div()
+                                .id("live-surface-delete-confirm")
+                                .px(px(space::S2U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::MD))
+                                .border_1()
+                                .border_color(rgb(palette.failed))
+                                .bg(rgba(palette.refusal))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.failed))
+                                .cursor_pointer()
+                                .child(lang.text("종료 확인", "Confirm end"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.delete_active_surface(cx);
+                                })),
+                        ),
+                )
+        });
+
         let measured = Rc::new(Cell::new(None));
-        let click_bounds = measured.clone();
+        let down_bounds = measured.clone();
+        let up_bounds = measured.clone();
         let wheel_bounds = measured.clone();
         let viewport = if self.state.can_render_frame()
             && let Some(frame) = &self.frame
@@ -1615,10 +1759,23 @@ impl LiveSurfacePanel {
                     cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                         if this.menu_open {
                             this.menu_open = false;
+                            this.cancel_canvas_drag();
                             cx.notify();
                             return;
                         }
-                        this.handle_canvas_click(event.position, click_bounds.get(), cx);
+                        this.handle_canvas_pointer_down(event.position, down_bounds.get(), cx);
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                        this.handle_canvas_pointer_up(event.position, up_bounds.get(), cx);
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        this.cancel_canvas_drag();
                     }),
                 )
                 .on_scroll_wheel(
@@ -1636,6 +1793,11 @@ impl LiveSurfacePanel {
                     }),
                 )
         } else {
+            let placeholder_copy = if self.state.error_message.is_some() {
+                ""
+            } else {
+                self.state.placeholder_text()
+            };
             div()
                 .id("live-surface-viewport-placeholder")
                 .flex_1()
@@ -1649,7 +1811,7 @@ impl LiveSurfacePanel {
                 .text_size(px(type_scale::UI))
                 .text_color(rgb(palette.text_secondary))
                 .text_center()
-                .child(self.state.placeholder_text())
+                .child(placeholder_copy)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -1661,8 +1823,10 @@ impl LiveSurfacePanel {
                 )
         };
 
-        let show_text_bar =
-            remote_control_allowed && (self.text_field_open || self.state.text_notice.is_some());
+        let show_text_bar = remote_control_allowed
+            && !self.state.is_offline_or_disconnected()
+            && !self.state.is_blocked_display()
+            && (self.text_field_open || self.state.text_notice.is_some());
         let text_bar = show_text_bar.then(|| {
             let can_send = self.state.can_send_input() && self.state.actions.unicode_text;
             let mut col = div()
@@ -1716,6 +1880,7 @@ impl LiveSurfacePanel {
             .border_color(rgb(palette.line))
             .child(header)
             .when_some(error_banner, |el, banner| el.child(banner))
+            .when_some(delete_confirm_bar, |el, bar| el.child(bar))
             .child(viewport)
             .when_some(text_bar, |el, bar| el.child(bar))
             .when_some(more_menu, |el, menu| el.child(menu))
@@ -1820,6 +1985,39 @@ fn small_action_button(
         .child(label)
 }
 
+fn should_accept_list_response(
+    current_list_gen: u64,
+    req_gen: u64,
+    current_session_id: Option<&str>,
+    req_session_id: &str,
+    current_conn_gen: u64,
+    req_conn_gen: u64,
+) -> bool {
+    current_list_gen == req_gen
+        && current_session_id == Some(req_session_id)
+        && current_conn_gen == req_conn_gen
+}
+
+fn finish_surface_delete_outcome(
+    state: &mut LiveSurfaceViewState,
+    list_gen: &mut u64,
+    surface_id: &str,
+    result: Result<(), &desk_protocol::DeskError>,
+) -> (bool, bool) {
+    match result {
+        Ok(()) => {
+            *list_gen = list_gen.wrapping_add(1);
+            let was_active = state.active_surface_id.as_deref() == Some(surface_id);
+            let selected_next = state.remove_surface(surface_id);
+            (was_active, selected_next)
+        }
+        Err(err) => {
+            state.apply_api_error(err);
+            (false, false)
+        }
+    }
+}
+
 fn icon_button(id: &'static str, icon: IconName, palette: &'static ThemePalette) -> Stateful<Div> {
     div()
         .id(id)
@@ -1837,4 +2035,120 @@ fn icon_button(id: &'static str, icon: IconName, palette: &'static ThemePalette)
             space::S3U,
             rgb(palette.text_secondary).into(),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use desk_protocol::live_surface::{
+        CAP_LIVE_ANDROID, CAP_LIVE_REMOTE_CONTROL, CAP_LIVE_SURFACE, LiveSurfaceActionCapabilities,
+        LiveSurfaceControlOwnerKind, LiveSurfaceKind, LiveSurfaceListResponse, LiveSurfaceSummary,
+    };
+    use desk_protocol::{CAPABILITIES_SCHEMA, CapabilityState, DeskError};
+    use std::collections::BTreeMap;
+
+    fn sample_caps() -> Capabilities {
+        let mut items = BTreeMap::new();
+        for key in [CAP_LIVE_SURFACE, CAP_LIVE_ANDROID, CAP_LIVE_REMOTE_CONTROL] {
+            items.insert(key.to_owned(), CapabilityState::Available);
+        }
+        Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items,
+            os: None,
+            arch: None,
+            ssh_attach_enabled: None,
+        }
+    }
+
+    fn sample_surface(id: &str) -> LiveSurfaceSummary {
+        LiveSurfaceSummary {
+            surface_id: id.to_owned(),
+            session_id: "sess-1".to_owned(),
+            kind: LiveSurfaceKind::Android,
+            state: LiveSurfaceState::Live,
+            display_name: id.to_owned(),
+            subtitle: None,
+            actions: LiveSurfaceActionCapabilities::default(),
+            control_epoch: 1,
+            control_owner: LiveSurfaceControlOwnerKind::None,
+            control_owner_label: None,
+            can_control: true,
+            geometry: None,
+            last_frame_at: None,
+            active_viewers: 1,
+            generation: 1,
+            reason_code: None,
+            message: None,
+        }
+    }
+
+    #[test]
+    fn delete_race_keeps_active_on_403_and_blocks_stale_list_resurrection_on_success() {
+        let mut state = LiveSurfaceViewState {
+            capabilities: Some(sample_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        state.reset_for_session(Some("sess-1".to_owned()), 7);
+        let mut list_gen = 3_u64;
+        let in_flight_req_gen = list_gen;
+
+        let both = LiveSurfaceListResponse {
+            surfaces: vec![sample_surface("s1"), sample_surface("s2")],
+            mobile_single_surface_enforced: true,
+        };
+        assert!(should_accept_list_response(
+            list_gen,
+            in_flight_req_gen,
+            state.session_id.as_deref(),
+            "sess-1",
+            state.connection_generation,
+            7,
+        ));
+        state.apply_surface_list("sess-1", 7, both.clone());
+        state.connected = true;
+        assert_eq!(state.active_surface_id.as_deref(), Some("s1"));
+        assert_eq!(state.surfaces.len(), 2);
+
+        let forbidden = DeskError::HttpStatus {
+            status: 403,
+            message: r#"{"error":{"code":"forbidden","message":"forbidden"}}"#.to_owned(),
+        };
+        let (was_active, selected_next) =
+            finish_surface_delete_outcome(&mut state, &mut list_gen, "s1", Err(&forbidden));
+        assert!(!was_active);
+        assert!(!selected_next);
+        assert_eq!(list_gen, 3);
+        assert_eq!(state.active_surface_id.as_deref(), Some("s1"));
+        assert_eq!(state.surfaces.len(), 2);
+        assert!(state.connected);
+        assert!(state.error_message.is_some());
+
+        let (was_active, selected_next) =
+            finish_surface_delete_outcome(&mut state, &mut list_gen, "s1", Ok(()));
+        assert!(was_active);
+        assert!(selected_next);
+        assert_eq!(list_gen, 4);
+        assert_eq!(state.active_surface_id.as_deref(), Some("s2"));
+        assert_eq!(state.surfaces.len(), 1);
+        assert!(!should_accept_list_response(
+            list_gen,
+            in_flight_req_gen,
+            state.session_id.as_deref(),
+            "sess-1",
+            state.connection_generation,
+            7,
+        ));
+
+        state.apply_surface_list(
+            "sess-1",
+            7,
+            LiveSurfaceListResponse {
+                surfaces: vec![],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        assert!(state.surfaces.is_empty());
+        assert!(state.active_surface_id.is_none());
+    }
 }

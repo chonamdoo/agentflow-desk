@@ -222,8 +222,9 @@ export function ScheduleCalendar({
                   </div>
                 </div>
                 <Link
-                  to="/bots/$botId"
-                  params={{ botId: item.botId }}
+                  to="/settings/$section"
+                  params={{ section: "schedules" }}
+                  search={{ bot: item.botId, routine: item.routineId }}
                   title={t("schedules.botScheduleLink")}
                   aria-label={t("schedules.botScheduleLink")}
                   className="nara-focus-inset grid size-11 shrink-0 place-items-center rounded-[var(--r-pill)] text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"

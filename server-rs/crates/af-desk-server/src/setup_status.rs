@@ -137,6 +137,7 @@ pub struct SetupProbeEnv {
     pub agy_usage_probe_timeout: Duration,
     pub class_b_off_override: Option<bool>,
     pub agy_home_override: Option<PathBuf>,
+    pub claude_config_dir_override: Option<PathBuf>,
     pub(crate) probe_rules: ProbeRules,
     pub(crate) host_agy_usage: std::sync::OnceLock<HostAgyObservation>,
     pub(crate) previous_agy_usage: Option<HostAgyObservation>,
@@ -162,6 +163,7 @@ impl SetupProbeEnv {
             agy_usage_probe_timeout: crate::providers::agy_usage_probe::AGY_USAGE_PROBE_TIMEOUT,
             class_b_off_override: None,
             agy_home_override: None,
+            claude_config_dir_override: None,
             probe_rules: ProbeRules::HOST,
             host_agy_usage: std::sync::OnceLock::new(),
             previous_agy_usage: None,
@@ -179,10 +181,16 @@ impl SetupProbeEnv {
             agy_usage_probe_timeout: command_timeout,
             class_b_off_override: None,
             agy_home_override: None,
+            claude_config_dir_override: None,
             probe_rules: ProbeRules::HOST,
             host_agy_usage: std::sync::OnceLock::new(),
             previous_agy_usage: None,
         }
+    }
+
+    pub fn with_claude_config_dir_override(mut self, dir: Option<PathBuf>) -> Self {
+        self.claude_config_dir_override = dir;
+        self
     }
 
     #[cfg(any(test, feature = "test-support"))]

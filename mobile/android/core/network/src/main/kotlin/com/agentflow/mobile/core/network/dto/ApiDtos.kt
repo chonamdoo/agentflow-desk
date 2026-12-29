@@ -6,6 +6,7 @@ import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
@@ -16,6 +17,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 
 @Serializable
 data class HealthResponseDto(
@@ -1766,6 +1768,7 @@ data class BotRoutineMetaDto(
     val scheduleMode: String? = null,
     val scheduleKind: String? = null,
     val timeOfDay: String? = null,
+    @Serializable(with = FlexibleDaysOfWeekListSerializer::class)
     val daysOfWeek: List<Int>? = null,
     val dayOfMonth: Int? = null,
     val timezone: String? = null,
@@ -1790,6 +1793,7 @@ data class BotRoutineDto(
     val promptMd: String? = null,
     val cron: String? = null,
     val timeOfDay: String? = null,
+    @Serializable(with = FlexibleDaysOfWeekListSerializer::class)
     val daysOfWeek: List<Int>? = null,
     val dayOfMonth: Int? = null,
     val timezone: String? = null,
@@ -1913,6 +1917,7 @@ data class ParseScheduleResponseDto(
     val promptMd: String = "",
     val scheduleMode: String = "daily",
     val timeOfDay: String? = null,
+    @Serializable(with = FlexibleDaysOfWeekListSerializer::class)
     val daysOfWeek: List<Int>? = null,
     val dayOfMonth: Int? = null,
     val cron: String? = null,
@@ -2196,3 +2201,52 @@ data class QaNodesResponseDto(
     val nodes: List<QaNodeDto> = emptyList(),
     val anyOnline: Boolean = false,
 )
+
+object FlexibleDaysOfWeekListSerializer : KSerializer<List<Int>?> {
+    private val delegate = ListSerializer(Int.serializer())
+    override val descriptor: SerialDescriptor = delegate.descriptor
+
+    override fun deserialize(decoder: Decoder): List<Int>? {
+        val jsonDecoder = decoder as? JsonDecoder ?: return decoder.decodeSerializableValue(delegate)
+        val element = jsonDecoder.decodeJsonElement()
+        if (element is JsonNull) return null
+        val arr = element as? JsonArray ?: return emptyList()
+        val out = LinkedHashSet<Int>()
+        for (item in arr) {
+            val primitive = item as? JsonPrimitive ?: continue
+            val day = parseWeekdayElement(primitive) ?: continue
+            out.add(if (day == 7) 0 else day)
+        }
+        return out.sorted()
+    }
+
+    override fun serialize(encoder: Encoder, value: List<Int>?) {
+        if (value == null) {
+            encoder.encodeNull()
+            return
+        }
+        val normalized = value
+            .filter { it in 0..7 }
+            .map { if (it == 7) 0 else it }
+            .distinct()
+            .sorted()
+        encoder.encodeSerializableValue(delegate, normalized)
+    }
+
+    private fun parseWeekdayElement(primitive: JsonPrimitive): Int? {
+        if (!primitive.isString) {
+            return primitive.intOrNull?.takeIf { it in 0..7 }
+        }
+        val upper = primitive.content.trim().uppercase()
+        return when (upper) {
+            "SUN", "SUNDAY", "일" -> 0
+            "MON", "MONDAY", "월" -> 1
+            "TUE", "TUESDAY", "화" -> 2
+            "WED", "WEDNESDAY", "수" -> 3
+            "THU", "THURSDAY", "목" -> 4
+            "FRI", "FRIDAY", "금" -> 5
+            "SAT", "SATURDAY", "토" -> 6
+            else -> upper.toIntOrNull()?.takeIf { it in 0..7 }
+        }
+    }
+}

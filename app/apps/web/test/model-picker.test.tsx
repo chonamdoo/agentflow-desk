@@ -170,7 +170,9 @@ describe("ModelPicker", () => {
 
 describe("ModelPicker provider connect shortcuts", () => {
   it("prefers limitingRemainingPercent over legacy worstRemainingPercent and hides stale percentages in account select", async () => {
-    const now = "2026-12-22T10:00:00.000Z";
+    const now = new Date().toISOString();
+    const later = new Date(Date.now() + 13 * 3_600_000).toISOString();
+    const soon = new Date(Date.now() + 8 * 3_600_000).toISOString();
     const client = createMockClient();
     const { trigger } = await setup(
       {
@@ -203,12 +205,12 @@ describe("ModelPicker provider connect shortcuts", () => {
                 windows: [],
                 worstRemainingPercent: 80,
                 status: "warning",
-                resetsAt: "2026-12-22T23:00:00.000Z",
+                resetsAt: later,
                 limitingWindowId: "weekly",
                 limitingRemainingPercent: 10,
-                limitingResetsAt: "2026-12-22T23:00:00.000Z",
+                limitingResetsAt: later,
                 limitingUsedPercentAt: now,
-                earliestResetsAt: "2026-12-22T18:00:00.000Z",
+                earliestResetsAt: soon,
                 authGeneration: 2,
               },
               cooldownUntil: null,
@@ -300,7 +302,7 @@ describe("ModelPicker provider connect shortcuts", () => {
       .getAllByRole("option")
       .map((el) => el.textContent);
     expect(options).toContain("Paired (10%)");
-    expect(options).toContain("Stale");
+    expect(options).toContain("Stale (오래됨)");
     expect(options).not.toContain("Stale (55%)");
     expect(options).toContain("Restricted (사용 제한)");
   });

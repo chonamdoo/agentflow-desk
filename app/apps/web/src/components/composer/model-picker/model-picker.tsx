@@ -18,6 +18,7 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/
 import { isBillingInactive } from "@/lib/account-rotation";
 import { useOptionalClient } from "@/lib/api";
 import {
+  accountQuotaSummary,
   effectiveAccountDisplayName,
   normalizeAccountFailoverProvider,
   useProviderAccountsList,
@@ -678,35 +679,27 @@ function ConnectedModelPicker({
     return () => window.removeEventListener("keydown", onKey);
   }, [listen, disabled]);
 
-  const activeAccountProvider =
-    lockedProvider ?? (tab?.kind === "provider" ? tab.id : shown?.provider);
-  const normalizedActiveAccountProvider = activeAccountProvider
-    ? normalizeAccountFailoverProvider(activeAccountProvider)
-    : null;
-  const providerAccounts = (effectiveAccounts ?? []).filter(
+  const targetProvider = lockedProvider ?? (tab?.kind === "provider" ? tab.id : shown?.provider);
+  const normTargetProvider = targetProvider ? normalizeAccountFailoverProvider(targetProvider) : "";
+  const sameProviderAccounts = (effectiveAccounts ?? []).filter(
     (entry) =>
-      entry.account.enabled &&
-      entry.account.archivedAt === null &&
-      !isBillingInactive(entry) &&
-      normalizedActiveAccountProvider !== null &&
-      normalizeAccountFailoverProvider(entry.account.providerKind) ===
-        normalizedActiveAccountProvider,
+      normTargetProvider !== "" &&
+      normalizeAccountFailoverProvider(entry.account.providerKind) === normTargetProvider,
+  );
+  const providerAccounts = sameProviderAccounts.filter(
+    (entry) =>
+      entry.account.enabled && entry.account.archivedAt === null && !isBillingInactive(entry),
   );
   const accountMatchesActiveProvider =
     shown !== null &&
-    normalizedActiveAccountProvider !== null &&
-    normalizeAccountFailoverProvider(shown.provider) === normalizedActiveAccountProvider;
+    normTargetProvider !== "" &&
+    normalizeAccountFailoverProvider(shown.provider) === normTargetProvider;
   const triggerAccountId = sessionAccount ? value?.accountId : shown?.accountId;
-  const normalizedShownProvider = shown?.provider
-    ? normalizeAccountFailoverProvider(shown.provider)
-    : null;
-  const triggerProviderAccounts = (effectiveAccounts ?? []).filter(
+  const normShownProvider = shown?.provider ? normalizeAccountFailoverProvider(shown.provider) : "";
+  const triggerSameProviderAccounts = (effectiveAccounts ?? []).filter(
     (entry) =>
-      entry.account.enabled &&
-      entry.account.archivedAt === null &&
-      !isBillingInactive(entry) &&
-      normalizedShownProvider !== null &&
-      normalizeAccountFailoverProvider(entry.account.providerKind) === normalizedShownProvider,
+      normShownProvider !== "" &&
+      normalizeAccountFailoverProvider(entry.account.providerKind) === normShownProvider,
   );
   const triggerAccount = effectiveAccounts?.find((entry) => entry.account.id === triggerAccountId);
   const accountId = sessionAccount
@@ -737,7 +730,7 @@ function ConnectedModelPicker({
         accountLabelOverride !== undefined
           ? accountLabelOverride
           : triggerAccount
-            ? effectiveAccountDisplayName(triggerAccount, triggerProviderAccounts)
+            ? effectiveAccountDisplayName(triggerAccount, triggerSameProviderAccounts)
             : triggerAccountId
               ? "계정 확인 필요"
               : null
@@ -912,9 +905,9 @@ function ConnectedModelPicker({
                     commit({ ...shown, accountId: nextAccountId });
                   } else if (shown && blockedChoice(shown.provider)) {
                     return;
-                  } else if (activeAccountProvider) {
+                  } else if (targetProvider) {
                     commit({
-                      provider: activeAccountProvider,
+                      provider: targetProvider,
                       accountId: nextAccountId,
                       model: null,
                       effort: null,
@@ -927,43 +920,34 @@ function ConnectedModelPicker({
                 {accountId && !providerAccounts.some((entry) => entry.account.id === accountId) && (
                   <option disabled value={accountId}>
                     {selectedAccount
-                      ? effectiveAccountDisplayName(selectedAccount, providerAccounts)
+                      ? effectiveAccountDisplayName(selectedAccount, sameProviderAccounts)
                       : "계정 확인 필요"}
                   </option>
                 )}
                 {providerAccounts.map((entry) => {
-                  const displayName = effectiveAccountDisplayName(entry, providerAccounts);
-                  const snap = entry.status.quotaSnapshot;
-                  const hasPaired =
-                    snap.limitingWindowId !== undefined ||
-                    snap.limitingRemainingPercent !== undefined ||
-                    snap.limitingResetsAt !== undefined;
-                  const isStaleOrExpired =
-                    snap.status === "stale" ||
-                    snap.status === "expired" ||
-                    entry.status.usage?.validity === "stale" ||
-                    entry.status.usage?.validity === "expired";
-                  const rawPct = isStaleOrExpired
-                    ? null
-                    : hasPaired
-                      ? (snap.limitingRemainingPercent ?? null)
-                      : snap.worstRemainingPercent;
-                  const pct =
-                    typeof rawPct === "number" && Number.isFinite(rawPct)
-                      ? Math.max(0, Math.min(100, Math.round(rawPct)))
-                      : null;
-                  const restricted = !isStaleOrExpired && snap.status === "restricted";
-                  const limited = !isStaleOrExpired && (snap.status === "limited" || restricted);
+                  const displayName = effectiveAccountDisplayName(entry, sameProviderAccounts);
+                  const summary = accountQuotaSummary(entry);
+                  const vs = entry.status.verificationState;
+                  const statusSuffix =
+                    vs === "needs_login" || entry.status.authState === "needs_login"
+                      ? " (다시 로그인)"
+                      : vs === "unsupported" || entry.status.isolationStatus === "unsupported"
+                        ? " (지원 안 함)"
+                        : vs === "unverified"
+                          ? " (미확인)"
+                          : summary.isStaleOrExpired
+                            ? " (오래됨)"
+                            : summary.isLimited && summary.remainingPercent !== 0
+                              ? summary.isRestricted
+                                ? " (사용 제한)"
+                                : " (한도 도달)"
+                              : summary.remainingPercent !== null
+                                ? ` (${summary.remainingPercent}%)`
+                                : "";
                   return (
                     <option key={entry.account.id} value={entry.account.id}>
                       {displayName}
-                      {limited && pct !== 0
-                        ? restricted
-                          ? " (사용 제한)"
-                          : " (한도 도달)"
-                        : pct !== null
-                          ? ` (${pct}%)`
-                          : ""}
+                      {statusSuffix}
                     </option>
                   );
                 })}

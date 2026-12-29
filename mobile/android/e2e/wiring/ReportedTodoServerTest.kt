@@ -101,7 +101,12 @@ class ReportedTodoServerTest : WiringServerCase() {
         private val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
         private val retrofit = NetworkModule.provideRetrofit(http, json)
 
-        fun workItemsRepo() = SessionWorkItemsRepositoryImpl(hosts, NetworkModule.provideSessionWorkItemsApi(retrofit))
+        fun workItemsRepo() = SessionWorkItemsRepositoryImpl(
+            hosts,
+            NetworkModule.provideSessionWorkItemsApi(retrofit),
+            registry,
+            expiry,
+        )
 
         fun viewModel() = ProjectSessionViewModel(
             repository = ProjectSessionRepositoryImpl(hosts, NetworkModule.provideApiService(retrofit)),

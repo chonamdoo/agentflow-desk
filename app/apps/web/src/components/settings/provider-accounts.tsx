@@ -103,7 +103,9 @@ import {
   type LoginStartOutcome,
   ProviderLoginDialog,
 } from "./provider-login-dialog";
+import { ProviderRuntimeSettings } from "./provider-runtime-settings";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
+import { useOwnerSettingsAccess } from "./use-owner-settings-access";
 
 export { formatIsolatedLoginCommand };
 
@@ -113,7 +115,7 @@ const BILLING_COPY: Record<BillingInactiveState, MessageKey> = {
   continues: "settings.autoRotate.billingContinues",
 };
 
-export type ProviderSettingsTab = "accounts" | "cli-updates";
+export type ProviderSettingsTab = "accounts" | "cli-updates" | "runtime";
 
 function verificationStatusLabel(item: ProviderAccountWithStatus): string {
   const vs = item.status.verificationState;
@@ -491,11 +493,17 @@ export function ProviderAccountsSettings({
       toast.error(formatProviderAccountMutationError(error, t("providers.reorderFailed"))),
     onSettled: () => queryClient.invalidateQueries({ queryKey: providerAccountsKey }),
   });
-  const [activeTab, setActiveTab] = useState<ProviderSettingsTab>(initialTab);
+  const isOwnerRuntimeSettings = useOwnerSettingsAccess() === "owner";
+  const [activeTab, setActiveTab] = useState<ProviderSettingsTab>(
+    initialTab === "runtime" && !isOwnerRuntimeSettings ? "accounts" : initialTab,
+  );
   const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
   if (initialTab !== prevInitialTab) {
     setPrevInitialTab(initialTab);
-    setActiveTab(initialTab);
+    setActiveTab(initialTab === "runtime" && !isOwnerRuntimeSettings ? "accounts" : initialTab);
+  }
+  if (activeTab === "runtime" && !isOwnerRuntimeSettings) {
+    setActiveTab("accounts");
   }
   const accountsTabActive = activeTab === "accounts";
   const authEpoch = useComposerDraftAuthEpoch();
@@ -564,7 +572,7 @@ export function ProviderAccountsSettings({
   const [addProvider, setAddProvider] = useState<ProviderKind | undefined>(undefined);
   const [detailAccountId, setDetailAccountId] = useState<string | null>(null);
   const [renameTargetId, setRenameTargetId] = useState<string | null>(null);
-  const [renameInput, setRenameInput] = useState("");
+  const [renameInput, setRenameInput] = useState<string | null>(null);
   const [renameError, setRenameError] = useState<string | null>(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
@@ -684,6 +692,14 @@ export function ProviderAccountsSettings({
   const renameSameProvider = renameAccount
     ? accountsByProvider(normalizeAccountFailoverProvider(renameAccount.account.providerKind))
     : [];
+  const renameBaseInput = renameAccount
+    ? (() => {
+        const base = defaultAccountNumberLabel(renameAccount, renameSameProvider);
+        const current = effectiveAccountDisplayName(renameAccount, renameSameProvider);
+        return current === base ? "" : current;
+      })()
+    : "";
+  const effectiveRenameInput = renameInput ?? renameBaseInput;
 
   const impactAccount = impactDialog
     ? (accounts.find((entry) => entry.account.id === impactDialog.accountId) ?? null)
@@ -876,7 +892,11 @@ export function ProviderAccountsSettings({
   const handleSaveRename = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!renameAccount) return;
-    const validation = validateAccountAlias(renameInput, renameAccount, renameSameProvider);
+    const validation = validateAccountAlias(
+      effectiveRenameInput,
+      renameAccount,
+      renameSameProvider,
+    );
     if (!validation.ok) {
       setRenameError(validation.message);
       return;
@@ -1039,9 +1059,26 @@ export function ProviderAccountsSettings({
         >
           CLI 업데이트
         </Button>
+        {isOwnerRuntimeSettings && (
+          <Button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "runtime"}
+            variant={activeTab === "runtime" ? "default" : "ghost"}
+            size="sm"
+            data-testid="provider-tab-runtime"
+            onClick={() => setActiveTab("runtime")}
+          >
+            실행 설정
+          </Button>
+        )}
       </div>
 
-      {activeTab === "cli-updates" ? (
+      {activeTab === "runtime" && isOwnerRuntimeSettings ? (
+        <div data-testid="provider-runtime-tab">
+          <ProviderRuntimeSettings />
+        </div>
+      ) : activeTab === "cli-updates" ? (
         <div data-testid="provider-cli-updates-tab">
           {cliUpdatesSlot ?? (
             <SettingsSection
@@ -1907,7 +1944,7 @@ export function ProviderAccountsSettings({
                 <Input
                   id="rename-account-alias"
                   maxLength={ACCOUNT_ALIAS_MAX_LEN}
-                  value={renameInput}
+                  value={effectiveRenameInput}
                   onChange={(e) => {
                     setRenameInput(e.target.value);
                     if (renameError) setRenameError(null);
@@ -2169,6 +2206,16 @@ export function ProviderAccountsSettings({
         onClose={closeLogin}
         onProbe={(id) => void handleProbe(id)}
         onVerified={refresh}
+        onRename={(id) => {
+          const target = accounts.find((entry) => entry.account.id === id);
+          if (target) {
+            openRenameDialog(target);
+            return;
+          }
+          setRenameTargetId(id);
+          setRenameInput(null);
+          setRenameError(null);
+        }}
         formatError={formatProviderAccountMutationError}
       />
     </div>
