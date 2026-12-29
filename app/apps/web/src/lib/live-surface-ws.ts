@@ -908,6 +908,8 @@ export class LiveSurfaceConnection {
   }
 
   close() {
+    const hadLocalLease = this.snapshot.holdsLocalControlLease;
+    const releaseEpoch = this.snapshot.controlEpoch;
     this.disposed = true;
     this.connectSeq += 1;
     this.clearUnmountCloseTimer();
@@ -921,6 +923,12 @@ export class LiveSurfaceConnection {
     this.inFlightFrame = null;
     this.pendingFrame = null;
     this.droppedSinceLast = 0;
+    if (hadLocalLease && this.socket?.readyState === 1) {
+      this.sendMessage({
+        type: "control.release",
+        controlEpoch: releaseEpoch,
+      });
+    }
     this.closeSocketOnly();
     this.clearFrameUrl();
     this.emit({

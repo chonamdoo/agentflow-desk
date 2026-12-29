@@ -3,6 +3,7 @@ import { PanelRight } from "lucide-react";
 import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useNow } from "@/components/factory-view/hooks";
+import { LiveSurfaceMirrorHost } from "@/components/live-surface/live-surface-mirror";
 import {
   NARA_DOCK_WIDTH,
   NaraSheetGuardProvider,
@@ -47,10 +48,12 @@ import {
 } from "@/lib/viewport";
 import {
   RIGHT,
+  SIDEBAR,
   resolveRightPanelLayout,
   resolveSidebarWidth,
   useLayoutStore,
 } from "@/stores/layout";
+import { resolveLiveMirrorPanelLayout, useLiveSurfaceStore } from "@/stores/live-surface";
 import { useUiStore } from "@/stores/ui";
 import { AmbientStatusFooter, AmbientTopBar, UnifiedHeaderProvider } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";
@@ -264,8 +267,27 @@ function Workspace() {
   const effectiveBottomChrome =
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
   const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
-  const inlineDockOpen = Boolean(panel && rightPanelLayout.mode === "inline" && layout.rightOpen);
-  const rightOverviewVisible = Boolean(panel && !inlineDockOpen && responsive.showRightOverview);
+  const liveMirrorOpen = useLiveSurfaceStore((s) => s.open);
+  const liveMirrorSessionId = useLiveSurfaceStore((s) => s.sessionId);
+  const liveMirrorWidth = useLiveSurfaceStore((s) => s.panelWidth);
+  const setLiveMirrorWidth = useLiveSurfaceStore((s) => s.setPanelWidth);
+  const liveMirrorActive = Boolean(
+    sideChatParentId && liveMirrorOpen && liveMirrorSessionId === sideChatParentId,
+  );
+  const effectiveSidebarWidth = !inlineSidebar ? 0 : collapsed ? SIDEBAR.rail : sidebarWidth;
+  const liveMirrorLayout = resolveLiveMirrorPanelLayout({
+    viewportWidth,
+    isPhone: viewport.phone,
+    sidebarWidth: effectiveSidebarWidth,
+    requestedWidth: liveMirrorWidth,
+  });
+  const dockedLiveMirrorOpen = liveMirrorActive && liveMirrorLayout.mode === "docked";
+  const inlineDockOpen = Boolean(
+    panel && rightPanelLayout.mode === "inline" && layout.rightOpen && !dockedLiveMirrorOpen,
+  );
+  const rightOverviewVisible = Boolean(
+    panel && !inlineDockOpen && !dockedLiveMirrorOpen && responsive.showRightOverview,
+  );
   const activeHostProjectId = currentSession?.projectId ?? routeProject?.id;
   const dockWide =
     inlineDockOpen &&
@@ -386,7 +408,7 @@ function Workspace() {
                   <Outlet />
                 </UnifiedHeaderProvider>
               </div>
-              {panel && !inlineDockOpen && !viewport.phone ? (
+              {panel && !inlineDockOpen && !dockedLiveMirrorOpen && !viewport.phone ? (
                 <SessionRightStack sessionId={panel} showOverview={responsive.showRightOverview} />
               ) : null}
             </div>
@@ -441,7 +463,7 @@ function Workspace() {
             </SheetContent>
           </Sheet>
         )}
-        {panel && rightPanelLayout.mode === "inline" && layout.rightOpen && (
+        {panel && rightPanelLayout.mode === "inline" && layout.rightOpen && !dockedLiveMirrorOpen && (
           <>
             <ResizeHandle
               label="Resize panel"
@@ -475,6 +497,21 @@ function Workspace() {
             </div>
           </>
         )}
+        <LiveSurfaceMirrorHost
+          sessionId={sideChatParentId}
+          mode={liveMirrorLayout.mode}
+          width={liveMirrorLayout.mode === "docked" ? liveMirrorLayout.width : undefined}
+          minWidth={liveMirrorLayout.mode === "docked" ? liveMirrorLayout.minWidth : undefined}
+          maxWidth={liveMirrorLayout.mode === "docked" ? liveMirrorLayout.maxWidth : undefined}
+          onResize={
+            liveMirrorLayout.mode === "docked"
+              ? (next) => setLiveMirrorWidth(Math.min(next, liveMirrorLayout.maxWidth))
+              : undefined
+          }
+          onResetWidth={
+            liveMirrorLayout.mode === "docked" ? () => setLiveMirrorWidth(null) : undefined
+          }
+        />
       </div>
       {(viewport.drawerNav || viewport.railNav) && <MobileNavDrawer />}
       <CommandPalette />

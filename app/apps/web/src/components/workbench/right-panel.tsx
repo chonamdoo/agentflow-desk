@@ -463,7 +463,7 @@ export function SessionRightStack({
   const showHostSection = showOverview && !offline && (pressureKind !== null || hostServersLoaded);
   const activePip = pip && pip.sessionId === sessionId ? pip : null;
   const showStack = showOverview || Boolean(activePip);
-  if (!showStack && !liveSurfaces.dialog) return null;
+  if (!showStack) return null;
 
   const hostHeaderContent = (
     <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
@@ -521,7 +521,6 @@ export function SessionRightStack({
           onOpenChange={setFlowDialogOpen}
         />
       )}
-      {liveSurfaces.dialog}
     </>
   );
 }
