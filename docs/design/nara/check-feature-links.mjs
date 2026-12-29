@@ -178,9 +178,27 @@ try {
       assert.equal(await index.locator("#platform").inputValue(), "web", alias);
     }
     for (const [alias, screen] of [["ask_q", "answerTask"], ["=252", "answerChoices"]]) {
-      await index.goto(legacy(alias, "Android"));
-      await index.waitForURL(url => url.searchParams.get("platform") === "phone" && url.searchParams.get("screen") === screen);
-      await index.frameLocator("iframe").locator(".replyDock").waitFor();
+      for (const [dev, platform] of [["Mac", "mac"], ["웹", "web"], ["Android", "phone"]]) {
+        await index.goto(legacy(alias, dev));
+        await index.waitForURL(url => url.searchParams.get("platform") === platform && url.searchParams.get("screen") === screen);
+        assert.equal(await index.locator("#platform").inputValue(), platform, alias);
+        await index.frameLocator("iframe").locator(".replyDock").waitFor();
+      }
+    }
+    for (const size of ["320x568", "568x320"]) {
+      for (const theme of themes) {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerTask", platform: "phone", device: "web", layout: "b", size, theme }).toString();
+        await index.goto(url.href);
+        const dock = index.frameLocator("iframe").locator(".replyDock");
+        await dock.getByRole("button", { name: "작업 보기" }).click();
+        await dock.getByText(/호환 범위 확인 중/).waitFor();
+        const options = dock.getByRole("radio");
+        await options.first().press("ArrowUp");
+        assert.ok(await options.last().evaluate(el => el.ownerDocument.activeElement === el), size);
+        await options.last().press("ArrowDown");
+        assert.ok(await options.first().evaluate(el => el.ownerDocument.activeElement === el), size);
+      }
     }
     await index.goto(legacy("st_pair", "Mac"));
     await index.waitForURL(url => url.searchParams.get("platform") === "phone");

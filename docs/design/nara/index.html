@@ -29,6 +29,10 @@ if (screen || !aliases.has(key) && q.has("screen")) {
   if (screen && route && !compatible) {
     for (const name of ["layout","platform","size","device"]) q.delete(name)
     for (const [k,v] of Object.entries(route)) q.set(k,v)
+    if (dev === "Mac" && screen.startsWith("answer")) {
+      q.set("platform","mac")
+      q.delete("size")
+    }
     if (dev === "웹" && route.platform !== "phone") q.set("platform","web")
     if (mobile && (route.platform === "phone" || screen.startsWith("answer"))) {
       q.set("platform","phone")
