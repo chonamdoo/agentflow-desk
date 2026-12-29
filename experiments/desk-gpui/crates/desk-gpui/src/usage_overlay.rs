@@ -614,12 +614,7 @@ impl UsageOverlayState {
                             account_label: account_label.clone(),
                             provider: prov.clone(),
                             provider_label: provider_label.clone(),
-                            host_id: w
-                                .host_id
-                                .as_deref()
-                                .or(limits.host_id.as_deref())
-                                .unwrap_or(host_id.as_str())
-                                .to_string(),
+                            host_id: host_id.clone(),
                             host_label: host_label.clone(),
                             window_id: w.window_id.clone(),
                             label: if w.label.trim().is_empty() {
@@ -641,18 +636,12 @@ impl UsageOverlayState {
                     })
                     .collect();
 
-                let effective_host_id = summary_entry
-                    .and_then(|e| e.host_id.as_deref())
-                    .or(limits.host_id.as_deref())
-                    .unwrap_or(host_id.as_str())
-                    .to_string();
-
                 accounts.push(UsageLimitAccountInput {
                     account_id: acc_id,
                     account_label,
                     provider: prov,
                     provider_label,
-                    host_id: effective_host_id,
+                    host_id: host_id.clone(),
                     host_label: host_label.clone(),
                     host_disconnected,
                     billing_inactive,
@@ -903,23 +892,13 @@ impl UsageOverlayState {
                     )
                 };
 
-            let report_host_id = report
-                .host_id
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| host_id.clone());
-            let mut daily_by_acc: BTreeMap<(String, String, String), BTreeMap<String, (i64, f64)>> =
+            let mut daily_by_acc: BTreeMap<(String, String), BTreeMap<String, (i64, f64)>> =
                 BTreeMap::new();
             for row in &report.daily_by_account {
-                let rh = row
-                    .host_id
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| report_host_id.clone());
                 let rp = registry
                     .normalize_or_raw(&row.provider)
                     .to_ascii_lowercase();
-                let key = (rh, rp, row.account_id.clone());
+                let key = (rp, row.account_id.clone());
                 let cost = row
                     .totals
                     .resolved_cost_usd
@@ -937,13 +916,8 @@ impl UsageOverlayState {
                         .by_account
                         .iter()
                         .map(|b| {
-                            let bh = b
-                                .host_id
-                                .clone()
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| report_host_id.clone());
                             let bp = registry.normalize_or_raw(&b.provider).to_ascii_lowercase();
-                            let key = (bh.clone(), bp.clone(), b.account_id.clone());
+                            let key = (bp.clone(), b.account_id.clone());
                             let day_map = daily_by_acc.get(&key);
                             let daily_tokens = days
                                 .iter()
@@ -958,7 +932,7 @@ impl UsageOverlayState {
                                 .cache_read_tokens
                                 .saturating_add(b.totals.cache_write_tokens);
                             UsageAccountReportSeriesInput {
-                                host_id: bh,
+                                host_id: host_id.clone(),
                                 provider: bp,
                                 account_id: b.account_id.clone(),
                                 label: b.label.clone(),
@@ -993,7 +967,7 @@ impl UsageOverlayState {
                             let norm_p = registry.normalize_or_raw(sp).to_ascii_lowercase();
                             let acc_id = s.account_id.clone().unwrap_or_else(|| s.key.clone());
                             UsageAccountReportSeriesInput {
-                                host_id: report_host_id.clone(),
+                                host_id: host_id.clone(),
                                 provider: norm_p,
                                 account_id: acc_id,
                                 label: s.label.clone(),
@@ -1015,7 +989,7 @@ impl UsageOverlayState {
                 };
 
             out.push(UsageReportInput {
-                host_id: report_host_id,
+                host_id: host_id.clone(),
                 host_label: host_label.clone(),
                 scoped_provider: used_scope,
                 days,
@@ -1748,6 +1722,65 @@ impl DeskApp {
             .children(stale_banner)
     }
 
+    fn render_range_picker(
+        &self,
+        palette: &'static ThemePalette,
+        lang: NaraDisplayLang,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let range = self.usage_overlay.active_range;
+        let mut range_picker = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .p(px(space::legacy::PX3))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.lift))
+            .gap(px(space::S0_5U));
+        for option in UsageOverlayRange::ALL {
+            let selected = range == option;
+            let range_el = match option {
+                UsageOverlayRange::Day => div().id("usage-overlay-range-day"),
+                UsageOverlayRange::Week => div().id("usage-overlay-range-week"),
+                UsageOverlayRange::Month => div().id("usage-overlay-range-month"),
+            };
+            range_picker = range_picker.child(
+                range_el
+                    .h(px(component_size::CONTROL_SM))
+                    .px(px(space::S3U))
+                    .rounded(px(radius::SM))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(type_scale::UI))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .bg(if selected {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.lift)
+                    })
+                    .text_color(if selected {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.usage_overlay.active_range = option;
+                        this.usage_overlay.loading_report =
+                            !this.usage_overlay.has_cached_report_for_active_range();
+                        this.dispatch_usage_overlay_reports(option);
+                        cx.notify();
+                    }))
+                    .child(option.label(lang)),
+            );
+        }
+        range_picker
+    }
+
     fn render_overlay_view_bar(
         &self,
         palette: &'static ThemePalette,
@@ -1800,56 +1833,7 @@ impl DeskApp {
             );
         }
 
-        let range = self.usage_overlay.active_range;
-        let mut range_picker = div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .p(px(space::legacy::PX3))
-            .rounded(px(radius::MD))
-            .bg(rgb(palette.lift))
-            .gap(px(space::S0_5U));
-        for option in UsageOverlayRange::ALL {
-            let selected = range == option;
-            let range_el = match option {
-                UsageOverlayRange::Day => div().id("usage-overlay-range-day"),
-                UsageOverlayRange::Week => div().id("usage-overlay-range-week"),
-                UsageOverlayRange::Month => div().id("usage-overlay-range-month"),
-            };
-            range_picker = range_picker.child(
-                range_el
-                    .h(px(component_size::CONTROL_SM))
-                    .px(px(space::S3U))
-                    .rounded(px(radius::SM))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_size(px(type_scale::UI))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .bg(if selected {
-                        rgb(palette.s3)
-                    } else {
-                        rgb(palette.lift)
-                    })
-                    .text_color(if selected {
-                        rgb(palette.fg)
-                    } else {
-                        rgb(palette.fg3)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.usage_overlay.active_range = option;
-                        this.usage_overlay.loading_report =
-                            !this.usage_overlay.has_cached_report_for_active_range();
-                        this.dispatch_usage_overlay_reports(option);
-                        cx.notify();
-                    }))
-                    .child(option.label(lang)),
-            );
-        }
+        let range_picker = self.render_range_picker(palette, lang, cx);
 
         div()
             .w_full()
@@ -2088,12 +2072,14 @@ impl DeskApp {
             root = root.child(limit_card);
         }
 
+        let detail_range_picker = self.render_range_picker(palette, lang, cx);
         let mut period_card = render_usage_lift_card("usage-detail-period", palette)
             .w_full()
             .child(
                 div()
                     .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(space::S2U))
@@ -2104,13 +2090,9 @@ impl DeskApp {
                             .text_color(rgb(palette.fg))
                             .child(lang.text("기간 사용량", "Period usage")),
                     )
-                    .child(
-                        div()
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg3))
-                            .child(self.usage_overlay.active_range.label(lang)),
-                    ),
+                    .child(detail_range_picker),
             );
+        let has_cached_report = self.usage_overlay.has_cached_report_for_active_range();
         if let Some(rc) = report_card {
             period_card = period_card.child(
                 div()
@@ -2211,6 +2193,48 @@ impl DeskApp {
             if !rc.daily_points.is_empty() {
                 period_card = period_card.child(render_usage_daily_bars(&rc.daily_points, palette));
             }
+        } else if self.usage_overlay.loading_report && !has_cached_report {
+            period_card = period_card.child(render_usage_loading_skeleton(palette));
+        } else if self.usage_overlay.report_error.is_some() && !has_cached_report {
+            period_card = period_card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .child(lang.text(
+                                "사용 기록을 불러오지 못했어요.",
+                                "Could not load usage report.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("usage-overlay-detail-retry-btn")
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s3))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(palette.s2)))
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.usage_overlay.loading_report = true;
+                                this.usage_overlay.report_error = None;
+                                this.dispatch_usage_overlay_reports(
+                                    this.usage_overlay.active_range,
+                                );
+                                cx.notify();
+                            }))
+                            .child(lang.text("다시 시도", "Retry")),
+                    ),
+            );
         } else {
             period_card = period_card.child(
                 div()
@@ -4071,5 +4095,19 @@ mod tests {
 
         assert!(state.handle_escape());
         assert!(!state.open);
+
+        let mut filter_state = UsageOverlayState::default();
+        filter_state.sync_host_context("local", "이 Mac", 1);
+        filter_state.apply_limits_result("local", "이 Mac", Ok(limits));
+        let (day_from, day_to) = active_report_dates(UsageOverlayRange::Week);
+        filter_state.apply_report_result("local", "이 Mac", &day_from, &day_to, Ok(report));
+        let registry = ProviderRegistry::default();
+        let (_, limit_inputs) =
+            filter_state.build_limit_inputs(&registry, &[], NaraDisplayLang::Ko);
+        assert_eq!(limit_inputs[0].host_id, "local");
+        assert_eq!(limit_inputs[0].windows[0].host_id, "local");
+        let report_inputs = filter_state.build_report_inputs(&registry);
+        assert_eq!(report_inputs[0].host_id, "local");
+        assert_eq!(report_inputs[0].account_series[0].host_id, "local");
     }
 }

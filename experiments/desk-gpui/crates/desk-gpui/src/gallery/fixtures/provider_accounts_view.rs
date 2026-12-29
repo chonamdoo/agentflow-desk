@@ -518,6 +518,6 @@ fn rate_win(provider: &str, account_id: Option<&str>, label: &str, used: f64) ->
         observed_at: "2026-12-06T00:00:00Z".into(),
         label: "5h".into(),
         stale: false,
-                ..Default::default()
+        ..Default::default()
     }
 }

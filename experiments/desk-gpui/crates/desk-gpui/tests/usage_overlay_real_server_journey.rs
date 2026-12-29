@@ -382,7 +382,7 @@ pub fn run() {
                         let groups = group_limit_accounts(
                             &provider_order,
                             &accounts,
-                            None,
+                            Some(host_id.as_str()),
                             None,
                             state.warn_remaining_threshold(),
                             i64::try_from(crate::now_epoch_ms()).unwrap_or(i64::MAX),
@@ -424,7 +424,7 @@ pub fn run() {
                             &report_inputs,
                             UsageOverlayTab::Cost,
                             UsageOverlayRange::Week,
-                            None,
+                            Some(host_id.as_str()),
                             None,
                             NaraDisplayLang::Ko,
                         );
@@ -486,7 +486,7 @@ pub fn run() {
                         &inputs,
                         UsageOverlayTab::Tokens,
                         UsageOverlayRange::Week,
-                        None,
+                        Some(host_id.as_str()),
                         None,
                         NaraDisplayLang::Ko,
                     );

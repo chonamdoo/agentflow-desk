@@ -4081,7 +4081,7 @@ mod tests {
                     observed_at: "2026-11-27T00:00:00Z".to_string(),
                     label: "5h".to_string(),
                     stale: false,
-                ..Default::default()
+                    ..Default::default()
                 },
                 RateLimitWindow {
                     provider: "claude".to_string(),
@@ -4096,7 +4096,7 @@ mod tests {
                     observed_at: "2026-11-27T00:00:00Z".to_string(),
                     label: "5h".to_string(),
                     stale: false,
-                ..Default::default()
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -4179,7 +4179,7 @@ mod tests {
                     observed_at: "2026-11-27T00:00:00Z".to_string(),
                     label: "5h".to_string(),
                     stale: false,
-                ..Default::default()
+                    ..Default::default()
                 },
                 RateLimitWindow {
                     provider: "grok".to_string(),
@@ -4194,7 +4194,7 @@ mod tests {
                     observed_at: "2026-11-27T00:00:00Z".to_string(),
                     label: "5h".to_string(),
                     stale: false,
-                ..Default::default()
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -4482,7 +4482,7 @@ mod tests {
                     observed_at: "2026-12-07T00:00:00Z".to_string(),
                     label: "5h".to_string(),
                     stale: false,
-                ..Default::default()
+                    ..Default::default()
                 },
                 RateLimitWindow {
                     provider: "claude".to_string(),
@@ -4497,7 +4497,7 @@ mod tests {
                     observed_at: "2026-12-07T00:00:00Z".to_string(),
                     label: "5h".to_string(),
                     stale: false,
-                ..Default::default()
+                    ..Default::default()
                 },
                 RateLimitWindow {
                     provider: "claude".to_string(),
@@ -4512,7 +4512,7 @@ mod tests {
                     observed_at: "2026-12-07T00:00:00Z".to_string(),
                     label: "5h".to_string(),
                     stale: false,
-                ..Default::default()
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -4612,7 +4612,7 @@ mod tests {
             observed_at: "2026-12-07T00:00:00Z".to_string(),
             label: "5h".to_string(),
             stale: false,
-                ..Default::default()
+            ..Default::default()
         });
         let updated_meters = state.status_bar_meters_at(now, None);
         assert_eq!(updated_meters[1].account_key, "c2");
@@ -4947,7 +4947,7 @@ mod tests {
                     observed_at: "2026-11-30T00:00:00Z".to_string(),
                     label: "weekly".to_string(),
                     stale: false,
-                ..Default::default()
+                    ..Default::default()
                 },
                 RateLimitWindow {
                     provider: "claude".to_string(),
@@ -4962,7 +4962,7 @@ mod tests {
                     observed_at: "2026-11-29T20:00:00Z".to_string(),
                     label: "5h".to_string(),
                     stale: false,
-                ..Default::default()
+                    ..Default::default()
                 },
                 RateLimitWindow {
                     provider: "codex".to_string(),
@@ -4977,7 +4977,7 @@ mod tests {
                     observed_at: "2026-11-30T00:00:00Z".to_string(),
                     label: "weekly".to_string(),
                     stale: false,
-                ..Default::default()
+                    ..Default::default()
                 },
                 RateLimitWindow {
                     provider: "gemini".to_string(),
@@ -4992,7 +4992,7 @@ mod tests {
                     observed_at: "2026-11-30T00:00:00Z".to_string(),
                     label: "weekly".to_string(),
                     stale: false,
-                ..Default::default()
+                    ..Default::default()
                 },
                 RateLimitWindow {
                     provider: "gemini".to_string(),
@@ -5007,7 +5007,7 @@ mod tests {
                     observed_at: "2026-11-30T00:00:00Z".to_string(),
                     label: "5h".to_string(),
                     stale: false,
-                ..Default::default()
+                    ..Default::default()
                 },
                 RateLimitWindow {
                     provider: "grok".to_string(),
@@ -5022,7 +5022,7 @@ mod tests {
                     observed_at: "2026-11-29T00:00:00Z".to_string(),
                     label: "5h".to_string(),
                     stale: false,
-                ..Default::default()
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -5194,7 +5194,7 @@ mod tests {
             observed_at: "2026-12-01T00:00:00Z".to_string(),
             label: "5h".to_string(),
             stale: false,
-                ..Default::default()
+            ..Default::default()
         };
         let with_win_detail = account_quota_detail_with_mode(
             &[&sample_win],

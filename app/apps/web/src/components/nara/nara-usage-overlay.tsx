@@ -838,22 +838,28 @@ function AccountLimitRowCard({
 function AccountDetailView({
   account,
   reportCard,
+  reportLoading,
+  reportError,
   mode,
   rangeControls,
   mobile,
   nowMs,
   lang,
   onBack,
+  onRetryReport,
   onNavigateSettings,
 }: {
   account: UsageAccountGroupView | null;
   reportCard: UsageAccountReportCard | null;
+  reportLoading: boolean;
+  reportError: boolean;
   mode: "cost" | "tokens";
   rangeControls: React.ReactNode;
   mobile: boolean;
   nowMs: number;
   lang: UiLanguage;
   onBack: () => void;
+  onRetryReport?: () => void;
   onNavigateSettings?: () => void;
 }) {
   const provider = account?.provider ?? reportCard?.provider ?? "";
@@ -957,11 +963,40 @@ function AccountDetailView({
           {rangeControls}
         </div>
         {!reportCard ? (
-          <p className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
-            {lang === "ko"
-              ? "선택한 기간에 이 계정의 사용 기록이 없어요."
-              : "No usage recorded for this account in the selected period."}
-          </p>
+          reportLoading ? (
+            <div
+              data-testid="usage-account-detail-loading"
+              className="space-y-2 py-1"
+              aria-busy="true"
+            >
+              <div className="h-6 w-32 rounded-[var(--r-md)] bg-[var(--s2)]" />
+              <p className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                {lang === "ko" ? "사용 기록을 불러오는 중이에요." : "Loading usage report."}
+              </p>
+            </div>
+          ) : reportError ? (
+            <div data-testid="usage-account-detail-error" className="space-y-2">
+              <p className="text-[length:var(--t-2xs)] text-[var(--fg2)]">
+                {lang === "ko" ? "사용 기록을 불러오지 못했어요." : "Could not load usage report."}
+              </p>
+              {onRetryReport && (
+                <button
+                  type="button"
+                  data-testid="usage-account-detail-retry-btn"
+                  onClick={onRetryReport}
+                  className="nara-focus-inset inline-flex min-h-9 items-center rounded-[var(--r-md)] bg-[var(--s3)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg)]"
+                >
+                  {lang === "ko" ? "다시 시도" : "Retry"}
+                </button>
+              )}
+            </div>
+          ) : (
+            <p className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
+              {lang === "ko"
+                ? "선택한 기간에 이 계정의 사용 기록이 없어요."
+                : "No usage recorded for this account in the selected period."}
+            </p>
+          )
         ) : (
           <>
             <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
@@ -1036,6 +1071,7 @@ export interface NaraUsageOverlayProps {
   limitsError?: boolean;
   staleErrorTargets?: readonly string[];
   onRefreshLimits?: () => void;
+  onRetryReport?: () => void;
   refreshing?: boolean;
   refreshNotice?: string | null;
   hosts: readonly UsageHostOption[];
@@ -1074,6 +1110,7 @@ export function NaraUsageOverlay({
   limitsError = false,
   staleErrorTargets = [],
   onRefreshLimits,
+  onRetryReport,
   refreshing = false,
   refreshNotice = null,
   hosts,
@@ -1590,10 +1627,11 @@ export function NaraUsageOverlay({
             <p>
               {lang === "ko" ? "사용 기록을 불러오지 못했어요." : "Could not load usage report."}
             </p>
-            {onRefreshLimits && (
+            {(onRetryReport || onRefreshLimits) && (
               <button
                 type="button"
-                onClick={onRefreshLimits}
+                data-testid="usage-report-retry-btn"
+                onClick={onRetryReport ?? onRefreshLimits}
                 className="nara-focus-inset mt-3 inline-flex min-h-9 items-center rounded-[var(--r-md)] bg-[var(--s3)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg)]"
               >
                 {lang === "ko" ? "다시 불러오기" : "Retry"}
@@ -2030,12 +2068,15 @@ export function NaraUsageOverlay({
             <AccountDetailView
               account={selectedLimitAccount}
               reportCard={selectedReportAccount}
+              reportLoading={reportLoading}
+              reportError={reportError}
               mode={tab === "tokens" ? "tokens" : "cost"}
               rangeControls={rangeControls}
               mobile={isMobile}
               nowMs={effectiveNow}
               lang={lang}
               onBack={() => setSelectedAccountKey(null)}
+              onRetryReport={onRetryReport ?? onRefreshLimits}
               onNavigateSettings={onNavigate ? () => onNavigate("/settings/providers") : undefined}
             />
           ) : tab === "limits" ? (
@@ -2123,24 +2164,8 @@ export function NaraUsageOverlayHost() {
   const refreshMutation = useRefreshHostRateLimits();
   const { reset: resetRefresh } = refreshMutation;
 
-  const todayKey = localToday(new Date(nowMs));
-  const dates = useMemo(
-    () => formatUsageRangeDates(range, new Date(`${todayKey}T12:00:00`)),
-    [range, todayKey],
-  );
-  const reportQuery = useUsageReport(
-    open
-      ? {
-          from: dates.from,
-          to: dates.to,
-          tzOffsetMinutes: localTzOffsetMinutes(),
-          ...(hostFilter ? { hostId: hostFilter } : {}),
-          ...(providerFilter ? { provider: providerFilter } : {}),
-        }
-      : null,
-  );
-
-  const localHostId = limitsQuery.data?.hostId ?? reportQuery.data?.hostId ?? "local";
+  const serverHostId = limitsQuery.data?.hostId ?? null;
+  const localHostId = serverHostId ?? "local";
   const localHostName =
     hostName ||
     (lang === "ko"
@@ -2150,6 +2175,25 @@ export function NaraUsageOverlayHost() {
       : isMacPlatform()
         ? "This Mac"
         : "This computer");
+
+  const todayKey = localToday(new Date(nowMs));
+  const dates = useMemo(
+    () => formatUsageRangeDates(range, new Date(`${todayKey}T12:00:00`)),
+    [range, todayKey],
+  );
+  const reportHostIdFilter =
+    hostFilter && (serverHostId !== null || hostFilter !== localHostId) ? hostFilter : undefined;
+  const reportQuery = useUsageReport(
+    open
+      ? {
+          from: dates.from,
+          to: dates.to,
+          tzOffsetMinutes: localTzOffsetMinutes(),
+          ...(reportHostIdFilter ? { hostId: reportHostIdFilter } : {}),
+          ...(providerFilter ? { provider: providerFilter } : {}),
+        }
+      : null,
+  );
 
   const hosts = useMemo<UsageHostOption[]>(
     () => [{ id: localHostId, name: localHostName, isLocal: true, offline }],
@@ -2206,8 +2250,15 @@ export function NaraUsageOverlayHost() {
     if (onUsageRoute) void navigate({ to: "/" });
   }, [navigate, onUsageRoute, resetRefresh, setStoreOpen]);
 
+  const handleRetryReport = useCallback(() => {
+    if (offline || (viewport.phone && connectionLost)) return;
+    void reportQuery.refetch();
+  }, [offline, viewport.phone, connectionLost, reportQuery]);
+
   const handleRefresh = useCallback(() => {
-    if (offline || (viewport.phone && connectionLost) || refreshMutation.isPending) return;
+    if (offline || (viewport.phone && connectionLost)) return;
+    void reportQuery.refetch();
+    if (refreshMutation.isPending) return;
     const waitSeconds = computeEarliestCooldownSeconds(groups, Date.now());
     if (waitSeconds !== null && waitSeconds > 0) {
       setRefreshNotice(
@@ -2219,7 +2270,6 @@ export function NaraUsageOverlayHost() {
     }
     setRefreshNotice(null);
     refreshMutation.mutate(undefined);
-    void reportQuery.refetch();
   }, [offline, viewport.phone, connectionLost, refreshMutation, reportQuery, groups, lang]);
 
   const handleNavigate = useCallback(
@@ -2242,6 +2292,7 @@ export function NaraUsageOverlayHost() {
       limitsError={limitsQuery.isError}
       staleErrorTargets={staleErrorTargets}
       onRefreshLimits={handleRefresh}
+      onRetryReport={handleRetryReport}
       refreshing={refreshMutation.isPending}
       refreshNotice={refreshNotice}
       hosts={hosts}

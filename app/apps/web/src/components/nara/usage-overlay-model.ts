@@ -986,11 +986,15 @@ export function computeAccountReportGroups(
     string,
     { tokens: number; costUsd: number; turns: number }
   >();
+  let hasOtherHostEntries = false;
 
   const pushBucket = (bucket: UsageAccountBucket) => {
     if (providerFilter && bucket.provider !== providerFilter) return;
     const h = bucket.hostId ?? report.hostId ?? fallbackHostId;
-    if (hostFilter && h !== hostFilter) return;
+    if (hostFilter && h !== hostFilter) {
+      hasOtherHostEntries = true;
+      return;
+    }
     const key = buildAccountSelectionKey(h, bucket.provider, bucket.accountId);
     const dailyRows = dailyMap.get(key) ?? [];
     const byDay = new Map<string, UsageDailyAccountRow>();
@@ -1053,7 +1057,10 @@ export function computeAccountReportGroups(
       const provider = s.provider ?? s.key.split(":")[0] ?? "";
       if (providerFilter && provider !== providerFilter) continue;
       const h = report.hostId ?? fallbackHostId;
-      if (hostFilter && h !== hostFilter) continue;
+      if (hostFilter && h !== hostFilter) {
+        hasOtherHostEntries = true;
+        continue;
+      }
       const accountId = s.accountId ?? s.key;
       const key = buildAccountSelectionKey(h, provider, accountId);
       const prevAttr = attributedByProvider.get(provider) ?? {
@@ -1100,7 +1107,10 @@ export function computeAccountReportGroups(
   }
 
   const hasAttribution = cards.length > 0;
-  if (hasAttribution) {
+  const canSubtractProviderTotals =
+    hasAttribution &&
+    (!hostFilter || (!hasOtherHostEntries && (!report.hostId || report.hostId === hostFilter)));
+  if (canSubtractProviderTotals) {
     for (const pSeries of report.series.provider ?? []) {
       if (providerFilter && pSeries.key !== providerFilter) continue;
       const attr = attributedByProvider.get(pSeries.key) ?? { tokens: 0, costUsd: 0, turns: 0 };
@@ -1109,6 +1119,11 @@ export function computeAccountReportGroups(
       const diffCost = Math.max(0, pSeries.costUsd - attr.costUsd);
       if (diffTokens > 0 || diffTurns > 0) {
         const h = report.hostId ?? fallbackHostId;
+        const isDiffUnpriced =
+          diffCost <= 0 &&
+          (report.totals.costStatus === "unknown" ||
+            report.totals.costStatus === "partial" ||
+            report.totals.unpricedTurns > 0);
         cards.push({
           key: buildAccountSelectionKey(h, pSeries.key, "__unattributed__"),
           hostId: h,
@@ -1120,9 +1135,9 @@ export function computeAccountReportGroups(
           isUnattributed: true,
           costUsd: diffCost,
           estimatedCostUsd: 0,
-          resolvedCostUsd: null,
-          costStatus: null,
-          unpricedTurns: 0,
+          resolvedCostUsd: isDiffUnpriced ? null : diffCost,
+          costStatus: isDiffUnpriced ? "unknown" : null,
+          unpricedTurns: isDiffUnpriced ? Math.max(1, diffTurns) : 0,
           tokens: diffTokens,
           inputTokens: 0,
           outputTokens: 0,
