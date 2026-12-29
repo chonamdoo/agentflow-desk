@@ -1323,15 +1323,14 @@ public final class DeskRealtimeHub: @unchecked Sendable {
                     return nil
                 }
                 let endpointChanged = activeEndpoint != nil && activeEndpoint != endpoint
-                let shouldReplace = endpointChanged || activeEndpoint == nil || activeContinuity.snapshot().revoked
                 if endpointChanged {
                     reconnectState = DeskRealtimeReconnectState()
-                }
-                if shouldReplace {
-                    if endpointChanged {
+                    activeContinuity.onHostSwitched(to: endpoint.profileId)
+                    activeContinuity = RemoteContinuityLifecycle(hostId: endpoint.profileId)
+                } else if activeEndpoint == nil && !activeContinuity.snapshot().revoked {
+                    if activeContinuity.snapshot().hostId != endpoint.profileId {
                         activeContinuity.onHostSwitched(to: endpoint.profileId)
                     }
-                    activeContinuity = RemoteContinuityLifecycle(hostId: endpoint.profileId)
                 }
                 activeEndpoint = endpoint
                 activeSocket = socket

@@ -221,6 +221,8 @@ function withoutSkipped(ids: readonly string[], skipped: readonly string[]): str
 export function createHttpClient(origin: string, opts: HttpClientOptions = {}): CodeDenClient {
   let socket: RealtimeSocket | undefined;
   let continuityLifecycle = new RemoteContinuityLifecycle({ hostId: origin });
+  const isPermissionRevocation = (status: 401 | 403, code?: string) =>
+    status === 401 || code === "token_revoked";
   const fileCache = new Map<
     string,
     { at: number; epoch: number; accountScope: string | null; list: SessionFileList }
@@ -228,8 +230,10 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
   const http = createFetcher(origin, {
     onUnauthorized: opts.onUnauthorized,
     getConnectionId: () => socket?.getConnectionId() ?? null,
-    onAuthLoss: () => {
-      continuityLifecycle.onPermissionRevoked();
+    onAuthLoss: (status, code) => {
+      if (isPermissionRevocation(status, code)) {
+        continuityLifecycle.onPermissionRevoked();
+      }
       fileCache.clear();
       clearSnapshotCoalesce(client);
       socket?.clearConnectionId();
@@ -310,14 +314,23 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     draftIdentity: httpDraftIdentity(origin),
     getSnapshot: () =>
       coalesceSnapshotRequest(client, async () => {
-        const startedRevoked = continuityLifecycle.snapshot().revoked;
         const requestLifecycle = continuityLifecycle;
+        const startedRevoked = requestLifecycle.snapshot().revoked;
         const token = requestLifecycle.captureRequestToken();
         const snapshot = await get("/snapshot", (v) => Snapshot.parse(v));
         if (startedRevoked) {
-          continuityLifecycle = new RemoteContinuityLifecycle({ hostId: origin });
-          continuityLifecycle.updateAvailability({ capabilities: snapshot.capabilities });
-        } else if (requestLifecycle.shouldAcceptResponse(token).accept) {
+          if (
+            continuityLifecycle === requestLifecycle &&
+            requestLifecycle.snapshot().permissionEpoch === token.permissionEpoch &&
+            useConnectionStore.getState().auth !== "unauthorized"
+          ) {
+            continuityLifecycle = new RemoteContinuityLifecycle({ hostId: origin });
+            continuityLifecycle.updateAvailability({ capabilities: snapshot.capabilities });
+          }
+        } else if (
+          continuityLifecycle === requestLifecycle &&
+          requestLifecycle.shouldAcceptResponse(token).accept
+        ) {
           requestLifecycle.updateAvailability({ capabilities: snapshot.capabilities });
         }
         return snapshot;
@@ -368,18 +381,26 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         clientMessageId,
         token,
       );
+      if (!registration.accepted) {
+        const status = registration.reason === "revoked" ? 401 : 409;
+        throw new ApiRequestError(
+          status,
+          registration.reason,
+          `Message send blocked: ${registration.reason}`,
+        );
+      }
       try {
         await post(`/sessions/${enc(id)}/messages`, body);
-        if (registration.accepted) {
-          requestLifecycle.settleMutation(
-            "send_message",
-            clientMessageId,
-            token,
-            registration.mutationKey,
-          );
-        }
+        requestLifecycle.settleMutation(
+          "send_message",
+          clientMessageId,
+          token,
+          registration.mutationKey,
+        );
       } catch (err) {
-        if (registration.accepted) {
+        if (err instanceof ApiRequestError && err.status === 0) {
+          requestLifecycle.markMutationUnknown(registration.mutationKey);
+        } else {
           requestLifecycle.releaseInFlightMutation(registration.mutationKey);
         }
         throw err;
@@ -768,7 +789,10 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       (signal) => probeTicketedRealtimeConnection(origin, signal),
       {
         onUnauthorized: opts.onUnauthorized,
-        onAuthLoss: () => {
+        onAuthLoss: (status, code) => {
+          if (isPermissionRevocation(status, code)) {
+            continuityLifecycle.onPermissionRevoked();
+          }
           fileCache.clear();
           liveSocket.clearConnectionId();
           useTranscriptsStore.getState().clearSubagentControls();

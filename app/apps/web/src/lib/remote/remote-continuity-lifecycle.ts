@@ -554,6 +554,17 @@ export class RemoteContinuityLifecycle {
     return this.inFlightMutations.delete(mutationKey);
   }
 
+  markMutationUnknown(mutationKey: string | null | undefined): boolean {
+    if (typeof mutationKey !== "string" || mutationKey.length === 0) {
+      return false;
+    }
+    const removed = this.inFlightMutations.delete(mutationKey);
+    if (removed) {
+      this.unknownOutcomeMutations.add(mutationKey);
+    }
+    return removed;
+  }
+
   snapshot(): RemoteContinuityLifecycleSnapshot {
     return {
       hostId: this.hostId,

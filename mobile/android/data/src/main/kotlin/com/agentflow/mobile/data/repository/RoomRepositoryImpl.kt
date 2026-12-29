@@ -116,13 +116,29 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
         }
 
     private fun handleUnpairedContinuity() {
-        val hadActiveHost = synchronized(activeContinuityLock) {
-            activeHostIdentity != null
-        }
-        if (hadActiveHost) {
-            bindContinuityForHost(null).revokePermission()
-        } else {
-            bindContinuityForHost(null).switchHost(null)
+        synchronized(activeContinuityLock) {
+            val existing = activeContinuity
+            if (activeHostIdentity == null && existing?.snapshot()?.revoked == true) {
+                return
+            }
+            if (activeHostIdentity != null) {
+                activeHostIdentity = null
+                if (existing != null) {
+                    existing.revokePermission()
+                    return
+                }
+                val revoked = RemoteContinuityLifecycle(initialHostId = null).also {
+                    it.revokePermission()
+                }
+                activeContinuity = revoked
+                realtimeClient.setContinuityListener(revoked)
+                return
+            }
+            if (existing == null) {
+                val created = RemoteContinuityLifecycle(initialHostId = null)
+                activeContinuity = created
+                realtimeClient.setContinuityListener(created)
+            }
         }
     }
 

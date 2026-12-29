@@ -1,5 +1,47 @@
+import AgentFlowDomain
 import XCTest
 @testable import AgentFlowData
+
+private final class LifecycleMemoryTokenStore: SecureTokenStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [String: String] = [:]
+
+    func saveToken(_ token: String, forKey key: String) throws {
+        lock.withLock { tokens[key] = token }
+    }
+
+    func loadToken(forKey key: String) -> String? {
+        lock.withLock { tokens[key] }
+    }
+
+    func deleteToken(forKey key: String) {
+        lock.withLock { _ = tokens.removeValue(forKey: key) }
+    }
+}
+
+private final class LifecycleStubSocket: DeskWebSocketConnection, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<URLSessionWebSocketTask.Message, Error>?
+
+    func resume() {}
+
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        try await withCheckedThrowingContinuation { cont in
+            lock.withLock { continuation = cont }
+        }
+    }
+
+    func send(_ message: URLSessionWebSocketTask.Message) async throws {}
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        let cont = lock.withLock { () -> CheckedContinuation<URLSessionWebSocketTask.Message, Error>? in
+            let current = continuation
+            continuation = nil
+            return current
+        }
+        cont?.resume(throwing: CancellationError())
+    }
+}
 
 final class RemoteContinuityLifecycleTests: XCTestCase {
     func testKeepsEncryptedRemoteHiddenUntilAllGatesPass() {
@@ -131,5 +173,38 @@ final class RemoteContinuityLifecycleTests: XCTestCase {
         XCTAssertTrue(revoked.clearedReadState)
         XCTAssertTrue(revoked.clearedMutations)
         XCTAssertFalse(lifecycle.onBackgroundReturn().shouldRecoverReads)
+    }
+
+    func testHubPreservesInjectedLifecycleOnFirstConnectAndKeepsRevokedOnSameEndpointReentry() async throws {
+        let tokenStore = LifecycleMemoryTokenStore()
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore, apiClient: AgentFlowAPIClient())
+        let profile = RemoteHostProfile(
+            id: "host-a",
+            label: "Host A",
+            baseURL: URL(string: "https://host-a.ts.net")!,
+            scope: .standard
+        )
+        try await profileStore.saveProfile(profile, bearerToken: "tok-a")
+        _ = try await profileStore.selectProfile(id: profile.id)
+        let injected = RemoteContinuityLifecycle(hostId: "initial")
+        let client = LiveDeskRoomRealtimeClient(
+            profileStore: profileStore,
+            webSocketFactory: { _ in LifecycleStubSocket() },
+            continuityLifecycle: injected
+        )
+
+        let sub1 = client.hub.subscribe(requiresStrictSubscribeSend: false) { _ in }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(client.continuityLifecycle === injected)
+        XCTAssertEqual(client.continuityLifecycle.snapshot().hostId, "host-a")
+
+        client.continuityLifecycle.onPermissionRevoked(nowMs: 1_000)
+        client.hub.unsubscribe(sub1)
+
+        let sub2 = client.hub.subscribe(requiresStrictSubscribeSend: false) { _ in }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(client.continuityLifecycle === injected)
+        XCTAssertTrue(client.continuityLifecycle.snapshot().revoked)
+        client.hub.unsubscribe(sub2)
     }
 }

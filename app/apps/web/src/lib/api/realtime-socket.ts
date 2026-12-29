@@ -272,6 +272,9 @@ export class RealtimeSocket {
       case "resync":
         if (msg.reason === "server_restarted") {
           resyncResetSeq = msg.seq;
+          if (this.subscription && Number.isInteger(msg.seq) && msg.seq >= 0) {
+            this.subscription.seq = msg.seq;
+          }
         }
         break;
       default:
@@ -429,7 +432,7 @@ export class RealtimeSocket {
     this.timerForHidden = false;
     ws?.close();
     this.setState("closed");
-    if (hadActiveOrConnecting) {
+    if (hadActiveOrConnecting && !this.getContinuity()?.snapshot().revoked) {
       this.getContinuity()?.onRelayDisconnected();
     }
   }

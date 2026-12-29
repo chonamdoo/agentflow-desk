@@ -162,6 +162,8 @@ describe("RemoteContinuityLifecycle", () => {
       "req-1",
     );
     expect(retryAfterDisconnect.accepted).toBe(true);
+    expect(lifecycle.markMutationUnknown(retryAfterDisconnect.mutationKey)).toBe(true);
+    expect(lifecycle.snapshot().unknownOutcomeMutationCount).toBe(3);
 
     lifecycle.recordReadCursor({ wsSeq: 7, uiApplied: true });
     const revoked = lifecycle.onPermissionRevoked(3000);
