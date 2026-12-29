@@ -13,6 +13,7 @@ pub mod hybrid_worker;
 pub mod inline_report;
 pub mod live_surface;
 pub mod lsp_document;
+pub mod paired_bot;
 pub mod pm_delegation;
 pub mod policy;
 pub mod project_improvement;
@@ -137,6 +138,23 @@ pub use live_surface::{
     LiveSurfacePauseReason, LiveSurfaceReadyEvent, LiveSurfaceResume, LiveSurfaceServerMessage,
     LiveSurfaceState, LiveSurfaceSummary, LiveSurfaceTicketResponse, LiveSurfaceViewerMode,
     LiveSurfaceWatch, SurfaceStateEvent, decode_live_surface_frame,
+};
+pub use paired_bot::{
+    PAIRED_BOT_CODE_RANDOM_BYTES, PAIRED_BOT_DEFAULT_ACCESS_TTL_MS, PAIRED_BOT_DEFAULT_ENABLED,
+    PAIRED_BOT_DEFAULT_REFRESH_TTL_MS, PAIRED_BOT_GRANT_AUTHORIZATION_CODE,
+    PAIRED_BOT_GRANT_PAIRING, PAIRED_BOT_GRANT_REFRESH_TOKEN, PAIRED_BOT_MAX_ALLOWED_ROOMS,
+    PAIRED_BOT_MAX_AVATAR_LEN, PAIRED_BOT_MAX_BOT_ID_LEN, PAIRED_BOT_MAX_CODE_LEN,
+    PAIRED_BOT_MAX_DISPLAY_NAME_LEN, PAIRED_BOT_MAX_MESSAGES_PER_TURN, PAIRED_BOT_MAX_MODEL_LEN,
+    PAIRED_BOT_MAX_PAIRING_TTL_MS, PAIRED_BOT_MAX_REASON_LEN, PAIRED_BOT_MAX_REFRESH_TOKEN_LEN,
+    PAIRED_BOT_MAX_ROLE_LEN, PAIRED_BOT_MAX_TURN_TEXT_BYTES, PAIRED_BOT_MIN_BOT_ID_LEN,
+    PAIRED_BOT_PKCE_CHALLENGE_LEN, PAIRED_BOT_PKCE_MAX_VERIFIER_LEN,
+    PAIRED_BOT_PKCE_MIN_VERIFIER_LEN, PAIRED_BOT_RESERVED_IDS, PAIRED_BOT_TOKEN_RANDOM_BYTES,
+    PAIRED_BOT_TOOL_POLICY_NO_TOOLS, PAIRED_BOT_WRITE_MODE_READ_ONLY, PairedBotAvailability,
+    PairedBotGrantType, PairedBotMessage, PairedBotPairingRequest, PairedBotRosterEntry,
+    PairedBotToolPolicy, PairedBotTurnRequest, PairedBotTurnResponse, PairedBotUsageReport,
+    PairedBotUsageTrust, PairedBotValidationError, PairedBotWriteMode, validate_allowed_room_ids,
+    validate_bounded_text, validate_hex_color, validate_paired_bot_id,
+    validate_pkce_challenge_s256, validate_pkce_verifier,
 };
 pub use pm_delegation::{
     CONSULT_MAX_EXPECTED_BENEFIT_BYTES, CONSULT_MAX_QUESTION_BYTES, CONSULT_MAX_QUESTIONS,
