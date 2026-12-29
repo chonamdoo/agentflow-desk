@@ -694,28 +694,26 @@ impl LiveSurfacePanel {
                     self.clear_frame(cx);
                     self.clear_device_input_and_confirm(cx);
                 }
-                if is_control_changed {
-                    if self.state.holds_local_control_lease {
-                        if let Some(pending) = self.pending_control_action.take() {
-                            match pending {
-                                PendingMirrorAction::Key(key) => {
-                                    let input_id = self.next_input_id("key");
-                                    if let Some(input) = self.state.build_key_input(key, input_id)
-                                        && let Some(stream) = &self.stream
-                                    {
-                                        let _ = stream.send_input(input);
-                                    }
-                                }
-                                PendingMirrorAction::OpenTextInput => {
-                                    if self.state.actions.unicode_text {
-                                        self.text_field_open = true;
-                                        self.state.text_notice = None;
-                                    }
-                                }
+                if let Some(pending) = reconcile_pending_control_action(
+                    &self.state,
+                    &mut self.pending_control_action,
+                    is_control_changed,
+                ) {
+                    match pending {
+                        PendingMirrorAction::Key(key) => {
+                            let input_id = self.next_input_id("key");
+                            if let Some(input) = self.state.build_key_input(key, input_id)
+                                && let Some(stream) = &self.stream
+                            {
+                                let _ = stream.send_input(input);
                             }
                         }
-                    } else if !self.state.pending_claim_request {
-                        self.pending_control_action = None;
+                        PendingMirrorAction::OpenTextInput => {
+                            if self.state.actions.unicode_text {
+                                self.text_field_open = true;
+                                self.state.text_notice = None;
+                            }
+                        }
                     }
                 }
                 if effect.disconnect {
@@ -2260,6 +2258,20 @@ fn small_action_button(
         .child(label)
 }
 
+fn reconcile_pending_control_action(
+    state: &LiveSurfaceViewState,
+    pending: &mut Option<PendingMirrorAction>,
+    is_control_changed: bool,
+) -> Option<PendingMirrorAction> {
+    if is_control_changed && state.holds_local_control_lease {
+        return pending.take();
+    }
+    if !state.holds_local_control_lease && !state.pending_claim_request {
+        *pending = None;
+    }
+    None
+}
+
 fn should_accept_list_response(
     current_list_gen: u64,
     req_gen: u64,
@@ -2425,5 +2437,52 @@ mod tests {
         );
         assert!(state.surfaces.is_empty());
         assert!(state.active_surface_id.is_none());
+    }
+
+    #[test]
+    fn stale_control_epoch_error_clears_pending_action_before_later_manual_claim() {
+        use desk_protocol::live_surface::{
+            ControlEpochEvent, ErrorEvent, LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH,
+            LiveSurfaceServerMessage,
+        };
+        let mut state = LiveSurfaceViewState {
+            capabilities: Some(sample_caps()),
+            connected: true,
+            state: LiveSurfaceState::Live,
+            kind: LiveSurfaceKind::Android,
+            can_control: true,
+            control_epoch: 2,
+            control_owner: LiveSurfaceControlOwnerKind::Agent,
+            pending_claim_request: true,
+            ..LiveSurfaceViewState::default()
+        };
+        let mut pending = Some(PendingMirrorAction::Key(LiveSurfaceKey::Home));
+
+        let err = LiveSurfaceServerMessage::Error(ErrorEvent {
+            code: LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH.to_owned(),
+            message: "stale".to_owned(),
+            retryable: Some(false),
+            control_epoch: Some(3),
+            input_id: None,
+        });
+        let is_ctrl = matches!(err, LiveSurfaceServerMessage::ControlChanged(_));
+        state.apply_server_event(err);
+        assert!(reconcile_pending_control_action(&state, &mut pending, is_ctrl).is_none());
+        assert!(pending.is_none());
+
+        state.pending_claim_request = true;
+        let granted = LiveSurfaceServerMessage::ControlChanged(ControlEpochEvent {
+            surface_id: "s1".to_owned(),
+            control_epoch: 4,
+            control_owner: LiveSurfaceControlOwnerKind::User,
+            control_owner_label: Some("You".to_owned()),
+            can_control: true,
+            previous_epoch: Some(3),
+            reason_code: None,
+        });
+        let is_ctrl = matches!(granted, LiveSurfaceServerMessage::ControlChanged(_));
+        state.apply_server_event(granted);
+        assert!(state.holds_local_control_lease);
+        assert!(reconcile_pending_control_action(&state, &mut pending, is_ctrl).is_none());
     }
 }

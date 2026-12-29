@@ -498,11 +498,15 @@ public final class LiveSurfaceMirrorViewModel {
         statusToast = message
     }
 
-    private func clearLocalControlLease() {
-        holdsLocalControlLease = false
+    private func clearPendingControlClaim() {
         pendingControlClaimId = nil
         pendingControlClaimPrevEpoch = nil
         pendingControlAction = nil
+    }
+
+    private func clearLocalControlLease() {
+        holdsLocalControlLease = false
+        clearPendingControlClaim()
         localControlEpoch = nil
     }
 
@@ -1513,14 +1517,17 @@ public final class LiveSurfaceMirrorViewModel {
             } else if code == LiveSurfaceContract.errorDeviceLocked {
                 markForcedPause(code)
             } else if code == LiveSurfaceContract.errorDeviceBooting {
+                clearPendingControlClaim()
                 statusToast = LiveSurfaceOpenCopy.deviceBooting
             } else if let mapped = LiveSurfaceOpenCopy.reasonMessage(code: code) {
+                clearPendingControlClaim()
                 statusToast = mapped
             } else if Self.authRevokedErrorCodes.contains(code.lowercased()) {
                 clearFrameAndPendingState()
                 isAuthRevoked = true
                 errorMessage = Self.koreanMessage(message, fallback: "이 실행 화면을 볼 권한이 없어요.")
             } else {
+                clearPendingControlClaim()
                 statusToast = Self.koreanMessage(message, fallback: "요청을 처리하지 못했어요.")
             }
         case .ended(let surfaceId, _, let reasonCode, let message):
@@ -1545,8 +1552,7 @@ public final class LiveSurfaceMirrorViewModel {
     private func holdForPause() {
         latestFrameData = nil
         pendingTextInputId = nil
-        pendingControlClaimId = nil
-        pendingControlClaimPrevEpoch = nil
+        clearPendingControlClaim()
         needsResumeOnLive = true
     }
 

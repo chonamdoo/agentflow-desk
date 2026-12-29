@@ -520,7 +520,7 @@ function Workspace() {
       <div className="relative flex min-h-0 min-w-0 flex-1">
         <main
           key="shell-main"
-          inert={fullscreenLiveMirrorOpen || undefined}
+          inert={fullscreenLiveMirrorOpen || desktopExpandedLiveMirror || undefined}
           className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--paper)]"
         >
           <div className="flex min-h-0 flex-1 flex-col">
@@ -676,16 +676,18 @@ function Workspace() {
         />
         {panel && rightPanelLayout.mode === "inline" && layout.rightOpen && (
           <>
-            <ResizeHandle
-              label="Resize panel"
-              value={rightPanelLayout.width}
-              direction={-1}
-              onResize={(next) => layout.setRightWidth(Math.min(next, rightPanelLayout.maxWidth))}
-              onReset={() => layout.setRightWidth(null)}
-              className="-mr-[var(--shell-stroke)]"
-            />
+            {!desktopExpandedLiveMirror && (
+              <ResizeHandle
+                label="Resize panel"
+                value={rightPanelLayout.width}
+                direction={-1}
+                onResize={(next) => layout.setRightWidth(Math.min(next, rightPanelLayout.maxWidth))}
+                onReset={() => layout.setRightWidth(null)}
+                className="-mr-[var(--shell-stroke)]"
+              />
+            )}
             <div
-              inert={fullscreenLiveMirrorOpen || undefined}
+              inert={fullscreenLiveMirrorOpen || desktopExpandedLiveMirror || undefined}
               className="flex shrink-0 p-2 pl-0"
               style={
                 layout.rightWidth === null && !liveMirrorActive

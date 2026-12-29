@@ -406,6 +406,26 @@ final class LiveSurfaceTests: XCTestCase {
         XCTAssertFalse(blocked)
         XCTAssertEqual(vm.statusToast, "넘겨받기를 누르면 직접 다룰 수 있어요")
         XCTAssertEqual(vm.textInputDraft, "유지할 글")
+
+        vm.handleServerEvent(.error(code: LiveSurfaceContract.errorDeviceBooting, message: "booting", retryable: true, controlEpoch: 2, inputId: nil))
+        XCTAssertFalse(vm.isAwaitingControlClaim)
+        vm.toggleControl()
+        XCTAssertTrue(vm.isAwaitingControlClaim)
+        vm.handleServerEvent(.controlChanged(surfaceId: "surf-1", controlEpoch: 3, controlOwner: .user, controlOwnerLabel: "You", canControl: true, previousEpoch: 2))
+        XCTAssertTrue(vm.isControllingLocally)
+        XCTAssertFalse(socket.sent.contains { $0.contains("\"kind\":\"key\"") })
+
+        vm.handleServerEvent(.ready(surfaceId: "surf-1", kind: .android, state: .live, generation: 1, controlEpoch: 3, controlOwner: .agent, canControl: true, actions: LiveSurfaceActionCapabilities(tap: true, swipe: true, unicodeText: true, home: true, back: true, enter: true), geometry: nil))
+        vm.sendKey(.home)
+        XCTAssertTrue(vm.isAwaitingControlClaim)
+        vm.handleServerEvent(.error(code: LiveSurfaceContract.errorSensitiveScreen, message: "sensitive", retryable: false, controlEpoch: 3, inputId: nil))
+        XCTAssertFalse(vm.isAwaitingControlClaim)
+        vm.handleServerEvent(.state(surfaceId: "surf-1", state: .live, generation: 2, lastFrameAt: nil, pauseReason: nil, reasonCode: nil, message: nil))
+        vm.toggleControl()
+        XCTAssertTrue(vm.isAwaitingControlClaim)
+        vm.handleServerEvent(.controlChanged(surfaceId: "surf-1", controlEpoch: 4, controlOwner: .user, controlOwnerLabel: "You", canControl: true, previousEpoch: 3))
+        XCTAssertTrue(vm.isControllingLocally)
+        XCTAssertFalse(socket.sent.contains { $0.contains("\"kind\":\"key\"") })
         vm.disconnect()
     }
 
