@@ -95,6 +95,7 @@ internal enum class SettingsPage(
 ) {
     GENERAL(SettingsArea.PERSONAL, "화면과 언어", "화면 테마, 표시 언어와 후속 제안", listOf("일반", "테마", "언어")),
     ALERTS(SettingsArea.PERSONAL, "알림 · 말하기", "승인 알림, 음성 읽기와 조용한 시간", listOf("알림 · 음성", "음성")),
+    PRIVACY(SettingsArea.PERSONAL, "개인정보 · 기기 권한", "권한 상태, 진단 미리보기, 검색 범위와 사용 통계", listOf("개인정보", "진단", "권한", "검색 범위", "사용 통계")),
     KEYS(SettingsArea.PERSONAL, "단축키", "외부 키보드로 화면 이동"),
     MODELS(SettingsArea.WORKSPACE, "모델 · 계정", "프로바이더, 연결 계정과 CLI 업데이트, 이미지와 보조 모델", listOf("업데이트")),
     ACCESS(SettingsArea.WORKSPACE, "권한과 안전", "권한 범위, 확인 기준과 프로젝트 환경", listOf("권한 · 프로젝트", "권한")),
@@ -113,6 +114,7 @@ private val SettingsPage.icon
     get() = when (this) {
         SettingsPage.GENERAL -> DsIcons.Settings
         SettingsPage.ALERTS -> DsIcons.Bell
+        SettingsPage.PRIVACY -> DsIcons.Shield
         SettingsPage.KEYS -> DsIcons.Keyboard
         SettingsPage.MODELS -> DsIcons.Layers
         SettingsPage.ACCESS -> DsIcons.Shield

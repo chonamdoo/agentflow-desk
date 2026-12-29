@@ -26,6 +26,7 @@ import {
   type TurnRailItem,
 } from "@/lib/transcript/turn-rail";
 import { cn } from "@/lib/utils";
+import { useSessionHtmlArtifacts } from "./session-html-artifacts";
 import { TimelineRowView } from "./timeline-row";
 import { isInternalOrchestrationTool } from "./working-card";
 
@@ -109,9 +110,14 @@ export function Transcript({
     useCapabilities(),
     "sessions.completion_checks",
   );
+  const htmlArtifactsByItem = useSessionHtmlArtifacts(sessionId, threadId);
+  const htmlArtifactItemIds = useMemo(
+    () => (htmlArtifactsByItem.size > 0 ? new Set(htmlArtifactsByItem.keys()) : undefined),
+    [htmlArtifactsByItem],
+  );
   const rows = useMemo(
     () =>
-      buildTimeline(transcript, threadId).filter(
+      buildTimeline(transcript, threadId, htmlArtifactItemIds).filter(
         (row) =>
           row.type !== "hook" &&
           !(row.key.startsWith("cc:") && !completionChecksAvailable) &&
@@ -120,7 +126,7 @@ export function Transcript({
             row.entries.every((e) => e.kind === "hook_run" || isInternalOrchestrationTool(e))
           ),
       ),
-    [transcript, threadId, completionChecksAvailable],
+    [transcript, threadId, completionChecksAvailable, htmlArtifactItemIds],
   );
   const currentAssistantKey = useMemo(() => {
     const last = rows.findLastIndex((row) => row.type === "assistant");
@@ -598,6 +604,9 @@ export function Transcript({
                       closedQuestionRequestIds={closedQuestionRequestIds}
                       hiddenDecisionBlockIds={hiddenDecisionBlockIds}
                       hiddenDecisionBlocksByMessage={hiddenDecisionBlocksByMessage}
+                      htmlArtifacts={
+                        row.type === "assistant" ? htmlArtifactsByItem.get(row.item.id) : undefined
+                      }
                     />
                   </div>
                   {row.key === noticeRowKey && (

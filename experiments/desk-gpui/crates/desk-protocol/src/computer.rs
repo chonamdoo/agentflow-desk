@@ -197,6 +197,25 @@ fn parse_sse_computer_frame(frame: &str) -> Option<BotComputerStreamEvent> {
     serde_json::from_str::<BotComputerStreamEvent>(&payload).ok()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionProbeState {
+    Granted,
+    Denied,
+    #[default]
+    Unverifiable,
+}
+
+impl PermissionProbeState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Granted => "granted",
+            Self::Denied => "denied",
+            Self::Unverifiable => "unverifiable",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerStatusDto {
@@ -210,6 +229,12 @@ pub struct ComputerStatusDto {
     pub accessibility_granted: bool,
     #[serde(default)]
     pub screen_recording_granted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions_verified: Option<bool>,
+    #[serde(default)]
+    pub accessibility_state: PermissionProbeState,
+    #[serde(default)]
+    pub screen_recording_state: PermissionProbeState,
     #[serde(default)]
     pub session_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,6 +257,44 @@ pub enum ComputerHelperSigning {
 impl ComputerStatusDto {
     pub fn shows_adhoc_signing_notice(&self) -> bool {
         self.helper_available && self.signing == Some(ComputerHelperSigning::Adhoc)
+    }
+
+    pub fn effective_permissions_verified(&self) -> bool {
+        self.helper_available && self.permissions_verified == Some(true)
+    }
+
+    pub fn effective_accessibility_state(&self) -> PermissionProbeState {
+        if !self.helper_available {
+            return PermissionProbeState::Unverifiable;
+        }
+        match self.permissions_verified {
+            Some(true) => self.accessibility_state,
+            Some(false) => PermissionProbeState::Unverifiable,
+            None => {
+                if self.accessibility_granted {
+                    PermissionProbeState::Granted
+                } else {
+                    PermissionProbeState::Unverifiable
+                }
+            }
+        }
+    }
+
+    pub fn effective_screen_recording_state(&self) -> PermissionProbeState {
+        if !self.helper_available {
+            return PermissionProbeState::Unverifiable;
+        }
+        match self.permissions_verified {
+            Some(true) => self.screen_recording_state,
+            Some(false) => PermissionProbeState::Unverifiable,
+            None => {
+                if self.screen_recording_granted {
+                    PermissionProbeState::Granted
+                } else {
+                    PermissionProbeState::Unverifiable
+                }
+            }
+        }
     }
 }
 
@@ -831,5 +894,82 @@ mod tests {
         );
         assert!(sse.next_event().await.unwrap().is_none());
         server.await.unwrap();
+    }
+
+    #[test]
+    fn permission_probe_state_distinguishes_unverifiable_from_denied() {
+        let legacy: ComputerStatusDto = serde_json::from_value(serde_json::json!({
+            "platform": "macos",
+            "helperAvailable": false,
+            "accessibilityGranted": false,
+            "screenRecordingGranted": false,
+            "sessionLocked": false,
+            "activeSessions": [],
+            "estopActive": false
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy.effective_accessibility_state(),
+            PermissionProbeState::Unverifiable
+        );
+        assert_eq!(
+            legacy.effective_screen_recording_state(),
+            PermissionProbeState::Unverifiable
+        );
+
+        let legacy_granted: ComputerStatusDto = serde_json::from_value(serde_json::json!({
+            "platform": "macos",
+            "helperAvailable": true,
+            "accessibilityGranted": true,
+            "screenRecordingGranted": false,
+            "sessionLocked": false,
+            "activeSessions": [],
+            "estopActive": false
+        }))
+        .unwrap();
+        assert_eq!(legacy_granted.permissions_verified, None);
+        assert_eq!(
+            legacy_granted.effective_accessibility_state(),
+            PermissionProbeState::Granted
+        );
+        assert_eq!(
+            legacy_granted.effective_screen_recording_state(),
+            PermissionProbeState::Unverifiable
+        );
+
+        let verified: ComputerStatusDto = serde_json::from_value(serde_json::json!({
+            "platform": "macos",
+            "helperAvailable": true,
+            "accessibilityGranted": false,
+            "screenRecordingGranted": true,
+            "permissionsVerified": true,
+            "accessibilityState": "denied",
+            "screenRecordingState": "granted",
+            "sessionLocked": false,
+            "activeSessions": [],
+            "estopActive": false
+        }))
+        .unwrap();
+        assert_eq!(
+            verified.effective_accessibility_state(),
+            PermissionProbeState::Denied
+        );
+        assert_eq!(
+            verified.effective_screen_recording_state(),
+            PermissionProbeState::Granted
+        );
+
+        let stale_missing_helper = ComputerStatusDto {
+            helper_available: false,
+            ..verified
+        };
+        assert_eq!(
+            stale_missing_helper.effective_accessibility_state(),
+            PermissionProbeState::Unverifiable
+        );
+        assert_eq!(
+            stale_missing_helper.effective_screen_recording_state(),
+            PermissionProbeState::Unverifiable
+        );
     }
 }

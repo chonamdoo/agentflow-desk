@@ -1,3 +1,4 @@
+import type { Artifact } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import {
   Check,
@@ -374,6 +375,7 @@ export function TimelineRowView({
   closedQuestionRequestIds,
   hiddenDecisionBlockIds,
   hiddenDecisionBlocksByMessage,
+  htmlArtifacts,
 }: {
   row: Row;
   sessionId: string;
@@ -386,6 +388,7 @@ export function TimelineRowView({
   closedQuestionRequestIds?: ReadonlySet<string>;
   hiddenDecisionBlockIds?: ReadonlySet<string>;
   hiddenDecisionBlocksByMessage?: ReadonlyMap<string, ReadonlySet<string>>;
+  htmlArtifacts?: readonly Artifact[];
 }) {
   switch (row.type) {
     case "user":
@@ -397,7 +400,9 @@ export function TimelineRowView({
           streaming={row.streaming}
           timestamp={showTimestamps ? row.timestamp : undefined}
           sessionId={sessionId}
+          threadId={threadId}
           current={currentAssistant}
+          htmlArtifacts={htmlArtifacts}
           hiddenDecisionBlockIds={
             hiddenDecisionBlocksByMessage?.get(row.item.id) ?? hiddenDecisionBlockIds
           }

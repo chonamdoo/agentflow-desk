@@ -25,8 +25,11 @@ use sha2::{Digest, Sha256};
 use super::registry::Registry;
 use crate::approved_recall::RecallProjectScope;
 use crate::artifact_security::{
-    content_disposition_header, safe_inline_content_type, with_sandboxed_artifact_headers,
+    content_disposition_header, normalize_mime_type, safe_inline_content_type,
+    with_sandboxed_artifact_headers,
 };
+use crate::html_preview::{HtmlResultPreview, MAX_HTML_PREVIEW_BYTES, build_html_result_preview};
+use crate::http_primitives::with_no_store;
 pub use crate::incident_store::{
     IncidentHttpError, foreign_incident_ids, load_incidents_store_strict,
 };
@@ -542,12 +545,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 .collect::<Vec<_>>())
         })
         .await;
-        return Some(match res {
+        return Some(with_no_store(match res {
             Ok(enriched) => {
                 json_response_opts(StatusCode::OK, &enriched, ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, ctx),
-        });
+        }));
     }
 
     if let Some(rest) = path.strip_prefix("/artifacts/") {
@@ -578,6 +581,22 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         if !rest.is_empty() && !rest.contains('/') {
             let aid = rest.to_string();
+            if let Some(view) = parse_strict_query_param(ctx.raw_query, "view") {
+                match view {
+                    Ok(Some(v)) if v == "html-preview" => {
+                        return Some(serve_artifact_html_preview(&aid, ctx).await);
+                    }
+                    Ok(Some(_)) | Err(_) => {
+                        return Some(preview_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "Unsupported artifact view parameter",
+                            ctx,
+                        ));
+                    }
+                    Ok(None) => {}
+                }
+            }
             let res = run_db(ctx.db, move |db| {
                 let art = db.get_artifact(&aid)?;
                 if !artifact_in_scope(db, &Registry::aliases(db)?, &scope, &art)? {
@@ -942,20 +961,78 @@ fn clean_rel_segments(rel: &str) -> Option<String> {
     }
 }
 
-fn serve_artifact_file(
-    rel_or_abs: &str,
-    media_type: &str,
-    name: &str,
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ArtifactHtmlPreviewResponse {
+    artifact_id: String,
+    session_id: String,
+    item_id: String,
+    title: String,
+    raw_source: String,
+    html_preview: HtmlResultPreview,
+}
+
+fn preview_error_response(
+    status: StatusCode,
+    code: &str,
+    message: &str,
     ctx: &Batch1Context<'_>,
 ) -> Response<Full<Bytes>> {
+    with_sandboxed_artifact_headers(with_no_store(json_error_opts(
+        status,
+        code,
+        message,
+        ctx.csp_host,
+        ctx.skip_csp,
+    )))
+}
+
+fn parse_strict_query_param(
+    raw_query: Option<&str>,
+    target: &str,
+) -> Option<Result<Option<String>, ()>> {
+    let q = raw_query?;
+    let mut found: Option<String> = None;
+    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+        if k == target {
+            if found.is_some() {
+                return Some(Err(()));
+            }
+            found = Some(v.into_owned());
+        }
+    }
+    found.map(|val| Ok(Some(val)))
+}
+
+fn parse_required_preview_id(raw_query: Option<&str>, key: &str) -> Option<String> {
+    let val = parse_strict_query_param(raw_query, key)?.ok()??;
+    if val.is_empty() || val.trim() != val || val.contains('\0') {
+        return None;
+    }
+    Some(val)
+}
+
+fn is_lower_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_turn_result_artifact_id(id: &str) -> bool {
+    id.strip_prefix("tres-").is_some_and(is_lower_sha256_hex)
+}
+
+fn validate_artifact_rel_path(
+    rel_or_abs: &str,
+    data_dir: &Path,
+) -> Result<String, (StatusCode, &'static str, String)> {
     if Path::new(rel_or_abs).is_absolute() {
-        return json_error_opts(
+        return Err((
             StatusCode::BAD_REQUEST,
             "invalid_path",
-            "Artifact path must stay within data directory",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
+            "Artifact path must stay within data directory".to_string(),
+        ));
     }
     let normalized_artifact_rel = rel_or_abs
         .trim_start_matches(['/', '\\'])
@@ -963,42 +1040,220 @@ fn serve_artifact_file(
     if is_forbidden_config_relative_path(Path::new(&normalized_artifact_rel))
         || crate::file_viewer::has_denied_segment_in_rel_path(&normalized_artifact_rel)
     {
-        return json_error_opts(
+        return Err((
             StatusCode::FORBIDDEN,
             "forbidden_file",
-            "Reading daemon state or credential files is not allowed",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
+            "Reading daemon state or credential files is not allowed".to_string(),
+        ));
     }
-    let resolved = match resolve_contained_path(ctx.data_dir, rel_or_abs) {
-        Ok(p) => p,
-        Err((code, msg)) => {
-            let status = if code == "invalid_path" {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::NOT_FOUND
-            };
-            return json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp);
-        }
-    };
-    if is_forbidden_artifact_target(&resolved, ctx.data_dir) {
-        return json_error_opts(
+    let resolved = resolve_contained_path(data_dir, rel_or_abs).map_err(|(code, msg)| {
+        let status = if code == "invalid_path" {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        (status, code, msg)
+    })?;
+    if is_forbidden_artifact_target(&resolved, data_dir) {
+        return Err((
             StatusCode::FORBIDDEN,
             "forbidden_file",
-            "Reading daemon state or credential files is not allowed",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
+            "Reading daemon state or credential files is not allowed".to_string(),
+        ));
     }
-    let Some(clean_artifact_rel) = clean_rel_segments(&normalized_artifact_rel) else {
-        return json_error_opts(
+    clean_rel_segments(&normalized_artifact_rel).ok_or_else(|| {
+        (
             StatusCode::BAD_REQUEST,
             "invalid_path",
-            "Artifact path must not be empty",
-            ctx.csp_host,
-            ctx.skip_csp,
+            "Artifact path must not be empty".to_string(),
+        )
+    })
+}
+
+async fn serve_artifact_html_preview(aid: &str, ctx: &Batch1Context<'_>) -> Response<Full<Bytes>> {
+    let Some(req_session_id) = parse_required_preview_id(ctx.raw_query, "sessionId") else {
+        return preview_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Missing or invalid sessionId query parameter",
+            ctx,
         );
+    };
+    let Some(req_item_id) = parse_required_preview_id(ctx.raw_query, "itemId") else {
+        return preview_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Missing or invalid itemId query parameter",
+            ctx,
+        );
+    };
+    let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
+    let aid_owned = aid.to_string();
+    let req_sid_db = req_session_id.clone();
+    let req_iid_db = req_item_id.clone();
+    let res = run_db(ctx.db, move |db| {
+        let art = db.get_artifact(&aid_owned)?;
+        if !artifact_in_scope(db, &Registry::aliases(db)?, &scope, &art)? {
+            return Err(DbError::NotFound {
+                code: "artifact_not_found",
+                message: format!("No artifact {aid_owned}"),
+            });
+        }
+        let thread_id = art
+            .thread_id
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| DbError::NotFound {
+                code: "artifact_not_found",
+                message: format!("No artifact {aid_owned}"),
+            })?;
+        if !is_turn_result_artifact_id(&art.id)
+            || art.session_id.as_deref() != Some(req_sid_db.as_str())
+            || art.item_id.as_deref() != Some(req_iid_db.as_str())
+            || art.kind != "file"
+            || normalize_mime_type(&art.media_type) != "text/html"
+        {
+            return Err(DbError::NotFound {
+                code: "artifact_not_found",
+                message: format!("No artifact {aid_owned}"),
+            });
+        }
+        let item = db
+            .get_item(&req_sid_db, &req_iid_db)
+            .map_err(|_| DbError::NotFound {
+                code: "artifact_not_found",
+                message: format!("No artifact {aid_owned}"),
+            })?;
+        if item.thread_id != thread_id
+            || item.item.get("kind").and_then(Value::as_str) != Some("assistant_message")
+        {
+            return Err(DbError::NotFound {
+                code: "artifact_not_found",
+                message: format!("No artifact {aid_owned}"),
+            });
+        }
+        let Some(expected_sha) = art.sha256.clone().filter(|sha| is_lower_sha256_hex(sha)) else {
+            return Err(DbError::Conflict {
+                code: "artifact_integrity_mismatch",
+                message: "Registered artifact hash is missing or invalid".to_string(),
+            });
+        };
+        if art.size_bytes < 0 {
+            return Err(DbError::Conflict {
+                code: "artifact_integrity_mismatch",
+                message: "Registered artifact size is invalid".to_string(),
+            });
+        }
+        Ok((art, expected_sha))
+    })
+    .await;
+    let (artifact, expected_sha) = match res {
+        Ok(pair) => pair,
+        Err(err) => {
+            return with_sandboxed_artifact_headers(with_no_store(db_error_response(err, ctx)));
+        }
+    };
+    if (artifact.size_bytes as u64) > (MAX_HTML_PREVIEW_BYTES as u64) {
+        return preview_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "preview_too_large",
+            "HTML result exceeds allowed preview limit",
+            ctx,
+        );
+    }
+    let clean_artifact_rel = match validate_artifact_rel_path(&artifact.path, ctx.data_dir) {
+        Ok(rel) => rel,
+        Err((status, code, msg)) => return preview_error_response(status, code, &msg, ctx),
+    };
+    let (bytes, snap) = match crate::file_viewer::read_pinned_file_bytes(
+        ctx.data_dir,
+        &clean_artifact_rel,
+        MAX_HTML_PREVIEW_BYTES as u64,
+    ) {
+        Ok(opened) => opened,
+        Err(err) if err.status == StatusCode::NOT_FOUND => {
+            return preview_error_response(
+                StatusCode::NOT_FOUND,
+                "artifact_not_found",
+                "Artifact file not found",
+                ctx,
+            );
+        }
+        Err(err) => {
+            return preview_error_response(err.status, err.code, &err.message, ctx);
+        }
+    };
+    let is_exec = af_protocol::is_executable_name_and_mode(&artifact.name, snap.unix_mode, true)
+        || af_protocol::is_executable_name_and_mode(&clean_artifact_rel, snap.unix_mode, true);
+    if is_exec {
+        return preview_error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_file",
+            "Executable files cannot be previewed",
+            ctx,
+        );
+    }
+    if i64::try_from(bytes.len()).ok() != Some(artifact.size_bytes) {
+        return preview_error_response(
+            StatusCode::CONFLICT,
+            "artifact_integrity_mismatch",
+            "Artifact size does not match registered metadata",
+            ctx,
+        );
+    }
+    let actual_sha = format!("{:x}", Sha256::digest(&bytes));
+    if actual_sha != expected_sha {
+        return preview_error_response(
+            StatusCode::CONFLICT,
+            "artifact_integrity_mismatch",
+            "Artifact content does not match registered hash",
+            ctx,
+        );
+    }
+    let Ok(raw_source) = std::str::from_utf8(&bytes) else {
+        return preview_error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_utf8",
+            "HTML result must be valid UTF-8",
+            ctx,
+        );
+    };
+    if raw_source.contains('\0') {
+        return preview_error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_utf8",
+            "HTML result must not contain null bytes",
+            ctx,
+        );
+    }
+    let html_preview = build_html_result_preview(raw_source);
+    let payload = ArtifactHtmlPreviewResponse {
+        artifact_id: artifact.id,
+        session_id: req_session_id,
+        item_id: req_item_id,
+        title: artifact.name,
+        raw_source: raw_source.to_string(),
+        html_preview,
+    };
+    with_sandboxed_artifact_headers(with_no_store(json_response_opts(
+        StatusCode::OK,
+        &payload,
+        ctx.csp_host,
+        ctx.skip_csp,
+    )))
+}
+
+fn serve_artifact_file(
+    rel_or_abs: &str,
+    media_type: &str,
+    name: &str,
+    ctx: &Batch1Context<'_>,
+) -> Response<Full<Bytes>> {
+    let clean_artifact_rel = match validate_artifact_rel_path(rel_or_abs, ctx.data_dir) {
+        Ok(rel) => rel,
+        Err((status, code, msg)) => {
+            return json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp);
+        }
     };
     let (bytes, snap) = match crate::file_viewer::read_pinned_file_bytes(
         ctx.data_dir,

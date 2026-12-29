@@ -71,7 +71,7 @@ pub(crate) fn compute_settings_overlay_layout(
 pub(crate) fn settings_link_keywords(page: SettingsPage) -> &'static str {
     match page {
         SettingsPage::Native(SettingsTab::General) => {
-            "일반 화면 언어 테마 다크 라이트 색상 압축 대화 말투 general appearance theme dark light language compaction"
+            "일반 화면 언어 테마 다크 라이트 색상 압축 대화 말투 개인정보 기기 권한 진단 미리보기 사용 통계 검색 범위 general appearance theme dark light language compaction privacy permissions diagnostics telemetry search scope"
         }
         SettingsPage::Native(SettingsTab::Media) => {
             "알림 말하기 음성 받아쓰기 이미지 생성 media voice dictation alert notification image"

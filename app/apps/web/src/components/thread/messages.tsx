@@ -1,4 +1,4 @@
-import { type Attachment, type ItemOf, splitSender } from "@codeden/contracts";
+import { type Artifact, type Attachment, type ItemOf, splitSender } from "@codeden/contracts";
 import { AlertTriangle, Copy, FileArchive, FileText, Film, Music, RotateCcw } from "lucide-react";
 import { useMemo, useState } from "react";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
@@ -26,6 +26,7 @@ import {
   SessionDecisionSurfaces,
   stripRenderedA2UiFences,
 } from "./session-decision-surface";
+import { SessionHtmlArtifactCards } from "./session-html-artifacts";
 
 /** A file (or an image shown by name): long names are cut with an ellipsis, full on hover. */
 const VIDEO_CHIP_MEDIA_TYPES = new Set(["video/mp4", "video/quicktime", "video/webm"]);
@@ -358,17 +359,21 @@ export function AssistantMessage({
   streaming,
   timestamp,
   sessionId,
+  threadId,
   current = false,
   menuTurnId,
   hiddenDecisionBlockIds,
+  htmlArtifacts,
 }: {
   item: ItemOf<"assistant_message">;
   streaming: boolean;
   timestamp?: string;
   sessionId?: string;
+  threadId?: string;
   current?: boolean;
   menuTurnId?: string;
   hiddenDecisionBlockIds?: ReadonlySet<string>;
+  htmlArtifacts?: readonly Artifact[];
 }) {
   const { lang, t } = useI18n();
   const formatted = timestamp ? messageTimestamp(timestamp, lang) : "";
@@ -396,6 +401,14 @@ export function AssistantMessage({
           rendered={rendered}
           current={current && !streaming}
           hiddenBlockIds={hiddenDecisionBlockIds}
+        />
+      )}
+      {!streaming && sessionId && htmlArtifacts && htmlArtifacts.length > 0 && (
+        <SessionHtmlArtifactCards
+          sessionId={sessionId}
+          threadId={threadId}
+          itemId={item.id}
+          artifacts={htmlArtifacts}
         />
       )}
       {!streaming && (item.text || (formatted && timestamp)) && (

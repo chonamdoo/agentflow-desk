@@ -123,6 +123,9 @@ export const enSettings = {
   "settings.nav.utility": "Utility model",
   "settings.nav.memory": "Memory",
   "settings.nav.notifications": "Notifications · Voice",
+  "settings.nav.privacy": "Privacy & device permissions",
+  "settings.desc.privacy":
+    "Permission states, diagnostics preview, conversation search scope, and usage statistics",
   "settings.nav.network": "Network access",
   "settings.nav.updates": "Device & updates",
   "settings.nav.shortcuts": "Keyboard shortcuts",

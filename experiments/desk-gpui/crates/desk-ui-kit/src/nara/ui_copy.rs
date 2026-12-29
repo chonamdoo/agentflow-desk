@@ -129,7 +129,7 @@ define_ui_copy_keys!(
     SettingsTabUpdatesNetwork => ("settings.tab.updates_network", "업데이트 · 네트워크", "Updates & Network"),
     SettingsTabShortcuts => ("settings.tab.shortcuts", "단축키", "Shortcuts"),
     SettingsLinkGeneralTitle => ("settings.link.general.title", "일반", "General"),
-    SettingsLinkGeneralDetail => ("settings.link.general.detail", "테마와 색상, 대화 방식과 앱 정보", "Theme, colors, chat behavior, and app info"),
+    SettingsLinkGeneralDetail => ("settings.link.general.detail", "테마와 색상, 개인정보·기기 권한, 대화 방식과 앱 정보", "Theme, colors, privacy, device permissions, chat behavior, and app info"),
     SettingsLinkMediaTitle => ("settings.link.media.title", "알림과 음성", "Alerts & Voice"),
     SettingsLinkMediaDetail => ("settings.link.media.detail", "알림음, 받아쓰기, 음성 읽기와 이미지 생성", "Sounds, dictation, speech output, and image generation"),
     SettingsLinkShortcutsTitle => ("settings.link.shortcuts.title", "단축키", "Shortcuts"),
