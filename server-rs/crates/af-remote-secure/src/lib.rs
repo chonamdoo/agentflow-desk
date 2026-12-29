@@ -28,11 +28,11 @@ pub use dpop::{
 pub use enrollment::{
     DeviceApprovalRegistry, DeviceInvalidationEvent, DualSignatureError, EvidenceIntegrityError,
     HostEnrollmentGrant, HostKeyPinStore, HostKeyRotationRole, MAX_ACTIVE_QR_INVITES,
-    MAX_ENROLLMENT_FUTURE_SKEW_MS, MAX_ENROLLMENT_REQUEST_AGE_MS, QaWorkerIdentityPosture,
-    QaWorkerPostureError, QrInviteStore, device_enrollment_approval_transcript,
-    device_enrollment_proof_transcript, enforce_qa_worker_isolation, host_key_fingerprint,
-    host_key_rotation_transcript, verify_dual_signed_plan_and_lease,
-    verify_evidence_chunk_integrity,
+    MAX_ENROLLMENT_FUTURE_SKEW_MS, MAX_ENROLLMENT_REQUEST_AGE_MS, ProjectAccessScope,
+    QaWorkerIdentityPosture, QaWorkerPostureError, QrInviteStore,
+    device_enrollment_approval_transcript, device_enrollment_proof_transcript,
+    enforce_qa_worker_isolation, host_key_fingerprint, host_key_rotation_transcript,
+    verify_dual_signed_plan_and_lease, verify_evidence_chunk_integrity,
 };
 pub use error::SecureError;
 pub use handshake::{

@@ -134,12 +134,22 @@ impl VerifiedAuthOk {
     }
 }
 
-#[derive(Debug)]
 pub struct VerifiedResumeOk {
     payload: RemoteResumeOkPayload,
     handshake_hash: [u8; REMOTE_HANDSHAKE_HASH_LEN],
     host_noise_pubkey: [u8; REMOTE_X25519_KEY_LEN],
     resumed_ticket_id: [u8; REMOTE_TICKET_ID_LEN],
+}
+
+impl fmt::Debug for VerifiedResumeOk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedResumeOk")
+            .field("payload", &self.payload)
+            .field("handshake_hash", &"[REDACTED]")
+            .field("host_noise_pubkey", &self.host_noise_pubkey)
+            .field("resumed_ticket_id", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl VerifiedResumeOk {

@@ -1594,6 +1594,8 @@ pub struct ApprovedDeviceRecord {
     pub can_approve_enrollments: bool,
     #[serde(default)]
     pub allowed_project_ids: Vec<String>,
+    #[serde(default)]
+    pub project_scope_restricted: bool,
     pub approved_by: String,
     pub approved_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

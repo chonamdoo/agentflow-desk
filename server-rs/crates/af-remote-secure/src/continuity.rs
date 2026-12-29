@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 
 use af_protocol::{
     HostKeyRotationCertificate, HostMode, REMOTE_HANDSHAKE_HASH_LEN, REMOTE_PROTOCOL_VERSION,
@@ -9,7 +10,7 @@ use af_protocol::{
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
-use crate::enrollment::HostKeyPinStore;
+use crate::enrollment::{HostKeyPinStore, ProjectAccessScope};
 use crate::error::SecureError;
 use crate::handshake::{NoiseInitiator, VerifiedNoiseHandshakeProof};
 use crate::identity::{HostPin, IdentityKeypair, NoiseStaticKeypair, resume_signing_transcript};
@@ -453,6 +454,11 @@ pub struct CursorScope {
     pub permission_epoch: u64,
     pub role: RemoteRole,
     pub allowed_project_ids: BTreeSet<String>,
+    pub project_scope_restricted: bool,
+}
+
+const fn is_interactive_write_role(role: RemoteRole) -> bool {
+    matches!(role, RemoteRole::MobileStandard | RemoteRole::DesktopAttach)
 }
 
 fn remote_role_rank(role: RemoteRole) -> Option<u8> {
@@ -486,15 +492,40 @@ impl CursorScope {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        Self::restricted(permission_epoch, role, allowed_project_ids)
+    }
+
+    pub fn restricted<I, S>(permission_epoch: u64, role: RemoteRole, allowed_project_ids: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
         Self {
             permission_epoch,
             role,
             allowed_project_ids: allowed_project_ids.into_iter().map(Into::into).collect(),
+            project_scope_restricted: true,
         }
     }
 
+    pub fn unrestricted(permission_epoch: u64, role: RemoteRole) -> Self {
+        Self {
+            permission_epoch,
+            role,
+            allowed_project_ids: BTreeSet::new(),
+            project_scope_restricted: false,
+        }
+    }
+
+    pub fn project_scope(&self) -> ProjectAccessScope {
+        ProjectAccessScope::from_parts(
+            self.allowed_project_ids.iter().cloned(),
+            self.project_scope_restricted,
+        )
+    }
+
     pub fn allows_project(&self, project_id: &str) -> bool {
-        self.allowed_project_ids.contains(project_id)
+        self.project_scope().allows_project(project_id)
     }
 
     pub fn is_narrowed_from(&self, previous: &Self) -> bool {
@@ -509,9 +540,25 @@ impl CursorScope {
         if role_narrowed {
             return true;
         }
-        !previous
-            .allowed_project_ids
-            .is_subset(&self.allowed_project_ids)
+        self.project_scope()
+            .is_narrowed_from(&previous.project_scope())
+    }
+
+    pub fn is_widened_from(&self, previous: &Self) -> bool {
+        let role_widened = if self.role == previous.role {
+            false
+        } else {
+            match (remote_role_rank(self.role), remote_role_rank(previous.role)) {
+                (Some(next_rank), Some(prev_rank)) => next_rank > prev_rank,
+                _ => true,
+            }
+        };
+        if role_widened {
+            return true;
+        }
+        !self
+            .project_scope()
+            .is_within_ceiling(&previous.project_scope())
     }
 }
 
@@ -671,19 +718,39 @@ impl EventCursorStore {
         self.computer_last_event_id = None;
     }
 
-    pub fn apply_permission_change(&mut self, new_scope: CursorScope) -> bool {
+    pub fn apply_permission_change(
+        &mut self,
+        new_scope: CursorScope,
+    ) -> Result<bool, ContinuityError> {
+        if self.scope.role != new_scope.role {
+            match (
+                remote_role_rank(self.scope.role),
+                remote_role_rank(new_scope.role),
+            ) {
+                (Some(_), Some(_)) => {}
+                _ => return Err(SecureError::AuthBindingMismatch("role").into()),
+            }
+        }
+        if new_scope.permission_epoch < self.scope.permission_epoch {
+            return Err(SecureError::PermissionEpochMismatch.into());
+        }
+        if new_scope.permission_epoch == self.scope.permission_epoch
+            && new_scope.is_widened_from(&self.scope)
+        {
+            return Err(SecureError::PermissionEpochMismatch.into());
+        }
         let narrowed = new_scope.is_narrowed_from(&self.scope);
         let epoch_changed = new_scope.permission_epoch != self.scope.permission_epoch;
         self.scope = new_scope;
         if narrowed {
             self.mark_resync_required(ResyncReason::PermissionScopeNarrowed);
-            return true;
+            return Ok(true);
         }
         if epoch_changed {
             self.mark_resync_required(ResyncReason::PermissionEpochChanged);
-            return true;
+            return Ok(true);
         }
-        self.resync_required
+        Ok(self.resync_required)
     }
 
     pub fn plan_replay(&mut self, retention: &RetentionWindow) -> ReplayPlan {
@@ -839,7 +906,7 @@ impl RetryIdempotencyGuard {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PathCandidate {
     pub path_id: String,
     pub transport: PhysicalTransport,
@@ -852,6 +919,27 @@ pub struct PathCandidate {
     pub proof_seq: u64,
     pub host_key_epoch: u64,
     pub device_key_epoch: u64,
+}
+
+impl fmt::Debug for PathCandidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PathCandidate")
+            .field("path_id", &self.path_id)
+            .field("transport", &self.transport)
+            .field("claimed_ssid", &self.claimed_ssid)
+            .field("observed_at_ms", &self.observed_at_ms)
+            .field("verified_at_ms", &self.verified_at_ms)
+            .field("host_key_verified", &self.host_key_verified)
+            .field("noise_ik_verified", &self.noise_ik_verified)
+            .field(
+                "handshake_hash",
+                &self.handshake_hash.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("proof_seq", &self.proof_seq)
+            .field("host_key_epoch", &self.host_key_epoch)
+            .field("device_key_epoch", &self.device_key_epoch)
+            .finish()
+    }
 }
 
 pub struct CandidateStageRequest<'a> {
@@ -873,7 +961,7 @@ pub struct GenerationCutover {
     pub path_id: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientContinuityEngine {
     host_id: String,
     device_id: String,
@@ -897,6 +985,53 @@ pub struct ClientContinuityEngine {
     pending_resume_handshake_hash: Option<[u8; REMOTE_HANDSHAKE_HASH_LEN]>,
     pending_resume_ticket_id: Option<[u8; REMOTE_TICKET_ID_LEN]>,
     high_water_now_ms: u64,
+}
+
+impl fmt::Debug for ClientContinuityEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientContinuityEngine")
+            .field("host_id", &self.host_id)
+            .field("device_id", &self.device_id)
+            .field("policy", &self.policy)
+            .field("trust", &self.trust)
+            .field("session", &self.session)
+            .field("active_path", &self.active_path)
+            .field("candidates", &self.candidates)
+            .field("handover", &self.handover)
+            .field("pin_store", &self.pin_store)
+            .field("rekey", &self.rekey)
+            .field("cursors", &self.cursors)
+            .field("retry_guard", &self.retry_guard)
+            .field("resume_ticket", &self.resume_ticket)
+            .field("channels", &self.channels)
+            .field("lan_discovery_hints", &self.lan_discovery_hints)
+            .field(
+                "last_handshake_hash",
+                &self.last_handshake_hash.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("evicted_max_proof_seq", &self.evicted_max_proof_seq)
+            .field(
+                "consumed_handshake_count",
+                &self.consumed_handshake_hashes.len(),
+            )
+            .field(
+                "consumed_handshake_order_len",
+                &self.consumed_handshake_order.len(),
+            )
+            .field(
+                "pending_resume_handshake_hash",
+                &self
+                    .pending_resume_handshake_hash
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field(
+                "pending_resume_ticket_id",
+                &self.pending_resume_ticket_id.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("high_water_now_ms", &self.high_water_now_ms)
+            .finish()
+    }
 }
 
 impl ClientContinuityEngine {
@@ -1227,34 +1362,38 @@ impl ClientContinuityEngine {
                 return Err(SecureError::TicketMismatch("role").into());
             }
         }
-        let incoming_projects: BTreeSet<String> = verified_auth_ok
-            .allowed_project_ids()
-            .iter()
-            .cloned()
-            .collect();
-        let effective_projects: BTreeSet<String> = self
+        let incoming_projects = ProjectAccessScope::from_parts(
+            verified_auth_ok.allowed_project_ids().iter().cloned(),
+            false,
+        );
+        let effective_projects = self
             .cursors
             .scope
-            .allowed_project_ids
-            .intersection(&incoming_projects)
-            .cloned()
-            .collect();
-        Ok(CursorScope::new(
-            self.cursors.scope.permission_epoch,
-            effective_role,
-            effective_projects,
-        ))
+            .project_scope()
+            .intersect(&incoming_projects);
+        let (allowed_project_ids, project_scope_restricted) = match effective_projects {
+            ProjectAccessScope::Unrestricted => (BTreeSet::new(), false),
+            ProjectAccessScope::Allowlist(ids) => (ids, true),
+        };
+        Ok(CursorScope {
+            permission_epoch: self.cursors.scope.permission_epoch,
+            role: effective_role,
+            allowed_project_ids,
+            project_scope_restricted,
+        })
     }
 
-    fn apply_reconciled_scope(&mut self, new_scope: CursorScope) {
+    fn apply_reconciled_scope(&mut self, new_scope: CursorScope) -> Result<(), ContinuityError> {
         if new_scope != self.cursors.scope {
+            let next_role = new_scope.role;
+            self.cursors.apply_permission_change(new_scope)?;
             if let Some(ticket) = &self.resume_ticket
-                && ticket.role != new_scope.role
+                && ticket.role != next_role
             {
                 self.resume_ticket = None;
             }
-            let _ = self.cursors.apply_permission_change(new_scope);
         }
+        Ok(())
     }
 
     fn enforce_transport_policy(
@@ -1501,14 +1640,15 @@ impl ClientContinuityEngine {
             });
         }
         let new_scope = self.resolve_auth_ok_scope(verified_auth_ok, current_perm_epoch)?;
-        let effective_now_ms = self.effective_now_ms(now_ms);
+        let candidate_now_ms = now_ms.max(self.high_water_now_ms);
         if let Some(ticket) = &verified_auth_ok.payload().resumption_ticket {
-            self.validate_ticket_for_role(ticket, new_scope.role, effective_now_ms, true)?;
+            self.validate_ticket_for_role(ticket, new_scope.role, candidate_now_ms, true)?;
         }
         let active_generation = self
             .handover
             .activate_candidate(previous_generation, next_generation)?;
-        self.apply_reconciled_scope(new_scope);
+        self.apply_reconciled_scope(new_scope)?;
+        let effective_now_ms = self.effective_now_ms(now_ms);
         if let Some(ticket) = &verified_auth_ok.payload().resumption_ticket {
             self.resume_ticket = Some(ticket.clone());
         } else if previous_generation > 0 {
@@ -1734,10 +1874,14 @@ impl ClientContinuityEngine {
             return Err(SecureError::StaleGeneration.into());
         }
         let new_scope = self.resolve_auth_ok_scope(verified_auth_ok, current_perm_epoch)?;
+        let candidate_now_ms = now_ms.max(self.high_water_now_ms);
+        if let Some(ticket) = &verified_auth_ok.payload().resumption_ticket {
+            self.validate_ticket_for_role(ticket, new_scope.role, candidate_now_ms, true)?;
+        }
         let active_generation = self
             .handover
             .activate_candidate(previous_generation, next_generation)?;
-        self.apply_reconciled_scope(new_scope);
+        self.apply_reconciled_scope(new_scope)?;
         let promoted = self
             .candidates
             .remove(path_id)
@@ -2052,7 +2196,7 @@ impl ClientContinuityEngine {
     pub fn is_authenticated_business_write_allowed(&self) -> bool {
         matches!(self.session, LogicalSessionState::Active { .. })
             && matches!(self.trust, DeviceTrustState::Trusted { .. })
-            && self.cursors.scope.role != RemoteRole::MobileReadonly
+            && is_interactive_write_role(self.cursors.scope.role)
     }
 
     pub const fn is_0rtt_business_write_forbidden(&self) -> bool {
@@ -2082,7 +2226,7 @@ impl ClientContinuityEngine {
         if !self.handover.is_write_allowed(generation) || generation != active_generation {
             return Err(SecureError::StaleGeneration.into());
         }
-        if self.cursors.scope.role == RemoteRole::MobileReadonly {
+        if !is_interactive_write_role(self.cursors.scope.role) {
             return Err(ContinuityError::RoleWriteForbidden(self.cursors.scope.role));
         }
         let _ = self.effective_now_ms(now_ms);
@@ -2141,12 +2285,17 @@ impl ClientContinuityEngine {
             return Err(SecureError::StaleGeneration.into());
         }
         let new_scope = self.resolve_auth_ok_scope(verified_auth_ok, current_perm_epoch)?;
+        let candidate_now_ms = now_ms.max(self.high_water_now_ms);
+        if let Some(ticket) = &verified_auth_ok.payload().resumption_ticket {
+            self.validate_ticket_for_role(ticket, new_scope.role, candidate_now_ms, true)?;
+        }
         let updated_generation = if next_generation > active_generation {
             self.handover
                 .activate_candidate(active_generation, next_generation)?
         } else {
             active_generation
         };
+        self.apply_reconciled_scope(new_scope)?;
         let handshake_hash = *verified_auth_ok.handshake_hash();
         let proof_seq = verified_auth_ok.proof_seq();
         self.record_consumed_handshake(handshake_hash, proof_seq);
@@ -2154,7 +2303,6 @@ impl ClientContinuityEngine {
         self.session = LogicalSessionState::Active {
             generation: updated_generation,
         };
-        self.apply_reconciled_scope(new_scope);
         if let Some(active) = self.active_path.as_mut() {
             active.handshake_hash = Some(handshake_hash);
             active.proof_seq = proof_seq;
@@ -2210,16 +2358,18 @@ impl ClientContinuityEngine {
         if new_perm_epoch < current_perm_epoch {
             return Err(SecureError::PermissionEpochMismatch.into());
         }
+        let next_role = new_scope.role;
+        let resync = self.cursors.apply_permission_change(new_scope)?;
         self.trust = DeviceTrustState::Trusted {
             device_key_epoch: device_epoch,
             permission_epoch: new_perm_epoch,
         };
         if let Some(ticket) = &self.resume_ticket
-            && (ticket.permission_epoch != new_perm_epoch || ticket.role != new_scope.role)
+            && (ticket.permission_epoch != new_perm_epoch || ticket.role != next_role)
         {
             self.resume_ticket = None;
         }
-        Ok(self.cursors.apply_permission_change(new_scope))
+        Ok(resync)
     }
 
     pub fn plan_replay(&mut self, retention: &RetentionWindow) -> ReplayPlan {

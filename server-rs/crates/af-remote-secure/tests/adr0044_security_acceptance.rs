@@ -19,18 +19,19 @@ use af_remote_secure::{
     CONTINUITY_REKEY_AFTER_MS, CandidateStageRequest, ClientContinuityEngine, ComputerCursor,
     ContinuityError, ContinuityPolicy, CursorScope, DEFAULT_LAN_STABILITY_DWELL_MS,
     DeviceAllowlist, DeviceApprovalRegistry, DeviceTrustState, DisconnectCause,
-    DpopExpectedRequest, DpopProofClaims, DpopVerifier, DualSignatureError, EventStreamCursor,
-    EvidenceIntegrityError, HostEnrollmentGrant, HostKeyPinStore, HostKeyRotationRole, HostPin,
-    IdentityKeypair, LogicalSessionState, MAX_CONSUMED_HANDSHAKE_HASHES, NoiseInitiator,
-    NoiseResponder, NoiseStaticKeypair, PairedDeviceRecord, PhysicalTransport,
-    QaWorkerIdentityPosture, QaWorkerPostureError, QrInviteStore, RekeyPolicy, RekeyReason,
-    RekeyState, ResumeOkExpectation, ResumptionTicketIssuer, ResumptionTicketKey, ResyncReason,
-    RetentionWindow, SecureError, SecureTransport, SequenceTracker, SessionChannelState,
-    TicketIssueRequest, TicketScope, VerifiedAuthOk, VerifiedResumeOk, auth_signing_transcript,
-    compute_ath, create_dpop_proof, device_enrollment_approval_transcript,
-    device_enrollment_proof_transcript, enforce_qa_worker_isolation, host_key_fingerprint,
-    host_key_rotation_transcript, is_class_b_disabled_values, resume_signing_transcript,
-    verify_dual_signed_plan_and_lease, verify_evidence_chunk_integrity,
+    DpopExpectedRequest, DpopProofClaims, DpopVerifier, DualSignatureError, EventCursorStore,
+    EventStreamCursor, EvidenceIntegrityError, HostEnrollmentGrant, HostKeyPinStore,
+    HostKeyRotationRole, HostPin, IdentityKeypair, LogicalSessionState,
+    MAX_CONSUMED_HANDSHAKE_HASHES, NoiseInitiator, NoiseResponder, NoiseStaticKeypair,
+    PairedDeviceRecord, PhysicalTransport, QaWorkerIdentityPosture, QaWorkerPostureError,
+    QrInviteStore, RekeyPolicy, RekeyReason, RekeyState, ResumeOkExpectation,
+    ResumptionTicketIssuer, ResumptionTicketKey, ResyncReason, RetentionWindow, SecureError,
+    SecureTransport, SequenceTracker, SessionChannelState, TicketIssueRequest, TicketScope,
+    VerifiedAuthOk, VerifiedResumeOk, auth_signing_transcript, compute_ath, create_dpop_proof,
+    device_enrollment_approval_transcript, device_enrollment_proof_transcript,
+    enforce_qa_worker_isolation, host_key_fingerprint, host_key_rotation_transcript,
+    is_class_b_disabled_values, resume_signing_transcript, verify_dual_signed_plan_and_lease,
+    verify_evidence_chunk_integrity,
 };
 
 struct AcceptanceRig {
@@ -412,6 +413,7 @@ impl AcceptanceRig {
                 permission_scope: "mobile:standard".to_owned(),
                 can_approve_enrollments: true,
                 allowed_project_ids: vec!["proj-alpha".to_owned(), "proj-beta".to_owned()],
+                project_scope_restricted: true,
                 approved_by: "qr:bootstrap".to_owned(),
                 approved_at_ms: now_ms,
                 expires_at_ms: None,
@@ -1377,41 +1379,49 @@ fn criterion_09_remote_requests_never_gain_local_install_token_or_escalated_scop
         HostEnrollmentGrant {
             permission_scope: "owner".to_owned(),
             allowed_project_ids: vec!["proj-alpha".to_owned()],
+            project_scope_restricted: true,
             can_enroll_devices: true,
         },
         HostEnrollmentGrant {
             permission_scope: "owner".to_owned(),
             allowed_project_ids: vec!["proj-alpha".to_owned()],
+            project_scope_restricted: true,
             can_enroll_devices: false,
         },
         HostEnrollmentGrant {
             permission_scope: "install_token".to_owned(),
             allowed_project_ids: vec!["proj-alpha".to_owned()],
+            project_scope_restricted: true,
             can_enroll_devices: false,
         },
         HostEnrollmentGrant {
             permission_scope: "local_loopback".to_owned(),
             allowed_project_ids: vec!["proj-alpha".to_owned()],
+            project_scope_restricted: true,
             can_enroll_devices: false,
         },
         HostEnrollmentGrant {
             permission_scope: "local:loopback".to_owned(),
             allowed_project_ids: vec!["proj-alpha".to_owned()],
+            project_scope_restricted: true,
             can_enroll_devices: false,
         },
         HostEnrollmentGrant {
             permission_scope: "install:token".to_owned(),
             allowed_project_ids: vec!["proj-alpha".to_owned()],
+            project_scope_restricted: true,
             can_enroll_devices: false,
         },
         HostEnrollmentGrant {
             permission_scope: "mobile:standard".to_owned(),
             allowed_project_ids: vec!["proj-alpha".to_owned()],
+            project_scope_restricted: true,
             can_enroll_devices: false,
         },
         HostEnrollmentGrant {
             permission_scope: REMOTE_SCOPE_MOBILE_READONLY.to_owned(),
             allowed_project_ids: vec!["proj-alpha".to_owned()],
+            project_scope_restricted: true,
             can_enroll_devices: true,
         },
     ] {
@@ -1444,6 +1454,7 @@ fn criterion_09_remote_requests_never_gain_local_install_token_or_escalated_scop
                 &HostEnrollmentGrant {
                     permission_scope: forbidden_scope.to_owned(),
                     allowed_project_ids: vec!["proj-alpha".to_owned()],
+                    project_scope_restricted: true,
                     can_enroll_devices: false,
                 },
                 2_000,
@@ -1544,6 +1555,7 @@ fn criterion_09_remote_requests_never_gain_local_install_token_or_escalated_scop
             &HostEnrollmentGrant {
                 permission_scope: REMOTE_SCOPE_MOBILE_READONLY.to_owned(),
                 allowed_project_ids: vec!["proj-alpha".to_owned()],
+                project_scope_restricted: true,
                 can_enroll_devices: false,
             },
             2_000,
@@ -1565,6 +1577,7 @@ fn criterion_09_remote_requests_never_gain_local_install_token_or_escalated_scop
             permission_scope: "mobile:standard".to_owned(),
             can_approve_enrollments: true,
             allowed_project_ids: vec!["proj-alpha".to_owned()],
+            project_scope_restricted: true,
             approved_by: "qr:owner-seed".to_owned(),
             approved_at_ms: 1_000,
             expires_at_ms: None,
@@ -1601,6 +1614,7 @@ fn criterion_09_remote_requests_never_gain_local_install_token_or_escalated_scop
             &HostEnrollmentGrant {
                 permission_scope: "owner".to_owned(),
                 allowed_project_ids: vec!["proj-alpha".to_owned()],
+                project_scope_restricted: true,
                 can_enroll_devices: false,
             },
             2_500,
@@ -1615,6 +1629,7 @@ fn criterion_09_remote_requests_never_gain_local_install_token_or_escalated_scop
             &HostEnrollmentGrant {
                 permission_scope: "mobile:standard".to_owned(),
                 allowed_project_ids: vec!["proj-secret".to_owned()],
+                project_scope_restricted: true,
                 can_enroll_devices: false,
             },
             2_500,
@@ -4387,4 +4402,576 @@ fn r3_pre_downgrade_auth_ok_cannot_widen_role_or_projects() {
         RemoteRole::MobileReadonly
     );
     assert!(!fresh_engine.has_resume_ticket());
+}
+
+#[test]
+fn r2_non_interactive_roles_cannot_execute_business_writes() {
+    let rig = AcceptanceRig::new();
+    for (role, session_byte, msg_id) in [
+        (RemoteRole::QaNode, 0xb1u8, "msg-qa-node"),
+        (RemoteRole::WorkerBuild, 0xb2u8, "msg-worker-build"),
+    ] {
+        let (_, _, auth_ok) = rig.perform_noise_ik_auth_with_scope(AuthOkParams {
+            host_key_epoch: rig.host_key_epoch,
+            host_identity: &rig.host_identity,
+            host_noise: &rig.host_noise,
+            session_id: [session_byte; 16],
+            generation: 1,
+            role,
+            allowed_project_ids: vec!["proj-alpha".to_owned()],
+            resumption_ticket: None,
+            now_ms: 1_000,
+        });
+        let mut engine = ClientContinuityEngine::new(
+            rig.host_id.clone(),
+            rig.device_id.clone(),
+            ContinuityPolicy::default(),
+            rig.pin_store.clone(),
+            DeviceTrustState::Trusted {
+                device_key_epoch: 1,
+                permission_epoch: 1,
+            },
+            CursorScope::new(1, role, ["proj-alpha"]),
+            1_000,
+        )
+        .unwrap();
+        engine
+            .activate_initial_connection(
+                HostMode::Normal,
+                "relay-non-interactive",
+                PhysicalTransport::SeoulRelay,
+                &auth_ok,
+                1_000,
+            )
+            .unwrap();
+        assert!(!engine.is_authenticated_business_write_allowed());
+        assert!(matches!(
+            engine.authorize_business_write(
+                BusinessWriteKind::SendMessage,
+                1,
+                Some(msg_id),
+                false,
+                1_100,
+            ),
+            Err(ContinuityError::RoleWriteForbidden(actual)) if actual == role
+        ));
+    }
+
+    let (_, _, desktop_ok) = rig.perform_noise_ik_auth_with_scope(AuthOkParams {
+        host_key_epoch: rig.host_key_epoch,
+        host_identity: &rig.host_identity,
+        host_noise: &rig.host_noise,
+        session_id: [0xb3u8; 16],
+        generation: 1,
+        role: RemoteRole::DesktopAttach,
+        allowed_project_ids: vec!["proj-alpha".to_owned()],
+        resumption_ticket: None,
+        now_ms: 1_000,
+    });
+    let mut desktop_engine = ClientContinuityEngine::new(
+        rig.host_id.clone(),
+        rig.device_id.clone(),
+        ContinuityPolicy::default(),
+        rig.pin_store.clone(),
+        DeviceTrustState::Trusted {
+            device_key_epoch: 1,
+            permission_epoch: 1,
+        },
+        CursorScope::new(1, RemoteRole::DesktopAttach, ["proj-alpha"]),
+        1_000,
+    )
+    .unwrap();
+    desktop_engine
+        .activate_initial_connection(
+            HostMode::Normal,
+            "relay-desktop",
+            PhysicalTransport::SeoulRelay,
+            &desktop_ok,
+            1_000,
+        )
+        .unwrap();
+    assert!(desktop_engine.is_authenticated_business_write_allowed());
+    assert!(
+        desktop_engine
+            .authorize_business_write(
+                BusinessWriteKind::SendMessage,
+                1,
+                Some("msg-desktop-ok"),
+                false,
+                1_100,
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn r2_apply_permission_change_forbids_cross_family_and_same_epoch_widening() {
+    let rig = AcceptanceRig::new();
+    let mut engine = ClientContinuityEngine::new(
+        rig.host_id.clone(),
+        rig.device_id.clone(),
+        ContinuityPolicy::default(),
+        rig.pin_store.clone(),
+        DeviceTrustState::Trusted {
+            device_key_epoch: 1,
+            permission_epoch: 1,
+        },
+        CursorScope::restricted(1, RemoteRole::MobileReadonly, ["proj-alpha"]),
+        1_000,
+    )
+    .unwrap();
+
+    for cross_family_scope in [
+        CursorScope::restricted(1, RemoteRole::QaNode, ["proj-alpha"]),
+        CursorScope::restricted(2, RemoteRole::QaNode, ["proj-alpha"]),
+        CursorScope::restricted(2, RemoteRole::WorkerBuild, ["proj-alpha"]),
+    ] {
+        assert!(matches!(
+            engine.apply_permission_change(cross_family_scope),
+            Err(ContinuityError::Secure(SecureError::AuthBindingMismatch(
+                "role"
+            )))
+        ));
+    }
+    assert!(matches!(
+        engine.apply_permission_change(CursorScope::restricted(
+            1,
+            RemoteRole::MobileStandard,
+            ["proj-alpha"]
+        )),
+        Err(ContinuityError::Secure(
+            SecureError::PermissionEpochMismatch
+        ))
+    ));
+    assert!(matches!(
+        engine.apply_permission_change(CursorScope::restricted(
+            1,
+            RemoteRole::MobileReadonly,
+            ["proj-alpha", "proj-beta"]
+        )),
+        Err(ContinuityError::Secure(
+            SecureError::PermissionEpochMismatch
+        ))
+    ));
+    assert!(matches!(
+        engine.apply_permission_change(CursorScope::unrestricted(1, RemoteRole::MobileReadonly)),
+        Err(ContinuityError::Secure(
+            SecureError::PermissionEpochMismatch
+        ))
+    ));
+    assert_eq!(
+        engine.trust_state(),
+        DeviceTrustState::Trusted {
+            device_key_epoch: 1,
+            permission_epoch: 1,
+        }
+    );
+    assert_eq!(engine.cursors().scope().role, RemoteRole::MobileReadonly);
+    assert_eq!(
+        engine.cursors().scope().allowed_project_ids,
+        ["proj-alpha".to_owned()].into_iter().collect()
+    );
+
+    assert!(
+        engine
+            .apply_permission_change(CursorScope::restricted(
+                2,
+                RemoteRole::MobileStandard,
+                ["proj-alpha", "proj-beta"]
+            ))
+            .unwrap()
+    );
+    assert_eq!(engine.cursors().scope().permission_epoch, 2);
+    assert_eq!(engine.cursors().scope().role, RemoteRole::MobileStandard);
+    assert!(engine.cursors().scope().allows_project("proj-beta"));
+
+    assert!(
+        engine
+            .apply_permission_change(CursorScope::restricted(
+                2,
+                RemoteRole::MobileReadonly,
+                ["proj-alpha"]
+            ))
+            .unwrap()
+    );
+    assert_eq!(engine.cursors().scope().role, RemoteRole::MobileReadonly);
+    assert!(!engine.cursors().scope().allows_project("proj-beta"));
+
+    let mut qa_store = EventCursorStore::new(CursorScope::restricted(
+        1,
+        RemoteRole::QaNode,
+        ["proj-alpha"],
+    ));
+    assert!(matches!(
+        qa_store.apply_permission_change(CursorScope::restricted(
+            2,
+            RemoteRole::MobileStandard,
+            ["proj-alpha"]
+        )),
+        Err(ContinuityError::Secure(SecureError::AuthBindingMismatch(
+            "role"
+        )))
+    ));
+    assert!(matches!(
+        qa_store.apply_permission_change(CursorScope::restricted(
+            2,
+            RemoteRole::WorkerBuild,
+            ["proj-alpha"]
+        )),
+        Err(ContinuityError::Secure(SecureError::AuthBindingMismatch(
+            "role"
+        )))
+    ));
+    assert!(matches!(
+        qa_store.apply_permission_change(CursorScope::restricted(
+            1,
+            RemoteRole::QaNode,
+            ["proj-alpha", "proj-beta"]
+        )),
+        Err(ContinuityError::Secure(
+            SecureError::PermissionEpochMismatch
+        ))
+    ));
+}
+
+#[test]
+fn r2_project_scope_distinguishes_unrestricted_vs_empty_allowlist() {
+    let rig = AcceptanceRig::new();
+    let (_, _, unrestricted_ok) = rig.perform_noise_ik_auth_with_scope(AuthOkParams {
+        host_key_epoch: rig.host_key_epoch,
+        host_identity: &rig.host_identity,
+        host_noise: &rig.host_noise,
+        session_id: [0xc1u8; 16],
+        generation: 1,
+        role: RemoteRole::MobileStandard,
+        allowed_project_ids: Vec::new(),
+        resumption_ticket: None,
+        now_ms: 1_000,
+    });
+    let mut unrestricted_engine = ClientContinuityEngine::new(
+        rig.host_id.clone(),
+        rig.device_id.clone(),
+        ContinuityPolicy::default(),
+        rig.pin_store.clone(),
+        DeviceTrustState::Trusted {
+            device_key_epoch: 1,
+            permission_epoch: 1,
+        },
+        CursorScope::unrestricted(1, RemoteRole::MobileStandard),
+        1_000,
+    )
+    .unwrap();
+    assert!(
+        unrestricted_engine
+            .cursors()
+            .scope()
+            .allows_project("proj-any")
+    );
+    unrestricted_engine
+        .activate_initial_connection(
+            HostMode::Normal,
+            "relay-unrestricted",
+            PhysicalTransport::SeoulRelay,
+            &unrestricted_ok,
+            1_000,
+        )
+        .unwrap();
+    assert!(
+        !unrestricted_engine
+            .cursors()
+            .scope()
+            .project_scope_restricted
+    );
+    assert!(
+        unrestricted_engine
+            .cursors()
+            .scope()
+            .allows_project("proj-gamma")
+    );
+
+    let (_, _, wider_ok) = rig.perform_noise_ik_auth_with_scope(AuthOkParams {
+        host_key_epoch: rig.host_key_epoch,
+        host_identity: &rig.host_identity,
+        host_noise: &rig.host_noise,
+        session_id: [0xc2u8; 16],
+        generation: 1,
+        role: RemoteRole::MobileStandard,
+        allowed_project_ids: vec!["proj-alpha".to_owned(), "proj-beta".to_owned()],
+        resumption_ticket: None,
+        now_ms: 1_000,
+    });
+    let mut zero_engine = ClientContinuityEngine::new(
+        rig.host_id.clone(),
+        rig.device_id.clone(),
+        ContinuityPolicy::default(),
+        rig.pin_store.clone(),
+        DeviceTrustState::Trusted {
+            device_key_epoch: 1,
+            permission_epoch: 1,
+        },
+        CursorScope::new(1, RemoteRole::MobileStandard, Vec::<String>::new()),
+        1_000,
+    )
+    .unwrap();
+    assert!(zero_engine.cursors().scope().project_scope_restricted);
+    assert!(!zero_engine.cursors().scope().allows_project("proj-alpha"));
+    zero_engine
+        .activate_initial_connection(
+            HostMode::Normal,
+            "relay-zero",
+            PhysicalTransport::SeoulRelay,
+            &wider_ok,
+            1_000,
+        )
+        .unwrap();
+    assert!(zero_engine.cursors().scope().project_scope_restricted);
+    assert!(zero_engine.cursors().scope().allowed_project_ids.is_empty());
+    assert!(!zero_engine.cursors().scope().allows_project("proj-alpha"));
+
+    let (_, _, empty_auth_ok) = rig.perform_noise_ik_auth_with_scope(AuthOkParams {
+        host_key_epoch: rig.host_key_epoch,
+        host_identity: &rig.host_identity,
+        host_noise: &rig.host_noise,
+        session_id: [0xc3u8; 16],
+        generation: 2,
+        role: RemoteRole::MobileStandard,
+        allowed_project_ids: Vec::new(),
+        resumption_ticket: None,
+        now_ms: 1_500,
+    });
+    zero_engine.complete_rekey(&empty_auth_ok, 1_500).unwrap();
+    assert!(zero_engine.cursors().scope().project_scope_restricted);
+    assert!(!zero_engine.cursors().scope().allows_project("proj-alpha"));
+
+    let mut restricted_engine = ClientContinuityEngine::new(
+        rig.host_id.clone(),
+        rig.device_id.clone(),
+        ContinuityPolicy::default(),
+        rig.pin_store.clone(),
+        DeviceTrustState::Trusted {
+            device_key_epoch: 1,
+            permission_epoch: 1,
+        },
+        CursorScope::restricted(1, RemoteRole::MobileStandard, ["proj-alpha"]),
+        1_000,
+    )
+    .unwrap();
+    restricted_engine
+        .activate_initial_connection(
+            HostMode::Normal,
+            "relay-restricted",
+            PhysicalTransport::SeoulRelay,
+            &unrestricted_ok,
+            1_000,
+        )
+        .unwrap();
+    assert!(restricted_engine.cursors().scope().project_scope_restricted);
+    assert_eq!(
+        restricted_engine.cursors().scope().allowed_project_ids,
+        ["proj-alpha".to_owned()].into_iter().collect()
+    );
+    assert!(
+        !restricted_engine
+            .cursors()
+            .scope()
+            .allows_project("proj-beta")
+    );
+
+    let (_, _, disjoint_ok) = rig.perform_noise_ik_auth_with_scope(AuthOkParams {
+        host_key_epoch: rig.host_key_epoch,
+        host_identity: &rig.host_identity,
+        host_noise: &rig.host_noise,
+        session_id: [0xc4u8; 16],
+        generation: 2,
+        role: RemoteRole::MobileStandard,
+        allowed_project_ids: vec!["proj-beta".to_owned()],
+        resumption_ticket: None,
+        now_ms: 1_500,
+    });
+    restricted_engine
+        .complete_rekey(&disjoint_ok, 1_500)
+        .unwrap();
+    assert!(restricted_engine.cursors().scope().project_scope_restricted);
+    assert!(
+        restricted_engine
+            .cursors()
+            .scope()
+            .allowed_project_ids
+            .is_empty()
+    );
+    assert!(
+        !restricted_engine
+            .cursors()
+            .scope()
+            .allows_project("proj-alpha")
+    );
+    assert!(
+        !restricted_engine
+            .cursors()
+            .scope()
+            .allows_project("proj-beta")
+    );
+}
+
+#[test]
+fn r2_debug_redacts_handshake_hash_and_ticket_id() {
+    let mut rig = AcceptanceRig::new();
+    let (init_transport, _, init_ok) = rig.perform_noise_ik_auth([0xd1u8; 16], 1, 1_000);
+    let proof = init_transport.handshake_proof().unwrap();
+    let raw_proof_hash = format!("{:?}", proof.handshake_hash());
+    let proof_dbg = format!("{proof:?}");
+    assert!(proof_dbg.contains("[REDACTED]"));
+    assert!(!proof_dbg.contains(&raw_proof_hash));
+
+    let ticket = rig.issue_ticket(1, 1, 1_000);
+    let mut engine = rig.new_engine(ContinuityPolicy::default(), 1_000);
+    engine
+        .activate_initial_connection(
+            HostMode::Normal,
+            "relay-dbg",
+            PhysicalTransport::SeoulRelay,
+            &init_ok,
+            1_000,
+        )
+        .unwrap();
+    engine.store_resume_ticket(ticket.clone(), 1_000).unwrap();
+    engine.record_disconnect(DisconnectCause::TransportLost, 1_500);
+    let (_, verified_resume_ok) =
+        rig.exchange_verified_resume_ok(&mut engine, [0xd2u8; 16], 2, false, None, 1_600);
+
+    let raw_ticket_id = format!("{:?}", ticket.ticket_id.as_bytes());
+    let raw_resume_hash = format!("{:?}", verified_resume_ok.handshake_hash());
+    let raw_resumed_ticket = format!("{:?}", verified_resume_ok.resumed_ticket_id());
+
+    let engine_dbg = format!("{engine:?}");
+    assert!(engine_dbg.contains("[REDACTED]"));
+    assert!(!engine_dbg.contains(&raw_proof_hash));
+    assert!(!engine_dbg.contains(&raw_resume_hash));
+    assert!(!engine_dbg.contains(&raw_ticket_id));
+
+    let resume_dbg = format!("{verified_resume_ok:?}");
+    assert!(resume_dbg.contains("[REDACTED]"));
+    assert!(!resume_dbg.contains(&raw_resume_hash));
+    assert!(!resume_dbg.contains(&raw_resumed_ticket));
+}
+
+#[test]
+fn r2_embedded_auth_ok_ticket_validated_before_mutation_on_all_paths() {
+    let rig = AcceptanceRig::new();
+    let expired_ticket = rig.issue_ticket(0, 0, 1_000);
+    let (_, _, init_expired_ok) = rig.perform_noise_ik_auth_with_scope(AuthOkParams {
+        host_key_epoch: rig.host_key_epoch,
+        host_identity: &rig.host_identity,
+        host_noise: &rig.host_noise,
+        session_id: [0xe1u8; 16],
+        generation: 1,
+        role: RemoteRole::MobileStandard,
+        allowed_project_ids: vec!["proj-alpha".to_owned(), "proj-beta".to_owned()],
+        resumption_ticket: Some(expired_ticket.clone()),
+        now_ms: 100_000,
+    });
+    let mut fresh_engine = rig.new_engine(ContinuityPolicy::default(), 1_000);
+    assert!(matches!(
+        fresh_engine.activate_initial_connection(
+            HostMode::Normal,
+            "relay-expired",
+            PhysicalTransport::SeoulRelay,
+            &init_expired_ok,
+            100_000,
+        ),
+        Err(ContinuityError::Secure(SecureError::TicketExpired))
+    ));
+    assert_eq!(
+        fresh_engine.session_state(),
+        LogicalSessionState::Disconnected
+    );
+    assert_eq!(fresh_engine.active_generation(), 0);
+    assert!(!fresh_engine.has_resume_ticket());
+
+    let (_, _, init_ok) = rig.perform_noise_ik_auth([0xe2u8; 16], 1, 2_000);
+    let (cutover_proof, _, cutover_expired_ok) =
+        rig.perform_noise_ik_auth_with_scope(AuthOkParams {
+            host_key_epoch: rig.host_key_epoch,
+            host_identity: &rig.host_identity,
+            host_noise: &rig.host_noise,
+            session_id: [0xe3u8; 16],
+            generation: 2,
+            role: RemoteRole::MobileStandard,
+            allowed_project_ids: vec!["proj-alpha".to_owned(), "proj-beta".to_owned()],
+            resumption_ticket: Some(expired_ticket.clone()),
+            now_ms: 100_000,
+        });
+    let (_, _, rekey_expired_ok) = rig.perform_noise_ik_auth_with_scope(AuthOkParams {
+        host_key_epoch: rig.host_key_epoch,
+        host_identity: &rig.host_identity,
+        host_noise: &rig.host_noise,
+        session_id: [0xe4u8; 16],
+        generation: 2,
+        role: RemoteRole::MobileStandard,
+        allowed_project_ids: vec!["proj-alpha".to_owned(), "proj-beta".to_owned()],
+        resumption_ticket: Some(expired_ticket),
+        now_ms: 100_000,
+    });
+    let mut active_engine = rig.new_engine(ContinuityPolicy::default(), 2_000);
+    active_engine
+        .activate_initial_connection(
+            HostMode::Normal,
+            "relay-active",
+            PhysicalTransport::SeoulRelay,
+            &init_ok,
+            2_000,
+        )
+        .unwrap();
+    active_engine
+        .stage_verified_candidate(
+            HostMode::Normal,
+            CandidateStageRequest {
+                path_id: "p2p-expired",
+                transport: PhysicalTransport::DomesticP2p,
+                claimed_ssid: None,
+                device_key_epoch: 1,
+                handshake_proof: cutover_proof.handshake_proof().unwrap(),
+                observed_at_ms: 3_000,
+                now_ms: 3_000,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        active_engine.cutover_to_candidate(
+            HostMode::Normal,
+            "p2p-expired",
+            &cutover_expired_ok,
+            100_000,
+        ),
+        Err(ContinuityError::Secure(SecureError::TicketExpired))
+    ));
+    assert_eq!(active_engine.active_generation(), 1);
+    assert_eq!(active_engine.active_path_id(), Some("relay-active"));
+    assert_eq!(active_engine.rekey_state().high_water_now_ms(), 2_000);
+    assert!(matches!(
+        active_engine.complete_rekey(&rekey_expired_ok, 100_000),
+        Err(ContinuityError::Secure(SecureError::TicketExpired))
+    ));
+    assert_eq!(active_engine.active_generation(), 1);
+    assert_eq!(active_engine.rekey_state().rekey_count(), 1);
+    assert_eq!(active_engine.rekey_state().high_water_now_ms(), 2_000);
+    assert!(matches!(
+        active_engine.complete_rekey(&rekey_expired_ok, 2_500),
+        Err(ContinuityError::RekeyRequired(RekeyReason::ClockRollback {
+            observed_ms: 2_500,
+            high_water_ms: 3_000,
+        }))
+    ));
+    assert!(matches!(
+        active_engine.cutover_to_candidate(
+            HostMode::Normal,
+            "p2p-expired",
+            &cutover_expired_ok,
+            2_500,
+        ),
+        Err(ContinuityError::RekeyRequired(RekeyReason::ClockRollback {
+            observed_ms: 2_500,
+            high_water_ms: 3_000,
+        }))
+    ));
 }

@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_protocol::{
@@ -26,7 +27,6 @@ fn allocate_handshake_proof_seq() -> Result<u64, SecureError> {
         .map_err(|_| SecureError::CounterExhausted)
 }
 
-#[derive(Debug, PartialEq, Eq)]
 pub struct VerifiedNoiseHandshakeProof {
     proof_seq: u64,
     host_id: String,
@@ -34,6 +34,19 @@ pub struct VerifiedNoiseHandshakeProof {
     host_identity_pubkey: IdentityPublicKey,
     host_noise_pubkey: [u8; REMOTE_X25519_KEY_LEN],
     handshake_hash: [u8; REMOTE_HANDSHAKE_HASH_LEN],
+}
+
+impl fmt::Debug for VerifiedNoiseHandshakeProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedNoiseHandshakeProof")
+            .field("proof_seq", &self.proof_seq)
+            .field("host_id", &self.host_id)
+            .field("host_key_epoch", &self.host_key_epoch)
+            .field("host_identity_pubkey", &self.host_identity_pubkey)
+            .field("host_noise_pubkey", &self.host_noise_pubkey)
+            .field("handshake_hash", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl VerifiedNoiseHandshakeProof {

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use af_protocol::{
@@ -31,10 +31,79 @@ const ENROLL_APPROVE_DOMAIN: &[u8] = b"nara-remote-enroll-approve-v1\0";
 const HOST_ROTATE_DOMAIN: &[u8] = b"nara-remote-host-rotate-v1\0";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectAccessScope {
+    Unrestricted,
+    Allowlist(BTreeSet<String>),
+}
+
+impl ProjectAccessScope {
+    pub fn from_parts(
+        allowed_project_ids: impl IntoIterator<Item = String>,
+        project_scope_restricted: bool,
+    ) -> Self {
+        let set: BTreeSet<String> = allowed_project_ids.into_iter().collect();
+        if project_scope_restricted || !set.is_empty() {
+            Self::Allowlist(set)
+        } else {
+            Self::Unrestricted
+        }
+    }
+
+    pub fn allows_project(&self, project_id: &str) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Allowlist(allowed) => allowed.contains(project_id),
+        }
+    }
+
+    pub const fn is_restricted(&self) -> bool {
+        matches!(self, Self::Allowlist(_))
+    }
+
+    pub fn is_within_ceiling(&self, ceiling: &Self) -> bool {
+        match (self, ceiling) {
+            (_, Self::Unrestricted) => true,
+            (Self::Unrestricted, Self::Allowlist(_)) => false,
+            (Self::Allowlist(granted), Self::Allowlist(allowed)) => granted.is_subset(allowed),
+        }
+    }
+
+    pub fn is_narrowed_from(&self, previous: &Self) -> bool {
+        match (previous, self) {
+            (Self::Unrestricted, Self::Unrestricted) => false,
+            (Self::Unrestricted, Self::Allowlist(_)) => true,
+            (Self::Allowlist(_), Self::Unrestricted) => false,
+            (Self::Allowlist(prev), Self::Allowlist(next)) => !prev.is_subset(next),
+        }
+    }
+
+    pub fn intersect(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Unrestricted, Self::Unrestricted) => Self::Unrestricted,
+            (Self::Unrestricted, Self::Allowlist(b)) => Self::Allowlist(b.clone()),
+            (Self::Allowlist(a), Self::Unrestricted) => Self::Allowlist(a.clone()),
+            (Self::Allowlist(a), Self::Allowlist(b)) => {
+                Self::Allowlist(a.intersection(b).cloned().collect())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostEnrollmentGrant {
     pub permission_scope: String,
     pub allowed_project_ids: Vec<String>,
+    pub project_scope_restricted: bool,
     pub can_enroll_devices: bool,
+}
+
+impl HostEnrollmentGrant {
+    pub fn project_scope(&self) -> ProjectAccessScope {
+        ProjectAccessScope::from_parts(
+            self.allowed_project_ids.iter().cloned(),
+            self.project_scope_restricted,
+        )
+    }
 }
 
 impl Default for HostEnrollmentGrant {
@@ -42,6 +111,7 @@ impl Default for HostEnrollmentGrant {
         Self {
             permission_scope: REMOTE_SCOPE_MOBILE_READONLY.to_owned(),
             allowed_project_ids: Vec::new(),
+            project_scope_restricted: true,
             can_enroll_devices: false,
         }
     }
@@ -620,13 +690,12 @@ impl DeviceApprovalRegistry {
                 if !scope_within_ceiling(&host_grant.permission_scope, &approver.permission_scope) {
                     return Err(SecureError::EnrollmentUnauthorized);
                 }
-                if !approver.allowed_project_ids.is_empty()
-                    && (host_grant.allowed_project_ids.is_empty()
-                        || !host_grant
-                            .allowed_project_ids
-                            .iter()
-                            .all(|project_id| approver.allowed_project_ids.contains(project_id)))
-                {
+                let granted_scope = host_grant.project_scope();
+                let approver_scope = ProjectAccessScope::from_parts(
+                    approver.allowed_project_ids.iter().cloned(),
+                    approver.project_scope_restricted,
+                );
+                if !granted_scope.is_within_ceiling(&approver_scope) {
                     return Err(SecureError::EnrollmentUnauthorized);
                 }
                 let approver_identity =
@@ -651,6 +720,7 @@ impl DeviceApprovalRegistry {
             permission_scope: host_grant.permission_scope.clone(),
             can_approve_enrollments: host_grant.can_enroll_devices,
             allowed_project_ids: host_grant.allowed_project_ids.clone(),
+            project_scope_restricted: host_grant.project_scope().is_restricted(),
             approved_by,
             approved_at_ms: now_ms,
             expires_at_ms,
