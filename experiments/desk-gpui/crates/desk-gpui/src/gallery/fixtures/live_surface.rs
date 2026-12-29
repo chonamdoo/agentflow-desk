@@ -42,7 +42,7 @@ impl Render for LiveSurfacePreview {
         let palette = ThemePalette::for_mode(self.theme);
         let right_panel = self
             .panel
-            .update(cx, |panel, cx| panel.render_right_panel(palette, cx));
+            .update(cx, |panel, cx| panel.render_right_panel(palette, false, cx));
         let frame_view = div()
             .w(px(160.0))
             .h(px(100.0))

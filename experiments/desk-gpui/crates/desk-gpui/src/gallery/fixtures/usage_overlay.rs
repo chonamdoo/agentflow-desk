@@ -79,6 +79,7 @@ impl Render for UsageOverlayPreview {
                                 observed_at: "2026-12-20T00:00:00Z".to_string(),
                                 label: "5시간 한도".to_string(),
                                 stale: false,
+                                ..Default::default()
                             }],
                             ..Default::default()
                         },
