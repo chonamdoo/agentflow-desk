@@ -199,8 +199,12 @@ fn spawn_real_server_with_home(home: &Path, token: &str) -> (Child, String) {
     for provider in ["claude", "codex", "agy"] {
         let stub = bin_dir.join(provider);
         let script = match provider {
-            "claude" => "#!/bin/sh\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok-claude\",\"session_id\":\"stub-claude\"}\\n'\nexit 0\n",
-            "codex" => "#!/bin/sh\nprintf '{\"type\":\"thread.started\",\"thread_id\":\"stub-codex\"}\\n{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"ok-codex\"}}\\n{\"type\":\"turn.completed\"}\\n'\nexit 0\n",
+            "claude" => {
+                "#!/bin/sh\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok-claude\",\"session_id\":\"stub-claude\"}\\n'\nexit 0\n"
+            }
+            "codex" => {
+                "#!/bin/sh\nprintf '{\"type\":\"thread.started\",\"thread_id\":\"stub-codex\"}\\n{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"ok-codex\"}}\\n{\"type\":\"turn.completed\"}\\n'\nexit 0\n"
+            }
             _ => "#!/bin/sh\nexit 0\n",
         };
         std::fs::write(&stub, script).expect("write provider stub");
@@ -367,7 +371,7 @@ fn real_server_c02_3_three_providers_rename_pin_search_archive_409_restore_recon
     );
 
     let mut sessions = Vec::new();
-    for (provider, role) in [("claude", "pm"), ("codex", "pm"), ("agy", "worker")] {
+    for (provider, role) in [("claude", "agent"), ("codex", "agent"), ("agy", "worker")] {
         let marker = format!("C02-3-MARKER-{}", provider.to_uppercase());
         let renamed_title = format!("Renamed {provider} Session");
         let (st_start, start_val) = json_request(
@@ -466,17 +470,25 @@ fn real_server_c02_3_three_providers_rename_pin_search_archive_409_restore_recon
         assert_eq!(omitted.hits.len(), 1, "{provider} omitted includeArchived");
         assert_eq!(&omitted.hits[0].session_id, sid);
 
-        if *role == "pm" {
+        if *role == "agent" {
             let write_err = rt
                 .block_on(client.send_session_message(sid, "must fail 409", WhenBusy::Queue))
-                .expect_err("archived pm session write must fail with 409");
+                .expect_err("archived agent session write must fail with 409");
             match write_err {
-                DeskError::HttpStatus { status, .. } => {
+                DeskError::HttpStatus { status, message } => {
                     assert_eq!(status, 409, "{provider} archived write must be 409");
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&message)
+                            .expect("archive error response")["error"]["code"],
+                        "session_archived",
+                        "{provider} archived agent write must return session_archived: {message}"
+                    );
                 }
                 other => panic!("{provider} expected HttpStatus 409, got {other:?}"),
             }
-            println!("C02_3_ARCHIVED_409_VERIFIED provider={provider} role={role}");
+            println!(
+                "C02_3_ARCHIVED_409_VERIFIED provider={provider} role={role} code=session_archived"
+            );
         }
 
         if *provider != "agy" {
@@ -505,12 +517,129 @@ fn real_server_c02_3_three_providers_rename_pin_search_archive_409_restore_recon
         }
     }
 
+    let mut role_sessions = Vec::new();
+    for provider in ["claude", "codex"] {
+        let marker = format!("C02-3-ROLE-PM-MARKER-{}", provider.to_uppercase());
+        let (st_start, start_val) = json_request(
+            "POST",
+            &url,
+            &token,
+            "/api/sessions",
+            Some(&serde_json::json!({
+                "projectId": project_id,
+                "provider": provider,
+                "role": "pm",
+                "autonomy": "supervised",
+                "purpose": format!("C02-3 role pm {provider}"),
+                "title": format!("Role PM {provider}"),
+                "input": { "text": marker, "attachments": [] },
+                "workspace": { "mode": "none" }
+            })),
+        );
+        assert!(
+            st_start == 200 || st_start == 201 || st_start == 202,
+            "start_session {provider} (pm) status={st_start}: {start_val}"
+        );
+        let pm_sid = start_val["sessionId"]
+            .as_str()
+            .or_else(|| start_val["session"]["id"].as_str())
+            .unwrap_or_else(|| panic!("missing pm sessionId for {provider}: {start_val}"))
+            .to_string();
+        assert_eq!(
+            start_val["session"]["role"].as_str(),
+            Some("pm"),
+            "{provider} role session must be pm: {start_val}"
+        );
+
+        let pm_active = rt
+            .block_on(
+                client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                    q: marker.clone(),
+                    project_id: Some(project_id.clone()),
+                    session_id: None,
+                    include_archived: Some(false),
+                    limit: Some(20),
+                    cursor: None,
+                }),
+            )
+            .expect("active search for pm before archive");
+        assert_eq!(pm_active.hits.len(), 1, "{provider} pm active hit len");
+        assert_eq!(pm_active.hits[0].session_id, pm_sid);
+
+        rt.block_on(client.archive_session(&pm_sid, false))
+            .unwrap_or_else(|e| panic!("archive pm {provider}: {e}"));
+
+        let pm_excluded = rt
+            .block_on(
+                client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                    q: marker.clone(),
+                    project_id: Some(project_id.clone()),
+                    session_id: None,
+                    include_archived: Some(false),
+                    limit: Some(20),
+                    cursor: None,
+                }),
+            )
+            .expect("pm includeArchived=false after archive");
+        assert!(
+            pm_excluded.hits.is_empty(),
+            "{provider} archived pm hit leaked when includeArchived=false"
+        );
+
+        let pm_included = rt
+            .block_on(
+                client.search_transcripts_server(&ServerTranscriptSearchQuery {
+                    q: marker.clone(),
+                    project_id: Some(project_id.clone()),
+                    session_id: None,
+                    include_archived: Some(true),
+                    limit: Some(20),
+                    cursor: None,
+                }),
+            )
+            .expect("pm includeArchived=true after archive");
+        assert_eq!(pm_included.hits.len(), 1, "{provider} pm included hit");
+        assert_eq!(pm_included.hits[0].session_id, pm_sid);
+
+        let write_err = rt
+            .block_on(client.send_session_message(&pm_sid, "must fail 409", WhenBusy::Queue))
+            .expect_err("archived pm session write must fail with 409");
+        match write_err {
+            DeskError::HttpStatus { status, message } => {
+                assert_eq!(status, 409, "{provider} archived pm write must be 409");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&message)
+                        .expect("archive error response")["error"]["code"],
+                    "role_session_archived",
+                    "{provider} archived pm write must return role_session_archived: {message}"
+                );
+            }
+            other => panic!("{provider} expected HttpStatus 409, got {other:?}"),
+        }
+
+        let (st_un, un_val) = json_request(
+            "POST",
+            &url,
+            &token,
+            &format!("/api/sessions/{pm_sid}/unarchive"),
+            Some(&serde_json::json!({})),
+        );
+        assert_eq!(st_un, 409, "archived pm unarchive {provider}: {un_val}");
+        assert_eq!(
+            un_val["error"]["code"], "role_session_archived",
+            "archived pm unarchive code {provider}: {un_val}"
+        );
+        println!(
+            "C02_3_ARCHIVED_409_VERIFIED provider={provider} role=pm code=role_session_archived"
+        );
+        role_sessions.push((provider, pm_sid, marker));
+    }
+
     let _ = child.kill();
     let _ = child.wait();
     let (mut child2, url2) = spawn_real_server_with_home(&home, &token);
-    let client2 =
-        DeskClient::new(DeskConfig::new(url2.clone(), token.clone()).expect("config2"))
-            .expect("client2");
+    let client2 = DeskClient::new(DeskConfig::new(url2.clone(), token.clone()).expect("config2"))
+        .expect("client2");
     let snap2 = rt
         .block_on(client2.get_snapshot())
         .expect("snapshot after restart");
@@ -594,6 +723,53 @@ fn real_server_c02_3_three_providers_rename_pin_search_archive_409_restore_recon
                 .unwrap_or_else(|| panic!("{provider} session missing after reconnect"));
             assert_eq!(found.title.as_deref(), Some(renamed_title.as_str()));
         }
+    }
+    for (provider, pm_sid, marker) in &role_sessions {
+        let pm_post_active = rt
+            .block_on(
+                client2.search_transcripts_server(&ServerTranscriptSearchQuery {
+                    q: marker.clone(),
+                    project_id: Some(project_id.clone()),
+                    session_id: None,
+                    include_archived: Some(false),
+                    limit: Some(20),
+                    cursor: None,
+                }),
+            )
+            .expect("pm post-reconnect active search");
+        assert!(
+            pm_post_active.hits.is_empty(),
+            "archived pm {provider} session must stay excluded after reconnect"
+        );
+        let pm_post_archived = rt
+            .block_on(
+                client2.search_transcripts_server(&ServerTranscriptSearchQuery {
+                    q: marker.clone(),
+                    project_id: Some(project_id.clone()),
+                    session_id: None,
+                    include_archived: Some(true),
+                    limit: Some(20),
+                    cursor: None,
+                }),
+            )
+            .expect("pm post-reconnect archived search");
+        assert_eq!(pm_post_archived.hits.len(), 1);
+        assert_eq!(&pm_post_archived.hits[0].session_id, pm_sid);
+        let (st_un, un_val) = json_request(
+            "POST",
+            &url2,
+            &token,
+            &format!("/api/sessions/{pm_sid}/unarchive"),
+            Some(&serde_json::json!({})),
+        );
+        assert_eq!(
+            st_un, 409,
+            "archived pm unarchive after reconnect {provider}: {un_val}"
+        );
+        assert_eq!(
+            un_val["error"]["code"], "role_session_archived",
+            "archived pm unarchive code after reconnect {provider}: {un_val}"
+        );
     }
     let _ = child2.kill();
     let _ = child2.wait();
