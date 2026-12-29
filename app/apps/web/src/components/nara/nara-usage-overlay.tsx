@@ -1038,7 +1038,7 @@ export function NaraUsageOverlay({
       );
     }
 
-    if (reportError && !report) {
+    if (reportError && !report && !disconnected) {
       return (
         <div className="space-y-4">
           {rangeControls}
@@ -1499,17 +1499,19 @@ export function NaraUsageOverlayHost() {
     text: string;
   } | null>(null);
   const [checkingConnection, setCheckingConnection] = useState(false);
+  const [disconnectEpoch, setDisconnectEpoch] = useState(0);
   const [wasDisconnected, setWasDisconnected] = useState(disconnected);
+  const [refreshErrorEpoch, setRefreshErrorEpoch] = useState<number | null>(null);
   const nowMs = useNow();
 
-  const limitsQuery = useRateLimits(open);
+  const limitsQuery = useRateLimits(open && !disconnected);
   const refreshMutation = useRefreshHostRateLimits();
   const { reset: resetRefresh } = refreshMutation;
 
   if (wasDisconnected !== disconnected) {
     setWasDisconnected(disconnected);
     if (wasDisconnected && !disconnected) {
-      resetRefresh();
+      setDisconnectEpoch((epoch) => epoch + 1);
       setRefreshNotice((prev) => (prev?.kind === "error" ? null : prev));
     }
   }
@@ -1528,6 +1530,7 @@ export function NaraUsageOverlayHost() {
           ...(providerFilter ? { provider: providerFilter } : {}),
         }
       : null,
+    !disconnected,
   );
 
   const localHostId = "local";
@@ -1570,14 +1573,16 @@ export function NaraUsageOverlayHost() {
     [limitsInputs, hostFilter, providerFilter, providers, nowMs, lang],
   );
 
+  const hasCurrentRefreshError = refreshMutation.isError && refreshErrorEpoch === disconnectEpoch;
   const staleErrorTargets = useMemo(() => {
-    if (refreshMutation.isError || (limitsQuery.isError && limitsQuery.data)) {
+    if (hasCurrentRefreshError || (limitsQuery.isError && limitsQuery.data)) {
       return [localHostName];
     }
     return [];
-  }, [refreshMutation.isError, limitsQuery.isError, limitsQuery.data, localHostName]);
+  }, [hasCurrentRefreshError, limitsQuery.isError, limitsQuery.data, localHostName]);
 
   const handleClose = useCallback(() => {
+    setRefreshErrorEpoch(null);
     setRefreshNotice(null);
     resetRefresh();
     setStoreOpen(false);
@@ -1605,9 +1610,14 @@ export function NaraUsageOverlayHost() {
       });
       return;
     }
+    setRefreshErrorEpoch(null);
     setRefreshNotice(null);
     refreshMutation.mutate(undefined, {
+      onSuccess: () => {
+        setRefreshErrorEpoch(null);
+      },
       onError: () => {
+        setRefreshErrorEpoch(disconnectEpoch);
         setRefreshNotice({
           kind: "error",
           text:
@@ -1617,10 +1627,11 @@ export function NaraUsageOverlayHost() {
         });
       },
     });
-  }, [disconnected, refreshMutation, groups, lang, localHostName]);
+  }, [disconnected, disconnectEpoch, refreshMutation, groups, lang, localHostName]);
 
   const handleNavigate = useCallback(
     (path: string) => {
+      setRefreshErrorEpoch(null);
       setRefreshNotice(null);
       resetRefresh();
       setStoreOpen(false);
