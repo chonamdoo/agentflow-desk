@@ -220,7 +220,7 @@ export function formatExternalBotErrorKo(err: unknown): string {
       case "too_many_attempts":
         return "시도 횟수가 너무 많아요. 잠시 뒤 새 코드로 다시 시도해 주세요.";
       case "pkce_invalid":
-        return "보안 검증 값(PKCE)이 올바르지 않아요. 다시 시도해 주세요.";
+        return "연결 보안 확인 값이 올바르지 않아요. 다시 시도해 주세요.";
       case "bot_id_taken":
         return "이미 같은 ID로 연결된 외부 봇이 있어요.";
       case "bot_not_found":
@@ -467,7 +467,7 @@ export const CHANNEL_DEFINITIONS: readonly ChannelDefinition[] = [
     sendMode: "approval_send",
     supportsSendTest: true,
     supportsSync: false,
-    transportLabel: "롱폴링",
+    transportLabel: "주기적 수신",
     keywords: ["telegram", "텔레그램", "메신저", "messenger"],
   },
   {
@@ -479,7 +479,7 @@ export const CHANNEL_DEFINITIONS: readonly ChannelDefinition[] = [
     sendMode: "approval_send",
     supportsSendTest: true,
     supportsSync: false,
-    transportLabel: "Socket Mode",
+    transportLabel: "실시간 연결",
     keywords: ["slack", "슬랙", "메신저", "messenger"],
   },
   {
@@ -491,7 +491,7 @@ export const CHANNEL_DEFINITIONS: readonly ChannelDefinition[] = [
     sendMode: "approval_send",
     supportsSendTest: true,
     supportsSync: false,
-    transportLabel: "Gateway WSS",
+    transportLabel: "실시간 연결",
     keywords: ["discord", "디스코드", "메신저", "messenger"],
   },
   {
@@ -551,7 +551,7 @@ export const CHANNEL_DEFINITIONS: readonly ChannelDefinition[] = [
     sendMode: "inbound_only",
     supportsSendTest: false,
     supportsSync: false,
-    transportLabel: "HMAC-SHA256",
+    transportLabel: "서명 검증",
     keywords: ["webhook", "웹훅", "서명", "ingress"],
   },
 ];

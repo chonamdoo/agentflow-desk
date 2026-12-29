@@ -229,20 +229,26 @@ export function ConnectionsHub({
   const catalogQuery = useQuery({
     queryKey: ["mcp-marketplace", "catalog"],
     queryFn: () => client.mcpMarketplace.catalog(),
+    enabled: activeTab === "mcp",
   });
   const installsQuery = useQuery({
     queryKey: ["mcp-marketplace", "installs"],
     queryFn: () => client.mcpMarketplace.installs(),
+    enabled: activeTab === "mcp",
   });
   const capabilitiesQuery = useQuery(connectionsCapabilitiesQuery);
   const externalBotsQuery = useQuery({
     ...externalPairedBotsQuery,
     enabled: activeTab === "external-bots" && useLiveExternalBots,
   });
-  const unifiedQuery = useQuery(unifiedConnectorsQuery);
+  const unifiedQuery = useQuery({
+    ...unifiedConnectorsQuery,
+    enabled: activeTab === "channels",
+  });
   const messengerQuery = useQuery({
     queryKey: ["channels", "connectors"],
     queryFn: ({ signal }) => fetchChannelConnectors(signal),
+    enabled: activeTab === "channels",
   });
   const ingressQuery = useQuery({
     queryKey: ["channels", "ingress"],
@@ -253,12 +259,15 @@ export function ConnectionsHub({
   const pairingsQuery = useQuery({
     queryKey: ["channels", "pairings"],
     queryFn: ({ signal }) => fetchChannelPairings(signal),
-    enabled: advancedOpen && (advancedTab === "pairings" || advancedTab === "tickets"),
+    enabled:
+      activeTab === "channels" &&
+      advancedOpen &&
+      (advancedTab === "pairings" || advancedTab === "tickets"),
   });
   const ticketsQuery = useQuery({
     queryKey: ["channels", "tickets"],
     queryFn: ({ signal }) => fetchChannelTickets(signal),
-    enabled: advancedOpen && advancedTab === "tickets",
+    enabled: activeTab === "channels" && advancedOpen && advancedTab === "tickets",
   });
 
   const catalogEntries = catalogQuery.data?.entries ?? [];
@@ -305,22 +314,25 @@ export function ConnectionsHub({
       unifiedQuery.refetch(),
       messengerQuery.refetch(),
       ...(activeTab === "channels" ? [ingressQuery.refetch()] : []),
-      ...(advancedOpen && (advancedTab === "pairings" || advancedTab === "tickets")
+      ...(activeTab === "channels" &&
+      advancedOpen &&
+      (advancedTab === "pairings" || advancedTab === "tickets")
         ? [pairingsQuery.refetch()]
         : []),
-      ...(advancedOpen && advancedTab === "tickets" ? [ticketsQuery.refetch()] : []),
+      ...(activeTab === "channels" && advancedOpen && advancedTab === "tickets"
+        ? [ticketsQuery.refetch()]
+        : []),
     ]);
   };
 
   const refreshAll = async (cancelPending = false) => {
     await Promise.all([
-      catalogQuery.refetch(),
-      installsQuery.refetch(),
       capabilitiesQuery.refetch(),
+      ...(activeTab === "mcp" ? [catalogQuery.refetch(), installsQuery.refetch()] : []),
       ...(activeTab === "external-bots" && useLiveExternalBots
         ? [externalBotsQuery.refetch()]
         : []),
-      refreshChannels(cancelPending),
+      ...(activeTab === "channels" ? [refreshChannels(cancelPending)] : []),
     ]);
   };
 
@@ -814,11 +826,11 @@ export function ConnectionsHub({
           <RefreshCw
             className={cn(
               "size-4",
-              (catalogQuery.isFetching ||
-                installsQuery.isFetching ||
-                capabilitiesQuery.isFetching ||
-                externalBotsQuery.isFetching ||
-                unifiedQuery.isFetching) &&
+              (capabilitiesQuery.isFetching ||
+                (activeTab === "mcp" && (catalogQuery.isFetching || installsQuery.isFetching)) ||
+                (activeTab === "external-bots" && externalBotsQuery.isFetching) ||
+                (activeTab === "channels" &&
+                  (unifiedQuery.isFetching || messengerQuery.isFetching))) &&
                 "animate-spin",
             )}
             aria-hidden="true"

@@ -1030,9 +1030,11 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
       status: 400,
       code: "validation_failed",
     });
-    expect(
-      formatExternalBotErrorKo(new ConnectionsApiError(400, "pkce_invalid", "bad pkce")),
-    ).toContain("PKCE");
+    const pkceErrorText = formatExternalBotErrorKo(
+      new ConnectionsApiError(400, "pkce_invalid", "bad pkce"),
+    );
+    expect(pkceErrorText).toContain("연결 보안 확인 값");
+    expect(pkceErrorText).not.toContain("PKCE");
     expect(
       formatExternalBotErrorKo(new ConnectionsApiError(409, "bot_revoked", "revoked")),
     ).toContain("해제된");
@@ -1572,5 +1574,162 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
     expect(screen.queryByTestId("connections-notice")).toBeNull();
     fireEvent.click(screen.getByTestId("connections-tab-external-bots"));
     expect(screen.queryByTestId("connections-notice")).toBeNull();
+  });
+
+  it("gates tab-specific queries and refreshAll to the active tab and uses plain Korean transport labels", async () => {
+    const counts = {
+      capabilities: 0,
+      connectors: 0,
+      messenger: 0,
+      ingress: 0,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/connections/capabilities")) {
+          counts.capabilities += 1;
+          return jsonResponse(SERVER_CAPABILITIES_FIXTURE);
+        }
+        if (url.includes("/api/channels/connectors")) {
+          counts.messenger += 1;
+          return jsonResponse({ connectors: [], recentEvents: [] });
+        }
+        if (url.includes("/api/channels/ingress")) {
+          counts.ingress += 1;
+          return jsonResponse({
+            webhookIngress: {
+              configured: false,
+              endpointBasePath: "/api/webhooks",
+              supportedProviders: [],
+              configuredProviders: [],
+              signatureHeader: "x-signature",
+              signatureAlgorithm: "HMAC-SHA256",
+              maxBodyBytes: 65536,
+              maxReplaySkewSeconds: 300,
+              allowedActions: [],
+            },
+          });
+        }
+        if (url.includes("/api/connectors")) {
+          counts.connectors += 1;
+          return jsonResponse({
+            connectors: [],
+            mcpConnectors: [],
+            oauthConfiguredProviders: [],
+            gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+          });
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    const mcpClient = makeClient();
+    const mcpView = renderWithClient(<ConnectionsHub initialTab="mcp" />, mcpClient);
+
+    await waitFor(() => {
+      expect(mcpClient.mcpMarketplace.catalog).toHaveBeenCalledTimes(1);
+      expect(mcpClient.mcpMarketplace.installs).toHaveBeenCalledTimes(1);
+      expect(counts.capabilities).toBe(1);
+    });
+    expect(counts.connectors).toBe(0);
+    expect(counts.messenger).toBe(0);
+    expect(counts.ingress).toBe(0);
+
+    fireEvent.click(screen.getByTestId("connections-refresh-btn"));
+    await waitFor(() => {
+      expect(mcpClient.mcpMarketplace.catalog).toHaveBeenCalledTimes(2);
+      expect(mcpClient.mcpMarketplace.installs).toHaveBeenCalledTimes(2);
+      expect(counts.capabilities).toBe(2);
+    });
+    expect(counts.connectors).toBe(0);
+    expect(counts.messenger).toBe(0);
+    expect(counts.ingress).toBe(0);
+
+    fireEvent.click(screen.getByTestId("connections-tab-channels"));
+    await waitFor(() => {
+      expect(counts.connectors).toBe(1);
+      expect(counts.messenger).toBe(1);
+      expect(counts.ingress).toBe(1);
+    });
+    expect(mcpClient.mcpMarketplace.catalog).toHaveBeenCalledTimes(2);
+    expect(mcpClient.mcpMarketplace.installs).toHaveBeenCalledTimes(2);
+
+    const expectedLabels = [
+      ["telegram", "주기적 수신"],
+      ["slack", "실시간 연결"],
+      ["discord", "실시간 연결"],
+      ["signed_webhook", "서명 검증"],
+    ] as const;
+    for (const [id, label] of expectedLabels) {
+      fireEvent.click(await screen.findByTestId(`connections-channel-row-${id}`));
+      const detail = screen.getByTestId("connections-channel-detail-panel");
+      expect(detail.textContent).toContain(label);
+      expect(detail.textContent).not.toContain("롱폴링");
+      expect(detail.textContent).not.toContain("Socket Mode");
+      expect(detail.textContent).not.toContain("Gateway WSS");
+      expect(detail.textContent).not.toContain("HMAC-SHA256");
+    }
+
+    fireEvent.click(screen.getByTestId("connections-refresh-btn"));
+    await waitFor(() => {
+      expect(counts.capabilities).toBe(3);
+      expect(counts.connectors).toBe(2);
+      expect(counts.messenger).toBe(2);
+      expect(counts.ingress).toBe(2);
+    });
+    expect(mcpClient.mcpMarketplace.catalog).toHaveBeenCalledTimes(2);
+    expect(mcpClient.mcpMarketplace.installs).toHaveBeenCalledTimes(2);
+    mcpView.unmount();
+
+    const chCounts = { capabilities: 0, connectors: 0, messenger: 0, ingress: 0 };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/connections/capabilities")) {
+          chCounts.capabilities += 1;
+          return jsonResponse(SERVER_CAPABILITIES_FIXTURE);
+        }
+        if (url.includes("/api/channels/connectors")) {
+          chCounts.messenger += 1;
+          return jsonResponse({ connectors: [], recentEvents: [] });
+        }
+        if (url.includes("/api/channels/ingress")) {
+          chCounts.ingress += 1;
+          return jsonResponse({});
+        }
+        if (url.includes("/api/connectors")) {
+          chCounts.connectors += 1;
+          return jsonResponse({
+            connectors: [],
+            mcpConnectors: [],
+            oauthConfiguredProviders: [],
+            gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+          });
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    const chClient = makeClient();
+    renderWithClient(<ConnectionsHub initialTab="channels" />, chClient);
+    await waitFor(() => {
+      expect(chCounts.capabilities).toBe(1);
+      expect(chCounts.connectors).toBe(1);
+      expect(chCounts.messenger).toBe(1);
+      expect(chCounts.ingress).toBe(1);
+    });
+    expect(chClient.mcpMarketplace.catalog).toHaveBeenCalledTimes(0);
+    expect(chClient.mcpMarketplace.installs).toHaveBeenCalledTimes(0);
+
+    fireEvent.click(screen.getByTestId("connections-tab-mcp"));
+    await waitFor(() => {
+      expect(chClient.mcpMarketplace.catalog).toHaveBeenCalledTimes(1);
+      expect(chClient.mcpMarketplace.installs).toHaveBeenCalledTimes(1);
+    });
+    expect(chCounts.connectors).toBe(1);
+    expect(chCounts.messenger).toBe(1);
+    expect(chCounts.ingress).toBe(1);
   });
 });
