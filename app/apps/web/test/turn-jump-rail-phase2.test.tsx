@@ -607,7 +607,7 @@ describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
     expect(screen.getByTestId("turn-rail-preview-card")).toBeTruthy();
   });
 
-  it("re-renders when viewport crosses 768px even if container dimensions stay unchanged", () => {
+  it("transitions between mobile, overlay, and hidden on window resize + rAF without remounting", () => {
     const items = makeRoomItems();
     const box = makeMockBox(700, 600);
     const rafCallbacks: FrameRequestCallback[] = [];
@@ -630,17 +630,31 @@ describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
       />,
     );
 
-    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
 
-    setViewportMode({ width: 600, coarse: false });
+    setViewportMode({ width: 1024, coarse: false });
+    Object.defineProperty(box.scroller, "clientWidth", { configurable: true, value: 820 });
+    box.scroller.getBoundingClientRect = () => new DOMRect(0, 0, 820, 600);
+    box.content.getBoundingClientRect = () => new DOMRect(70, 0, 680, 1200);
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
     fireEvent(window, new Event("resize"));
     act(() => {
       while (rafCallbacks.length > 0) {
         rafCallbacks.shift()?.(16);
       }
     });
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("overlay");
 
-    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
+    Object.defineProperty(box.scroller, "clientWidth", { configurable: true, value: 0 });
+    box.scroller.getBoundingClientRect = () => new DOMRect(0, 0, 0, 600);
+    box.content.getBoundingClientRect = () => new DOMRect(0, 0, 0, 1200);
+    fireEvent(window, new Event("resize"));
+    act(() => {
+      while (rafCallbacks.length > 0) {
+        rafCallbacks.shift()?.(16);
+      }
+    });
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
   });
 });
 
@@ -798,6 +812,92 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
     } finally {
       parent.remove();
     }
+  });
+
+  it("uses mobile trigger fallback on desktop when side panels narrow the center pane without flicker and hides when a fixed bar clips below 122px", () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    setViewportMode({ width: 1320, coarse: false });
+    const items = makeRoomItems();
+    const box = makeMockBox(654, 106);
+    const parent = document.createElement("div");
+    Object.defineProperty(parent, "clientWidth", { configurable: true, value: 665 });
+    Object.defineProperty(parent, "clientHeight", { configurable: true, value: 150 });
+    vi.spyOn(parent, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 665, 150));
+    document.body.appendChild(parent);
+    parent.appendChild(box.scroller);
+
+    try {
+      render(
+        <TurnJumpRail
+          conversationKey="room:desktop-fallback"
+          items={items}
+          activeId={items[0]?.id ?? null}
+          jumpId={null}
+          scrollElement={box.scroller}
+          contentElement={box.content}
+          onJump={() => {}}
+        />,
+        { container: parent },
+      );
+
+      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
+      expect(screen.queryByTestId("turn-rail-slider")).toBeNull();
+      expect(screen.getByTestId("turn-rail-mobile-trigger")).toBeTruthy();
+
+      fireEvent(window, new Event("resize"));
+      act(() => {
+        while (rafCallbacks.length > 0) {
+          rafCallbacks.shift()?.(16);
+        }
+      });
+      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
+
+      const topBar = document.createElement("div");
+      topBar.style.position = "fixed";
+      vi.spyOn(topBar, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 665, 30));
+      parent.appendChild(topBar);
+      fireEvent(window, new Event("resize"));
+      act(() => {
+        while (rafCallbacks.length > 0) {
+          rafCallbacks.shift()?.(16);
+        }
+      });
+      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
+      expect(screen.queryByTestId("turn-rail-mobile-trigger")).toBeNull();
+    } finally {
+      parent.remove();
+    }
+  });
+
+  it("keeps auxiliary panels hidden on desktop when disableDesktopFallback is set even with wide full-width content", () => {
+    setViewportMode({ width: 1100, coarse: false });
+    const items = makeRoomItems();
+    const box = makeMockBox(1100, 700);
+    vi.spyOn(box.content, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1100, 700));
+    const onJump = vi.fn();
+
+    render(
+      <TurnJumpRail
+        conversationKey="room:aux-panel"
+        items={items}
+        activeId={items[0]?.id ?? null}
+        jumpId={null}
+        scrollElement={box.scroller}
+        contentElement={box.content}
+        disableDesktopFallback
+        onJump={onJump}
+      />,
+    );
+
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
+    expect(screen.queryByTestId("turn-rail-mobile-trigger")).toBeNull();
+    expect(screen.queryByTestId("turn-rail-slider")).toBeNull();
+    fireEvent.keyDown(window, { key: "ArrowDown", altKey: true });
+    expect(onJump).not.toHaveBeenCalled();
   });
 });
 

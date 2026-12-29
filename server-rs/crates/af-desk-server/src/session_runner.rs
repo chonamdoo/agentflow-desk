@@ -14805,9 +14805,6 @@ pub fn spawn_session_turn_with_provenance(
                 }
             }
         }
-        drop(_session_guard);
-        let session_lock = state.session_lock(&session.id);
-        let _drain_guard = session_lock.lock().await;
         if !has_active_turn(&state, &session.id) {
             drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
         }

@@ -4,10 +4,19 @@ mod tests {
 
     use af_desk_db::migrate::{DbError, DeskDb};
     use af_desk_db::write_usage::*;
+    use chrono::{DateTime, Duration, SecondsFormat, Utc};
     use rusqlite::params;
 
     fn migrations_dir() -> PathBuf {
         af_desk_db::test_support::migrations_dir()
+    }
+
+    fn format_utc_secs(dt: DateTime<Utc>) -> String {
+        dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+    }
+
+    fn future_reset_iso(days_from_now: i64) -> String {
+        format_utc_secs(Utc::now() + Duration::days(days_from_now))
     }
 
     fn insert_test_provider_account(
@@ -46,7 +55,7 @@ mod tests {
             window_id: window_id.to_string(),
             status: "ok".to_string(),
             used_percent: Some(used_percent),
-            resets_at: Some("2026-12-29T00:00:00Z".to_string()),
+            resets_at: Some(future_reset_iso(7)),
             window_minutes: None,
             observed_at: Some(observed_at.to_string()),
             session_id: Some("s-scoped".to_string()),
@@ -602,18 +611,22 @@ mod tests {
                 "INSERT INTO rate_limit_windows (
                     account_id, provider, auth_generation, window_id, status,
                     used_percent, observed_at, observation_source
-                ) VALUES ('host:codex', 'codex', 0, '5h', 'ok', 10.0, '2026-12-22T10:00:00Z', 'legacy_unverified')",
+                ) VALUES
+                    ('host:codex', 'codex', 0, '5h', 'ok', 10.0, '2026-12-22T10:00:00Z', 'legacy_unverified'),
+                    ('host:claude', 'codex', 0, '5h', 'ok', 77.0, '2026-12-22T10:00:00Z', 'legacy_unverified'),
+                    ('host:codex', 'codex', 1, 'weekly', 'ok', 88.0, '2026-12-22T10:00:00Z', 'legacy_unverified'),
+                    ('deleted-legacy-acc', 'codex', 0, '5h', 'ok', 99.0, '2026-12-22T10:00:00Z', 'legacy_unverified')",
                 [],
             )?;
             Ok(())
         })
-        .expect("seed host:codex row");
-        assert!(
-            db.usage_limits()
-                .expect("limits ignore host:codex")
-                .windows
-                .is_empty()
-        );
+        .expect("seed host:codex and invalid legacy rows");
+        let host_limits = db
+            .usage_limits()
+            .expect("limits include matching host:codex only");
+        assert_eq!(host_limits.windows.len(), 1);
+        assert_eq!(host_limits.windows[0].account_id, "host:codex");
+        assert_eq!(host_limits.windows[0].used_percent, Some(10.0));
 
         db.upsert_rate_limit_window(sample_window(
             "codex",
@@ -623,10 +636,14 @@ mod tests {
             "2026-12-22T10:01:00Z",
         ))
         .expect("default:codex allowed at gen 0");
-        let limits = db.usage_limits().expect("limits include default:codex");
-        assert_eq!(limits.windows.len(), 1);
+        let limits = db
+            .usage_limits()
+            .expect("limits include default:codex and host:codex");
+        assert_eq!(limits.windows.len(), 2);
         assert_eq!(limits.windows[0].account_id, "default:codex");
         assert_eq!(limits.windows[0].used_percent, Some(12.0));
+        assert_eq!(limits.windows[1].account_id, "host:codex");
+        assert_eq!(limits.windows[1].used_percent, Some(10.0));
     }
 
     #[test]
@@ -826,6 +843,11 @@ mod tests {
             }
         ));
 
+        let reset_base = Utc::now() + Duration::days(7);
+        let reset_iso = format_utc_secs(reset_base);
+        let reset_same_period_iso = format_utc_secs(reset_base + Duration::seconds(30));
+        let next_reset_iso = format_utc_secs(reset_base + Duration::days(7));
+
         assert!(
             db.upsert_rate_limit_window_scoped(
                 &gen1,
@@ -835,7 +857,7 @@ mod tests {
                     window_id: "weekly".to_string(),
                     status: "warning".to_string(),
                     used_percent: Some(40.0),
-                    resets_at: Some("2026-12-28T00:00:00Z".to_string()),
+                    resets_at: Some(reset_iso.clone()),
                     window_minutes: None,
                     observed_at: Some("2026-12-22T11:00:00Z".to_string()),
                     session_id: Some("s1".to_string()),
@@ -852,7 +874,7 @@ mod tests {
                     window_id: "weekly".to_string(),
                     status: "limited".to_string(),
                     used_percent: Some(90.0),
-                    resets_at: Some("2026-12-28T00:00:00Z".to_string()),
+                    resets_at: Some(reset_iso.clone()),
                     window_minutes: None,
                     observed_at: Some("2026-12-22T10:00:00Z".to_string()),
                     session_id: Some("s-old".to_string()),
@@ -869,7 +891,7 @@ mod tests {
                     window_id: "weekly".to_string(),
                     status: "limited".to_string(),
                     used_percent: Some(95.0),
-                    resets_at: Some("2026-12-28T00:00:00Z".to_string()),
+                    resets_at: Some(reset_iso),
                     window_minutes: None,
                     observed_at: Some("2026-12-22T11:00:00Z".to_string()),
                     session_id: Some("s-tie".to_string()),
@@ -892,7 +914,7 @@ mod tests {
                     window_id: "weekly".to_string(),
                     status: "limited".to_string(),
                     used_percent: None,
-                    resets_at: Some("2026-12-28T00:00:30Z".to_string()),
+                    resets_at: Some(reset_same_period_iso),
                     window_minutes: None,
                     observed_at: Some("2026-12-22T11:05:00Z".to_string()),
                     session_id: Some("s1".to_string()),
@@ -916,7 +938,7 @@ mod tests {
                     window_id: "weekly".to_string(),
                     status: "ok".to_string(),
                     used_percent: None,
-                    resets_at: Some("2027-01-04T00:00:00Z".to_string()),
+                    resets_at: Some(next_reset_iso),
                     window_minutes: None,
                     observed_at: Some("2026-12-22T11:10:00Z".to_string()),
                     session_id: Some("s1".to_string()),

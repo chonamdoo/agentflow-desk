@@ -60,10 +60,19 @@ impl ChildFixture {
     }
 
     async fn start(tag: &str, extra_env: &[(&str, &str)]) -> Self {
-        Self::start_with_setup(tag, extra_env, |_| {}).await
+        Self::start_with_setup(tag, extra_env, false, |_| {}).await
     }
 
-    async fn start_with_setup<F>(tag: &str, extra_env: &[(&str, &str)], setup: F) -> Self
+    async fn start_with_isolated_claude_model_cache(tag: &str) -> Self {
+        Self::start_with_setup(tag, &[], true, Self::seed_claude_model_cache_in).await
+    }
+
+    async fn start_with_setup<F>(
+        tag: &str,
+        extra_env: &[(&str, &str)],
+        isolate_claude_discovery: bool,
+        setup: F,
+    ) -> Self
     where
         F: FnOnce(&Path),
     {
@@ -90,6 +99,24 @@ impl ChildFixture {
         )
         .env_remove("AFDESK_TEST_PROVIDER_BIN")
         .env_remove("AFDESK_B_OFF");
+        if isolate_claude_discovery {
+            let claude_bin = root.join("bin").join("claude");
+            let disabled_bin = root.join("disabled-discovery-bin");
+            cmd.env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "0")
+                .env_remove("CLAUDE_CONFIG_DIR");
+            for provider in af_desk_server::providers::SupportedProvider::ALL {
+                let key = format!(
+                    "AFDESK_TEST_DISCOVERY_BIN_{}",
+                    provider.id().to_ascii_uppercase()
+                );
+                let value = if provider == af_desk_server::providers::SupportedProvider::Claude {
+                    &claude_bin
+                } else {
+                    &disabled_bin
+                };
+                cmd.env(key, value);
+            }
+        }
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -1982,12 +2009,7 @@ async fn owner_opt_in_round_robin_b_to_c_preserves_backup_file_evidence() {
 
 #[tokio::test]
 async fn owner_opt_in_explicit_model_selection_account_skips_proactive_switch() {
-    let fx = ChildFixture::start_with_setup(
-        "owner-exp-pro",
-        &[],
-        ChildFixture::seed_claude_model_cache_in,
-    )
-    .await;
+    let fx = ChildFixture::start_with_isolated_claude_model_cache("owner-exp-pro").await;
     for id in ["acc-c1", "acc-c2"] {
         fx.create_account(id, "claude", id, false).await;
         fx.seed_verified_probe(id, 1);
@@ -2134,12 +2156,7 @@ async fn owner_opt_in_backup_auth_failure_only_marks_backup_needs_login() {
 #[tokio::test]
 async fn owner_opt_in_reseed_pending_with_explicit_model_selection_account_does_not_fail_model_unavailable()
  {
-    let fx = ChildFixture::start_with_setup(
-        "owner-reseed-exp",
-        &[],
-        ChildFixture::seed_claude_model_cache_in,
-    )
-    .await;
+    let fx = ChildFixture::start_with_isolated_claude_model_cache("owner-reseed-exp").await;
     for id in ["acc-c1", "acc-c2"] {
         fx.create_account(id, "claude", id, false).await;
         fx.seed_verified_probe(id, 1);

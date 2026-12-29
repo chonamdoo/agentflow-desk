@@ -963,7 +963,7 @@ describe("TurnJumpRail component", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("switches to beside mode at W >= 1224 and hides below W = 792", () => {
+  it("switches to beside mode at W >= 1224 and falls back to mobile drawer below W = 792", () => {
     const items = makeItems(3);
     const wide = makeMockBox(1400, 600);
     const { rerender } = render(
@@ -989,7 +989,9 @@ describe("TurnJumpRail component", () => {
         onJump={() => {}}
       />,
     );
-    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
+    expect(screen.queryByTestId("turn-rail-slider")).toBeNull();
+    expect(screen.getByTestId("turn-rail-mobile-trigger")).toBeTruthy();
   });
 
   it("drills down into buckets for >120 turns and returns via Previous range button", () => {

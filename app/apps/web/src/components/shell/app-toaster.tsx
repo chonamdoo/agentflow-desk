@@ -1,13 +1,19 @@
 import { Toaster } from "@/components/ui/sonner";
-import { toasterOffsets } from "@/lib/toast-placement";
+import { toasterLayout } from "@/lib/toast-placement";
 import { useUiStore } from "@/stores/ui";
 
-/**
- * The app's toasts: bottom-right, at most three on screen (bursts of updates are grouped into
- * one before that). Where they would cover the composer (always on phones, where they are full
- * width), they sit just above it instead.
- */
 export function AppToaster() {
   const composer = useUiStore((s) => s.composerBounds);
-  return <Toaster position="bottom-right" visibleToasts={3} {...toasterOffsets(composer)} />;
+  const question = useUiStore((s) => s.questionBounds);
+  const layout = toasterLayout(composer, question);
+  return (
+    <Toaster
+      position={layout.position}
+      visibleToasts={layout.compactTop ? 1 : 3}
+      expand={false}
+      className={layout.compactTop ? "toaster group toaster-compact-top" : "toaster group"}
+      offset={layout.offset}
+      mobileOffset={layout.mobileOffset}
+    />
+  );
 }

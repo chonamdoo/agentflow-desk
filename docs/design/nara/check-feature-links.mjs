@@ -38,7 +38,7 @@ try {
       ...[...shots, ...steps, ...details].map(row => row[4]),
       ...map.map(row => row[7]).filter(Boolean),
     ]);
-    assert.equal(routes.length, 1711 + 509);
+    assert.equal(routes.length, 1711 + 513);
     const target = new URL("Nara-설정-비교.html", catalog);
     const previews = new Map();
     for (const href of routes) {
@@ -294,7 +294,7 @@ try {
       requestsCount: requests.length,
       coverage: audit,
     }));
-    assert.equal(rows.length, 548);
+    assert.equal(rows.length, 552);
     assert.equal(requestsCount, 39);
     const tabs = index.locator("#tabs button");
     assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈", "동작 대조"]);
@@ -345,7 +345,7 @@ try {
       }
     }
     assert.deepEqual(seen, expected, "정본에서 구버전 홈을 제외한 모든 행을 피처맵과 대조합니다.");
-    assert.equal(jobs.length, 509 * themes.length);
+    assert.equal(jobs.length, 513 * themes.length);
     for (const prefix of ["", "browser-", "ios-", "android-", "web-"]) {
       for (const purpose of ["attach", "listen", "inbox"]) {
         const id = "+" + prefix + purpose;

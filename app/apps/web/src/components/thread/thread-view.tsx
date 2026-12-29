@@ -9,7 +9,7 @@ import {
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Sparkles } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import { reportAccountUnavailable } from "@/components/composer/account-unavailable";
@@ -78,6 +78,7 @@ import {
   useTranscript,
 } from "@/lib/queries";
 import { isShowingSideChatParent, useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
+import { measureElementBounds } from "@/lib/toast-placement";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { checksRunning } from "@/lib/transcript/checks";
 import { activeTurn, hasLoadedRootTurn } from "@/lib/transcript/reducer";
@@ -679,6 +680,36 @@ export function ThreadView({
     : activeExpressQuestion
       ? `messages:${activeExpressQuestion.dockKey}`
       : null;
+  const activeRespondRequestId = activeRespondQuestion?.requestId;
+  const bindQuestionFootRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node) return;
+      const { setQuestionBounds, setVisibleQuestion } = useUiStore.getState();
+      const target = activeRespondRequestId
+        ? { sessionId, requestId: activeRespondRequestId }
+        : null;
+      if (target) setVisibleQuestion(target);
+      const publish = () => setQuestionBounds(measureElementBounds(node));
+      publish();
+      const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(publish) : null;
+      if (observer) {
+        for (let el: Element | null = node; el; el = el.parentElement) observer.observe(el);
+      }
+      window.addEventListener("resize", publish);
+      return () => {
+        observer?.disconnect();
+        window.removeEventListener("resize", publish);
+        setQuestionBounds(null);
+        if (target) {
+          const current = useUiStore.getState().visibleQuestion;
+          if (current?.sessionId === target.sessionId && current.requestId === target.requestId) {
+            setVisibleQuestion(null);
+          }
+        }
+      };
+    },
+    [activeRespondRequestId, sessionId],
+  );
   const activeScopeKey = activeDockKey ? questionOutcomeKey(sessionId, activeDockKey) : null;
   const currentScopeKeyRef = useRef(activeScopeKey);
   currentScopeKeyRef.current = activeScopeKey;
@@ -1198,7 +1229,7 @@ export function ThreadView({
               )}
               {dockedPayload ? (
                 <>
-                  <div className="nara-question-foot">
+                  <div ref={bindQuestionFootRef} className="nara-question-foot">
                     <NaraQuestionDock
                       key={activeScopeKey ?? `${dockedPayload.via}:${dockedPayload.id}`}
                       payload={dockedPayload}
