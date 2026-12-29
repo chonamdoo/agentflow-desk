@@ -190,6 +190,14 @@ impl DeskDb {
         DeliveryDb(&self.handle).record_qa_artifact_idempotent(input)
     }
 
+    pub fn record_qa_artifact_if_authorized(
+        &self,
+        input: af_desk_db_core::QaArtifactInput<'_>,
+        access: &QaNodeAttemptAccess<'_>,
+    ) -> Result<Value, crate::DbError> {
+        DeliveryDb(&self.handle).record_qa_artifact_if_authorized(input, access)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn report_qa_attempt_with_evidence_files_at(
         &self,
