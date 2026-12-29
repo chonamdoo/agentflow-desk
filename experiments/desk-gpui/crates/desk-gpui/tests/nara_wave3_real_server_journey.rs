@@ -1,8 +1,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
@@ -84,6 +85,313 @@ fn http_json(
         serde_json::from_str(body_raw.trim()).unwrap_or(Value::Null)
     };
     (status, parsed)
+}
+
+struct GateState {
+    hold_enabled: bool,
+    delete_held: bool,
+    release: bool,
+}
+
+struct LiveSurfaceOrderGate {
+    addr: SocketAddr,
+    url: String,
+    state: Arc<(Mutex<GateState>, Condvar)>,
+    delete_held_rx: async_channel::Receiver<()>,
+    list_forwarded_rx: async_channel::Receiver<()>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl LiveSurfaceOrderGate {
+    fn start(upstream_addr: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind order gate");
+        let addr = listener.local_addr().expect("gate local addr");
+        let state = Arc::new((
+            Mutex::new(GateState {
+                hold_enabled: false,
+                delete_held: false,
+                release: false,
+            }),
+            Condvar::new(),
+        ));
+        let (delete_held_tx, delete_held_rx) = async_channel::bounded(1);
+        let (list_forwarded_tx, list_forwarded_rx) = async_channel::bounded(4);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let accept_state = Arc::clone(&state);
+        let accept_shutdown = Arc::clone(&shutdown);
+        std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if accept_shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(client) = incoming else {
+                    break;
+                };
+                let st = Arc::clone(&accept_state);
+                let up = upstream_addr.clone();
+                let dtx = delete_held_tx.clone();
+                let ltx = list_forwarded_tx.clone();
+                std::thread::spawn(move || {
+                    proxy_gate_connection(client, &up, st, dtx, ltx);
+                });
+            }
+        });
+        Self {
+            addr,
+            url: format!("http://{addr}"),
+            state,
+            delete_held_rx,
+            list_forwarded_rx,
+            shutdown,
+        }
+    }
+
+    fn arm_delete_hold(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().expect("gate lock");
+        guard.hold_enabled = true;
+        guard.delete_held = false;
+        guard.release = false;
+        cvar.notify_all();
+    }
+
+    fn release(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().expect("gate lock");
+        guard.release = true;
+        guard.hold_enabled = false;
+        cvar.notify_all();
+    }
+}
+
+impl Drop for LiveSurfaceOrderGate {
+    fn drop(&mut self) {
+        self.release();
+        self.shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+fn read_http_head(stream: &mut TcpStream, initial: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut buf = initial.to_vec();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        if let Some(end) = find_header_end(&buf) {
+            let leftover = buf.split_off(end);
+            return Some((buf, leftover));
+        }
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then_some(v.trim())
+    })
+}
+
+fn is_chunked_complete(buf: &[u8]) -> bool {
+    let mut pos = 0_usize;
+    loop {
+        let Some(rel_end) = buf[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let size_line = &buf[pos..pos + rel_end];
+        let Ok(size_str) = std::str::from_utf8(size_line) else {
+            return false;
+        };
+        let hex = size_str.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(hex, 16) else {
+            return false;
+        };
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            if buf[pos..].starts_with(b"\r\n") {
+                return true;
+            }
+            return buf[pos..].windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        let next = pos.saturating_add(chunk_len).saturating_add(2);
+        if buf.len() < next {
+            return false;
+        }
+        pos = next;
+    }
+}
+
+fn read_http_body(
+    stream: &mut TcpStream,
+    head: &[u8],
+    status: Option<u16>,
+    initial: Vec<u8>,
+) -> Vec<u8> {
+    if matches!(status, Some(100..=199 | 204 | 304)) {
+        return Vec::new();
+    }
+    let head_str = String::from_utf8_lossy(head);
+    let is_chunked = header_value(&head_str, "transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let mut body = initial;
+    let mut tmp = [0_u8; 4096];
+    if is_chunked {
+        while !is_chunked_complete(&body) {
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => body.extend_from_slice(&tmp[..n]),
+            }
+        }
+        return body;
+    }
+    if let Some(len) =
+        header_value(&head_str, "content-length").and_then(|v| v.parse::<usize>().ok())
+    {
+        while body.len() < len {
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => body.extend_from_slice(&tmp[..n]),
+            }
+        }
+        return body;
+    }
+    if status.is_some()
+        && header_value(&head_str, "connection").is_some_and(|v| v.eq_ignore_ascii_case("close"))
+    {
+        let _ = stream.read_to_end(&mut body);
+    }
+    body
+}
+
+fn proxy_gate_connection(
+    mut client: TcpStream,
+    upstream_addr: &str,
+    state: Arc<(Mutex<GateState>, Condvar)>,
+    delete_held_tx: async_channel::Sender<()>,
+    list_forwarded_tx: async_channel::Sender<()>,
+) {
+    let Ok(mut upstream) = TcpStream::connect(upstream_addr) else {
+        return;
+    };
+    let mut client_leftover = Vec::new();
+    let mut upstream_leftover = Vec::new();
+    loop {
+        let Some((req_head, next_client_leftover)) = read_http_head(&mut client, &client_leftover)
+        else {
+            break;
+        };
+        let req_head_str = String::from_utf8_lossy(&req_head);
+        let first_line = req_head_str.lines().next().unwrap_or("");
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_owned();
+        let path = parts.next().unwrap_or("").to_owned();
+        let req_body = read_http_body(&mut client, &req_head, None, next_client_leftover);
+        client_leftover = Vec::new();
+
+        if upstream.write_all(&req_head).is_err() || upstream.write_all(&req_body).is_err() {
+            break;
+        }
+        let Some((resp_head, next_upstream_leftover)) =
+            read_http_head(&mut upstream, &upstream_leftover)
+        else {
+            break;
+        };
+        let resp_head_str = String::from_utf8_lossy(&resp_head);
+        let status = resp_head_str
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok());
+
+        if status == Some(101) {
+            if client.write_all(&resp_head).is_err() {
+                break;
+            }
+            if !next_upstream_leftover.is_empty() {
+                let (lock, cvar) = &*state;
+                let mut guard = lock.lock().expect("gate lock");
+                while guard.hold_enabled && !guard.release {
+                    guard = cvar.wait(guard).expect("gate wait");
+                }
+                drop(guard);
+                if client.write_all(&next_upstream_leftover).is_err() {
+                    break;
+                }
+            }
+            let Ok(mut client_reader) = client.try_clone() else {
+                break;
+            };
+            let Ok(mut upstream_writer) = upstream.try_clone() else {
+                break;
+            };
+            let up_thread = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut client_reader, &mut upstream_writer);
+            });
+            let mut buf = [0_u8; 4096];
+            loop {
+                match upstream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let (lock, cvar) = &*state;
+                        let mut guard = lock.lock().expect("gate lock");
+                        while guard.hold_enabled && !guard.release {
+                            guard = cvar.wait(guard).expect("gate wait");
+                        }
+                        drop(guard);
+                        if client.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            let _ = upstream.shutdown(std::net::Shutdown::Both);
+            let _ = up_thread.join();
+            break;
+        }
+
+        let resp_body = read_http_body(&mut upstream, &resp_head, status, next_upstream_leftover);
+        upstream_leftover = Vec::new();
+        let is_delete_surface = method == "DELETE" && path.starts_with("/api/live-surfaces/");
+        let is_list_surfaces = method == "GET" && path.contains("/live-surfaces");
+        if is_delete_surface {
+            let (lock, cvar) = &*state;
+            let mut guard = lock.lock().expect("gate lock");
+            if guard.hold_enabled && !guard.release {
+                guard.delete_held = true;
+                let _ = delete_held_tx.try_send(());
+                while !guard.release {
+                    guard = cvar.wait(guard).expect("gate wait");
+                }
+            }
+        }
+        if client.write_all(&resp_head).is_err() || client.write_all(&resp_body).is_err() {
+            break;
+        }
+        if is_list_surfaces {
+            let (lock, _) = &*state;
+            let guard = lock.lock().expect("gate lock");
+            if guard.delete_held && !guard.release {
+                let _ = list_forwarded_tx.try_send(());
+            }
+        }
+        let req_close = header_value(&req_head_str, "connection")
+            .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+        let resp_close = header_value(&resp_head_str, "connection")
+            .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+        if req_close || resp_close {
+            break;
+        }
+    }
 }
 
 struct RealServer {
@@ -969,15 +1277,116 @@ pub fn run() {
                 } else {
                     ls1_id.clone()
                 };
+                let upstream_addr = server_url
+                    .strip_prefix("http://")
+                    .expect("http:// server_url")
+                    .to_string();
+                let order_gate = LiveSurfaceOrderGate::start(upstream_addr);
+                let gated_config = DeskConfig::new(order_gate.url.clone(), server_token.clone())
+                    .expect("gated desk config");
+                let gated_client = DeskClient::new(gated_config).expect("gated desk client");
+                let gated_slot = Arc::new(Mutex::new(Some(gated_client)));
+                let (panel_updated_tx, panel_updated_rx) = async_channel::unbounded();
+                let panel_obs = app
+                    .update(cx, |app, cx| {
+                        let tx = panel_updated_tx.clone();
+                        let obs = cx.observe(&app.live_surface_panel, move |_, _, _| {
+                            let _ = tx.try_send(());
+                        });
+                        app.live_surface_panel.update(cx, |panel, cx| {
+                            panel.set_backend_context(gated_slot, Arc::clone(&runtime));
+                            panel.expand_to_right_panel(cx);
+                        });
+                        obs
+                    })
+                    .expect("connect live surface panel through order gate");
+                let ls_reconn_start = Instant::now();
+                loop {
+                    let ready = app
+                        .read_with(cx, |app, cx| {
+                            app.live_surface_panel.read(cx).state.connected
+                                && app.right_panel.live_surface_open
+                        })
+                        .expect("read live surface connected via gate");
+                    if ready {
+                        break;
+                    }
+                    assert!(
+                        ls_reconn_start.elapsed() < StdDuration::from_secs(10),
+                        "timed out waiting for gated /ws/live-surface connection"
+                    );
+                    cx.background_executor()
+                        .timer(StdDuration::from_millis(25))
+                        .await;
+                }
+                app.update(cx, |app, cx| {
+                    app.live_surface_panel.update(cx, |panel, _| {
+                        panel.state.expand_to_right_panel();
+                        assert_eq!(
+                            panel.state.mode,
+                            crate::features::live_surface::state::LiveSurfacePanelMode::RightPanel
+                        );
+                    });
+                })
+                .expect("ensure right panel mode before delete");
+                order_gate.arm_delete_hold();
                 app.update(cx, |app, cx| {
                     app.live_surface_panel.update(cx, |panel, cx| {
-                        panel.expand_to_right_panel(cx);
                         panel.request_delete_confirmation(cx);
                         assert!(panel.state.confirm_delete_matches_active());
                         panel.delete_active_surface(cx);
                     });
                 })
                 .expect("confirm and delete active surface");
+                order_gate
+                    .delete_held_rx
+                    .recv()
+                    .await
+                    .expect("real DELETE response held at gate");
+                while panel_updated_rx.try_recv().is_ok() {}
+                app.update(cx, |app, cx| {
+                    app.live_surface_panel.update(cx, |panel, cx| {
+                        panel.refresh_list(cx);
+                    });
+                })
+                .expect("trigger real refresh_list while DELETE is in flight");
+                order_gate
+                    .list_forwarded_rx
+                    .recv()
+                    .await
+                    .expect("real GET list without deleted surface forwarded");
+                panel_updated_rx
+                    .recv()
+                    .await
+                    .expect("panel processed real list response");
+                app.read_with(cx, |app, cx| {
+                    let panel = app.live_surface_panel.read(cx);
+                    assert_eq!(
+                        panel.state.active_surface_id.as_deref(),
+                        Some(deleted_id.as_str()),
+                        "in-flight DELETE must not let faster list remove active surface"
+                    );
+                    assert_eq!(
+                        panel.state.surfaces.len(),
+                        2,
+                        "both surfaces must stay present until DELETE responds"
+                    );
+                    assert!(
+                        panel.state.surfaces.iter().any(|s| s.surface_id == deleted_id)
+                            && panel
+                                .state
+                                .surfaces
+                                .iter()
+                                .any(|s| s.surface_id == expected_kept_id)
+                    );
+                    assert_eq!(
+                        panel.state.mode,
+                        crate::features::live_surface::state::LiveSurfacePanelMode::RightPanel
+                    );
+                    assert!(panel.state.connected);
+                })
+                .expect("verify active surface preserved during faster list refresh");
+                order_gate.release();
                 let ls_del_start = Instant::now();
                 loop {
                     let remaining = app
@@ -992,10 +1401,21 @@ pub fn run() {
                         ls_del_start.elapsed() < StdDuration::from_secs(10),
                         "timed out waiting for active surface deletion, remaining={remaining}"
                     );
-                    cx.background_executor()
-                        .timer(StdDuration::from_millis(25))
-                        .await;
+                    panel_updated_rx
+                        .recv()
+                        .await
+                        .expect("panel update after DELETE release");
                 }
+                app.read_with(cx, |app, cx| {
+                    let panel = app.live_surface_panel.read(cx);
+                    assert_eq!(
+                        panel.state.active_surface_id.as_deref(),
+                        Some(expected_kept_id.as_str())
+                    );
+                })
+                .expect("verify kept surface selected after DELETE release");
+                drop(panel_obs);
+                drop(order_gate);
                 let (after_del_status, after_del_body) = http_json(
                     &server_url,
                     "GET",
