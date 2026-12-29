@@ -63,10 +63,10 @@ pub async fn handle(
             mobile_input(platform, id, body).await
         }
         (&Method::POST, ["mobile", "devices", platform, id, "boot"]) => {
-            mobile_boot(platform, id, body).await
+            mobile_boot(platform, id, allowed, body).await
         }
         (&Method::POST, ["mobile", "devices", platform, id, "shutdown"]) => {
-            mobile_shutdown(platform, id).await
+            mobile_shutdown(platform, id, allowed).await
         }
         (&Method::GET, ["mobile", "devices", platform, id, "hierarchy"]) => {
             mobile_hierarchy(platform, id).await
@@ -243,7 +243,24 @@ fn boot_response_payload(
     payload
 }
 
-async fn mobile_boot(platform: &str, id: &str, body: &[u8]) -> QaResult<Reply> {
+fn ensure_unscoped_mobile_device_lifecycle(allowed: AllowedProjects<'_>) -> QaResult<()> {
+    if allowed.is_some() {
+        return Err(QaError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Project-scoped mobile sessions cannot boot or shut down shared host devices.",
+        ));
+    }
+    Ok(())
+}
+
+async fn mobile_boot(
+    platform: &str,
+    id: &str,
+    allowed: AllowedProjects<'_>,
+    body: &[u8],
+) -> QaResult<Reply> {
+    ensure_unscoped_mobile_device_lifecycle(allowed)?;
     let platform = Platform::parse(platform)?;
     let windowless = if body.iter().all(u8::is_ascii_whitespace) {
         false
@@ -263,7 +280,12 @@ async fn mobile_boot(platform: &str, id: &str, body: &[u8]) -> QaResult<Reply> {
     )))
 }
 
-async fn mobile_shutdown(platform: &str, id: &str) -> QaResult<Reply> {
+async fn mobile_shutdown(
+    platform: &str,
+    id: &str,
+    allowed: AllowedProjects<'_>,
+) -> QaResult<Reply> {
+    ensure_unscoped_mobile_device_lifecycle(allowed)?;
     let platform = Platform::parse(platform)?;
     mobile::shutdown(platform, id).await?;
     Ok(Reply::ok(json!({
@@ -873,6 +895,35 @@ mod tests {
         )
         .await;
         assert!(wrong_method.is_none());
+
+        let scoped = ["proj-a".to_string()];
+        let scoped_boot = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/android/avd:Medium_Phone/boot",
+            None,
+            &manager,
+            Some(&scoped),
+            br#"{"windowless":true}"#,
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(scoped_boot.status, StatusCode::FORBIDDEN);
+
+        let scoped_shutdown = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/android/emulator-5554/shutdown",
+            None,
+            &manager,
+            Some(&scoped),
+            b"",
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(scoped_shutdown.status, StatusCode::FORBIDDEN);
 
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

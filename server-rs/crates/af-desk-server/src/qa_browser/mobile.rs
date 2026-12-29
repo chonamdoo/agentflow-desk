@@ -514,6 +514,11 @@ pub async fn find_running_android_avd_serial(
             } else {
                 false
             };
+            if boot_completed {
+                clear_pending_android_avd(avd);
+            } else {
+                note_pending_android_avd_serial(avd, &device.id);
+            }
             return Ok(Some((device.id, boot_completed)));
         }
     }
@@ -1603,6 +1608,7 @@ pub enum AndroidAvdBootOutcome {
 struct PendingAvdLaunch {
     launched_at: std::time::Instant,
     child: Option<tokio::process::Child>,
+    serial: Option<String>,
 }
 
 fn pending_avd_launches() -> &'static StdMutex<HashMap<String, PendingAvdLaunch>> {
@@ -1610,9 +1616,23 @@ fn pending_avd_launches() -> &'static StdMutex<HashMap<String, PendingAvdLaunch>
     PENDING.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
-fn clear_pending_android_avd(avd: &str) {
+pub fn clear_pending_android_avd(avd: &str) {
     if let Ok(mut guard) = pending_avd_launches().lock() {
         guard.remove(avd);
+    }
+}
+
+fn note_pending_android_avd_serial(avd: &str, serial: &str) {
+    if let Ok(mut guard) = pending_avd_launches().lock()
+        && let Some(entry) = guard.get_mut(avd)
+    {
+        entry.serial = Some(serial.to_owned());
+    }
+}
+
+fn clear_pending_android_avd_by_serial(serial: &str) {
+    if let Ok(mut guard) = pending_avd_launches().lock() {
+        guard.retain(|_, entry| entry.serial.as_deref() != Some(serial));
     }
 }
 
@@ -1660,6 +1680,7 @@ fn record_pending_android_avd(avd: &str, child: tokio::process::Child) {
             PendingAvdLaunch {
                 launched_at: std::time::Instant::now(),
                 child: Some(child),
+                serial: None,
             },
         );
     }
@@ -1916,9 +1937,23 @@ async fn shutdown_ios_simulator(udid: &str) -> QaResult<()> {
 }
 
 async fn shutdown_android_emulator(serial: &str) -> QaResult<()> {
-    let output = tool_output("adb", &["-s", serial, "emu", "kill"]).await?;
+    shutdown_android_emulator_with_adb(serial, &tool_path("adb")).await
+}
+
+pub async fn shutdown_android_emulator_with_adb(serial: &str, adb_path: &Path) -> QaResult<()> {
+    check_id(Platform::Android, serial)?;
+    if !serial.starts_with("emulator-") {
+        return Err(QaError::invalid("Only Android emulators can be shut down"));
+    }
+    let resolved_avd = avd_name_with_adb(serial, adb_path).await;
+    let output =
+        tool_output_with_timeout(adb_path, &["-s", serial, "emu", "kill"], COMMAND_TIMEOUT).await?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     if output.status.success() || stderr.contains("not found") || stderr.contains("offline") {
+        if let Some(avd) = resolved_avd.as_deref() {
+            clear_pending_android_avd(avd);
+        }
+        clear_pending_android_avd_by_serial(serial);
         return Ok(());
     }
     Err(QaError::browser("Could not shut down Android emulator"))
@@ -2919,6 +2954,139 @@ Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,Ani
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(saw_failure.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn boot_complete_and_explicit_shutdown_clear_pending_for_immediate_reboot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn write_exec(path: &Path, body: &str) {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!("qa-mobile-avd-reboot-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let emu_log = dir.join("emu.log");
+        let adb_devices = dir.join("adb_devices.txt");
+        let adb_avd = dir.join("adb_avd.txt");
+        let adb_boot = dir.join("adb_boot.txt");
+        let fake_emu = dir.join("emulator");
+        let fake_adb = dir.join("adb");
+        let fake_adb_no_name = dir.join("adb_no_name");
+
+        write_exec(
+            &fake_emu,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-list-avds\" ]; then\n  printf 'Reboot_Cycle_AVD\\nBooting_Shutdown_AVD\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+                emu_log.display()
+            ),
+        );
+        write_exec(
+            &fake_adb,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"devices\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ] && [ \"$5\" = \"name\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$3\" = \"shell\" ] && [ \"$4\" = \"getprop\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"kill\" ]; then\n  exit 0\nfi\nexit 0\n",
+                adb_devices.display(),
+                adb_avd.display(),
+                adb_boot.display()
+            ),
+        );
+        write_exec(
+            &fake_adb_no_name,
+            "#!/bin/sh\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ] && [ \"$5\" = \"name\" ]; then\n  exit 1\nfi\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"kill\" ]; then\n  exit 0\nfi\nexit 0\n",
+        );
+
+        std::fs::write(&adb_devices, "List of devices attached\n").unwrap();
+        std::fs::write(&adb_avd, "Reboot_Cycle_AVD\nOK\n").unwrap();
+        std::fs::write(&adb_boot, "0\n").unwrap();
+
+        let first = boot_android_avd_with_tools(
+            "Reboot_Cycle_AVD",
+            AndroidBootMode::MirrorWindowless,
+            &fake_adb,
+            &fake_emu,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first, AndroidAvdBootOutcome::Launched);
+
+        std::fs::write(
+            &adb_devices,
+            "List of devices attached\nemulator-5562 device model:Reboot_Cycle_AVD\n",
+        )
+        .unwrap();
+        std::fs::write(&adb_boot, "1\n").unwrap();
+        let ready = find_running_android_avd_serial("Reboot_Cycle_AVD", &fake_adb)
+            .await
+            .unwrap();
+        assert_eq!(ready, Some(("emulator-5562".to_owned(), true)));
+        assert!(!is_pending_android_avd_active("Reboot_Cycle_AVD"));
+
+        shutdown_android_emulator_with_adb("emulator-5562", &fake_adb)
+            .await
+            .unwrap();
+        std::fs::write(&adb_devices, "List of devices attached\n").unwrap();
+        std::fs::write(&adb_boot, "0\n").unwrap();
+
+        let second = boot_android_avd_with_tools(
+            "Reboot_Cycle_AVD",
+            AndroidBootMode::MirrorWindowless,
+            &fake_adb,
+            &fake_emu,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second, AndroidAvdBootOutcome::Launched);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            std::fs::read_to_string(&emu_log).unwrap().lines().count(),
+            2
+        );
+        clear_pending_android_avd("Reboot_Cycle_AVD");
+
+        std::fs::write(&emu_log, "").unwrap();
+        let boot_one = boot_android_avd_with_tools(
+            "Booting_Shutdown_AVD",
+            AndroidBootMode::MirrorWindowless,
+            &fake_adb,
+            &fake_emu,
+        )
+        .await
+        .unwrap();
+        assert_eq!(boot_one, AndroidAvdBootOutcome::Launched);
+        std::fs::write(
+            &adb_devices,
+            "List of devices attached\nemulator-5564 offline model:Booting_Shutdown_AVD\n",
+        )
+        .unwrap();
+        std::fs::write(&adb_avd, "Booting_Shutdown_AVD\nOK\n").unwrap();
+        let booting = find_running_android_avd_serial("Booting_Shutdown_AVD", &fake_adb)
+            .await
+            .unwrap();
+        assert_eq!(booting, Some(("emulator-5564".to_owned(), false)));
+
+        shutdown_android_emulator_with_adb("emulator-5564", &fake_adb_no_name)
+            .await
+            .unwrap();
+        std::fs::write(&adb_devices, "List of devices attached\n").unwrap();
+        let boot_two = boot_android_avd_with_tools(
+            "Booting_Shutdown_AVD",
+            AndroidBootMode::MirrorWindowless,
+            &fake_adb,
+            &fake_emu,
+        )
+        .await
+        .unwrap();
+        assert_eq!(boot_two, AndroidAvdBootOutcome::Launched);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            std::fs::read_to_string(&emu_log).unwrap().lines().count(),
+            2
+        );
+        clear_pending_android_avd("Booting_Shutdown_AVD");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

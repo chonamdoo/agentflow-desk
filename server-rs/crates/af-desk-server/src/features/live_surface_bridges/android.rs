@@ -10,8 +10,8 @@ use tokio::sync::watch;
 use crate::live_surface_sessions::{LiveSurfaceSessionManager, LiveSurfaceSlot};
 use crate::qa_browser::mobile::{
     AndroidAvdBootOutcome, AndroidBootMode, boot_android_avd_cancellable,
-    check_android_boot_completed, find_running_android_avd_serial, parse_android_avd_target,
-    poll_pending_android_avd_failure,
+    check_android_boot_completed, clear_pending_android_avd, find_running_android_avd_serial,
+    parse_android_avd_target, poll_pending_android_avd_failure,
 };
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::qa_tooling::tool_path;
@@ -76,6 +76,7 @@ async fn wait_for_avd_ready(
             res = probe => res,
         };
         if let Ok(Some((serial, true))) = outcome {
+            clear_pending_android_avd(avd);
             return Ok(Some(serial));
         }
         if let Some(msg) = poll_pending_android_avd_failure(avd) {

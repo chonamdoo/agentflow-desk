@@ -6165,3 +6165,123 @@ async fn second_avd_request_during_boot_cannot_steal_existing_owner_claim_e2e() 
     let _ = fs::remove_dir_all(&tool_dir);
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn unknown_avd_name_fails_closed_and_scoped_mobile_cannot_boot_or_shutdown_shared_host_devices()
+ {
+    let h = TestHarness::start("bridge-android-scope-failclosed").await;
+    let owner_auth = format!("Bearer {TOKEN}");
+    let tool_dir = temp_dir("bridge-android-scope-bin");
+    let fake_emu = tool_dir.join("emulator");
+    let fake_adb = tool_dir.join("adb");
+    let emu_log = tool_dir.join("emu.log");
+
+    write_executable(
+        &fake_emu,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-list-avds\" ]; then\n  printf 'Pixel_FailClosed\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+            emu_log.display()
+        ),
+    );
+    write_executable(
+        &fake_adb,
+        "#!/bin/sh\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\n'\n  exit 0\nfi\nif [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ] && [ \"$5\" = \"name\" ]; then\n  exit 1\nfi\nexit 0\n",
+    );
+
+    let bridges = &h.server.state().batch3_state.live_surface_bridges;
+    bridges.set_test_tool_path("adb", Some(fake_adb));
+    bridges.set_test_tool_path("emulator", Some(fake_emu));
+
+    let (status_a, created_a) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "avd:Pixel_FailClosed",
+            "viewerMode": "docked",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(status_a, StatusCode::CREATED, "{created_a}");
+    let surf_a_id = created_a["surfaceId"]
+        .as_str()
+        .expect("surf A id")
+        .to_string();
+
+    let (status_b, body_b) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "emulator-5566",
+            "viewerMode": "docked",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(status_b, StatusCode::CONFLICT, "{body_b}");
+
+    let (ts_port, ts_stop) = h.spawn_tailscale_ingress("phone.tailnet.ts.net").await;
+    let (scoped_token, _) = h.issue_mobile_token(
+        "scoped-std-device-gate",
+        "mobile:standard",
+        "phone.tailnet.ts.net",
+        vec![h.allowed_project_id.clone()],
+    );
+
+    let (scoped_boot_status, scoped_boot_body) = http_json(
+        ts_port,
+        Method::POST,
+        "/api/qa/mobile/devices/android/avd:Pixel_FailClosed/boot",
+        Some(&format!("Bearer {scoped_token}")),
+        Some("phone.tailnet.ts.net"),
+        None,
+        Some(json!({ "windowless": true })),
+    )
+    .await;
+    assert_eq!(
+        scoped_boot_status,
+        StatusCode::FORBIDDEN,
+        "{scoped_boot_body}"
+    );
+
+    let (scoped_shutdown_status, scoped_shutdown_body) = http_json(
+        ts_port,
+        Method::POST,
+        "/api/qa/mobile/devices/android/emulator-5566/shutdown",
+        Some(&format!("Bearer {scoped_token}")),
+        Some("phone.tailnet.ts.net"),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        scoped_shutdown_status,
+        StatusCode::FORBIDDEN,
+        "{scoped_shutdown_body}"
+    );
+
+    let (del_status, _) = http_json(
+        h.server.port(),
+        Method::DELETE,
+        &format!("/api/live-surfaces/{surf_a_id}"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(del_status, StatusCode::OK);
+    let _ = ts_stop.send(true);
+    let _ = fs::remove_dir_all(&tool_dir);
+    h.shutdown().await;
+}

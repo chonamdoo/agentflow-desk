@@ -487,8 +487,14 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
                 }
                 if serial.starts_with("emulator-")
                     && ctx.state.live_surfaces.has_any_android_avd_claim()
-                    && let Some(avd) = qa_mobile::avd_name_with_adb(serial, &adb_path).await
                 {
+                    let Some(avd) = qa_mobile::avd_name_with_adb(serial, &adb_path).await else {
+                        return ctx.err(
+                            StatusCode::CONFLICT,
+                            LIVE_SURFACE_ERROR_IN_USE,
+                            LIVE_SURFACE_IN_USE_MESSAGE,
+                        );
+                    };
                     let avd_claim_id = format!("avd:{avd}");
                     if ctx
                         .state
