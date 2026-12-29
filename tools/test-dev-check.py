@@ -252,6 +252,115 @@ class BuildChecks(unittest.TestCase):
                     API["admit"](dup, self.folder, "rust", True, 0, scope=shared_scope)
                 self.assertEqual(API["admit"](held, self.folder, "rust", True, 0, scope=other_scope), (1, True))
 
+    def test_parallel_rust_falls_back_to_existing_target_only_when_primary_is_busy(self):
+        root = self.folder / "repo"
+        default_target = root / "server-rs" / "target"
+        primary = self.folder / "target-primary"
+        pool_fb = self.folder / "target-pool-2"
+        missing_fb = self.folder / "target-missing"
+        link_fb = self.folder / "target-link"
+        file_fb = self.folder / "target-file"
+        for directory in (default_target, primary, pool_fb):
+            directory.mkdir(parents=True)
+        link_fb.symlink_to(pool_fb)
+        file_fb.write_text("not a dir")
+        child = (
+            "import json, os, pathlib; "
+            "pathlib.Path(os.environ['AF_OUT']).write_text(os.environ.get('CARGO_TARGET_DIR', ''))"
+        )
+        tasks = {"server": ("rust", "server-rs", [sys.executable, "-c", child]),
+                 "build": ("rust", None, [sys.executable, "-c", child])}
+        with patch.dict(API, ROOT=root, TASKS=tasks, READS={}, TOOLCHAINS={}, pressure=lambda: 1), \
+                patch.dict(API["LANE_SLOTS"], rust=4):
+            self.assertEqual(
+                [p for p, _ in API["rust_target_candidates"](
+                    "server", ["-p", "af-policy", "--lib"],
+                    {"CARGO_TARGET_DIR": str(primary)}, parallel=True,
+                    extra_targets=[missing_fb, link_fb, file_fb, pool_fb],
+                )],
+                [os.path.realpath(primary), os.path.realpath(pool_fb), os.path.realpath(default_target)],
+            )
+            for task, args, parallel in [
+                ("server", ["-p", "af-policy", "--lib"], False),
+                ("build", [], True),
+                ("server", ["-p", "af-policy", "--lib", "--no-run"], True),
+                ("server", ["-p", "af-policy", "--lib", "--target-dir", str(primary)], True),
+                ("server", ["-p", "af-policy", "--lib", f"--target-dir={primary}"], True),
+                ("server", ["-p", "af-policy", "--lib", "--config", f'build.target-dir="{primary}"'], True),
+            ]:
+                with self.subTest(task=task, args=args, parallel=parallel):
+                    self.assertEqual(
+                        API["rust_target_candidates"](
+                            task, args, {"CARGO_TARGET_DIR": str(primary)},
+                            parallel=parallel, extra_targets=[pool_fb],
+                        ),
+                        [(os.path.realpath(primary), "rust-target")],
+                    )
+            out_file = self.folder / "target.txt"
+            env_base = {"CARGO_TARGET_DIR": str(primary), "AF_OUT": str(out_file)}
+            with patch.dict(os.environ, env_base), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(RUN("server", ["--lib"], 0, True, self.folder, target_fallbacks=[pool_fb]), 0)
+            self.assertEqual(out_file.read_text(), str(primary))
+            self.assertNotIn("target_fallback", json.loads(err.getvalue()))
+            primary_scope = API["rust_target_scope"]("server", env_base)
+            with contextlib.ExitStack() as held:
+                API["admit"](held, self.folder, "rust", True, 0, scope=primary_scope)
+                with patch.dict(os.environ, env_base), contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(RUN("server", ["--lib"], 0, True, self.folder, target_fallbacks=[pool_fb]), 0)
+                self.assertEqual(out_file.read_text(), os.path.realpath(pool_fb))
+                self.assertTrue(json.loads(err.getvalue())["target_fallback"])
+                pool_scope = (os.path.realpath(pool_fb), "rust-target")
+                with contextlib.ExitStack() as pool_held:
+                    API["admit"](pool_held, self.folder, "rust", True, 0, scope=pool_scope)
+                    with patch.dict(os.environ, env_base), contextlib.redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(RUN("server", ["--lib"], 0, True, self.folder), 0)
+                    self.assertEqual(out_file.read_text(), os.path.realpath(default_target))
+                    self.assertTrue(json.loads(err.getvalue())["target_fallback"])
+                    with patch.dict(API, pressure=lambda: 2), patch.dict(os.environ, env_base), \
+                            contextlib.redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(RUN("server", ["--lib"], 0, True, self.folder), 75)
+                    self.assertEqual(json.loads(err.getvalue())["waiting_for"], "af-heavy")
+        with patch.object(sys, "argv", ["dev-check", "--parallel", "--target-fallback", str(pool_fb),
+                                        "server", "--lib"]):
+            with patch.dict(API, run=lambda *values, **kw: (values, kw)):
+                self.assertEqual(
+                    API["main"](),
+                    (("server", ["--lib"], 1800, True), {"force": False, "target_fallbacks": [str(pool_fb)]}),
+                )
+
+    def test_acquire_scope_waits_for_first_free_candidate_and_keeps_single_scope_blocking(self):
+        primary = (os.path.realpath(self.folder / "t1"), "rust-target")
+        fallback = (os.path.realpath(self.folder / "t2"), "rust-target")
+        with contextlib.ExitStack() as held:
+            p_handle = held.enter_context(API["lock_file"](API["scope_lock_path"](self.folder, "rust", primary)))
+            f_handle = held.enter_context(API["lock_file"](API["scope_lock_path"](self.folder, "rust", fallback)))
+            fcntl.flock(p_handle, fcntl.LOCK_EX)
+            fcntl.flock(f_handle, fcntl.LOCK_EX)
+            timer = threading.Timer(0.15, f_handle.close)
+            timer.start()
+            self.addCleanup(timer.cancel)
+            with contextlib.ExitStack() as waiter:
+                won = API["acquire_scope"](
+                    waiter, self.folder, "rust", primary, time.monotonic() + 5, fallback_scopes=(fallback,)
+                )
+                self.assertEqual(won, fallback)
+        with contextlib.ExitStack() as dup_test, patch.object(API["time"], "sleep", side_effect=AssertionError("polled")):
+            self.assertEqual(
+                API["acquire_scope"](dup_test, self.folder, "rust", primary, 0, fallback_scopes=(primary,)),
+                primary,
+            )
+        with contextlib.ExitStack() as held:
+            p_handle = held.enter_context(API["lock_file"](API["scope_lock_path"](self.folder, "rust", primary)))
+            f_handle = held.enter_context(API["lock_file"](API["scope_lock_path"](self.folder, "rust", fallback)))
+            fcntl.flock(p_handle, fcntl.LOCK_EX)
+            fcntl.flock(f_handle, fcntl.LOCK_EX)
+            before_fds = len(os.listdir("/dev/fd"))
+            with contextlib.ExitStack() as expired, self.assertRaisesRegex(TimeoutError, "^rust-target$"):
+                API["acquire_scope"](
+                    expired, self.folder, "rust", primary, time.monotonic() + 0.05, fallback_scopes=(fallback,)
+                )
+            self.assertEqual(len(os.listdir("/dev/fd")), before_fds)
+
     def test_parallel_named_test_argument(self):
         args = ["--test=room_summary_e2e", "--", "--nocapture"]
         with patch.object(sys, "argv", ["dev-check", "--parallel", "server", *args]):
