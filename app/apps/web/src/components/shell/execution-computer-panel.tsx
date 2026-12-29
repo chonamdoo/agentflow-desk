@@ -217,6 +217,7 @@ export function ExecutionComputerPanel({
   const [selectedExecutor, setSelectedExecutor] = useState<FixedMacExecutor>("ios.simulator.qa");
   const [manualNodeId, setManualNodeId] = useState<string>("");
   const [actionNotice, setActionNotice] = useState<{
+    hostInstanceId: string | null;
     tone: DsStatusTone;
     text: string;
   } | null>(null);
@@ -234,7 +235,7 @@ export function ExecutionComputerPanel({
   const isLocalOwnerAuthenticated =
     isLoopbackMode &&
     authQuery.data?.authenticated === true &&
-    authQuery.data?.signedIn === true &&
+    authQuery.data?.signedIn !== false &&
     connectionAuth === "ok";
   const canQueryRemoteWork =
     open && remoteCapAvailable && isLocalOwnerAuthenticated && !offline && Boolean(remoteWorkApi);
@@ -255,7 +256,7 @@ export function ExecutionComputerPanel({
     canQueryRemoteWork && statusQuery.isError
       ? classifyRemoteWorkUnavailableError(statusQuery.error)
       : null;
-  const statusData = canQueryRemoteWork ? statusQuery.data : undefined;
+  const statusData = canQueryRemoteWork && !statusUnavailable ? statusQuery.data : undefined;
   const serverEnabled = statusData?.enabled === true;
   const canQueryDetails = canQueryRemoteWork && serverEnabled && !statusUnavailable;
 
@@ -302,16 +303,29 @@ export function ExecutionComputerPanel({
     },
     onSuccess: (res) => {
       setActionNotice({
+        hostInstanceId,
         tone: "idle",
         text: `${res.lease.leaseId} · ${t("executionComputer.stopRequested")}`,
       });
       void queryClient.invalidateQueries({ queryKey: remoteWorkKeys.host(hostInstanceId) });
     },
     onError: (err) => {
-      setActionNotice({
-        tone: "failed",
-        text: t("executionComputer.actionFailed", { message: errorText(err) }),
-      });
+      const kind = classifyRemoteWorkUnavailableError(err);
+      if (
+        kind === "unauthorized" ||
+        kind === "forbidden_non_owner" ||
+        kind === "disabled" ||
+        kind === "not_mounted"
+      ) {
+        setActionNotice(null);
+      } else {
+        setActionNotice({
+          hostInstanceId,
+          tone: "failed",
+          text: t("executionComputer.actionFailed", { message: errorText(err) }),
+        });
+      }
+      void queryClient.invalidateQueries({ queryKey: remoteWorkKeys.host(hostInstanceId) });
     },
   });
 
@@ -324,6 +338,7 @@ export function ExecutionComputerPanel({
     },
     onSuccess: (res) => {
       setActionNotice({
+        hostInstanceId,
         tone: "idle",
         text: t("executionComputer.sweepResult", {
           requeued: res.requeued,
@@ -334,15 +349,31 @@ export function ExecutionComputerPanel({
       void queryClient.invalidateQueries({ queryKey: remoteWorkKeys.host(hostInstanceId) });
     },
     onError: (err) => {
-      setActionNotice({
-        tone: "failed",
-        text: t("executionComputer.actionFailed", { message: errorText(err) }),
-      });
+      const kind = classifyRemoteWorkUnavailableError(err);
+      if (
+        kind === "unauthorized" ||
+        kind === "forbidden_non_owner" ||
+        kind === "disabled" ||
+        kind === "not_mounted"
+      ) {
+        setActionNotice(null);
+      } else {
+        setActionNotice({
+          hostInstanceId,
+          tone: "failed",
+          text: t("executionComputer.actionFailed", { message: errorText(err) }),
+        });
+      }
+      void queryClient.invalidateQueries({ queryKey: remoteWorkKeys.host(hostInstanceId) });
     },
   });
 
   const plansData = canQueryDetails ? plansQuery.data : undefined;
   const leasesData = canQueryDetails ? leasesQuery.data : undefined;
+  const visibleActionNotice =
+    canQueryDetails && actionNotice && actionNotice.hostInstanceId === hostInstanceId
+      ? actionNotice
+      : null;
   const nowMs = Date.now();
   const workers = statusData?.workers ?? [];
   const cloudWorkers = workers.filter((w) => isWorkerInLane(w, "cloud_web"));
@@ -397,6 +428,7 @@ export function ExecutionComputerPanel({
   };
 
   const handleRefresh = () => {
+    setActionNotice(null);
     void authQuery.refetch();
     if (canQueryRemoteWork) {
       void statusQuery.refetch();
@@ -485,9 +517,11 @@ export function ExecutionComputerPanel({
           </CardHeader>
         </Card>
 
-        {actionNotice && (
-          <Well tone={actionNotice.tone} data-testid="execution-computer-action-notice">
-            <p className="text-[length:var(--t-2xs)] text-[var(--fg)]">{actionNotice.text}</p>
+        {visibleActionNotice && (
+          <Well tone={visibleActionNotice.tone} data-testid="execution-computer-action-notice">
+            <p className="text-[length:var(--t-2xs)] text-[var(--fg)]">
+              {visibleActionNotice.text}
+            </p>
           </Well>
         )}
 

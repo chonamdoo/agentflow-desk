@@ -47,11 +47,12 @@ function makeClient(opts: {
       ...base.diagnostics,
       getRealtimeAuthContext: async () => {
         if (opts.authError) throw opts.authError;
+        const mode = opts.mode ?? "loopback";
         return {
-          mode: opts.mode ?? "loopback",
+          mode,
           authenticated: opts.authenticated ?? true,
-          signedIn: opts.signedIn ?? true,
-          remote: (opts.mode ?? "loopback") !== "loopback",
+          ...(opts.signedIn !== undefined ? { signedIn: opts.signedIn } : {}),
+          remote: mode !== "loopback",
         };
       },
     },
@@ -634,5 +635,121 @@ describe("ExecutionComputerPanel", () => {
         within(revokeView.container).queryByTestId("execution-computer-lease-lease-running-1"),
       ).toBeNull();
     });
+  });
+
+  it("clears status, workers, plans, leases, and actionNotice on 403/503/404 refetch failure and host switch while keeping draft", async () => {
+    let statusError: ApiRequestError | null = null;
+    const runningLease = leasesPayload.leases[2];
+    if (!runningLease) throw new Error("missing running lease fixture");
+    const draftSessionId = "sess-1";
+    act(() => {
+      useComposerStore.getState().setText(draftSessionId, "draft survives revocation");
+    });
+    const remoteWork: RemoteWorkApi = {
+      getStatus: vi.fn(async () => {
+        if (statusError) throw statusError;
+        return statusPayload;
+      }),
+      listPlans: vi.fn(async () => plansPayload),
+      listLeases: vi.fn(async () => leasesPayload),
+      stopLease: vi.fn(async () => ({
+        isAfRunDone: false as const,
+        lease: { ...runningLease, stopRequested: true },
+      })),
+      sweepExpiredLeases: vi.fn(),
+    };
+
+    const view = renderWithClient(
+      <ExecutionComputerPanel
+        open
+        onClose={() => undefined}
+        projectId="proj-1"
+        sessionId={draftSessionId}
+      />,
+      makeClient({ mode: "loopback", capabilities: enabledCaps, remoteWork }),
+      { withRouter: true },
+    );
+
+    expect(await screen.findByTestId("execution-computer-plan-plan-ios-1")).toBeTruthy();
+    expect(screen.getByTestId("execution-computer-worker-mac-qa-online")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("execution-computer-stop-lease-running-1"));
+    expect(await screen.findByTestId("execution-computer-action-notice")).toBeTruthy();
+
+    statusError = new ApiRequestError(403, "forbidden", "revoked");
+    await act(async () => {
+      await view.queryClient.refetchQueries({
+        queryKey: remoteWorkKeys.status("host-test-1"),
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("execution-computer-unavailable-reason").textContent).toContain(
+        "거절",
+      );
+      expect(screen.queryByTestId("execution-computer-worker-mac-qa-online")).toBeNull();
+      expect(screen.queryByTestId("execution-computer-plan-plan-ios-1")).toBeNull();
+      expect(screen.queryByTestId("execution-computer-lease-lease-running-1")).toBeNull();
+      expect(screen.queryByTestId("execution-computer-action-notice")).toBeNull();
+      expect(screen.queryByText("활성")).toBeNull();
+    });
+
+    statusError = null;
+    await act(async () => {
+      await view.queryClient.refetchQueries({
+        queryKey: remoteWorkKeys.status("host-test-1"),
+      });
+    });
+    expect(await screen.findByTestId("execution-computer-worker-mac-qa-online")).toBeTruthy();
+
+    statusError = new ApiRequestError(503, "encrypted_remote_disabled", "disabled");
+    act(() => {
+      useConnectionStore.setState({ hostInstanceId: "host-test-2" });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("execution-computer-unavailable-reason").textContent).toContain(
+        "encrypted_remote_disabled",
+      );
+      expect(screen.queryByTestId("execution-computer-worker-mac-qa-online")).toBeNull();
+      expect(screen.queryByTestId("execution-computer-action-notice")).toBeNull();
+    });
+
+    expect(useComposerStore.getState().drafts[draftSessionId]?.text).toBe(
+      "draft survives revocation",
+    );
+  });
+
+  it("blocks loopback auth response when signedIn is explicitly false", async () => {
+    const getStatus = vi.fn(async () => statusPayload);
+    const remoteWork: RemoteWorkApi = {
+      getStatus,
+      listPlans: vi.fn(async () => plansPayload),
+      listLeases: vi.fn(async () => leasesPayload),
+      stopLease: vi.fn(),
+      sweepExpiredLeases: vi.fn(),
+    };
+    renderWithClient(
+      <ExecutionComputerPanel
+        open
+        onClose={() => undefined}
+        projectId="proj-1"
+        sessionId="sess-1"
+      />,
+      makeClient({
+        mode: "loopback",
+        authenticated: true,
+        signedIn: false,
+        capabilities: enabledCaps,
+        remoteWork,
+      }),
+      { withRouter: true },
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("execution-computer-unavailable-reason").textContent).toContain(
+        "소유자 인증",
+      );
+    });
+    expect(getStatus).not.toHaveBeenCalled();
   });
 });
