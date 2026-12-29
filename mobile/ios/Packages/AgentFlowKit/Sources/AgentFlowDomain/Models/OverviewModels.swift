@@ -319,7 +319,9 @@ public enum OverviewSummary {
               components.percentEncodedPassword == nil,
               let host = components.host,
               !host.isEmpty,
-              !host.contains("%") else {
+              !host.contains("%"),
+              let percentEncodedHost = components.percentEncodedHost,
+              !percentEncodedHost.contains("%") else {
             return nil
         }
         if !allowLoopback && HostResourcesFormatter.isLoopbackHost(host) {

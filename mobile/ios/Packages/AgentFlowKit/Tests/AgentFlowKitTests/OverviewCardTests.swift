@@ -394,6 +394,14 @@ final class OverviewCardTests: XCTestCase {
             "https://github.com/org/repo/issues/101"
         )
         XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://github.com/owner/repo/pull/1")?.absoluteString,
+            "https://github.com/owner/repo/pull/1"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://8.8.8.8/docs")?.absoluteString,
+            "https://8.8.8.8/docs"
+        )
+        XCTAssertEqual(
             OverviewSummary.safeOpenURL("http://app.example.com:8080/path")?.absoluteString,
             "http://app.example.com:8080/path"
         )
@@ -430,7 +438,15 @@ final class OverviewCardTests: XCTestCase {
             "http://127.0.0.1:8080",
             "http://127.0.0.2:8080",
             "http://127.255.255.254:8080",
+            "http://127.1:8080",
+            "http://127.1.:8080",
+            "http://127.0.1:8080",
+            "http://2130706433:8080",
+            "http://0x7f000001:8080",
+            "http://0177.0.0.1:8080",
+            "http://0:8080",
             "http://0.0.0.0:8080",
+            "http://127.0.0.1%00.example.com",
             "http://[::1]:3000",
             "http://[0:0:0:0:0:0:0:1]:3000",
             "http://[0:0:0:0:0:0:0:0001]:3000",

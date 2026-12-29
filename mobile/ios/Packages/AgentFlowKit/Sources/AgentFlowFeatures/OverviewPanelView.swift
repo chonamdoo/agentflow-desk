@@ -832,6 +832,14 @@ struct OverviewArtifactsSheet: View {
         activePreviewTask = nil
     }
 
+    private func handlePreviewCancellation(generation: UInt64, artifactId: String) {
+        guard previewLoadGeneration == generation else { return }
+        activePreviewTask = nil
+        if selectedArtifact?.id == artifactId {
+            previewState = .idle
+        }
+    }
+
     private func loadPreview(for artifact: SessionArtifact) {
         cancelPreviewTask()
         guard let fetchContent else {
@@ -850,11 +858,19 @@ struct OverviewArtifactsSheet: View {
         activePreviewTask = Task {
             do {
                 let content = try await fetchContent(artifact)
-                guard !Task.isCancelled, previewLoadGeneration == gen, selectedArtifact?.id == artifact.id else { return }
+                guard !Task.isCancelled else {
+                    handlePreviewCancellation(generation: gen, artifactId: artifact.id)
+                    return
+                }
+                guard previewLoadGeneration == gen, selectedArtifact?.id == artifact.id else { return }
                 activePreviewTask = nil
                 previewState = .loaded(content)
             } catch let error as SessionArtifactPreviewError {
-                guard !Task.isCancelled, previewLoadGeneration == gen, selectedArtifact?.id == artifact.id else { return }
+                guard !Task.isCancelled else {
+                    handlePreviewCancellation(generation: gen, artifactId: artifact.id)
+                    return
+                }
+                guard previewLoadGeneration == gen, selectedArtifact?.id == artifact.id else { return }
                 activePreviewTask = nil
                 switch error {
                 case .tooLarge(let messageKo):
@@ -862,9 +878,7 @@ struct OverviewArtifactsSheet: View {
                 }
             } catch {
                 if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
-                    if previewLoadGeneration == gen {
-                        activePreviewTask = nil
-                    }
+                    handlePreviewCancellation(generation: gen, artifactId: artifact.id)
                     return
                 }
                 guard previewLoadGeneration == gen, selectedArtifact?.id == artifact.id else { return }

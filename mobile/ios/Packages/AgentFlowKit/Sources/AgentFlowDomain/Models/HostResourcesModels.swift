@@ -618,7 +618,10 @@ public enum HostResourcesFormatter {
             return true
         }
         var v4 = in_addr()
-        if normalized.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+        if normalized.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1, isLoopbackIPv4(v4) {
+            return true
+        }
+        if normalized.withCString({ inet_aton($0, &v4) }) != 0 {
             return isLoopbackIPv4(v4)
         }
         var v6 = in6_addr()
