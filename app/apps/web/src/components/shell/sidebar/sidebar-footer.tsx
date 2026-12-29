@@ -19,6 +19,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isMockMode } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { useLiveConnectionLost } from "@/lib/live-connection";
 import { isWorkTaskSession } from "@/lib/pm-work-tasks";
 import { useSnapshot } from "@/lib/queries";
 import { runnerStatusText } from "@/lib/runner-status";
@@ -86,10 +87,27 @@ function RecentSessions({ close }: { close: () => void }) {
   );
 }
 
-export function SidebarHistory() {
+export function SidebarHistory({
+  inDrawer = false,
+  onNavigate,
+}: {
+  inDrawer?: boolean;
+  onNavigate?: () => void;
+} = {}) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const { trigger, dialog, openSearch } = useTranscriptDialog();
+
+  if (inDrawer) {
+    return (
+      <div
+        data-testid="sidebar-tools-history"
+        className="flex min-w-0 flex-col gap-0.5 border-t border-[var(--line)] pt-1"
+      >
+        <RecentSessions close={() => onNavigate?.()} />
+      </div>
+    );
+  }
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -173,11 +191,13 @@ export function SidebarFooter({
   desktop = false,
   inDrawer = false,
   onAction,
+  onCloseDrawer,
 }: {
   compact?: boolean;
   desktop?: boolean;
   inDrawer?: boolean;
   onAction?: () => void;
+  onCloseDrawer?: () => void;
 }) {
   const [open, setOpen] = useState(false);
 
@@ -191,6 +211,7 @@ export function SidebarFooter({
   const { lang, setLanguage, t } = useI18n();
   const { update } = useSettings();
   const dark = useResolvedTheme() === "dark";
+  const connectionLost = useLiveConnectionLost();
 
   const { tone, label, detail } = runnerStatusText(socket, runner);
   const handleToggleLanguage = () => {
@@ -198,14 +219,14 @@ export function SidebarFooter({
     setOpen(false);
     setLanguage(next);
     update({ appearance: { language: next } });
-    onAction?.();
+    if (!inDrawer) onAction?.();
   };
   const handleToggleTheme = () => {
     const next = dark ? "light" : "dark";
     setOpen(false);
     setThemePreference(next);
     update({ appearance: { theme: next } });
-    onAction?.();
+    if (!inDrawer) onAction?.();
   };
 
   const actions = (
@@ -215,8 +236,9 @@ export function SidebarFooter({
         label={t("footer.shortcuts")}
         onClick={() => {
           setOpen(false);
-          openShortcuts(true);
           onAction?.();
+          onCloseDrawer?.();
+          openShortcuts(true);
         }}
       >
         <Keyboard />
@@ -240,7 +262,22 @@ export function SidebarFooter({
   );
 
   if (inDrawer) {
-    return <div className="flex flex-col gap-0.5">{actions}</div>;
+    return (
+      <div className="flex flex-col gap-0.5">
+        {actions}
+        {!connectionLost && (
+          <div
+            data-testid="sidebar-tools-status"
+            className="px-[var(--s3u)] py-[var(--s2u)] text-xs whitespace-pre-wrap text-fg3 [overflow-wrap:anywhere]"
+            role="status"
+          >
+            <StatusDot tone={tone} /> {label}
+            {isMockMode && " · mock"}
+            {detail !== label && <div>{detail}</div>}
+          </div>
+        )}
+      </div>
+    );
   }
 
   if (desktop) {

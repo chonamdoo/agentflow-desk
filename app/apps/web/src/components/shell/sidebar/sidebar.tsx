@@ -454,7 +454,7 @@ export function Sidebar({
       )}
     >
       <div data-testid="sidebar-pinned-header" className="shrink-0">
-        <SidebarBrand>
+        <SidebarBrand isDrawer={isDrawer}>
           {isDrawer ? (
             <button
               type="button"
@@ -587,8 +587,20 @@ export function Sidebar({
                         onClose?.();
                       }}
                     />
+                    <SidebarHistory
+                      inDrawer
+                      onNavigate={() => {
+                        setToolsOpen(false);
+                        onClose?.();
+                      }}
+                    />
                     <div className="border-t border-[var(--line)] pt-1">
-                      <SidebarFooter desktop inDrawer onAction={() => setToolsOpen(false)} />
+                      <SidebarFooter
+                        desktop
+                        inDrawer
+                        onAction={() => setToolsOpen(false)}
+                        onCloseDrawer={onClose}
+                      />
                     </div>
                   </div>
                 )}
@@ -601,13 +613,6 @@ export function Sidebar({
                     onBlurEmpty={() => setFilterOpen(false)}
                   />
                 )}
-
-                <StatusFilterCapsules
-                  value={statusFilter}
-                  counts={statusCounts}
-                  singleRow
-                  onChange={setStatusFilter}
-                />
               </div>
             )}
             {pinnedConversationTasks.length > 0 &&
@@ -707,7 +712,14 @@ export function Sidebar({
                             />
                           )}
                         </span>
-                        <span className="w-full min-w-0 line-clamp-2 text-[length:var(--t-2xs)] leading-tight font-medium break-words text-[var(--fg2)] [overflow-wrap:anywhere]">
+                        <span
+                          className={cn(
+                            "w-full text-[length:var(--t-2xs)] leading-tight font-medium text-[var(--fg2)]",
+                            isDrawer
+                              ? "min-w-0 line-clamp-2 break-words [overflow-wrap:anywhere]"
+                              : "truncate",
+                          )}
+                        >
                           {bot.displayName}
                         </span>
                       </Link>
@@ -832,6 +844,7 @@ export function Sidebar({
                   label={t("nav.pinnedProjects")}
                   fixedOrder={Boolean(term) || statusFilter !== "all"}
                   forceExpand={statusFilter !== "all"}
+                  inDrawer={isDrawer}
                 />
               </section>
             )}
@@ -882,6 +895,7 @@ export function Sidebar({
                 label={t("nav.projects")}
                 fixedOrder={fixedOrder || Boolean(term) || folded || statusFilter !== "all"}
                 forceExpand={statusFilter !== "all"}
+                inDrawer={isDrawer}
                 visible={
                   folded
                     ? (project, index) => index < 4 || project.id === selectedProjectId

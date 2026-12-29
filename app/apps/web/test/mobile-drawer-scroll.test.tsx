@@ -107,6 +107,7 @@ async function createDrawerClient(): Promise<CodeDenClient> {
     ...baseSnap,
     settings: {
       ...baseSnap.settings,
+      appearance: { ...baseSnap.settings.appearance, language: "ko" },
       setup: { ...baseSnap.settings.setup, completedAt: "2026-12-01T00:00:00.000Z" },
     },
   };
@@ -120,7 +121,12 @@ async function createDrawerClient(): Promise<CodeDenClient> {
 beforeEach(() => {
   setViewportSize(390, 844, true);
   useLocaleStore.getState().setLanguage("ko");
-  useUiStore.setState({ navOpen: false, usageOverlayOpen: false, mobileSubpageOpen: false });
+  useUiStore.setState({
+    navOpen: false,
+    usageOverlayOpen: false,
+    mobileSubpageOpen: false,
+    shortcutsOpen: false,
+  });
   useConnectionStore.setState({ disconnected: false, socket: "open" });
   vi.stubGlobal(
     "fetch",
@@ -147,17 +153,23 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   useLocaleStore.getState().setLanguage("en");
-  useUiStore.setState({ navOpen: false, usageOverlayOpen: false, mobileSubpageOpen: false });
+  useUiStore.setState({
+    navOpen: false,
+    usageOverlayOpen: false,
+    mobileSubpageOpen: false,
+    shortcutsOpen: false,
+  });
   useConnectionStore.setState({ disconnected: false, socket: "open" });
 });
 
 describe("mobile web drawer layout invariants (#4313)", () => {
   it("pins only header and settings, puts all other items in one scroll area, omits home and stop buttons, and preserves bot character assets", async () => {
     const client = await createDrawerClient();
+    const onClose = vi.fn();
     renderRouterApp(
       ["/new"],
       client,
-      <Sidebar width="100%" onClose={() => {}} enableLiveBots={true} />,
+      <Sidebar width="100%" onClose={onClose} enableLiveBots={true} />,
     );
 
     const aside = await screen.findByTestId("app-sidebar");
@@ -191,9 +203,17 @@ describe("mobile web drawer layout invariants (#4313)", () => {
     expect(within(scrollContainer).getByTestId("sidebar-search-btn")).toBeTruthy();
     expect(within(scrollContainer).getByTestId("sidebar-usage-btn")).toBeTruthy();
     expect(within(scrollContainer).getByTestId("sidebar-tools-btn")).toBeTruthy();
-    expect(within(scrollContainer).getByTestId("sidebar-status-filter")).toBeTruthy();
+    expect(within(scrollContainer).queryByTestId("sidebar-status-filter")).toBeNull();
     expect(within(scrollContainer).getByTestId("sidebar-bots-section")).toBeTruthy();
     expect(within(scrollContainer).getByTestId("sidebar-rooms-section")).toBeTruthy();
+
+    const nestedTaskLists = scrollContainer.querySelectorAll(
+      '[data-testid^="sidebar-project-tasks-"]',
+    );
+    for (const list of nestedTaskLists) {
+      expect(list.className).not.toContain("max-h-45");
+      expect(list.className).not.toContain("overflow-y-auto");
+    }
 
     expect(within(aside).queryByTestId("statusbar-stop-trigger")).toBeNull();
     expect(aside.querySelector("[data-opens-stop-all]")).toBeNull();
@@ -214,9 +234,87 @@ describe("mobile web drawer layout invariants (#4313)", () => {
     expect(
       within(toolsPanel).getByRole("link", { name: "내 봇과 그룹" }).getAttribute("href"),
     ).toBe("/bots");
+    expect(within(toolsPanel).getByTestId("sidebar-tools-history")).toBeTruthy();
+    expect(within(toolsPanel).getByTestId("sidebar-tools-status")).toBeTruthy();
     expect(within(toolsPanel).queryByRole("link", { name: /^(설정|Settings)$/ })).toBeNull();
     expect(within(toolsPanel).queryByRole("button", { name: /^(검색|Search)$/ })).toBeNull();
     expect(within(toolsPanel).queryByRole("button", { name: /^(사용량|Usage)$/ })).toBeNull();
+
+    fireEvent.click(within(toolsPanel).getByRole("button", { name: /단축키|Shortcuts/ }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps desktop sidebar brand height, bot truncation, status filter height, and nested project scroll unchanged", async () => {
+    const client = await createDrawerClient();
+    renderRouterApp(["/new"], client, <Sidebar width={260} enableLiveBots={true} />);
+
+    const aside = await screen.findByTestId("app-sidebar");
+    expect(aside.hasAttribute("data-drawer")).toBe(false);
+
+    const headerBrand = within(aside).getByTestId("sidebar-pinned-header").firstElementChild;
+    expect(headerBrand?.className).toContain("h-10");
+    expect(headerBrand?.className).not.toContain("min-h-11");
+
+    const filterPill = within(aside).getByTestId("sidebar-filter-all").querySelector("span");
+    expect(filterPill?.className).toContain("h-7");
+
+    await waitFor(() => {
+      const botLabel = within(aside).getByText("아주 긴 한글 이름을 가진 테스트 봇 하나");
+      expect(botLabel.className).toContain("truncate");
+      expect(botLabel.className).not.toContain("line-clamp-2");
+    });
+
+    const nestedTaskLists = aside.querySelectorAll('[data-testid^="sidebar-project-tasks-"]');
+    expect(nestedTaskLists.length).toBeGreaterThan(0);
+    for (const list of nestedTaskLists) {
+      expect(list.className).toContain("max-h-45");
+      expect(list.className).toContain("overflow-y-auto");
+    }
+  });
+
+  it("hides drawer runner status when connection is lost and renders icon-only bottom tabs with accessible names", async () => {
+    const client = await createDrawerClient();
+    useConnectionStore.setState({ disconnected: true, socket: "closed" });
+    renderRouterApp(
+      ["/new"],
+      client,
+      <Sidebar width="100%" onClose={() => {}} enableLiveBots={false} />,
+    );
+
+    const aside = await screen.findByTestId("app-sidebar");
+    fireEvent.click(within(aside).getByTestId("sidebar-tools-btn"));
+    const toolsPanel = await within(aside).findByTestId("sidebar-tools-panel");
+    expect(within(toolsPanel).queryByTestId("sidebar-tools-status")).toBeNull();
+    cleanup();
+
+    useConnectionStore.setState({ disconnected: false, socket: "open" });
+    renderRouterApp(["/new"], client);
+    const nav = await screen.findByTestId("mobile-bottom-nav");
+    for (const label of ["대화", "확인", "프로젝트"]) {
+      const link = within(nav).getByRole("link", {
+        name: label === "확인" ? /^확인(\s+\d+)?$/ : label,
+      });
+      expect(link.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+      expect(link.querySelector("span.sr-only")?.textContent).toBe(label);
+    }
+  });
+
+  it("shows usage connection notice for socket-closed reconnecting state when disconnect banner is hidden on phone", async () => {
+    const client = await createDrawerClient();
+    useConnectionStore.setState({ disconnected: false, socket: "closed" });
+    renderRouterApp(["/new"], client);
+
+    await screen.findByTestId("host-disconnect-banner");
+
+    act(() => {
+      useUiStore.getState().setUsageOverlayOpen(true);
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("mobile-bottom-nav")).toBeNull();
+      expect(screen.queryByTestId("host-disconnect-banner")).toBeNull();
+      expect(screen.getByTestId("usage-connection-notice")).toBeTruthy();
+    });
   });
 
   it("hides mobile bottom tabs and underlying disconnect banner when usage overlay is open on phone", async () => {

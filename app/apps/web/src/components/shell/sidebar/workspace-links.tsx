@@ -17,13 +17,25 @@ import { isImeComposingEvent } from "@/components/af/af-task-navigation";
 import { Hotkey } from "@/components/common/bits";
 import { useI18n } from "@/lib/i18n";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
+import { cn } from "@/lib/utils";
 import { Logo } from "../logo";
 import { NavRow } from "./nav-row";
 
-export function SidebarBrand({ children }: { children?: ReactNode }) {
+export function SidebarBrand({
+  children,
+  isDrawer = false,
+}: {
+  children?: ReactNode;
+  isDrawer?: boolean;
+}) {
   const { t } = useI18n();
   return (
-    <div className="-mt-[var(--s0_5u)] mb-[var(--s2_5u)] flex min-h-11 shrink-0 items-center gap-2 px-2 py-1">
+    <div
+      className={cn(
+        "-mt-[var(--s0_5u)] mb-[var(--s2_5u)] flex shrink-0 items-center gap-2 px-2",
+        isDrawer ? "min-h-11 py-1" : "h-10",
+      )}
+    >
       <Logo tile size={24} />
       <span className="min-w-0 flex-1 truncate text-[length:var(--t-title)] leading-tight font-semibold tracking-[-0.02em] text-foreground">
         Nara

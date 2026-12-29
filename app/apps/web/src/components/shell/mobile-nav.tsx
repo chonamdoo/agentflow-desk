@@ -188,18 +188,19 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
           aria-current={isConversations ? "page" : undefined}
           className={tabClass}
         >
-          <MessageSquare className="size-5 shrink-0" />
-          <span>{t("project.tab.chat")}</span>
+          <MessageSquare className="size-5 shrink-0" aria-hidden="true" />
+          <span className="sr-only">{t("project.tab.chat")}</span>
         </Link>
         <Link
           to="/inbox"
           data-testid="mobile-tab-inbox"
           data-active={isInbox ? "true" : "false"}
           aria-current={isInbox ? "page" : undefined}
+          aria-label={confirmCount > 0 ? `${t("nav.inbox")} ${confirmCount}` : t("nav.inbox")}
           className={tabClass}
         >
           <span className="relative inline-flex items-center justify-center">
-            <ShieldCheck className="size-5 shrink-0" />
+            <ShieldCheck className="size-5 shrink-0" aria-hidden="true" />
             {confirmCount > 0 && (
               <span
                 data-testid="mobile-tab-inbox-count"
@@ -209,7 +210,7 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
               </span>
             )}
           </span>
-          <span>{t("nav.inbox")}</span>
+          <span className="sr-only">{t("nav.inbox")}</span>
         </Link>
         <Link
           to="/projects"
@@ -218,8 +219,8 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
           aria-current={isProjects ? "page" : undefined}
           className={tabClass}
         >
-          <Folder className="size-5 shrink-0" />
-          <span>{t("nav.projects")}</span>
+          <Folder className="size-5 shrink-0" aria-hidden="true" />
+          <span className="sr-only">{t("nav.projects")}</span>
         </Link>
       </div>
     </nav>

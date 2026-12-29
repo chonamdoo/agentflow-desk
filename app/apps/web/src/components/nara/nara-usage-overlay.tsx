@@ -27,6 +27,7 @@ import {
   resetCountdown,
 } from "@/components/usage/format";
 import { useI18n } from "@/lib/i18n";
+import { useLiveConnectionLost } from "@/lib/live-connection";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { useCachedProviders } from "@/lib/queries";
 import { isMacPlatform } from "@/lib/shortcuts";
@@ -653,6 +654,7 @@ export interface NaraUsageOverlayProps {
   onProviderFilterChange: (providerId: string) => void;
   activeAccountId?: string | null;
   offline?: boolean;
+  connectionLost?: boolean;
   lastSyncedAt?: string | null;
   isMobile?: boolean;
   isLandscape?: boolean;
@@ -686,6 +688,7 @@ export function NaraUsageOverlay({
   onProviderFilterChange,
   activeAccountId,
   offline = false,
+  connectionLost = false,
   lastSyncedAt = null,
   isMobile = false,
   isLandscape = false,
@@ -827,7 +830,9 @@ export function NaraUsageOverlay({
       aria-label={lang === "ko" ? "사용량 보기" : "Usage view"}
       className={cn(
         "flex gap-1 rounded-[var(--r-md)] p-1",
-        isMobile ? "h-[52px] w-full items-center rounded-[var(--r-pill)] bg-[var(--lift)]" : "shrink-0 bg-[var(--sunk)]",
+        isMobile
+          ? "h-[52px] w-full items-center rounded-[var(--r-pill)] bg-[var(--lift)]"
+          : "shrink-0 bg-[var(--sunk)]",
       )}
     >
       <button
@@ -1265,10 +1270,7 @@ export function NaraUsageOverlay({
         )}
       >
         <header
-          className={cn(
-            "flex shrink-0 items-center gap-1 px-2",
-            isMobile ? "h-12 pb-0" : "pb-3",
-          )}
+          className={cn("flex shrink-0 items-center gap-1 px-2", isMobile ? "h-12 pb-0" : "pb-3")}
         >
           {isMobile && (
             <button
@@ -1365,13 +1367,23 @@ export function NaraUsageOverlay({
         )}
 
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-6">
-          {offline && (
-            <p className="mb-4 text-[length:var(--t-2xs)] text-[var(--fg3)]">
-              {lang === "ko"
-                ? lastSyncedAt
-                  ? `연결이 끊겨서 ${formatShortClock(lastSyncedAt, lang)} 값이에요. 이어지면 다시 잴 수 있어요.`
-                  : "연결이 끊겨서 마지막으로 받은 값을 보여 줘요. 이어지면 다시 잴 수 있어요."
-                : "Offline. Showing the last received values until reconnected."}
+          {(offline || connectionLost) && (
+            <p
+              role="status"
+              data-testid="usage-connection-notice"
+              className="mb-4 text-[length:var(--t-2xs)] text-[var(--fg3)]"
+            >
+              {offline
+                ? lang === "ko"
+                  ? lastSyncedAt
+                    ? `연결이 끊겨서 ${formatShortClock(lastSyncedAt, lang)} 값이에요. 이어지면 다시 잴 수 있어요.`
+                    : "연결이 끊겨서 마지막으로 받은 값을 보여 줘요. 이어지면 다시 잴 수 있어요."
+                  : "Offline. Showing the last received values until reconnected."
+                : lang === "ko"
+                  ? lastSyncedAt
+                    ? `다시 연결하는 중이에요. ${formatShortClock(lastSyncedAt, lang)} 값을 보여 줘요.`
+                    : "다시 연결하는 중이에요. 마지막으로 받은 값을 보여 줘요."
+                  : "Reconnecting. Showing the last received values."}
             </p>
           )}
           {refreshNotice && (
@@ -1460,6 +1472,7 @@ export function NaraUsageOverlayHost() {
   const isLandscape = useShortLandscape();
   const navigate = useNavigate();
   const offline = useClientDisconnected();
+  const connectionLost = useLiveConnectionLost();
   const hostName = useConnectionStore((s) => s.hostResources?.hostName?.trim());
   const providers = useCachedProviders() ?? [];
   const [tab, setTab] = useState<UsageOverlayTab>("limits");
@@ -1601,6 +1614,7 @@ export function NaraUsageOverlayHost() {
       providerFilter={providerFilter}
       onProviderFilterChange={setProviderFilter}
       offline={offline}
+      connectionLost={connectionLost}
       isMobile={viewport.phone}
       isLandscape={isLandscape}
       lang={lang}
