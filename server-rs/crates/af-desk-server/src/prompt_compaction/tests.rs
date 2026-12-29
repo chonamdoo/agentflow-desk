@@ -1755,9 +1755,10 @@ fn render_handoff_summary_block_with_focus_preserves_bare_and_sanitizes_focus() 
     assert!(!injected.contains('\u{e0001}'));
     assert_eq!(injected.lines().count(), 2, "{injected}");
 
-    let secret_prefix = af_redact::KNOWN_PLAINTEXT_SECRET_PREFIXES[0];
-    let fake_secret =
-        format!("keep {secret_prefix}api03-abcdefghijklmnopqrstuvwxyz0123456789 safe");
+    let fake_secret = format!(
+        "keep {}api03-abcdefghijklmnopqrstuvwxyz0123456789 safe",
+        af_redact::ANTHROPIC_KEY_PREFIX
+    );
     let with_secret = super::render_handoff_summary_block_with_focus(&[], "", Some(&fake_secret));
     assert!(inspect_text_clean(&with_secret).is_ok(), "{with_secret}");
 }

@@ -621,8 +621,6 @@ pub async fn tools_list_payload_for_fallback_caller(
     }
 }
 
-const EXTRA_HYPHEN_BOUNDARY_SECRET_PREFIXES: &[&str] = &["cds_"];
-
 fn redact_text_including_hyphen_joined_secrets(raw: &str) -> String {
     let text = af_redact::redact_sensitive_text_untruncated(raw);
     let mut out = String::with_capacity(text.len());
@@ -631,11 +629,8 @@ fn redact_text_including_hyphen_joined_secrets(raw: &str) -> String {
     while i < bytes.len() {
         let prev_is_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
         if !prev_is_alnum
-            && let Some(prefix) = af_redact::KNOWN_PLAINTEXT_SECRET_PREFIXES
-                .iter()
-                .chain(EXTRA_HYPHEN_BOUNDARY_SECRET_PREFIXES.iter())
-                .copied()
-                .find(|p| text[i..].starts_with(p))
+            && let Some((prefix, min_secret_tail)) =
+                af_redact::match_hyphen_joined_secret_prefix(&text[i..])
         {
             let rest = &bytes[i + prefix.len()..];
             let run_after_prefix = rest
@@ -644,7 +639,6 @@ fn redact_text_including_hyphen_joined_secrets(raw: &str) -> String {
                     b.is_ascii_alphanumeric() || matches!(**b, b'-' | b'_' | b'.' | b'+' | b'/')
                 })
                 .count();
-            let min_secret_tail = if prefix.len() < 4 { 12 } else { 6 };
             if run_after_prefix >= min_secret_tail {
                 out.push_str("[REDACTED]");
                 i += prefix.len() + run_after_prefix;
@@ -2280,17 +2274,16 @@ mod tests {
                 format!("Run {benign}")
             );
         }
-        for prefix in af_redact::KNOWN_PLAINTEXT_SECRET_PREFIXES
+        for rule in af_redact::KNOWN_PLAINTEXT_SECRET_PREFIX_RULES
             .iter()
-            .chain(EXTRA_HYPHEN_BOUNDARY_SECRET_PREFIXES.iter())
+            .chain(af_redact::HYPHEN_EXTRA_SECRET_PREFIX_RULES.iter())
         {
-            let min_tail = if prefix.len() < 4 { 12 } else { 6 };
-            let secret_val = format!("id-{prefix}{}", "x".repeat(min_tail));
+            let secret_val = format!("id-{}{}", rule.prefix, "x".repeat(rule.hyphen_min_tail));
             assert_eq!(
                 redact_text_including_hyphen_joined_secrets(&secret_val),
                 "id-[REDACTED]"
             );
-            let short_val = format!("id-{prefix}{}", "x".repeat(min_tail - 1));
+            let short_val = format!("id-{}{}", rule.prefix, "x".repeat(rule.hyphen_min_tail - 1));
             assert_eq!(
                 redact_text_including_hyphen_joined_secrets(&short_val),
                 short_val
