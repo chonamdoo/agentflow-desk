@@ -44,6 +44,7 @@ import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.core.agui.AgUiEvent
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.agui.AgUiRole
 import com.agentflow.mobile.core.agui.AgUiRunOutcome
 import com.agentflow.mobile.core.agui.AgUiStateReducer
@@ -200,8 +201,7 @@ class StateJourneyRealServerAvdTest {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(pair), context, MainActivity::class.java)
             composeRule.withRealServerMainActivity(intent) {
                 completeInitialPairing(skipOptionalPermissions = true)
-                waitForText("확인", 15_000L)
-                composeRule.onNode(isSelectable() and hasText("확인")).performClick()
+                composeRule.clickBottomTab("확인")
                 composeRule.onNodeWithContentDescription("설정").assertIsDisplayed().performClick()
                 waitForScrollableText("도구 · 채널 · 외부 봇 상태", 10_000L)
                 scrollToAndClick("도구 · 채널 · 외부 봇 상태")
@@ -313,16 +313,14 @@ class StateJourneyRealServerAvdTest {
 
             assertTrue(
                 "All 3 bottom tabs must appear after pairing",
-                waitForNode("홈", 20_000L) &&
-                    waitForNode("확인", 20_000L) &&
-                    waitForNode("프로젝트", 20_000L),
+                waitForCondition(20_000L) { composeRule.hasAllBottomTabs() },
             )
             assertTrue("Home must show connected status", waitForNode("연결됨", 15_000L))
             assertNoPairingPromptVisible()
 
             val screen = composeRule.onRoot().fetchSemanticsNode().boundsInRoot
-            val bottomTabs = listOf("홈", "확인", "프로젝트").map { label ->
-                composeRule.onNode(isSelectable() and hasText(label)).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val bottomTabs = DEFAULT_BOTTOM_TABS.map { label ->
+                composeRule.onNode(bottomTabMatcher(label)).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
             }
             assertTrue(
                 "All top-level tabs must share the bottom row",
@@ -413,7 +411,10 @@ class StateJourneyRealServerAvdTest {
 
             finishAllMainActivities()
             launchMainActivity(Intent(context, MainActivity::class.java))
-            assertTrue("Cold restoration must preserve paired tabs without pairing re-entry", waitForNode("홈", 20_000L))
+            assertTrue(
+                "Cold restoration must preserve paired tabs without pairing re-entry",
+                waitForCondition(20_000L) { composeRule.hasBottomTab("대화") },
+            )
             assertNoPairingPromptVisible()
             composeRule.openBotsFromDrawer()
             assertTrue(
@@ -439,8 +440,7 @@ class StateJourneyRealServerAvdTest {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(pair), context, MainActivity::class.java)
         composeRule.withRealServerMainActivity(intent) {
             completeInitialPairing(skipOptionalPermissions = true)
-            waitForText("확인", 15_000L)
-            composeRule.onNode(isSelectable() and hasText("확인")).performClick()
+            composeRule.clickBottomTab("확인")
             composeRule.onNode(hasContentDescription("설정")).assertIsDisplayed().performClick()
             waitForScrollableText("일반", 10_000L)
             scrollToAndClick("일반")
@@ -545,7 +545,7 @@ class StateJourneyRealServerAvdTest {
             )
             Espresso.pressBack()
             composeRule.waitForIdle()
-            clickTab("홈")
+            clickTab("대화")
             clickTab("확인")
             assertTrue(
                 "Confirm tab must remove resolved approval 'docs.race893' and converge with real server after C17 race",
@@ -684,12 +684,19 @@ class StateJourneyRealServerAvdTest {
 
             finishAllMainActivities()
             launchMainActivity(Intent(context, MainActivity::class.java))
-            assertTrue("Relaunched app must render shell", waitForNode("홈", 20_000L))
+            assertTrue(
+                "Relaunched app must render shell",
+                waitForCondition(20_000L) {
+                    composeRule.hasBottomTab("대화") ||
+                        composeRule.onAllNodesWithTag("home-drawer-button").fetchSemanticsNodes().isNotEmpty()
+                },
+            )
             composeRule.openBotsFromDrawer()
             val revokedUiVisible = waitForCondition(20_000L) {
-                hasAnyNodeWithText("다시 연결이 필요합니다") ||
-                    hasSubstringNode("기기 인증이 만료됐거나 해제됐습니다") ||
-                    hasAnyNodeWithText("기기 다시 연결")
+                composeRule.onAllNodesWithTag("nara-reconnection-note").fetchSemanticsNodes().isNotEmpty() ||
+                    hasAnyNodeWithText(NaraReconnectionCopy.DEFAULT_EXPIRED) ||
+                    hasAnyNodeWithText(NaraReconnectionCopy.COMPOSER_CLEARED) ||
+                    hasAnyNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT)
             }
             val staleBotHidden = !hasAnyNodeWithText(args.botName)
             assertTrue(
@@ -703,9 +710,10 @@ class StateJourneyRealServerAvdTest {
             )
             composeRule.closeBotList()
             assertTrue(
-                "C49_REVOKED_CREDENTIAL_ACCEPTED: Home status pill must show 재연결 필요 after revocation",
+                "C49_REVOKED_CREDENTIAL_ACCEPTED: Home must show NaraReconnectionNote after revocation",
                 waitForCondition(15_000L) {
-                    hasAnyNodeWithText("재연결 필요") || hasAnyNodeWithText("기기 다시 연결")
+                    composeRule.onAllNodesWithTag("nara-reconnection-note").fetchSemanticsNodes().isNotEmpty() ||
+                        hasAnyNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT)
                 },
             )
             Log.i("StateJourney893", "stage=t3_c50_c49_pass")
@@ -1777,9 +1785,7 @@ class StateJourneyRealServerAvdTest {
     }
 
     private fun clickTab(label: String) {
-        waitForText(label, 15_000L)
-        composeRule.onAllNodesWithText(label).onFirst().performClick()
-        composeRule.waitForIdle()
+        composeRule.clickBottomTab(label, timeoutMs = 15_000L)
     }
 
     private fun assertNoPairingPromptVisible() {

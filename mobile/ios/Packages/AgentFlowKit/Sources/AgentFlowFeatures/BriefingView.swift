@@ -17,6 +17,7 @@ public struct BriefingView: View {
     private let unreadCount: Int
     private let qaPendingCount: Int
     private let estopActive: Bool
+    private let hasShellConnectionBanner: Bool
     private let onOpenCard: (BoardCard) -> Void
     private let onOpenConfirmations: () -> Void
     private let onOpenProjects: () -> Void
@@ -75,6 +76,7 @@ public struct BriefingView: View {
         unreadCount: Int = 0,
         qaPendingCount: Int = 0,
         estopActive: Bool = false,
+        hasShellConnectionBanner: Bool = false,
         onOpenCard: @escaping (BoardCard) -> Void = { _ in },
         onOpenConfirmations: @escaping () -> Void = {},
         onOpenProjects: @escaping () -> Void = {},
@@ -109,6 +111,7 @@ public struct BriefingView: View {
         self.unreadCount = unreadCount
         self.qaPendingCount = qaPendingCount
         self.estopActive = estopActive
+        self.hasShellConnectionBanner = hasShellConnectionBanner
         self.onOpenCard = onOpenCard
         self.onOpenConfirmations = onOpenConfirmations
         self.onOpenProjects = onOpenProjects
@@ -215,7 +218,8 @@ public struct BriefingView: View {
                     if openHomeSheet("home-choose-target") { choosingTarget = true }
                 } : nil,
                 projectFocus: $targetButtonFocused,
-                targetDisabled: state.isSending
+                targetDisabled: state.isSending,
+                suppressConnectionStatusButton: hasShellConnectionBanner
             )
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -624,7 +628,7 @@ public struct BriefingView: View {
                 }
             }
 
-            if let error = orchestratorState.errorMessage {
+            if let error = orchestratorState.errorMessage, !hasShellConnectionBanner {
                 RefusalNoticeBanner(title: orchestratorState.errorTitleKo, detail: error)
             }
 
@@ -778,7 +782,7 @@ public struct BriefingView: View {
                 .id(message.id)
             }
 
-            if let error = orchestratorState.errorMessage {
+            if let error = orchestratorState.errorMessage, !hasShellConnectionBanner {
                 RefusalNoticeBanner(title: orchestratorState.errorTitleKo, detail: error)
             }
         }

@@ -198,7 +198,6 @@ impl ScanOut<'_> {
 
 pub(crate) struct WebFileCalls {
     pub(crate) lex: LexedFile,
-    pub(crate) toks: Vec<WebTok>,
     pub(crate) calls: Vec<(ClientHttpCall, usize)>,
 }
 
@@ -235,7 +234,7 @@ pub(crate) fn extract_web_calls_with_offsets(
         calls: &mut calls,
     };
     scan_tokens(&toks, &mut ctx, &mut out);
-    Ok(WebFileCalls { lex, toks, calls })
+    Ok(WebFileCalls { lex, calls })
 }
 
 pub fn extract_web_calls(src: &str, rel_path: &str) -> Result<Vec<ClientHttpCall>, String> {

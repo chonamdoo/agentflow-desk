@@ -1,15 +1,24 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{
+    Argument, ArrayExpressionElement, ArrowFunctionExpression, AssignmentTarget,
+    AssignmentTargetMaybeDefault, AssignmentTargetProperty, BinaryOperator, BindingPattern,
+    CallExpression, ChainElement, Declaration, ExportDefaultDeclarationKind, Expression,
+    FormalParameters, Function, FunctionBody, ImportDeclarationSpecifier, JSXAttributeItem,
+    JSXAttributeName, JSXAttributeValue, JSXChild, JSXElement, JSXElementName, JSXExpression,
+    JSXFragment, LogicalOperator, ModuleExportName, ObjectExpression, ObjectPropertyKind,
+    Statement, TemplateLiteral, UnaryOperator, VariableDeclarationKind,
+};
+use oxc_parser::Parser;
+use oxc_semantic::{Semantic, SemanticBuilder, SymbolId};
+use oxc_span::{GetSpan, SourceType, Span};
 
 use super::cap_guards::{
-    Beh, CallTarget, CapRef, CapVal, Claim, FnKey, Site, Tracker, add_sites, disabled_claims,
+    Beh, CallTarget, CapRef, CapVal, Claim, FnKey, Site, Tracker, UnavailableUiBehavior, add_sites,
+    disabled_claims,
 };
-use super::web_extract::{
-    Delims, WebFileCalls, WebTok, WebTokKind, call_open_after_callee,
-    extract_web_calls_with_offsets, find_arrow_after_params, find_fn_body_brace,
-    find_top_level_stop, find_top_level_ternary, is_member_dot, is_prop_access, matching_delim,
-    skip_type_ann, split_top_level, strip_outer_parens_and_ts, tok_ident, tok_punct,
-};
+use super::web_extract::{WebFileCalls, extract_web_calls_with_offsets};
 use super::{ClientHttpCall, is_skipped_web_path};
 use crate::lexer::LexedFile;
 
@@ -23,6 +32,7 @@ struct ExportGraph {
     defined: BTreeSet<FnKey>,
     recall_checks: BTreeSet<FnKey>,
     http_groups: BTreeMap<String, BTreeSet<String>>,
+    http_client_methods: BTreeSet<String>,
 }
 
 impl ExportGraph {
@@ -100,8 +110,8 @@ pub(super) fn analyze_extracted_web_sources(
     let all_paths: BTreeSet<String> = parsed.keys().cloned().collect();
     let mut exports = ExportGraph::default();
 
-    for (rel, pf) in &parsed {
-        collect_file_exports(&pf.toks, rel, &all_paths, &mut exports);
+    for rel in &all_paths {
+        collect_file_exports(&files[rel], rel, &all_paths, &mut exports)?;
     }
 
     let clients: Vec<String> = parsed
@@ -110,17 +120,21 @@ pub(super) fn analyze_extracted_web_sources(
         .cloned()
         .collect();
     for rel in clients {
-        client_methods(&mut parsed, rel, &all_paths, &exports, web_fns);
+        client_methods(files, &mut parsed, rel, &all_paths, &exports, web_fns)?;
     }
     for (file, name) in web_fns.keys() {
         if file == "<http-client>"
             && let Some((group, method)) = name.split_once('.')
         {
-            exports
-                .http_groups
-                .entry(group.into())
-                .or_default()
-                .insert(method.into());
+            if group == "$client" {
+                exports.http_client_methods.insert(method.into());
+            } else {
+                exports
+                    .http_groups
+                    .entry(group.into())
+                    .or_default()
+                    .insert(method.into());
+            }
         }
     }
     let pending: Vec<(String, WebFileCalls)> = parsed.into_iter().collect();
@@ -137,222 +151,573 @@ pub(super) fn analyze_extracted_web_sources(
     Ok(())
 }
 
-fn checks_recall_gate(name: &str, signature: &[WebTok], body: &[WebTok]) -> bool {
-    let expected: &[&str] = match name {
-        "recallGate" => &["capabilities", "id", "connection"],
-        "useRecallGate" => &["id"],
-        _ => return false,
-    };
-    let Some(open) = signature.iter().position(|tok| tok.is_punct(b'(')) else {
-        return false;
-    };
-    let Some(close) = matching_delim(signature, open, b'(', b')') else {
-        return false;
-    };
-    let params: Vec<_> = split_top_level(&signature[open + 1..close], b',', false)
-        .into_iter()
-        .filter(|arg| !arg.is_empty())
-        .collect();
-    if params.len() != expected.len()
-        || params.iter().zip(expected).any(|(arg, &id)| {
-            tok_ident(arg, 0) != Some(id)
-                || (arg.len() > 1 && !tok_punct(arg, 1, b':'))
-                || arg.iter().any(|t| t.is_punct(b'='))
-        })
-    {
-        return false;
+fn client_name(name: &str) -> bool {
+    matches!(name, "client" | "api") || name.ends_with("Client")
+}
+
+fn is_client_factory_name(name: &str) -> bool {
+    matches!(
+        name,
+        "createHttpClient" | "createClient" | "useClient" | "useOptionalClient"
+    )
+}
+
+fn is_client_module_source(source: &str) -> bool {
+    matches!(
+        source,
+        "./api" | "./http-client" | "@/lib/api" | "@/lib/api/http-client"
+    ) || source.ends_with("/api")
+        || source.ends_with("/api/http-client")
+}
+
+fn unwrap_expr<'b, 'a>(mut expr: &'b Expression<'a>) -> &'b Expression<'a> {
+    loop {
+        match expr {
+            Expression::ParenthesizedExpression(p) => expr = &p.expression,
+            Expression::TSAsExpression(a) => expr = &a.expression,
+            Expression::TSNonNullExpression(n) => expr = &n.expression,
+            Expression::TSSatisfiesExpression(s) => expr = &s.expression,
+            Expression::TSTypeAssertion(t) => expr = &t.expression,
+            Expression::TSInstantiationExpression(i) => expr = &i.expression,
+            _ => return expr,
+        }
     }
-    let (binding, success) = match name {
-        "recallGate" => {
-            static PATTERNS: OnceLock<Option<(Vec<WebTok>, Vec<WebTok>)>> = OnceLock::new();
-            PATTERNS.get_or_init(|| {
-                let b = extract_web_calls_with_offsets(
-                    r#"const state = capabilityState(capabilities, id); if (state.state === "available")"#,
-                    "guard.ts",
+}
+
+fn unwrap_expr_with_chain<'b, 'a>(mut expr: &'b Expression<'a>) -> (&'b Expression<'a>, bool) {
+    let mut in_chain = false;
+    loop {
+        match expr {
+            Expression::ParenthesizedExpression(p) => expr = &p.expression,
+            Expression::TSAsExpression(a) => expr = &a.expression,
+            Expression::TSNonNullExpression(n) => expr = &n.expression,
+            Expression::TSSatisfiesExpression(s) => expr = &s.expression,
+            Expression::TSTypeAssertion(t) => expr = &t.expression,
+            Expression::TSInstantiationExpression(i) => expr = &i.expression,
+            Expression::ChainExpression(c) => {
+                in_chain = true;
+                match &c.expression {
+                    ChainElement::CallExpression(_) => return (expr, true),
+                    ChainElement::TSNonNullExpression(n) => expr = &n.expression,
+                    ChainElement::StaticMemberExpression(_)
+                    | ChainElement::ComputedMemberExpression(_)
+                    | ChainElement::PrivateFieldExpression(_) => return (expr, true),
+                }
+            }
+            _ => return (expr, in_chain),
+        }
+    }
+}
+
+fn static_expr_key(expr: &Expression<'_>) -> Option<String> {
+    match unwrap_expr(expr) {
+        Expression::StringLiteral(s) => Some(s.value.to_string()),
+        Expression::TemplateLiteral(t) => static_template_str(t),
+        _ => None,
+    }
+}
+
+fn static_template_str(t: &TemplateLiteral<'_>) -> Option<String> {
+    if !t.expressions.is_empty() || t.quasis.len() != 1 {
+        return None;
+    }
+    t.quasis[0].value.cooked.map(|s| s.to_string())
+}
+
+fn is_num_expr(expr: &Expression<'_>) -> bool {
+    matches!(unwrap_expr(expr), Expression::NumericLiteral(_))
+}
+
+fn bool_expr(expr: &Expression<'_>) -> Option<bool> {
+    match unwrap_expr(expr) {
+        Expression::BooleanLiteral(b) => Some(b.value),
+        _ => None,
+    }
+}
+
+enum FnLike<'b, 'a> {
+    Function(&'b Function<'a>),
+    Arrow(&'b ArrowFunctionExpression<'a>),
+}
+
+impl<'b, 'a> FnLike<'b, 'a> {
+    fn params(&self) -> &'b FormalParameters<'a> {
+        match self {
+            Self::Function(f) => &f.params,
+            Self::Arrow(a) => &a.params,
+        }
+    }
+    fn body(&self) -> Option<&'b FunctionBody<'a>> {
+        match self {
+            Self::Function(f) => f.body.as_deref(),
+            Self::Arrow(a) => Some(&a.body),
+        }
+    }
+}
+
+fn is_hoc_wrapper(callee: &Expression<'_>) -> bool {
+    match unwrap_expr(callee) {
+        Expression::Identifier(id) => {
+            matches!(id.name.as_str(), "memo" | "forwardRef" | "useCallback")
+        }
+        Expression::StaticMemberExpression(m) => {
+            matches!(unwrap_expr(&m.object), Expression::Identifier(id) if id.name == "React")
+                && matches!(
+                    m.property.name.as_str(),
+                    "memo" | "forwardRef" | "useCallback"
                 )
-                .ok()?
-                .toks;
-                let s = extract_web_calls_with_offsets("return { ok: true, capability: id };", "guard.ts")
-                    .ok()?
-                    .toks;
-                Some((b, s))
-            })
         }
-        "useRecallGate" => {
-            static PATTERNS: OnceLock<Option<(Vec<WebTok>, Vec<WebTok>)>> = OnceLock::new();
-            PATTERNS.get_or_init(|| {
-                let b = extract_web_calls_with_offsets(
-                    "const gate = recallGate(snapshot.capabilities, id, connection);",
-                    "guard.ts",
-                )
-                .ok()?
-                .toks;
-                let s = extract_web_calls_with_offsets("return gate;", "guard.ts")
-                    .ok()?
-                    .toks;
-                Some((b, s))
-            })
-        }
-        _ => return false,
+        _ => false,
     }
-    .as_ref()
-    .map_or((None, None), |(b, s)| (Some(b.as_slice()), Some(s.as_slice())));
-    let (Some(binding), Some(success)) = (binding, success) else {
-        return false;
-    };
-    let starts = |tokens: &[WebTok], pattern: &[WebTok]| {
-        tokens.len() >= pattern.len()
-            && tokens
-                .iter()
-                .zip(pattern)
-                .all(|(a, b)| match (&a.kind, &b.kind) {
-                    (WebTokKind::Ident(x), WebTokKind::Ident(y))
-                    | (WebTokKind::Str(x), WebTokKind::Str(y)) => x == y,
-                    (WebTokKind::Punct(x), WebTokKind::Punct(y)) => x == y,
-                    _ => false,
-                })
-    };
-    let Some(start) = (0..body.len()).find(|&i| starts(&body[i..], binding)) else {
-        return false;
-    };
-    if body[..start]
-        .iter()
-        .any(|tok| matches!(tok.ident(), Some("id" | "capabilityState" | "recallGate")))
-    {
-        return false;
+}
+
+fn unwrap_hoc_fn<'b, 'a>(mut expr: &'b Expression<'a>) -> Option<FnLike<'b, 'a>> {
+    loop {
+        match unwrap_expr(expr) {
+            Expression::ArrowFunctionExpression(a) => return Some(FnLike::Arrow(a)),
+            Expression::FunctionExpression(f) => return Some(FnLike::Function(f)),
+            Expression::CallExpression(call) if is_hoc_wrapper(&call.callee) => {
+                let first = call.arguments.first()?.as_expression()?;
+                expr = first;
+            }
+            _ => return None,
+        }
     }
-    let after = start + binding.len();
-    let mut guarded = false;
-    for (i, tok) in body.iter().enumerate() {
-        if name == "useRecallGate"
-            && i >= after
-            && tok.is_ident("gate")
-            && !body[i - 1].is_ident("return")
-            && !body[i - 1].is_punct(b'!')
-            && !body[i - 1].is_punct(b'&')
-        {
-            return false;
+}
+
+struct TopFn<'b, 'a> {
+    name: String,
+    span: Span,
+    fn_like: FnLike<'b, 'a>,
+    is_default: bool,
+}
+
+fn extract_top_fns<'b, 'a>(stmts: &'b [Statement<'a>]) -> Vec<TopFn<'b, 'a>> {
+    let mut out = Vec::new();
+    for stmt in stmts {
+        match stmt {
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    out.push(TopFn {
+                        name: id.name.to_string(),
+                        span: f.span,
+                        fn_like: FnLike::Function(f),
+                        is_default: false,
+                    });
+                }
+            }
+            Statement::VariableDeclaration(v) => {
+                for decl in &v.declarations {
+                    if let (BindingPattern::BindingIdentifier(id), Some(init)) =
+                        (&decl.id, &decl.init)
+                        && let Some(fn_like) = unwrap_hoc_fn(init)
+                    {
+                        out.push(TopFn {
+                            name: id.name.to_string(),
+                            span: init.span(),
+                            fn_like,
+                            is_default: false,
+                        });
+                    }
+                }
+            }
+            Statement::ExportNamedDeclaration(e) => {
+                let Some(decl) = &e.declaration else {
+                    continue;
+                };
+                match decl {
+                    Declaration::FunctionDeclaration(f) => {
+                        if let Some(id) = &f.id {
+                            out.push(TopFn {
+                                name: id.name.to_string(),
+                                span: f.span,
+                                fn_like: FnLike::Function(f),
+                                is_default: false,
+                            });
+                        }
+                    }
+                    Declaration::VariableDeclaration(v) => {
+                        for d in &v.declarations {
+                            if let (BindingPattern::BindingIdentifier(id), Some(init)) =
+                                (&d.id, &d.init)
+                                && let Some(fn_like) = unwrap_hoc_fn(init)
+                            {
+                                out.push(TopFn {
+                                    name: id.name.to_string(),
+                                    span: init.span(),
+                                    fn_like,
+                                    is_default: false,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    let name =
+                        f.id.as_ref()
+                            .map_or_else(|| "default".into(), |id| id.name.to_string());
+                    out.push(TopFn {
+                        name,
+                        span: f.span,
+                        fn_like: FnLike::Function(f),
+                        is_default: true,
+                    });
+                }
+                decl => {
+                    if let Some(expr) = decl.as_expression()
+                        && let Some(fn_like) = unwrap_hoc_fn(expr)
+                    {
+                        out.push(TopFn {
+                            name: "default".into(),
+                            span: expr.span(),
+                            fn_like,
+                            is_default: true,
+                        });
+                    }
+                }
+            },
+            _ => {}
         }
-        if !tok.is_ident("return") {
-            continue;
-        }
-        if tok_punct(body, i + 1, b'{')
-            && tok_ident(body, i + 2) == Some("ok")
-            && tok_punct(body, i + 3, b':')
-            && tok_ident(body, i + 4) == Some("false")
-            && tok_punct(body, i + 5, b',')
-            && tok_ident(body, i + 6) == Some("reason")
-            && tok_punct(body, i + 7, b':')
-            && matching_delim(body, i + 1, b'{', b'}').is_some_and(|end| {
-                let reason = &body[i + 8..end];
-                (str_lit(reason).is_some()
-                    || (reason.len() == 3
-                        && tok_ident(reason, 0) == Some("state")
-                        && tok_punct(reason, 1, b'.')
-                        && tok_ident(reason, 2) == Some("reason")))
-                    && tok_punct(body, end + 1, b';')
-            })
-        {
-            continue;
-        }
-        if guarded
-            || i < after
-            || (name == "recallGate" && i != after)
-            || !starts(&body[i..], success)
-        {
-            return false;
-        }
-        guarded = true;
     }
-    guarded
+    out
+}
+
+fn export_name(name: &ModuleExportName<'_>) -> String {
+    match name {
+        ModuleExportName::IdentifierName(id) => id.name.to_string(),
+        ModuleExportName::IdentifierReference(id) => id.name.to_string(),
+        ModuleExportName::StringLiteral(s) => s.value.to_string(),
+    }
 }
 
 fn collect_file_exports(
-    toks: &[WebTok],
+    src: &str,
     rel_path: &str,
     all_paths: &BTreeSet<String>,
     exports: &mut ExportGraph,
-) {
-    let mut i = 0usize;
-    while i < toks.len() {
-        if let Some((name, start, end, next_i, is_default)) = parse_top_web_fn(toks, i) {
-            if rel_path.ends_with("/lib/recall.ts")
-                && checks_recall_gate(&name, &toks[i..start], &toks[start..end])
-            {
-                exports
-                    .recall_checks
-                    .insert((rel_path.into(), name.clone()));
-            }
-            exports.defined.insert((rel_path.into(), name.clone()));
-            if is_default {
-                exports.default_exports.insert(rel_path.into(), name);
-            }
-            i = next_i;
-            continue;
+) -> Result<(), String> {
+    let allocator = Allocator::default();
+    let ty = SourceType::from_path(rel_path).map_err(|e| format!("{rel_path}: {e}"))?;
+    let parsed = Parser::new(&allocator, src, ty).parse();
+    if let Some(error) = parsed.errors.first() {
+        return Err(format!("{rel_path}: {error}"));
+    }
+    for tf in extract_top_fns(&parsed.program.body) {
+        if rel_path.ends_with("/lib/recall.ts") && checks_recall_gate_ast(&tf.name, &tf.fn_like) {
+            exports
+                .recall_checks
+                .insert((rel_path.into(), tf.name.clone()));
         }
-        if tok_ident(toks, i) == Some("export") {
-            if tok_ident(toks, i + 1) == Some("default")
-                && let Some(id) = tok_ident(toks, i + 2)
-                && !matches!(id, "function" | "async" | "class")
-            {
-                exports.default_exports.insert(rel_path.into(), id.into());
-                i += 3;
-                continue;
+        exports.defined.insert((rel_path.into(), tf.name.clone()));
+        if tf.is_default {
+            exports.default_exports.insert(rel_path.into(), tf.name);
+        }
+    }
+    for stmt in &parsed.program.body {
+        match stmt {
+            Statement::ExportDefaultDeclaration(e) => {
+                if let Some(Expression::Identifier(id)) =
+                    e.declaration.as_expression().map(unwrap_expr)
+                {
+                    exports
+                        .default_exports
+                        .insert(rel_path.into(), id.name.to_string());
+                }
             }
-            if tok_punct(toks, i + 1, b'*')
-                && tok_ident(toks, i + 2) == Some("from")
-                && let Some(WebTokKind::Str(spec)) = toks.get(i + 3).map(|t| &t.kind)
-            {
-                if let Some(target) = resolve_ts_import(rel_path, spec, all_paths) {
+            Statement::ExportAllDeclaration(e) => {
+                if e.export_kind.is_type() {
+                    continue;
+                }
+                if let Some(target) =
+                    resolve_ts_import(rel_path, e.source.value.as_str(), all_paths)
+                {
                     exports
                         .star_reexports
                         .entry(rel_path.into())
                         .or_default()
                         .push(target);
                 }
-                i += 4;
-                continue;
             }
-            if tok_punct(toks, i + 1, b'{')
-                && let Some(cb) = matching_delim(toks, i + 1, b'{', b'}')
-                && tok_ident(toks, cb + 1) == Some("from")
-                && let Some(WebTokKind::Str(spec)) = toks.get(cb + 2).map(|t| &t.kind)
-            {
-                if let Some(target) = resolve_ts_import(rel_path, spec, all_paths) {
-                    for item in split_top_level(&toks[i + 2..cb], b',', false) {
-                        let item = if tok_ident(item, 0) == Some("type") {
-                            &item[1..]
-                        } else {
-                            item
-                        };
-                        if let Some(orig) = tok_ident(item, 0) {
-                            let exported = if tok_ident(item, 1) == Some("as") {
-                                tok_ident(item, 2).unwrap_or(orig)
-                            } else {
-                                orig
-                            };
-                            exports.reexports.insert(
-                                (rel_path.into(), exported.into()),
-                                (target.clone(), orig.into()),
-                            );
-                        }
-                    }
+            Statement::ExportNamedDeclaration(e) => {
+                if e.export_kind.is_type() {
+                    continue;
                 }
-                i = cb + 3;
-                continue;
+                let Some(source) = &e.source else {
+                    continue;
+                };
+                let Some(target) = resolve_ts_import(rel_path, source.value.as_str(), all_paths)
+                else {
+                    continue;
+                };
+                for spec in &e.specifiers {
+                    if spec.export_kind.is_type() {
+                        continue;
+                    }
+                    let orig = export_name(&spec.local);
+                    let exported = export_name(&spec.exported);
+                    exports
+                        .reexports
+                        .insert((rel_path.into(), exported), (target.clone(), orig));
+                }
             }
+            _ => {}
         }
-        i += 1;
+    }
+    Ok(())
+}
+
+fn checks_recall_gate_ast(name: &str, fn_like: &FnLike<'_, '_>) -> bool {
+    let expected: &[&str] = match name {
+        "recallGate" => &["capabilities", "id", "connection"],
+        "useRecallGate" => &["id"],
+        _ => return false,
+    };
+    let params = fn_like.params();
+    if params.rest.is_some() || params.items.len() != expected.len() {
+        return false;
+    }
+    for (p, &want) in params.items.iter().zip(expected) {
+        if !matches!(&p.pattern, BindingPattern::BindingIdentifier(b) if b.name == want) {
+            return false;
+        }
+    }
+    let Some(body) = fn_like.body() else {
+        return false;
+    };
+    match name {
+        "recallGate" => check_recall_gate_body(&body.statements),
+        "useRecallGate" => check_use_recall_gate_body(&body.statements),
+        _ => false,
     }
 }
 
+fn is_fail_gate_return(stmt: &Statement<'_>) -> bool {
+    let Statement::ReturnStatement(ret) = stmt else {
+        return false;
+    };
+    let Some(Expression::ObjectExpression(obj)) = ret.argument.as_ref().map(unwrap_expr) else {
+        return false;
+    };
+    if obj.properties.len() != 2 {
+        return false;
+    }
+    let (
+        Some(ObjectPropertyKind::ObjectProperty(p0)),
+        Some(ObjectPropertyKind::ObjectProperty(p1)),
+    ) = (obj.properties.first(), obj.properties.get(1))
+    else {
+        return false;
+    };
+    let ok_false = p0.key.static_name().as_deref() == Some("ok")
+        && matches!(unwrap_expr(&p0.value), Expression::BooleanLiteral(b) if !b.value);
+    let reason_ok = p1.key.static_name().as_deref() == Some("reason")
+        && (matches!(unwrap_expr(&p1.value), Expression::StringLiteral(_))
+            || matches!(
+                unwrap_expr(&p1.value),
+                Expression::StaticMemberExpression(m)
+                    if matches!(unwrap_expr(&m.object), Expression::Identifier(id) if id.name == "state")
+                        && m.property.name == "reason"
+            ));
+    ok_false && reason_ok
+}
+
+fn is_ident_named(expr: &Expression<'_>, name: &str) -> bool {
+    matches!(unwrap_expr(expr), Expression::Identifier(id) if id.name == name)
+}
+
+fn check_recall_gate_body(stmts: &[Statement<'_>]) -> bool {
+    let mut start = None;
+    for (idx, stmt) in stmts.iter().enumerate() {
+        if let Statement::VariableDeclaration(v) = stmt
+            && v.kind == VariableDeclarationKind::Const
+            && v.declarations.len() == 1
+            && let d = &v.declarations[0]
+            && matches!(&d.id, BindingPattern::BindingIdentifier(b) if b.name == "state")
+            && let Some(Expression::CallExpression(call)) = d.init.as_ref().map(unwrap_expr)
+            && is_ident_named(&call.callee, "capabilityState")
+            && call.arguments.len() == 2
+            && call.arguments[0]
+                .as_expression()
+                .is_some_and(|e| is_ident_named(e, "capabilities"))
+            && call.arguments[1]
+                .as_expression()
+                .is_some_and(|e| is_ident_named(e, "id"))
+        {
+            start = Some(idx);
+            break;
+        }
+        if !is_fail_gate_return(stmt) {
+            if let Statement::IfStatement(ifs) = stmt
+                && ifs.alternate.is_none()
+                && !stmt_mentions_recall_idents(&ifs.test)
+                && is_fail_gate_stmt(&ifs.consequent)
+            {
+                continue;
+            }
+            return false;
+        }
+    }
+    let Some(idx) = start else {
+        return false;
+    };
+    let Some(Statement::IfStatement(ifs)) = stmts.get(idx + 1) else {
+        return false;
+    };
+    let cond_ok = matches!(
+        unwrap_expr(&ifs.test),
+        Expression::BinaryExpression(b)
+            if b.operator == BinaryOperator::StrictEquality
+                && matches!(unwrap_expr(&b.left), Expression::StaticMemberExpression(m)
+                    if is_ident_named(&m.object, "state") && m.property.name == "state")
+                && matches!(unwrap_expr(&b.right), Expression::StringLiteral(s) if s.value == "available")
+    );
+    if !cond_ok || ifs.alternate.is_some() {
+        return false;
+    }
+    let ret_ok = match &ifs.consequent {
+        Statement::ReturnStatement(_) => is_ok_gate_return(&ifs.consequent),
+        Statement::BlockStatement(b) => b.body.len() == 1 && is_ok_gate_return(&b.body[0]),
+        _ => false,
+    };
+    if !ret_ok {
+        return false;
+    }
+    stmts[idx + 2..].iter().all(is_fail_gate_return)
+}
+
+fn is_fail_gate_stmt(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::ReturnStatement(_) => is_fail_gate_return(stmt),
+        Statement::BlockStatement(b) => b.body.len() == 1 && is_fail_gate_return(&b.body[0]),
+        _ => false,
+    }
+}
+
+fn is_ok_gate_return(stmt: &Statement<'_>) -> bool {
+    let Statement::ReturnStatement(ret) = stmt else {
+        return false;
+    };
+    let Some(Expression::ObjectExpression(obj)) = ret.argument.as_ref().map(unwrap_expr) else {
+        return false;
+    };
+    if obj.properties.len() != 2 {
+        return false;
+    }
+    let (
+        Some(ObjectPropertyKind::ObjectProperty(p0)),
+        Some(ObjectPropertyKind::ObjectProperty(p1)),
+    ) = (obj.properties.first(), obj.properties.get(1))
+    else {
+        return false;
+    };
+    p0.key.static_name().as_deref() == Some("ok")
+        && matches!(unwrap_expr(&p0.value), Expression::BooleanLiteral(b) if b.value)
+        && p1.key.static_name().as_deref() == Some("capability")
+        && is_ident_named(&p1.value, "id")
+}
+
+fn stmt_mentions_recall_idents(expr: &Expression<'_>) -> bool {
+    match unwrap_expr(expr) {
+        Expression::Identifier(id) => {
+            matches!(id.name.as_str(), "id" | "capabilityState" | "recallGate")
+        }
+        Expression::StaticMemberExpression(m) => stmt_mentions_recall_idents(&m.object),
+        Expression::ComputedMemberExpression(m) => {
+            stmt_mentions_recall_idents(&m.object) || stmt_mentions_recall_idents(&m.expression)
+        }
+        Expression::UnaryExpression(u) => stmt_mentions_recall_idents(&u.argument),
+        Expression::BinaryExpression(b) => {
+            stmt_mentions_recall_idents(&b.left) || stmt_mentions_recall_idents(&b.right)
+        }
+        Expression::LogicalExpression(l) => {
+            stmt_mentions_recall_idents(&l.left) || stmt_mentions_recall_idents(&l.right)
+        }
+        Expression::CallExpression(c) => {
+            stmt_mentions_recall_idents(&c.callee)
+                || c.arguments
+                    .iter()
+                    .any(|a| a.as_expression().is_some_and(stmt_mentions_recall_idents))
+        }
+        _ => false,
+    }
+}
+
+fn check_use_recall_gate_body(stmts: &[Statement<'_>]) -> bool {
+    let mut start = None;
+    for (idx, stmt) in stmts.iter().enumerate() {
+        if let Statement::VariableDeclaration(v) = stmt
+            && v.kind == VariableDeclarationKind::Const
+            && v.declarations.len() == 1
+            && let d = &v.declarations[0]
+            && matches!(&d.id, BindingPattern::BindingIdentifier(b) if b.name == "gate")
+            && let Some(Expression::CallExpression(call)) = d.init.as_ref().map(unwrap_expr)
+            && is_ident_named(&call.callee, "recallGate")
+            && call.arguments.len() == 3
+            && call.arguments[0].as_expression().is_some_and(|e| {
+                matches!(
+                    unwrap_expr(e),
+                    Expression::StaticMemberExpression(m)
+                        if is_ident_named(&m.object, "snapshot") && m.property.name == "capabilities"
+                )
+            })
+            && call.arguments[1]
+                .as_expression()
+                .is_some_and(|e| is_ident_named(e, "id"))
+            && call.arguments[2]
+                .as_expression()
+                .is_some_and(|e| is_ident_named(e, "connection"))
+        {
+            start = Some(idx);
+            break;
+        }
+        if let Statement::VariableDeclaration(v) = stmt {
+            for d in &v.declarations {
+                if matches!(&d.id, BindingPattern::BindingIdentifier(b) if matches!(b.name.as_str(), "id" | "capabilityState" | "recallGate"))
+                {
+                    return false;
+                }
+                if d.init.as_ref().is_some_and(stmt_mentions_recall_idents) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        return false;
+    }
+    let Some(idx) = start else {
+        return false;
+    };
+    let mut saw_return = false;
+    for stmt in &stmts[idx + 1..] {
+        match stmt {
+            Statement::IfStatement(ifs)
+                if ifs.alternate.is_none() && is_fail_gate_stmt(&ifs.consequent) => {}
+            Statement::ReturnStatement(ret)
+                if !saw_return
+                    && ret
+                        .argument
+                        .as_ref()
+                        .is_some_and(|e| is_ident_named(e, "gate")) =>
+            {
+                saw_return = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_return
+}
+
 fn client_methods(
+    files: &BTreeMap<String, String>,
     parsed: &mut BTreeMap<String, ParsedWebFile>,
     client_file: String,
     all_paths: &BTreeSet<String>,
     exports: &ExportGraph,
     web_fns: &mut BTreeMap<FnKey, Vec<Site>>,
-) {
+) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     let mut pending: Vec<(String, String, Option<String>)> =
         vec![(client_file, "createHttpClient".into(), None)];
@@ -360,91 +725,133 @@ fn client_methods(
         if !seen.insert((file.clone(), factory.clone(), group.clone())) {
             continue;
         }
+        let Some(src) = files.get(&file) else {
+            continue;
+        };
         let Some(pf) = parsed.get_mut(&file) else {
             continue;
         };
-        let (imports, _) = parse_ts_imports(&pf.toks, &file, all_paths, exports);
-        for field in returned_fields(&pf.toks, &factory) {
-            if let Some(group) = &group
-                && is_method_field(field)
-            {
-                take_method_calls(&mut pf.calls, field, group, web_fns);
+        let allocator = Allocator::default();
+        let ty = SourceType::from_path(&file).map_err(|e| format!("{file}: {e}"))?;
+        let ast = Parser::new(&allocator, src, ty).parse();
+        if let Some(error) = ast.errors.first() {
+            return Err(format!("{file}: {error}"));
+        }
+        let imports = collect_imports_by_name(&ast.program.body, &file, all_paths, exports);
+        for tf in extract_top_fns(&ast.program.body) {
+            if tf.name != factory {
                 continue;
             }
-            let (Some(name), true) = (tok_ident(field, 0), tok_punct(field, 1, b':')) else {
+            let Some(body) = tf.fn_like.body() else {
                 continue;
             };
-            if tok_punct(field, 2, b'{') {
-                let Some(last) = matching_delim(field, 2, b'{', b'}') else {
+            let mut const_objects: BTreeMap<String, Option<&ObjectExpression<'_>>> =
+                BTreeMap::new();
+            for stmt in &body.statements {
+                if let Statement::VariableDeclaration(v) = stmt {
+                    for d in &v.declarations {
+                        if let BindingPattern::BindingIdentifier(id) = &d.id {
+                            let obj = (v.kind == VariableDeclarationKind::Const)
+                                .then(|| d.init.as_ref().map(unwrap_expr))
+                                .flatten()
+                                .and_then(|e| match e {
+                                    Expression::ObjectExpression(o) => Some(o.as_ref()),
+                                    _ => None,
+                                });
+                            const_objects
+                                .entry(id.name.to_string())
+                                .and_modify(|slot| *slot = None)
+                                .or_insert(obj);
+                        }
+                    }
+                    continue;
+                }
+                let Statement::ReturnStatement(ret) = stmt else {
                     continue;
                 };
-                for method in split_top_level(&field[3..last], b',', false) {
-                    if is_method_field(method) {
-                        take_method_calls(&mut pf.calls, method, name, web_fns);
+                let Some(arg) = ret.argument.as_ref().map(unwrap_expr) else {
+                    continue;
+                };
+                let obj = match arg {
+                    Expression::ObjectExpression(o) => Some(o.as_ref()),
+                    Expression::Identifier(id) => {
+                        const_objects.get(id.name.as_str()).copied().flatten()
+                    }
+                    _ => None,
+                };
+                let Some(obj) = obj else {
+                    continue;
+                };
+                for prop in &obj.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                        continue;
+                    };
+                    let Some(name) = p.key.static_name() else {
+                        continue;
+                    };
+                    let val = unwrap_expr(&p.value);
+                    if matches!(
+                        val,
+                        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+                    ) {
+                        let target_group = group.as_deref().unwrap_or("$client");
+                        take_method_calls(
+                            &mut pf.calls,
+                            p.span,
+                            name.as_ref(),
+                            target_group,
+                            web_fns,
+                        );
+                    } else if let Expression::ObjectExpression(sub) = val {
+                        for sp in &sub.properties {
+                            let ObjectPropertyKind::ObjectProperty(mp) = sp else {
+                                continue;
+                            };
+                            let Some(method_name) = mp.key.static_name() else {
+                                continue;
+                            };
+                            let mv = unwrap_expr(&mp.value);
+                            if matches!(
+                                mv,
+                                Expression::ArrowFunctionExpression(_)
+                                    | Expression::FunctionExpression(_)
+                            ) {
+                                take_method_calls(
+                                    &mut pf.calls,
+                                    mp.span,
+                                    method_name.as_ref(),
+                                    name.as_ref(),
+                                    web_fns,
+                                );
+                            }
+                        }
+                    } else if let Expression::CallExpression(call) = val
+                        && let Expression::Identifier(callee) = unwrap_expr(&call.callee)
+                    {
+                        let (next_file, next_factory) = imports
+                            .get(callee.name.as_str())
+                            .cloned()
+                            .unwrap_or_else(|| (file.clone(), callee.name.to_string()));
+                        pending.push((next_file, next_factory, Some(name.to_string())));
                     }
                 }
-            } else if let Some(callee) = tok_ident(field, 2)
-                && let Some(open) = call_open_after_callee(field, 2)
-                && matching_delim(field, open, b'(', b')') == Some(field.len() - 1)
-            {
-                let (file, factory) = imports
-                    .get(callee)
-                    .cloned()
-                    .unwrap_or_else(|| (file.clone(), callee.into()));
-                pending.push((file, factory, Some(name.to_string())));
             }
         }
     }
-}
-
-fn returned_fields<'a>(toks: &'a [WebTok], factory: &str) -> Vec<&'a [WebTok]> {
-    let mut fields = vec![];
-    let mut i = 0;
-    while i < toks.len() {
-        let Some((name, start, end, next, _)) = parse_top_web_fn(toks, i) else {
-            i += 1;
-            continue;
-        };
-        i = next;
-        if name != factory {
-            continue;
-        }
-        for stmt in split_top_level(&toks[start..end], b';', false) {
-            if tok_ident(stmt, 0) == Some("return")
-                && let Some(close) = matching_delim(stmt, 1, b'{', b'}')
-            {
-                fields.extend(split_top_level(&stmt[2..close], b',', false));
-            }
-        }
-    }
-    fields
-}
-
-fn is_method_field(field: &[WebTok]) -> bool {
-    if tok_punct(field, 1, b':') {
-        return parse_arrow_fn_span(field, 2, field.len()).is_some();
-    }
-    let name = usize::from(tok_ident(field, 0) == Some("async"));
-    tok_ident(field, name).is_some()
-        && tok_punct(field, name + 1, b'(')
-        && find_fn_body_brace(field, name + 1)
-            .and_then(|open| matching_delim(field, open, b'{', b'}'))
-            == Some(field.len() - 1)
+    Ok(())
 }
 
 fn take_method_calls(
     calls: &mut Vec<(ClientHttpCall, usize)>,
-    field: &[WebTok],
+    span: Span,
+    method: &str,
     group: &str,
     web_fns: &mut BTreeMap<FnKey, Vec<Site>>,
 ) {
-    let shorthand_async = !tok_punct(field, 1, b':') && tok_ident(field, 0) == Some("async");
-    let Some(method) = tok_ident(field, usize::from(shorthand_async)) else {
-        return;
-    };
-    let range = field[0].offset..=field[field.len() - 1].offset;
+    let start = span.start as usize;
+    let end = span.end as usize;
     calls.retain(|(c, off)| {
-        if !range.contains(off) {
+        if *off < start || *off >= end {
             return true;
         }
         add_sites(
@@ -461,250 +868,114 @@ fn take_method_calls(
     });
 }
 
-fn analyze_web_file(
-    pf: &ParsedWebFile,
-    src: &str,
+fn collect_imports_by_name(
+    stmts: &[Statement<'_>],
     rel_path: &str,
     all_paths: &BTreeSet<String>,
     exports: &ExportGraph,
-    web_fns: &mut BTreeMap<FnKey, Vec<Site>>,
-) -> Result<(), String> {
-    let is_jsx_file = rel_path.ends_with(".tsx") || rel_path.ends_with(".jsx");
-    let (imports, ns_imports) = parse_ts_imports(&pf.toks, rel_path, all_paths, exports);
-    let keyed_calls = pf
-        .calls
-        .iter()
-        .cloned()
-        .map(|(c, off)| {
-            let line = c.line;
-            (c, (line, off))
-        })
-        .collect();
-    let mut tr = Tracker::new(keyed_calls, false);
-    let mut functions = Vec::new();
-    let mut module = BTreeSet::new();
-    let mut i = 0usize;
-    while i < pf.toks.len() {
-        if let Some((name, start, end, next, _)) = parse_top_web_fn(&pf.toks, i) {
-            functions.push((name, start, end));
-            i = next;
-        } else {
-            module.insert(pf.toks[i].offset);
-            i += 1;
-        }
-    }
-    let unresolved = super::web_client_bindings::module_client_sites(
-        src,
-        rel_path,
-        &module,
-        &exports.http_groups,
-        &pf.lex,
-    )?;
-    if !unresolved.is_empty() {
-        add_sites(web_fns, rel_path, "<module>".into(), unresolved);
-    }
-    for (fn_name, b_start, b_close) in functions {
-        let body = &pf.toks[b_start..b_close];
-        let is_component = is_jsx_file && body_has_jsx(body);
-        tr.sites.clear();
-        tr.active.clear();
-        tr.in_handler = false;
-        let mut ctx = WebCtx {
-            tr: &mut tr,
-            fns: web_fns,
-            file: rel_path.into(),
-            owner: fn_name.clone(),
-            lex: &pf.lex,
-            imports: &imports,
-            ns_imports: &ns_imports,
-            exports,
-            scopes: vec![BTreeMap::new()],
-            local_handlers: BTreeSet::new(),
-            is_component,
-            is_jsx_file,
-            in_query: false,
-        };
-        ctx.scan_block_or_expr(body, true);
-        let sites = std::mem::take(&mut ctx.tr.sites);
-        add_sites(ctx.fns, rel_path, fn_name, sites);
-    }
-    let mod_sites = tr.finish();
-    if !mod_sites.is_empty() {
-        add_sites(web_fns, rel_path, "<module>".into(), mod_sites);
-    }
-    Ok(())
-}
-
-fn body_has_jsx(toks: &[WebTok]) -> bool {
-    (0..toks.len()).any(|idx| is_jsx_start(toks, idx))
-}
-
-fn is_jsx_start(toks: &[WebTok], idx: usize) -> bool {
-    if !tok_punct(toks, idx, b'<') {
-        return false;
-    }
-    if idx > 0 {
-        let prev = &toks[idx - 1];
-        match &prev.kind {
-            WebTokKind::Ident(s)
-                if !matches!(
-                    s.as_str(),
-                    "return"
-                        | "yield"
-                        | "await"
-                        | "typeof"
-                        | "case"
-                        | "default"
-                        | "else"
-                        | "do"
-                        | "in"
-                        | "of"
-                ) =>
-            {
-                return false;
-            }
-            WebTokKind::Num | WebTokKind::Str(_) | WebTokKind::Template(_) | WebTokKind::Regex => {
-                return false;
-            }
-            WebTokKind::Punct(b')' | b']') => return false,
-            _ => {}
-        }
-    }
-    if tok_punct(toks, idx + 1, b'>') {
-        return true;
-    }
-    let Some(tag) = tok_ident(toks, idx + 1) else {
-        return false;
-    };
-    if !is_jsx_tag(tag) {
-        return false;
-    }
-    let mut k = idx + 2;
-    while is_member_dot(toks, k) && tok_ident(toks, k + 1).is_some() {
-        k += 2;
-    }
-    match toks.get(k).map(|t| &t.kind) {
-        Some(WebTokKind::Punct(b'>')) => true,
-        Some(WebTokKind::Punct(b'/')) => tok_punct(toks, k + 1, b'>'),
-        Some(WebTokKind::Ident(_)) => true,
-        Some(WebTokKind::Punct(b'{')) => tok_punct(toks, k + 1, b'.'),
-        _ => false,
-    }
-}
-
-fn is_jsx_tag(tag: &str) -> bool {
-    tag.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-        || matches!(
-            tag,
-            "a" | "article"
-                | "aside"
-                | "button"
-                | "details"
-                | "dialog"
-                | "div"
-                | "fieldset"
-                | "footer"
-                | "form"
-                | "h1"
-                | "h2"
-                | "h3"
-                | "h4"
-                | "header"
-                | "input"
-                | "label"
-                | "li"
-                | "main"
-                | "menu"
-                | "nav"
-                | "ol"
-                | "option"
-                | "p"
-                | "section"
-                | "select"
-                | "span"
-                | "summary"
-                | "table"
-                | "tbody"
-                | "td"
-                | "textarea"
-                | "tr"
-                | "ul"
-        )
-}
-
-fn parse_ts_imports(
-    toks: &[WebTok],
-    rel_path: &str,
-    all_paths: &BTreeSet<String>,
-    exports: &ExportGraph,
-) -> (BTreeMap<String, FnKey>, BTreeMap<String, String>) {
-    let (mut map, mut ns_map, mut i) = (BTreeMap::new(), BTreeMap::new(), 0usize);
-    while i < toks.len() {
-        if tok_ident(toks, i) != Some("import") || is_prop_access(toks, i) {
-            i += 1;
-            continue;
-        }
-        let mut end = i + 1;
-        while end < toks.len() {
-            if tok_punct(toks, end, b';') {
-                break;
-            }
-            if tok_ident(toks, end) == Some("from")
-                && matches!(toks.get(end + 1).map(|t| &t.kind), Some(WebTokKind::Str(_)))
-            {
-                end += 2;
-                break;
-            }
-            end += 1;
-        }
-        let s = &toks[i..end.min(toks.len())];
-        i = (end + usize::from(tok_punct(toks, end, b';'))).min(toks.len());
-        if tok_ident(s, 1) == Some("type") {
-            continue;
-        }
-        let Some(fp) = s.iter().position(|t| t.is_ident("from")) else {
+) -> BTreeMap<String, FnKey> {
+    let mut map = BTreeMap::new();
+    for stmt in stmts {
+        let Statement::ImportDeclaration(import) = stmt else {
             continue;
         };
-        let Some(WebTokKind::Str(spec)) = s.get(fp + 1).map(|t| &t.kind) else {
+        if import.import_kind.is_type() {
             continue;
-        };
+        }
+        let spec = import.source.value.as_str();
         let Some(res) = resolve_ts_import(rel_path, spec, all_paths)
-            .or_else(|| (spec == "@tanstack/react-query").then(|| spec.clone()))
+            .or_else(|| (spec == "@tanstack/react-query").then(|| spec.to_string()))
         else {
             continue;
         };
-        let clause = &s[1..fp];
-        if tok_punct(clause, 0, b'*')
-            && tok_ident(clause, 1) == Some("as")
-            && let Some(ns) = tok_ident(clause, 2)
-        {
-            ns_map.insert(ns.into(), res);
+        let Some(specifiers) = &import.specifiers else {
             continue;
-        }
-        if let Some(def_local) = tok_ident(clause, 0) {
-            let resolved = exports.resolve(&res, "default");
-            map.insert(def_local.into(), resolved);
-        }
-        if let Some(ob) = clause.iter().position(|t| t.is_punct(b'{'))
-            && let Some(cb) = matching_delim(clause, ob, b'{', b'}')
-        {
-            for item in split_top_level(&clause[ob + 1..cb], b',', false) {
-                if tok_ident(item, 0) == Some("type") {
-                    continue;
+        };
+        for s in specifiers {
+            match s {
+                ImportDeclarationSpecifier::ImportSpecifier(sp) if !sp.import_kind.is_type() => {
+                    let orig = export_name(&sp.imported);
+                    let resolved = exports.resolve(&res, &orig);
+                    map.insert(sp.local.name.to_string(), resolved);
                 }
-                if let Some(orig) = tok_ident(item, 0) {
-                    let loc = if tok_ident(item, 1) == Some("as") {
-                        tok_ident(item, 2).unwrap_or(orig)
-                    } else {
-                        orig
-                    };
-                    let resolved = exports.resolve(&res, orig);
-                    map.insert(loc.into(), resolved);
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(sp) => {
+                    let resolved = exports.resolve(&res, "default");
+                    map.insert(sp.local.name.to_string(), resolved);
                 }
+                _ => {}
             }
         }
     }
-    (map, ns_map)
+    map
+}
+
+struct FileImports {
+    imports: HashMap<SymbolId, FnKey>,
+    raw_imports: HashMap<SymbolId, (String, String)>,
+    ns_imports: HashMap<SymbolId, String>,
+    raw_ns_imports: HashMap<SymbolId, String>,
+}
+
+fn collect_imports_by_symbol(
+    stmts: &[Statement<'_>],
+    rel_path: &str,
+    all_paths: &BTreeSet<String>,
+    exports: &ExportGraph,
+) -> FileImports {
+    let mut imports = HashMap::new();
+    let mut raw_imports = HashMap::new();
+    let mut ns_imports = HashMap::new();
+    let mut raw_ns_imports = HashMap::new();
+    for stmt in stmts {
+        let Statement::ImportDeclaration(import) = stmt else {
+            continue;
+        };
+        if import.import_kind.is_type() {
+            continue;
+        }
+        let spec = import.source.value.as_str();
+        let resolved_file = resolve_ts_import(rel_path, spec, all_paths)
+            .or_else(|| (spec == "@tanstack/react-query").then(|| spec.to_string()));
+        let Some(specifiers) = &import.specifiers else {
+            continue;
+        };
+        for s in specifiers {
+            match s {
+                ImportDeclarationSpecifier::ImportSpecifier(sp) if !sp.import_kind.is_type() => {
+                    if let Some(sym) = sp.local.symbol_id.get() {
+                        let orig = export_name(&sp.imported);
+                        raw_imports.insert(sym, (spec.to_string(), orig.clone()));
+                        if let Some(res) = &resolved_file {
+                            imports.insert(sym, exports.resolve(res, &orig));
+                        }
+                    }
+                }
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(sp) => {
+                    if let Some(sym) = sp.local.symbol_id.get() {
+                        raw_imports.insert(sym, (spec.to_string(), "default".to_string()));
+                        if let Some(res) = &resolved_file {
+                            imports.insert(sym, exports.resolve(res, "default"));
+                        }
+                    }
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(sp) => {
+                    if let Some(sym) = sp.local.symbol_id.get() {
+                        raw_ns_imports.insert(sym, spec.to_string());
+                        if let Some(res) = &resolved_file {
+                            ns_imports.insert(sym, res.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    FileImports {
+        imports,
+        raw_imports,
+        ns_imports,
+        raw_ns_imports,
+    }
 }
 
 fn resolve_ts_import(from_file: &str, spec: &str, all_paths: &BTreeSet<String>) -> Option<String> {
@@ -750,137 +1021,175 @@ fn resolve_ts_import(from_file: &str, spec: &str, all_paths: &BTreeSet<String>) 
     .find(|c| all_paths.contains(c))
 }
 
-fn parse_arrow_fn_span(toks: &[WebTok], start: usize, end: usize) -> Option<(usize, usize, bool)> {
-    let mut k = start;
-    if k < end && tok_ident(toks, k) == Some("async") {
-        k += 1;
+fn analyze_web_file(
+    pf: &ParsedWebFile,
+    src: &str,
+    rel_path: &str,
+    all_paths: &BTreeSet<String>,
+    exports: &ExportGraph,
+    web_fns: &mut BTreeMap<FnKey, Vec<Site>>,
+) -> Result<(), String> {
+    let is_jsx_file = rel_path.ends_with(".tsx") || rel_path.ends_with(".jsx");
+    let allocator = Allocator::default();
+    let ty = SourceType::from_path(rel_path).map_err(|e| format!("{rel_path}: {e}"))?;
+    let parsed = Parser::new(&allocator, src, ty).parse();
+    if let Some(error) = parsed.errors.first() {
+        return Err(format!("{rel_path}: {error}"));
     }
-    if k >= end {
-        return None;
+    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
+    let file_imports =
+        collect_imports_by_symbol(&parsed.program.body, rel_path, all_paths, exports);
+    let imports = file_imports.imports;
+    let raw_imports = file_imports.raw_imports;
+    let ns_imports = file_imports.ns_imports;
+    let raw_ns_imports = file_imports.raw_ns_imports;
+    let top_fns = extract_top_fns(&parsed.program.body);
+    let fn_spans: Vec<(u32, u32)> = top_fns
+        .iter()
+        .map(|tf| (tf.span.start, tf.span.end))
+        .collect();
+    let unresolved = super::web_client_bindings::module_client_sites_with_semantic(
+        &semantic,
+        &fn_spans,
+        &exports.http_groups,
+        &exports.http_client_methods,
+        &pf.lex,
+    );
+    if !unresolved.is_empty() {
+        add_sites(web_fns, rel_path, "<module>".into(), unresolved);
     }
-    let arrow_idx = if tok_punct(toks, k, b'(') {
-        let close = matching_delim(toks, k, b'(', b')')?;
-        if close >= end {
-            return None;
-        }
-        find_arrow_after_params(toks, close + 1)?
-    } else if tok_ident(toks, k).is_some()
-        && matches!(toks.get(k + 1).map(|t| &t.kind), Some(WebTokKind::Arrow))
-    {
-        k + 1
-    } else {
-        return None;
-    };
-    if arrow_idx >= end {
-        return None;
-    }
-    let body_start = arrow_idx + 1;
-    if body_start >= end {
-        return None;
-    }
-    if tok_punct(toks, body_start, b'{')
-        && let Some(cb) = matching_delim(toks, body_start, b'{', b'}')
-        && cb < end
-    {
-        return Some((body_start + 1, cb, true));
-    }
-    Some((body_start, end, false))
-}
-
-fn unwrap_hoc_arrow_span(
-    toks: &[WebTok],
-    start: usize,
-    end: usize,
-) -> Option<(usize, usize, bool)> {
-    if let Some(span) = parse_arrow_fn_span(toks, start, end) {
-        return Some(span);
-    }
-    let mut k = start;
-    if tok_ident(toks, k) == Some("React") && is_member_dot(toks, k + 1) {
-        k += 2;
-    }
-    let wrapper = tok_ident(toks, k)?;
-    if !matches!(wrapper, "memo" | "forwardRef" | "useCallback") {
-        return None;
-    }
-    let open = call_open_after_callee(toks, k)?;
-    let close = matching_delim(toks, open, b'(', b')')?;
-    if close >= end {
-        return None;
-    }
-    let arg_end = find_top_level_stop(toks, open + 1, b",", false).min(close);
-    if tok_ident(toks, open + 1) == Some("function")
-        && let Some(ob) = find_fn_body_brace(toks, open + 2)
-        && ob < arg_end
-        && let Some(cb) = matching_delim(toks, ob, b'{', b'}')
-        && cb < arg_end
-    {
-        return Some((ob + 1, cb, true));
-    }
-    parse_arrow_fn_span(toks, open + 1, arg_end)
-}
-
-fn find_decl_end(toks: &[WebTok], start: usize) -> usize {
-    let mut d = Delims::default();
-    let mut i = start;
-    while i < toks.len() {
-        let t = &toks[i];
-        if d.is_top(false) {
-            if t.is_punct(b';') {
-                return i;
-            }
-            if i > start
-                && matches!(
-                    t.ident(),
-                    Some("export" | "import" | "function" | "const" | "let" | "var" | "interface")
-                )
-                && !is_prop_access(toks, i)
-                && !tok_punct(toks, i - 1, b'=')
-                && !matches!(toks[i - 1].kind, WebTokKind::Arrow)
-            {
-                return i;
-            }
-        }
-        d.step(t, false);
-        i += 1;
-    }
-    toks.len()
-}
-
-fn parse_top_web_fn(toks: &[WebTok], mut k: usize) -> Option<(String, usize, usize, usize, bool)> {
-    let mut is_default = false;
-    if tok_ident(toks, k) == Some("export") {
-        k += 1;
-        if tok_ident(toks, k) == Some("default") {
-            is_default = true;
-            k += 1;
-        }
-    }
-    k += usize::from(tok_ident(toks, k) == Some("async"));
-    if tok_ident(toks, k) == Some("function") {
-        let (name, after_name) = if let Some(n) = tok_ident(toks, k + 1) {
-            (n.to_string(), k + 2)
-        } else if is_default {
-            ("default".to_string(), k + 1)
-        } else {
-            return None;
+    let mut http_keys: Vec<(usize, usize)> =
+        pf.calls.iter().map(|(c, off)| (*off, c.line)).collect();
+    http_keys.sort();
+    http_keys.dedup();
+    let keyed_calls = pf
+        .calls
+        .iter()
+        .cloned()
+        .map(|(c, off)| {
+            let line = c.line;
+            (c, (line, off))
+        })
+        .collect();
+    let mut tr = Tracker::new(keyed_calls, false);
+    for tf in top_fns {
+        let Some(body) = tf.fn_like.body() else {
+            continue;
         };
-        let ob = find_fn_body_brace(toks, after_name)?;
-        let cb = matching_delim(toks, ob, b'{', b'}')?;
-        return Some((name, ob + 1, cb, cb + 1, is_default));
+        let is_component = is_jsx_file && body_has_jsx(body);
+        tr.sites.clear();
+        tr.active.clear();
+        tr.in_handler = false;
+        let mut ctx = WebCtx {
+            tr: &mut tr,
+            fns: web_fns,
+            file: rel_path.into(),
+            owner: tf.name.clone(),
+            lex: &pf.lex,
+            semantic: &semantic,
+            imports: &imports,
+            raw_imports: &raw_imports,
+            ns_imports: &ns_imports,
+            raw_ns_imports: &raw_ns_imports,
+            exports,
+            http_keys: &http_keys,
+            env: HashMap::new(),
+            local_handlers: HashMap::new(),
+            is_component,
+            in_query: false,
+        };
+        ctx.scan_formal_params(tf.fn_like.params());
+        ctx.scan_fn_body(body);
+        let sites = std::mem::take(&mut ctx.tr.sites);
+        add_sites(ctx.fns, rel_path, tf.name, sites);
     }
-    if matches!(tok_ident(toks, k), Some("const" | "let")) {
-        let name = tok_ident(toks, k + 1)?;
-        let eq = skip_type_ann(toks, k + 2);
-        if tok_punct(toks, eq, b'=') {
-            let end = find_decl_end(toks, eq + 1);
-            if let Some((bs, be, _)) = unwrap_hoc_arrow_span(toks, eq + 1, end) {
-                let next_i = (end + usize::from(tok_punct(toks, end, b';'))).min(toks.len());
-                return Some((name.into(), bs, be, next_i, is_default));
-            }
+    let mod_sites = tr.finish();
+    if !mod_sites.is_empty() {
+        add_sites(web_fns, rel_path, "<module>".into(), mod_sites);
+    }
+    Ok(())
+}
+
+fn body_has_jsx(body: &FunctionBody<'_>) -> bool {
+    body.statements.iter().any(stmt_has_jsx)
+}
+
+fn stmt_has_jsx(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::ReturnStatement(r) => r.argument.as_ref().is_some_and(expr_has_jsx),
+        Statement::ExpressionStatement(e) => expr_has_jsx(&e.expression),
+        Statement::BlockStatement(b) => b.body.iter().any(stmt_has_jsx),
+        Statement::IfStatement(s) => {
+            expr_has_jsx(&s.test)
+                || stmt_has_jsx(&s.consequent)
+                || s.alternate.as_ref().is_some_and(stmt_has_jsx)
         }
+        Statement::VariableDeclaration(v) => v
+            .declarations
+            .iter()
+            .any(|d| d.init.as_ref().is_some_and(expr_has_jsx)),
+        Statement::SwitchStatement(s) => s
+            .cases
+            .iter()
+            .any(|c| c.consequent.iter().any(stmt_has_jsx)),
+        Statement::TryStatement(t) => {
+            t.block.body.iter().any(stmt_has_jsx)
+                || t.handler
+                    .as_ref()
+                    .is_some_and(|h| h.body.body.iter().any(stmt_has_jsx))
+                || t.finalizer
+                    .as_ref()
+                    .is_some_and(|f| f.body.iter().any(stmt_has_jsx))
+        }
+        Statement::ForStatement(f) => stmt_has_jsx(&f.body),
+        Statement::ForInStatement(f) => stmt_has_jsx(&f.body),
+        Statement::ForOfStatement(f) => stmt_has_jsx(&f.body),
+        Statement::WhileStatement(w) => stmt_has_jsx(&w.body),
+        Statement::DoWhileStatement(d) => stmt_has_jsx(&d.body),
+        Statement::LabeledStatement(l) => stmt_has_jsx(&l.body),
+        Statement::FunctionDeclaration(f) => f.body.as_deref().is_some_and(body_has_jsx),
+        _ => false,
     }
-    None
+}
+
+fn expr_has_jsx(expr: &Expression<'_>) -> bool {
+    match unwrap_expr(expr) {
+        Expression::JSXElement(_) | Expression::JSXFragment(_) => true,
+        Expression::ConditionalExpression(c) => {
+            expr_has_jsx(&c.test) || expr_has_jsx(&c.consequent) || expr_has_jsx(&c.alternate)
+        }
+        Expression::LogicalExpression(l) => expr_has_jsx(&l.left) || expr_has_jsx(&l.right),
+        Expression::SequenceExpression(s) => s.expressions.iter().any(expr_has_jsx),
+        Expression::ArrowFunctionExpression(a) => body_has_jsx(&a.body),
+        Expression::FunctionExpression(f) => f.body.as_deref().is_some_and(body_has_jsx),
+        Expression::CallExpression(c) => {
+            expr_has_jsx(&c.callee)
+                || c.arguments
+                    .iter()
+                    .any(|a| a.as_expression().is_some_and(expr_has_jsx))
+        }
+        Expression::ArrayExpression(a) => a
+            .elements
+            .iter()
+            .any(|el| el.as_expression().is_some_and(expr_has_jsx)),
+        Expression::ObjectExpression(o) => o.properties.iter().any(|p| match p {
+            ObjectPropertyKind::ObjectProperty(prop) => expr_has_jsx(&prop.value),
+            ObjectPropertyKind::SpreadProperty(sp) => expr_has_jsx(&sp.argument),
+        }),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ExprMode<'b> {
+    is_call_callee: bool,
+    is_direct_event_handler: bool,
+    parent_member_key: Option<&'b str>,
+}
+
+enum MemberKey<'b, 'a> {
+    Static(&'b str),
+    Dynamic(&'b Expression<'a>),
 }
 
 #[derive(Debug, Clone)]
@@ -889,212 +1198,474 @@ enum WebVal {
     NullableState(CapRef),
     Gate(CapRef),
     ClientGroup(String),
+    Client,
 }
 
 impl WebVal {
     fn into_cap(self) -> Option<CapVal> {
         match self {
             Self::Val(v) => Some(v),
-            Self::NullableState(_) | Self::Gate(_) | Self::ClientGroup(_) => None,
+            Self::NullableState(_) | Self::Gate(_) | Self::ClientGroup(_) | Self::Client => None,
         }
     }
 }
 
-fn web_scope_assign(
-    scopes: &mut [BTreeMap<String, Option<WebVal>>],
-    name: String,
-    val: Option<WebVal>,
-) {
-    if let Some(slot) = scopes.iter_mut().rev().find_map(|s| s.get_mut(&name)) {
-        *slot = val;
-    } else if let Some(top) = scopes.last_mut() {
-        top.insert(name, val);
-    }
-}
-
-struct WebCtx<'a> {
+struct WebCtx<'a, 's> {
     tr: &'a mut Tracker,
     fns: &'a mut BTreeMap<FnKey, Vec<Site>>,
     file: String,
     owner: String,
     lex: &'a LexedFile,
-    imports: &'a BTreeMap<String, FnKey>,
-    ns_imports: &'a BTreeMap<String, String>,
+    semantic: &'s Semantic<'a>,
+    imports: &'a HashMap<SymbolId, FnKey>,
+    raw_imports: &'a HashMap<SymbolId, (String, String)>,
+    ns_imports: &'a HashMap<SymbolId, String>,
+    raw_ns_imports: &'a HashMap<SymbolId, String>,
     exports: &'a ExportGraph,
-    scopes: Vec<BTreeMap<String, Option<WebVal>>>,
-    local_handlers: BTreeSet<String>,
+    http_keys: &'a [(usize, usize)],
+    env: HashMap<SymbolId, Option<WebVal>>,
+    local_handlers: HashMap<SymbolId, String>,
     is_component: bool,
-    is_jsx_file: bool,
     in_query: bool,
 }
 
-impl WebCtx<'_> {
+impl<'a, 's> WebCtx<'a, 's> {
     fn hide(&self) -> Beh {
-        (!self.tr.in_handler && self.is_component)
-            .then_some(super::cap_guards::UnavailableUiBehavior::Hidden)
+        (!self.tr.in_handler && self.is_component).then_some(UnavailableUiBehavior::Hidden)
     }
 
-    fn take_http_at(&mut self, tok: &WebTok) {
-        let line = self.lex.line_of_offset(tok.offset);
-        self.tr.take_http((line, tok.offset));
+    fn line_of(&self, offset: u32) -> usize {
+        self.lex.line_of_offset(offset as usize)
     }
 
-    fn emit_web(&mut self, line: usize, name: &str) {
-        let (file, sym) = if self.local_handlers.contains(name) {
-            (self.file.clone(), format!("{}#{name}", self.owner))
-        } else if !is_ignored_web(name) {
-            self.imports
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| (self.file.clone(), name.into()))
+    fn take_http_in_span(&mut self, span: Span) {
+        let start = span.start as usize;
+        let end = span.end as usize;
+        let lo = self.http_keys.partition_point(|&(off, _)| off < start);
+        for &(off, line) in &self.http_keys[lo..] {
+            if off >= end {
+                break;
+            }
+            self.tr.take_http((line, off));
+        }
+    }
+
+    fn ref_symbol(&self, id: &oxc_ast::ast::IdentifierReference<'_>) -> Option<SymbolId> {
+        id.reference_id
+            .get()
+            .and_then(|r| self.semantic.scoping().get_reference(r).symbol_id())
+    }
+
+    fn emit_web_ident(&mut self, id: &oxc_ast::ast::IdentifierReference<'_>) {
+        let line = self.line_of(id.span.start);
+        let sym = self.ref_symbol(id);
+        let (file, name) = if let Some(s) = sym
+            && let Some(local) = self.local_handlers.get(&s)
+        {
+            (self.file.clone(), local.clone())
+        } else if let Some(s) = sym
+            && let Some(imported) = self.imports.get(&s)
+        {
+            imported.clone()
+        } else if !is_ignored_web(&id.name) {
+            (self.file.clone(), id.name.to_string())
         } else {
             return;
         };
-        self.tr.emit(line, CallTarget::Fn(file, sym, false));
+        self.tr.emit(line, CallTarget::Fn(file, name, false));
     }
 
-    fn emit_ns_web(&mut self, line: usize, ns: &str, member: &str) {
-        if let Some(target_file) = self.ns_imports.get(ns) {
+    fn emit_ns_web(&mut self, line: usize, ns_sym: SymbolId, member: &str) {
+        if let Some(target_file) = self.ns_imports.get(&ns_sym) {
             let (res_file, res_sym) = self.exports.resolve(target_file, member);
             self.tr.emit(line, CallTarget::Fn(res_file, res_sym, false));
         }
     }
 
-    fn scan_claimed(&mut self, claims: Vec<Claim>, toks: &[WebTok]) {
-        let s = self.tr.push(claims);
-        self.scan_block_or_expr(toks, false);
-        self.tr.active.truncate(s);
+    fn emit_detached(&mut self, line: usize, offset: u32, target: CallTarget) {
+        add_sites(
+            self.fns,
+            &self.file,
+            format!("<detached@{offset}>"),
+            vec![(line, target, vec![])],
+        );
     }
 
-    fn scan_block_or_expr(&mut self, toks: &[WebTok], is_root: bool) {
-        if !self.try_cond_expr(toks) {
-            self.scan_block(toks, is_root);
+    fn emit_detached_all_client_methods(&mut self, line: usize, offset: u32) {
+        let sites = self
+            .exports
+            .http_client_methods
+            .iter()
+            .filter(|m| !is_ignored_web(m))
+            .map(|m| {
+                (
+                    line,
+                    CallTarget::Fn("<http-client>".into(), format!("$client.{m}"), false),
+                    vec![],
+                )
+            })
+            .collect();
+        add_sites(self.fns, &self.file, format!("<detached@{offset}>"), sites);
+    }
+
+    fn emit_detached_group_methods(&mut self, line: usize, offset: u32, group: &str) {
+        let Some(methods) = self.exports.http_groups.get(group) else {
+            return;
+        };
+        let sites = methods
+            .iter()
+            .map(|m| {
+                (
+                    line,
+                    CallTarget::Fn("<http-client>".into(), format!("{group}.{m}"), false),
+                    vec![],
+                )
+            })
+            .collect();
+        add_sites(self.fns, &self.file, format!("<detached@{offset}>"), sites);
+    }
+
+    fn emit_detached_all_groups(&mut self, line: usize, offset: u32, method_filter: Option<&str>) {
+        let mut sites = Vec::new();
+        for (group, methods) in &self.exports.http_groups {
+            for method in methods {
+                if method_filter.is_none_or(|f| f == method) {
+                    sites.push((
+                        line,
+                        CallTarget::Fn("<http-client>".into(), format!("{group}.{method}"), false),
+                        vec![],
+                    ));
+                }
+            }
+        }
+        if !sites.is_empty() {
+            add_sites(self.fns, &self.file, format!("<detached@{offset}>"), sites);
         }
     }
 
-    fn eval_cap(&self, expr: &[WebTok]) -> Option<CapVal> {
+    fn is_query_import_ident(
+        &self,
+        id: &oxc_ast::ast::IdentifierReference<'_>,
+        name: &str,
+    ) -> bool {
+        self.ref_symbol(id).is_some_and(|sym| {
+            self.raw_imports
+                .get(&sym)
+                .is_some_and(|(src, imported)| src == "@tanstack/react-query" && imported == name)
+        })
+    }
+
+    fn is_skip_token_expr(&self, expr: &Expression<'_>) -> bool {
+        matches!(unwrap_expr(expr), Expression::Identifier(id) if self.is_query_import_ident(id, "skipToken"))
+    }
+
+    fn is_client_factory_call(&self, call: &CallExpression<'_>) -> bool {
+        let callee = unwrap_expr(&call.callee);
+        match callee {
+            Expression::Identifier(id) => {
+                if let Some(sym) = self.ref_symbol(id) {
+                    if let Some((src, imported)) = self.raw_imports.get(&sym) {
+                        return is_client_factory_name(imported)
+                            && (is_client_module_source(src) || is_client_factory_name(imported));
+                    }
+                    if self.env.contains_key(&sym) {
+                        return false;
+                    }
+                }
+                is_client_factory_name(&id.name)
+            }
+            Expression::StaticMemberExpression(m) => {
+                if let Expression::Identifier(ns) = unwrap_expr(&m.object)
+                    && let Some(sym) = self.ref_symbol(ns)
+                    && let Some(src) = self.raw_ns_imports.get(&sym)
+                {
+                    return is_client_module_source(src)
+                        && is_client_factory_name(m.property.name.as_str());
+                }
+                false
+            }
+            Expression::ComputedMemberExpression(m) => {
+                if let Some(key) = m.static_property_name()
+                    && let Expression::Identifier(ns) = unwrap_expr(&m.object)
+                    && let Some(sym) = self.ref_symbol(ns)
+                    && let Some(src) = self.raw_ns_imports.get(&sym)
+                {
+                    return is_client_module_source(src) && is_client_factory_name(key.as_ref());
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn eval_cap(&self, expr: &Expression<'_>) -> Option<CapVal> {
         self.eval_web(expr).and_then(WebVal::into_cap)
     }
 
-    fn eval_web(&self, expr: &[WebTok]) -> Option<WebVal> {
-        let toks = strip_outer_parens_and_ts(expr);
-        if toks.is_empty() {
-            return None;
-        }
-        if let Some((lhs, rhs)) = split_logical_last(toks, b'|') {
-            return CapVal::comb(true, self.eval_cap(lhs), self.eval_cap(rhs)).map(WebVal::Val);
-        }
-        if let Some((lhs, rhs)) = split_logical_last(toks, b'&') {
-            return CapVal::comb(false, self.eval_cap(lhs), self.eval_cap(rhs)).map(WebVal::Val);
-        }
-        if let Some((lhs, rhs, eq)) = split_equality(toks) {
-            if let Some(val) = self.eval_state_eq(lhs, rhs, eq) {
-                return Some(WebVal::Val(val));
+    fn eval_web(&self, expr: &Expression<'_>) -> Option<WebVal> {
+        let (e, in_chain) = unwrap_expr_with_chain(expr);
+        match e {
+            Expression::LogicalExpression(l) => match l.operator {
+                LogicalOperator::Or => {
+                    CapVal::comb(true, self.eval_cap(&l.left), self.eval_cap(&l.right))
+                        .map(WebVal::Val)
+                }
+                LogicalOperator::And => {
+                    CapVal::comb(false, self.eval_cap(&l.left), self.eval_cap(&l.right))
+                        .map(WebVal::Val)
+                }
+                LogicalOperator::Coalesce => None,
+            },
+            Expression::BinaryExpression(b) => {
+                let eq = match b.operator {
+                    BinaryOperator::StrictEquality | BinaryOperator::Equality => true,
+                    BinaryOperator::StrictInequality | BinaryOperator::Inequality => false,
+                    _ => return None,
+                };
+                if let Some(val) = self.eval_state_eq(&b.left, &b.right, eq) {
+                    return Some(WebVal::Val(val));
+                }
+                if let Some(val) = self.eval_bool_eq(&b.left, &b.right, eq) {
+                    return Some(WebVal::Val(val));
+                }
+                None
             }
-            if let Some(val) = self.eval_bool_eq(lhs, rhs, eq) {
-                return Some(WebVal::Val(val));
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+                CapVal::not(self.eval_cap(&u.argument)).map(WebVal::Val)
             }
-            return None;
+            Expression::CallExpression(call) => {
+                if self.is_client_factory_call(call) {
+                    return Some(WebVal::Client);
+                }
+                if let Expression::Identifier(id) = unwrap_expr(&call.callee) {
+                    if id.name == "Boolean"
+                        && self.ref_symbol(id).is_none()
+                        && call.arguments.len() == 1
+                    {
+                        return call.arguments[0]
+                            .as_expression()
+                            .and_then(|arg| self.eval_cap(arg))
+                            .map(WebVal::Val);
+                    }
+                    if id.name == "useRecallGate"
+                        && call.arguments.len() == 1
+                        && let Some(arg) = call.arguments[0].as_expression()
+                        && let Some(cap_id) = static_expr_key(arg)
+                        && self.is_verified_recall_gate(id)
+                    {
+                        return Some(WebVal::Gate(CapRef::Wire(cap_id)));
+                    }
+                    if let Some(val) = self.match_cap_call(id, call) {
+                        return Some(if in_chain {
+                            match val {
+                                WebVal::Val(CapVal::State(c)) => WebVal::NullableState(c),
+                                other => other,
+                            }
+                        } else {
+                            val
+                        });
+                    }
+                }
+                None
+            }
+            Expression::StaticMemberExpression(m) => {
+                self.eval_member(&m.object, m.property.name.as_str(), false)
+            }
+            Expression::ComputedMemberExpression(m) => {
+                if let Some(key) = m.static_property_name() {
+                    self.eval_member(&m.object, key.as_ref(), false)
+                } else {
+                    None
+                }
+            }
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => {
+                    self.eval_member(&m.object, m.property.name.as_str(), true)
+                }
+                ChainElement::ComputedMemberExpression(m) => {
+                    let key = m.static_property_name()?;
+                    self.eval_member(&m.object, key.as_ref(), true)
+                }
+                ChainElement::CallExpression(call) => {
+                    if self.is_client_factory_call(call) {
+                        return Some(WebVal::Client);
+                    }
+                    if let Expression::Identifier(id) = unwrap_expr(&call.callee)
+                        && let Some(val) = self.match_cap_call(id, call)
+                    {
+                        return Some(match val {
+                            WebVal::Val(CapVal::State(c)) => WebVal::NullableState(c),
+                            other => other,
+                        });
+                    }
+                    None
+                }
+                ChainElement::TSNonNullExpression(n) => self.eval_web(&n.expression),
+                ChainElement::PrivateFieldExpression(_) => None,
+            },
+            Expression::Identifier(id) => {
+                if let Some(sym) = self.ref_symbol(id)
+                    && let Some(bound) = self.env.get(&sym)
+                {
+                    return bound.clone();
+                }
+                if client_name(&id.name) {
+                    return Some(WebVal::Client);
+                }
+                None
+            }
+            _ => None,
         }
-        if tok_punct(toks, 0, b'!') {
-            return CapVal::not(self.eval_cap(&toks[1..])).map(WebVal::Val);
-        }
-        if tok_ident(toks, 0) == Some("Boolean")
-            && let Some(open) = call_open_after_callee(toks, 0)
-            && matching_delim(toks, open, b'(', b')') == Some(toks.len() - 1)
-        {
-            return self
-                .eval_cap(&toks[open + 1..toks.len() - 1])
-                .map(WebVal::Val);
-        }
-        if toks.len() == 3
-            && is_member_dot(toks, 1)
-            && tok_ident(toks, 2) == Some("ok")
-            && let Some(WebVal::Gate(cap)) = self.eval_web(&toks[..1])
+    }
+
+    fn eval_member(&self, object: &Expression<'_>, prop: &str, opt: bool) -> Option<WebVal> {
+        if prop == "ok"
+            && let Some(WebVal::Gate(cap)) = self.eval_web(object)
         {
             return Some(WebVal::Val(CapVal::single(cap, true)));
         }
-        if toks.len() == 4
-            && tok_ident(toks, 0) == Some("useRecallGate")
-            && !self
-                .scopes
-                .iter()
-                .any(|scope| scope.contains_key("useRecallGate"))
-            && tok_punct(toks, 1, b'(')
-            && tok_punct(toks, 3, b')')
-            && let Some(file) = self
-                .imports
-                .get("useRecallGate")
-                .map_or(Some(&self.file), |(file, sym)| {
-                    (sym == "useRecallGate").then_some(file)
-                })
-            && ["useRecallGate", "recallGate"].iter().all(|name| {
-                self.exports
-                    .recall_checks
-                    .contains(&(file.clone(), (*name).into()))
-            })
-            && let Some(id) = str_lit(&toks[2..3])
-        {
-            return Some(WebVal::Gate(CapRef::Wire(id)));
+        if self.is_caps_items_member(object) {
+            return Some(WebVal::NullableState(CapRef::Wire(prop.to_string())));
         }
-        if let Some(val) = match_ts_cap_expr(toks) {
-            return Some(val);
+        let _ = opt;
+        if client_name(prop) {
+            return Some(WebVal::Client);
         }
-        if toks.len() >= 3
-            && is_prop_access(toks, toks.len() - 1)
-            && let Some(group) = tok_ident(toks, toks.len() - 1)
-        {
-            return Some(WebVal::ClientGroup(group.into()));
-        }
-        if toks.len() == 1
-            && let Some(id) = tok_ident(toks, 0)
-        {
-            return self
-                .scopes
-                .iter()
-                .rev()
-                .find_map(|s| s.get(id).cloned())
-                .flatten();
-        }
-        None
-    }
-
-    fn eval_state_eq(&self, lhs: &[WebTok], rhs: &[WebTok], eq: bool) -> Option<CapVal> {
-        let (e, l) = if str_lit(lhs).is_some() {
-            (rhs, lhs)
-        } else {
-            (lhs, rhs)
-        };
-        let es = strip_outer_parens_and_ts(e);
-        if es.len() >= 2
-            && tok_ident(es, es.len() - 1) == Some("state")
-            && is_member_dot(es, es.len() - 2)
-            && let Some(lit) = str_lit(l)
-            && matches!(lit.as_str(), "available" | "unavailable")
-        {
-            let is_opt_chain = matches!(es[es.len() - 2].kind, WebTokKind::OptChain);
-            let recv = self.eval_web(&es[..es.len() - 2])?;
-            let (cap, nullable) = match recv {
-                WebVal::Val(CapVal::State(cap)) => (cap, is_opt_chain),
-                WebVal::NullableState(cap) => (cap, true),
-                _ => return None,
-            };
-            if nullable && lit == "unavailable" {
-                return None;
+        if self.exports.http_groups.contains_key(prop) {
+            let recv = self.eval_web(object);
+            if matches!(recv, Some(WebVal::Client | WebVal::ClientGroup(_))) {
+                return Some(WebVal::ClientGroup(prop.to_string()));
             }
-            return Some(CapVal::single(cap, (lit == "available") == eq));
         }
         None
     }
 
-    fn eval_bool_eq(&self, lhs: &[WebTok], rhs: &[WebTok], eq: bool) -> Option<CapVal> {
-        let (e, b) = if let Some(b) = bool_lit(lhs) {
+    fn is_caps_items_member(&self, expr: &Expression<'_>) -> bool {
+        let (e, _) = unwrap_expr_with_chain(expr);
+        let prop_ok =
+            |obj: &Expression<'_>, name: &str| name == "items" && self.expr_mentions_caps(obj);
+        match e {
+            Expression::StaticMemberExpression(m) => prop_ok(&m.object, m.property.name.as_str()),
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => {
+                    prop_ok(&m.object, m.property.name.as_str())
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn expr_mentions_caps(&self, expr: &Expression<'_>) -> bool {
+        let (e, _) = unwrap_expr_with_chain(expr);
+        match e {
+            Expression::Identifier(id) => matches!(id.name.as_str(), "capabilities" | "caps"),
+            Expression::StaticMemberExpression(m) => {
+                matches!(m.property.name.as_str(), "capabilities" | "caps")
+            }
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => {
+                    matches!(m.property.name.as_str(), "capabilities" | "caps")
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn is_verified_recall_gate(&self, id: &oxc_ast::ast::IdentifierReference<'_>) -> bool {
+        let sym = self.ref_symbol(id);
+        if let Some(s) = sym
+            && self.env.contains_key(&s)
+        {
+            return false;
+        }
+        let target_file = if let Some(s) = sym
+            && let Some((file, imported)) = self.imports.get(&s)
+        {
+            if imported != "useRecallGate" {
+                return false;
+            }
+            file.clone()
+        } else {
+            self.file.clone()
+        };
+        ["useRecallGate", "recallGate"].iter().all(|name| {
+            self.exports
+                .recall_checks
+                .contains(&(target_file.clone(), (*name).into()))
+        })
+    }
+
+    fn match_cap_call(
+        &self,
+        id: &oxc_ast::ast::IdentifierReference<'_>,
+        call: &CallExpression<'_>,
+    ) -> Option<WebVal> {
+        let cap_id = match call.arguments.len() {
+            1 => call.arguments[0]
+                .as_expression()
+                .and_then(static_expr_key)?,
+            n if n >= 2 => call.arguments[1]
+                .as_expression()
+                .and_then(static_expr_key)?,
+            _ => return None,
+        };
+        match id.name.as_str() {
+            "capabilityState" => Some(WebVal::Val(CapVal::State(CapRef::Wire(cap_id)))),
+            "isCapabilityAvailable" | "hasCapability" => {
+                Some(WebVal::Val(CapVal::single(CapRef::Wire(cap_id), true)))
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_state_eq(
+        &self,
+        lhs: &Expression<'_>,
+        rhs: &Expression<'_>,
+        eq: bool,
+    ) -> Option<CapVal> {
+        let (target, lit) = if let Some(s) = static_expr_key(lhs) {
+            (rhs, s)
+        } else {
+            (lhs, static_expr_key(rhs)?)
+        };
+        if !matches!(lit.as_str(), "available" | "unavailable") {
+            return None;
+        }
+        let (t, outer_chain) = unwrap_expr_with_chain(target);
+        let (recv_expr, is_opt) = match t {
+            Expression::StaticMemberExpression(m) if m.property.name == "state" => {
+                (&m.object, outer_chain)
+            }
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) if m.property.name == "state" => {
+                    (&m.object, true)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let recv = self.eval_web(recv_expr)?;
+        let (cap, nullable) = match recv {
+            WebVal::Val(CapVal::State(cap)) => (cap, is_opt),
+            WebVal::NullableState(cap) => (cap, true),
+            _ => return None,
+        };
+        if nullable && lit == "unavailable" {
+            return None;
+        }
+        Some(CapVal::single(cap, (lit == "available") == eq))
+    }
+
+    fn eval_bool_eq(&self, lhs: &Expression<'_>, rhs: &Expression<'_>, eq: bool) -> Option<CapVal> {
+        let (expr, b) = if let Some(b) = bool_expr(lhs) {
             (rhs, b)
         } else {
-            let b = bool_lit(rhs)?;
-            (lhs, b)
+            (lhs, bool_expr(rhs)?)
         };
-        let v = self.eval_cap(e)?;
+        let v = self.eval_cap(expr)?;
         if matches!(v, CapVal::State(_)) {
             return None;
         }
@@ -1105,583 +1676,1036 @@ impl WebCtx<'_> {
         }
     }
 
-    fn is_query_import(&self, name: &str) -> bool {
-        self.imports
-            .get(name)
-            .is_some_and(|(module, sym)| module == "@tanstack/react-query" && sym == name)
-            && !self.scopes.iter().any(|scope| scope.contains_key(name))
-    }
-
-    fn scan_query(&mut self, toks: &[WebTok]) -> Option<usize> {
-        if self.tr.in_handler
-            || !self.in_query
-            || !self.is_query_import("skipToken")
-            || !tok_punct(toks, 1, b':')
-        {
-            return None;
+    fn scan_formal_params(&mut self, params: &FormalParameters<'a>) {
+        for p in &params.items {
+            self.scan_binding_pattern(&p.pattern, false, false);
         }
-        let end = find_top_level_stop(toks, 2, b",", false);
-        let expr = &toks[2..end];
-        let (q, c) = find_top_level_ternary(expr)?;
-        if c + 2 != expr.len()
-            || tok_ident(expr, c + 1) != Some("skipToken")
-            || parse_arrow_fn_span(expr, q + 1, c).is_none()
-        {
-            return None;
-        }
-        let guard = self.eval_cap(&expr[..q])?;
-        self.scan_block(&expr[..q], true);
-        let (active, _) = CapVal::claims(
-            Some(guard),
-            Some(super::cap_guards::UnavailableUiBehavior::Disabled),
-        );
-        self.scan_claimed(active, &expr[q + 1..c]);
-        Some(end)
-    }
-
-    fn scan_block(&mut self, toks: &[WebTok], is_root: bool) {
-        if !is_root {
-            self.scopes.push(BTreeMap::new());
-        }
-        let saved = self.tr.active.len();
-        let mut i = 0usize;
-        while i < toks.len() {
-            self.take_http_at(&toks[i]);
-            if matches!(tok_ident(toks, i), Some("const" | "let" | "var"))
-                && !is_prop_access(toks, i)
-                && let Some(n) = self.try_var_decl(toks, i)
-            {
-                i = n;
-            } else if tok_ident(toks, i) == Some("queryFn")
-                && let Some(n) = self.scan_query(&toks[i..])
-            {
-                i += n;
-            } else if tok_ident(toks, i) == Some("return") && !is_prop_access(toks, i) {
-                let end = find_stmt_end(toks, i + 1);
-                self.scan_block_or_expr(&toks[i + 1..end], false);
-                i = (end + usize::from(tok_punct(toks, end, b';'))).min(toks.len());
-            } else if tok_ident(toks, i) == Some("function")
-                && !is_prop_access(toks, i)
-                && !self.tr.in_handler
-                && let Some(name) = tok_ident(toks, i + 1)
-                && let Some(ob) = find_fn_body_brace(toks, i + 2)
-                && let Some(cb) = matching_delim(toks, ob, b'{', b'}')
-            {
-                self.scan_local(name, &toks[ob + 1..cb]);
-                i = cb + 1;
-            } else if tok_ident(toks, i) == Some("if")
-                && !is_prop_access(toks, i)
-                && tok_punct(toks, i + 1, b'(')
-                && let Some(cc) = matching_delim(toks, i + 1, b'(', b')')
-            {
-                i = self.scan_if(toks, i + 2, cc);
-            } else if self.is_jsx_file
-                && is_jsx_start(toks, i)
-                && let Some(n) = self.try_jsx(toks, i)
-            {
-                i = n;
-            } else if tok_punct(toks, i, b'{')
-                && let Some(close) = matching_delim(toks, i, b'{', b'}')
-            {
-                self.scan_block_or_expr(&toks[i + 1..close], false);
-                i = close + 1;
-            } else if let Some(name) = tok_ident(toks, i)
-                && !is_prop_access(toks, i)
-                && tok_punct(toks, i + 1, b'=')
-                && !tok_punct(toks, i + 2, b'=')
-            {
-                let end = find_stmt_end(toks, i + 2);
-                let rhs = &toks[i + 2..end];
-                let val = self.eval_web(rhs);
-                self.scan_block_or_expr(rhs, false);
-                web_scope_assign(&mut self.scopes, name.into(), val);
-                i = (end + usize::from(tok_punct(toks, end, b';'))).min(toks.len());
-            } else if let Some(receiver) = tok_ident(toks, i)
-                && is_member_dot(toks, i + 1)
-                && let Some(member) = tok_ident(toks, i + 2)
-                && let Some(group) = if is_prop_access(toks, i) {
-                    Some(receiver.to_string())
-                } else if let Some(WebVal::ClientGroup(group)) = self.eval_web(&toks[i..i + 1]) {
-                    Some(group)
-                } else {
-                    None
-                }
-            {
-                let line = self.lex.line_of_offset(toks[i].offset);
-                let target =
-                    CallTarget::Fn("<http-client>".into(), format!("{group}.{member}"), false);
-                if call_open_after_callee(toks, i + 2).is_some() {
-                    self.tr.emit(line, target);
-                } else {
-                    add_sites(
-                        self.fns,
-                        &self.file,
-                        format!("<detached@{}>", toks[i].offset),
-                        vec![(line, target, vec![])],
-                    );
-                }
-                i += 1;
-            } else if let Some(ns) = tok_ident(toks, i)
-                && !is_prop_access(toks, i)
-                && is_member_dot(toks, i + 1)
-                && let Some(member) = tok_ident(toks, i + 2)
-                && let Some(open) = call_open_after_callee(toks, i + 2)
-                && let Some(close) = matching_delim(toks, open, b'(', b')')
-            {
-                self.take_http_at(&toks[i + 2]);
-                let line = self.lex.line_of_offset(toks[i].offset);
-                self.emit_ns_web(line, ns, member);
-                self.scan_block(&toks[open + 1..close], true);
-                i = close + 1;
-            } else if let Some(name) = tok_ident(toks, i)
-                && !is_prop_access(toks, i)
-                && let Some(open) = call_open_after_callee(toks, i)
-                && let Some(close) = matching_delim(toks, open, b'(', b')')
-            {
-                let line = self.lex.line_of_offset(toks[i].offset);
-                self.emit_web(line, name);
-                let outer_query = self.in_query;
-                if matches!(name, "useQuery" | "useQueries") && self.is_query_import(name) {
-                    self.in_query = true;
-                }
-                self.scan_block(&toks[open + 1..close], true);
-                self.in_query = outer_query;
-                i = close + 1;
-            } else {
-                i += 1;
-            }
-        }
-        self.tr.active.truncate(saved);
-        if !is_root && self.scopes.len() > 1 {
-            self.scopes.pop();
+        if let Some(rest) = &params.rest {
+            self.scan_binding_pattern(&rest.rest.argument, false, false);
         }
     }
 
-    fn scan_local(&mut self, name: &str, body: &[WebTok]) {
-        self.local_handlers.insert(name.into());
-        let prev = self.tr.start_sub();
-        self.scan_block_or_expr(body, false);
-        let sub_sites = self.tr.end_sub(prev);
-        add_sites(
-            self.fns,
-            &self.file,
-            format!("{}#{name}", self.owner),
-            sub_sites,
-        );
-    }
-
-    fn scan_if(&mut self, toks: &[WebTok], cond_start: usize, cond_close: usize) -> usize {
-        let cond = &toks[cond_start..cond_close];
-        self.scan_block(cond, true);
-        let (then_s, after_then) = stmt_slice(toks, cond_close + 1);
-        let has_else = tok_ident(toks, after_then) == Some("else");
-        let (tc, ec) = CapVal::claims(self.eval_cap(cond), self.hide());
-        self.scan_claimed(tc, then_s);
-        if has_else {
-            let (else_s, after_else) = stmt_slice(toks, after_then + 1);
-            self.scan_claimed(ec, else_s);
-            return after_else;
-        }
-        if block_always_exits(then_s) {
-            self.tr.active.extend(ec);
-        }
-        after_then
-    }
-
-    fn try_var_decl(&mut self, toks: &[WebTok], i: usize) -> Option<usize> {
-        if tok_punct(toks, i + 1, b'{') || tok_punct(toks, i + 1, b'[') {
-            let close_ch = if tok_punct(toks, i + 1, b'{') {
-                b'}'
-            } else {
-                b']'
-            };
-            let close = matching_delim(
-                toks,
-                i + 1,
-                if close_ch == b'}' { b'{' } else { b'[' },
-                close_ch,
-            )?;
-            let eq = skip_type_ann(toks, close + 1);
-            if !tok_punct(toks, eq, b'=') {
-                return None;
-            }
-            let stmt_end = find_stmt_end(toks, eq + 1);
-            self.scan_block_or_expr(&toks[eq + 1..stmt_end], false);
-            if let Some(top) = self.scopes.last_mut() {
-                for t in &toks[i + 2..close] {
-                    if let Some(id) = t.ident() {
-                        top.insert(id.into(), None);
+    fn scan_binding_pattern(
+        &mut self,
+        pattern: &BindingPattern<'a>,
+        dynamic_is_client: bool,
+        in_client_context: bool,
+    ) {
+        match pattern {
+            BindingPattern::BindingIdentifier(b) => {
+                if let Some(sym) = b.symbol_id.get() {
+                    if in_client_context && client_name(&b.name) {
+                        self.env.insert(sym, Some(WebVal::Client));
+                    } else {
+                        self.env.entry(sym).or_insert(None);
                     }
                 }
             }
-            return Some((stmt_end + usize::from(tok_punct(toks, stmt_end, b';'))).min(toks.len()));
-        }
-        let name = tok_ident(toks, i + 1)?;
-        let eq = skip_type_ann(toks, i + 2);
-        if !tok_punct(toks, eq, b'=') {
-            return None;
-        }
-        let stmt_end = find_stmt_end(toks, eq + 1);
-        if !self.tr.in_handler
-            && let Some((bs, be, _)) = unwrap_hoc_arrow_span(toks, eq + 1, stmt_end)
-        {
-            if let Some(top) = self.scopes.last_mut() {
-                top.insert(name.into(), None);
+            BindingPattern::AssignmentPattern(a) => {
+                self.scan_expr(&a.right, false, false, None);
+                self.scan_binding_pattern(&a.left, dynamic_is_client, in_client_context);
             }
-            self.scan_local(name, &toks[bs..be]);
-            return Some((stmt_end + usize::from(tok_punct(toks, stmt_end, b';'))).min(toks.len()));
-        }
-        let rhs = &toks[eq + 1..stmt_end];
-        let val = self.eval_web(rhs);
-        self.scan_block_or_expr(rhs, false);
-        if let Some(top) = self.scopes.last_mut() {
-            top.insert(name.into(), val);
-        }
-        Some((stmt_end + usize::from(tok_punct(toks, stmt_end, b';'))).min(toks.len()))
-    }
-
-    fn try_cond_expr(&mut self, inner: &[WebTok]) -> bool {
-        let (inner, hide) = (strip_outer_parens_and_ts(inner), self.hide());
-        if let Some((q, c)) = find_top_level_ternary(inner) {
-            let cond = &inner[..q];
-            if let Some(val) = self.eval_cap(cond) {
-                self.scan_block(cond, true);
-                let (tc, fc) = CapVal::claims(Some(val), hide);
-                self.scan_claimed(tc, &inner[q + 1..c]);
-                self.scan_claimed(fc, &inner[c + 1..]);
-                return true;
-            }
-        }
-        if let Some((lhs, rhs)) = split_logical_last(inner, b'|') {
-            let (_, fc) = CapVal::claims(self.eval_cap(lhs), hide);
-            if !fc.is_empty() {
-                self.scan_block_or_expr(lhs, true);
-                self.scan_claimed(fc, rhs);
-                return true;
-            }
-        }
-        if let Some((lhs, rhs)) = split_logical_last(inner, b'&') {
-            let (tc, _) = CapVal::claims(self.eval_cap(lhs), hide);
-            if !tc.is_empty() {
-                self.scan_block_or_expr(lhs, true);
-                self.scan_claimed(tc, rhs);
-                return true;
-            }
-        }
-        false
-    }
-
-    fn try_jsx(&mut self, toks: &[WebTok], lt_idx: usize) -> Option<usize> {
-        if tok_punct(toks, lt_idx + 1, b'>') {
-            return Some(lt_idx + 2);
-        }
-        let tag = tok_ident(toks, lt_idx + 1)?;
-        let line = self.lex.line_of_offset(toks[lt_idx + 1].offset);
-        let mut idx = lt_idx + 2;
-        let mut ns_member: Option<&str> = None;
-        if is_member_dot(toks, idx)
-            && let Some(m) = tok_ident(toks, idx + 1)
-        {
-            ns_member = Some(m);
-            idx += 2;
-        }
-        if let Some(member) = ns_member {
-            if member
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_uppercase())
-            {
-                self.emit_ns_web(line, tag, member);
-            }
-        } else if tag.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-            self.emit_web(line, tag);
-        }
-
-        let (mut dis, mut handlers, mut other_exprs) = (Vec::new(), Vec::new(), Vec::new());
-        while idx < toks.len() && !tok_punct(toks, idx, b'>') {
-            if tok_punct(toks, idx, b'/') && tok_punct(toks, idx + 1, b'>') {
-                idx += 1;
-                break;
-            }
-            if tok_punct(toks, idx, b';') {
-                return None;
-            }
-            if let Some((attr, next_idx)) = parse_jsx_attr_name(toks, idx)
-                && tok_punct(toks, next_idx, b'=')
-                && tok_punct(toks, next_idx + 1, b'{')
-            {
-                let close = matching_delim(toks, next_idx + 1, b'{', b'}')?;
-                let val = &toks[next_idx + 2..close];
-                if attr == "disabled" || attr == "aria-disabled" {
-                    dis.extend(disabled_claims(&attr, self.eval_cap(val)));
-                    other_exprs.push(val);
-                } else if is_event_prop(&attr) {
-                    handlers.push(val);
-                } else {
-                    other_exprs.push(val);
+            BindingPattern::ArrayPattern(arr) => {
+                for el in arr.elements.iter().flatten() {
+                    self.scan_binding_pattern(el, dynamic_is_client, in_client_context);
                 }
-                idx = close + 1;
-                continue;
+                if let Some(rest) = &arr.rest {
+                    self.scan_binding_pattern(&rest.argument, dynamic_is_client, in_client_context);
+                }
             }
-            if tok_punct(toks, idx, b'{')
-                && let Some(close) = matching_delim(toks, idx, b'{', b'}')
-            {
-                other_exprs.push(&toks[idx + 1..close]);
-                idx = close + 1;
-                continue;
+            BindingPattern::ObjectPattern(obj) => {
+                for prop in &obj.properties {
+                    let key_opt = prop.key.static_name().map(|k| k.to_string());
+                    let line = self.line_of(prop.span.start);
+                    let mut nested_client = in_client_context;
+                    let mut nested_dyn = dynamic_is_client;
+                    match key_opt.as_deref() {
+                        Some(key) => {
+                            if client_name(key) {
+                                nested_client = true;
+                                nested_dyn = true;
+                                if let BindingPattern::BindingIdentifier(b) = &prop.value
+                                    && let Some(sym) = b.symbol_id.get()
+                                {
+                                    self.env.insert(sym, Some(WebVal::Client));
+                                }
+                            } else {
+                                if self.exports.http_client_methods.contains(key)
+                                    && !is_ignored_web(key)
+                                {
+                                    self.emit_detached(
+                                        line,
+                                        prop.span.start,
+                                        CallTarget::Fn(
+                                            "<http-client>".into(),
+                                            format!("$client.{key}"),
+                                            false,
+                                        ),
+                                    );
+                                }
+                                if in_client_context && self.exports.http_groups.contains_key(key) {
+                                    self.emit_detached_group_methods(line, prop.span.start, key);
+                                    if let BindingPattern::BindingIdentifier(b) = &prop.value
+                                        && let Some(sym) = b.symbol_id.get()
+                                    {
+                                        self.env.insert(
+                                            sym,
+                                            Some(WebVal::ClientGroup(key.to_string())),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            if prop.computed {
+                                self.scan_expr(prop.key.to_expression(), false, false, None);
+                            }
+                            if dynamic_is_client {
+                                self.emit_detached_all_client_methods(line, prop.span.start);
+                                self.emit_detached_all_groups(line, prop.span.start, None);
+                            }
+                        }
+                    }
+                    self.scan_binding_pattern(&prop.value, nested_dyn, nested_client);
+                }
+                if let Some(rest) = &obj.rest {
+                    if in_client_context {
+                        let line = self.line_of(rest.span.start);
+                        self.emit_detached_all_client_methods(line, rest.span.start);
+                        self.emit_detached_all_groups(line, rest.span.start, None);
+                    }
+                    self.scan_binding_pattern(&rest.argument, false, false);
+                }
             }
-            idx += 1;
         }
-        let end_idx = (idx + 1).min(toks.len());
-        for val in other_exprs {
-            self.scan_block_or_expr(val, true);
+    }
+
+    fn scan_assignment_target(
+        &mut self,
+        target: &AssignmentTarget<'a>,
+        dynamic_is_client: bool,
+        in_client_context: bool,
+    ) {
+        match target {
+            AssignmentTarget::ObjectAssignmentTarget(obj) => {
+                for prop in &obj.properties {
+                    match prop {
+                        AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                            let key = p.binding.name.as_str();
+                            let line = self.line_of(p.span.start);
+                            if let Some(init) = &p.init {
+                                self.scan_expr(init, false, false, None);
+                            }
+                            if self.exports.http_client_methods.contains(key)
+                                && !is_ignored_web(key)
+                            {
+                                self.emit_detached(
+                                    line,
+                                    p.span.start,
+                                    CallTarget::Fn(
+                                        "<http-client>".into(),
+                                        format!("$client.{key}"),
+                                        false,
+                                    ),
+                                );
+                            }
+                            if in_client_context && self.exports.http_groups.contains_key(key) {
+                                self.emit_detached_group_methods(line, p.span.start, key);
+                            }
+                            if let Some(sym) = self.ref_symbol(&p.binding) {
+                                if in_client_context && self.exports.http_groups.contains_key(key) {
+                                    self.env
+                                        .insert(sym, Some(WebVal::ClientGroup(key.to_string())));
+                                } else {
+                                    self.env.insert(sym, None);
+                                }
+                            }
+                        }
+                        AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                            let key_opt = p.name.static_name().map(|k| k.to_string());
+                            let line = self.line_of(p.span.start);
+                            let mut nested_client = in_client_context;
+                            let mut nested_dyn = dynamic_is_client;
+                            match key_opt.as_deref() {
+                                Some(key) => {
+                                    if client_name(key) {
+                                        nested_client = true;
+                                        nested_dyn = true;
+                                    } else {
+                                        if self.exports.http_client_methods.contains(key)
+                                            && !is_ignored_web(key)
+                                        {
+                                            self.emit_detached(
+                                                line,
+                                                p.span.start,
+                                                CallTarget::Fn(
+                                                    "<http-client>".into(),
+                                                    format!("$client.{key}"),
+                                                    false,
+                                                ),
+                                            );
+                                        }
+                                        if in_client_context
+                                            && self.exports.http_groups.contains_key(key)
+                                        {
+                                            self.emit_detached_group_methods(
+                                                line,
+                                                p.span.start,
+                                                key,
+                                            );
+                                        }
+                                    }
+                                }
+                                None => {
+                                    if p.computed {
+                                        self.scan_expr(p.name.to_expression(), false, false, None);
+                                    }
+                                    if dynamic_is_client {
+                                        self.emit_detached_all_client_methods(line, p.span.start);
+                                        self.emit_detached_all_groups(line, p.span.start, None);
+                                    }
+                                }
+                            }
+                            self.scan_assignment_target_maybe_default(
+                                &p.binding,
+                                nested_dyn,
+                                nested_client,
+                            );
+                        }
+                    }
+                }
+                if let Some(rest) = &obj.rest {
+                    if in_client_context {
+                        let line = self.line_of(rest.span.start);
+                        self.emit_detached_all_client_methods(line, rest.span.start);
+                        self.emit_detached_all_groups(line, rest.span.start, None);
+                    }
+                    self.scan_assignment_target(&rest.target, false, false);
+                }
+            }
+            AssignmentTarget::ArrayAssignmentTarget(arr) => {
+                for el in arr.elements.iter().flatten() {
+                    self.scan_assignment_target_maybe_default(
+                        el,
+                        dynamic_is_client,
+                        in_client_context,
+                    );
+                }
+                if let Some(rest) = &arr.rest {
+                    self.scan_assignment_target(&rest.target, dynamic_is_client, in_client_context);
+                }
+            }
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                if let Some(sym) = self.ref_symbol(id) {
+                    self.env.insert(sym, None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_assignment_target_maybe_default(
+        &mut self,
+        target: &AssignmentTargetMaybeDefault<'a>,
+        dynamic_is_client: bool,
+        in_client_context: bool,
+    ) {
+        match target {
+            AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(w) => {
+                self.scan_expr(&w.init, false, false, None);
+                self.scan_assignment_target(&w.binding, dynamic_is_client, in_client_context);
+            }
+            other => {
+                if let Some(t) = other.as_assignment_target() {
+                    self.scan_assignment_target(t, dynamic_is_client, in_client_context);
+                }
+            }
+        }
+    }
+
+    fn scan_fn_body(&mut self, body: &FunctionBody<'a>) {
+        self.scan_stmts(&body.statements);
+    }
+
+    fn scan_stmts(&mut self, stmts: &[Statement<'a>]) {
+        let saved = self.tr.active.len();
+        for stmt in stmts {
+            self.scan_stmt(stmt);
+        }
+        self.tr.active.truncate(saved);
+    }
+
+    fn scan_stmt_claimed(&mut self, claims: Vec<Claim>, stmt: &Statement<'a>) {
+        let saved = self.tr.push(claims);
+        self.scan_stmt(stmt);
+        self.tr.active.truncate(saved);
+    }
+
+    fn scan_expr_claimed(
+        &mut self,
+        claims: Vec<Claim>,
+        expr: &Expression<'a>,
+        is_direct_event_handler: bool,
+    ) {
+        let saved = self.tr.push(claims);
+        self.scan_expr(expr, false, is_direct_event_handler, None);
+        self.tr.active.truncate(saved);
+    }
+
+    fn scan_local(
+        &mut self,
+        sym: Option<SymbolId>,
+        name: &str,
+        params: &FormalParameters<'a>,
+        body: Option<&FunctionBody<'a>>,
+    ) {
+        let key = format!("{}#{name}", self.owner);
+        if let Some(s) = sym {
+            self.local_handlers.insert(s, key.clone());
+        }
+        let prev = self.tr.start_sub();
+        self.scan_formal_params(params);
+        if let Some(body) = body {
+            self.scan_fn_body(body);
+        }
+        let sub_sites = self.tr.end_sub(prev);
+        add_sites(self.fns, &self.file, key, sub_sites);
+    }
+
+    fn scan_stmt(&mut self, stmt: &Statement<'a>) {
+        match stmt {
+            Statement::BlockStatement(b) => self.scan_stmts(&b.body),
+            Statement::ExpressionStatement(e) => {
+                self.scan_expr(&e.expression, false, false, None);
+                self.take_http_in_span(e.span);
+            }
+            Statement::ReturnStatement(r) => {
+                if let Some(arg) = &r.argument {
+                    self.scan_expr(arg, false, false, None);
+                }
+                self.take_http_in_span(r.span);
+            }
+            Statement::ThrowStatement(t) => {
+                self.scan_expr(&t.argument, false, false, None);
+                self.take_http_in_span(t.span);
+            }
+            Statement::IfStatement(ifs) => {
+                self.scan_expr(&ifs.test, false, false, None);
+                let (tc, ec) = CapVal::claims(self.eval_cap(&ifs.test), self.hide());
+                self.scan_stmt_claimed(tc, &ifs.consequent);
+                if let Some(alt) = &ifs.alternate {
+                    self.scan_stmt_claimed(ec, alt);
+                } else if stmt_always_exits(&ifs.consequent) {
+                    self.tr.active.extend(ec);
+                }
+                self.take_http_in_span(ifs.span);
+            }
+            Statement::VariableDeclaration(v) => {
+                for decl in &v.declarations {
+                    if let Some(init) = &decl.init {
+                        if !self.tr.in_handler
+                            && let BindingPattern::BindingIdentifier(b) = &decl.id
+                            && let Some(fn_like) = unwrap_hoc_fn(init)
+                        {
+                            let sym = b.symbol_id.get();
+                            if let Some(s) = sym {
+                                self.env.insert(s, None);
+                            }
+                            self.scan_local(sym, b.name.as_str(), fn_like.params(), fn_like.body());
+                            continue;
+                        }
+                        let val = self.eval_web(init);
+                        let rhs_is_client = matches!(val, Some(WebVal::Client));
+                        self.scan_expr(init, false, false, None);
+                        match &decl.id {
+                            BindingPattern::BindingIdentifier(b) => {
+                                if let Some(sym) = b.symbol_id.get() {
+                                    self.env.insert(sym, val);
+                                }
+                            }
+                            pattern => {
+                                self.scan_binding_pattern(pattern, rhs_is_client, rhs_is_client);
+                            }
+                        }
+                    } else {
+                        self.scan_binding_pattern(&decl.id, false, false);
+                    }
+                }
+                self.take_http_in_span(v.span);
+            }
+            Statement::FunctionDeclaration(f) => {
+                if !self.tr.in_handler
+                    && let Some(id) = &f.id
+                {
+                    let sym = id.symbol_id.get();
+                    if let Some(s) = sym {
+                        self.env.insert(s, None);
+                    }
+                    self.scan_local(sym, id.name.as_str(), &f.params, f.body.as_deref());
+                } else {
+                    self.scan_formal_params(&f.params);
+                    if let Some(body) = &f.body {
+                        self.scan_fn_body(body);
+                    }
+                }
+                self.take_http_in_span(f.span);
+            }
+            Statement::TryStatement(t) => {
+                self.scan_stmts(&t.block.body);
+                if let Some(handler) = &t.handler {
+                    if let Some(param) = &handler.param {
+                        self.scan_binding_pattern(&param.pattern, false, false);
+                    }
+                    self.scan_stmts(&handler.body.body);
+                }
+                if let Some(fin) = &t.finalizer {
+                    self.scan_stmts(&fin.body);
+                }
+                self.take_http_in_span(t.span);
+            }
+            Statement::SwitchStatement(s) => {
+                self.scan_expr(&s.discriminant, false, false, None);
+                for case in &s.cases {
+                    if let Some(test) = &case.test {
+                        self.scan_expr(test, false, false, None);
+                    }
+                    self.scan_stmts(&case.consequent);
+                }
+                self.take_http_in_span(s.span);
+            }
+            Statement::ForStatement(f) => {
+                if let Some(init) = &f.init {
+                    match init {
+                        oxc_ast::ast::ForStatementInit::VariableDeclaration(v) => {
+                            for d in &v.declarations {
+                                if let Some(e) = &d.init {
+                                    self.scan_expr(e, false, false, None);
+                                }
+                                self.scan_binding_pattern(&d.id, false, false);
+                            }
+                        }
+                        other => {
+                            if let Some(e) = other.as_expression() {
+                                self.scan_expr(e, false, false, None);
+                            }
+                        }
+                    }
+                }
+                if let Some(test) = &f.test {
+                    self.scan_expr(test, false, false, None);
+                }
+                if let Some(update) = &f.update {
+                    self.scan_expr(update, false, false, None);
+                }
+                self.scan_stmt(&f.body);
+                self.take_http_in_span(f.span);
+            }
+            Statement::ForInStatement(f) => {
+                self.scan_expr(&f.right, false, false, None);
+                if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(v) = &f.left {
+                    for d in &v.declarations {
+                        self.scan_binding_pattern(&d.id, false, false);
+                    }
+                }
+                self.scan_stmt(&f.body);
+                self.take_http_in_span(f.span);
+            }
+            Statement::ForOfStatement(f) => {
+                self.scan_expr(&f.right, false, false, None);
+                if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(v) = &f.left {
+                    for d in &v.declarations {
+                        self.scan_binding_pattern(&d.id, false, false);
+                    }
+                }
+                self.scan_stmt(&f.body);
+                self.take_http_in_span(f.span);
+            }
+            Statement::WhileStatement(w) => {
+                self.scan_expr(&w.test, false, false, None);
+                self.scan_stmt(&w.body);
+                self.take_http_in_span(w.span);
+            }
+            Statement::DoWhileStatement(d) => {
+                self.scan_stmt(&d.body);
+                self.scan_expr(&d.test, false, false, None);
+                self.take_http_in_span(d.span);
+            }
+            Statement::LabeledStatement(l) => {
+                self.scan_stmt(&l.body);
+                self.take_http_in_span(l.span);
+            }
+            _ => {
+                self.take_http_in_span(stmt.span());
+            }
+        }
+    }
+
+    fn scan_member_access(
+        &mut self,
+        span: Span,
+        object: &Expression<'a>,
+        member: MemberKey<'_, 'a>,
+        mode: ExprMode<'_>,
+    ) {
+        let (static_key, dynamic_key_expr) = match member {
+            MemberKey::Static(k) => (Some(k), None),
+            MemberKey::Dynamic(e) => (None, Some(e)),
+        };
+        let is_call_callee = mode.is_call_callee;
+        let is_direct_event_handler = mode.is_direct_event_handler;
+        let parent_member_key = mode.parent_member_key;
+        let line = self.line_of(span.start);
+        let recv_val = self.eval_web(object);
+        let direct_or_call = is_call_callee || is_direct_event_handler;
+
+        if let Some(key) = static_key {
+            match recv_val {
+                Some(WebVal::ClientGroup(group)) => {
+                    if let Some(methods) = self.exports.http_groups.get(&group)
+                        && methods.contains(key)
+                    {
+                        let target =
+                            CallTarget::Fn("<http-client>".into(), format!("{group}.{key}"), false);
+                        if direct_or_call {
+                            self.tr.emit(line, target);
+                        } else {
+                            self.emit_detached(line, span.start, target);
+                        }
+                    } else if self.exports.http_client_methods.contains(key) && !is_ignored_web(key)
+                    {
+                        let target =
+                            CallTarget::Fn("<http-client>".into(), format!("$client.{key}"), false);
+                        if direct_or_call {
+                            self.tr.emit(line, target);
+                        } else {
+                            self.emit_detached(line, span.start, target);
+                        }
+                    }
+                    self.scan_expr(object, false, false, Some(key));
+                    return;
+                }
+                _ => {
+                    if self.exports.http_groups.contains_key(key)
+                        && matches!(recv_val, Some(WebVal::Client | WebVal::ClientGroup(_)))
+                    {
+                        self.scan_expr(object, false, false, Some(key));
+                        return;
+                    }
+                    if self.exports.http_client_methods.contains(key) && !is_ignored_web(key) {
+                        let target =
+                            CallTarget::Fn("<http-client>".into(), format!("$client.{key}"), false);
+                        if direct_or_call {
+                            self.tr.emit(line, target);
+                        } else {
+                            self.emit_detached(line, span.start, target);
+                        }
+                        self.scan_expr(object, false, false, Some(key));
+                        return;
+                    }
+                    if is_direct_event_handler
+                        && let Expression::Identifier(ns) = unwrap_expr(object)
+                        && let Some(sym) = self.ref_symbol(ns)
+                        && self.ns_imports.contains_key(&sym)
+                    {
+                        self.emit_ns_web(line, sym, key);
+                        return;
+                    }
+                }
+            }
+            self.scan_expr(object, false, false, Some(key));
+            return;
+        }
+
+        if let Some(key_expr) = dynamic_key_expr {
+            if !is_num_expr(key_expr) {
+                match recv_val {
+                    Some(WebVal::Client) => {
+                        if !self.exports.http_client_methods.is_empty() {
+                            self.emit_detached_all_client_methods(line, span.start);
+                        }
+                        if parent_member_key.is_some() {
+                            self.emit_detached_all_groups(line, span.start, parent_member_key);
+                        } else if !is_call_callee {
+                            self.emit_detached_all_groups(line, span.start, None);
+                        }
+                    }
+                    Some(WebVal::ClientGroup(group)) => {
+                        self.emit_detached_group_methods(line, span.start, &group);
+                    }
+                    _ => {}
+                }
+            }
+            self.scan_expr(key_expr, false, false, None);
+        }
+        self.scan_expr(object, false, false, None);
+    }
+
+    fn scan_expr(
+        &mut self,
+        expr: &Expression<'a>,
+        is_call_callee: bool,
+        is_direct_event_handler: bool,
+        parent_member_key: Option<&str>,
+    ) {
+        match expr {
+            Expression::ParenthesizedExpression(p) => {
+                self.scan_expr(
+                    &p.expression,
+                    is_call_callee,
+                    is_direct_event_handler,
+                    parent_member_key,
+                );
+            }
+            Expression::TSAsExpression(a) => {
+                self.scan_expr(
+                    &a.expression,
+                    is_call_callee,
+                    is_direct_event_handler,
+                    parent_member_key,
+                );
+            }
+            Expression::TSNonNullExpression(n) => {
+                self.scan_expr(
+                    &n.expression,
+                    is_call_callee,
+                    is_direct_event_handler,
+                    parent_member_key,
+                );
+            }
+            Expression::TSSatisfiesExpression(s) => {
+                self.scan_expr(
+                    &s.expression,
+                    is_call_callee,
+                    is_direct_event_handler,
+                    parent_member_key,
+                );
+            }
+            Expression::TSTypeAssertion(t) => {
+                self.scan_expr(
+                    &t.expression,
+                    is_call_callee,
+                    is_direct_event_handler,
+                    parent_member_key,
+                );
+            }
+            Expression::TSInstantiationExpression(i) => {
+                self.scan_expr(
+                    &i.expression,
+                    is_call_callee,
+                    is_direct_event_handler,
+                    parent_member_key,
+                );
+            }
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => {
+                    self.scan_member_access(
+                        m.span,
+                        &m.object,
+                        MemberKey::Static(m.property.name.as_str()),
+                        ExprMode {
+                            is_call_callee,
+                            is_direct_event_handler,
+                            parent_member_key,
+                        },
+                    );
+                }
+                ChainElement::ComputedMemberExpression(m) => {
+                    let key = m.static_property_name().map(|k| k.to_string());
+                    let member = match key.as_deref() {
+                        Some(k) => MemberKey::Static(k),
+                        None => MemberKey::Dynamic(&m.expression),
+                    };
+                    self.scan_member_access(
+                        m.span,
+                        &m.object,
+                        member,
+                        ExprMode {
+                            is_call_callee,
+                            is_direct_event_handler,
+                            parent_member_key,
+                        },
+                    );
+                }
+                ChainElement::CallExpression(call) => self.scan_call(call),
+                ChainElement::TSNonNullExpression(n) => {
+                    self.scan_expr(
+                        &n.expression,
+                        is_call_callee,
+                        is_direct_event_handler,
+                        parent_member_key,
+                    );
+                }
+                ChainElement::PrivateFieldExpression(p) => {
+                    self.scan_expr(&p.object, false, false, None);
+                }
+            },
+            Expression::StaticMemberExpression(m) => {
+                self.scan_member_access(
+                    m.span,
+                    &m.object,
+                    MemberKey::Static(m.property.name.as_str()),
+                    ExprMode {
+                        is_call_callee,
+                        is_direct_event_handler,
+                        parent_member_key,
+                    },
+                );
+            }
+            Expression::ComputedMemberExpression(m) => {
+                let key = m.static_property_name().map(|k| k.to_string());
+                let member = match key.as_deref() {
+                    Some(k) => MemberKey::Static(k),
+                    None => MemberKey::Dynamic(&m.expression),
+                };
+                self.scan_member_access(
+                    m.span,
+                    &m.object,
+                    member,
+                    ExprMode {
+                        is_call_callee,
+                        is_direct_event_handler,
+                        parent_member_key,
+                    },
+                );
+            }
+            Expression::SequenceExpression(seq) => {
+                for item in &seq.expressions {
+                    self.scan_expr(item, false, false, None);
+                }
+            }
+            Expression::ConditionalExpression(c) => {
+                let hide = self.hide();
+                self.scan_expr(&c.test, false, false, None);
+                let (tc, fc) = CapVal::claims(self.eval_cap(&c.test), hide);
+                self.scan_expr_claimed(tc, &c.consequent, is_direct_event_handler);
+                self.scan_expr_claimed(fc, &c.alternate, is_direct_event_handler);
+            }
+            Expression::LogicalExpression(l) => {
+                let hide = self.hide();
+                self.scan_expr(&l.left, false, false, None);
+                match l.operator {
+                    LogicalOperator::And => {
+                        let (tc, _) = CapVal::claims(self.eval_cap(&l.left), hide);
+                        self.scan_expr_claimed(tc, &l.right, false);
+                    }
+                    LogicalOperator::Or => {
+                        let (_, fc) = CapVal::claims(self.eval_cap(&l.left), hide);
+                        self.scan_expr_claimed(fc, &l.right, false);
+                    }
+                    LogicalOperator::Coalesce => {
+                        self.scan_expr(&l.right, false, false, None);
+                    }
+                }
+            }
+            Expression::BinaryExpression(b) => {
+                self.scan_expr(&b.left, false, false, None);
+                self.scan_expr(&b.right, false, false, None);
+            }
+            Expression::UnaryExpression(u) => {
+                self.scan_expr(&u.argument, false, false, None);
+            }
+            Expression::AwaitExpression(a) => {
+                self.scan_expr(&a.argument, false, false, None);
+            }
+            Expression::UpdateExpression(_) => {}
+            Expression::AssignmentExpression(a) => {
+                let val = (a.operator == oxc_ast::ast::AssignmentOperator::Assign)
+                    .then(|| self.eval_web(&a.right))
+                    .flatten();
+                let rhs_is_client = matches!(val, Some(WebVal::Client));
+                self.scan_expr(&a.right, false, false, None);
+                match &a.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                        if let Some(sym) = self.ref_symbol(id) {
+                            self.env.insert(sym, val);
+                        }
+                    }
+                    target => {
+                        self.scan_assignment_target(target, rhs_is_client, rhs_is_client);
+                    }
+                }
+                self.take_http_in_span(a.span);
+            }
+            Expression::CallExpression(call) => self.scan_call(call),
+            Expression::NewExpression(new) => {
+                self.scan_expr(&new.callee, true, false, None);
+                for arg in &new.arguments {
+                    self.scan_arg(arg);
+                }
+                self.take_http_in_span(new.span);
+            }
+            Expression::ArrowFunctionExpression(a) => {
+                let saved = self.env.clone();
+                self.scan_formal_params(&a.params);
+                self.scan_fn_body(&a.body);
+                self.env = saved;
+            }
+            Expression::FunctionExpression(f) => {
+                let saved = self.env.clone();
+                self.scan_formal_params(&f.params);
+                if let Some(body) = &f.body {
+                    self.scan_fn_body(body);
+                }
+                self.env = saved;
+            }
+            Expression::ObjectExpression(obj) => {
+                for prop in &obj.properties {
+                    match prop {
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            if p.computed {
+                                self.scan_expr(p.key.to_expression(), false, false, None);
+                            }
+                            if self.in_query
+                                && !self.tr.in_handler
+                                && p.key.static_name().as_deref() == Some("queryFn")
+                                && self.try_scan_query_fn(&p.value)
+                            {
+                                continue;
+                            }
+                            self.scan_expr(&p.value, false, false, None);
+                        }
+                        ObjectPropertyKind::SpreadProperty(sp) => {
+                            self.scan_expr(&sp.argument, false, false, None);
+                        }
+                    }
+                }
+            }
+            Expression::ArrayExpression(arr) => {
+                for el in &arr.elements {
+                    match el {
+                        ArrayExpressionElement::SpreadElement(sp) => {
+                            self.scan_expr(&sp.argument, false, false, None);
+                        }
+                        other => {
+                            if let Some(e) = other.as_expression() {
+                                self.scan_expr(e, false, false, None);
+                            }
+                        }
+                    }
+                }
+            }
+            Expression::TemplateLiteral(t) => {
+                for e in &t.expressions {
+                    self.scan_expr(e, false, false, None);
+                }
+            }
+            Expression::TaggedTemplateExpression(t) => {
+                self.scan_expr(&t.tag, true, false, None);
+                for e in &t.quasi.expressions {
+                    self.scan_expr(e, false, false, None);
+                }
+            }
+            Expression::JSXElement(el) => self.scan_jsx_element(el),
+            Expression::JSXFragment(fr) => self.scan_jsx_fragment(fr),
+            Expression::Identifier(id) => {
+                if is_direct_event_handler {
+                    self.emit_web_ident(id);
+                }
+            }
+            Expression::YieldExpression(y) => {
+                if let Some(arg) = &y.argument {
+                    self.scan_expr(arg, false, false, None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_arg(&mut self, arg: &Argument<'a>) {
+        match arg {
+            Argument::SpreadElement(sp) => self.scan_expr(&sp.argument, false, false, None),
+            other => {
+                if let Some(e) = other.as_expression() {
+                    self.scan_expr(e, false, false, None);
+                }
+            }
+        }
+    }
+
+    fn try_scan_query_fn(&mut self, value: &Expression<'a>) -> bool {
+        let Expression::ConditionalExpression(cond) = unwrap_expr(value) else {
+            return false;
+        };
+        if !self.is_skip_token_expr(&cond.alternate) {
+            return false;
+        }
+        let cons = unwrap_expr(&cond.consequent);
+        if !matches!(
+            cons,
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+        ) {
+            return false;
+        }
+        let Some(guard) = self.eval_cap(&cond.test) else {
+            return false;
+        };
+        self.scan_expr(&cond.test, false, false, None);
+        let (active, _) = CapVal::claims(Some(guard), Some(UnavailableUiBehavior::Disabled));
+        self.scan_expr_claimed(active, cons, false);
+        true
+    }
+
+    fn scan_call(&mut self, call: &CallExpression<'a>) {
+        let callee = unwrap_expr(&call.callee);
+        let mut is_query_call = false;
+        match callee {
+            Expression::Identifier(id) => {
+                self.emit_web_ident(id);
+                if matches!(id.name.as_str(), "useQuery" | "useQueries")
+                    && self.is_query_import_ident(id, id.name.as_str())
+                {
+                    is_query_call = true;
+                }
+            }
+            Expression::StaticMemberExpression(m) => {
+                if let Expression::Identifier(ns) = unwrap_expr(&m.object)
+                    && let Some(sym) = self.ref_symbol(ns)
+                    && self.ns_imports.contains_key(&sym)
+                {
+                    self.emit_ns_web(self.line_of(m.span.start), sym, m.property.name.as_str());
+                } else {
+                    self.scan_expr(callee, true, false, None);
+                }
+            }
+            Expression::ComputedMemberExpression(_) => {
+                self.scan_expr(callee, true, false, None);
+            }
+            _ => {
+                self.scan_expr(callee, true, false, None);
+            }
+        }
+        let outer_query = self.in_query;
+        if is_query_call {
+            self.in_query = true;
+        }
+        for arg in &call.arguments {
+            self.scan_arg(arg);
+        }
+        self.in_query = outer_query;
+        self.take_http_in_span(call.span);
+    }
+
+    fn scan_jsx_element(&mut self, el: &JSXElement<'a>) {
+        let opening = &el.opening_element;
+        let line = self.line_of(opening.span.start);
+        match &opening.name {
+            JSXElementName::IdentifierReference(id) => {
+                if id
+                    .name
+                    .as_str()
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase())
+                {
+                    self.emit_web_ident(id);
+                }
+            }
+            JSXElementName::MemberExpression(m) => {
+                let mut cur = &m.object;
+                while let oxc_ast::ast::JSXMemberExpressionObject::MemberExpression(inner) = cur {
+                    cur = &inner.object;
+                }
+                if let oxc_ast::ast::JSXMemberExpressionObject::IdentifierReference(ns) = cur
+                    && m.property
+                        .name
+                        .as_str()
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_uppercase())
+                    && let Some(sym) = self.ref_symbol(ns)
+                {
+                    self.emit_ns_web(line, sym, m.property.name.as_str());
+                }
+            }
+            _ => {}
+        }
+
+        let mut dis = Vec::new();
+        let mut handlers: Vec<&Expression<'a>> = Vec::new();
+        let mut other_exprs: Vec<&Expression<'a>> = Vec::new();
+        for attr_item in &opening.attributes {
+            match attr_item {
+                JSXAttributeItem::SpreadAttribute(sp) => other_exprs.push(&sp.argument),
+                JSXAttributeItem::Attribute(attr) => {
+                    let name = match &attr.name {
+                        JSXAttributeName::Identifier(id) => id.name.as_str(),
+                        JSXAttributeName::NamespacedName(_) => continue,
+                    };
+                    let Some(JSXAttributeValue::ExpressionContainer(ec)) = &attr.value else {
+                        continue;
+                    };
+                    let Some(expr) = ec.expression.as_expression() else {
+                        continue;
+                    };
+                    if name == "disabled" || name == "aria-disabled" {
+                        dis.extend(disabled_claims(name, self.eval_cap(expr)));
+                        other_exprs.push(expr);
+                    } else if is_event_prop(name) {
+                        handlers.push(expr);
+                    } else {
+                        other_exprs.push(expr);
+                    }
+                }
+            }
+        }
+        for expr in other_exprs {
+            self.scan_expr(expr, false, false, None);
         }
         let prev_h = std::mem::replace(&mut self.tr.in_handler, true);
         let saved = self.tr.push(dis);
-        for val in handlers {
-            let trimmed = strip_outer_parens_and_ts(val);
-            if trimmed.len() == 1
-                && let Some(h) = tok_ident(trimmed, 0)
-            {
-                self.emit_web(self.lex.line_of_offset(trimmed[0].offset), h);
-            } else if trimmed.len() == 3
-                && let Some(ns) = tok_ident(trimmed, 0)
-                && is_member_dot(trimmed, 1)
-                && let Some(member) = tok_ident(trimmed, 2)
-            {
-                self.emit_ns_web(self.lex.line_of_offset(trimmed[0].offset), ns, member);
+        for expr in handlers {
+            let trimmed = unwrap_expr(expr);
+            if let Expression::Identifier(id) = trimmed {
+                self.emit_web_ident(id);
             } else {
-                self.scan_block_or_expr(val, true);
+                self.scan_expr(expr, false, true, None);
             }
         }
         self.tr.active.truncate(saved);
         self.tr.in_handler = prev_h;
-        Some(end_idx)
+
+        for child in &el.children {
+            self.scan_jsx_child(child);
+        }
+    }
+
+    fn scan_jsx_fragment(&mut self, fr: &JSXFragment<'a>) {
+        for child in &fr.children {
+            self.scan_jsx_child(child);
+        }
+    }
+
+    fn scan_jsx_child(&mut self, child: &JSXChild<'a>) {
+        match child {
+            JSXChild::Text(_) => {}
+            JSXChild::Element(el) => self.scan_jsx_element(el),
+            JSXChild::Fragment(fr) => self.scan_jsx_fragment(fr),
+            JSXChild::ExpressionContainer(ec) => {
+                if !matches!(ec.expression, JSXExpression::EmptyExpression(_))
+                    && let Some(expr) = ec.expression.as_expression()
+                {
+                    self.scan_expr(expr, false, false, None);
+                }
+            }
+            JSXChild::Spread(sp) => self.scan_expr(&sp.expression, false, false, None),
+        }
     }
 }
 
-fn parse_jsx_attr_name(toks: &[WebTok], idx: usize) -> Option<(String, usize)> {
-    let first = tok_ident(toks, idx)?;
-    let mut name = first.to_string();
-    let mut k = idx + 1;
-    while tok_punct(toks, k, b'-')
-        && let Some(seg) = tok_ident(toks, k + 1)
-    {
-        name.push('-');
-        name.push_str(seg);
-        k += 2;
+fn stmt_always_exits(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
+        Statement::BlockStatement(b) => b.body.iter().any(stmt_always_exits),
+        Statement::IfStatement(ifs) => ifs
+            .alternate
+            .as_ref()
+            .is_some_and(|alt| stmt_always_exits(&ifs.consequent) && stmt_always_exits(alt)),
+        _ => false,
     }
-    Some((name, k))
 }
 
 fn is_event_prop(attr: &str) -> bool {
     attr.starts_with("on") && attr.as_bytes().get(2).is_some_and(u8::is_ascii_uppercase)
-}
-
-fn match_ts_cap_expr(toks: &[WebTok]) -> Option<WebVal> {
-    if let Some(callee) = tok_ident(toks, 0)
-        && let Some(open) = call_open_after_callee(toks, 0)
-        && matching_delim(toks, open, b'(', b')') == Some(toks.len() - 1)
-    {
-        let args = split_top_level(&toks[open + 1..toks.len() - 1], b',', false);
-        let cap_id = args.get(1).and_then(|t| str_lit(t)).or_else(|| {
-            (args.len() == 1)
-                .then(|| args.first().and_then(|t| str_lit(t)))
-                .flatten()
-        });
-        if let Some(cap_id) = cap_id {
-            match callee {
-                "capabilityState" => return Some(WebVal::Val(CapVal::State(CapRef::Wire(cap_id)))),
-                "isCapabilityAvailable" | "hasCapability" => {
-                    return Some(WebVal::Val(CapVal::single(CapRef::Wire(cap_id), true)));
-                }
-                _ => {}
-            }
-        }
-    }
-    let ip = toks.iter().position(|t| t.is_ident("items"))?;
-    if ip >= 2
-        && toks[..ip]
-            .iter()
-            .any(|t| matches!(t.ident(), Some("capabilities" | "caps")))
-    {
-        let mut k = ip + 1;
-        if matches!(toks.get(k).map(|t| &t.kind), Some(WebTokKind::OptChain)) {
-            k += 1;
-        }
-        if tok_punct(toks, k, b'[')
-            && let Some(close) = matching_delim(toks, k, b'[', b']')
-            && close + 1 == toks.len()
-        {
-            return str_lit(&toks[k + 1..close]).map(|w| WebVal::NullableState(CapRef::Wire(w)));
-        }
-    }
-    None
-}
-
-fn split_logical_last(toks: &[WebTok], ch: u8) -> Option<(&[WebTok], &[WebTok])> {
-    let mut d = Delims::default();
-    let mut found = None;
-    let mut i = 0usize;
-    while i < toks.len() {
-        if d.is_top(false) && toks[i].is_punct(ch) && tok_punct(toks, i + 1, ch) {
-            found = Some((&toks[..i], &toks[i + 2..]));
-            i += 2;
-            continue;
-        }
-        d.step(&toks[i], false);
-        i += 1;
-    }
-    found
-}
-
-fn split_equality(toks: &[WebTok]) -> Option<(&[WebTok], &[WebTok], bool)> {
-    let mut d = Delims::default();
-    for (i, t) in toks.iter().enumerate() {
-        if d.is_top(false)
-            && (t.is_punct(b'=') || t.is_punct(b'!'))
-            && tok_punct(toks, i + 1, b'=')
-            && (i == 0
-                || !matches!(
-                    toks[i - 1].kind,
-                    WebTokKind::Punct(b'<' | b'>' | b'=' | b'!')
-                ))
-        {
-            let width = 2 + usize::from(tok_punct(toks, i + 2, b'='));
-            return Some((&toks[..i], &toks[i + width..], t.is_punct(b'=')));
-        }
-        d.step(t, false);
-    }
-    None
-}
-
-fn str_lit(toks: &[WebTok]) -> Option<String> {
-    match strip_outer_parens_and_ts(toks) {
-        [t] => match &t.kind {
-            WebTokKind::Str(s) => Some(s.clone()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn bool_lit(toks: &[WebTok]) -> Option<bool> {
-    match strip_outer_parens_and_ts(toks) {
-        [t] => match t.ident() {
-            Some("true") => Some(true),
-            Some("false") => Some(false),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn block_always_exits(toks: &[WebTok]) -> bool {
-    let mut i = 0usize;
-    while i < toks.len() {
-        let t = &toks[i];
-        if !is_prop_access(toks, i) {
-            if matches!(t.ident(), Some("return" | "throw")) {
-                return true;
-            }
-            if t.is_ident("if")
-                && tok_punct(toks, i + 1, b'(')
-                && let Some(cc) = matching_delim(toks, i + 1, b'(', b')')
-            {
-                let (then_s, after_then) = stmt_slice(toks, cc + 1);
-                if tok_ident(toks, after_then) == Some("else") {
-                    let (else_s, after_else) = stmt_slice(toks, after_then + 1);
-                    if block_always_exits(then_s) && block_always_exits(else_s) {
-                        return true;
-                    }
-                    i = after_else;
-                    continue;
-                }
-                i = after_then;
-                continue;
-            }
-            if matches!(t.ident(), Some("for" | "while"))
-                && tok_punct(toks, i + 1, b'(')
-                && let Some(cc) = matching_delim(toks, i + 1, b'(', b')')
-            {
-                let (_, after_body) = stmt_slice(toks, cc + 1);
-                i = after_body;
-                continue;
-            }
-            if t.is_ident("function")
-                && let Some(ob) = find_fn_body_brace(toks, i + 1)
-                && let Some(cb) = matching_delim(toks, ob, b'{', b'}')
-            {
-                i = cb + 1;
-                continue;
-            }
-        }
-        if tok_punct(toks, i, b'{')
-            && let Some(cb) = matching_delim(toks, i, b'{', b'}')
-        {
-            let standalone_block =
-                i == 0 || tok_punct(toks, i - 1, b';') || tok_punct(toks, i - 1, b'}');
-            if standalone_block && block_always_exits(&toks[i + 1..cb]) {
-                return true;
-            }
-            i = cb + 1;
-            continue;
-        }
-        if tok_punct(toks, i, b'(')
-            && let Some(cp) = matching_delim(toks, i, b'(', b')')
-        {
-            i = cp + 1;
-            continue;
-        }
-        if tok_punct(toks, i, b'[')
-            && let Some(cb) = matching_delim(toks, i, b'[', b']')
-        {
-            i = cb + 1;
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn find_stmt_end(toks: &[WebTok], start: usize) -> usize {
-    let mut d = Delims::default();
-    let mut i = start;
-    while i < toks.len() {
-        let t = &toks[i];
-        if d.is_top(false) {
-            if t.is_punct(b';') {
-                return i;
-            }
-            if i > start
-                && matches!(
-                    t.ident(),
-                    Some("const" | "let" | "var" | "if" | "return" | "function" | "for" | "while")
-                )
-                && !is_prop_access(toks, i)
-                && !tok_punct(toks, i - 1, b'=')
-                && !matches!(toks[i - 1].kind, WebTokKind::Arrow)
-            {
-                return i;
-            }
-        }
-        d.step(t, false);
-        i += 1;
-    }
-    toks.len()
-}
-
-fn stmt_slice(toks: &[WebTok], start: usize) -> (&[WebTok], usize) {
-    if tok_punct(toks, start, b'{')
-        && let Some(close) = matching_delim(toks, start, b'{', b'}')
-    {
-        return (&toks[start + 1..close], close + 1);
-    }
-    let end = find_stmt_end(toks, start);
-    (
-        &toks[start..end],
-        (end + usize::from(tok_punct(toks, end, b';'))).min(toks.len()),
-    )
 }
 
 fn is_ignored_web(name: &str) -> bool {

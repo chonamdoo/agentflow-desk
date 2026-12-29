@@ -11,10 +11,20 @@ from pathlib import Path
 
 ALL_KINDS = ("testid", "gpui-id", "ios-id", "android-tag", "api")
 REQUIRED_NON_EMPTY_KINDS = ("testid", "gpui-id", "ios-id", "api")
+IDENT_CH = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
 SELECTOR_CH = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-")
 API_CH = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-")
 WAVE0_CH = API_CH | {":"}
 SEG_CH = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+GPUI_ID_WRAPPERS = (
+    "nara_header_tab",
+    "render_work_item_draft_field",
+    "render_toolbar_icon_button",
+    "render_primary_sidebar_row",
+    "composer_chrome",
+    "render_bots_composer_chrome",
+    "room_send_mode_button",
+)
 
 
 def sha256_hex(data: bytes) -> str:
@@ -196,6 +206,41 @@ def collect_web_testids(root: Path) -> set:
     return found
 
 
+def extract_first_quoted_arg(text: str, fn_name: str, allowed: set) -> list:
+    out = []
+    pos = 0
+    n = len(text)
+    flen = len(fn_name)
+    while pos + flen <= n:
+        idx = text.find(fn_name, pos)
+        if idx == -1:
+            break
+        if idx == 0 or text[idx - 1] not in IDENT_CH:
+            cur = idx + flen
+            while cur < n and text[cur].isspace():
+                cur += 1
+            if cur < n and text[cur] == "(":
+                cur += 1
+                while cur < n and text[cur].isspace():
+                    cur += 1
+                if cur < n and text[cur] == '"':
+                    cur += 1
+                    val_start = cur
+                    while cur < n and text[cur] in allowed:
+                        cur += 1
+                    if cur > val_start and cur < n and text[cur] == '"':
+                        val_end = cur
+                        cur += 1
+                        while cur < n and text[cur].isspace():
+                            cur += 1
+                        if cur < n and text[cur] == ",":
+                            out.append(text[val_start:val_end])
+                            pos = cur + 1
+                            continue
+        pos = idx + 1
+    return out
+
+
 def collect_gpui_ids(root: Path) -> set:
     base = root / "experiments/desk-gpui/crates/desk-gpui/src"
     found = set()
@@ -205,6 +250,8 @@ def collect_gpui_ids(root: Path) -> set:
             continue
         prod = strip_rust_cfg_test(p.read_text(encoding="utf-8", errors="replace"))
         found.update(extract_quoted_after(prod, ".id(", False, ")", False, SELECTOR_CH))
+        for wrapper in GPUI_ID_WRAPPERS:
+            found.update(extract_first_quoted_arg(prod, wrapper, SELECTOR_CH))
     return found
 
 

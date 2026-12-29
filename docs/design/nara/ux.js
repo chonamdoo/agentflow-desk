@@ -1,7 +1,7 @@
 const FLT=[['','전체'],['run','진행 중'],['wait','답 기다림'],['new','안 읽음']],CVS=['J21','J30','J16','J05','J08','J06','J17','J07'],CRUN=['J16','J06'],CNEW=['J30','J16']
 const logH=()=>{const x=sx('chat');if(x?.log)return x.log();const a=jj().add;return a[Math.min(S.mo,Math.max(0,a.length-1))]()}
 const busy=()=>/class="run (run|team going) /.test(logH())
-const cst=(k,f)=>f=='run'?!S.halt&&(k==S.job?busy():CRUN.includes(k)):f=='wait'?!!nneed(k):f=='new'?CNEW.includes(k)&&k!=S.job&&!S.rd?.[k]:true
+const cst=(k,f)=>f=='run'?(k==S.job?busy():CRUN.includes(k)):f=='wait'?!!nneed(k):f=='new'?CNEW.includes(k)&&k!=S.job&&!S.rd?.[k]:true
 P.pin='M14 3l7 7-2 2-2-1-5 5v3l-7-7h3l5-5-1-2zM8.5 15.5 3 21'
 P.unpin='M3 3l18 18M10 10l-2 2H5l7 7v-3l2-2M13 7l-1-2 2-2 7 7-2 2-2-1-1 1M8.5 15.5 3 21'
 const pinList=()=>val('pins/'+S.host,[])
@@ -49,15 +49,12 @@ const sorted=[...pinList().filter(k=>keys.includes(k)),...keys.filter(k=>!pinned
 return G('대화',sorted.map(k=>pinRow(k,C.row(logo(J[k].w),J[k].t,k=='J05'?'PM · 고치는 중':'어제',nneed(k)||'','job:'+k,'n1'))),LK('go:new','새 대화'))
 }
 const mobileProjectChats=()=>{
-const row=k=>pinRow(k,C.row(i('say',20),J[k].t,J[k].p,nneed(k)||'','job:'+k,'n1'))
-const quick=(name,keys)=>{
-const rows=keys.filter(k=>!pinned(k)&&!archived(k)).map(row)
-return rows.length?G(name,rows):''
+const row=k=>pinRow(k,C.row(i('say',20),J[k].t,J[k].p,'','job:'+k))
+const rest=CVS.filter(k=>J[k]?.p&&!pinned(k)&&!archived(k)).map(row)
+return pinGroup(pinList().filter(k=>J[k]?.p),row)+(rest.length?G('대화',rest):'')
 }
-return pinGroup(pinList().filter(k=>J[k]?.p),row)+quick('확인 필요',['J05'])+quick('진행 중',['J06','J16'])
-}
-const fcap=()=>sh('pick','거르기 캡슐',FLT.map(([f,t])=>`<button data-a="flt:${f}" aria-pressed="${(S.flt||'')==f}"><span>${t}</span><em class="num">${CVS.filter(k=>!archived(k)&&cst(k,f)).length}</em></button>`).join(''),'flt','div','role="group" aria-label="대화 거르기"')
-const cmk=(k,n)=>n?`<em class="n1">${n}</em>`:cst(k,'run')?SPN:cst(k,'new')?'<i class="nwd" role="img" aria-label="안 읽음"></i>':''
+const fcap=()=>''
+const cmk=k=>cst(k,'new')?'<i class="nwd" role="img" aria-label="안 읽음"></i>':''
 
 P.funnel='M3 5h18l-7 8v5l-4 2v-7Z'
 const backIcon=()=>i(S.dev=='Android'||mw()?'back':'l',20)

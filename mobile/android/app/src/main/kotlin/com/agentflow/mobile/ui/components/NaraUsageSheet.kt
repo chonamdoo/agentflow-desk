@@ -811,6 +811,8 @@ internal fun NaraUsageSheet(
     modifier: Modifier = Modifier,
     refreshError: String? = null,
     asFullScreen: Boolean = false,
+    authExpired: Boolean = false,
+    onOpenPairing: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var selectedTab by rememberSaveable { mutableStateOf(NaraUsageTab.LIMITS) }
@@ -818,6 +820,10 @@ internal fun NaraUsageSheet(
     var filtersExpanded by rememberSaveable { mutableStateOf(false) }
     var selectedProviderId by rememberSaveable { mutableStateOf<String?>(null) }
     var expandedAccounts by rememberSaveable { mutableStateOf(emptyList<String>()) }
+
+    val isUnpaired = activeHost == null
+    val isTemporaryOffline = !isUnpaired && !authExpired && isOffline
+    val isNetworkBlocked = isUnpaired || authExpired || isTemporaryOffline
 
     val activeHostLabel = activeHost?.displayName?.ifBlank { UiFormat.hostLabel(activeHost.baseUrl) }.orEmpty()
     val loadedSnapshot = (state as? Loadable.Loaded)?.value
@@ -836,7 +842,7 @@ internal fun NaraUsageSheet(
 
     val hasActiveFilter = selectedProviderId != null
     val currentProviderLabel = providerBuild?.availableProviders?.firstOrNull { it.id == selectedProviderId.orEmpty() }?.label ?: "전체 AI"
-    val staleBannerMessage = if (!isOffline && loadedSnapshot != null) {
+    val staleBannerMessage = if (!isNetworkBlocked && loadedSnapshot != null) {
         when {
             !refreshError.isNullOrBlank() ->
                 "사용량을 새로고침하지 못했어요. 마지막으로 확인한 값을 보여 줘요. (${refreshError.trim()})"
@@ -960,14 +966,33 @@ internal fun NaraUsageSheet(
                     .padding(bottom = AgentFlowSpacing.s2u),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
-            if (isOffline) {
-                NaraReconnectionNote(
-                    draftCleared = false,
-                    onReconnect = onRefresh,
-                )
+            when {
+                isUnpaired -> {
+                    NaraNote(
+                        title = "연결된 Nara가 없어요",
+                        reason = "기기를 연결하면 사용량과 한도를 확인할 수 있어요.",
+                        actionLabel = if (onOpenPairing != null) "기기 연결" else null,
+                        onAction = onOpenPairing,
+                    )
+                }
+                authExpired -> {
+                    NaraReconnectionNote(
+                        draftCleared = false,
+                        onReconnect = onOpenPairing ?: onRefresh,
+                    )
+                }
+                isTemporaryOffline -> {
+                    NaraNote(
+                        title = "연결이 끊겼어요",
+                        reason = "다시 연결되면 최신 사용량을 보여 줘요.",
+                        actionLabel = "다시 시도",
+                        onAction = onRefresh,
+                    )
+                }
             }
 
             when {
+                isNetworkBlocked && loadedSnapshot == null -> Unit
                 state is Loadable.Idle || state is Loadable.Loading -> {
                     UsageLoadingSkeleton()
                 }
@@ -1136,7 +1161,7 @@ internal fun NaraUsageSheet(
             Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                 UsageFooterActionRow(
                     label = if (isRefreshing) "다시 재는 중" else "다시 재기",
-                    subtitle = if (!isRefreshing && !isOffline) {
+                    subtitle = if (!isRefreshing && !isNetworkBlocked) {
                         limitCooldownSeconds?.let { "${it}초 뒤에 다시 잴 수 있어요" }
                     } else {
                         null
@@ -1152,12 +1177,12 @@ internal fun NaraUsageSheet(
                             Icon(
                                 imageVector = DsIcons.Retry,
                                 contentDescription = null,
-                                tint = if (isOffline || limitCooldownSeconds != null) tokens.fg4 else tokens.fg2,
+                                tint = if (isNetworkBlocked || limitCooldownSeconds != null) tokens.fg4 else tokens.fg2,
                                 modifier = Modifier.size(20.dp),
                             )
                         }
                     },
-                    enabled = !isOffline && !isRefreshing && limitCooldownSeconds == null,
+                    enabled = !isNetworkBlocked && !isRefreshing && limitCooldownSeconds == null,
                     onClick = onRefresh,
                     modifier = Modifier.testTag("nara-usage-refresh-row"),
                 )

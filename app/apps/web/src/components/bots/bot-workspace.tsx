@@ -1441,6 +1441,9 @@ export function BotImprovementReportPanel({
   readonly handoffSupported?: boolean;
 }) {
   const { t } = useI18n();
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const handoffAvailable =
+    handoffSupported && isCapabilityAvailable(capabilities, "bots.project_improvement_handoff");
   const [open, setOpen] = useState(false);
   const [projectId, setProjectId] = useState(initialProjectId);
   const [reportId, setReportId] = useState("");
@@ -1613,7 +1616,7 @@ export function BotImprovementReportPanel({
   };
 
   const requestSelection = async (candidateId: string) => {
-    if (!report || locked || !handoffSupported) return;
+    if (!report || locked || !handoffAvailable) return;
     const targetProjectId = report.projectId;
     const targetReportId = report.reportId;
     const targetRevision = report.revision;
@@ -1877,7 +1880,7 @@ export function BotImprovementReportPanel({
                             ? t("bots.improvement.refuting")
                             : t("bots.improvement.refute")}
                         </Button>
-                        {handoffSupported &&
+                        {handoffAvailable &&
                         cand.verdict === "proceed" &&
                         !cand.approvalId &&
                         !hasSelectedCandidate ? (

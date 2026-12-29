@@ -84,7 +84,8 @@ internal fun NaraResponsiveNavPane(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s3u),
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s3u)
+                .testTag("nav-pane-fixed-header"),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         ) {
@@ -101,7 +102,8 @@ internal fun NaraResponsiveNavPane(
                 .weight(1f)
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = AgentFlowSpacing.s2u),
+                .padding(horizontal = AgentFlowSpacing.s2u)
+                .testTag("nav-pane-scroll-content"),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
         ) {
             val isNewChatActive = (activeKey as? AppDestination.Projects)?.start == ProjectStart.NEW_CHAT
@@ -255,14 +257,8 @@ internal fun NaraResponsiveNavPane(
                     }
                 }
             }
-        }
-        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s2u),
-            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
-        ) {
+            Spacer(Modifier.padding(top = AgentFlowSpacing.s2u))
+            HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
             NaraRow(
                 title = "알림",
                 trailing = unreadCount.takeIf { it > 0 }?.toString(),
@@ -280,7 +276,18 @@ internal fun NaraResponsiveNavPane(
                     onOpenUsage()
                     onCloseDrawer()
                 },
+                modifier = Modifier.testTag("nav-pane-usage-row"),
             )
+            Spacer(Modifier.padding(bottom = AgentFlowSpacing.s2u))
+        }
+        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s2u)
+                .testTag("nav-pane-fixed-settings-footer"),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
+        ) {
             NaraRow(
                 title = "설정",
                 selected = activeKey is AppDestination.Settings,
@@ -289,6 +296,7 @@ internal fun NaraResponsiveNavPane(
                     onOpenDestination(AppDestination.Settings())
                     onCloseDrawer()
                 },
+                modifier = Modifier.testTag("nav-pane-settings-row"),
             )
         }
     }

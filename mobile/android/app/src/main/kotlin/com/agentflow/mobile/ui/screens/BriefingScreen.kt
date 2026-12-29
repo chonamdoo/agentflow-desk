@@ -416,16 +416,18 @@ fun BriefingScreen(
                 )
             }
         }
+        val shownTopStatusPill = topStatusPill.takeUnless {
+            showConnectionGuide ||
+                (home.authExpired && !estopActive) ||
+                it.tone == StatusTone.DONE ||
+                (connectionNotice != null && it.action == HomeStatusPillAction.RETRY)
+        }
         HomeTopChrome(
             projectSlot = if (selectedProject == null) targetPicker else null,
             projectSelected = selectedProject != null,
             title = selectedProject?.name ?: "새 대화",
             isUnpaired = showConnectionGuide,
-            statusPill = topStatusPill.takeUnless {
-                showConnectionGuide ||
-                    it.tone == StatusTone.DONE ||
-                    (connectionNotice != null && it.action == HomeStatusPillAction.RETRY)
-            },
+            statusPill = shownTopStatusPill,
             onOpenDrawer = { showQuickMenu = true },
             onClickStatusPill = {
                 handlePillAction(topStatusPill.action)
@@ -767,7 +769,6 @@ fun BriefingScreen(
 
     if (showQuickMenu) {
         MobileQuickMenuSheet(
-            statusPill = topStatusPill,
             projectlessSessions = home.snapshot?.projectlessSessions.orEmpty(),
             projects = projects,
             bots = bots,
@@ -1157,16 +1158,6 @@ private fun HomeIdleCanvas(
                             fontWeight = FontWeight.SemiBold,
                         ),
                         color = tokens.fg,
-                        textAlign = TextAlign.Center,
-                    )
-                    Text(
-                        text = "말로 적으면 돼요. 코딩이 아니어도 괜찮아요.",
-                        modifier = Modifier.fillMaxWidth(),
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontSize = AgentFlowTypeScale.uiSize,
-                            fontWeight = FontWeight.Normal,
-                        ),
-                        color = tokens.fg3,
                         textAlign = TextAlign.Center,
                     )
                     if (heroStatusPill != null) {
@@ -2105,7 +2096,6 @@ internal fun recentDrawerSessions(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MobileQuickMenuSheet(
-    statusPill: HomeStatusPill?,
     initiallyRecent: Boolean = true,
     projects: List<RegisteredProject>,
     projectlessSessions: List<ProjectSessionSummary> = emptyList(),
@@ -2140,29 +2130,12 @@ internal fun MobileQuickMenuSheet(
     var query by rememberSaveable { mutableStateOf("") }
     var pinnedExpanded by rememberSaveable { mutableStateOf(true) }
     var overflowSession by remember { mutableStateOf<ProjectSessionSummary?>(null) }
-    var drawerFilter by rememberSaveable { mutableStateOf(ConversationFilter.ALL) }
     var toolsExpanded by rememberSaveable { mutableStateOf(false) }
     val drawerPinnedState = remember(projects, projectlessSessions, query) {
         resolveDrawerPinnedState(projects, projectlessSessions, query)
     }
     val allPinnedIds = drawerPinnedState.allPinnedIds
-    val unreadSessionIds = remember(notifications, lastReadEpochMs) {
-        notifications
-            .filter { !it.sessionId.isNullOrBlank() && NotificationProjection.isUnread(it, lastReadEpochMs) }
-            .mapTo(mutableSetOf()) { it.sessionId.orEmpty() }
-    }
-    val filterMatches: (ProjectSessionSummary) -> Boolean = { session ->
-        when (drawerFilter) {
-            ConversationFilter.ALL -> true
-            ConversationFilter.RUNNING -> session.isActiveTurn
-            ConversationFilter.WAITING -> session.linkedCardState == CardState.NEEDS_YOU ||
-                session.status.trim().lowercase() in setOf("waiting", "awaiting_owner", "needs_you", "waiting_approval")
-            ConversationFilter.UNREAD -> session.sessionId in unreadSessionIds
-        }
-    }
-    val pinnedEntries = remember(drawerPinnedState, drawerFilter, unreadSessionIds) {
-        drawerPinnedState.visiblePinnedEntries.filter { filterMatches(it.session) }
-    }
+    val pinnedEntries = drawerPinnedState.visiblePinnedEntries
     val term = query.trim()
     val matchesQuery: (RegisteredProject, ProjectSessionSummary) -> Boolean = { project, session ->
         term.isEmpty() ||
@@ -2179,18 +2152,6 @@ internal fun MobileQuickMenuSheet(
             allSortedDrawerSessions.filter { (project, session) -> matchesQuery(project, session) }
         }
     }
-    val drawerFilterCounts = remember(allDrawerSessions, unreadSessionIds) {
-        val unique = allDrawerSessions.map { it.second }.distinctBy { it.sessionId }
-        ConversationFilterCounts(
-            all = unique.size,
-            running = unique.count { it.isActiveTurn },
-            waiting = unique.count {
-                it.linkedCardState == CardState.NEEDS_YOU ||
-                    it.status.trim().lowercase() in setOf("waiting", "awaiting_owner", "needs_you", "waiting_approval")
-            },
-            unread = unique.count { it.sessionId in unreadSessionIds },
-        )
-    }
     var previousPinnedIds by remember { mutableStateOf(allPinnedIds) }
     LaunchedEffect(allPinnedIds) {
         if (shouldAutoExpandPinned(previousPinnedIds, allPinnedIds)) {
@@ -2203,7 +2164,6 @@ internal fun MobileQuickMenuSheet(
         onDismiss = onDismiss,
         onSettings = onOpenSettings,
         onNotifications = onOpenNotifications,
-        footerExpanded = toolsExpanded,
         title = {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -2221,20 +2181,9 @@ internal fun MobileQuickMenuSheet(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (statusPill != null && statusPill.tone != StatusTone.DONE) {
-                    StatusPill(text = statusPill.label, tone = statusPill.tone)
-                }
             }
         },
         footerPrefix = {
-            MobileActionRow(
-                "모두 멈추기",
-                DsIcons.Stop,
-                hint = if (estopActive) "정지 중" else null,
-                compact = true,
-                active = estopActive,
-                onClick = onOpenHalt,
-            )
             MobileActionRow(
                 "작업 도구",
                 DsIcons.Layers,
@@ -2273,12 +2222,6 @@ internal fun MobileQuickMenuSheet(
             active = pendingConfirmCount > 0,
             compact = true,
             onClick = onOpenApprovals,
-        )
-        NaraConversationFilterCapsules(
-            selectedFilter = drawerFilter,
-            counts = drawerFilterCounts,
-            onSelect = { drawerFilter = it },
-            modifier = Modifier.padding(vertical = AgentFlowSpacing.s1u),
         )
         if (pinnedEntries.isNotEmpty()) {
             val collapsible = pinnedEntries.size >= PINNED_COLLAPSE_THRESHOLD
@@ -2324,10 +2267,10 @@ internal fun MobileQuickMenuSheet(
             modifier = Modifier.semantics { stateDescription = if (recent) "펼쳐짐" else "접힘" },
         ) { recent = !recent }
         if (recent) {
-            val sessions = remember(allDrawerSessions, allPinnedIds, drawerFilter, unreadSessionIds) {
+            val sessions = remember(allDrawerSessions, allPinnedIds) {
                 allDrawerSessions
                     .asSequence()
-                    .filter { (_, session) -> session.sessionId !in allPinnedIds && filterMatches(session) }
+                    .filter { (_, session) -> session.sessionId !in allPinnedIds }
                     .take(RECENT_DRAWER_LIMIT)
                     .toList()
             }

@@ -147,7 +147,7 @@ class E810AndroidTokensAndShellMeasurementTest {
             val primaryBtn = composeRule.onNodeWithTag("e810-primary-btn").assertIsDisplayed().getUnclippedBoundsInRoot()
             val secondaryBtn = composeRule.onNodeWithTag("e810-secondary-btn").assertIsDisplayed().getUnclippedBoundsInRoot()
             val dock = composeRule.onNodeWithTag("e810-dock").assertIsDisplayed().getUnclippedBoundsInRoot()
-            val tabHome = composeRule.onAllNodesWithText("대화")[1].assertIsDisplayed().getUnclippedBoundsInRoot()
+            val tabHome = composeRule.onNodeWithContentDescription("대화").assertIsDisplayed().getUnclippedBoundsInRoot()
 
             val headerH = (header.bottom - header.top).value
             val cardTopPad = (cardChild.top - card.top).value
@@ -287,7 +287,7 @@ class E810AndroidTokensAndShellMeasurementTest {
 
             val header = composeRule.onNodeWithTag("e810-header-390").assertIsDisplayed().getUnclippedBoundsInRoot()
             val dock = composeRule.onNodeWithTag("e810-dock-390").assertIsDisplayed().getUnclippedBoundsInRoot()
-            val tabHome = composeRule.onNodeWithText("대화").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val tabHome = composeRule.onNodeWithContentDescription("대화").assertIsDisplayed().getUnclippedBoundsInRoot()
 
             assertEquals(74f, (header.bottom - header.top).value, 0.5f)
             assertEquals(390f, dock.right.value, 0.5f)
@@ -332,7 +332,7 @@ class E810AndroidTokensAndShellMeasurementTest {
             assertEquals(320f, dock.right.value, 0.5f)
 
             tabs.forEachIndexed { index, tab ->
-                val node = composeRule.onNodeWithText(tab.label).assertIsDisplayed().assertHasClickAction()
+                val node = composeRule.onNodeWithContentDescription(tab.label).assertIsDisplayed().assertHasClickAction()
                 val bounds = node.getUnclippedBoundsInRoot()
                 val expectedLeft = dockInset + index * (tabWidth + gap)
                 assertEquals("${tab.label} left dark=$isDark", expectedLeft, bounds.left.value, 1f)

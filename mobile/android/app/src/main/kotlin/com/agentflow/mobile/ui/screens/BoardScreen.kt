@@ -61,6 +61,7 @@ import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.mvi.formatUserFacingUnreachableBody
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.BotAvatar
+import com.agentflow.mobile.ui.components.HostConnectionLine
 import com.agentflow.mobile.ui.components.ProgressRing
 import com.agentflow.mobile.ui.components.ScreenList
 
@@ -204,6 +205,20 @@ fun BoardScreen(
                 onOpenDetail = onOpenHostDetail,
             )
         }
+        val showStaleConnectionLine = state.activeHost != null && !state.authExpired && snapshot != null && (state.connectionLost || state.isHostOffline)
+        if (showStaleConnectionLine) {
+            item(key = "board-connection-loss") {
+                val notice = remember(state.activeHost?.displayName, state.isReconnecting, snapshot.generatedAt, nowMs) {
+                    HomeBriefingHelpers.resolveConnectionNotice(
+                        hostName = state.activeHost?.displayName.orEmpty(),
+                        isReconnecting = state.isReconnecting,
+                        lastSnapshotAt = snapshot.generatedAt,
+                        nowMs = nowMs,
+                    )
+                }
+                HostConnectionLine(notice = notice, onReconnect = onRetry)
+            }
+        }
         if (state.activeHost != null && !state.authExpired && toolApprovalsSlot != null) {
             item(key = "board-global-tool-approvals") {
                 toolApprovalsSlot()
@@ -264,7 +279,7 @@ fun BoardScreen(
             if (view == null) return@ScreenList
         }
 
-        if (state.errorMessage != null) {
+        if (state.errorMessage != null && !showStaleConnectionLine) {
             item {
                 EmptyStateCard(
                     title = "최신 상태를 받지 못했습니다",

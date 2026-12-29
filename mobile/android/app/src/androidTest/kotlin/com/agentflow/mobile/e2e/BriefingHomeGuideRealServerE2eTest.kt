@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -229,7 +230,7 @@ class BriefingHomeGuideRealServerE2eTest {
 
             waitForText("로그인 오류 확인", timeoutMs = 10_000L)
             waitForText("첫 문단 다듬기", timeoutMs = 25_000L)
-            composeRule.onNode(hasText("프로젝트") and isSelectable()).assertIsSelected()
+            composeRule.onNode(bottomTabMatcher("프로젝트")).assertIsSelected()
             composeRule.onNodeWithTag("project-start-material").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithText("Android synthetic material").assertIsDisplayed()
             writeFixtureMaterial(serverUrl, token, fixtureId, "$materialPrefix.csv")

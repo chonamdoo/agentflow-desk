@@ -32,6 +32,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
+import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import org.junit.Assert.assertTrue
@@ -215,14 +216,14 @@ class GenUiHydration1262RealServerE2eTest {
                 completeInitialPairing()
             }
             if (expectRevoked) {
-                waitForScrollableText("기기 다시 연결", timeoutMs = 20_000L)
+                waitForScrollableText(NaraReconnectionCopy.ACTION_RECONNECT, timeoutMs = 20_000L)
                 composeRule.onAllNodesWithText("보내기").assertCountEquals(0)
                 if (hasAnyNodeWithTag("home-drawer-button")) {
                     composeRule.onNodeWithTag("home-drawer-button").performClick()
                     waitForTag("home-drawer-heading", timeoutMs = 10_000L)
                     scrollToAndClick("봇 대화")
-                    waitForScrollableText("다시 연결이 필요합니다", timeoutMs = 15_000L)
-                    waitForScrollableText("기기 다시 연결", timeoutMs = 10_000L)
+                    waitForScrollableText(NaraReconnectionCopy.COMPOSER_CLEARED, timeoutMs = 15_000L)
+                    waitForScrollableText(NaraReconnectionCopy.ACTION_RECONNECT, timeoutMs = 10_000L)
                 }
                 composeRule.onAllNodesWithText("보내기").assertCountEquals(0)
                 composeRule.onAllNodesWithText("보내면 승인 카드로 올라갑니다").assertCountEquals(0)
