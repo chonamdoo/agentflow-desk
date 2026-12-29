@@ -802,16 +802,14 @@ private fun FloatingDockTabItem(
         Modifier
     }
 
-    Column(
+    Box(
         modifier = modifier
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = 52.dp)
+            .heightIn(min = AgentFlowDockMetrics.tabMinHeight + AgentFlowSpacing.s0_5u * 2)
             .clip(itemShape)
-            .background(pillBackground, itemShape)
-            .then(focusRing)
             .semantics {
                 contentDescription = tab.label
                 this.selected = selected
@@ -823,12 +821,24 @@ private fun FloatingDockTabItem(
                 role = Role.Tab,
                 onClick = onClick,
             )
-            .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1u)
+            .padding(AgentFlowSpacing.s0_5u)
             .testTag(if (selected) "agentflow-tab-item-selected" else "agentflow-tab-item"),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+        contentAlignment = Alignment.Center,
     ) {
-        AgentFlowTabIcon(tab, contentColor = contentColor, iconSize = AgentFlowSpacing.s6u)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = AgentFlowDockMetrics.tabMinHeight)
+                .testTag(if (selected) "agentflow-tab-pill-selected" else "agentflow-tab-pill")
+                .clip(itemShape)
+                .background(pillBackground, itemShape)
+                .then(focusRing)
+                .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s0_5u),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            AgentFlowTabIcon(tab, contentColor = contentColor, iconSize = AgentFlowComponentSize.iconLg)
+        }
     }
 }
 

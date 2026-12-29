@@ -742,7 +742,7 @@ internal fun VoiceMicButton(
                 imageVector = if (isListening) DsIcons.Stop else Icons.Outlined.Mic,
                 contentDescription = null,
                 tint = iconColor,
-                modifier = Modifier.size(if (isListening) AgentFlowLegacySpacing.dp15 else AgentFlowLegacySpacing.dp18),
+                modifier = Modifier.size(if (isListening) AgentFlowLegacySpacing.dp15 else AgentFlowComponentSize.iconMd),
             )
         }
     }

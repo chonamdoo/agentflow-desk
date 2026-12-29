@@ -294,7 +294,7 @@ private fun AdaptiveShellFrame(
                                     imageVector = DsIcons.DrawerMenu,
                                     contentDescription = "대화 목록",
                                     tint = tokens.fg2,
-                                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                                    modifier = Modifier.size(AgentFlowComponentSize.iconLg),
                                 )
                             }
                         }
