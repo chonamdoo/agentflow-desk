@@ -185,8 +185,9 @@ pub use project_improvement::{
     ImprovementMeasurementRecord, ImprovementMessageReportRef, ImprovementReport,
     ImprovementReportSource, ImprovementReportStatus, ImprovementSample,
     ImprovementValidationError, Observation, RefutationVerdict, RefuteImprovementCandidateRequest,
-    RefuteImprovementCandidateResponse, SourceCoverage, Span, TestsSample, ToolsSample,
-    is_full_commit_hex, is_sha256_hex,
+    RefuteImprovementCandidateResponse, SelectImprovementCandidateRequest,
+    SelectImprovementCandidateResponse, SourceCoverage, Span, TestsSample, ToolsSample,
+    is_full_commit_hex, is_report_only_candidate, is_sha256_hex,
 };
 pub use provider_cli_update::{
     ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus,

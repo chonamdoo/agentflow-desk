@@ -68,6 +68,8 @@ pub struct AfDelegationApprovalConsume {
     pub actor: String,
     pub payload_sha256: String,
     pub policy_epoch: i64,
+    pub allow_pending_improvement: bool,
+    pub expected_head_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -887,7 +889,25 @@ pub(crate) fn submit_af_delegation_on_conn(
             }
         }
     }
+    let mut require_approved_flag = true;
+    let mut linked_improvement_approval_id: Option<String> = None;
     if let Some(consume) = approval {
+        let verified_improvement = crate::project_improvement::verify_improvement_approval_on_conn(
+            tx,
+            &consume.approval_id,
+            repo_id,
+            run_id,
+            step_id,
+            bot_id,
+            consume.expected_head_sha.as_deref(),
+            true,
+        )?;
+        if verified_improvement.is_some() {
+            linked_improvement_approval_id = Some(consume.approval_id.clone());
+            if consume.allow_pending_improvement {
+                require_approved_flag = false;
+            }
+        }
         let owner: Option<(String, String)> = tx
             .query_row(
                 "SELECT bot_id, action_class FROM bot_approvals WHERE approval_id = ?1",
@@ -921,7 +941,7 @@ pub(crate) fn submit_af_delegation_on_conn(
                 actor: &consume.actor,
             },
             None,
-            true,
+            require_approved_flag,
             true,
             reject_personal_action,
         ) {
@@ -990,6 +1010,14 @@ pub(crate) fn submit_af_delegation_on_conn(
             submit_raw,
         ],
     )?;
+    if let Some(ref impr_aid) = linked_improvement_approval_id {
+        tx.execute(
+            "UPDATE improvement_selection_requests \
+             SET delegation_id = ?1, handoff_ref = COALESCE(handoff_ref, ?1), updated_at = ?2 \
+             WHERE approval_id = ?3",
+            params![delegation_id, now, impr_aid],
+        )?;
+    }
     append_event_on_conn(
         tx,
         Some(repo_id),

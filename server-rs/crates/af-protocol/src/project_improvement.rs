@@ -23,6 +23,71 @@ pub const IMPROVEMENT_REQUIRED_CODING_CHECKS: [&str; 4] = [
     "report_consistency",
     "head_commit",
 ];
+pub const IMPROVEMENT_ALLOWED_P0_CHECKS: [&str; 8] = [
+    "history",
+    "compute",
+    "tools",
+    "performance",
+    "recurrence",
+    "cost",
+    "tests",
+    "ci",
+];
+pub const IMPROVEMENT_ALLOWED_P0_ACTION_KINDS: [&str; 5] = [
+    "general_proposal",
+    "code_delegation",
+    "lesson_add",
+    "doc_draft",
+    "bot_instruction_proposal",
+];
+const REPORT_ONLY_TOKENS: [&str; 18] = [
+    "auth",
+    "billing",
+    "payment",
+    "payments",
+    "financial",
+    "migration",
+    "migrate",
+    "delete",
+    "deletion",
+    "remove",
+    "drop",
+    "destructive",
+    "security",
+    "secret",
+    "credential",
+    "credentials",
+    "password",
+    "backlog",
+];
+const REPORT_ONLY_PHRASES: [&str; 4] = ["bulk_close", "batch_close", "close_issues", "close_prs"];
+
+fn contains_report_only_term(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if REPORT_ONLY_PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| !tok.is_empty() && REPORT_ONLY_TOKENS.contains(&tok))
+}
+
+pub fn is_report_only_candidate(
+    check_key: &str,
+    action_kind: &str,
+    target: &str,
+    task: &str,
+) -> bool {
+    let ck = check_key.trim().to_ascii_lowercase();
+    if !IMPROVEMENT_ALLOWED_P0_CHECKS.contains(&ck.as_str()) {
+        return true;
+    }
+    let ak = action_kind.trim().to_ascii_lowercase();
+    if !IMPROVEMENT_ALLOWED_P0_ACTION_KINDS.contains(&ak.as_str()) {
+        return true;
+    }
+    contains_report_only_term(target) || contains_report_only_term(task)
+}
 
 pub fn required_refutation_checks(check_scope: &str) -> &'static [&'static str] {
     if check_scope == "coding" {
@@ -865,6 +930,15 @@ pub struct ImprovementCandidateSummary {
     pub measurement_ids: Vec<String>,
     pub verdict: RefutationVerdict,
     pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-gen", ts(optional))]
+    pub approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-gen", ts(optional))]
+    pub handoff_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-gen", ts(optional))]
+    pub handoff_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -878,6 +952,9 @@ pub struct GetImprovementReportResponse {
     pub conversation_id: String,
     pub status_code: ImprovementReportStatus,
     pub candidates: Vec<ImprovementCandidateSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-gen", ts(optional))]
+    pub selected_candidate_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -910,6 +987,41 @@ pub struct RefuteImprovementCandidateResponse {
     pub report_id: String,
     pub candidate_id: String,
     pub review_turn_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SelectImprovementCandidateRequest {
+    pub candidate_id: String,
+    #[cfg_attr(feature = "ts-gen", ts(type = "number"))]
+    pub expected_revision: u64,
+    pub client_message_id: String,
+}
+
+impl SelectImprovementCandidateRequest {
+    pub fn validate(&self) -> Result<(), ImprovementValidationError> {
+        validate_alias(&self.candidate_id, "candidateId".to_string())?;
+        if self.expected_revision < 1 {
+            return Err(ImprovementValidationError::new(
+                "expectedRevision",
+                "invalid_revision",
+            ));
+        }
+        validate_alias(&self.client_message_id, "clientMessageId".to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SelectImprovementCandidateResponse {
+    pub report_id: String,
+    pub candidate_id: String,
+    pub approval_id: String,
+    #[cfg_attr(feature = "ts-gen", ts(type = "number"))]
+    pub policy_epoch: i64,
+    pub payload_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1464,6 +1576,90 @@ mod tests {
             "invalid_revision"
         );
 
+        let sel: SelectImprovementCandidateRequest = serde_json::from_value(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 2,
+            "clientMessageId": "cm-sel-1"
+        }))
+        .expect("parse select");
+        assert_eq!(sel.validate(), Ok(()));
+        let mut sel_bad_rev = sel.clone();
+        sel_bad_rev.expected_revision = 0;
+        assert_eq!(
+            sel_bad_rev.validate().unwrap_err().reason_code,
+            "invalid_revision"
+        );
+        assert!(
+            serde_json::from_value::<SelectImprovementCandidateRequest>(json!({
+                "candidateId": "cand-1",
+                "expectedRevision": 1,
+                "clientMessageId": "cm-sel-1",
+                "verdict": "proceed"
+            }))
+            .is_err()
+        );
+
+        assert!(is_report_only_candidate(
+            "backlog",
+            "code_delegation",
+            "old-pr",
+            "clean backlog"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "general_proposal",
+            "billing-job",
+            "optimize"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "general_proposal",
+            "auth-flow",
+            "speed up"
+        ));
+        assert!(is_report_only_candidate(
+            "tests",
+            "code_delegation",
+            "db",
+            "run migration script"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "general_proposal",
+            "cache",
+            "delete stale rows"
+        ));
+        assert!(is_report_only_candidate(
+            "unknown_check",
+            "general_proposal",
+            "x",
+            "y"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "mystery_action",
+            "x",
+            "y"
+        ));
+        assert!(!is_report_only_candidate(
+            "tools",
+            "general_proposal",
+            "read_file",
+            "cache reads"
+        ));
+        assert!(!is_report_only_candidate(
+            "tests",
+            "code_delegation",
+            "suite-fast",
+            "trim waits"
+        ));
+        assert!(!is_report_only_candidate(
+            "recurrence",
+            "general_proposal",
+            "author-notes",
+            "dedup"
+        ));
+
         let unknown_verdict = json!({
             "reportId": "rep-1",
             "revision": 1,
@@ -1496,7 +1692,11 @@ mod tests {
                 measurement_ids: vec!["m1".to_string()],
                 verdict: RefutationVerdict::NeedsCheck,
                 reason_code: Some("refutation_required".to_string()),
+                approval_id: None,
+                handoff_status: None,
+                handoff_ref: None,
             }],
+            selected_candidate_id: None,
         };
         let wire = serde_json::to_value(&valid_get).expect("serialize get");
         assert_eq!(wire["statusCode"], "ready");

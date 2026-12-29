@@ -2911,6 +2911,8 @@ impl BotsDb<'_> {
                     actor: actor.to_string(),
                     payload_sha256,
                     policy_epoch: approval_epoch,
+                    allow_pending_improvement: false,
+                    expected_head_sha: None,
                 };
                 let delegation = submit_af_delegation_on_conn(
                     tx,

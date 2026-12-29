@@ -10,8 +10,11 @@ use af_desk_db::migrate::DbError;
 use af_desk_db::write::sha256_lower_hex;
 use af_desk_db::write_bots::{
     ApplyHostRefutationDbInput, CreateImprovementCandidateDbInput, CreateImprovementReportDbInput,
-    CreateImprovementReportDbOutcome, FailImprovementRefutationDbInput, ImprovementCandidateRecord,
-    MAX_IMPROVEMENT_CANDIDATES_PER_REPORT, StartRefutationDbInput, StartRefutationDbOutcome,
+    CreateImprovementReportDbOutcome, DenyImprovementApprovalDbInput,
+    ExecuteGeneralImprovementApprovalDbInput, FailImprovementRefutationDbInput,
+    ImprovementCandidateRecord, MAX_IMPROVEMENT_CANDIDATES_PER_REPORT,
+    SelectImprovementCandidateDbInput, SelectImprovementCandidateDbOutcome, StartRefutationDbInput,
+    StartRefutationDbOutcome,
 };
 use af_desk_db::{read_self_improvement_settings, read_settings_json};
 use af_protocol::capabilities::{
@@ -23,7 +26,8 @@ use af_protocol::project_improvement::{
     HostRefutationOutcome, ImprovementCandidateRisk, ImprovementCandidateSummary,
     ImprovementFinding, ImprovementMeasurementRecord, ImprovementReport, ImprovementReportSource,
     ImprovementReportStatus, RefutationVerdict, RefuteImprovementCandidateRequest,
-    RefuteImprovementCandidateResponse, canonical_candidate_evidence_payload, is_full_commit_hex,
+    RefuteImprovementCandidateResponse, SelectImprovementCandidateRequest,
+    SelectImprovementCandidateResponse, canonical_candidate_evidence_payload, is_full_commit_hex,
     required_refutation_checks,
 };
 use af_redact::{
@@ -31,16 +35,22 @@ use af_redact::{
     inspect_text_for_persistence,
 };
 use bytes::Bytes;
+use http::header::{ALLOW, CACHE_CONTROL, HeaderValue};
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::batch1_context::db_error_response;
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, BotTurnOutcome, execute_bot_turn_with_gate,
     prepare_bot_chat_turn, register_active_bot_turn,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::features::af_cli::delegation::{
+    AfDelegationApprovalBinding, AfDelegationOutcome, AfDelegationParams, DelegationOrigin,
+    is_real_git_repo, start_af_delegation,
+};
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{is_owner_approval_actor, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
@@ -704,11 +714,29 @@ fn ensure_owner_write(ctx: &Batch3Context<'_>) -> Option<Response<Full<Bytes>>> 
     None
 }
 
+fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn method_not_allowed(ctx: &Batch3Context<'_>, allow: &'static str) -> Response<Full<Bytes>> {
+    let mut resp = ctx.err(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "HTTP method is not allowed for this route",
+    );
+    resp.headers_mut()
+        .insert(ALLOW, HeaderValue::from_static(allow));
+    with_no_store(resp)
+}
+
 fn map_db_err(ctx: &Batch3Context<'_>, err: DbError) -> Response<Full<Bytes>> {
-    match err {
+    let resp = match err {
         DbError::NotFound { message, .. } => {
             ctx.err(StatusCode::NOT_FOUND, "report_not_found", &message)
         }
+        DbError::Forbidden { code, message } => ctx.err(StatusCode::FORBIDDEN, code, &message),
         DbError::Conflict { code, message } => ctx.err(StatusCode::CONFLICT, code, &message),
         DbError::InvalidInput { code, message } => {
             let mapped = if code == "invalid_verdict" {
@@ -723,7 +751,42 @@ fn map_db_err(ctx: &Batch3Context<'_>, err: DbError) -> Response<Full<Bytes>> {
             "internal_error",
             &other.to_string(),
         ),
-    }
+    };
+    with_no_store(resp)
+}
+
+async fn resolve_accessible_project_with_public_id(
+    ctx: &Batch3Context<'_>,
+    requested_project_id: &str,
+) -> Result<(String, String, String), Response<Full<Bytes>>> {
+    let scope = crate::mobile_project_guard::actor_read_scope(ctx.actor);
+    let req_pid = requested_project_id.to_string();
+    let res = run_db(ctx.db, move |db| {
+        let aliases = Registry::aliases(db)?;
+        if scope.is_restricted() && !scope.allows(Some(&req_pid), &aliases) {
+            return Err(DbError::NotFound {
+                code: "report_not_found",
+                message: "Project not found".to_string(),
+            });
+        }
+        let mut storage_id = req_pid;
+        aliases.storage_id(&mut storage_id);
+        let project = db.get_project(&storage_id).map_err(|_| DbError::NotFound {
+            code: "report_not_found",
+            message: "Project not found".to_string(),
+        })?;
+        let mut public_id = project.id.clone();
+        aliases.public_id(&mut public_id);
+        Ok((project.id, public_id, project.path))
+    })
+    .await;
+    res.map_err(|_| {
+        with_no_store(ctx.err(
+            StatusCode::NOT_FOUND,
+            "report_not_found",
+            "Improvement report or project not found",
+        ))
+    })
 }
 
 async fn resolve_accessible_project_id(
@@ -1434,8 +1497,14 @@ async fn handle_get_report(
     };
     let rid = report_id.to_string();
     let sp = storage_pid.clone();
-    let record = match run_db(ctx.db, move |db| db.get_improvement_report(&sp, &rid)).await {
-        Ok(r) => r,
+    let (record, handoff_map) = match run_db(ctx.db, move |db| {
+        let rec = db.get_improvement_report(&sp, &rid)?;
+        let map = db.get_improvement_handoff_map(&rec.report_id, rec.revision)?;
+        Ok((rec, map))
+    })
+    .await
+    {
+        Ok(pair) => pair,
         Err(err) => return map_db_err(ctx, err),
     };
     let report_valid = serde_json::from_str::<ImprovementReport>(&record.report_json)
@@ -1489,6 +1558,7 @@ async fn handle_get_report(
                     } else {
                         (c.verdict, c.reason_code)
                     };
+                let handoff = handoff_map.get(&c.candidate_id);
                 ImprovementCandidateSummary {
                     id: c.candidate_id,
                     target: c.target,
@@ -1497,6 +1567,9 @@ async fn handle_get_report(
                     measurement_ids: c.measurement_ids,
                     verdict,
                     reason_code,
+                    approval_id: handoff.map(|h| h.approval_id.clone()),
+                    handoff_status: handoff.map(|h| h.handoff_status.clone()),
+                    handoff_ref: handoff.and_then(|h| h.handoff_ref.clone()),
                 }
             })
             .collect()
@@ -1508,8 +1581,14 @@ async fn handle_get_report(
         conversation_id: record.conversation_id,
         status_code,
         candidates,
+        selected_candidate_id: record.selected_candidate_id,
     };
-    json_response_opts(StatusCode::OK, &body, ctx.csp_host, ctx.skip_csp)
+    with_no_store(json_response_opts(
+        StatusCode::OK,
+        &body,
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
 }
 
 struct HostRefutationPreflight {
@@ -2086,6 +2165,494 @@ pub fn apply_verified_refutation_outcome(
     })
 }
 
+async fn handle_select_candidate(
+    project_id: &str,
+    report_id: &str,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    if let Some(resp) = ensure_owner_write(ctx) {
+        return with_no_store(resp);
+    }
+    let req: SelectImprovementCandidateRequest = match serde_json::from_slice(ctx.body) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return with_no_store(ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &format!("Invalid select request: {err}"),
+            ));
+        }
+    };
+    if let Err(err) = req.validate() {
+        return with_no_store(ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            &format!("{}: {}", err.field, err.reason_code),
+        ));
+    }
+    if let Err((code, msg)) =
+        inspect_string_clean_for_report(&req.client_message_id, "clientMessageId")
+    {
+        return with_no_store(ctx.err(StatusCode::BAD_REQUEST, code, &msg));
+    }
+    let (storage_pid, public_pid, project_path) =
+        match resolve_accessible_project_with_public_id(ctx, project_id).await {
+            Ok(triple) => triple,
+            Err(resp) => return resp,
+        };
+    let path_for_head = project_path.clone();
+    let live_head =
+        tokio::task::spawn_blocking(move || resolve_project_head_commit(&path_for_head))
+            .await
+            .ok()
+            .flatten();
+    let head_readable = live_head.is_some();
+    let sp = storage_pid.clone();
+    let pp = public_pid.clone();
+    let rid = report_id.to_string();
+    let cid = req.candidate_id.clone();
+    let cmid = req.client_message_id.clone();
+    let exp_rev = req.expected_revision;
+    let outcome = run_db(ctx.db, move |db| {
+        db.select_improvement_candidate(SelectImprovementCandidateDbInput {
+            project_id: &sp,
+            public_project_id: &pp,
+            report_id: &rid,
+            candidate_id: &cid,
+            expected_revision: exp_rev,
+            client_message_id: &cmid,
+            head_sha: live_head.as_deref(),
+            head_readable,
+        })
+    })
+    .await;
+    match outcome {
+        Ok(SelectImprovementCandidateDbOutcome::Selected {
+            report_id,
+            candidate_id,
+            approval_id,
+            policy_epoch,
+            payload_sha256,
+        }) => {
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            let body = SelectImprovementCandidateResponse {
+                report_id,
+                candidate_id,
+                approval_id,
+                policy_epoch,
+                payload_sha256,
+            };
+            with_no_store(json_response_opts(
+                StatusCode::CREATED,
+                &body,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ))
+        }
+        Ok(SelectImprovementCandidateDbOutcome::Replayed {
+            report_id,
+            candidate_id,
+            approval_id,
+            policy_epoch,
+            payload_sha256,
+        }) => {
+            let body = SelectImprovementCandidateResponse {
+                report_id,
+                candidate_id,
+                approval_id,
+                policy_epoch,
+                payload_sha256,
+            };
+            with_no_store(json_response_opts(
+                StatusCode::CREATED,
+                &body,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ))
+        }
+        Err(err) => map_db_err(ctx, err),
+    }
+}
+
+pub(crate) fn guard_improvement_direct_approve(
+    db: &DeskDb,
+    bot_id: &str,
+    approval_id: &str,
+    approver_is_owner: bool,
+) -> Result<(), DbError> {
+    let found = match db.lookup_improvement_selection_by_approval(bot_id, approval_id) {
+        Ok(opt) => opt,
+        Err(DbError::Conflict {
+            code: "approval_bot_mismatch",
+            ..
+        }) => {
+            if !approver_is_owner {
+                return Err(DbError::Forbidden {
+                    code: "owner_required",
+                    message: "Only the local owner can decide improvement approvals.".to_string(),
+                });
+            }
+            return Err(DbError::NotFound {
+                code: "approval_not_found",
+                message: "Approval not found".to_string(),
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    if found.is_none() {
+        return Ok(());
+    }
+    if !approver_is_owner {
+        return Err(DbError::Forbidden {
+            code: "owner_required",
+            message: "Only the local owner can decide improvement approvals.".to_string(),
+        });
+    }
+    Err(DbError::Conflict {
+        code: "improvement_requires_execute",
+        message: "Improvement approvals must be decided via /execute.".to_string(),
+    })
+}
+
+pub(crate) struct ImprovementExecuteRequest<'a> {
+    pub(crate) bot_id: &'a str,
+    pub(crate) approval_id: &'a str,
+    pub(crate) decision: &'a str,
+    pub(crate) run_id: Option<&'a str>,
+    pub(crate) step_id: Option<&'a str>,
+    pub(crate) expected_sha: Option<&'a str>,
+    pub(crate) expected_epoch: Option<i64>,
+    pub(crate) channel: Option<&'a str>,
+    pub(crate) actor: &'a str,
+    pub(crate) approver_is_owner: bool,
+}
+
+fn safe_slug_for_improvement(report_id: &str, candidate_id: &str) -> String {
+    let raw = format!("impr-{report_id}-{candidate_id}");
+    let mut out = String::with_capacity(raw.len().min(48));
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('-');
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "impr-change".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) async fn try_handle_improvement_execute(
+    req: ImprovementExecuteRequest<'_>,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    let bid_lookup = req.bot_id.to_string();
+    let aid_lookup = req.approval_id.trim().to_string();
+    let sel = match run_db(ctx.db, move |db| {
+        db.lookup_improvement_selection_by_approval(&bid_lookup, &aid_lookup)
+    })
+    .await
+    {
+        Ok(Some(sel)) => sel,
+        Ok(None) => return None,
+        Err(DbError::Conflict {
+            code: "approval_bot_mismatch",
+            ..
+        }) => {
+            return Some(with_no_store(ctx.err(
+                StatusCode::NOT_FOUND,
+                "approval_not_found",
+                "Approval not found",
+            )));
+        }
+        Err(err) => return Some(with_no_store(db_error_response(err, &b1))),
+    };
+    if !req.approver_is_owner {
+        return Some(with_no_store(ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Only the local owner can decide improvement approvals.",
+        )));
+    }
+    if req
+        .channel
+        .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
+    {
+        return Some(with_no_store(ctx.err(
+            StatusCode::FORBIDDEN,
+            "email_approval_channel_forbidden",
+            "Approvals over email channel are forbidden",
+        )));
+    }
+    let (Some(expected_sha), Some(expected_epoch)) = (
+        req.expected_sha.map(str::trim).filter(|s| !s.is_empty()),
+        req.expected_epoch,
+    ) else {
+        return Some(with_no_store(ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "expectedPayloadSha256 and expectedPolicyEpoch are required for improvement approvals",
+        )));
+    };
+    if let Some(rid) = req.run_id
+        && rid != sel.run_id
+    {
+        return Some(with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "approval_binding_mismatch",
+            "runId does not match improvement approval binding",
+        )));
+    }
+    if let Some(sid) = req.step_id
+        && sid != sel.step_id
+    {
+        return Some(with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "approval_binding_mismatch",
+            "stepId does not match improvement approval binding",
+        )));
+    }
+    if req.decision == "deny" {
+        let bid = req.bot_id.to_string();
+        let aid = req.approval_id.trim().to_string();
+        let sha = expected_sha.to_string();
+        let actor = req.actor.to_string();
+        let res = run_db(ctx.db, move |db| {
+            db.deny_improvement_approval(DenyImprovementApprovalDbInput {
+                bot_id: &bid,
+                approval_id: &aid,
+                expected_payload_sha256: &sha,
+                expected_policy_epoch: expected_epoch,
+                actor: &actor,
+            })
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => {
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                with_no_store(json_response_opts(
+                    StatusCode::OK,
+                    &v,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ))
+            }
+            Err(err) => map_db_err(ctx, err),
+        });
+    }
+
+    let host_mode = ctx.host_state.current_mode();
+    let bot_paused_check = sel.bot_id.clone();
+    let stop_check = run_db(ctx.db, move |db| {
+        let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_paused_check);
+        Ok(crate::policy_shadow::enforce_stop_policy(
+            db, host_mode, bot_paused, false,
+        ))
+    })
+    .await;
+    match stop_check {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) => {
+            return Some(with_no_store(
+                crate::policy_shadow::stop_deny_http_response(reason, ctx.csp_host, ctx.skip_csp),
+            ));
+        }
+        Err(err) => return Some(with_no_store(db_error_response(err, &b1))),
+    }
+
+    if sel.action_class != "af_delegate" {
+        let bid = req.bot_id.to_string();
+        let aid = req.approval_id.trim().to_string();
+        let pid = sel.project_id.clone();
+        let rid = sel.run_id.clone();
+        let sid = sel.step_id.clone();
+        let sha = expected_sha.to_string();
+        let actor = req.actor.to_string();
+        let res = run_db(ctx.db, move |db| {
+            db.execute_general_improvement_approval(ExecuteGeneralImprovementApprovalDbInput {
+                bot_id: &bid,
+                approval_id: &aid,
+                expected_project_id: &pid,
+                expected_run_id: &rid,
+                expected_step_id: &sid,
+                expected_payload_sha256: &sha,
+                expected_policy_epoch: expected_epoch,
+                actor: &actor,
+            })
+        })
+        .await;
+        return Some(match res {
+            Ok(v) => {
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                with_no_store(json_response_opts(
+                    StatusCode::OK,
+                    &v,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ))
+            }
+            Err(err) => map_db_err(ctx, err),
+        });
+    }
+
+    if sel.payload_sha256 != expected_sha || sel.policy_epoch != expected_epoch {
+        return Some(with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "approval_binding_mismatch",
+            "expectedPayloadSha256 or expectedPolicyEpoch does not match improvement approval",
+        )));
+    }
+    if sel.handoff_status != "pending" {
+        return Some(with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "approval_already_consumed",
+            "Improvement approval has already been settled",
+        )));
+    }
+    let pid_load = sel.project_id.clone();
+    let project = match run_db(ctx.db, move |db| db.get_project(&pid_load)).await {
+        Ok(p) => p,
+        Err(_) => {
+            return Some(with_no_store(ctx.err(
+                StatusCode::CONFLICT,
+                "stale_report",
+                "Target project for improvement delegation is no longer available",
+            )));
+        }
+    };
+    if project.project_mode != af_desk_db::models::ProjectMode::Coding {
+        return Some(with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "stale_report",
+            "Target project mode is no longer coding",
+        )));
+    }
+    let path_for_check = PathBuf::from(&project.path);
+    let path_for_head = project.path.clone();
+    let (is_git, live_head) = tokio::task::spawn_blocking(move || {
+        (
+            is_real_git_repo(&path_for_check),
+            resolve_project_head_commit(&path_for_head),
+        )
+    })
+    .await
+    .unwrap_or((false, None));
+    if !is_git {
+        return Some(with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "stale_report",
+            "Target project is no longer a Git repository",
+        )));
+    }
+    if sel.base_sha.is_none() || live_head.as_deref() != sel.base_sha.as_deref() {
+        return Some(with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "stale_report",
+            "Repository HEAD commit no longer matches candidate baseSha",
+        )));
+    }
+    let slug = safe_slug_for_improvement(&sel.report_id, &sel.candidate_id);
+    let outcome = start_af_delegation(
+        ctx.db,
+        ctx.realtime,
+        ctx.data_dir,
+        AfDelegationParams {
+            origin: DelegationOrigin::Bot {
+                bot_id: sel.bot_id.clone(),
+                conversation_id: Some(sel.conversation_id.clone()),
+            },
+            project: Some(project),
+            title: format!("Improvement {}: {}", sel.report_id, sel.candidate_id),
+            task: sel.task.clone(),
+            branch_name: slug,
+            provider: None,
+            composition: None,
+            model: None,
+            effort: None,
+            managed: false,
+            taint: true,
+            approval_binding: Some(AfDelegationApprovalBinding {
+                approval_id: sel.approval_id.clone(),
+                actor: req.actor.to_string(),
+                run_id: sel.run_id.clone(),
+                step_id: sel.step_id.clone(),
+                payload_sha256: sel.payload_sha256.clone(),
+                policy_epoch: sel.policy_epoch,
+                allow_pending_improvement: true,
+                expected_head_sha: live_head,
+            }),
+            target_paths: None,
+        },
+        ctx.state.subscribe_shutdown(),
+    )
+    .await;
+    match outcome {
+        AfDelegationOutcome::Delegated {
+            delegation_id,
+            af_run_id,
+            project_path,
+            ..
+        } => {
+            ctx.state.notify_af_start(Some(&project_path), None);
+            let aid_mark = sel.approval_id.clone();
+            let del_mark = delegation_id.clone();
+            let _ = run_db(ctx.db, move |db| {
+                db.mark_improvement_selection_handoff(
+                    &aid_mark,
+                    "submitted",
+                    Some(&del_mark),
+                    Some(&del_mark),
+                )
+            })
+            .await;
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            Some(with_no_store(json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "status": "submitted",
+                    "approvalId": sel.approval_id,
+                    "delegationId": delegation_id,
+                    "afRunId": af_run_id,
+                    "handoffRef": delegation_id,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )))
+        }
+        AfDelegationOutcome::FallbackPrefill {
+            fallback_reason_code,
+            reason,
+            ..
+        } => {
+            let status = match fallback_reason_code {
+                "report_only" => StatusCode::FORBIDDEN,
+                "general_project_delegation_forbidden" => StatusCode::BAD_REQUEST,
+                "outside_code_scope"
+                | "scope_paths_required"
+                | "mixed_scope_unenforceable"
+                | "invalid_project_mode"
+                | "path_escape"
+                | "estop_active" => StatusCode::FORBIDDEN,
+                "af_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::CONFLICT,
+            };
+            Some(with_no_store(ctx.err(
+                status,
+                fallback_reason_code,
+                &reason,
+            )))
+        }
+    }
+}
+
 pub async fn handle_reports_route(
     method: &Method,
     pid: &str,
@@ -2097,34 +2664,45 @@ pub async fn handle_reports_route(
     }
     let settings = read_self_improvement_settings(&read_settings_json(ctx.data_dir));
     if !settings.enabled {
-        return Some(report_capability_unavailable(
-            ctx,
-            CapabilityId::BotsProjectImprovement,
-        ));
+        let cap = if sub.ends_with("/select") {
+            CapabilityId::BotsProjectImprovementHandoff
+        } else {
+            CapabilityId::BotsProjectImprovement
+        };
+        return Some(with_no_store(report_capability_unavailable(ctx, cap)));
     }
-    if sub == "/reports" && *method == Method::POST {
-        return Some(handle_create_report(pid, ctx).await);
+    if sub == "/reports" {
+        if *method == Method::POST {
+            return Some(with_no_store(handle_create_report(pid, ctx).await));
+        }
+        return Some(method_not_allowed(ctx, "POST"));
     }
     let tail = sub.strip_prefix("/reports/")?;
     if let Some(report_id) = tail.strip_suffix("/select")
         && !report_id.is_empty()
         && !report_id.contains('/')
-        && *method == Method::POST
     {
-        return Some(report_capability_unavailable(
-            ctx,
-            CapabilityId::BotsProjectImprovementHandoff,
-        ));
+        if *method == Method::POST {
+            return Some(handle_select_candidate(pid, report_id, ctx).await);
+        }
+        return Some(method_not_allowed(ctx, "POST"));
     }
     if let Some(report_id) = tail.strip_suffix("/refute")
         && !report_id.is_empty()
         && !report_id.contains('/')
-        && *method == Method::POST
     {
-        return Some(handle_refute_candidate(pid, report_id, ctx).await);
+        if *method == Method::POST {
+            return Some(with_no_store(
+                handle_refute_candidate(pid, report_id, ctx).await,
+            ));
+        }
+        return Some(method_not_allowed(ctx, "POST"));
     }
-    if !tail.is_empty() && !tail.contains('/') && matches!(*method, Method::GET | Method::HEAD) {
-        return Some(handle_get_report(pid, tail, ctx).await);
+    if !tail.is_empty() && !tail.contains('/') {
+        if matches!(*method, Method::GET | Method::HEAD) {
+            return Some(handle_get_report(pid, tail, ctx).await);
+        }
+        return Some(method_not_allowed(ctx, "GET, HEAD"));
     }
     None
 }

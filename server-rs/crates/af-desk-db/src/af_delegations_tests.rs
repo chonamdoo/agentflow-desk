@@ -433,6 +433,8 @@ mod tests {
             actor: "local-human".to_string(),
             payload_sha256: payload,
             policy_epoch,
+            allow_pending_improvement: false,
+            expected_head_sha: None,
         };
         let err = db
             .submit_af_delegation(&input, &json!({ "startBody": {} }), Some(&consume))

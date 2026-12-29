@@ -10,11 +10,11 @@ export type CreateImprovementReportRequest = { botId: string, conversationId: st
 
 export type CreateImprovementReportResponse = { reportId: string, revision: number, messageId: string, };
 
-export type GetImprovementReportResponse = { reportId: string, revision: number, projectId: string, conversationId: string, statusCode: ImprovementReportStatus, candidates: Array<ImprovementCandidateSummary>, };
+export type GetImprovementReportResponse = { reportId: string, revision: number, projectId: string, conversationId: string, statusCode: ImprovementReportStatus, candidates: Array<ImprovementCandidateSummary>, selectedCandidateId?: string, };
 
 export type ImprovementCandidateRisk = "low" | "medium" | "high";
 
-export type ImprovementCandidateSummary = { id: string, target: string, task: string, risk: ImprovementCandidateRisk, measurementIds: Array<string>, verdict: RefutationVerdict, reasonCode: string | null, };
+export type ImprovementCandidateSummary = { id: string, target: string, task: string, risk: ImprovementCandidateRisk, measurementIds: Array<string>, verdict: RefutationVerdict, reasonCode: string | null, approvalId?: string, handoffStatus?: string, handoffRef?: string, };
 
 export type ImprovementFinding = { check: string, target: string, measurementIds: Array<string>, reasonCode: string, };
 
@@ -37,6 +37,10 @@ export type RefutationVerdict = "proceed" | "keep" | "needs_check";
 export type RefuteImprovementCandidateRequest = { candidateId: string, expectedRevision: number, clientMessageId: string, };
 
 export type RefuteImprovementCandidateResponse = { reportId: string, candidateId: string, reviewTurnId: string, };
+
+export type SelectImprovementCandidateRequest = { candidateId: string, expectedRevision: number, clientMessageId: string, };
+
+export type SelectImprovementCandidateResponse = { reportId: string, candidateId: string, approvalId: string, policyEpoch: number, payloadSha256: string, };
 
 export type SourceCoverage = { deviceId: string, sourceId: string, retention: CoverageRetention, missing: Array<Span>, };
 

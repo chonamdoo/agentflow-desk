@@ -2136,6 +2136,8 @@ fn parse_delegation_approval_binding(
         step_id: step_id.to_string(),
         payload_sha256: af_desk_db::af_delegate_payload_sha256(repo_id, raw_task),
         policy_epoch,
+        allow_pending_improvement: false,
+        expected_head_sha: None,
     }))
 }
 
@@ -6076,6 +6078,12 @@ async fn handle_bot_subroute(
                 &approval_id,
                 approver_is_owner,
             )?;
+            crate::self_improvement::project_improvement::guard_improvement_direct_approve(
+                db,
+                &bot_id,
+                &approval_id,
+                approver_is_owner,
+            )?;
             if approver_is_owner {
                 db.approve_bot_approval_only(&bot_id, &approval_id, &actor)
             } else {
@@ -6150,6 +6158,26 @@ async fn handle_bot_subroute(
         let bid_for_genui = bot_id.clone();
         let aid_for_genui = approval_id.clone();
         let decision_for_genui = decision.clone();
+        if let Some(resp) =
+            crate::self_improvement::project_improvement::try_handle_improvement_execute(
+                crate::self_improvement::project_improvement::ImprovementExecuteRequest {
+                    bot_id: &bot_id,
+                    approval_id: &approval_id,
+                    decision: &decision,
+                    run_id: run_id.as_deref(),
+                    step_id: step_id.as_deref(),
+                    expected_sha: expected_sha.as_deref(),
+                    expected_epoch,
+                    channel: channel.as_deref(),
+                    actor: &actor,
+                    approver_is_owner,
+                },
+                ctx,
+            )
+            .await
+        {
+            return Some(resp);
+        }
         let doc_draft_rel_for_cleanup = match crate::routes_batch3::bots_document_drafts::try_handle_doc_draft_execute(
             crate::routes_batch3::bots_document_drafts::DocDraftExecuteRequest {
                 bot_id: &bot_id,

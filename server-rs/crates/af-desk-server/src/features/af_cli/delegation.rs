@@ -208,6 +208,8 @@ pub struct AfDelegationApprovalBinding {
     pub step_id: String,
     pub payload_sha256: String,
     pub policy_epoch: i64,
+    pub allow_pending_improvement: bool,
+    pub expected_head_sha: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1344,6 +1346,8 @@ pub async fn start_af_delegation(
             actor: binding.actor.clone(),
             payload_sha256: binding.payload_sha256.clone(),
             policy_epoch: binding.policy_epoch,
+            allow_pending_improvement: binding.allow_pending_improvement,
+            expected_head_sha: binding.expected_head_sha.clone(),
         });
     let pending_record = match run_db(db, move |d| {
         d.submit_af_delegation(&create_input, &submit_json, approval.as_ref())
