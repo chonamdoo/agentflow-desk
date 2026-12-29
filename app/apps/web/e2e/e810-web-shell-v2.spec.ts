@@ -228,6 +228,22 @@ touchTest(
     const conversations = page.getByTestId("mobile-tab-conversations");
     await expect(pill.locator(">a,>button")).toHaveText(["대화", "확인", "프로젝트"]);
     await expect(projects).toHaveAttribute("aria-current", "page");
+    for (const tab of [conversations, page.getByTestId("mobile-tab-inbox"), projects]) {
+      const box = await requireBox(tab, "mobile tab");
+      expect(box.height).toBeGreaterThanOrEqual(44);
+      const visibleLabelText = await tab.evaluate((el) => {
+        const clone = el.cloneNode(true) as HTMLElement;
+        for (const hidden of clone.querySelectorAll(
+          ".sr-only, [data-testid='mobile-tab-inbox-count']",
+        )) {
+          hidden.remove();
+        }
+        return (clone.textContent ?? "").trim();
+      });
+      expect(visibleLabelText).toBe("");
+    }
+    await expect(conversations).toHaveAttribute("aria-label", "대화");
+    await expect(projects).toHaveAttribute("aria-label", "프로젝트");
     await expect(page.getByTestId("ambient-footer")).toHaveCount(0);
     await conversations.tap();
     await expect(page).toHaveURL(`${env("CODEDEN_E2E_URL")}/new`);
@@ -245,3 +261,57 @@ touchTest(
     await expect(page.getByTestId("mobile-bottom-nav")).toHaveCount(0);
   },
 );
+
+test("settings overlay centers on desktop, switches list/detail on narrow screens, and removes usage budget shortcuts", async ({
+  page,
+}) => {
+  await authenticateAndCompleteSetup(page);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${env("CODEDEN_E2E_URL")}/inbox`);
+
+  const opener = page.locator("a[href^='/settings']").first();
+  await expect(opener).toBeVisible();
+  const icon = opener.locator("svg").first();
+  await icon.click();
+
+  const shell = page.getByTestId("settings-shell");
+  await expect(shell).toBeVisible();
+  await expect(shell).toHaveAttribute("role", "dialog");
+  await expect(shell).toHaveAttribute("data-mode", "overlay");
+  await expect(page.getByTestId("settings-scrim")).toBeVisible();
+  const box = await requireBox(shell, "settings desktop overlay");
+  expect(box.x).toBeGreaterThan(0);
+  expect(box.y).toBeGreaterThan(0);
+  expect(box.x + box.width).toBeLessThan(1280);
+  expect(box.y + box.height).toBeLessThan(800);
+
+  await page.getByTestId("settings-nav-usage").click();
+  await expect(page.getByTestId("settings-usage")).toBeVisible();
+  await expect(page.getByTestId("settings-usage").getByText("예산 및 알림")).toHaveCount(0);
+  await expect(page.getByTestId("settings-usage").getByText("구독 사용량")).toHaveCount(0);
+
+  await page.keyboard.press("Escape");
+  await expect(shell).toHaveCount(0);
+  await expect(page).toHaveURL(/\/inbox$/);
+  await expect(opener).toBeFocused();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${env("CODEDEN_E2E_URL")}/settings/general`);
+  await expect(shell).toHaveAttribute("data-mode", "fullscreen");
+  await expect(page.getByTestId("mobile-bottom-nav")).toHaveCount(0);
+  await expect(page.getByTestId("settings-scrim")).toHaveCount(0);
+  const mobileBox = await requireBox(shell, "settings mobile fullscreen");
+  expect(mobileBox.width).toBe(390);
+  expect(mobileBox.height).toBe(844);
+  await page.keyboard.press("Escape");
+  await expect(shell).toHaveAttribute("data-index-open", "true");
+  await page.keyboard.press("Escape");
+  await expect(shell).toHaveCount(0);
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${env("CODEDEN_E2E_URL")}/usage`);
+  const usageOverlay = page.getByTestId("usage-overlay");
+  await expect(usageOverlay).toBeVisible();
+  await expect(usageOverlay.getByRole("button", { name: "한도와 경고" })).toHaveCount(0);
+  await expect(usageOverlay.getByRole("button", { name: "어디에 썼나요" })).toBeVisible();
+});

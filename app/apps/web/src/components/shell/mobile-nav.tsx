@@ -170,6 +170,7 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
   const isInbox = activeTab === "inbox";
   const isProjects = activeTab === "projects";
   const isConversations = activeTab === "conversations";
+  const inboxLabel = confirmCount > 0 ? `${t("nav.inbox")} ${confirmCount}` : t("nav.inbox");
 
   const tabClass =
     "outline-none transition-colors focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]";
@@ -183,28 +184,30 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
       <div data-testid="mobile-bottom-nav-pill">
         <Link
           to="/new"
+          aria-label={t("project.tab.chat")}
           data-testid="mobile-tab-conversations"
           data-active={isConversations ? "true" : "false"}
           aria-current={isConversations ? "page" : undefined}
           className={tabClass}
         >
-          <MessageSquare className="size-5 shrink-0" aria-hidden="true" />
+          <MessageSquare className="size-6 shrink-0" aria-hidden="true" />
           <span className="sr-only">{t("project.tab.chat")}</span>
         </Link>
         <Link
           to="/inbox"
+          aria-label={inboxLabel}
           data-testid="mobile-tab-inbox"
           data-active={isInbox ? "true" : "false"}
           aria-current={isInbox ? "page" : undefined}
-          aria-label={confirmCount > 0 ? `${t("nav.inbox")} ${confirmCount}` : t("nav.inbox")}
           className={tabClass}
         >
           <span className="relative inline-flex items-center justify-center">
-            <ShieldCheck className="size-5 shrink-0" aria-hidden="true" />
+            <ShieldCheck className="size-6 shrink-0" aria-hidden="true" />
             {confirmCount > 0 && (
               <span
+                aria-hidden="true"
                 data-testid="mobile-tab-inbox-count"
-                className="absolute -top-1 -right-2 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[var(--nara-select)] px-1 text-[length:var(--t-3xs)] leading-none font-semibold text-[var(--nara-select-ink)] tabular-nums"
+                className="mobile-tab-badge inline-flex items-center justify-center rounded-full bg-[var(--nara-select)] px-1 text-[length:var(--t-3xs)] leading-none font-semibold text-[var(--nara-select-ink)] tabular-nums"
               >
                 {confirmCount}
               </span>
@@ -214,12 +217,13 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
         </Link>
         <Link
           to="/projects"
+          aria-label={t("nav.projects")}
           data-testid="mobile-tab-projects"
           data-active={isProjects ? "true" : "false"}
           aria-current={isProjects ? "page" : undefined}
           className={tabClass}
         >
-          <Folder className="size-5 shrink-0" aria-hidden="true" />
+          <Folder className="size-6 shrink-0" aria-hidden="true" />
           <span className="sr-only">{t("nav.projects")}</span>
         </Link>
       </div>
