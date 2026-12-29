@@ -229,6 +229,7 @@ data class ConnectorHealthSummary(
     val state: ExternalConnectorState,
     val hasCredentials: Boolean,
     val accountLabel: String? = null,
+    val scopes: ImmutableList<String> = persistentListOf(),
     val boundBotCount: Int = 0,
     val lastInboundAtEpochMs: Long? = null,
     val lastOutboundAtEpochMs: Long? = null,
@@ -240,7 +241,7 @@ data class ConnectorHealthSummary(
             "polling" -> "롱폴링"
             "webhook" -> "웹훅"
             "oauth_polling" -> "OAuth 동기화"
-            "imap_smtp" -> "IMAP · SMTP"
+            "imap_smtp" -> "IMAP (읽기 전용)"
             "oauth_rest" -> "OAuth 연결"
             else -> transportMode
         }

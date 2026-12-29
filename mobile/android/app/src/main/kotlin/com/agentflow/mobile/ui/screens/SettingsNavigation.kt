@@ -103,7 +103,7 @@ internal enum class SettingsPage(
     REVIEW(SettingsArea.WORKSPACE, "코드 리뷰", "병렬 리뷰, 계정별 리뷰어와 최대 라운드"),
     APPROVED_MEMORY(SettingsArea.WORKSPACE, "승인한 기억", "새 대화에서 재사용할 승인 기억 확인과 철회"),
     COST(SettingsArea.WORKSPACE, "사용량 · 예산", "비용, 구독 한도와 예산 알림"),
-    CHANNELS(SettingsArea.CONNECT, "서비스 연결", "외부 채널과 소셜 계정 상태", listOf("연결 · 채널", "채널")),
+    CHANNELS(SettingsArea.CONNECT, "연결", "도구 · 채널 · 외부 봇 상태", listOf("연결 · 채널", "서비스 연결", "채널", "도구", "MCP", "외부 봇")),
     DEVICES(SettingsArea.CONNECT, "기기", "기기 연결, 지문 인증과 문제 해결 정보", listOf("기기 · 업데이트", "업데이트")),
     INCIDENTS(SettingsArea.SYSTEM, "안전 · 장애 이력", "장애 기록과 대응"),
     ABOUT(SettingsArea.SYSTEM, "앱 정보", "앱과 서버 버전"),

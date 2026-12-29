@@ -141,6 +141,7 @@ fun SettingsScreen(
     onOpenPersonalAssistant: () -> Unit = {},
     onOpenReference: (String) -> Unit,
     onOpenPairing: () -> Unit,
+    onOpenApprovals: (() -> Unit)? = null,
     onSignOut: () -> Unit,
     devices: Loadable<com.agentflow.mobile.core.model.DeviceOverview>,
     nowMs: Long,
@@ -258,7 +259,18 @@ fun SettingsScreen(
     BackHandler { page = null }
     if (current == SettingsPage.CHANNELS && host != null) {
         androidx.compose.runtime.key(host) {
-            ConnectionBrowser(host, workspace, projects, bots, onOpenPairing, { page = SettingsPage.DEVICES }, { page = null }, modifier, onCloseSettings = onBack)
+            ConnectionBrowser(
+                host = host,
+                workspace = workspace,
+                projects = projects,
+                bots = bots,
+                pair = onOpenPairing,
+                devices = { page = SettingsPage.DEVICES },
+                close = { page = null },
+                modifier = modifier,
+                onCloseSettings = onBack,
+                onOpenApprovals = onOpenApprovals,
+            )
         }
         return
     }

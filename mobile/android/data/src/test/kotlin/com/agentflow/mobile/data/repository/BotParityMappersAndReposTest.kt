@@ -99,12 +99,14 @@ class BotParityMappersAndReposTest {
                 state = "connected",
                 hasCredentials = true,
                 accountLabel = "workspace-a",
+                scopes = listOf("channels:read", "chat:write"),
                 boundBotCount = 2,
             ),
         )
         assertEquals(ExternalConnectorKind.SLACK, connector.kind)
         assertEquals(ExternalConnectorState.CONNECTED, connector.state)
         assertEquals("아웃바운드 소켓", connector.transportLabelKo)
+        assertEquals(listOf("channels:read", "chat:write"), connector.scopes)
     }
 
     @Test

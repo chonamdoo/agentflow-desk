@@ -210,7 +210,7 @@ internal fun AgentConfiguration(
             item { SecondaryActionButton("도구 찾기", tools) }
             item { LoadHint(installs, "설치한 MCP 서버가 없습니다.") { retry++ } }
             items(installs?.getOrNull().orEmpty()) { install ->
-                SettingsRow(install.title, subtitle = "연결한 봇 · " + install.botCount)
+                SettingsRow(install.title, subtitle = mcpBotScopeLabel(install.botCount))
             }
         } else {
             if (section == "적용된 설정") {
