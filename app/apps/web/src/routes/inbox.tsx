@@ -26,7 +26,7 @@ import {
   inboxKindLabel,
   inboxKindMeta,
 } from "@/components/inbox/inbox-entry";
-import { NaraNote, NaraSheet } from "@/components/nara";
+import { NaraSheet } from "@/components/nara";
 import { ConflictCard } from "@/components/project/conflict-card";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import {
@@ -437,7 +437,6 @@ function InboxInspector({
 export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const { data: snapshot } = useSnapshot();
   const { lang, t } = useI18n();
-  const disconnected = useConnectionStore((s) => s.disconnected);
   const loaded = snapshot !== undefined;
   const sessions = snapshot?.sessions ?? [];
   const approvalsQuery = usePendingToolApprovals();
@@ -732,18 +731,6 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
         className="min-h-0 flex-1 overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin"
       >
         <div className="mx-auto flex min-h-full w-full max-w-[680px] flex-col px-6 pt-3 pb-8 max-md:px-4">
-          {disconnected && (
-            <NaraNote
-              tone="offline"
-              title={lang === "ko" ? "오프라인 상태예요" : "You're offline"}
-              reason={
-                lang === "ko"
-                  ? "연결이 복구될 때까지 결정을 보낼 수 없어요."
-                  : "Decisions are locked until the connection returns."
-              }
-              className="mb-4"
-            />
-          )}
           <div
             className={cn(
               "grid flex-1 gap-6",

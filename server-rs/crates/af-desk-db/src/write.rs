@@ -1399,6 +1399,34 @@ impl DeskDb {
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if isolation == "isolated_dir"
+                    && let Some(ref raw_dir) = profile_dir
+                {
+                    let cand_parts = normalize_profile_dir_key(self.data_dir(), raw_dir);
+                    if !cand_parts.is_empty() {
+                        let mut stmt = tx.prepare(
+                            "SELECT profile_dir FROM provider_accounts
+                             WHERE archived_at IS NULL
+                               AND profile_isolation = 'isolated_dir'
+                               AND profile_dir IS NOT NULL",
+                        )?;
+                        let existing_dirs = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                        for row in existing_dirs {
+                            let other_raw = row?;
+                            let other_parts = normalize_profile_dir_key(self.data_dir(), &other_raw);
+                            if !other_parts.is_empty()
+                                && (cand_parts == other_parts
+                                    || cand_parts.starts_with(&other_parts)
+                                    || other_parts.starts_with(&cand_parts))
+                            {
+                                return Err(DbError::Conflict {
+                                    code: "profile_dir_conflict",
+                                    message: "Profile directory is already assigned to another account.".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
                 let priority: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(priority), -1) + 1 FROM provider_accounts WHERE provider_kind = ?1",
                     [&provider_kind],
@@ -6282,6 +6310,41 @@ fn append_account_default_model_on_conn(
     }
     log_allowlist_truncation("initial_seed", &seed.truncated);
     Ok(())
+}
+
+fn normalize_profile_dir_key(data_dir: Option<&Path>, raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
+        return Vec::new();
+    }
+    let path = Path::new(trimmed);
+    let rel = if path.is_absolute() {
+        let Some(base_dir) = data_dir else {
+            return Vec::new();
+        };
+        let canonical_data = std::fs::canonicalize(base_dir).ok();
+        match path.strip_prefix(base_dir) {
+            Ok(stripped) => stripped,
+            Err(_) => match canonical_data
+                .as_deref()
+                .and_then(|base| path.strip_prefix(base).ok())
+            {
+                Some(stripped) => stripped,
+                None => return Vec::new(),
+            },
+        }
+    } else {
+        path
+    };
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            parts.push(seg.to_string_lossy().to_ascii_lowercase());
+        } else {
+            return Vec::new();
+        }
+    }
+    parts
 }
 
 fn normalize_account_default_model_for_allowlist(raw: &str) -> Option<String> {

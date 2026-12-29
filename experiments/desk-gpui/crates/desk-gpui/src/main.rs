@@ -29688,13 +29688,270 @@ impl DeskApp {
         cx.notify();
     }
 
+    pub(crate) fn is_host_notice_bar_compact(center_width: f32) -> bool {
+        center_width < theme::nara_layout::HOST_BAR_MAX_WIDTH_PX + space::S8U
+    }
+
+    pub(crate) fn resolve_host_notice_center_width(
+        workspace_width: f32,
+        fold_tier: ui_components::nara::NaraDesktopTier,
+        workflow_drawer_open: bool,
+        show_diff_drawer: bool,
+        show_wide_media_drawer: bool,
+        overview_side: bool,
+    ) -> f32 {
+        if fold_tier != ui_components::nara::NaraDesktopTier::Wide {
+            return workspace_width;
+        }
+        if workflow_drawer_open {
+            if workspace_width < 760.0 {
+                return workspace_width;
+            }
+            return (workspace_width - dim::legacy::D288).max(theme::nara_layout::ZERO_PX);
+        }
+        if show_diff_drawer {
+            return match resolve_right_drawer_layout(workspace_width, DIFF_PANE_WIDTH_PX) {
+                media_preview::RightDrawerLayout::Side { width_px } => {
+                    (workspace_width - width_px).max(theme::nara_layout::ZERO_PX)
+                }
+                media_preview::RightDrawerLayout::Stacked { .. } => workspace_width,
+            };
+        }
+        if show_wide_media_drawer {
+            return match resolve_right_drawer_layout(workspace_width, IMAGE_PREVIEW_PANE_WIDTH_PX) {
+                media_preview::RightDrawerLayout::Side { width_px } => {
+                    (workspace_width - width_px).max(theme::nara_layout::ZERO_PX)
+                }
+                media_preview::RightDrawerLayout::Stacked { .. } => workspace_width,
+            };
+        }
+        if overview_side {
+            return (workspace_width - theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX)
+                .max(theme::nara_layout::ZERO_PX);
+        }
+        workspace_width
+    }
+
+    pub(crate) fn render_host_notice_banner(
+        &self,
+        center_width: f32,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let host_device_id = self.host_alert_device_id();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let notice = self
+            .surface_state
+            .visible_host_resource_notice(&host_device_id, now_ms)?;
+        let menu_open = self.surface_state.host_alert_menu_open;
+        let can_expand = notice.can_snooze || notice.reason.is_some();
+        let host_bar_compact = Self::is_host_notice_bar_compact(center_width);
+        let host_probe = self.thread_pane.read(cx).layout_probe.clone();
+        let mut action_items: Vec<gpui::AnyElement> = Vec::new();
+        if notice.can_free_disk {
+            action_items.push(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(self.display_lang.text("공간 비우기", "Free space"))
+                    .into_any_element(),
+            );
+        }
+        if can_expand {
+            action_items.push(
+                div()
+                    .id("host-alert-more")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.surface_state.host_alert_menu_open =
+                            !this.surface_state.host_alert_menu_open;
+                        cx.notify();
+                    }))
+                    .child(if menu_open {
+                        self.display_lang.text("접기", "Less")
+                    } else {
+                        self.display_lang.text("더 보기", "More")
+                    })
+                    .into_any_element(),
+            );
+        }
+        let trailing_action = (!action_items.is_empty()).then(|| {
+            div()
+                .flex_shrink_0()
+                .when_some(host_probe.clone(), |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let (Ok(mut map), Some(bounds)) =
+                            (probe.lock(), children.first().copied())
+                        {
+                            map.insert("host-notice-action", bounds);
+                        }
+                    })
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .children(action_items),
+                )
+                .into_any_element()
+        });
+        let expanded_slot = (can_expand && menu_open).then(|| {
+            let reason_el = notice.reason.as_ref().map(|reason| {
+                let el = div()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(reason.clone());
+                if host_bar_compact {
+                    el.w_full()
+                } else {
+                    el.flex_1().min_w_0()
+                }
+            });
+            let snooze_el = notice.can_snooze.then(|| {
+                let device_clear = host_device_id.clone();
+                let device_hour = host_device_id.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .when(host_bar_compact, |row| row.flex_wrap())
+                    .when(!host_bar_compact, |row| row.flex_shrink_0())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(
+                                self.display_lang
+                                    .text("이 기기에서 숨기기", "Hide on this device"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("host-alert-snooze-clear")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s3))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.surface_state
+                                    .snooze_host_alert_until_clear(&device_clear);
+                                cx.notify();
+                            }))
+                            .child(self.display_lang.text("풀릴 때까지", "Until it clears")),
+                    )
+                    .child(
+                        div()
+                            .id("host-alert-snooze-hour")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s3))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let now_ms = chrono::Utc::now().timestamp_millis();
+                                if this
+                                    .surface_state
+                                    .snooze_host_alert_for_hour(&device_hour, now_ms)
+                                {
+                                    this.schedule_host_alert_expiry(cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(self.display_lang.text("1시간", "1 hour")),
+                    )
+            });
+            let content = if host_bar_compact {
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1U))
+                    .children(reason_el)
+                    .children(snooze_el)
+            } else {
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .children(reason_el)
+                    .children(snooze_el)
+            };
+            div()
+                .w_full()
+                .when_some(host_probe.clone(), |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let (Ok(mut map), Some(bounds)) =
+                            (probe.lock(), children.first().copied())
+                        {
+                            map.insert("host-notice-expanded", bounds);
+                        }
+                    })
+                })
+                .child(content)
+                .into_any_element()
+        });
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(space::S4U))
+                .flex()
+                .justify_center()
+                .when_some(host_probe, |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let (Ok(mut map), Some(bounds)) =
+                            (probe.lock(), children.first().copied())
+                        {
+                            map.insert("host-notice-banner", bounds);
+                        }
+                    })
+                })
+                .child(ui_components::nara::nara_host_notice_bar_with_actions(
+                    &notice,
+                    trailing_action,
+                    expanded_slot,
+                    host_bar_compact,
+                    palette,
+                ))
+                .into_any_element(),
+        )
+    }
+
     fn render_mode_body(
         &mut self,
         palette: &'static ThemePalette,
         confirm_count: usize,
         viewport_width: f32,
         viewport_height: f32,
-        host_notice_banner: Option<gpui::AnyElement>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         self.home_mode_active_slot.store(
@@ -29832,8 +30089,26 @@ impl DeskApp {
         });
         let unavailable = matches!(&self.workflow_drawer, WorkflowDrawer::Unavailable(sid)
             if self.is_workflow_chat() && sid == &self.active_session_id && progress.is_none());
+        let workspace_width =
+            available_workspace_width(viewport_width, self.workspace_rail_width(viewport_width));
+        let fold_tier =
+            ui_components::nara::NaraDesktopTier::from_viewport(viewport_width, viewport_height);
+        let workflow_drawer_open = (progress.is_some() && detail.is_some())
+            || session_flow_detail_open
+            || session_artifacts_detail_open;
+        let show_wide_media_drawer = (active_right_panel == ActiveRightPanel::ImagePreview
+            && self.right_panel.image_preview.is_some())
+            || active_right_panel == ActiveRightPanel::LiveSurface;
+        let host_center_width = Self::resolve_host_notice_center_width(
+            workspace_width,
+            fold_tier,
+            workflow_drawer_open,
+            show_diff_drawer,
+            show_wide_media_drawer,
+            overview == overview_rail::OverviewPlacement::Side,
+        );
         let mut center = center;
-        if let Some(banner) = host_notice_banner {
+        if let Some(banner) = self.render_host_notice_banner(host_center_width, palette, cx) {
             center = render_fill_column().child(banner).child(center);
         }
         if let Some(progress) = progress {
@@ -31735,103 +32010,6 @@ impl Render for DeskApp {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.surface_state
             .observe_host_resources(&host_device_id, now_ms);
-        let mut host_notice_banner: Option<gpui::AnyElement> = None;
-        if let Some(notice) = self
-            .surface_state
-            .visible_host_resource_notice(&host_device_id, now_ms)
-        {
-            let menu_open = self.surface_state.host_alert_menu_open;
-            let snooze_slot = notice.can_snooze.then(|| {
-                let device_clear = host_device_id.clone();
-                let device_hour = host_device_id.clone();
-                let mut row = div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .child(
-                        div()
-                            .id("host-alert-more")
-                            .px(px(space::S2U))
-                            .py(px(space::S0_5U))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s2))
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg2))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.surface_state.host_alert_menu_open =
-                                    !this.surface_state.host_alert_menu_open;
-                                cx.notify();
-                            }))
-                            .child(if menu_open { "접기" } else { "더 보기" }),
-                    );
-                if menu_open {
-                    row = row
-                        .child(
-                            div()
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg3))
-                                .child("이 기기에서 숨기기"),
-                        )
-                        .child(
-                            div()
-                                .id("host-alert-snooze-clear")
-                                .px(px(space::S2U))
-                                .py(px(space::S0_5U))
-                                .rounded(px(radius::SM))
-                                .bg(rgb(palette.s3))
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.surface_state
-                                        .snooze_host_alert_until_clear(&device_clear);
-                                    cx.notify();
-                                }))
-                                .child("풀릴 때까지"),
-                        )
-                        .child(
-                            div()
-                                .id("host-alert-snooze-hour")
-                                .px(px(space::S2U))
-                                .py(px(space::S0_5U))
-                                .rounded(px(radius::SM))
-                                .bg(rgb(palette.s3))
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let now_ms = chrono::Utc::now().timestamp_millis();
-                                    if this
-                                        .surface_state
-                                        .snooze_host_alert_for_hour(&device_hour, now_ms)
-                                    {
-                                        this.schedule_host_alert_expiry(cx);
-                                    }
-                                    cx.notify();
-                                }))
-                                .child("1시간"),
-                        );
-                }
-                row.into_any_element()
-            });
-            host_notice_banner = Some(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px(px(space::S4U))
-                    .child(ui_components::nara::nara_host_notice_box_with_snooze(
-                        &notice,
-                        self.display_lang,
-                        menu_open,
-                        snooze_slot,
-                        palette,
-                    ))
-                    .into_any_element(),
-            );
-        }
 
         let unavailable_caps = collect_unavailable_capabilities(
             self.capabilities.as_ref(),
@@ -32035,7 +32213,6 @@ impl Render for DeskApp {
             confirm_count,
             viewport_width,
             viewport_height,
-            host_notice_banner,
             cx,
         ));
         if self.show_target_switcher_menu {

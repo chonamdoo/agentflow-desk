@@ -2,8 +2,8 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
-import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { expectComposerValue } from "./support/composer";
 import { startE2eServer } from "./support/server";
 
 const provider = String.raw`
@@ -310,10 +310,10 @@ test("Nara UX filters, queued 3-buttons & clamp, turn summary/file bundle guard,
     await expect(alert).toHaveCount(0);
     await expect(page.getByTestId("files-tree")).toBeVisible();
     await expect(page.getByText("파일을 선택하세요")).toHaveCount(0);
-    await expect(page.getByTitle("deploy-check.sh", { exact: true })).toBeVisible();
+    await expect(page.getByTestId("file-viewer-title")).toHaveText("deploy-check.sh");
 
     await page
-      .getByRole("button", { name: /Close panel|패널 닫기/ })
+      .getByRole("button", { name: /오른쪽 패널 토글|Toggle right panel/ })
       .first()
       .click();
     const overviewHostRow = page.getByTestId("host-server-row").first();
@@ -387,17 +387,9 @@ test("Nara UX filters, queued 3-buttons & clamp, turn summary/file bundle guard,
     await navBtn.click();
     const drawer = page.getByTestId("mobile-nav");
     await expect(drawer).toBeVisible();
-    await expect(drawer.getByTestId("sidebar-filter-unread")).toContainText("0");
-    await drawer.getByTestId("sidebar-filter-waiting").click();
-    await expect(drawer).toBeVisible();
-    const minTarget = await drawer
-      .getByTestId("sidebar-status-filter")
-      .evaluate((el) =>
-        Math.min(
-          ...Array.from(el.querySelectorAll("button")).map((b) => b.getBoundingClientRect().height),
-        ),
-      );
-    expect(minTarget).toBeGreaterThanOrEqual(43.5);
+    await expect(drawer.getByTestId("sidebar-status-filter")).toHaveCount(0);
+    await expect(drawer.getByTestId("sidebar-pinned-header")).toBeVisible();
+    await expect(drawer.getByTestId("sidebar-pinned-footer")).toBeVisible();
     await drawer.evaluate((el) => {
       el.dispatchEvent(
         new KeyboardEvent("keydown", { key: "Escape", isComposing: true, bubbles: true }),
@@ -422,10 +414,9 @@ test("Nara UX filters, queued 3-buttons & clamp, turn summary/file bundle guard,
     await page.getByTestId("mobile-nav-button").click();
     const landDrawer = page.getByTestId("mobile-nav");
     await expect(landDrawer).toBeVisible();
-    const waitClipped = await landDrawer
-      .getByTestId("sidebar-filter-waiting")
-      .evaluate((el) => el.scrollWidth > el.clientWidth + 1);
-    expect(waitClipped).toBe(false);
+    await expect(landDrawer.getByTestId("sidebar-status-filter")).toHaveCount(0);
+    await expect(landDrawer.getByTestId("sidebar-pinned-header")).toBeVisible();
+    await expect(landDrawer.getByTestId("sidebar-pinned-footer")).toBeVisible();
     await page.keyboard.press("Escape");
   } finally {
     await stopChild(projectServer.child);

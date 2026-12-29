@@ -354,7 +354,7 @@ function SessionTaskMenuRow({
                   actions.togglePin();
                 }}
                 className={cn(
-                  "flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-opacity hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] disabled:opacity-40 pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100",
+                  "flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-opacity hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] disabled:opacity-40 pointer-coarse:size-[var(--sz-control-lg)] pointer-coarse:opacity-100 touch:size-[var(--sz-control-lg)] touch:opacity-100",
                   actions.pinned
                     ? "text-[var(--fg2)] opacity-90 hover:opacity-100 pointer-coarse:hidden touch:hidden"
                     : "opacity-0 group-focus-within/task:opacity-100 group-hover/task:opacity-100",
@@ -374,7 +374,7 @@ function SessionTaskMenuRow({
                 menu={menu}
                 entries={entries}
                 label={`${task.title} actions`}
-                className="size-5 opacity-0 transition-opacity group-focus-within/task:opacity-100 group-hover/task:opacity-100 data-[state=open]:opacity-100 pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
+                className="size-5 opacity-0 transition-opacity group-focus-within/task:opacity-100 group-hover/task:opacity-100 data-[state=open]:opacity-100 pointer-coarse:size-[var(--sz-control-lg)] pointer-coarse:opacity-100 touch:size-[var(--sz-control-lg)] touch:opacity-100"
               />
               <button
                 type="button"
@@ -387,7 +387,7 @@ function SessionTaskMenuRow({
                   onRequestArchive();
                 }}
                 className={cn(
-                  "flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100",
+                  "flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-[var(--sz-control-lg)] pointer-coarse:opacity-100 touch:size-[var(--sz-control-lg)] touch:opacity-100",
                   actions.pinned && "pointer-coarse:hidden touch:hidden",
                 )}
               >
@@ -479,7 +479,7 @@ function SessionChildTaskRow({
               e.stopPropagation();
               setConfirming(true);
             }}
-            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
+            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-[var(--sz-control-lg)] pointer-coarse:opacity-100 touch:size-[var(--sz-control-lg)] touch:opacity-100"
           >
             <Archive className="size-3" />
           </button>
@@ -616,6 +616,7 @@ interface ProjectGroupProps {
   drag?: ProjectDrag;
   position: GroupPosition;
   forceExpand?: boolean;
+  inDrawer?: boolean;
 }
 
 function sameProjectGroupProps(a: ProjectGroupProps, b: ProjectGroupProps): boolean {
@@ -627,6 +628,7 @@ function sameProjectGroupProps(a: ProjectGroupProps, b: ProjectGroupProps): bool
     a.position.index === b.position.index &&
     a.position.count === b.position.count &&
     Boolean(a.forceExpand) === Boolean(b.forceExpand) &&
+    Boolean(a.inDrawer) === Boolean(b.inDrawer) &&
     Boolean(a.drag) === Boolean(b.drag) &&
     a.drag?.isDragging === b.drag?.isDragging &&
     a.drag?.style.transform === b.drag?.style.transform &&
@@ -642,6 +644,7 @@ export const ProjectGroup = memo(function ProjectGroup({
   drag,
   position,
   forceExpand = false,
+  inDrawer = false,
 }: ProjectGroupProps) {
   const { t } = useI18n();
   const navigate = useNavigate();
@@ -879,12 +882,19 @@ export const ProjectGroup = memo(function ProjectGroup({
       )}
       {hasChildTasks && !collapsed && (
         <div
-          ref={restoreScroll}
+          ref={inDrawer ? undefined : restoreScroll}
           data-testid={`sidebar-project-tasks-${project.id}`}
-          onScroll={(event) => {
-            scrollTop.current = event.currentTarget.scrollTop;
-          }}
-          className="scroll-thin mt-[var(--shell-inset)] mr-[var(--shell-inset)] mb-[calc(var(--s2u)-var(--shell-stroke))] ml-3 flex max-h-45 flex-col overflow-y-auto border-l border-line pr-[var(--shell-inset)] pl-[var(--shell-child-gap)]"
+          onScroll={
+            inDrawer
+              ? undefined
+              : (event) => {
+                  scrollTop.current = event.currentTarget.scrollTop;
+                }
+          }
+          className={cn(
+            "mt-[var(--shell-inset)] mr-[var(--shell-inset)] mb-[calc(var(--s2u)-var(--shell-stroke))] ml-3 flex flex-col border-l border-line pr-[var(--shell-inset)] pl-[var(--shell-child-gap)]",
+            !inDrawer && "scroll-thin max-h-45 overflow-y-auto",
+          )}
         >
           {childTasks.map((task) => (
             <ChildTaskRow key={task.id} task={task} />

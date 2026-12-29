@@ -15,7 +15,9 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DynamicHostInterceptorTest {
@@ -160,7 +162,35 @@ class DynamicHostInterceptorTest {
         assertNull(differentPortChain.proceeded?.header("Authorization"))
     }
 
-    private class CapturingChain(private val initialRequest: Request) : Interceptor.Chain {
+    @Test
+    fun liveSurfaceTicketUnauthorizedDoesNotRevokeHostBearerToken() {
+        val registry = ActiveHostRegistry()
+        registry.update("https://desk.tail9f.ts.net", "cds_https_secret")
+        var revoked = false
+        registry.addUnauthorizedListener { revoked = true }
+        val interceptor = DynamicHostInterceptor(registry)
+
+        val wsChain = CapturingChain(
+            Request.Builder().url("https://desk.tail9f.ts.net/ws/live-surface?surfaceId=s-1&ticket=lst_1").build(),
+            responseCode = 401,
+        )
+        interceptor.intercept(wsChain)
+        assertFalse(revoked)
+        assertFalse(registry.snapshot()!!.isRevoked)
+
+        val apiChain = CapturingChain(
+            Request.Builder().url("https://desk.tail9f.ts.net/api/bots").build(),
+            responseCode = 401,
+        )
+        interceptor.intercept(apiChain)
+        assertTrue(revoked)
+        assertTrue(registry.snapshot()!!.isRevoked)
+    }
+
+    private class CapturingChain(
+        private val initialRequest: Request,
+        private val responseCode: Int = 200,
+    ) : Interceptor.Chain {
         var proceeded: Request? = null
 
         override fun request(): Request = initialRequest
@@ -170,8 +200,8 @@ class DynamicHostInterceptorTest {
             return Response.Builder()
                 .request(request)
                 .protocol(Protocol.HTTP_1_1)
-                .code(200)
-                .message("OK")
+                .code(responseCode)
+                .message(if (responseCode == 401) "Unauthorized" else "OK")
                 .body("{}".toResponseBody())
                 .build()
         }

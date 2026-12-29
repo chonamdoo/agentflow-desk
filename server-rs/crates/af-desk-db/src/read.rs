@@ -19,10 +19,10 @@ use crate::models::{
     QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse, ResumableSessionItem,
     RunnerRecord, SessionCompactionPolicySummary, SessionContextUsageSummary, SessionDetail,
     SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord, TokenCountsSummary,
-    TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
-    UsageAutomationsSummary, UsageAveragesSummary, UsageBudgetsResponse, UsageProjectSummary,
-    UsageQueryEcho, UsageReportResponse, UsageSessionRowRecord, UsageSessionSummary,
-    UsageSettingsResponse,
+    TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord, UsageAccountBucket,
+    UsageAutomationsSummary, UsageAveragesSummary, UsageBudgetsResponse, UsageDailyAccountRow,
+    UsageProjectSummary, UsageQueryEcho, UsageReportResponse, UsageSessionRowRecord,
+    UsageSessionSummary, UsageSettingsResponse,
 };
 use crate::role_sessions::open_role_sessions_newest_first;
 use crate::settings::{
@@ -2137,6 +2137,7 @@ impl DeskDb {
             project_id: filters.project_id.map(str::trim).filter(|s| !s.is_empty()),
             allowed_project_ids: filters.allowed_project_ids,
             provider: filters.provider.map(str::trim).filter(|s| !s.is_empty()),
+            account_id: filters.account_id.map(str::trim).filter(|s| !s.is_empty()),
             model: filters.model.map(str::trim).filter(|s| !s.is_empty()),
             role: parse_usage_role_filter(filters.role),
             source: parse_usage_source_filter(filters.source),
@@ -2159,7 +2160,12 @@ impl DeskDb {
                 .entry("unassigned".to_string())
                 .or_insert_with(|| "홈 · 봇".to_string());
 
-            let ProviderAccountMetadata { mut billing, .. } = load_provider_account_metadata(conn)?;
+            let ProviderAccountMetadata {
+                mut billing,
+                labels: account_labels,
+                scopes: account_scopes,
+                ..
+            } = load_provider_account_metadata(conn)?;
 
             let mut totals = empty_totals();
             let mut total_sessions: HashSet<String> = HashSet::new();
@@ -2167,6 +2173,14 @@ impl DeskDb {
                 BTreeMap::new();
             let mut provider_map: BTreeMap<String, (TokenCountsSummary, HashSet<String>)> =
                 BTreeMap::new();
+            let mut account_map: BTreeMap<
+                (String, String),
+                (TokenCountsSummary, HashSet<String>, &'static str),
+            > = BTreeMap::new();
+            let mut account_day_map: BTreeMap<
+                (String, String, String),
+                (TokenCountsSummary, HashSet<String>, &'static str),
+            > = BTreeMap::new();
             let mut model_map: BTreeMap<String, (TokenCountsSummary, HashSet<String>)> =
                 BTreeMap::new();
             let mut project_map: BTreeMap<String, (TokenCountsSummary, HashSet<String>)> =
@@ -2176,6 +2190,7 @@ impl DeskDb {
 
             let day_len = days.len();
             let mut series_provider: HashMap<String, SeriesAccumulator> = HashMap::new();
+            let mut series_account: HashMap<String, SeriesAccumulator> = HashMap::new();
             let mut series_model: HashMap<String, SeriesAccumulator> = HashMap::new();
             let mut series_project: HashMap<String, SeriesAccumulator> = HashMap::new();
             let mut series_role: HashMap<String, SeriesAccumulator> = HashMap::new();
@@ -2196,14 +2211,45 @@ impl DeskDb {
                     continue;
                 }
                 let norm_provider = normalize_usage_provider_id(&row.provider);
+                let raw_account_trimmed = row.account_id.trim();
+                let registered_exact = account_scopes
+                    .get(raw_account_trimmed)
+                    .is_some_and(|scope| scope.provider == norm_provider);
+                let norm_account_id =
+                    resolve_usage_account_id(&norm_provider, &row.account_id, registered_exact);
+                let registered_match = account_scopes
+                    .get(&norm_account_id)
+                    .is_some_and(|scope| scope.provider == norm_provider);
+                let account_source =
+                    usage_account_source(&norm_provider, &norm_account_id, registered_match);
+                let account_label = registered_match
+                    .then(|| account_labels.get(&norm_account_id).map(String::as_str))
+                    .flatten()
+                    .unwrap_or(&norm_account_id);
+                let account_key = format!("{norm_provider}:{norm_account_id}");
                 let norm_role = normalize_usage_role(&row.role);
                 let norm_source = normalize_usage_source(&row.source, row.automation_id.as_deref());
+                if let Some(want_account) = effective_filters.account_id {
+                    let want_norm = resolve_usage_account_id(
+                        &norm_provider,
+                        want_account,
+                        account_scopes
+                            .get(want_account)
+                            .is_some_and(|scope| scope.provider == norm_provider),
+                    );
+                    if norm_account_id != want_norm {
+                        continue;
+                    }
+                }
                 if !row_matches_filters(
                     &row,
                     &norm_provider,
                     norm_role,
                     norm_source,
-                    &effective_filters,
+                    &UsageReportFilters {
+                        account_id: None,
+                        ..effective_filters
+                    },
                 ) {
                     continue;
                 }
@@ -2252,7 +2298,7 @@ impl DeskDb {
 
                 add_bucket_usage(
                     day_map
-                        .entry(day)
+                        .entry(day.clone())
                         .or_insert_with(|| (empty_totals(), HashSet::new())),
                     &sample,
                     &row.session_id,
@@ -2282,11 +2328,23 @@ impl DeskDb {
                 );
                 add_bucket_usage(
                     provider_map
-                        .entry(row.provider.clone())
+                        .entry(norm_provider.clone())
                         .or_insert_with(|| (empty_totals(), HashSet::new())),
                     &sample,
                     &row.session_id,
                 );
+                {
+                    let acc_entry = account_map
+                        .entry((norm_provider.clone(), norm_account_id.clone()))
+                        .or_insert_with(|| (empty_totals(), HashSet::new(), account_source));
+                    add_usage(&mut acc_entry.0, &sample);
+                    acc_entry.1.insert(row.session_id.clone());
+                    let acc_day_entry = account_day_map
+                        .entry((day, norm_provider.clone(), norm_account_id.clone()))
+                        .or_insert_with(|| (empty_totals(), HashSet::new(), account_source));
+                    add_usage(&mut acc_day_entry.0, &sample);
+                    acc_day_entry.1.insert(row.session_id.clone());
+                }
                 add_bucket_usage(
                     initiator_map
                         .entry(
@@ -2317,6 +2375,15 @@ impl DeskDb {
                     &mut series_provider,
                     &norm_provider,
                     usage_provider_label(&norm_provider),
+                    &series_input,
+                );
+                record_series_sample_with_meta(
+                    &mut series_account,
+                    &account_key,
+                    account_label,
+                    Some(&norm_provider),
+                    Some(&norm_account_id),
+                    Some(account_source),
                     &series_input,
                 );
                 record_series_sample(&mut series_model, &row.model, &row.model, &series_input);
@@ -2363,6 +2430,7 @@ impl DeskDb {
                     .or_insert_with(|| SessionRowAccumulator {
                         project_id: clean_pid.clone(),
                         provider: norm_provider.clone(),
+                        account_id: norm_account_id.clone(),
                         model: row.model.clone(),
                         role: norm_role.to_string(),
                         source: norm_source.to_string(),
@@ -2388,6 +2456,7 @@ impl DeskDb {
                     sess.last_at = dt_utc;
                     sess.model = row.model.clone();
                     sess.provider = norm_provider;
+                    sess.account_id = norm_account_id;
                 }
             }
 
@@ -2398,6 +2467,50 @@ impl DeskDb {
                 .map(|id| (id.clone(), usage_provider_label(id).to_string()))
                 .collect();
             let by_provider = map_session_buckets(provider_map, Some(&provider_names));
+            let resolve_account_label = |provider: &str, account_id: &str| {
+                account_scopes
+                    .get(account_id)
+                    .is_some_and(|scope| scope.provider == provider)
+                    .then(|| account_labels.get(account_id).cloned())
+                    .flatten()
+                    .unwrap_or_else(|| account_id.to_string())
+            };
+            let by_account: Vec<UsageAccountBucket> = account_map
+                .into_iter()
+                .map(
+                    |((provider, account_id), (mut acc_totals, sessions, account_source))| {
+                        finalize_summary(&mut acc_totals, sessions.len());
+                        let label = resolve_account_label(&provider, &account_id);
+                        UsageAccountBucket {
+                            key: format!("{provider}:{account_id}"),
+                            host_id: None,
+                            provider,
+                            account_id,
+                            label,
+                            account_source: Some(account_source.to_string()),
+                            totals: acc_totals,
+                        }
+                    },
+                )
+                .collect();
+            let daily_by_account: Vec<UsageDailyAccountRow> = account_day_map
+                .into_iter()
+                .map(
+                    |((date, provider, account_id), (mut acc_totals, sessions, account_source))| {
+                        finalize_summary(&mut acc_totals, sessions.len());
+                        let label = resolve_account_label(&provider, &account_id);
+                        UsageDailyAccountRow {
+                            date,
+                            host_id: None,
+                            provider,
+                            account_id,
+                            label,
+                            account_source: Some(account_source.to_string()),
+                            totals: acc_totals,
+                        }
+                    },
+                )
+                .collect();
             let by_model = map_session_buckets(model_map, None);
             let by_project = map_session_buckets(project_map, Some(&project_names));
             let by_initiator_kind = map_session_buckets(initiator_map, None);
@@ -2417,6 +2530,7 @@ impl DeskDb {
             series.insert("project".to_string(), finalize_series(series_project));
             series.insert("role".to_string(), finalize_series(series_role));
             series.insert("source".to_string(), finalize_series(series_source));
+            let account_series = finalize_series(series_account);
 
             let session_meta = load_session_report_metadata(conn)?;
             let mut merged_prs = 0i64;
@@ -2458,6 +2572,7 @@ impl DeskDb {
                         project_id: acc.project_id,
                         project_name,
                         provider: acc.provider,
+                        account_id: Some(acc.account_id),
                         model: acc.model,
                         role: acc.role,
                         source: acc.source,
@@ -2528,8 +2643,10 @@ impl DeskDb {
             let query = UsageQueryEcho {
                 from: from_date.format("%Y-%m-%d").to_string(),
                 to: to_date.format("%Y-%m-%d").to_string(),
+                host_id: None,
                 project_id: effective_filters.project_id.map(ToString::to_string),
                 provider: effective_filters.provider.map(normalize_usage_provider_id),
+                account_id: effective_filters.account_id.map(ToString::to_string),
                 model: effective_filters.model.map(ToString::to_string),
                 role: effective_filters.role.map(ToString::to_string),
                 source: effective_filters.source.map(ToString::to_string),
@@ -2538,12 +2655,14 @@ impl DeskDb {
             Ok(UsageReportResponse {
                 from: from.to_string(),
                 to: to.to_string(),
+                host_id: None,
                 query,
                 timezone,
                 days,
                 totals: totals.clone(),
                 previous_totals,
                 series,
+                account_series,
                 top_sessions,
                 automations: UsageAutomationsSummary {
                     manual_cost_usd: round_usd(manual_acc.known_cost_usd),
@@ -2567,6 +2686,8 @@ impl DeskDb {
                 billing,
                 by_day,
                 by_provider,
+                by_account,
+                daily_by_account,
                 by_model,
                 by_project,
                 by_initiator_kind,
@@ -2603,6 +2724,7 @@ impl DeskDb {
         struct AfRunLedgerRow {
             session_id: String,
             provider: String,
+            account_id: String,
             model: String,
             project_id: Option<String>,
             role: String,
@@ -2636,6 +2758,7 @@ impl DeskDb {
             project_id: filters.project_id.map(str::trim).filter(|s| !s.is_empty()),
             allowed_project_ids: filters.allowed_project_ids,
             provider: filters.provider.map(str::trim).filter(|s| !s.is_empty()),
+            account_id: filters.account_id.map(str::trim).filter(|s| !s.is_empty()),
             model: filters.model.map(str::trim).filter(|s| !s.is_empty()),
             role: parse_usage_role_filter(filters.role),
             source: parse_usage_source_filter(filters.source),
@@ -2673,7 +2796,7 @@ impl DeskDb {
                     effective_filters.allowed_project_ids,
                 );
             let sql = format!(
-                "SELECT u.session_id, u.provider, u.model, COALESCE(NULLIF(TRIM(u.project_id), ''), NULLIF(TRIM(s.project_id), '')), u.role, u.source, u.automation_id, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens, u.reported_cost_usd, u.ts, u.cache_write_5m_tokens, u.cache_write_1h_tokens, {AF_RUN_SQL_EXPR}, {AF_TASK_SQL_EXPR}
+                "SELECT u.session_id, u.provider, COALESCE(u.account_id, ''), u.model, COALESCE(NULLIF(TRIM(u.project_id), ''), NULLIF(TRIM(s.project_id), '')), u.role, u.source, u.automation_id, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens, u.reasoning_tokens, u.reported_cost_usd, u.ts, u.cache_write_5m_tokens, u.cache_write_1h_tokens, {AF_RUN_SQL_EXPR}, {AF_TASK_SQL_EXPR}
                  FROM usage_ledger u
                  INNER JOIN sessions s ON s.id = u.session_id
                  {where_sql}
@@ -2684,22 +2807,23 @@ impl DeskDb {
                 Ok(AfRunLedgerRow {
                     session_id: r.get(0)?,
                     provider: r.get(1)?,
-                    model: r.get(2)?,
-                    project_id: r.get(3)?,
-                    role: r.get(4)?,
-                    source: r.get(5)?,
-                    automation_id: r.get(6)?,
-                    input_tokens: r.get(7)?,
-                    output_tokens: r.get(8)?,
-                    cache_read_tokens: r.get(9)?,
-                    cache_write_tokens: r.get(10)?,
-                    reasoning_tokens: r.get(11)?,
-                    reported_cost_usd: r.get(12)?,
-                    ts: r.get(13)?,
-                    cache_write_5m_tokens: r.get(14)?,
-                    cache_write_1h_tokens: r.get(15)?,
-                    af_run: r.get(16)?,
-                    af_task: r.get(17)?,
+                    account_id: r.get(2)?,
+                    model: r.get(3)?,
+                    project_id: r.get(4)?,
+                    role: r.get(5)?,
+                    source: r.get(6)?,
+                    automation_id: r.get(7)?,
+                    input_tokens: r.get(8)?,
+                    output_tokens: r.get(9)?,
+                    cache_read_tokens: r.get(10)?,
+                    cache_write_tokens: r.get(11)?,
+                    reasoning_tokens: r.get(12)?,
+                    reported_cost_usd: r.get(13)?,
+                    ts: r.get(14)?,
+                    cache_write_5m_tokens: r.get(15)?,
+                    cache_write_1h_tokens: r.get(16)?,
+                    af_run: r.get(17)?,
+                    af_task: r.get(18)?,
                 })
             })?;
 
@@ -2720,9 +2844,10 @@ impl DeskDb {
                 let norm_provider = normalize_usage_provider_id(&row.provider);
                 let norm_role = normalize_usage_role(&row.role);
                 let norm_source = normalize_usage_source(&row.source, row.automation_id.as_deref());
-                if !usage_row_matches_filters(
+                if !usage_row_matches_filters_with_account(
                     &row.model,
                     &norm_provider,
+                    &row.account_id,
                     norm_role,
                     norm_source,
                     &effective_filters,
@@ -3889,7 +4014,8 @@ impl DeskDb {
                     }
                     None => {
                         auth_generation == 0
-                            && record.account_id == format!("default:{norm_provider}")
+                            && (record.account_id == format!("default:{norm_provider}")
+                                || record.account_id == format!("host:{norm_provider}"))
                     }
                 };
                 if !active_for_scope {

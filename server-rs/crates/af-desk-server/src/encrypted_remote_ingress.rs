@@ -156,6 +156,7 @@ pub fn permission_scope_for_role(role: RemoteRole) -> &'static str {
 pub struct VerifiedRemoteSession {
     device_id: String,
     device_key_epoch: u64,
+    permission_epoch: u64,
     host_key_epoch: u64,
     connection_id: String,
     connection_generation: u64,
@@ -170,6 +171,7 @@ impl fmt::Debug for VerifiedRemoteSession {
         f.debug_struct("VerifiedRemoteSession")
             .field("device_id", &self.device_id)
             .field("device_key_epoch", &self.device_key_epoch)
+            .field("permission_epoch", &self.permission_epoch)
             .field("host_key_epoch", &self.host_key_epoch)
             .field("connection_id", &self.connection_id)
             .field("connection_generation", &self.connection_generation)
@@ -184,6 +186,7 @@ impl fmt::Debug for VerifiedRemoteSession {
 struct VerifiedHandshakeParams {
     device_id: String,
     device_key_epoch: u64,
+    permission_epoch: u64,
     host_key_epoch: u64,
     connection_id: String,
     connection_generation: u64,
@@ -198,6 +201,7 @@ impl VerifiedRemoteSession {
         Self {
             device_id: params.device_id,
             device_key_epoch: params.device_key_epoch,
+            permission_epoch: params.permission_epoch,
             host_key_epoch: params.host_key_epoch,
             connection_id: params.connection_id,
             connection_generation: params.connection_generation,
@@ -214,6 +218,10 @@ impl VerifiedRemoteSession {
 
     pub const fn device_key_epoch(&self) -> u64 {
         self.device_key_epoch
+    }
+
+    pub const fn permission_epoch(&self) -> u64 {
+        self.permission_epoch
     }
 
     pub const fn host_key_epoch(&self) -> u64 {
@@ -1501,8 +1509,10 @@ pub struct EncryptedRemoteSessionHub {
     ticket_issuer: ResumptionTicketIssuer,
     sessions: BTreeMap<String, ActiveSessionEntry>,
     device_coordinators: BTreeMap<String, HandoverCoordinator>,
+    device_permission_epochs: BTreeMap<String, u64>,
     issued_ticket_ids_by_device: BTreeMap<String, Vec<([u8; REMOTE_TICKET_ID_LEN], u64)>>,
     revoked_ticket_ids: BTreeMap<[u8; REMOTE_TICKET_ID_LEN], u64>,
+    revoked_ticket_hashes: BTreeMap<String, u64>,
 }
 
 impl EncryptedRemoteSessionHub {
@@ -1518,18 +1528,28 @@ impl EncryptedRemoteSessionHub {
             ticket_issuer,
             sessions: BTreeMap::new(),
             device_coordinators: BTreeMap::new(),
+            device_permission_epochs: BTreeMap::new(),
             issued_ticket_ids_by_device: BTreeMap::new(),
             revoked_ticket_ids: BTreeMap::new(),
+            revoked_ticket_hashes: BTreeMap::new(),
         }
     }
 
     fn prune_expired_tickets(&mut self, now_ms: u64) {
         self.revoked_ticket_ids.retain(|_, exp| *exp > now_ms);
+        self.revoked_ticket_hashes.retain(|_, exp| *exp > now_ms);
         for issued in self.issued_ticket_ids_by_device.values_mut() {
             issued.retain(|(_, exp)| *exp > now_ms);
         }
         self.issued_ticket_ids_by_device
             .retain(|_, issued| !issued.is_empty());
+    }
+
+    fn device_permission_epoch(&self, device_id: &str) -> u64 {
+        self.device_permission_epochs
+            .get(device_id)
+            .copied()
+            .unwrap_or(1)
     }
 
     pub fn disabled(host_id: &str, host_key_epoch: u64) -> Result<Self, RemoteIngressError> {
@@ -1573,6 +1593,19 @@ impl EncryptedRemoteSessionHub {
         &mut self,
         record: af_protocol::ApprovedDeviceRecord,
     ) -> Result<(), RemoteIngressError> {
+        self.seed_approved_device_with_permission_epoch(record, 1)
+    }
+
+    pub fn seed_approved_device_with_permission_epoch(
+        &mut self,
+        record: af_protocol::ApprovedDeviceRecord,
+        permission_epoch: u64,
+    ) -> Result<(), RemoteIngressError> {
+        if permission_epoch < 1 {
+            return Err(RemoteIngressError::InvalidFrame(
+                "invalid_permission_epoch".to_owned(),
+            ));
+        }
         let role = role_from_permission_scope(&record.permission_scope)
             .ok_or(RemoteIngressError::InvalidScope)?;
         let identity_public_key =
@@ -1580,16 +1613,82 @@ impl EncryptedRemoteSessionHub {
         let paired = PairedDeviceRecord {
             device_id: record.device_id.clone(),
             device_key_epoch: record.device_key_epoch,
-            permission_epoch: 1,
+            permission_epoch,
             identity_public_key,
             noise_static_public_key: *record.device_noise_pubkey.as_bytes(),
             role,
             allowed_project_ids: record.allowed_project_ids.clone(),
             revoked: record.revoked_at_ms.is_some(),
         };
+        let device_id = record.device_id.clone();
         self.registry.seed_approved_device(record)?;
         self.allowlist.register(paired)?;
+        self.device_permission_epochs
+            .insert(device_id, permission_epoch);
         Ok(())
+    }
+
+    pub fn hydrate_from_durable_store(
+        &mut self,
+        db: &af_desk_db::migrate::DeskDb,
+        now_ms: u64,
+    ) -> Result<usize, RemoteIngressError> {
+        let Some(host_state) = db
+            .get_remote_host_identity(&self.config.host_id)
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?
+        else {
+            return Ok(0);
+        };
+        if host_state.host_key_epoch != self.config.host_key_epoch {
+            return Err(RemoteIngressError::HandshakeFailed(
+                "host_key_epoch_mismatch".to_owned(),
+            ));
+        }
+        self.registry
+            .set_host_key_epoch(host_state.host_key_epoch)?;
+        let mut next_registry =
+            DeviceApprovalRegistry::new(self.config.host_id.clone(), host_state.host_key_epoch)?;
+        let mut next_allowlist = DeviceAllowlist::new();
+        let mut next_permission_epochs = BTreeMap::new();
+        let devices = db
+            .list_remote_device_permissions(&self.config.host_id)
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        let mut hydrated = 0usize;
+        for row in devices {
+            let record = row
+                .to_approved_device_record()
+                .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+            let role = role_from_permission_scope(&record.permission_scope)
+                .ok_or(RemoteIngressError::InvalidScope)?;
+            let identity_public_key =
+                IdentityPublicKey::from_bytes(record.device_identity_pubkey.as_bytes())?;
+            let paired = PairedDeviceRecord {
+                device_id: record.device_id.clone(),
+                device_key_epoch: record.device_key_epoch,
+                permission_epoch: row.permission_epoch,
+                identity_public_key,
+                noise_static_public_key: *record.device_noise_pubkey.as_bytes(),
+                role,
+                allowed_project_ids: record.allowed_project_ids.clone(),
+                revoked: record.revoked_at_ms.is_some(),
+            };
+            let device_id = record.device_id.clone();
+            next_registry.seed_approved_device(record)?;
+            next_allowlist.register(paired)?;
+            next_permission_epochs.insert(device_id, row.permission_epoch);
+            hydrated = hydrated.saturating_add(1);
+        }
+        let blocked_hashes = db
+            .list_revoked_remote_resumption_ticket_hashes(&self.config.host_id, now_ms)
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        self.registry = next_registry;
+        self.allowlist = next_allowlist;
+        self.device_permission_epochs = next_permission_epochs;
+        for (hash, exp) in blocked_hashes {
+            self.revoked_ticket_hashes.insert(hash, exp);
+        }
+        self.prune_expired_tickets(now_ms);
+        Ok(hydrated)
     }
 
     pub fn begin_handshake(
@@ -1744,6 +1843,7 @@ impl EncryptedRemoteSessionHub {
         let session = VerifiedRemoteSession::from_verified_handshake(VerifiedHandshakeParams {
             device_id: record.device_id.clone(),
             device_key_epoch: record.device_key_epoch,
+            permission_epoch: self.device_permission_epoch(&record.device_id),
             host_key_epoch: pending.host_key_epoch,
             connection_id: pending.connection_id.clone(),
             connection_generation: session_generation,
@@ -1764,6 +1864,60 @@ impl EncryptedRemoteSessionHub {
 
     pub fn finish_resume_handshake(
         &mut self,
+        host_mode: HostMode,
+        pending: PendingRemoteHandshake,
+        ciphertext: &[u8],
+        activate_immediately: bool,
+        now_ms: u64,
+    ) -> Result<
+        (
+            RemoteChannelHandle,
+            VerifiedRemoteSession,
+            VerifiedResumptionTicket,
+            ChannelCancellation,
+        ),
+        RemoteIngressError,
+    > {
+        self.finish_resume_handshake_inner(
+            None,
+            host_mode,
+            pending,
+            ciphertext,
+            activate_immediately,
+            now_ms,
+        )
+    }
+
+    pub fn finish_resume_handshake_durable(
+        &mut self,
+        db: &af_desk_db::migrate::DeskDb,
+        host_mode: HostMode,
+        pending: PendingRemoteHandshake,
+        ciphertext: &[u8],
+        activate_immediately: bool,
+        now_ms: u64,
+    ) -> Result<
+        (
+            RemoteChannelHandle,
+            VerifiedRemoteSession,
+            VerifiedResumptionTicket,
+            ChannelCancellation,
+        ),
+        RemoteIngressError,
+    > {
+        self.finish_resume_handshake_inner(
+            Some(db),
+            host_mode,
+            pending,
+            ciphertext,
+            activate_immediately,
+            now_ms,
+        )
+    }
+
+    fn finish_resume_handshake_inner(
+        &mut self,
+        durable_db: Option<&af_desk_db::migrate::DeskDb>,
         host_mode: HostMode,
         pending: PendingRemoteHandshake,
         ciphertext: &[u8],
@@ -1809,13 +1963,51 @@ impl EncryptedRemoteSessionHub {
             &mut self.ticket_issuer,
             now_ms,
         )?;
-        if self.revoked_ticket_ids.contains_key(&ticket.ticket_id) {
+        let ticket_hash = af_desk_db::remote_trust::ticket_id_sha256_hex(&ticket.ticket_id);
+        if self.revoked_ticket_ids.contains_key(&ticket.ticket_id)
+            || self.revoked_ticket_hashes.contains_key(&ticket_hash)
+        {
             return Err(RemoteIngressError::DeviceRevoked);
+        }
+        if let Some(db) = durable_db {
+            db.consume_remote_resumption_ticket(
+                af_desk_db::remote_trust::ConsumeRemoteResumptionTicketInput {
+                    host_id: &self.config.host_id,
+                    ticket_id: &ticket.ticket_id,
+                    host_key_epoch: pending.host_key_epoch,
+                    device_id: &record.device_id,
+                    device_key_epoch: record.device_key_epoch,
+                    permission_epoch: ticket.permission_epoch,
+                    role,
+                    now_ms,
+                },
+            )
+            .map_err(|err| match err {
+                af_desk_db::DbError::Forbidden {
+                    code: "device_revoked" | "ticket_revoked",
+                    ..
+                }
+                | af_desk_db::DbError::Conflict {
+                    code: "ticket_replayed",
+                    ..
+                } => RemoteIngressError::DeviceRevoked,
+                af_desk_db::DbError::NotFound {
+                    code: "device_not_found",
+                    ..
+                } => RemoteIngressError::DeviceNotFound,
+                af_desk_db::DbError::Forbidden { code, .. }
+                | af_desk_db::DbError::Gone { code, .. }
+                | af_desk_db::DbError::NotFound { code, .. } => {
+                    RemoteIngressError::HandshakeFailed(code.to_owned())
+                }
+                other => RemoteIngressError::HandshakeFailed(other.to_string()),
+            })?;
         }
         let candidate_generation = self.allocate_next_generation(&record.device_id);
         let session = VerifiedRemoteSession::from_verified_handshake(VerifiedHandshakeParams {
             device_id: record.device_id.clone(),
             device_key_epoch: record.device_key_epoch,
+            permission_epoch: ticket.permission_epoch,
             host_key_epoch: pending.host_key_epoch,
             connection_id: pending.connection_id,
             connection_generation: candidate_generation,
@@ -1834,6 +2026,8 @@ impl EncryptedRemoteSessionHub {
             handle.close();
             return Err(err);
         }
+        self.revoked_ticket_hashes
+            .insert(ticket_hash, ticket.expires_at_ms);
         if let Some(issued) = self.issued_ticket_ids_by_device.get_mut(&record.device_id) {
             issued.retain(|(id, _)| id != &ticket.ticket_id);
         }
@@ -2059,11 +2253,12 @@ impl EncryptedRemoteSessionHub {
     ) -> Result<RemoteResumptionTicketEnvelope, RemoteIngressError> {
         self.prune_expired_tickets(now_ms);
         self.verify_session_trust(session, now_ms)?;
+        let permission_epoch = self.device_permission_epoch(session.device_id());
         let ticket = self.ticket_issuer.issue_ticket(TicketIssueRequest {
             device_id: session.device_id(),
             host_key_epoch: session.host_key_epoch(),
             device_key_epoch: session.device_key_epoch(),
-            permission_epoch: 1,
+            permission_epoch,
             role: session.role(),
             client_seq,
             server_seq,
@@ -2073,6 +2268,32 @@ impl EncryptedRemoteSessionHub {
             .entry(session.device_id().to_owned())
             .or_default()
             .push((*ticket.ticket_id.as_bytes(), ticket.expires_at_ms));
+        Ok(ticket)
+    }
+
+    pub fn issue_resume_ticket_durable(
+        &mut self,
+        db: &af_desk_db::migrate::DeskDb,
+        session: &VerifiedRemoteSession,
+        client_seq: u64,
+        server_seq: u64,
+        now_ms: u64,
+    ) -> Result<RemoteResumptionTicketEnvelope, RemoteIngressError> {
+        let ticket = self.issue_resume_ticket(session, client_seq, server_seq, now_ms)?;
+        db.record_remote_resumption_ticket_issued(
+            af_desk_db::remote_trust::RecordRemoteResumptionTicketInput {
+                host_id: &self.config.host_id,
+                ticket_id: ticket.ticket_id.as_bytes(),
+                host_key_epoch: ticket.host_key_epoch,
+                device_id: &ticket.device_id,
+                device_key_epoch: ticket.device_key_epoch,
+                permission_epoch: ticket.permission_epoch,
+                role: ticket.role,
+                issued_at_ms: now_ms,
+                expires_at_ms: ticket.expires_at_ms,
+            },
+        )
+        .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
         Ok(ticket)
     }
 
@@ -2092,6 +2313,9 @@ impl EncryptedRemoteSessionHub {
             return Err(RemoteIngressError::HandshakeFailed(
                 "host_key_epoch_mismatch".to_owned(),
             ));
+        }
+        if session.permission_epoch() != self.device_permission_epoch(session.device_id()) {
+            return Err(RemoteIngressError::DeviceRevoked);
         }
         self.registry.verify_resume_allowed(
             session.device_id(),
@@ -2494,6 +2718,8 @@ impl EncryptedRemoteSessionHub {
                 for (id, exp) in ids {
                     if exp > revoked_at_ms {
                         self.revoked_ticket_ids.insert(id, exp);
+                        self.revoked_ticket_hashes
+                            .insert(af_desk_db::remote_trust::ticket_id_sha256_hex(&id), exp);
                     }
                 }
                 count
@@ -2510,6 +2736,232 @@ impl EncryptedRemoteSessionHub {
             invalidated_tickets,
             transport_closed,
         })
+    }
+
+    pub fn revoke_device_durable(
+        &mut self,
+        db: &af_desk_db::migrate::DeskDb,
+        device_id: &str,
+        actor: &str,
+        revoked_at_ms: u64,
+    ) -> Result<
+        (
+            af_desk_db::remote_trust::RemoteDeviceRevocationReport,
+            DeviceRevocationReport,
+        ),
+        RemoteIngressError,
+    > {
+        let db_report = db
+            .revoke_remote_device(&self.config.host_id, device_id, actor, revoked_at_ms)
+            .map_err(|err| match err {
+                af_desk_db::DbError::NotFound {
+                    code: "device_not_found",
+                    ..
+                } => RemoteIngressError::DeviceNotFound,
+                other => RemoteIngressError::HandshakeFailed(other.to_string()),
+            })?;
+        let hub_report = if self
+            .registry
+            .get(device_id)
+            .is_some_and(|rec| rec.revoked_at_ms.is_none())
+        {
+            self.revoke_device(device_id, revoked_at_ms)?
+        } else {
+            DeviceRevocationReport {
+                invalidation: DeviceInvalidationEvent {
+                    device_id: device_id.to_owned(),
+                    new_device_key_epoch: db_report.new_device_key_epoch,
+                    revoked_at_ms: db_report.revoked_at_ms,
+                    registry_revocation_seq: db_report.revocation_seq,
+                },
+                cancelled_e2ee: 0,
+                cancelled_ws: 0,
+                cancelled_sse: 0,
+                cancelled_live_surface: 0,
+                invalidated_tickets: db_report.invalidated_tickets,
+                transport_closed: false,
+            }
+        };
+        Ok((db_report, hub_report))
+    }
+
+    pub fn update_device_permissions_durable(
+        &mut self,
+        db: &af_desk_db::migrate::DeskDb,
+        input: af_desk_db::remote_trust::UpdateRemoteDevicePermissionsInput<'_>,
+    ) -> Result<(af_desk_db::remote_trust::RemoteDevicePermissionRow, usize), RemoteIngressError>
+    {
+        if input.host_id != self.config.host_id {
+            return Err(RemoteIngressError::HandshakeFailed(
+                "host_id_mismatch".to_owned(),
+            ));
+        }
+        let device_id = input.device_id.to_owned();
+        let now_ms = input.now_ms;
+        let (row, invalidated) =
+            db.update_remote_device_permissions(input)
+                .map_err(|err| match err {
+                    af_desk_db::DbError::NotFound {
+                        code: "device_not_found",
+                        ..
+                    } => RemoteIngressError::DeviceNotFound,
+                    af_desk_db::DbError::Forbidden {
+                        code: "device_revoked",
+                        ..
+                    } => RemoteIngressError::DeviceRevoked,
+                    other => RemoteIngressError::HandshakeFailed(other.to_string()),
+                })?;
+        self.device_permission_epochs
+            .insert(device_id.clone(), row.permission_epoch);
+        let stale_cids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, entry)| entry.session.device_id() == device_id)
+            .map(|(cid, _)| cid.clone())
+            .collect();
+        for cid in stale_cids {
+            if let Some(mut entry) = self.sessions.remove(&cid) {
+                entry.closed = true;
+                for state in entry.streams.values_mut() {
+                    state.closed = true;
+                }
+                entry.transport.close();
+                let _ = entry.active_tx.send(false);
+                let _ = entry.e2ee_tx.send(true);
+                entry.prune_closed_channels();
+                for ch in entry.channels {
+                    ch.cancel();
+                }
+            }
+        }
+        if let Some(ids) = self.issued_ticket_ids_by_device.remove(&device_id) {
+            for (id, exp) in ids {
+                if exp > now_ms {
+                    self.revoked_ticket_ids.insert(id, exp);
+                    self.revoked_ticket_hashes
+                        .insert(af_desk_db::remote_trust::ticket_id_sha256_hex(&id), exp);
+                }
+            }
+        }
+        self.hydrate_from_durable_store(db, now_ms)?;
+        Ok((row, invalidated))
+    }
+
+    pub fn advance_host_key_epoch_durable(
+        &mut self,
+        db: &af_desk_db::migrate::DeskDb,
+        new_epoch: u64,
+        new_identity_pubkey: Option<&[u8; af_protocol::REMOTE_P256_PUBKEY_LEN]>,
+        new_noise_pubkey: Option<&[u8; af_protocol::REMOTE_X25519_KEY_LEN]>,
+        restore_invalidated: bool,
+        now_ms: u64,
+    ) -> Result<(af_desk_db::remote_trust::RemoteHostIdentityRow, usize), RemoteIngressError> {
+        let (row, invalidated) = db
+            .advance_remote_host_key_epoch(
+                &self.config.host_id,
+                new_epoch,
+                new_identity_pubkey,
+                new_noise_pubkey,
+                restore_invalidated,
+                now_ms,
+            )
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        self.config.host_key_epoch = row.host_key_epoch;
+        let all_cids: Vec<String> = self.sessions.keys().cloned().collect();
+        for cid in all_cids {
+            if let Some(mut entry) = self.sessions.remove(&cid) {
+                entry.closed = true;
+                for state in entry.streams.values_mut() {
+                    state.closed = true;
+                }
+                entry.transport.close();
+                let _ = entry.active_tx.send(false);
+                let _ = entry.e2ee_tx.send(true);
+                entry.prune_closed_channels();
+                for ch in entry.channels {
+                    ch.cancel();
+                }
+            }
+        }
+        self.device_coordinators.clear();
+        let all_issued: Vec<_> = self
+            .issued_ticket_ids_by_device
+            .values()
+            .flat_map(|v| v.iter().copied())
+            .collect();
+        self.issued_ticket_ids_by_device.clear();
+        for (id, exp) in all_issued {
+            if exp > now_ms {
+                self.revoked_ticket_ids.insert(id, exp);
+                self.revoked_ticket_hashes
+                    .insert(af_desk_db::remote_trust::ticket_id_sha256_hex(&id), exp);
+            }
+        }
+        self.hydrate_from_durable_store(db, now_ms)?;
+        Ok((row, invalidated))
+    }
+
+    pub fn record_approved_plan_and_issue_lease_verified(
+        &self,
+        db: &af_desk_db::migrate::DeskDb,
+        plan: &af_protocol::hybrid_worker::OwnerApprovedPlan,
+        lease: &af_protocol::hybrid_worker::WorkerTaskLease,
+        expected_project_id: &str,
+        session_id: &str,
+        now_ms: u64,
+    ) -> Result<
+        (
+            af_desk_db::remote_trust::RemoteApprovedPlanRow,
+            af_desk_db::remote_trust::RemoteWorkLeaseRow,
+        ),
+        RemoteIngressError,
+    > {
+        if !self.config.enabled {
+            return Err(RemoteIngressError::Disabled);
+        }
+        let host = db
+            .get_remote_host_identity(&self.config.host_id)
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?
+            .ok_or_else(|| RemoteIngressError::HandshakeFailed("host_not_found".to_owned()))?;
+        let host_pub_hex = host
+            .host_identity_pubkey_hex
+            .as_deref()
+            .ok_or_else(|| RemoteIngressError::HandshakeFailed("host_pubkey_missing".to_owned()))?;
+        let mut host_pub_bytes = [0u8; af_protocol::REMOTE_P256_PUBKEY_LEN];
+        decode_hex_exact_into(host_pub_hex, &mut host_pub_bytes)
+            .map_err(|_| RemoteIngressError::HandshakeFailed("host_pubkey_invalid".to_owned()))?;
+        let pm_pub = IdentityPublicKey::from_bytes(&host_pub_bytes)?;
+        let owner_row = db
+            .get_remote_device_permission(&self.config.host_id, &plan.owner_device_id)
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?
+            .ok_or(RemoteIngressError::DeviceNotFound)?;
+        let owner_record = owner_row
+            .to_approved_device_record()
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        let owner_pub =
+            IdentityPublicKey::from_bytes(owner_record.device_identity_pubkey.as_bytes())?;
+        let current_estop = db
+            .get_remote_estop_epoch()
+            .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))?;
+        af_remote_secure::verify_dual_signed_plan_and_lease(
+            &owner_pub,
+            &pm_pub,
+            plan,
+            lease,
+            expected_project_id,
+            current_estop,
+            now_ms,
+        )
+        .map_err(|err| RemoteIngressError::HandshakeFailed(format!("{err:?}")))?;
+        db.record_remote_approved_plan_and_issue_lease(
+            &self.config.host_id,
+            plan,
+            lease,
+            expected_project_id,
+            session_id,
+            now_ms,
+        )
+        .map_err(|err| RemoteIngressError::HandshakeFailed(err.to_string()))
     }
 
     pub fn disconnect_transport(
@@ -2557,6 +3009,27 @@ impl EncryptedRemoteSessionHub {
             device_revoked: false,
         }
     }
+}
+
+fn decode_hex_exact_into(raw: &str, out: &mut [u8]) -> Result<(), ()> {
+    if raw.len() != out.len() * 2 {
+        return Err(());
+    }
+    let bytes = raw.as_bytes();
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = match bytes[idx * 2] {
+            b'0'..=b'9' => bytes[idx * 2] - b'0',
+            b'a'..=b'f' => bytes[idx * 2] - b'a' + 10,
+            _ => return Err(()),
+        };
+        let lo = match bytes[idx * 2 + 1] {
+            b'0'..=b'9' => bytes[idx * 2 + 1] - b'0',
+            b'a'..=b'f' => bytes[idx * 2 + 1] - b'a' + 10,
+            _ => return Err(()),
+        };
+        *slot = (hi << 4) | lo;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "test-support")]
@@ -4789,5 +5262,575 @@ mod tests {
         let decrypted = server_handle.decrypt_frame(&ct).unwrap();
         assert_eq!(decrypted.header.kind, RemoteFrameKind::HttpOpen);
         assert_eq!(decrypted.header.stream_id, 1);
+    }
+
+    #[test]
+    fn durable_hub_hydration_ticket_replay_and_revocation_survive_restart() {
+        use af_desk_db::migrate::DeskDb;
+        use af_remote_secure::{NoiseInitiator, resume_signing_transcript};
+
+        let now_ms = 1_700_000_000_000u64;
+        let host_id = "host-seoul-durable";
+        let device_id = "dev-durable-1";
+        let host_noise = NoiseStaticKeypair::generate().unwrap();
+        let host_identity = IdentityKeypair::generate().unwrap();
+        let device_noise = NoiseStaticKeypair::generate().unwrap();
+        let device_identity = IdentityKeypair::generate().unwrap();
+        let ticket_key = ResumptionTicketKey::generate().unwrap();
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+
+        db.ensure_remote_host_identity(
+            host_id,
+            1,
+            Some(host_identity.public_key().as_bytes()),
+            Some(host_noise.public_key()),
+            now_ms,
+        )
+        .unwrap();
+        let record = ApprovedDeviceRecord {
+            device_id: device_id.to_owned(),
+            device_key_epoch: 1,
+            device_identity_pubkey: RedactedArray(*device_identity.public_key().as_bytes()),
+            device_noise_pubkey: RedactedArray(*device_noise.public_key()),
+            key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+            permission_scope: REMOTE_SCOPE_MOBILE_STANDARD.to_owned(),
+            can_approve_enrollments: false,
+            project_scope_restricted: true,
+            allowed_project_ids: vec!["proj-a".to_owned()],
+            approved_by: "qr:durable".to_owned(),
+            approved_at_ms: now_ms.saturating_sub(1_000),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        };
+        db.upsert_approved_remote_device(host_id, &record, now_ms)
+            .unwrap();
+
+        let mut disabled_hub = EncryptedRemoteSessionHub::disabled(host_id, 1).unwrap();
+        assert!(!disabled_hub.is_enabled());
+        assert_eq!(
+            disabled_hub
+                .hydrate_from_durable_store(&db, now_ms)
+                .unwrap(),
+            1
+        );
+        assert!(!disabled_hub.is_enabled());
+
+        let make_hub = || {
+            let registry = DeviceApprovalRegistry::new(host_id.to_owned(), 1).unwrap();
+            let issuer = ResumptionTicketIssuer::new(
+                host_id.to_owned(),
+                ticket_key.clone(),
+                af_protocol::REMOTE_RESUMPTION_TICKET_TTL_SECS,
+            )
+            .unwrap();
+            EncryptedRemoteSessionHub::new(
+                EncryptedRemoteConfig::opt_in_enabled(host_id, 1),
+                registry,
+                issuer,
+            )
+        };
+
+        let pin = HostPin::new(
+            host_id.to_owned(),
+            1,
+            host_identity.public_key(),
+            *host_noise.public_key(),
+        )
+        .unwrap();
+
+        let mut hub1 = make_hub();
+        assert_eq!(hub1.hydrate_from_durable_store(&db, now_ms).unwrap(), 1);
+        let mut init1 = NoiseInitiator::new(&device_noise, pin.clone()).unwrap();
+        let msg1 = init1.write_msg1().unwrap();
+        let sid1 = [0x41u8; REMOTE_SESSION_ID_LEN];
+        let pending1 = hub1
+            .begin_handshake(
+                HostMode::Normal,
+                &host_noise,
+                &msg1,
+                sid1,
+                "conn-d1".to_owned(),
+                now_ms / 1_000,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+        let (_client1, hash1) = init1
+            .read_msg2(
+                &pending1.msg2,
+                sid1,
+                1,
+                now_ms / 1_000,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+        let challenge = [0x5au8; REMOTE_CHALLENGE_LEN];
+        let mut auth_payload = RemoteAuthPayload {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: host_id.to_owned(),
+            host_key_epoch: 1,
+            device_id: device_id.to_owned(),
+            device_key_epoch: 1,
+            noise_handshake_hash: RedactedArray(hash1),
+            connection_id: "conn-d1".to_owned(),
+            session_generation: 1,
+            challenge: RedactedArray(challenge),
+            expires_at_ms: now_ms + 30_000,
+            signature: RedactedBytes(Vec::new()),
+        };
+        let auth_tx = auth_signing_transcript(&auth_payload).unwrap();
+        auth_payload.signature = RedactedBytes(device_identity.sign(&auth_tx).unwrap().to_vec());
+        let (_h1, session1, _c1) = hub1
+            .finish_auth_handshake(
+                HostMode::Normal,
+                pending1,
+                &auth_payload,
+                &challenge,
+                now_ms,
+            )
+            .unwrap();
+        let ticket = hub1
+            .issue_resume_ticket_durable(&db, &session1, 1, 2, now_ms + 1_000)
+            .unwrap();
+        let ticket_to_revoke = hub1
+            .issue_resume_ticket_durable(&db, &session1, 2, 3, now_ms + 1_100)
+            .unwrap();
+
+        let make_resume = |hub: &EncryptedRemoteSessionHub,
+                           conn_id: &str,
+                           sid_byte: u8,
+                           tkt: RemoteResumptionTicketEnvelope,
+                           ts: u64| {
+            let mut init = NoiseInitiator::new(&device_noise, pin.clone()).unwrap();
+            let msg1 = init.write_msg1().unwrap();
+            let sid = [sid_byte; REMOTE_SESSION_ID_LEN];
+            let pending = hub
+                .begin_handshake(
+                    HostMode::Normal,
+                    &host_noise,
+                    &msg1,
+                    sid,
+                    conn_id.to_owned(),
+                    ts / 1_000,
+                    RekeyPolicy::default(),
+                )
+                .unwrap();
+            let (mut client, hash) = init
+                .read_msg2(&pending.msg2, sid, 1, ts / 1_000, RekeyPolicy::default())
+                .unwrap();
+            let mut payload = RemoteResumePayload {
+                protocol_version: REMOTE_PROTOCOL_VERSION,
+                host_id: host_id.to_owned(),
+                host_key_epoch: 1,
+                device_id: device_id.to_owned(),
+                device_key_epoch: 1,
+                permission_epoch: 1,
+                role: RemoteRole::MobileStandard,
+                ticket: tkt,
+                last_client_seq: 1,
+                last_server_seq: 2,
+                noise_handshake_hash: RedactedArray(hash),
+                signature: RedactedBytes(Vec::new()),
+            };
+            let tx = resume_signing_transcript(&payload).unwrap();
+            payload.signature = RedactedBytes(device_identity.sign(&tx).unwrap().to_vec());
+            let ct = client
+                .encrypt_control_frame(
+                    RemoteFrameKind::Resume,
+                    &payload.encode().unwrap(),
+                    ts / 1_000,
+                )
+                .unwrap();
+            (pending, ct)
+        };
+
+        let (r_pending, r_ct) = make_resume(&hub1, "conn-d2", 0x42, ticket.clone(), now_ms + 2_000);
+        let (_h2, _s2, _vt2, _c2) = hub1
+            .finish_resume_handshake_durable(
+                &db,
+                HostMode::Normal,
+                r_pending,
+                &r_ct,
+                true,
+                now_ms + 2_000,
+            )
+            .unwrap();
+
+        let mut hub2 = make_hub();
+        assert_eq!(
+            hub2.hydrate_from_durable_store(&db, now_ms + 3_000)
+                .unwrap(),
+            1
+        );
+        let (replay_pending, replay_ct) =
+            make_resume(&hub2, "conn-d3", 0x43, ticket, now_ms + 3_000);
+        assert!(matches!(
+            hub2.finish_resume_handshake_durable(
+                &db,
+                HostMode::Normal,
+                replay_pending,
+                &replay_ct,
+                true,
+                now_ms + 3_000
+            ),
+            Err(RemoteIngressError::DeviceRevoked)
+        ));
+
+        let (db_rev, hub_rev) = hub1
+            .revoke_device_durable(&db, device_id, "owner-local", now_ms + 4_000)
+            .unwrap();
+        assert_eq!(db_rev.new_device_key_epoch, 2);
+        assert!(hub_rev.transport_closed);
+        assert_eq!(hub_rev.invalidated_tickets, 1);
+
+        let mut hub3 = make_hub();
+        assert_eq!(
+            hub3.hydrate_from_durable_store(&db, now_ms + 5_000)
+                .unwrap(),
+            1
+        );
+        let mut init3 = NoiseInitiator::new(&device_noise, pin).unwrap();
+        let msg3 = init3.write_msg1().unwrap();
+        assert!(
+            hub3.begin_handshake(
+                HostMode::Normal,
+                &host_noise,
+                &msg3,
+                [0x44u8; REMOTE_SESSION_ID_LEN],
+                "conn-d4".to_owned(),
+                (now_ms + 5_000) / 1_000,
+                RekeyPolicy::default(),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            db.get_remote_resumption_ticket(host_id, ticket_to_revoke.ticket_id.as_bytes())
+                .unwrap()
+                .unwrap()
+                .state,
+            "revoked"
+        );
+    }
+
+    #[test]
+    fn durable_hub_permission_epoch_unhydrated_revoke_and_dual_signed_plan() {
+        use af_desk_db::migrate::DeskDb;
+        use af_desk_db::remote_trust::UpdateRemoteDevicePermissionsInput;
+        use af_protocol::hybrid_worker::{
+            FixedMacExecutor, OwnerApprovedPlan, WorkerTaskLease,
+            owner_approved_plan_signing_transcript, worker_task_lease_signing_transcript,
+        };
+        use af_remote_secure::NoiseInitiator;
+
+        let now_ms = 1_700_000_300_000u64;
+        let host_id = "host-seoul-r2";
+        let host_noise = NoiseStaticKeypair::generate().unwrap();
+        let host_identity = IdentityKeypair::generate().unwrap();
+        let owner_noise = NoiseStaticKeypair::generate().unwrap();
+        let owner_identity = IdentityKeypair::generate().unwrap();
+        let qa_noise = NoiseStaticKeypair::generate().unwrap();
+        let qa_identity = IdentityKeypair::generate().unwrap();
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO sessions(
+                    id, project_id, role, started_by, purpose, work_key, scope, provider,
+                    autonomy, status, cwd, created_at, updated_at
+                 ) VALUES ('sess-r2', 'proj-r2', 'pm', 'human', 'r2-test', 'wk-r2', 'project',
+                           'claude', 'assisted', 'running', '/tmp/r2', '2026-12-29T00:00:00Z',
+                           '2026-12-29T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        db.ensure_remote_host_identity(
+            host_id,
+            1,
+            Some(host_identity.public_key().as_bytes()),
+            Some(host_noise.public_key()),
+            now_ms,
+        )
+        .unwrap();
+        let owner_rec = ApprovedDeviceRecord {
+            device_id: "dev-owner-r2".to_owned(),
+            device_key_epoch: 1,
+            device_identity_pubkey: RedactedArray(*owner_identity.public_key().as_bytes()),
+            device_noise_pubkey: RedactedArray(*owner_noise.public_key()),
+            key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+            permission_scope: REMOTE_SCOPE_DESKTOP_ATTACH.to_owned(),
+            can_approve_enrollments: false,
+            project_scope_restricted: true,
+            allowed_project_ids: vec!["proj-r2".to_owned()],
+            approved_by: "qr:r2".to_owned(),
+            approved_at_ms: now_ms.saturating_sub(1_000),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        };
+        let qa_rec = ApprovedDeviceRecord {
+            device_id: "dev-qa-r2".to_owned(),
+            device_key_epoch: 1,
+            device_identity_pubkey: RedactedArray(*qa_identity.public_key().as_bytes()),
+            device_noise_pubkey: RedactedArray(*qa_noise.public_key()),
+            key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+            permission_scope: REMOTE_SCOPE_QA_NODE.to_owned(),
+            can_approve_enrollments: false,
+            project_scope_restricted: true,
+            allowed_project_ids: vec!["proj-r2".to_owned()],
+            approved_by: "qr:r2".to_owned(),
+            approved_at_ms: now_ms.saturating_sub(1_000),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        };
+        db.upsert_approved_remote_device(host_id, &owner_rec, now_ms)
+            .unwrap();
+        db.upsert_approved_remote_device(host_id, &qa_rec, now_ms)
+            .unwrap();
+
+        let registry = DeviceApprovalRegistry::new(host_id.to_owned(), 1).unwrap();
+        let issuer = ResumptionTicketIssuer::new(
+            host_id.to_owned(),
+            ResumptionTicketKey::generate().unwrap(),
+            af_protocol::REMOTE_RESUMPTION_TICKET_TTL_SECS,
+        )
+        .unwrap();
+        let mut hub = EncryptedRemoteSessionHub::new(
+            EncryptedRemoteConfig::opt_in_enabled(host_id, 1),
+            registry,
+            issuer,
+        );
+        let (_, unhydrated_rev) = hub
+            .revoke_device_durable(&db, "dev-qa-r2", "owner-local", now_ms + 10)
+            .unwrap();
+        assert_eq!(unhydrated_rev.invalidation.new_device_key_epoch, 2);
+        assert!(!unhydrated_rev.transport_closed);
+
+        let qa_rec_2 = ApprovedDeviceRecord {
+            device_id: "dev-qa-r2-b".to_owned(),
+            device_key_epoch: 1,
+            device_identity_pubkey: RedactedArray({
+                let kp = IdentityKeypair::generate().unwrap();
+                *kp.public_key().as_bytes()
+            }),
+            device_noise_pubkey: RedactedArray(
+                *NoiseStaticKeypair::generate().unwrap().public_key(),
+            ),
+            key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+            permission_scope: REMOTE_SCOPE_QA_NODE.to_owned(),
+            can_approve_enrollments: false,
+            project_scope_restricted: true,
+            allowed_project_ids: vec!["proj-r2".to_owned()],
+            approved_by: "qr:r2".to_owned(),
+            approved_at_ms: now_ms.saturating_sub(1_000),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        };
+        db.upsert_approved_remote_device(host_id, &qa_rec_2, now_ms + 20)
+            .unwrap();
+        hub.hydrate_from_durable_store(&db, now_ms + 30).unwrap();
+
+        let pin = HostPin::new(
+            host_id.to_owned(),
+            1,
+            host_identity.public_key(),
+            *host_noise.public_key(),
+        )
+        .unwrap();
+        let mut init = NoiseInitiator::new(&owner_noise, pin).unwrap();
+        let msg1 = init.write_msg1().unwrap();
+        let sid = [0x61u8; REMOTE_SESSION_ID_LEN];
+        let pending = hub
+            .begin_handshake(
+                HostMode::Normal,
+                &host_noise,
+                &msg1,
+                sid,
+                "conn-r2".to_owned(),
+                now_ms / 1_000,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+        let (_, hash) = init
+            .read_msg2(
+                &pending.msg2,
+                sid,
+                1,
+                now_ms / 1_000,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+        let challenge = [0x62u8; REMOTE_CHALLENGE_LEN];
+        let mut auth = RemoteAuthPayload {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: host_id.to_owned(),
+            host_key_epoch: 1,
+            device_id: "dev-owner-r2".to_owned(),
+            device_key_epoch: 1,
+            noise_handshake_hash: RedactedArray(hash),
+            connection_id: "conn-r2".to_owned(),
+            session_generation: 1,
+            challenge: RedactedArray(challenge),
+            expires_at_ms: now_ms + 30_000,
+            signature: RedactedBytes(Vec::new()),
+        };
+        let auth_tx = auth_signing_transcript(&auth).unwrap();
+        auth.signature = RedactedBytes(owner_identity.sign(&auth_tx).unwrap().to_vec());
+        let (_h, session, _c) = hub
+            .finish_auth_handshake(HostMode::Normal, pending, &auth, &challenge, now_ms + 40)
+            .unwrap();
+        assert_eq!(session.permission_epoch(), 1);
+        assert!(hub.verify_session_trust(&session, now_ms + 50).is_ok());
+
+        let mut plan = OwnerApprovedPlan {
+            plan_id: "plan-r2".to_owned(),
+            project_id: "proj-r2".to_owned(),
+            plan_sha: "a".repeat(64),
+            estop_epoch: 0,
+            allowed_executors: vec![FixedMacExecutor::IosSimulatorQa],
+            allowed_commit_sha: "1".repeat(40),
+            owner_device_id: "dev-owner-r2".to_owned(),
+            owner_key_epoch: 1,
+            issued_at_ms: now_ms,
+            expires_at_ms: now_ms + 60_000,
+            signature: RedactedBytes(vec![0u8; af_protocol::REMOTE_P256_SIG_LEN]),
+        };
+        let mut lease = WorkerTaskLease {
+            lease_id: "lease-r2".to_owned(),
+            coordinator_host_id: host_id.to_owned(),
+            coordinator_key_epoch: 1,
+            target_node_id: "dev-qa-r2-b".to_owned(),
+            request_id: "req-r2".to_owned(),
+            platform: "ios".to_owned(),
+            attempt: 1,
+            plan_id: "plan-r2".to_owned(),
+            plan_sha: "a".repeat(64),
+            slice_id: "slice-r2".to_owned(),
+            executor: FixedMacExecutor::IosSimulatorQa,
+            commit_sha: "1".repeat(40),
+            bundle_sha256: "b".repeat(64),
+            bundle_max_bytes: 1_024,
+            issued_at_ms: now_ms,
+            expires_at_ms: now_ms + 30_000,
+            pm_host_signature: RedactedBytes(vec![0u8; af_protocol::REMOTE_P256_SIG_LEN]),
+        };
+        assert!(
+            hub.record_approved_plan_and_issue_lease_verified(
+                &db,
+                &plan,
+                &lease,
+                "proj-r2",
+                "sess-r2",
+                now_ms + 50,
+            )
+            .is_err()
+        );
+        let plan_tx = owner_approved_plan_signing_transcript(&plan).unwrap();
+        plan.signature = RedactedBytes(owner_identity.sign(&plan_tx).unwrap().to_vec());
+        let lease_tx = worker_task_lease_signing_transcript(&lease).unwrap();
+        lease.pm_host_signature = RedactedBytes(host_identity.sign(&lease_tx).unwrap().to_vec());
+        let (_pr, _lr) = hub
+            .record_approved_plan_and_issue_lease_verified(
+                &db,
+                &plan,
+                &lease,
+                "proj-r2",
+                "sess-r2",
+                now_ms + 50,
+            )
+            .unwrap();
+
+        let mut plan_rollback = plan.clone();
+        plan_rollback.plan_id = "plan-r2-rollback".to_owned();
+        let ptx_rb = owner_approved_plan_signing_transcript(&plan_rollback).unwrap();
+        plan_rollback.signature = RedactedBytes(owner_identity.sign(&ptx_rb).unwrap().to_vec());
+        let mut lease_rollback = lease.clone();
+        lease_rollback.lease_id = "lease-r2-rollback".to_owned();
+        lease_rollback.plan_id = "plan-r2-rollback".to_owned();
+        lease_rollback.slice_id = "slice-r2-rollback".to_owned();
+        let ltx_rb = worker_task_lease_signing_transcript(&lease_rollback).unwrap();
+        lease_rollback.pm_host_signature =
+            RedactedBytes(host_identity.sign(&ltx_rb).unwrap().to_vec());
+        let disabled_hub = EncryptedRemoteSessionHub::disabled(host_id, 1).unwrap();
+        assert!(matches!(
+            disabled_hub.record_approved_plan_and_issue_lease_verified(
+                &db,
+                &plan_rollback,
+                &lease_rollback,
+                "proj-r2",
+                "sess-r2",
+                now_ms + 50,
+            ),
+            Err(RemoteIngressError::Disabled)
+        ));
+        assert!(
+            hub.record_approved_plan_and_issue_lease_verified(
+                &db,
+                &plan_rollback,
+                &lease_rollback,
+                "proj-r2",
+                "sess-missing",
+                now_ms + 50,
+            )
+            .is_err()
+        );
+        assert!(
+            db.get_remote_approved_plan(host_id, "plan-r2-rollback")
+                .unwrap()
+                .is_none()
+        );
+
+        let rev_repeat = hub
+            .revoke_device_durable(&db, "dev-qa-r2", "owner-local", now_ms + 60)
+            .unwrap();
+        assert_eq!(rev_repeat.0.new_device_key_epoch, 2);
+        assert_eq!(rev_repeat.1.invalidation.new_device_key_epoch, 2);
+
+        let wrong_host_update = hub.update_device_permissions_durable(
+            &db,
+            UpdateRemoteDevicePermissionsInput {
+                host_id: "host-other",
+                device_id: "dev-owner-r2",
+                permission_scope: REMOTE_SCOPE_MOBILE_READONLY,
+                allowed_project_ids: &["proj-r2".to_owned()],
+                project_scope_restricted: true,
+                can_approve_enrollments: false,
+                actor: "owner-local",
+                now_ms: now_ms + 70,
+            },
+        );
+        assert!(matches!(
+            wrong_host_update,
+            Err(RemoteIngressError::HandshakeFailed(ref code)) if code == "host_id_mismatch"
+        ));
+        assert!(hub.verify_session_trust(&session, now_ms + 80).is_ok());
+
+        let (updated, _) = hub
+            .update_device_permissions_durable(
+                &db,
+                UpdateRemoteDevicePermissionsInput {
+                    host_id,
+                    device_id: "dev-owner-r2",
+                    permission_scope: REMOTE_SCOPE_MOBILE_READONLY,
+                    allowed_project_ids: &["proj-r2".to_owned()],
+                    project_scope_restricted: true,
+                    can_approve_enrollments: false,
+                    actor: "owner-local",
+                    now_ms: now_ms + 100,
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.permission_epoch, 2);
+        assert!(matches!(
+            hub.verify_session_trust(&session, now_ms + 110),
+            Err(RemoteIngressError::SessionClosed)
+        ));
+        assert_eq!(
+            db.get_remote_work_lease(host_id, "lease-r2")
+                .unwrap()
+                .unwrap()
+                .state,
+            "cancelled"
+        );
     }
 }
