@@ -13,6 +13,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -190,23 +191,42 @@ class ApprovalScreenRenderAndMeasurementTest {
         composeRule.waitForIdle()
         composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
         composeRule.onNodeWithText("승인 서버에 연결할 수 없습니다").assertIsDisplayed()
+        composeRule.onNodeWithText("다시 시도").assertIsDisplayed()
+        composeRule.onAllNodesWithTag("host-connection-line").assertCountEquals(0)
 
         homeState = homeState.copy(
             errorMessage = "unexpected end of stream on http://127.0.0.1:19136/api/snapshot",
-            snapshot = snapshotWithFeed(ApprovalFeedState.Loaded(emptyList())),
+            connectionLost = true,
+            failedLoads = 2,
+            snapshot = null,
         )
+        composeRule.onNodeWithText("확인 목록을 불러오지 못했습니다").assertIsDisplayed()
+        composeRule.onNodeWithText("다시 시도").assertIsDisplayed()
+        composeRule.onNodeWithText("기기 연결").assertIsDisplayed()
+        composeRule.onNodeWithText("확인할 항목이 없습니다").assertDoesNotExist()
+        composeRule.onNodeWithText("unexpected end of stream", substring = true).assertDoesNotExist()
+        composeRule.onAllNodesWithTag("host-connection-line").assertCountEquals(0)
+
+        homeState = homeState.copy(snapshot = snapshotWithFeed(ApprovalFeedState.Loaded(emptyList())))
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("최신 상태를 받지 못했습니다").assertIsDisplayed()
+        composeRule.onAllNodesWithTag("host-connection-line").assertCountEquals(1)
+        composeRule.onNodeWithText("연결이 끊겼어요").assertIsDisplayed()
+        composeRule.onNodeWithText("최신 상태를 받지 못했습니다").assertDoesNotExist()
+        composeRule.onNodeWithText("승인 서버에 연결할 수 없습니다").assertDoesNotExist()
         composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
         composeRule.onAllNodesWithText("unexpected end of stream", substring = true).assertCountEquals(0)
-        composeRule.onNodeWithText("다시 시도").performClick()
+        composeRule.onNodeWithText("다시 시도").assertDoesNotExist()
+        composeRule.onNodeWithText("다시 연결").assertIsDisplayed().performClick()
         assertEquals(2, retryClicks)
 
         homeState = homeState.copy(
             errorMessage = null,
+            connectionLost = false,
+            failedLoads = 0,
             snapshot = snapshotWithFeed(ApprovalFeedState.Loaded(emptyList())),
         )
         composeRule.waitForIdle()
+        composeRule.onAllNodesWithTag("host-connection-line").assertCountEquals(0)
         composeRule.onNodeWithText("확인").assertIsDisplayed()
         composeRule.onNodeWithText("확인할 항목이 없습니다").assertIsDisplayed()
 

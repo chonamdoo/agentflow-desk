@@ -1397,7 +1397,7 @@ fun AgentFlowAppShell(
                                 card.id.startsWith("inbox:") -> push(AppDestination.Notifications)
                             }
                         },
-                        onRetry = homeViewModel::refresh,
+                        onRetry = if (homeState.isHostOffline) homeViewModel::reconnect else homeViewModel::refresh,
                         onOpenPairing = { push(AppDestination.Pairing) },
                         hostStatus = effectiveHostStatus,
                         activeScope = actionScope,
@@ -1958,6 +1958,7 @@ fun AgentFlowAppShell(
                                     showNotices = false,
                                     onCompact = {
                                         projectSessionViewModel.requestManualCompact(
+                                            providers = providerDirectory,
                                             writable = canMutateSession,
                                         )
                                     },
@@ -1974,6 +1975,7 @@ fun AgentFlowAppShell(
                             onRetryCompact = {
                                 if (canMutateSession && !sessionOffline && projectSessionState.session != null) {
                                     projectSessionViewModel.retryCompaction(
+                                        providers = providerDirectory,
                                         writable = canMutateSession,
                                     )
                                 }

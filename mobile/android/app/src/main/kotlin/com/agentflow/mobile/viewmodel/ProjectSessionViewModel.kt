@@ -2451,23 +2451,25 @@ class ProjectSessionViewModel internal constructor(
         revalidateSelectedIssueAndSend(pending, selectedRef)
     }
 
-    fun requestManualCompact(focus: String? = null, writable: Boolean = true) {
+    fun requestManualCompact(providers: ProviderDirectory, focus: String? = null, writable: Boolean = true) {
         val current = mutableState.value
         val sessionId = current.sessionId
         if (sessionId.isBlank()) return
         val normalizedFocus = focus?.trim().orEmpty()
         val host = hostRepository?.activeProfile?.value
-        val effectiveWritable = writable && host != null && MobileScope.isMobileOwner(host.scope)
+        val refusal = CompactCommand.refusal(
+            focus = normalizedFocus,
+            writable = writable && host != null && MobileScope.isMobileOwner(host.scope),
+            hasAttachments = false,
+            hasLinkedTarget = false,
+            provider = current.session?.provider,
+            providers = providers,
+        )
         val repository = compactRepository
-        if (!effectiveWritable || host == null || repository == null) {
-            val message = if (!effectiveWritable) {
-                CompactCommand.READ_ONLY_REFUSAL
-            } else {
-                CompactCommand.FAILED_NOTICE
-            }
+        if (refusal != null || host == null || repository == null) {
             val failed = SessionCompactionUiState(
                 phase = SessionCompactionPhase.FAILED,
-                error = message,
+                error = refusal ?: CompactCommand.FAILED_NOTICE,
                 focus = normalizedFocus.takeIf { it.isNotEmpty() },
                 requestSeq = ++compactRequestSeq,
             )
@@ -2485,11 +2487,11 @@ class ProjectSessionViewModel internal constructor(
         )
     }
 
-    fun retryCompaction(writable: Boolean = true) {
+    fun retryCompaction(providers: ProviderDirectory, writable: Boolean = true) {
         val current = mutableState.value
         val existing = current.compaction
         if (existing.phase != SessionCompactionPhase.FAILED && existing.phase != SessionCompactionPhase.INTERRUPTED) return
-        requestManualCompact(focus = existing.focus, writable = writable)
+        requestManualCompact(providers = providers, focus = existing.focus, writable = writable)
     }
 
     private fun requestCompact(
