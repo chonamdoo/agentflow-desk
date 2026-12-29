@@ -10258,6 +10258,24 @@ async fn improvement_select_once_and_handoff_e2e() {
     let c_epoch = sel_c["policyEpoch"].as_i64().unwrap();
     let c_sha = sel_c["payloadSha256"].as_str().unwrap().to_string();
 
+    let db_before_projless = db_path.clone();
+    let (approvals_before, delegations_before) = tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_before_projless, None).expect("open db");
+        db.with_write_tx(|tx| {
+            let approvals: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM bot_approvals WHERE bot_id = 'bot-prop-c'",
+                [],
+                |r| r.get(0),
+            )?;
+            let delegations: i64 =
+                tx.query_row("SELECT COUNT(*) FROM af_delegations", [], |r| r.get(0))?;
+            Ok((approvals, delegations))
+        })
+        .expect("count before projectless")
+    })
+    .await
+    .expect("join before projectless");
+
     let (st_projectless, projectless) = http_req(
         port,
         Method::POST,
@@ -10267,7 +10285,28 @@ async fn improvement_select_once_and_handoff_e2e() {
         })),
     )
     .await;
-    assert_ne!(st_projectless, StatusCode::OK, "{projectless}");
+    assert_eq!(st_projectless, StatusCode::BAD_REQUEST, "{projectless}");
+    assert_eq!(projectless["error"]["code"], "project_required");
+
+    let db_after_projless = db_path.clone();
+    let (approvals_after, delegations_after) = tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_after_projless, None).expect("open db");
+        db.with_write_tx(|tx| {
+            let approvals: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM bot_approvals WHERE bot_id = 'bot-prop-c'",
+                [],
+                |r| r.get(0),
+            )?;
+            let delegations: i64 =
+                tx.query_row("SELECT COUNT(*) FROM af_delegations", [], |r| r.get(0))?;
+            Ok((approvals, delegations))
+        })
+        .expect("count after projectless")
+    })
+    .await
+    .expect("join after projectless");
+    assert_eq!(approvals_after, approvals_before);
+    assert_eq!(delegations_after, delegations_before);
 
     let (st_bypass_del, bypass_del) = http_req(
         port,
@@ -10494,6 +10533,55 @@ async fn improvement_select_once_and_handoff_e2e() {
     assert_eq!(c_replay["status"], "submitted");
     assert_eq!(c_replay["delegationId"], delegation_id);
     assert_eq!(c_replay["idempotentReplay"], true);
+
+    let db_mark_failed = db_path.clone();
+    let del_fail_id = delegation_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_mark_failed, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE af_delegations SET status = 'FAILED' WHERE delegation_id = ?1",
+                [&del_fail_id],
+            )?;
+            Ok(())
+        })
+        .expect("mark delegation failed");
+    })
+    .await
+    .expect("join mark failed");
+
+    let (st_c_failed_replay, c_failed_replay) = http_req(
+        port,
+        Method::POST,
+        &c_exec_path,
+        Some(code_exec_body.clone()),
+    )
+    .await;
+    assert_eq!(st_c_failed_replay, StatusCode::OK, "{c_failed_replay}");
+    assert_eq!(c_failed_replay["status"], "submitted");
+    assert_eq!(c_failed_replay["delegationId"], delegation_id);
+    assert_eq!(c_failed_replay["idempotentReplay"], true);
+
+    let db_count_after_fail = db_path.clone();
+    let del_count_id = delegation_id.clone();
+    let (total_dels_after_fail, matching_del_count) = tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_count_after_fail, None).expect("open db");
+        db.with_write_tx(|tx| {
+            let total: i64 =
+                tx.query_row("SELECT COUNT(*) FROM af_delegations", [], |r| r.get(0))?;
+            let matching: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM af_delegations WHERE delegation_id = ?1",
+                [&del_count_id],
+                |r| r.get(0),
+            )?;
+            Ok((total, matching))
+        })
+        .expect("count delegations after failed replay")
+    })
+    .await
+    .expect("join delegation count");
+    assert_eq!(total_dels_after_fail, delegations_before + 1);
+    assert_eq!(matching_del_count, 1);
 
     let af_log = fs::read_to_string(&af_calls_log).unwrap_or_default();
     let start_calls = af_log.lines().filter(|l| l.starts_with("start ")).count();
@@ -11293,6 +11381,47 @@ async fn improvement_r2_general_actions_and_guards_e2e() {
     })
     .await
     .expect("join unpause");
+
+    let pause_aid = pause_sel["approvalId"].as_str().unwrap().to_string();
+    let pause_sha = pause_sel["payloadSha256"].as_str().unwrap().to_string();
+    let pause_epoch = pause_sel["policyEpoch"].as_i64().unwrap();
+    let db_cas_deny = db_path.clone();
+    let pause_aid_db = pause_aid.clone();
+    let (cas_appr_status, cas_handoff_status) = tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_cas_deny, None).expect("open db");
+        let denied = db
+            .consume_bot_approval_cas(af_desk_db::write_bots::ConsumeBotApprovalInput {
+                bot_id: "bot-r2-prop",
+                approval_id: &pause_aid_db,
+                decision: "deny",
+                run_id: None,
+                step_id: None,
+                expected_payload_sha256: Some(&pause_sha),
+                expected_policy_epoch: Some(pause_epoch),
+                channel: Some("http"),
+                actor: "owner",
+            })
+            .expect("consume_bot_approval_cas deny");
+        assert_eq!(denied["status"], "denied");
+        db.with_write_tx(|tx| {
+            let appr: String = tx.query_row(
+                "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                [&pause_aid_db],
+                |r| r.get(0),
+            )?;
+            let handoff: String = tx.query_row(
+                "SELECT handoff_status FROM improvement_selection_requests WHERE approval_id = ?1",
+                [&pause_aid_db],
+                |r| r.get(0),
+            )?;
+            Ok((appr, handoff))
+        })
+        .expect("query denied selection status")
+    })
+    .await
+    .expect("join cas deny");
+    assert_eq!(cas_appr_status, "denied");
+    assert_eq!(cas_handoff_status, "denied");
 
     let (revdel_rid, revdel_sel) = &g_guard_rids[3];
     let db_revdel = db_path.clone();

@@ -2525,7 +2525,6 @@ pub(crate) async fn try_handle_improvement_execute(
                 && rec.bot_id == sel.bot_id
                 && rec.run_id == sel.run_id
                 && rec.step_id == sel.step_id
-                && rec.status != "FAILED"
                 && (sel.handoff_status == "submitted" || rec.af_run_id.is_some())
             {
                 if sel.handoff_status != "submitted" {

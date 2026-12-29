@@ -4462,6 +4462,7 @@ impl BotsDb<'_> {
                 params![aid, now],
             );
             crate::document_drafts::cancel_document_draft_for_approval_on_tx(tx, &aid, now)?;
+            crate::project_improvement::sync_improvement_selection_denied_on_tx(tx, &aid, now)?;
             append_event_on_conn(
                 tx,
                 None,

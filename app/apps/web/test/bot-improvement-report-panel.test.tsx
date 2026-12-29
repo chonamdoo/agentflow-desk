@@ -531,11 +531,13 @@ describe("BotImprovementReportPanel lifecycle", () => {
     view.unmount();
 
     const unmountDeferred = deferredResponse();
+    let unmountGetCount = 0;
     vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
       const url = String(input);
       if (init?.method === "POST" && url.endsWith("/select")) {
         return unmountDeferred.promise;
       }
+      unmountGetCount += 1;
       return Promise.resolve(
         jsonResponse({
           ...sampleReport("proj-1", "rep-unmount", "suite-unmount"),
@@ -554,6 +556,8 @@ describe("BotImprovementReportPanel lifecycle", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Load" }));
     fireEvent.click(await screen.findByRole("button", { name: "Request approval" }));
+    const callsBeforeUnmount = unmountGetCount;
+    expect(callsBeforeUnmount).toBe(1);
     view2.unmount();
     unmountDeferred.resolve(
       jsonResponse(
@@ -568,5 +572,6 @@ describe("BotImprovementReportPanel lifecycle", () => {
       ),
     );
     await new Promise((r) => setTimeout(r, 20));
+    expect(unmountGetCount).toBe(callsBeforeUnmount);
   });
 });

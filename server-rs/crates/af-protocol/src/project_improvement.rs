@@ -113,7 +113,7 @@ const REPORT_ONLY_EXTRA_TOKENS: [&str; 12] = [
     "permissions",
     "backlog",
 ];
-const REPORT_ONLY_PHRASES: [&str; 16] = [
+const REPORT_ONLY_PHRASES: [&str; 18] = [
     "bulk close",
     "batch close",
     "mass close",
@@ -121,6 +121,8 @@ const REPORT_ONLY_PHRASES: [&str; 16] = [
     "close all prs",
     "close issues",
     "close prs",
+    "closing all issues",
+    "closing all prs",
     "bulk delete",
     "mass delete",
     "api key",
@@ -177,23 +179,59 @@ fn normalize_report_only_text(raw: &str) -> String {
     out
 }
 
+fn matches_report_only_token(tok: &str) -> bool {
+    REPORT_ONLY_TOKENS.contains(&tok)
+        || REPORT_ONLY_EXTRA_TOKENS.contains(&tok)
+        || tok == "auth"
+        || tok.starts_with("authenticat")
+        || tok.starts_with("authoriz")
+        || tok == "oauth"
+        || tok.starts_with("credenti")
+        || tok.starts_with("secret")
+        || tok.starts_with("token")
+        || tok.starts_with("delet")
+        || tok.starts_with("remov")
+        || tok.starts_with("purg")
+        || tok.starts_with("truncat")
+        || tok.starts_with("destroy")
+        || tok == "drop"
+        || tok == "dropping"
+        || tok == "dropped"
+        || tok.starts_with("migrat")
+        || tok.starts_with("schema")
+        || tok.starts_with("payment")
+        || tok.starts_with("billing")
+        || tok.starts_with("invoic")
+        || tok.starts_with("refund")
+        || tok == "charge"
+        || tok == "charges"
+        || tok == "charging"
+        || tok == "charged"
+}
+
+fn compact_report_only_ko(normalized: &str) -> String {
+    normalized.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
 pub fn contains_report_only_term(raw: &str) -> bool {
     let normalized = normalize_report_only_text(raw);
     if normalized.is_empty() {
         return false;
     }
+    let compact_ko = compact_report_only_ko(&normalized);
     if REPORT_ONLY_PHRASES.iter().any(|p| normalized.contains(p))
-        || REPORT_ONLY_KO_TERMS.iter().any(|p| normalized.contains(p))
+        || REPORT_ONLY_KO_TERMS
+            .iter()
+            .any(|p| normalized.contains(p) || compact_ko.contains(&compact_report_only_ko(p)))
         || REPORT_ONLY_KO_EXTRA_TERMS
             .iter()
-            .any(|p| normalized.contains(p))
+            .any(|p| normalized.contains(p) || compact_ko.contains(&compact_report_only_ko(p)))
     {
         return true;
     }
-    normalized.split(' ').any(|tok| {
-        !tok.is_empty()
-            && (REPORT_ONLY_TOKENS.contains(&tok) || REPORT_ONLY_EXTRA_TOKENS.contains(&tok))
-    })
+    normalized
+        .split(' ')
+        .any(|tok| !tok.is_empty() && matches_report_only_token(tok))
 }
 
 pub fn is_report_only_candidate(
@@ -2122,5 +2160,66 @@ mod tests {
                 &[&pos_zero],
             )
         );
+    }
+
+    #[test]
+    fn contains_report_only_term_matches_stems_and_compact_korean() {
+        for blocked in [
+            "authenticate user session",
+            "authorization header check",
+            "authorized role update",
+            "rotate credentials",
+            "expose secrets",
+            "refresh tokens",
+            "file deletions",
+            "removing old helper",
+            "purge cache entries",
+            "truncate logs table",
+            "destroy worker",
+            "dropping unused index",
+            "migrated fixture",
+            "schema drift",
+            "billing cycle",
+            "invoices export",
+            "refunded order",
+            "charged twice",
+            "close all issues",
+            "closing all issues",
+            "closing all prs",
+            "bulk close backlog",
+            "일괄닫기",
+            "일괄 닫기",
+            "데이터이전",
+            "데이터 이전",
+            "이슈일괄",
+            "PR일괄",
+            "결제",
+            "청구",
+            "환불",
+            "인증",
+            "권한",
+            "비밀",
+            "마이그레이션",
+            "삭제",
+            "폐기",
+            "초기화",
+        ] {
+            assert!(
+                contains_report_only_term(blocked),
+                "expected blocked: {blocked}"
+            );
+        }
+        for allowed in [
+            "refactor button layout",
+            "update author display name",
+            "list authors in footer",
+            "authored by maintainer",
+            "speed up test suite runner",
+        ] {
+            assert!(
+                !contains_report_only_term(allowed),
+                "expected allowed: {allowed}"
+            );
+        }
     }
 }

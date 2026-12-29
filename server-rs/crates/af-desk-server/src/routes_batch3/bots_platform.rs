@@ -6471,6 +6471,13 @@ async fn handle_bot_subroute(
                 &format!("Bot {canonical_bot_id} is not active (state={bot_state})"),
             ));
         }
+        if resolved_project.is_none() {
+            return Some(ctx.err(
+                StatusCode::BAD_REQUEST,
+                crate::providers::improvement_scope::PROJECT_REQUIRED_CODE,
+                "대상 코드 프로젝트를 먼저 골라 주세요.",
+            ));
+        }
         let approval_binding = match parse_delegation_approval_binding(
             &body,
             ctx.actor,
