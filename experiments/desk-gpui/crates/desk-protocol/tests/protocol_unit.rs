@@ -863,14 +863,15 @@ fn golden_server_snapshot_providers_deserializes_into_registry() {
         "../../../../../server-rs/crates/af-desk-server/tests/fixtures/snapshot_providers.golden.json"
     );
     let snap: Snapshot = serde_json::from_str(raw).expect("golden snapshot deserializes");
-    assert_eq!(snap.providers.len(), 3);
+    assert_eq!(snap.providers.len(), 4);
 
     let registry = snap.provider_registry();
-    assert_eq!(registry.ids(), vec!["claude", "codex", "agy"]);
+    assert_eq!(registry.ids(), vec!["claude", "codex", "agy", "grok"]);
     assert_eq!(registry.display_name("claude-code"), "Claude");
     assert_eq!(registry.display_name("antigravity"), "Antigravity");
+    assert_eq!(registry.display_name("grok"), "Grok Build");
     assert_eq!(registry.display_name("custom-cli"), "custom-cli");
-    assert_eq!(registry.config_root_ids(), vec!["claude", "codex"]);
+    assert_eq!(registry.config_root_ids(), vec!["claude", "codex", "grok"]);
 
     let agy = registry.resolve("antigravity").expect("agy resolves");
     assert_eq!(agy.id, "agy");
@@ -881,6 +882,21 @@ fn golden_server_snapshot_providers_deserializes_into_registry() {
     assert!(agy.capabilities.routing_tools);
     assert_eq!(agy.cli_sync_path.as_deref(), Some(".gemini/GEMINI.md"));
     assert_eq!(agy.config_root, None);
+
+    let grok = registry.resolve("grok").expect("grok resolves");
+    assert_eq!(grok.id, "grok");
+    assert_eq!(grok.display_name, "Grok Build");
+    assert!(!grok.login_deferred_to_session);
+    assert!(!grok.manual_refresh_only);
+    assert_eq!(
+        grok.model_refresh,
+        desk_protocol::ModelRefreshDto::Background
+    );
+    assert!(!grok.capabilities.auto_fallback);
+    assert!(!grok.capabilities.routing_tools);
+    assert!(grok.capabilities.read_only);
+    assert_eq!(grok.cli_sync_path, None);
+    assert_eq!(grok.config_root.as_deref(), Some("grok"));
 }
 
 #[test]
@@ -901,7 +917,10 @@ fn never_seen_provider_with_new_server_fields_keeps_its_server_label() {
 
     let snap: Snapshot = serde_json::from_value(golden).expect("snapshot");
     let registry = snap.provider_registry();
-    assert_eq!(registry.ids(), vec!["claude", "codex", "agy", "never-seen"]);
+    assert_eq!(
+        registry.ids(),
+        vec!["claude", "codex", "agy", "grok", "never-seen"]
+    );
     assert_eq!(registry.display_name("never-seen"), "Never Seen");
 }
 
