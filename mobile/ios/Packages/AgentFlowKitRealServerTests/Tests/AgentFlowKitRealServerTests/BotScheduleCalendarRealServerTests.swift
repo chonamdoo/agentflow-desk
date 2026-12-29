@@ -273,6 +273,47 @@ final class BotScheduleCalendarRealServerTests: XCTestCase {
             let calStep = try await repo.fetchScheduleCalendar(tzOffsetMinutes: 540, startMs: nextWeek.startMs, endMs: nextWeek.endMs)
             let stepWeekdays = Set(calStep.occurrences.filter { $0.routineId == "bot-sched-a:rt-dow-step" }.map { kst.component(.weekday, from: $0.scheduledAt) })
             XCTAssertEqual(stepWeekdays, [1, 6])
+
+            try await Self.post(server, "/api/bots/bot-sched-a/routines", [
+                "routineId": "rt-kolkata-daily",
+                "title": "인도 시간 매일 일정",
+                "promptMd": "매일 확인",
+                "scheduleMode": "daily",
+                "timeOfDay": "08:30",
+                "timezone": "Asia/Kolkata",
+                "paused": true
+            ])
+            let calKolkata = try await repo.fetchScheduleCalendar(tzOffsetMinutes: 540)
+            let kolkataRoutine = try XCTUnwrap(calKolkata.routines.first { $0.routineId == "bot-sched-a:rt-kolkata-daily" })
+            XCTAssertEqual(kolkataRoutine.timezone, "Asia/Kolkata")
+            let kolkataPreview = SchedulePreviewCalculator.nextRuns(for: kolkataRoutine, fallbackTimezone: "Asia/Seoul")
+            XCTAssertEqual(kolkataPreview, .failure(.invalidTimezone("Asia/Kolkata")))
+            XCTAssertTrue(
+                SchedulePreviewCalculator.canSaveDraft(
+                    isEditing: true,
+                    isPreservingUnsupportedMode: false,
+                    scheduleChanged: false,
+                    timezoneChanged: false,
+                    previewResult: kolkataPreview
+                )
+            )
+            var kolkataDraft = ScheduleDraftInput.from(routine: kolkataRoutine, fallbackTimezone: "")
+            kolkataDraft.title = "인도 시간 매일 일정(제목만 수정)"
+            let kolkataUpdated = try await repo.updateBotRoutine(
+                botId: "bot-sched-a",
+                routineId: kolkataRoutine.routineId,
+                spec: kolkataDraft.makeWriteSpec(
+                    paused: nil,
+                    omitScheduleFields: true,
+                    omitTimezone: true,
+                    omitDeepDrill: true
+                )
+            )
+            XCTAssertEqual(kolkataUpdated.title, "인도 시간 매일 일정(제목만 수정)")
+            XCTAssertEqual(kolkataUpdated.timezone, "Asia/Kolkata")
+            XCTAssertEqual(kolkataUpdated.timeOfDay, "08:30")
+            XCTAssertEqual(kolkataUpdated.scheduleMode, "daily")
+            XCTAssertTrue(kolkataUpdated.isPaused)
         } catch {
             caught = error
         }

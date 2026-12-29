@@ -253,6 +253,9 @@ public struct SchedulesView: View {
             guard newPhase == .active, oldPhase != .active else { return }
             Task { await reload() }
         }
+        .onDisappear {
+            onConsumeInitialRoutineId?()
+        }
         .sheet(isPresented: $showCreateSheet, onDismiss: {
             createInitialDraft = nil
         }) {
@@ -568,6 +571,9 @@ public struct SchedulesView: View {
         } catch {
             guard !Task.isCancelled, loadGeneration == generation, requested.loadKey == calendarWindow.loadKey else { return }
             errorMessage = UserFacingCopy.errorMessageKo(error)
+            if initialRoutineId != nil {
+                onConsumeInitialRoutineId?()
+            }
         }
     }
 
@@ -680,6 +686,7 @@ private struct ScheduleNextRunsPreviewView: View {
     let heading: String
     let timezone: String
     let result: Result<[Date], SchedulePreviewError>
+    var preservesUnsupportedTimezone: Bool = false
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -706,10 +713,17 @@ private struct ScheduleNextRunsPreviewView: View {
                     }
                 }
             case .failure(let error):
+                let isNeutralTimezone: Bool = {
+                    if case .invalidTimezone = error {
+                        return preservesUnsupportedTimezone
+                    }
+                    return false
+                }()
+                let isNeutral = error.isInformational || isNeutralTimezone
                 NaraNote(
-                    message: error.isInformational ? "반복 안내" : "미리보기를 계산할 수 없어요",
+                    message: isNeutral ? (isNeutralTimezone ? "시간대 미리보기 미지원" : "반복 안내") : "미리보기를 계산할 수 없어요",
                     reason: error.messageKo,
-                    tone: error.isInformational ? .neutral : .failed
+                    tone: isNeutral ? .neutral : .failed
                 )
             }
         }
@@ -747,8 +761,11 @@ public struct ScheduleDetailSheetView: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let resolvedTz = SchedulePreviewCalculator.normalizedTimezone(routine.timezone, fallback: fallbackTimezone)
-        let previewResult = SchedulePreviewCalculator.nextRuns(for: routine, fallbackTimezone: resolvedTz)
+        let rawTz = routine.timezone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hasUnsupportedRawTz = !rawTz.isEmpty && SchedulePreviewCalculator.serverOffsetMinutes(for: rawTz) == nil
+        let displayTz = rawTz.isEmpty ? "미지정 (\(fallbackTimezone) 기준)" : rawTz
+        let previewTimezoneLabel = rawTz.isEmpty ? fallbackTimezone : rawTz
+        let previewResult = SchedulePreviewCalculator.nextRuns(for: routine, fallbackTimezone: fallbackTimezone)
         let matchedBot = bots.first(where: { $0.id == routine.botId })
         let displayBotName = !routine.botName.isEmpty ? routine.botName : (matchedBot?.displayName ?? "")
         NavigationStack {
@@ -799,7 +816,7 @@ public struct ScheduleDetailSheetView: View {
                                 .font(AgentFlowFont.monoXxs)
                                 .foregroundStyle(palette.fg3)
                         }
-                        Text("시간대 · \(resolvedTz)")
+                        Text("시간대 · \(displayTz)")
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
                         if routine.consecutiveErrors > 0 {
@@ -816,8 +833,9 @@ public struct ScheduleDetailSheetView: View {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                         ScheduleNextRunsPreviewView(
                             heading: routine.isPaused ? "켜면 예정되는 다음 3회" : "다음 3회 예정",
-                            timezone: resolvedTz,
-                            result: previewResult
+                            timezone: previewTimezoneLabel,
+                            result: previewResult,
+                            preservesUnsupportedTimezone: hasUnsupportedRawTz
                         )
                     }
                     .padding(AgentFlowSpace.u3)
@@ -923,7 +941,7 @@ public struct ScheduleDetailSheetView: View {
                     lockBot: true,
                     initialRoutine: target,
                     initialDraft: nil,
-                    defaultTimezone: resolvedTz,
+                    defaultTimezone: fallbackTimezone,
                     canManage: canManage,
                     disabledReason: manageDisabledReason,
                     onParseNaturalLanguage: onParseNaturalLanguage,
@@ -1123,10 +1141,37 @@ public struct RoutineEditorSheetView: View {
                 SchedulePreviewCalculator.serverSupportedTimezone(for: .current),
             ]
         )
-        if initialRoutine != nil, initialDraftSnapshot.timezone.isEmpty, !zones.contains("") {
-            zones.insert("", at: 0)
+        if initialRoutine != nil {
+            let initialRaw = initialDraftSnapshot.timezone
+            if initialRaw.isEmpty {
+                if !zones.contains("") {
+                    zones.insert("", at: 0)
+                }
+            } else if !zones.contains(initialRaw) {
+                zones.insert(initialRaw, at: 0)
+            }
         }
         return zones
+    }
+
+    private var scheduleChanged: Bool {
+        guard initialRoutine != nil, !isPreservingUnsupportedMode else { return false }
+        return currentDraft.scheduleMode != initialDraftSnapshot.scheduleMode
+            || currentDraft.timeOfDay != initialDraftSnapshot.timeOfDay
+            || currentDraft.daysOfWeek != initialDraftSnapshot.daysOfWeek
+            || currentDraft.dayOfMonth != initialDraftSnapshot.dayOfMonth
+            || currentDraft.cron != initialDraftSnapshot.cron
+    }
+
+    private var timezoneChanged: Bool {
+        guard initialRoutine != nil, !isPreservingUnsupportedMode else { return false }
+        return currentDraft.timezone != initialDraftSnapshot.timezone
+    }
+
+    private var preservesUnsupportedExistingTimezone: Bool {
+        guard initialRoutine != nil, !timezoneChanged else { return false }
+        let raw = initialDraftSnapshot.timezone.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !raw.isEmpty && SchedulePreviewCalculator.serverOffsetMinutes(for: raw) == nil
     }
 
     private var previewTimezone: String {
@@ -1157,13 +1202,13 @@ public struct RoutineEditorSheetView: View {
         let hasText = !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !promptMd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard hasText else { return false }
-        if isPreservingUnsupportedMode {
-            return true
-        }
-        if case .success = previewResult {
-            return true
-        }
-        return false
+        return SchedulePreviewCalculator.canSaveDraft(
+            isEditing: initialRoutine != nil,
+            isPreservingUnsupportedMode: isPreservingUnsupportedMode,
+            scheduleChanged: scheduleChanged,
+            timezoneChanged: timezoneChanged,
+            previewResult: previewResult
+        )
     }
 
     public var body: some View {
@@ -1255,7 +1300,13 @@ public struct RoutineEditorSheetView: View {
                         }
                         Picker("시간대", selection: $timezone) {
                             ForEach(selectableTimezones, id: \.self) { zone in
-                                Text(zone.isEmpty ? "미지정 (기존 유지)" : zone).tag(zone)
+                                if zone.isEmpty {
+                                    Text("미지정 (기존 유지)").tag(zone)
+                                } else if SchedulePreviewCalculator.serverOffsetMinutes(for: zone) == nil {
+                                    Text("\(zone) (기존 유지)").tag(zone)
+                                } else {
+                                    Text(zone).tag(zone)
+                                }
                             }
                         }
                         .accessibilityIdentifier("schedule-editor-timezone")
@@ -1272,7 +1323,8 @@ public struct RoutineEditorSheetView: View {
                     ScheduleNextRunsPreviewView(
                         heading: "예상 실행 시각",
                         timezone: previewTimezone,
-                        result: previewResult
+                        result: previewResult,
+                        preservesUnsupportedTimezone: preservesUnsupportedExistingTimezone
                     )
                 }
                 Section {
@@ -1326,12 +1378,6 @@ public struct RoutineEditorSheetView: View {
                                     omitDeepDrill: !deepDrillChanged
                                 )
                             } else {
-                                let scheduleChanged = currentDraft.scheduleMode != initialDraftSnapshot.scheduleMode
-                                    || currentDraft.timeOfDay != initialDraftSnapshot.timeOfDay
-                                    || currentDraft.daysOfWeek != initialDraftSnapshot.daysOfWeek
-                                    || currentDraft.dayOfMonth != initialDraftSnapshot.dayOfMonth
-                                    || currentDraft.cron != initialDraftSnapshot.cron
-                                let timezoneChanged = currentDraft.timezone != initialDraftSnapshot.timezone
                                 spec = currentDraft.makeWriteSpec(
                                     paused: resolvedPaused,
                                     omitScheduleFields: !scheduleChanged,

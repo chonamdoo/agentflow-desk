@@ -579,6 +579,58 @@ final class ScheduleCalendarWindowTests: XCTestCase {
         XCTAssertNil(preservingInterval.paused)
     }
 
+    func testUnsupportedExistingTimezoneAllowsTitleOnlyEditButBlocksTimeChangeAndNewSchedule() {
+        let kolkataRoutine = BotRoutineSummary(
+            routineId: "rt-kolkata",
+            botId: "bot-1",
+            title: "인도 시간 일정",
+            promptMd: "기존 지침",
+            state: "paused",
+            watchDisabled: true,
+            cron: "30 8 * * *",
+            timeOfDay: "08:30",
+            timezone: "Asia/Kolkata",
+            scheduleMode: "daily",
+            deepDrill: false
+        )
+        let preview = SchedulePreviewCalculator.nextRuns(
+            for: kolkataRoutine,
+            fallbackTimezone: "Asia/Seoul",
+            from: date(2026, 12, 31, 0, 0)
+        )
+        XCTAssertEqual(preview, .failure(.invalidTimezone("Asia/Kolkata")))
+
+        let draft = ScheduleDraftInput.from(routine: kolkataRoutine, fallbackTimezone: "")
+        XCTAssertEqual(draft.timezone, "Asia/Kolkata")
+        XCTAssertTrue(
+            SchedulePreviewCalculator.canSaveDraft(
+                isEditing: true,
+                isPreservingUnsupportedMode: false,
+                scheduleChanged: false,
+                timezoneChanged: false,
+                previewResult: preview
+            )
+        )
+        XCTAssertFalse(
+            SchedulePreviewCalculator.canSaveDraft(
+                isEditing: true,
+                isPreservingUnsupportedMode: false,
+                scheduleChanged: true,
+                timezoneChanged: false,
+                previewResult: preview
+            )
+        )
+        XCTAssertFalse(
+            SchedulePreviewCalculator.canSaveDraft(
+                isEditing: false,
+                isPreservingUnsupportedMode: false,
+                scheduleChanged: false,
+                timezoneChanged: false,
+                previewResult: preview
+            )
+        )
+    }
+
     func testScheduleEmptyActionCopyReflectsDraftAndPausedCreation() {
         let canCreate = ScheduleEmptyAction(canManage: true, hasBots: true)
         XCTAssertTrue(canCreate.canCreate)

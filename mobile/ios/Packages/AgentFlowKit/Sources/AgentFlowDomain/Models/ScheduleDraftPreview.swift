@@ -21,8 +21,12 @@ public enum SchedulePreviewError: Error, Equatable, Sendable {
 
     public var messageKo: String {
         switch self {
-        case .invalidTimezone:
-            return "서버에서 지원하는 시간대 또는 UTC±HH:MM 형식을 선택해 주세요."
+        case .invalidTimezone(let zone):
+            let clean = zone.trimmingCharacters(in: .whitespacesAndNewlines)
+            if clean.isEmpty {
+                return "서버에서 지원하는 시간대 또는 UTC±HH:MM 형식을 선택해 주세요."
+            }
+            return "서버에서 아직 지원하지 않는 시간대(\(clean))라 다음 3회 미리보기를 표시할 수 없어요. 기존 시간대는 유지되며, 일정 시각을 바꾸려면 지원하는 시간대나 UTC±HH:MM을 선택해 주세요."
         case .invalidTimeOfDay:
             return "실행 시각은 HH:MM 형식(00:00~23:59)으로 입력해 주세요."
         case .invalidDayOfMonth:
@@ -585,6 +589,27 @@ public enum SchedulePreviewCalculator {
         return .success(expr)
     }
 
+    public static func canSaveDraft(
+        isEditing: Bool,
+        isPreservingUnsupportedMode: Bool,
+        scheduleChanged: Bool,
+        timezoneChanged: Bool,
+        previewResult: Result<[Date], SchedulePreviewError>
+    ) -> Bool {
+        if isEditing {
+            if isPreservingUnsupportedMode {
+                return true
+            }
+            if !scheduleChanged && !timezoneChanged {
+                return true
+            }
+        }
+        if case .success = previewResult {
+            return true
+        }
+        return false
+    }
+
     public static func nextRuns(
         for routine: BotRoutineSummary,
         fallbackTimezone: String = "Asia/Seoul",
@@ -598,7 +623,13 @@ public enum SchedulePreviewCalculator {
         if mode == "interval" || !ScheduleDraftInput.isEditableScheduleMode(mode) {
             return .failure(.unsupportedPreviewMode(mode))
         }
-        let resolvedTz = normalizedTimezone(routine.timezone, fallback: fallbackTimezone)
+        let rawTz = routine.timezone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !rawTz.isEmpty && serverOffsetMinutes(for: rawTz) == nil {
+            return .failure(.invalidTimezone(rawTz))
+        }
+        let resolvedTz = rawTz.isEmpty
+            ? normalizedTimezone(fallbackTimezone, fallback: "Asia/Seoul")
+            : rawTz
         let cleanCron = routine.cron?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if mode == "custom" {
             return nextRuns(
