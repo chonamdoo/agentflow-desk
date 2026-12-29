@@ -9112,6 +9112,7 @@ export function BotWorkspace({
     />
   ) : null;
 
+  const hasLiveBotProgress = Boolean(liveBotProgress);
   const railLabels = useMemo(() => buildTurnRailLabels(t), [t]);
   const railItems = useMemo(
     () =>
@@ -9121,7 +9122,7 @@ export function BotWorkspace({
             activeBot,
             bots: orderedBots,
             streamingMessage: scopedStreamingChatMessage,
-            hasActiveProgress: Boolean(liveBotProgress),
+            hasActiveProgress: hasLiveBotProgress,
             labels: railLabels,
           })
         : selectedView === "room" && activeRoom
@@ -9139,7 +9140,7 @@ export function BotWorkspace({
       activeRoomMessages,
       botsById,
       chronologicalMessages,
-      liveBotProgress,
+      hasLiveBotProgress,
       orderedBots,
       railLabels,
       scopedStreamingChatMessage,
