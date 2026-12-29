@@ -20321,6 +20321,10 @@ impl DeskApp {
                     result,
                     clear_error,
                 );
+                self.provider_accounts_state.cli_update_pending_confirm = None;
+                self.settings_pane.update(cx, |pane, cx| {
+                    let _ = pane.trigger_app_update_check(false, cx);
+                });
                 cx.notify();
             }
             BackendMsg::ProviderCliAutoUpdateSaving { provider_id, .. } => {
@@ -20382,6 +20386,14 @@ impl DeskApp {
                             .insert(provider_id, format!("저장 실패: {err}"));
                     }
                 }
+                cx.notify();
+            }
+            BackendMsg::RequestProviderCliUpdateConfirm(provider_id) => {
+                self.provider_accounts_state.cli_update_pending_confirm = Some(provider_id);
+                cx.notify();
+            }
+            BackendMsg::CancelProviderCliUpdateConfirm => {
+                self.provider_accounts_state.cli_update_pending_confirm = None;
                 cx.notify();
             }
             BackendMsg::RequestProviderCliAutoUpdateConsent(provider_id) => {
@@ -28556,15 +28568,17 @@ impl DeskApp {
                             page == link.page,
                             palette,
                         )
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.choose_settings_page(link.page, cx)),
-                        )
-                        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-                            if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                                this.choose_settings_page(link.page, cx);
-                                cx.stop_propagation();
-                            }
-                        })),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.choose_settings_page(link.page, cx)
+                        }))
+                        .on_key_down(cx.listener(
+                            move |this, e: &KeyDownEvent, _, cx| {
+                                if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                                    this.choose_settings_page(link.page, cx);
+                                    cx.stop_propagation();
+                                }
+                            },
+                        )),
                     );
                 }
             }
@@ -28662,7 +28676,8 @@ impl DeskApp {
         self.settings_search_input.update(cx, |input, _| {
             input.set_appearance(palette, lang);
         });
-        let layout = settings_overlay::compute_settings_overlay_layout(viewport_width, viewport_height);
+        let layout =
+            settings_overlay::compute_settings_overlay_layout(viewport_width, viewport_height);
         self.settings_single_column = layout.single_column;
         let show_index = self.show_settings_index();
         let show_nav = !layout.single_column || show_index;
@@ -28683,11 +28698,8 @@ impl DeskApp {
             .overflow_hidden();
 
         if show_nav {
-            let nav_pane = self.render_settings_navigation(
-                palette,
-                layout.single_column && show_index,
-                cx,
-            );
+            let nav_pane =
+                self.render_settings_navigation(palette, layout.single_column && show_index, cx);
             content = content.child(
                 div()
                     .w(px(layout.nav_width_px))
@@ -28730,9 +28742,11 @@ impl DeskApp {
                                     ui_components::nara::UiCopyKey::SettingsBackToList.text(lang),
                                     palette,
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.back_from_settings(window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.back_from_settings(window, cx);
+                                    },
+                                )),
                             )
                         })
                         .child(
@@ -29170,7 +29184,14 @@ impl DeskApp {
                         ProviderSettingsAction::DismissLoginCommand => {
                             backend.dismiss_account_login_command(view_generation);
                         }
+                        ProviderSettingsAction::RequestProviderCliUpdateConfirm(id) => {
+                            let _ = ui_tx.try_send(BackendMsg::RequestProviderCliUpdateConfirm(id));
+                        }
+                        ProviderSettingsAction::CancelProviderCliUpdateConfirm => {
+                            let _ = ui_tx.try_send(BackendMsg::CancelProviderCliUpdateConfirm);
+                        }
                         ProviderSettingsAction::TriggerProviderCliUpdate(id) => {
+                            let _ = ui_tx.try_send(BackendMsg::CancelProviderCliUpdateConfirm);
                             backend.trigger_provider_cli_update(view_generation, id);
                         }
                         ProviderSettingsAction::ReinstallAfRoot { provider_id, root } => {
@@ -31014,17 +31035,17 @@ impl DeskApp {
             && !self.show_settings_index()
             && self.settings_page == SettingsPage::Native(SettingsTab::Models);
         let subscriptions = if rail_width > 0. || models_open {
-                subscription_rail::groups(
-                    &self.provider_accounts_state,
-                    &mut meters,
-                    self.active_session_id
-                        .as_ref()
-                        .and_then(|id| self.sessions_meta.get(id))
-                        .and_then(|s| s.account_id.as_deref().map(|id| (s.provider.as_str(), id))),
-                )
-            } else {
-                Vec::new()
-            };
+            subscription_rail::groups(
+                &self.provider_accounts_state,
+                &mut meters,
+                self.active_session_id
+                    .as_ref()
+                    .and_then(|id| self.sessions_meta.get(id))
+                    .and_then(|s| s.account_id.as_deref().map(|id| (s.provider.as_str(), id))),
+            )
+        } else {
+            Vec::new()
+        };
         let footer_height = status_bar_height(
             self.reconnecting()
                 || self.connection_mode.is_remote()
@@ -31546,7 +31567,8 @@ fn should_render_server_error_banner(
         return false;
     }
     server_error != DISCONNECTED_NEW_TASK_ERROR
-        && server_error != crate::banners::format_connection_error_ko("Not connected to Nara server")
+        && server_error
+            != crate::banners::format_connection_error_ko("Not connected to Nara server")
 }
 
 fn status_bar_height(

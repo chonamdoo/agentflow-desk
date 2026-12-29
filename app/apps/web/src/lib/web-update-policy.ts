@@ -5,6 +5,7 @@ import type { UpdatesApi } from "@/lib/api/updates-api";
 import { useBrowserOnline } from "@/lib/browser-online";
 import type { BotDraftEntry } from "@/stores/bot-drafts";
 import type { Draft } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 
 export { useBrowserOnline };
 
@@ -146,6 +147,15 @@ export const useUpdateNoticeStore = create<UpdateNoticeState>()((set) => ({
     };
   },
 }));
+
+useUpdateNoticeStore.getState().ensureHost(useConnectionStore.getState().hostInstanceId ?? "local");
+useConnectionStore.subscribe((state, prev) => {
+  const nextHost = state.hostInstanceId ?? "local";
+  const prevHost = prev.hostInstanceId ?? "local";
+  if (nextHost !== prevHost) {
+    useUpdateNoticeStore.getState().ensureHost(nextHost);
+  }
+});
 
 function resolveActiveCheckError(
   checkError: string | null | undefined,

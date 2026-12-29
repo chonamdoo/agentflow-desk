@@ -343,13 +343,14 @@ fun AgentFlowAppShell(
     val speaker = rememberSpeaker()
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle, homeViewModel, qaViewModel, hostResourcesViewModel) {
+    DisposableEffect(lifecycle, homeViewModel, qaViewModel, hostResourcesViewModel, updatesViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
                     homeViewModel.setForeground(true)
                     qaViewModel.reloadOnForegroundResume()
                     hostResourcesViewModel.refresh()
+                    updatesViewModel.load(refresh = false)
                 }
                 Lifecycle.Event.ON_STOP -> homeViewModel.setForeground(false)
                 else -> Unit
@@ -1129,7 +1130,12 @@ fun AgentFlowAppShell(
                     updatesViewModel.load(refresh = false)
                 }
             }
-            val hasHostCliUpdate = activeHost != null &&
+            val hostUpdateStatus = hostUpdatesState.overview.serverUpdate
+            val hostUpdatesModeEnabled = hostUpdateStatus?.mode != com.agentflow.mobile.core.model.ServerUpdateMode.OFF &&
+                hostUpdateStatus?.checkEnabled != false
+            val hasHostCliUpdate = appReleaseUpdateState.alertsEnabled &&
+                hostUpdatesModeEnabled &&
+                activeHost != null &&
                 !homeState.isHostOffline &&
                 !homeState.connectionLost &&
                 !homeState.authExpired &&

@@ -190,7 +190,9 @@ export function ProviderCliUpdateRow({
   const online = useBrowserOnline();
   const connectionLost = useLiveConnectionLost();
   const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const hostKey = useConnectionStore((s) => s.hostInstanceId ?? "local");
   const hostAvailable = online && !connectionLost;
+  const activeHostKey = useUpdateNoticeStore((s) => s.activeHostKey);
   const deferredByItem = useUpdateNoticeStore((s) => s.deferredByItem);
   const deferItem = useUpdateNoticeStore((s) => s.deferItem);
   const clearItemDeferral = useUpdateNoticeStore((s) => s.clearItemDeferral);
@@ -217,13 +219,15 @@ export function ProviderCliUpdateRow({
 
   if (!enabled || data?.installed === false) return null;
 
-  const itemKey = `cli:${providerId.trim().toLowerCase()}`;
+  const isSameHost = activeHostKey === null || activeHostKey === hostKey;
+  const itemKey = `${hostKey}|cli:${providerId.trim().toLowerCase()}`;
   const isUpdating = data?.state === "updating" || triggerMutation.isPending;
   const lastUpdate = data?.lastUpdate ?? null;
   const checkStatus = resolveCheckStatus(data);
   const isUnsupportedMethod = checkStatus === "unsupported_install_method";
   const latestVersion = data?.latestVersion?.trim() || null;
   const isDeferredForVersion =
+    isSameHost &&
     checkStatus === "update_available" &&
     latestVersion !== null &&
     deferredByItem[itemKey] === latestVersion;
@@ -532,7 +536,9 @@ export function ProviderCliUpdateRow({
           </div>
         ) : globalAutoUpdateAvailable && !serverAutoUpdateSupported ? (
           <div className="t-3xs ink3" data-testid={`provider-cli-auto-unsupported-${providerId}`}>
-            이 제공자는 자동 업데이트를 지원하지 않아 수동 업데이트만 사용할 수 있습니다.
+            {serverLookupSupported
+              ? "이 제공자는 자동 업데이트를 지원하지 않아 수동 업데이트만 사용할 수 있습니다."
+              : "이 제공자는 최신 버전 조회와 자동 업데이트를 지원하지 않습니다."}
           </div>
         ) : null}
 
@@ -731,7 +737,7 @@ export function ProviderCliUpdateRow({
             </Button>
             <Button
               type="button"
-              disabled={!online || isUpdating}
+              disabled={!hostAvailable || viewOnly || !serverLookupSupported || isUpdating}
               data-testid={`provider-cli-confirm-install-confirm-${providerId}`}
               onClick={handleConfirmManualUpdate}
             >

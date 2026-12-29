@@ -2951,7 +2951,11 @@ fn render_hit_card(
                 .text_size(px(type_scale::XS3))
                 .text_color(rgb(palette.fg))
                 .whitespace_nowrap()
-                .child(icon_svg(IconName::Pin, space::S3U, Hsla::from(rgb(palette.fg))))
+                .child(icon_svg(
+                    IconName::Pin,
+                    space::S3U,
+                    Hsla::from(rgb(palette.fg)),
+                ))
                 .child(lang.text("고정됨", "Pinned")),
         );
     }
@@ -3659,7 +3663,8 @@ mod tests {
     }
 
     #[test]
-    fn include_archived_keeps_hits_missing_from_snapshot_cache_and_owner_only_filters_user_messages() {
+    fn include_archived_keeps_hits_missing_from_snapshot_cache_and_owner_only_filters_user_messages()
+     {
         let mut hits = sample_hits();
         hits.push(ServerTranscriptSearchHit {
             session_id: "s-old-archived".to_string(),

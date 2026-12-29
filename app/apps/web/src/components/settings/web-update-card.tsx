@@ -48,12 +48,21 @@ export function WebUpdateCard({
   const online = useBrowserOnline();
   const connectionLost = useLiveConnectionLost();
   const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const hostKey = useConnectionStore((s) => s.hostInstanceId ?? "local");
   const hostOnline = online && !connectionLost;
+  const deferredByItem = useUpdateNoticeStore((s) => s.deferredByItem);
+  const activeHostKey = useUpdateNoticeStore((s) => s.activeHostKey);
   const deferredVersion = useUpdateNoticeStore((s) => s.deferredVersion);
   const lastSuccess = useUpdateNoticeStore((s) => s.lastSuccess);
   const checkFailure = useUpdateNoticeStore((s) => s.checkFailure);
   const deferVersion = useUpdateNoticeStore((s) => s.deferVersion);
   const clearDeferral = useUpdateNoticeStore((s) => s.clearDeferral);
+  const isSameHost = activeHostKey === null || activeHostKey === hostKey;
+  const effectiveDeferred = isSameHost
+    ? (deferredByItem[`${hostKey}|app`] ?? deferredByItem.app ?? deferredVersion)
+    : null;
+  const effectiveLastSuccess = isSameHost ? lastSuccess : null;
+  const effectiveCheckFailure = isSameHost ? checkFailure : null;
   const recordSuccess = useUpdateNoticeStore((s) => s.recordSuccess);
   const recordFailure = useUpdateNoticeStore((s) => s.recordFailure);
   const clearFailure = useUpdateNoticeStore((s) => s.clearFailure);
@@ -78,12 +87,12 @@ export function WebUpdateCard({
     webBundleVersion,
     snapshotServerVersion,
     status,
-    lastSuccess,
+    lastSuccess: effectiveLastSuccess,
     checkError: queryErrorMessage,
-    checkFailure,
+    checkFailure: effectiveCheckFailure,
     isChecking: isChecking || isQueryFetching,
     online: hostOnline,
-    deferredVersion,
+    deferredVersion: effectiveDeferred,
     noticesEnabled: settingsMode !== "off",
   });
 
@@ -433,6 +442,10 @@ export function WebUpdateCard({
 export function WebUpdateSection() {
   const { settings, updateAsync, isPending: savingSettings } = useSettings();
   const queryClient = useQueryClient();
+  const online = useBrowserOnline();
+  const connectionLost = useLiveConnectionLost();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const hostOnline = online && !connectionLost;
   const { t } = useI18n();
   const noticesOn = settings.updates.mode !== "off";
 
@@ -461,7 +474,7 @@ export function WebUpdateSection() {
           aria-label={t("settings.updates.noticeToggleLabel")}
           data-testid="web-update-notice-toggle"
           checked={noticesOn}
-          disabled={savingSettings}
+          disabled={savingSettings || viewOnly || !hostOnline}
           onCheckedChange={handleNoticeToggle}
         />
       </div>

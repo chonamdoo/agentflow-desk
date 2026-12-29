@@ -112,7 +112,7 @@ struct WorkspaceDrawer: ViewModifier {
                     availableUpdateVersion: isOnline && appUpdates?.state.showsHomeNotice == true
                         ? appUpdates?.state.availableSnapshot?.latestVersion
                         : nil,
-                    hasUpdateNotice: isOnline && (appUpdates?.state.showsHomeNotice == true || hasHostCliUpdate || envHostCliUpdateAvailable),
+                    hasUpdateNotice: isOnline && (appUpdates?.state.alertsEnabled == true) && (appUpdates?.state.showsHomeNotice == true || hasHostCliUpdate || envHostCliUpdateAvailable),
                     onOpenAppUpdates: {
                         pendingOpenUpdatesAfterQuickAccess = true
                         quickAccessPresented = false

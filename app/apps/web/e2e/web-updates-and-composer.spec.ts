@@ -179,6 +179,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     await expectComposerValue(botPromptInput, "  \n  ");
 
     await page.getByTestId("sidebar-update-notice").click();
+    await page.locator('[data-testid="settings-rail"] a[href="/settings/updates"]').click();
     await expect(page.getByTestId("web-update-card")).toBeVisible();
     await page.getByTestId("web-update-guide-btn").click();
     await expect(page.getByTestId("web-refresh-guide-dialog")).toBeVisible();
@@ -227,6 +228,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     await expect(composerBox.getByText("login.ts", { exact: true })).toBeVisible();
 
     await page.getByTestId("sidebar-update-notice").click();
+    await page.locator('[data-testid="settings-rail"] a[href="/settings/updates"]').click();
     await expect(page.getByTestId("web-update-card")).toBeVisible();
     await expect(page.getByTestId("web-update-title")).toHaveText("새 버전이 있습니다");
     await expect(page.getByTestId("update-banner")).toHaveCount(0);
@@ -257,7 +259,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     await page.getByTestId("settings-exit-btn").click();
     await expect(page.getByTestId("sidebar-update-notice")).toHaveCount(0);
 
-    await page.locator('a[href="/settings/general"]').first().click();
+    await page.locator('a[href="/settings"]').first().click();
     await page.locator('[data-testid="settings-rail"] a[href="/settings/updates"]').click();
     await expect(page.getByTestId("web-update-card")).toBeVisible();
     await page.getByTestId("web-update-later-btn").click();
@@ -269,7 +271,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     await page.getByTestId("settings-exit-btn").click();
     await expect(page.getByTestId("sidebar-update-notice")).toHaveCount(0);
 
-    await page.locator('a[href="/settings/general"]').first().click();
+    await page.locator('a[href="/settings"]').first().click();
     await page.locator('[data-testid="settings-rail"] a[href="/settings/updates"]').click();
     await expect(page.getByTestId("web-update-card")).toHaveAttribute("data-phase", "disabled");
     await page.getByTestId("web-update-notice-toggle").click();
@@ -290,6 +292,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     await page.getByTestId("bot-run-prompt-input").fill("");
 
     await page.getByTestId("sidebar-update-notice").click();
+    await page.locator('[data-testid="settings-rail"] a[href="/settings/updates"]').click();
     await expect(page.getByTestId("web-update-card")).toBeVisible();
     await page.getByTestId("web-update-guide-btn").click();
     await expect(page.getByTestId("web-refresh-guide-dialog")).toBeVisible();

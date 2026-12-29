@@ -2165,7 +2165,9 @@ impl RealJourneyHarness {
                                 .read_with(cx, |a, _| a.settings_open)
                                 .map_err(|e| format!("read settings_open: {e}"))?;
                             if !open {
-                                return Err("secondary-, expected settings overlay open".to_string());
+                                return Err(
+                                    "secondary-, expected settings overlay open".to_string()
+                                );
                             }
                         }
                         GpuiShortcutStep::ToggleSidebar => {

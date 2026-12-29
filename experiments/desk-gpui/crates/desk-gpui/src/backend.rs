@@ -1446,6 +1446,8 @@ pub enum BackendMsg {
         provider_id: String,
         result: Result<desk_protocol::ProviderCliAutoUpdateSaveOutcome, String>,
     },
+    RequestProviderCliUpdateConfirm(String),
+    CancelProviderCliUpdateConfirm,
     RequestProviderCliAutoUpdateConsent(String),
     CancelProviderCliAutoUpdateConsent,
     ProviderCliReinstallStarted {

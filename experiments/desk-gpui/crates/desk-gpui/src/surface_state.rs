@@ -1397,14 +1397,15 @@ mod tests {
             s.visible_host_resource_notice("dev-proto", expired_at)
                 .is_some()
         );
-        let converted_servers = convert_protocol_host_servers(vec![desk_protocol::HostLocalServer {
-            port: 5173,
-            host: "127.0.0.1".into(),
-            url: "http://127.0.0.1:5173".into(),
-            label: "vite".into(),
-            source: desk_protocol::HostServerSource::Project,
-            project_id: Some("proj-1".into()),
-        }]);
+        let converted_servers =
+            convert_protocol_host_servers(vec![desk_protocol::HostLocalServer {
+                port: 5173,
+                host: "127.0.0.1".into(),
+                url: "http://127.0.0.1:5173".into(),
+                label: "vite".into(),
+                source: desk_protocol::HostServerSource::Project,
+                project_id: Some("proj-1".into()),
+            }]);
         assert_eq!(converted_servers[0].source, ServerSourceKind::Project);
         s.set_running_servers(Some(converted_servers));
         assert_eq!(s.running_servers.as_ref().map(Vec::len), Some(1));

@@ -270,7 +270,7 @@ struct SettingsHub: View {
     }
 
     private var deviceUpdateDotLabel: String? {
-        guard isOnline else { return nil }
+        guard isOnline, page != .device, appUpdates?.state.alertsEnabled == true else { return nil }
         let hasAppUpdate = appUpdates?.state.showsHomeNotice == true
         return (hasAppUpdate || hasHostCliUpdate) ? "확인된 새 버전 업데이트 있음" : nil
     }

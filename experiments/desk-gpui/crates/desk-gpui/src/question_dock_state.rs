@@ -384,8 +384,10 @@ impl QuestionDockController {
                 .remove(&(pending.message_id, pending.block_id));
             let key = pending.payload.key.clone();
             self.active_payload = Some(pending.payload);
-            self.draft_mut(&key).inline_error =
-                Some(error_message.unwrap_or_else(|| "답을 보내지 못했어요. 다시 시도해 주세요.".to_string()));
+            self.draft_mut(&key).inline_error = Some(
+                error_message
+                    .unwrap_or_else(|| "답을 보내지 못했어요. 다시 시도해 주세요.".to_string()),
+            );
             (true, None)
         } else {
             self.submitted_a2ui_keys
@@ -655,7 +657,13 @@ mod tests {
         ctrl.toggle_option_for_current("a", QuestionDockEditLock::Open);
 
         assert_eq!(
-            ctrl.finish_respond("sess-1", "req-1", false, None, Some("일시 오류".to_string())),
+            ctrl.finish_respond(
+                "sess-1",
+                "req-1",
+                false,
+                None,
+                Some("일시 오류".to_string())
+            ),
             None
         );
         assert!(ctrl.active_payload.is_some());
@@ -689,8 +697,11 @@ mod tests {
             ctrl.sync_active_payload("sess-a", Some(p_a), "original draft A"),
             Some(String::new())
         );
-        let restored_for_select_chat =
-            ctrl.prepare_session_switch("sess-a", "question free text A", QuestionDockEditLock::Open);
+        let restored_for_select_chat = ctrl.prepare_session_switch(
+            "sess-a",
+            "question free text A",
+            QuestionDockEditLock::Open,
+        );
         assert_eq!(
             restored_for_select_chat.as_deref(),
             Some("original draft A")

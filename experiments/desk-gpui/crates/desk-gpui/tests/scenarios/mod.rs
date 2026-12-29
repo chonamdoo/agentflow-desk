@@ -90,6 +90,9 @@ pub mod mobile_pairing_layout;
 #[cfg(unix)]
 #[path = "../model_defaults_source_real_server_journey.rs"]
 pub mod model_defaults_source_real_server_journey;
+#[cfg(unix)]
+#[path = "../nara_wave3_real_server_journey.rs"]
+pub mod nara_wave3_real_server_journey;
 #[path = "../pane_layout_audit.rs"]
 pub mod pane_layout_audit;
 #[cfg(unix)]
@@ -152,9 +155,6 @@ pub mod ui_layout_audit;
 #[cfg(unix)]
 #[path = "../usage_overlay_real_server_journey.rs"]
 pub mod usage_overlay_real_server_journey;
-#[cfg(unix)]
-#[path = "../nara_wave3_real_server_journey.rs"]
-pub mod nara_wave3_real_server_journey;
 #[path = "../ux_reliability_layout.rs"]
 pub mod ux_reliability_layout;
 #[cfg(all(unix, feature = "gallery-observe"))]
