@@ -238,7 +238,7 @@ fn sample_legacy_filesystem_install_json(
             "args": ["-y", "@modelcontextprotocol/server-filesystem@2025.3.28", "/tmp"]
         },
         "vaultRefs": {},
-        "targetProviders": ["claude", "codex", "agy"],
+        "targetProviders": ["claude", "codex", "agy", "grok"],
         "targetBotIds": [],
         "discoveredTools": [
             { "name": "read_file" },
@@ -262,7 +262,7 @@ fn sample_control_readonly_install_json() -> Value {
             "args": ["--readonly"]
         },
         "vaultRefs": {},
-        "targetProviders": ["claude", "codex", "agy"],
+        "targetProviders": ["claude", "codex", "agy", "grok"],
         "targetBotIds": [],
         "discoveredTools": [
             { "name": "search_docs" }
@@ -476,6 +476,12 @@ async fn filesystem_catalog_and_pre_migration_read_only_install_are_blocked_when
             narrowed_perm,
         ),
         (SupportedProvider::Agy, IsolationScope::Bot, narrowed_perm),
+        (
+            SupportedProvider::Grok,
+            IsolationScope::Session,
+            narrowed_perm,
+        ),
+        (SupportedProvider::Grok, IsolationScope::Bot, narrowed_perm),
     ];
     for (provider, isolation, perm) in launch_cases {
         assert_launch_excludes_filesystem(
