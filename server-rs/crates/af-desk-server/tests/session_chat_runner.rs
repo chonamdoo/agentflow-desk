@@ -1164,10 +1164,23 @@ done
     let captured = fs::read_to_string(&captured_env_file).expect("read captured agy home");
     assert_eq!(captured.trim(), agy_profile.display().to_string());
     let args = fs::read_to_string(&captured_args_file).expect("read captured agy args");
+    let expected_att_dir = fs::canonicalize(root.join("data"))
+        .expect("canonical data dir")
+        .join("chat-attachments")
+        .join("sessions-v2")
+        .join(af_desk_db::write::sha256_lower_hex(sid.as_bytes()));
+    assert_eq!(
+        af_desk_server::chat_attachments::session_attachments_dir_if_exists(
+            &root.join("data"),
+            &sid
+        ),
+        Some(expected_att_dir.clone())
+    );
     assert_eq!(
         args.trim(),
         format!(
-            "acp --stdio --process-per-session --gemini-dir {} --app-data-dir review",
+            "acp --stdio --process-per-session --add-dir {} --gemini-dir {} --app-data-dir review",
+            expected_att_dir.display(),
             af_desk_server::agy_account::isolated_acp_home(&agy_profile)
                 .unwrap()
                 .display()
