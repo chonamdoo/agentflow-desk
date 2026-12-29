@@ -974,6 +974,69 @@ describe("NaraUsageOverlay rendering contract", () => {
       remainingPercent: 0,
       isSubOnePercent: false,
     });
+
+    const expiredReset = new Date(BASE_NOW - 5_000).toISOString();
+    const expiredLimitedWithSummary: RateLimitsResponse = {
+      windows: [
+        makeWindow({
+          accountId: "acc-exp",
+          status: "limited",
+          usedPercent: 100,
+          resetsAt: expiredReset,
+          quotaOrigin: "zero",
+          remainingIsZero: true,
+        }),
+      ],
+      summary: {
+        refreshAfterSeconds: 60,
+        entries: [
+          {
+            provider: "claude",
+            accountId: "acc-exp",
+            displayName: "Claude",
+            accountLabel: "초기화 지난 계정",
+            source: "account",
+            state: "limited",
+            remainingPercent: 0,
+            observedAt: new Date(BASE_NOW - 60_000).toISOString(),
+            resetsAt: expiredReset,
+            windowId: "5h",
+            quotaOrigin: "zero",
+          },
+        ],
+      },
+      warnPercent: 85,
+      billing: { claude: "subscription" },
+    };
+    expect(computeSidebarUsageAlert(expiredLimitedWithSummary, BASE_NOW)).toBeNull();
+
+    const windowlessRestricted: RateLimitsResponse = {
+      windows: [],
+      summary: {
+        refreshAfterSeconds: 60,
+        entries: [
+          {
+            provider: "claude",
+            accountId: "acc-res",
+            displayName: "Claude",
+            accountLabel: "제한 계정",
+            source: "account",
+            state: "restricted",
+            remainingPercent: null,
+            observedAt: new Date(BASE_NOW - 5_000).toISOString(),
+            resetsAt: new Date(BASE_NOW + 3_600_000).toISOString(),
+            windowId: null,
+          },
+        ],
+      },
+      warnPercent: 85,
+      billing: { claude: "subscription" },
+    };
+    expect(computeSidebarUsageAlert(windowlessRestricted, BASE_NOW)).toEqual({
+      kind: "exhausted",
+      remainingPercent: 0,
+      isSubOnePercent: false,
+    });
   });
 
   it("groups usage report strictly by accountId and isolates unattributed remainder without splitting", () => {

@@ -548,7 +548,9 @@ pub fn map_unavailable_status_label(
         "needs_login" | "auth_failed" | "not_connected" => {
             lang.text("로그인 필요", "Sign in required")
         }
-        "limited" | "exhausted" | "limit_exhausted" => lang.text("한도 도달", "Limit reached"),
+        "limited" | "restricted" | "exhausted" | "limit_exhausted" => {
+            lang.text("한도 도달", "Limit reached")
+        }
         "warning" | "near_limit" => lang.text("곧 차요", "Almost full"),
         "manual_only" => lang.text("직접 확인", "Manual check"),
         "expired" | "stale" => lang.text("확인 필요", "Needs refresh"),
@@ -864,6 +866,7 @@ pub fn group_limit_accounts(
                         .as_deref()
                         .is_some_and(|r| r.eq_ignore_ascii_case("limit_exhausted"))
                     || acc.state.eq_ignore_ascii_case("limited")
+                    || acc.state.eq_ignore_ascii_case("restricted")
             } else {
                 has_fresh_exhausted || (lowest == Some(0) && !is_sub_one_percent)
             };
@@ -929,14 +932,18 @@ pub fn group_limit_accounts(
             } else if is_auth_blocked {
                 Some(lang.text("로그인 필요", "Sign in required").to_string())
             } else if lowest.is_none() {
-                Some(
-                    map_unavailable_status_label(
-                        acc.unavailable_reason.as_deref(),
-                        &acc.state,
-                        lang,
+                if window_views.iter().all(|w| w.stale || w.expired) {
+                    Some(lang.text("확인 필요", "Needs refresh").to_string())
+                } else {
+                    Some(
+                        map_unavailable_status_label(
+                            acc.unavailable_reason.as_deref(),
+                            &acc.state,
+                            lang,
+                        )
+                        .to_string(),
                     )
-                    .to_string(),
-                )
+                }
             } else {
                 None
             };
@@ -3055,5 +3062,59 @@ mod tests {
         assert_eq!(view.status_label.as_deref(), Some("한도 도달"));
         assert!(view.windows[0].is_exhausted);
         assert_eq!(view.windows[0].remaining_percent, None);
+    }
+
+    #[test]
+    fn windowless_restricted_account_is_exhausted_with_limit_reached_label() {
+        let now_ms: i64 = 1_700_000_000_000;
+        let acc = base_account("acc-res", "제한 계정", "restricted", None, Vec::new());
+        let grouped = group_limit_accounts(
+            &["claude".to_string()],
+            &[acc],
+            None,
+            None,
+            15,
+            now_ms,
+            NaraDisplayLang::Ko,
+        );
+        let view = &grouped[0].accounts[0];
+        assert!(view.is_exhausted);
+        assert_eq!(view.status_label.as_deref(), Some("한도 도달"));
+        assert_eq!(
+            map_unavailable_status_label(None, "restricted", NaraDisplayLang::En),
+            "Limit reached"
+        );
+    }
+
+    #[test]
+    fn all_expired_limited_account_shows_needs_refresh_not_limit_reached() {
+        let now_ms: i64 = 1_700_000_000_000;
+        let mut expired_win = sample_window(
+            "acc-exp-only",
+            "5시간",
+            Some(100.0),
+            Some(now_ms - 5_000),
+            Some(300),
+        );
+        expired_win.is_limited = true;
+        let acc = base_account(
+            "acc-exp-only",
+            "초기화 지난 계정",
+            "limited",
+            Some("limit_exhausted"),
+            vec![expired_win],
+        );
+        let grouped = group_limit_accounts(
+            &["claude".to_string()],
+            &[acc],
+            None,
+            None,
+            15,
+            now_ms,
+            NaraDisplayLang::Ko,
+        );
+        let view = &grouped[0].accounts[0];
+        assert!(!view.is_exhausted);
+        assert_eq!(view.status_label.as_deref(), Some("확인 필요"));
     }
 }

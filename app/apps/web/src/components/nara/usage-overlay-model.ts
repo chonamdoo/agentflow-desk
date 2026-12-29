@@ -208,8 +208,10 @@ export function computeSidebarUsageAlert(
   if (!data) return null;
   const warnPercent = data.warnPercent ?? 85;
   let worstWarning: SidebarUsageAlert | null = null;
+  const windowAccounts = new Set<string>();
 
   for (const window of data.windows) {
+    windowAccounts.add(`${window.provider}::${window.accountId ?? ""}`);
     if (window.quotaOrigin === "unknown" || window.quotaOrigin === "stale") {
       if (window.status !== "limited" && window.status !== "restricted") continue;
     }
@@ -239,6 +241,11 @@ export function computeSidebarUsageAlert(
   }
 
   for (const entry of data.summary?.entries ?? []) {
+    if (windowAccounts.has(`${entry.provider}::${entry.accountId}`)) continue;
+    if (entry.resetsAt) {
+      const resetMs = Date.parse(entry.resetsAt);
+      if (Number.isFinite(resetMs) && resetMs <= nowMs) continue;
+    }
     if (entry.state === "limited" || entry.state === "restricted" || entry.quotaOrigin === "zero") {
       return { kind: "exhausted", remainingPercent: 0, isSubOnePercent: false };
     }
