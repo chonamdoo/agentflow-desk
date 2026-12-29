@@ -116,6 +116,9 @@ impl ProviderAdapter for GrokAdapter {
             },
             login_command: "grok login",
             login_args: &["login"],
+            local_login_interaction: Some(
+                af_protocol::provider_login::ProviderLoginInteraction::HostTerminal,
+            ),
             remote_login_args: &[],
             remote_login_interaction: Some(
                 af_protocol::provider_login::ProviderLoginInteraction::HostTerminal,

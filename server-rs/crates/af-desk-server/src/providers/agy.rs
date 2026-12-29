@@ -187,6 +187,9 @@ impl ProviderAdapter for AgyAdapter {
             },
             login_command: "agy acp --login",
             login_args: &["acp", "--login"],
+            local_login_interaction: Some(
+                af_protocol::provider_login::ProviderLoginInteraction::HostBrowser,
+            ),
             remote_login_args: &[],
             remote_login_interaction: Some(
                 af_protocol::provider_login::ProviderLoginInteraction::HostTerminal,

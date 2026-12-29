@@ -748,9 +748,88 @@ pub struct AuthCheckResult {
 pub enum AuthCommitOutcome {
     Committed(AuthCheckResult),
     Cancelled,
-    RejectedStaleGeneration { expected: i64, observed: i64 },
-    RejectedAccountMismatch { expected: String, observed: String },
-    RejectedOrgMismatch { expected: String, observed: String },
+    RejectedStaleGeneration {
+        expected: i64,
+        observed: i64,
+    },
+    RejectedAccountMismatch {
+        expected: String,
+        observed: String,
+    },
+    RejectedOrgMismatch {
+        expected: String,
+        observed: String,
+    },
+    RejectedDuplicateIdentity {
+        existing_account_id: String,
+        identity_subject: String,
+        identity_org: Option<String>,
+    },
+}
+
+/// Verified identity fields claimed by an existing provider account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountIdentityClaim<'a> {
+    pub account_id: &'a str,
+    pub provider_kind: &'a str,
+    pub subject: Option<&'a str>,
+    pub org: Option<&'a str>,
+}
+
+/// Existing account holding the same verified stable identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuplicateAccountIdentity {
+    pub existing_account_id: String,
+    pub identity_subject: String,
+    pub identity_org: Option<String>,
+}
+
+/// Normalizes a provider identity token for case-insensitive stable comparison.
+pub fn normalize_identity_token(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+/// Finds another non-self account of the same canonical provider claiming the same `(subject, org)`.
+pub fn find_duplicate_account_identity(
+    existing: &[AccountIdentityClaim<'_>],
+    candidate_account_id: &str,
+    candidate_provider: &str,
+    candidate_subject: Option<&str>,
+    candidate_org: Option<&str>,
+) -> Option<DuplicateAccountIdentity> {
+    let cand_id = candidate_account_id.trim();
+    if cand_id.is_empty() {
+        return None;
+    }
+    let cand_subject = normalize_identity_token(candidate_subject)?;
+    let cand_org = normalize_identity_token(candidate_org);
+    let cand_provider = af_protocol::normalize_provider_key(candidate_provider);
+    existing.iter().find_map(|claim| {
+        let other_id = claim.account_id.trim();
+        if other_id.is_empty() || other_id == cand_id {
+            return None;
+        }
+        if af_protocol::normalize_provider_key(claim.provider_kind) != cand_provider {
+            return None;
+        }
+        let other_subject = normalize_identity_token(claim.subject)?;
+        let other_org = normalize_identity_token(claim.org);
+        let orgs_conflict = match (&other_org, &cand_org) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        if other_subject == cand_subject && orgs_conflict {
+            Some(DuplicateAccountIdentity {
+                existing_account_id: other_id.to_string(),
+                identity_subject: cand_subject.clone(),
+                identity_org: cand_org.clone(),
+            })
+        } else {
+            None
+        }
+    })
 }
 
 const MAX_RETRY_WAIT_SECS: u64 = 86_400;
@@ -887,6 +966,26 @@ impl AuthCheckCoordinator {
         }
     }
 
+    pub fn clear_pin_at_generation(&self, account_id: &str, generation: i64) -> bool {
+        if let Ok(mut guard) = self.trackers.lock() {
+            let entry = guard.entry(account_id.to_string()).or_default();
+            if entry.current_generation > generation {
+                return false;
+            }
+            entry.current_generation = generation;
+            entry.backoff_attempt = 0;
+            entry.next_retry_at = None;
+            entry.last_committed = None;
+            entry.pinned_subject = None;
+            entry.pinned_org = None;
+            entry.offline = false;
+        }
+        if let Ok(mut map) = self.in_flight.lock() {
+            map.retain(|k, _| k.account_id != account_id);
+        }
+        true
+    }
+
     pub fn pin_expected_identity(
         &self,
         account_id: &str,
@@ -965,6 +1064,19 @@ impl AuthCheckCoordinator {
         result: AuthCheckResult,
         provider_floor_secs: u64,
     ) -> AuthCommitOutcome {
+        self.commit_result_with_guard(expected_account_id, result, provider_floor_secs, |_| None)
+    }
+
+    pub fn commit_result_with_guard<G>(
+        &self,
+        expected_account_id: &str,
+        result: AuthCheckResult,
+        provider_floor_secs: u64,
+        duplicate_check: G,
+    ) -> AuthCommitOutcome
+    where
+        G: FnOnce(&AuthCheckResult) -> Option<DuplicateAccountIdentity>,
+    {
         if result.account_id != expected_account_id {
             return AuthCommitOutcome::RejectedAccountMismatch {
                 expected: expected_account_id.to_string(),
@@ -1016,6 +1128,24 @@ impl AuthCheckCoordinator {
                 observed: obs_sub.to_string(),
             };
         }
+        if result.verification_state == AccountVerificationState::Verified
+            && result.identity_subject.is_some()
+            && let Some(dup) = duplicate_check(&result)
+        {
+            let mut downgraded = result;
+            downgraded.verification_state = AccountVerificationState::Unverified;
+            downgraded.failure_class = Some(AccountFailureClass::AccountOrgMismatch);
+            downgraded.identity_subject = None;
+            downgraded.identity_org = None;
+            entry.last_committed = Some(downgraded);
+            entry.backoff_attempt = 0;
+            entry.next_retry_at = None;
+            return AuthCommitOutcome::RejectedDuplicateIdentity {
+                existing_account_id: dup.existing_account_id,
+                identity_subject: dup.identity_subject,
+                identity_org: dup.identity_org,
+            };
+        }
         entry.current_generation = result.auth_generation;
         if result.failure_class == Some(AccountFailureClass::HostDisconnect) {
             entry.offline = true;
@@ -1064,6 +1194,22 @@ impl AuthCheckCoordinator {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = AuthCheckResult>,
     {
+        self.coalesce_check_with_guard(key, provider_floor_secs, run, |_| None)
+            .await
+    }
+
+    pub async fn coalesce_check_with_guard<F, Fut, G>(
+        &self,
+        key: AuthCheckKey,
+        provider_floor_secs: u64,
+        run: F,
+        duplicate_check: G,
+    ) -> AuthCommitOutcome
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = AuthCheckResult>,
+        G: FnOnce(&AuthCheckResult) -> Option<DuplicateAccountIdentity>,
+    {
         let (slot, is_leader) = {
             let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&key) {
@@ -1111,7 +1257,12 @@ impl AuthCheckCoordinator {
             slot: Arc::clone(&slot),
         };
         let res = run().await;
-        let outcome = self.commit_result(&key.account_id, res, provider_floor_secs);
+        let outcome = self.commit_result_with_guard(
+            &key.account_id,
+            res,
+            provider_floor_secs,
+            duplicate_check,
+        );
         if let Ok(mut guard) = slot.result.lock() {
             *guard = Some(outcome.clone());
         }
@@ -2124,5 +2275,190 @@ mod tests {
             1,
             "past resets_at must never bypass min-interval or Retry-After floor"
         );
+    }
+
+    #[test]
+    fn duplicate_identity_detection_scopes_by_provider_subject_and_org() {
+        let existing = vec![
+            AccountIdentityClaim {
+                account_id: "acc-1",
+                provider_kind: "claude",
+                subject: Some("user-a@example.test"),
+                org: Some("org-1"),
+            },
+            AccountIdentityClaim {
+                account_id: "acc-2",
+                provider_kind: "codex",
+                subject: Some("user-b@example.test"),
+                org: None,
+            },
+            AccountIdentityClaim {
+                account_id: "acc-3",
+                provider_kind: "claude",
+                subject: None,
+                org: Some("org-1"),
+            },
+        ];
+
+        let dup = find_duplicate_account_identity(
+            &existing,
+            "acc-new",
+            "claude-code",
+            Some("  USER-A@Example.Test "),
+            Some(" ORG-1 "),
+        )
+        .expect("canonical alias with same subject and org must collide");
+        assert_eq!(dup.existing_account_id, "acc-1");
+        assert_eq!(dup.identity_subject, "user-a@example.test");
+        assert_eq!(dup.identity_org.as_deref(), Some("org-1"));
+
+        assert!(
+            find_duplicate_account_identity(
+                &existing,
+                "acc-1",
+                "claude",
+                Some("user-a@example.test"),
+                Some("org-1"),
+            )
+            .is_none()
+        );
+        assert!(
+            find_duplicate_account_identity(
+                &existing,
+                "acc-new",
+                "claude",
+                Some("user-a@example.test"),
+                Some("org-2"),
+            )
+            .is_none()
+        );
+        assert!(
+            find_duplicate_account_identity(
+                &existing,
+                "acc-new",
+                "codex",
+                Some("user-a@example.test"),
+                Some("org-1"),
+            )
+            .is_none()
+        );
+        assert!(
+            find_duplicate_account_identity(&existing, "acc-new", "claude", None, Some("org-1"))
+                .is_none()
+        );
+        assert!(
+            find_duplicate_account_identity(
+                &existing,
+                "acc-new",
+                "claude",
+                Some("   "),
+                Some("org-1"),
+            )
+            .is_none()
+        );
+        let missing_org_dup = find_duplicate_account_identity(
+            &existing,
+            "acc-new",
+            "claude",
+            Some("user-a@example.test"),
+            None,
+        )
+        .expect("missing org must fail closed against existing same subject");
+        assert_eq!(missing_org_dup.existing_account_id, "acc-1");
+    }
+
+    #[test]
+    fn commit_result_with_guard_rejects_duplicate_without_poisoning_pin() {
+        let clock = Arc::new(ManualRuntimeClock::new(Utc::now()));
+        let coord = AuthCheckCoordinator::with_clock(clock);
+        coord.sync_generation("acc-2", 1);
+
+        let dup_attempt = AuthCheckResult {
+            account_id: "acc-2".to_string(),
+            auth_generation: 1,
+            verification_state: AccountVerificationState::Verified,
+            isolation_status: AccountIsolationStatus::IsolatedVerified,
+            identity_source: AccountIdentitySource::CliStatus,
+            identity_subject: Some("dup@example.test".to_string()),
+            identity_org: Some("org-1".to_string()),
+            failure_class: None,
+            error_message: None,
+            retry_after_secs: None,
+        };
+        let outcome = coord.commit_result_with_guard("acc-2", dup_attempt, 60, |res| {
+            find_duplicate_account_identity(
+                &[AccountIdentityClaim {
+                    account_id: "acc-1",
+                    provider_kind: "claude",
+                    subject: Some("dup@example.test"),
+                    org: Some("org-1"),
+                }],
+                "acc-2",
+                "claude",
+                res.identity_subject.as_deref(),
+                res.identity_org.as_deref(),
+            )
+        });
+        assert!(matches!(
+            outcome,
+            AuthCommitOutcome::RejectedDuplicateIdentity {
+                existing_account_id,
+                ..
+            } if existing_account_id == "acc-1"
+        ));
+
+        let valid_retry = AuthCheckResult {
+            account_id: "acc-2".to_string(),
+            auth_generation: 1,
+            verification_state: AccountVerificationState::Verified,
+            isolation_status: AccountIsolationStatus::IsolatedVerified,
+            identity_source: AccountIdentitySource::CliStatus,
+            identity_subject: Some("fresh@example.test".to_string()),
+            identity_org: Some("org-2".to_string()),
+            failure_class: None,
+            error_message: None,
+            retry_after_secs: None,
+        };
+        let retry_outcome = coord.commit_result_with_guard("acc-2", valid_retry, 60, |_| None);
+        assert!(matches!(
+            retry_outcome,
+            AuthCommitOutcome::Committed(res)
+                if res.verification_state == AccountVerificationState::Verified
+                    && res.identity_subject.as_deref() == Some("fresh@example.test")
+        ));
+    }
+
+    #[test]
+    fn clear_pin_at_generation_never_rewinds_after_concurrent_logout() {
+        let clock = Arc::new(ManualRuntimeClock::new(Utc::now()));
+        let coord = AuthCheckCoordinator::with_clock(clock);
+        coord.sync_generation("acc-r", 2);
+        coord.pin_expected_identity("acc-r", Some("old@example.test".to_string()), None);
+
+        coord.invalidate_account("acc-r", 3);
+        assert_eq!(coord.current_generation("acc-r"), 3);
+
+        assert!(!coord.clear_pin_at_generation("acc-r", 2));
+        assert_eq!(coord.current_generation("acc-r"), 3);
+
+        let stale = AuthCheckResult {
+            account_id: "acc-r".to_string(),
+            auth_generation: 2,
+            verification_state: AccountVerificationState::Verified,
+            isolation_status: AccountIsolationStatus::IsolatedVerified,
+            identity_source: AccountIdentitySource::CliStatus,
+            identity_subject: Some("old@example.test".to_string()),
+            identity_org: None,
+            failure_class: None,
+            error_message: None,
+            retry_after_secs: None,
+        };
+        assert!(matches!(
+            coord.commit_result("acc-r", stale, 60),
+            AuthCommitOutcome::RejectedStaleGeneration {
+                expected: 3,
+                observed: 2
+            }
+        ));
     }
 }

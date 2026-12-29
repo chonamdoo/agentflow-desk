@@ -146,7 +146,9 @@ pub fn check_bot_availability(
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase());
     match failure_class.as_deref() {
-        Some("cli_auth_expired" | "auth_required") => Ok(ExternalBotAvailability::AuthExpired),
+        Some("cli_auth_expired" | "auth_required" | "account_org_mismatch") => {
+            Ok(ExternalBotAvailability::AuthExpired)
+        }
         Some("usage_limit_reached" | "subscription_limit_exhausted") => {
             Ok(ExternalBotAvailability::QuotaCooldown {
                 resets_at: account
@@ -274,6 +276,7 @@ mod tests {
         for (fc, expected_code) in [
             ("billing_inactive", "billing_inactive"),
             ("cli_auth_expired", "auth_required"),
+            ("account_org_mismatch", "auth_required"),
             ("pairing_revoked", "pairing_revoked"),
             ("cli_missing", "cli_missing"),
             ("usage_limit_reached", "usage_limit_reached"),
