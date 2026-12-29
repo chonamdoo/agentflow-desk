@@ -17,7 +17,7 @@ use crate::composer::{
     compute_wrapped_caret, hit_test_wrapped_lines,
 };
 use crate::model_picker::{PickerModelOption, PickerProvider};
-use crate::theme::{ThemeMode, ThemePalette};
+use crate::theme::{ThemeMode, ThemePalette, composer_layout};
 use crate::thread_pane::ThreadPane;
 
 const EPS: f32 = 1.5;
@@ -1265,7 +1265,8 @@ fn verify_reply_composer_alignment_and_draft(
                 .copied()
                 .unwrap_or_default();
             let send_b = map.get("thread-send-btn").copied().unwrap_or_default();
-            let left_diff = (px_f(input_b.origin.x) - px_f(hints_b.origin.x)).abs();
+            let tag = format!("reply_composer({theme_tag}, att={with_attachment})");
+            let left_diff = px_f(input_b.left() - hints_b.left());
             println!(
                 "GPUI_MEASURE|1440-{theme_tag}-reply-att={with_attachment}|card=({:.2},{:.2},{:.2},{:.2})|input_x={:.2}|hints_x={:.2}|left_diff={:.2}|actions_h={:.2}|send_h={:.2}",
                 px_f(card_b.origin.x),
@@ -1278,17 +1279,46 @@ fn verify_reply_composer_alignment_and_draft(
                 px_f(actions_b.size.height),
                 px_f(send_b.size.height),
             );
-            if left_diff > EPS {
-                failures.push(format!(
-                    "reply_composer({theme_tag}, att={with_attachment}): input_x {:.1} != hints_x {:.1}",
-                    px_f(input_b.origin.x),
-                    px_f(hints_b.origin.x),
-                ));
+            check_inside(&tag, "input", input_b, card_b, failures);
+            check_inside(&tag, "hints", hints_b, card_b, failures);
+            check_inside(&tag, "actions", actions_b, card_b, failures);
+            check_inside(&tag, "send", send_b, actions_b, failures);
+            for (name, actual, expected) in [
+                (
+                    "toolbar left inset",
+                    px_f(hints_b.left() - card_b.left()),
+                    composer_layout::INSET,
+                ),
+                (
+                    "toolbar right inset",
+                    px_f(card_b.right() - actions_b.right()),
+                    composer_layout::INSET,
+                ),
+                ("text inset", left_diff, composer_layout::TEXT_INSET),
+                (
+                    "input right inset",
+                    px_f(card_b.right() - input_b.right()),
+                    composer_layout::FIELD_INSET,
+                ),
+                ("send width", px_f(send_b.size.width), composer_layout::SEND),
+                (
+                    "send height",
+                    px_f(send_b.size.height),
+                    composer_layout::SEND,
+                ),
+            ] {
+                if (actual - expected).abs() > EPS {
+                    failures.push(format!("{tag}: {name} {actual:.1} != {expected:.1}"));
+                }
+            }
+            if rects_overlap(hints_b, actions_b)
+                || rects_overlap(input_b, hints_b)
+                || rects_overlap(input_b, actions_b)
+            {
+                failures.push(format!("{tag}: input or toolbar controls overlap"));
             }
             if pane.read(cx).composer.text() != "첫 줄 답장\n둘째 줄 답장" {
-                failures.push(format!(
-                    "reply_composer({theme_tag}, att={with_attachment}): draft text was not preserved"
-                ));
+                failures.push(format!("{tag}: draft text was not preserved"));
             }
         }
     }
