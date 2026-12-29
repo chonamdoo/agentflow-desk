@@ -1,4 +1,5 @@
 import { type UiClientMessage, UiServerMessage } from "@codeden/contracts";
+import type { RemoteContinuityLifecycle } from "@/lib/remote/remote-continuity-lifecycle";
 import { dispatchSwarmBatchFrame, parseSwarmBatchFrame } from "@/lib/swarm-batch-events";
 import { ApiRequestError, normalizeConnectionId } from "./http";
 
@@ -57,6 +58,8 @@ export interface RealtimeSocketOptions {
   readonly random?: () => number;
   readonly pingIdleMs?: number;
   readonly pongTimeoutMs?: number;
+  readonly continuityLifecycle?: RemoteContinuityLifecycle;
+  readonly getContinuityLifecycle?: () => RemoteContinuityLifecycle | undefined;
 }
 
 interface Subscription {
@@ -77,6 +80,7 @@ export class RealtimeSocket {
   private pongTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
   private pingSeq = 0;
   private onlineCleanup: (() => void) | undefined;
+  private offlineCleanup: (() => void) | undefined;
   private visibilityCleanup: (() => void) | undefined;
   private checkingRevoked = false;
   private connectGen = 0;
@@ -113,6 +117,12 @@ export class RealtimeSocket {
 
   clearConnectionId(): void {
     this.connectionId = null;
+  }
+
+  private getContinuity(): RemoteContinuityLifecycle | undefined {
+    return this.options.getContinuityLifecycle
+      ? this.options.getContinuityLifecycle()
+      : this.options.continuityLifecycle;
   }
 
   private setState(state: ConnectionState): void {
@@ -194,9 +204,11 @@ export class RealtimeSocket {
       this.connectionId = null;
       this.setState("closed");
       if (event.code === WS_CLOSE_SESSION_REVOKED) {
+        this.getContinuity()?.onPermissionRevoked();
         this.options.onAuthRevoked?.(event.reason || "session_revoked");
         return;
       }
+      this.getContinuity()?.onRelayDisconnected();
       if (!this.subscription) return;
       if (!opened) void this.stopIfRevoked();
       this.scheduleReconnect();
@@ -231,9 +243,12 @@ export class RealtimeSocket {
     const parsed = UiServerMessage.safeParse(normalizeServerMessage(raw));
     if (!parsed.success) return;
     const msg = parsed.data;
+    let appliedWsSeq: number | null = null;
+    let resyncResetSeq: number | null = null;
     switch (msg.type) {
       case "hello":
         this.connectionId = normalizeConnectionId(msg.connectionId);
+        this.getContinuity()?.onRelayConnected();
         this.setState("open");
         break;
       case "events": {
@@ -250,13 +265,30 @@ export class RealtimeSocket {
               sub.seq = Math.max(sub.seq, e.seq);
             }
           }
+          appliedWsSeq = sub.seq;
         }
         break;
       }
+      case "resync":
+        if (msg.reason === "server_restarted") {
+          resyncResetSeq = msg.seq;
+          if (this.subscription && Number.isInteger(msg.seq) && msg.seq >= 0) {
+            this.subscription.seq = msg.seq;
+          }
+        }
+        break;
       default:
         break;
     }
     this.subscription?.listener(msg);
+    if (resyncResetSeq !== null) {
+      this.getContinuity()?.resetReadCursorOnResync(resyncResetSeq);
+    } else if (appliedWsSeq !== null) {
+      this.getContinuity()?.recordReadCursor({
+        wsSeq: appliedWsSeq,
+        uiApplied: true,
+      });
+    }
   }
 
   private sendSubscribe(): void {
@@ -292,6 +324,7 @@ export class RealtimeSocket {
         this.ws = undefined;
         this.connectionId = null;
         this.setState("closed");
+        this.getContinuity()?.onRelayDisconnected();
         ws.close();
         if (this.subscription) {
           this.scheduleReconnect();
@@ -326,11 +359,24 @@ export class RealtimeSocket {
 
   private ensureListeners(): void {
     if (!this.onlineCleanup && typeof window !== "undefined") {
-      const onOnline = () => this.reconnectNow();
+      const onOnline = () => {
+        this.getContinuity()?.onNetworkChanged("online");
+        this.reconnectNow();
+      };
       window.addEventListener("online", onOnline);
       this.onlineCleanup = () => {
         window.removeEventListener("online", onOnline);
         this.onlineCleanup = undefined;
+      };
+    }
+    if (!this.offlineCleanup && typeof window !== "undefined") {
+      const onOffline = () => {
+        this.getContinuity()?.onNetworkChanged("offline");
+      };
+      window.addEventListener("offline", onOffline);
+      this.offlineCleanup = () => {
+        window.removeEventListener("offline", onOffline);
+        this.offlineCleanup = undefined;
       };
     }
     if (!this.visibilityCleanup && typeof document !== "undefined") {
@@ -338,7 +384,17 @@ export class RealtimeSocket {
         if (!this.subscription) return;
         if (!isDocumentHidden()) {
           this.delay = RECONNECT_BASE_DELAY_MS;
-          if (!this.ws && !this.resolveAbort && this.timer) {
+          const returnOutcome = this.getContinuity()?.onBackgroundReturn();
+          if (returnOutcome?.reason === "revoked") {
+            this.disconnect();
+            return;
+          }
+          if (
+            (!returnOutcome || returnOutcome.shouldRecoverReads) &&
+            !this.ws &&
+            !this.resolveAbort &&
+            this.timer
+          ) {
             this.reconnectNow();
           }
         } else if (!this.ws && !this.resolveAbort && this.timer && !this.timerForHidden) {
@@ -356,11 +412,14 @@ export class RealtimeSocket {
   private closeIfIdle(): void {
     if (this.subscription) return;
     this.onlineCleanup?.();
+    this.offlineCleanup?.();
     this.visibilityCleanup?.();
     this.disconnect();
   }
 
   private disconnect(): void {
+    const hadActiveOrConnecting =
+      this.ws !== undefined || this.resolveAbort !== undefined || this.state !== "closed";
     this.connectGen += 1;
     this.clearHeartbeatTimers();
     this.resolveAbort?.abort();
@@ -373,5 +432,8 @@ export class RealtimeSocket {
     this.timerForHidden = false;
     ws?.close();
     this.setState("closed");
+    if (hadActiveOrConnecting && !this.getContinuity()?.snapshot().revoked) {
+      this.getContinuity()?.onRelayDisconnected();
+    }
   }
 }

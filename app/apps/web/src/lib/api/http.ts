@@ -228,7 +228,7 @@ function isUnauthenticatedApiPath(path: string): boolean {
 export interface CreateFetcherOptions {
   readonly onUnauthorized?: (code: string) => void;
   readonly getConnectionId?: () => string | null;
-  readonly onAuthLoss?: (status: 401 | 403) => void;
+  readonly onAuthLoss?: (status: 401 | 403, code?: string) => void;
 }
 
 export function createFetcher(
@@ -345,7 +345,7 @@ export function createFetcher(
           useConnectionStore.getState().setViewOnly(sentInPeriod);
         }
         if (errCode !== undefined && AUTH_LOSS_FORBIDDEN_CODES.has(errCode)) {
-          fetcherOpts.onAuthLoss?.(403);
+          fetcherOpts.onAuthLoss?.(403, errCode);
         }
       }
       const hasAfResult =
