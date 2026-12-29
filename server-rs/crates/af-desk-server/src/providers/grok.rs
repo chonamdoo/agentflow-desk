@@ -1,31 +1,44 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use af_protocol::pm_delegation::OrchestrationCapability;
 use af_protocol::policy::ConfigWriteRoot;
 use af_protocol::providers::{ProviderId, ProviderRegistration};
+use af_redact::redact_sensitive_text;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
-use crate::cli_turn_types::{CliRateLimitWindow, ToolProfile, TurnPermissionPolicy};
-use crate::model_discovery::{
-    DISCOVERY_TIMEOUT, apply_child_discovery_env, resolve_discovery_binary,
+use crate::account_auth_runtime::{
+    AccountFailureClass, AccountIdentitySource, AccountIsolationStatus, AccountVerificationState,
 };
-use crate::providers::drivers::{frame_prompt, is_safe_effort_token};
+use crate::agy_account::resolve_user_home_dir;
+use crate::cli_turn_types::{CliRateLimitWindow, ToolProfile, TurnPermissionPolicy};
+use crate::model_discovery::{DISCOVERY_TIMEOUT, apply_child_discovery_env};
+use crate::provider_secrets_store::AccountProbeSnapshot;
+use crate::providers::claude_auth::shell_single_quote;
+use crate::providers::codex_auth::canonical_paths_match;
+use crate::providers::drivers::{
+    apply_isolated_env_clear, frame_prompt, is_safe_effort_token, isolated_bin_dir_from_env,
+    resolve_account_env_for_spec,
+};
 use crate::providers::login_dirs::{LoginDenyRun, LoginDirGuard, LoginDirRule};
 use crate::providers::{
-    AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliUpdateSpec, ConfigRootSpec,
-    DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy, LoginVerification,
-    ModelDiscoverer, ModelOrchestrationQuery, ModelPolicy, ModelRefreshPolicy,
+    AccountEnvSpec, AccountIdentityProbeContext, AccountIdentityProbeOutcome, AccountLogoutContext,
+    AccountLogoutError, AccountLogoutResult, ApiKeyEnv, BotRouting, Capabilities, CliUpdateSpec,
+    ConfigRootSpec, DiscoveryContext, InstallHint, InstructionChannel, InstructionPolicy,
+    LoginVerification, ModelDiscoverer, ModelOrchestrationQuery, ModelPolicy, ModelRefreshPolicy,
     OrchestrationTransport, PermissionMapping, ProcessSpec, ProfileDirEnv, ProviderAdapter,
-    ProviderDescriptor, QuotaProbe, QuotaRefreshPolicy, ReadOnlySupport, ResolvedPermission,
-    SetupProbe, SetupSpec, SkillSpec, StartupTimeout, StreamDialect, StructuredProgressSupport,
+    ProviderDescriptor, ProviderError, QuotaProbe, QuotaRefreshPolicy, ReadOnlySupport,
+    ResolvedPermission, RouteAccountLogoutOutcome, RouteAccountLogoutRequest, SetupProbe,
+    SetupSpec, SkillSpec, StartupTimeout, StreamDialect, StructuredProgressSupport,
     SubscriptionGuard, SupportedProvider, TurnLauncher, TurnOutput, TurnRequest, TurnSpec,
     TurnTransport, VisualDecisionSupport,
 };
 use crate::setup_status::{
-    SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms, fix_cmd, format_run_detail,
-    locate_provider_binary, run_cli_command,
+    CommandRun, SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms, find_executable,
+    fix_cmd, format_run_detail, locate_provider_binary, run_cli_command,
 };
 
 pub struct GrokAdapter;
@@ -35,6 +48,286 @@ const NO_TOOLS_ALLOWLIST: &str = "";
 const READ_ONLY_ALLOWLIST: &str = "read_file,grep,list_dir";
 const MCP_DISALLOWED_TOOLS: &str = "CallMcpTool,GetMcpTools,FetchMcpResource,ListMcpResources";
 const LOGIN_DIR_DENY_TOOLS: [&str; 5] = ["Read", "Glob", "Grep", "Edit", "Write"];
+const GROK_HOME_ENV: &str = "GROK_HOME";
+const GROK_API_KEY_ENV_REMOVALS: &[&str] =
+    &["XAI_API_KEY", "GROK_API_KEY", "GROK_CODE_XAI_API_KEY"];
+const GROK_LEADER_SOCKET_FILE: &str = "leader.sock";
+const GROK_MAX_UNIX_SOCKET_LEN: usize = 100;
+const GROK_ACCOUNT_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrokWhoamiStatus {
+    pub authenticated: bool,
+    pub api_key_auth: bool,
+    pub account_id: Option<String>,
+    pub email: Option<String>,
+    pub org_id: Option<String>,
+    pub message: Option<String>,
+}
+
+#[cfg(unix)]
+fn grok_short_socket_dir(canonical_profile: &Path) -> Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let profile_meta = std::fs::symlink_metadata(canonical_profile)
+        .map_err(|err| format!("Grok 프로필 디렉터리를 확인할 수 없습니다: {err}"))?;
+    let uid = profile_meta.uid();
+    let dir = Path::new("/tmp").join(format!("af-gl-{uid}"));
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(false).mode(0o700);
+            match builder.create(&dir) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(create_err) => {
+                    return Err(format!(
+                        "Grok 리더 소켓 디렉터리를 생성할 수 없습니다: {create_err}"
+                    ));
+                }
+            }
+        }
+        Err(err) => {
+            return Err(format!(
+                "Grok 리더 소켓 디렉터리를 확인할 수 없습니다: {err}"
+            ));
+        }
+    }
+    let meta = std::fs::symlink_metadata(&dir)
+        .map_err(|err| format!("Grok 리더 소켓 디렉터리를 확인할 수 없습니다: {err}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("Grok 리더 소켓 디렉터리가 일반 디렉터리가 아닙니다".to_string());
+    }
+    if meta.uid() != uid {
+        return Err("Grok 리더 소켓 디렉터리 소유자가 일치하지 않습니다".to_string());
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err("Grok 리더 소켓 디렉터리 권한이 안전하지 않습니다".to_string());
+    }
+    Ok(dir)
+}
+
+pub(crate) fn grok_leader_socket_arg(profile_dir: &Path) -> Result<String, String> {
+    let raw = profile_dir.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err("Grok 격리 프로필 경로가 비어 있거나 잘못되었습니다".to_string());
+    }
+    let sock = profile_dir.join(GROK_LEADER_SOCKET_FILE);
+    let sock_str = sock.to_string_lossy().into_owned();
+    if sock_str.len() <= GROK_MAX_UNIX_SOCKET_LEN {
+        return Ok(sock_str);
+    }
+    #[cfg(unix)]
+    {
+        let canonical =
+            std::fs::canonicalize(profile_dir).unwrap_or_else(|_| profile_dir.to_path_buf());
+        let dir = grok_short_socket_dir(&canonical)?;
+        let hash = grok_sha256_prefixed("leader", &canonical.to_string_lossy());
+        let short_sock = dir.join(format!("{}.sock", &hash[..16]));
+        let short_str = short_sock.to_string_lossy().into_owned();
+        if short_str.len() <= GROK_MAX_UNIX_SOCKET_LEN {
+            return Ok(short_str);
+        }
+        Err("Grok 리더 소켓 경로가 Unix 소켓 길이 한도를 초과합니다".to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        Err("Grok 리더 소켓 경로가 길이 한도를 초과합니다".to_string())
+    }
+}
+
+fn append_leader_socket(args: &mut Vec<String>, profile_dir: Option<&Path>) -> Result<(), String> {
+    if let Some(dir) = profile_dir {
+        let sock = grok_leader_socket_arg(dir)?;
+        args.push("--leader-socket".to_string());
+        args.push(sock);
+    }
+    Ok(())
+}
+
+fn is_host_grok_dir(home_dir: &Path, profile_dir: &Path) -> bool {
+    let host_grok = home_dir.join(".grok");
+    canonical_paths_match(profile_dir, &host_grok)
+}
+
+fn grok_sha256_prefixed(prefix: &str, value: &str) -> String {
+    let canonical = format!("{prefix}:{}", value.trim().to_ascii_lowercase());
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+fn non_empty_str_field(raw: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        raw.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+pub fn parse_grok_whoami_json(stdout: &str) -> Option<GrokWhoamiStatus> {
+    let raw: Value = serde_json::from_str(stdout.trim()).ok()?;
+    let obj = raw.as_object()?;
+    let status_str = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let authenticated = match obj.get("isAuthenticated").and_then(Value::as_bool) {
+        Some(flag) => flag,
+        None => match status_str.as_deref() {
+            Some("authenticated" | "logged_in") => true,
+            Some("unauthenticated" | "not_logged_in" | "logged_out") => false,
+            _ => return None,
+        },
+    };
+    let auth_method = non_empty_str_field(&raw, &["authMethod", "auth_method"]);
+    let api_key_auth = auth_method
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("api_key") || m.eq_ignore_ascii_case("apiKey"));
+    let account_id = non_empty_str_field(
+        &raw,
+        &[
+            "userId",
+            "user_id",
+            "accountId",
+            "account_id",
+            "sub",
+            "subject",
+        ],
+    );
+    let email = non_empty_str_field(&raw, &["email", "accountEmail", "account_email"]);
+    let org_id = non_empty_str_field(
+        &raw,
+        &[
+            "orgId",
+            "org_id",
+            "teamId",
+            "team_id",
+            "organizationId",
+            "organization_id",
+        ],
+    )
+    .map(|v| v.to_ascii_lowercase());
+    let message = non_empty_str_field(&raw, &["message", "error"]);
+    Some(GrokWhoamiStatus {
+        authenticated,
+        api_key_auth,
+        account_id,
+        email,
+        org_id,
+        message,
+    })
+}
+
+fn grok_account_cmd_env(
+    data_dir: &Path,
+    profile_dir: Option<&Path>,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let isolated = profile_dir.is_some();
+    let profile_str = profile_dir.map(|p| p.display().to_string());
+    let extra = resolve_account_env_for_spec(
+        GrokAdapter::DESCRIPTOR.account_env,
+        data_dir,
+        profile_str.as_deref(),
+    );
+    let remove = GrokAdapter::DESCRIPTOR
+        .account_env
+        .subscription_removals(isolated);
+    (extra, remove)
+}
+
+async fn run_grok_account_command(
+    bin: &Path,
+    args: &[String],
+    env: &SetupProbeEnv,
+    extra_env: &BTreeMap<String, String>,
+    env_remove: &[String],
+) -> CommandRun {
+    let mut cmd = crate::git_env::command_tokio_without_git_env(bin);
+    if isolated_bin_dir_from_env().is_some() {
+        apply_isolated_env_clear(&mut cmd);
+    }
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env("PATH", env.effective_search_path())
+        .env("HOME", &env.home);
+    for key in env_remove {
+        cmd.env_remove(key);
+    }
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return CommandRun {
+                code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+                spawn_error: Some(err.to_string()),
+            };
+        }
+    };
+    let timeout = env.command_timeout.min(GROK_ACCOUNT_CMD_TIMEOUT);
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) => CommandRun {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            timed_out: false,
+            spawn_error: None,
+        },
+        Ok(Err(err)) => CommandRun {
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            spawn_error: Some(err.to_string()),
+        },
+        Err(_) => CommandRun {
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+            spawn_error: None,
+        },
+    }
+}
+
+fn unverified_grok_outcome(
+    isolation_status: AccountIsolationStatus,
+    failure_class: Option<AccountFailureClass>,
+    error_message: String,
+    auth_generation: i64,
+) -> AccountIdentityProbeOutcome {
+    let mut snap = AccountProbeSnapshot::error(error_message.clone());
+    snap.isolation_status = Some(isolation_status.as_str().to_string());
+    snap.identity_source = Some(AccountIdentitySource::None.as_str().to_string());
+    snap.failure_class = failure_class.map(|c| c.as_str().to_string());
+    snap.auth_generation = Some(auth_generation);
+    AccountIdentityProbeOutcome {
+        verification_state: AccountVerificationState::Unverified,
+        isolation_status,
+        identity_source: AccountIdentitySource::None,
+        identity_subject: None,
+        identity_org: None,
+        failure_class,
+        error_message: Some(error_message),
+        snapshot: Some(snap),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrokPermissionPlan {
@@ -95,6 +388,17 @@ pub(crate) fn deny_login_dirs(args: &mut Vec<String>, run: &LoginDenyRun<'_>) ->
 
 impl ProviderAdapter for GrokAdapter {
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
+    const ACCOUNT_CAPABILITIES: af_protocol::ProviderAccountCapabilities =
+        af_protocol::ProviderAccountCapabilities {
+            official_login: true,
+            identity_verification: true,
+            isolated_multi_profile: true,
+            individual_logout: true,
+            concurrent_multi_account: true,
+            per_account_usage_source: false,
+            latest_version_check: false,
+            opt_in_auto_update: false,
+        };
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
         af_protocol::session_todos::TodoTrackingCapability {
             native_availability: af_protocol::session_todos::TodoNativeAvailability::Unavailable,
@@ -142,21 +446,26 @@ impl ProviderAdapter for GrokAdapter {
             strict_live_effort_validation: false,
             visual_decision: VisualDecisionSupport::Unsupported,
         },
-        quota_refresh: QuotaRefreshPolicy::AutomaticProbe,
+        quota_refresh: QuotaRefreshPolicy::NotTracked,
         limit_scope: REGISTRATION.limit_scope,
         min_usage_interval_secs: crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
         cli_sync: None,
         config_root: Some(ConfigRootSpec {
             dir: ".grok",
-            blocked_files: &["auth.json", "credentials.json", "mcp_credentials.json"],
+            blocked_files: &[
+                "auth.json",
+                "credentials.json",
+                "mcp_credentials.json",
+                "auth-xai-subscription-token.json",
+            ],
             write_root: ConfigWriteRoot::Home,
         }),
         login_store: None,
         login_dir_rule: LoginDirRule::ArgvWithWrapper(deny_login_dirs),
         account_env: AccountEnvSpec {
-            profile_dir: ProfileDirEnv::Custom("GROK_HOME"),
+            profile_dir: ProfileDirEnv::Custom(GROK_HOME_ENV),
             isolated_extra_env: &[],
-            subscription_env_removals: &["XAI_API_KEY", "GROK_API_KEY"],
+            subscription_env_removals: GROK_API_KEY_ENV_REMOVALS,
             isolated_only_subscription_removals: &[],
             subscription_guard: SubscriptionGuard::Off,
             api_key: ApiKeyEnv {
@@ -247,6 +556,376 @@ impl ProviderAdapter for GrokAdapter {
     ) -> OrchestrationCapability {
         OrchestrationCapability::UNKNOWN_FAIL_CLOSED
     }
+
+    fn build_login_command_payload(
+        &self,
+        account_id: &str,
+        data_dir: &Path,
+        validated_profile_dir: Option<&Path>,
+    ) -> Option<Value> {
+        let desc = &Self::DESCRIPTOR;
+        let login_command = desc.setup.sign_in_command()?;
+        let mut argv = vec![desc.binary_name.to_string()];
+        for arg in desc.setup.login_args {
+            argv.push((*arg).to_string());
+        }
+        let isolated = validated_profile_dir.is_some();
+        let mut env = BTreeMap::new();
+        let mut env_keys = Vec::new();
+        let mut sock_path: Option<String> = None;
+        let dir = if let Some(pdir) = validated_profile_dir {
+            let s = pdir.display().to_string();
+            let home_dir = resolve_user_home_dir(data_dir);
+            if s.trim().is_empty() || s.contains('\0') || is_host_grok_dir(&home_dir, pdir) {
+                return None;
+            }
+            let sock = grok_leader_socket_arg(pdir).ok()?;
+            let env_key = desc.account_env.profile_dir.env_var_name();
+            env.insert(env_key.to_string(), s.clone());
+            env_keys.push(env_key.to_string());
+            argv.push("--leader-socket".to_string());
+            argv.push(sock.clone());
+            sock_path = Some(sock);
+            s
+        } else {
+            resolve_user_home_dir(data_dir).display().to_string()
+        };
+        let env_remove = desc.account_env.subscription_removals(isolated);
+        let unset_flags = env_remove
+            .iter()
+            .map(|key| format!("-u {key}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let sock_suffix = sock_path
+            .as_deref()
+            .map(|sock| format!(" --leader-socket {}", shell_single_quote(sock)))
+            .unwrap_or_default();
+        let command = if isolated {
+            let env_key = desc.account_env.profile_dir.env_var_name();
+            format!(
+                "env {unset_flags} {env_key}={} {login_command}{sock_suffix}",
+                shell_single_quote(&dir)
+            )
+        } else {
+            format!("env {unset_flags} {login_command}")
+        };
+        Some(json!({
+            "accountId": account_id,
+            "command": command,
+            "argv": argv,
+            "envKeys": env_keys,
+            "env": env,
+            "envRemove": env_remove,
+            "cwd": dir,
+            "profileDir": dir,
+        }))
+    }
+
+    async fn probe_account_identity(
+        &self,
+        ctx: &AccountIdentityProbeContext<'_>,
+    ) -> AccountIdentityProbeOutcome {
+        let desc = &Self::DESCRIPTOR;
+        let isolated =
+            ctx.account.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
+        let Some(bin) = find_executable(desc.binary_name, ctx.probe_env) else {
+            let mut snap = AccountProbeSnapshot::not_connected(Some(format!(
+                "{} CLI가 설치되지 않았습니다",
+                desc.display_name
+            )));
+            snap.isolation_status = Some(AccountIsolationStatus::Unverified.as_str().to_string());
+            snap.identity_source = Some(AccountIdentitySource::None.as_str().to_string());
+            snap.auth_generation = Some(ctx.auth_generation);
+            return AccountIdentityProbeOutcome {
+                verification_state: AccountVerificationState::Unverified,
+                isolation_status: AccountIsolationStatus::Unverified,
+                identity_source: AccountIdentitySource::None,
+                identity_subject: None,
+                identity_org: None,
+                failure_class: snap
+                    .failure_class
+                    .as_deref()
+                    .and_then(AccountFailureClass::parse),
+                error_message: snap.error_message.clone(),
+                snapshot: Some(snap),
+            };
+        };
+        if isolated && ctx.profile_dir.is_none() {
+            return unverified_grok_outcome(
+                AccountIsolationStatus::Unverified,
+                None,
+                "격리된 프로필 경로가 누락되었습니다".to_string(),
+                ctx.auth_generation,
+            );
+        }
+        if isolated
+            && let Some(pdir) = ctx.profile_dir
+            && (is_host_grok_dir(&ctx.probe_env.home, pdir)
+                || is_host_grok_dir(&resolve_user_home_dir(ctx.data_dir), pdir))
+        {
+            return unverified_grok_outcome(
+                AccountIsolationStatus::HostShared,
+                None,
+                "격리 프로필 경로가 호스트 기본 Grok 디렉터리와 같습니다".to_string(),
+                ctx.auth_generation,
+            );
+        }
+        let target_profile = if isolated { ctx.profile_dir } else { None };
+        let (extra_env, env_remove) = grok_account_cmd_env(ctx.data_dir, target_profile);
+        let mut args = vec![
+            "whoami".to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+        ];
+        if let Err(msg) = append_leader_socket(&mut args, target_profile) {
+            return unverified_grok_outcome(
+                AccountIsolationStatus::Unverified,
+                None,
+                msg,
+                ctx.auth_generation,
+            );
+        }
+        let run =
+            run_grok_account_command(&bin, &args, ctx.probe_env, &extra_env, &env_remove).await;
+        let expected_isolation = if isolated {
+            AccountIsolationStatus::IsolatedVerified
+        } else {
+            AccountIsolationStatus::HostShared
+        };
+        if run.timed_out {
+            return unverified_grok_outcome(
+                AccountIsolationStatus::Unverified,
+                Some(AccountFailureClass::AuthCheckDelayed),
+                format!(
+                    "{} 로그인 상태 확인 시간이 초과되었습니다",
+                    desc.setup.label
+                ),
+                ctx.auth_generation,
+            );
+        }
+        if run.spawn_error.is_some() {
+            return unverified_grok_outcome(
+                AccountIsolationStatus::Unverified,
+                None,
+                "Grok Build 로그인 상태 확인 명령을 실행할 수 없습니다".to_string(),
+                ctx.auth_generation,
+            );
+        }
+        if let Some(status) = parse_grok_whoami_json(&run.stdout) {
+            if !status.authenticated {
+                let mut snap = AccountProbeSnapshot::needs_login(
+                    None,
+                    None,
+                    "Grok Build 로그인이 필요합니다".to_string(),
+                );
+                snap.isolation_status = Some(expected_isolation.as_str().to_string());
+                snap.identity_source = Some(AccountIdentitySource::CliStatus.as_str().to_string());
+                snap.auth_generation = Some(ctx.auth_generation);
+                return AccountIdentityProbeOutcome {
+                    verification_state: AccountVerificationState::NeedsLogin,
+                    isolation_status: expected_isolation,
+                    identity_source: AccountIdentitySource::CliStatus,
+                    identity_subject: None,
+                    identity_org: None,
+                    failure_class: Some(AccountFailureClass::CliAuthExpired),
+                    error_message: snap.error_message.clone(),
+                    snapshot: Some(snap),
+                };
+            }
+            if status.api_key_auth {
+                return unverified_grok_outcome(
+                    AccountIsolationStatus::Unverified,
+                    None,
+                    "API 키 인증 대신 공식 CLI 구독 로그인이 필요합니다".to_string(),
+                    ctx.auth_generation,
+                );
+            }
+            let subject_hash = status
+                .account_id
+                .as_deref()
+                .map(|id| grok_sha256_prefixed("acct", id))
+                .or_else(|| {
+                    status
+                        .email
+                        .as_deref()
+                        .map(|email| grok_sha256_prefixed("email", email))
+                });
+            let Some(identity_subject) = subject_hash else {
+                return unverified_grok_outcome(
+                    AccountIsolationStatus::Unverified,
+                    None,
+                    "Grok Build 계정 식별자를 확인할 수 없습니다".to_string(),
+                    ctx.auth_generation,
+                );
+            };
+            let mut snap = AccountProbeSnapshot::ready(None);
+            snap.account_email = status.email.clone();
+            snap.verification_state = Some(AccountVerificationState::Verified.as_str().to_string());
+            snap.isolation_status = Some(expected_isolation.as_str().to_string());
+            snap.identity_source = Some(AccountIdentitySource::CliStatus.as_str().to_string());
+            snap.identity_subject = Some(identity_subject.clone());
+            snap.identity_org = status.org_id.clone();
+            snap.auth_generation = Some(ctx.auth_generation);
+            return AccountIdentityProbeOutcome {
+                verification_state: AccountVerificationState::Verified,
+                isolation_status: expected_isolation,
+                identity_source: AccountIdentitySource::CliStatus,
+                identity_subject: Some(identity_subject),
+                identity_org: status.org_id,
+                failure_class: None,
+                error_message: None,
+                snapshot: Some(snap),
+            };
+        }
+        let (state, _, _) = parse_grok_whoami_status(run.code, &run.stdout, &run.stderr);
+        if state == "missing" {
+            let mut snap = AccountProbeSnapshot::needs_login(
+                None,
+                None,
+                "Grok Build 로그인이 필요합니다".to_string(),
+            );
+            snap.isolation_status = Some(expected_isolation.as_str().to_string());
+            snap.identity_source = Some(AccountIdentitySource::CliStatus.as_str().to_string());
+            snap.auth_generation = Some(ctx.auth_generation);
+            return AccountIdentityProbeOutcome {
+                verification_state: AccountVerificationState::NeedsLogin,
+                isolation_status: expected_isolation,
+                identity_source: AccountIdentitySource::CliStatus,
+                identity_subject: None,
+                identity_org: None,
+                failure_class: Some(AccountFailureClass::CliAuthExpired),
+                error_message: snap.error_message.clone(),
+                snapshot: Some(snap),
+            };
+        }
+        let detail = if run.code != Some(0) {
+            redact_sensitive_text(&format_run_detail("grok whoami --format json", &run))
+        } else {
+            "Grok Build 로그인 상태를 확인할 수 없습니다".to_string()
+        };
+        unverified_grok_outcome(
+            AccountIsolationStatus::Unverified,
+            None,
+            detail,
+            ctx.auth_generation,
+        )
+    }
+
+    async fn logout_isolated_account(
+        &self,
+        ctx: &AccountLogoutContext<'_>,
+    ) -> Result<AccountLogoutResult, AccountLogoutError> {
+        let isolated =
+            ctx.account.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
+        let Some(pdir) = ctx.profile_dir.filter(|_| isolated) else {
+            return Err(AccountLogoutError::Unsupported);
+        };
+        if is_host_grok_dir(&ctx.probe_env.home, pdir)
+            || is_host_grok_dir(&resolve_user_home_dir(ctx.data_dir), pdir)
+        {
+            return Err(AccountLogoutError::Unsupported);
+        }
+        let desc = &Self::DESCRIPTOR;
+        let Some(bin) = find_executable(desc.binary_name, ctx.probe_env) else {
+            return Err(AccountLogoutError::Failed(format!(
+                "{} CLI가 설치되지 않았습니다",
+                desc.display_name
+            )));
+        };
+        let (extra_env, env_remove) = grok_account_cmd_env(ctx.data_dir, Some(pdir));
+        let mut args = vec!["logout".to_string()];
+        if let Err(msg) = append_leader_socket(&mut args, Some(pdir)) {
+            return Err(AccountLogoutError::Failed(msg));
+        }
+        let run =
+            run_grok_account_command(&bin, &args, ctx.probe_env, &extra_env, &env_remove).await;
+        if run.timed_out || run.spawn_error.is_some() || run.code != Some(0) {
+            return Err(AccountLogoutError::Failed(redact_sensitive_text(&format!(
+                "Grok Build 개별 로그아웃 명령이 실패했습니다: {}",
+                format_run_detail("grok logout", &run)
+            ))));
+        }
+        let mut verify_args = vec![
+            "whoami".to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+        ];
+        if let Err(msg) = append_leader_socket(&mut verify_args, Some(pdir)) {
+            return Err(AccountLogoutError::Failed(msg));
+        }
+        let verify_run =
+            run_grok_account_command(&bin, &verify_args, ctx.probe_env, &extra_env, &env_remove)
+                .await;
+        if verify_run.timed_out {
+            return Err(AccountLogoutError::Failed(
+                "grok logout 후 로그인 상태 확인 시간이 초과되었습니다".to_string(),
+            ));
+        }
+        if verify_run.spawn_error.is_some() {
+            return Err(AccountLogoutError::Failed(redact_sensitive_text(&format!(
+                "grok logout 후 로그인 상태 확인 명령을 실행할 수 없습니다: {}",
+                format_run_detail("grok whoami --format json", &verify_run)
+            ))));
+        }
+        if let Some(status) = parse_grok_whoami_json(&verify_run.stdout) {
+            if status.authenticated {
+                return Err(AccountLogoutError::Failed(
+                    "grok logout 후에도 이 프로필의 로그인이 유지되고 있습니다".to_string(),
+                ));
+            }
+            return Ok(AccountLogoutResult { detail: None });
+        }
+        let (state, _, _) =
+            parse_grok_whoami_status(verify_run.code, &verify_run.stdout, &verify_run.stderr);
+        if state == "missing" {
+            return Ok(AccountLogoutResult { detail: None });
+        }
+        Err(AccountLogoutError::Failed(redact_sensitive_text(&format!(
+            "grok logout 후 로그아웃 상태를 확인할 수 없습니다: {}",
+            format_run_detail("grok whoami --format json", &verify_run)
+        ))))
+    }
+
+    async fn logout_account_for_route(
+        &self,
+        req: &RouteAccountLogoutRequest<'_>,
+    ) -> RouteAccountLogoutOutcome {
+        let logout_ctx = AccountLogoutContext {
+            data_dir: req.data_dir,
+            account_id: req.account_id,
+            account: req.account,
+            profile_dir: req.profile_dir,
+            probe_env: req.probe_env,
+        };
+        match self.logout_isolated_account(&logout_ctx).await {
+            Ok(_) => {
+                let mut snap = AccountProbeSnapshot::needs_login(
+                    None,
+                    None,
+                    "Grok Build 로그인이 필요합니다".to_string(),
+                );
+                snap.isolation_status = Some(
+                    AccountIsolationStatus::IsolatedVerified
+                        .as_str()
+                        .to_string(),
+                );
+                snap.identity_source = Some(AccountIdentitySource::CliStatus.as_str().to_string());
+                RouteAccountLogoutOutcome::LoggedOut {
+                    auth_generation: None,
+                    snapshot: Box::new(snap),
+                }
+            }
+            Err(AccountLogoutError::Unsupported) => RouteAccountLogoutOutcome::Unsupported(
+                "격리된 프로필이 아닌 Grok Build 계정은 개별 로그아웃을 지원하지 않습니다"
+                    .to_string(),
+            ),
+            Err(AccountLogoutError::Failed(msg)) => RouteAccountLogoutOutcome::Failed {
+                status: http::StatusCode::INTERNAL_SERVER_ERROR,
+                code: "account_logout_failed",
+                message: msg,
+            },
+        }
+    }
 }
 
 impl PermissionMapping for GrokAdapter {
@@ -303,6 +982,25 @@ impl PermissionMapping for GrokAdapter {
 }
 
 impl TurnLauncher for GrokAdapter {
+    fn checked_launch(&self, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
+        if let Some(grok_home) = request
+            .account_env
+            .env
+            .get(GROK_HOME_ENV)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            grok_leader_socket_arg(Path::new(grok_home)).map_err(|message| {
+                ProviderError::IsolationRejected {
+                    code: "grok_leader_socket_unavailable",
+                    message,
+                }
+            })?;
+        }
+        Ok(self.launch(request))
+    }
+
     fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport {
         let plan = self.permission_plan(request.permission);
         let clean_resume = request
@@ -364,6 +1062,16 @@ impl TurnLauncher for GrokAdapter {
             .map(str::trim)
             .filter(|context| !context.is_empty())
             .filter(|_| clean_resume.is_none());
+        if let Some(grok_home) = request
+            .account_env
+            .env
+            .get(GROK_HOME_ENV)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            let _ = append_leader_socket(&mut args, Some(Path::new(grok_home)));
+        }
         let prompt = frame_prompt(request.prompt, None, handoff_context);
         args.push("-p".to_string());
         TurnTransport::OneShotCli {
@@ -546,8 +1254,19 @@ impl SetupProbe for GrokAdapter {
 impl ModelDiscoverer for GrokAdapter {
     async fn discover(&self, ctx: &DiscoveryContext<'_>) -> Result<Vec<Value>, String> {
         let mut cmd = crate::git_env::command_tokio_without_git_env(ctx.bin_path);
-        cmd.arg("models")
-            .stdin(Stdio::null())
+        cmd.arg("models");
+        let grok_home = ctx
+            .extra_env
+            .and_then(|extra| extra.get(GROK_HOME_ENV))
+            .or_else(|| ctx.child_env.extra.get(GROK_HOME_ENV))
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if let Some(dir) = grok_home {
+            let sock = grok_leader_socket_arg(Path::new(dir))?;
+            cmd.arg("--leader-socket").arg(sock);
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -587,22 +1306,12 @@ impl ModelDiscoverer for GrokAdapter {
 impl QuotaProbe for GrokAdapter {
     async fn probe_quota(
         &self,
-        data_dir: &Path,
-        home: &Path,
-        env_path: Option<&str>,
+        _data_dir: &Path,
+        _home: &Path,
+        _env_path: Option<&str>,
         _account: Option<&Value>,
     ) -> Option<Vec<CliRateLimitWindow>> {
-        let bin = resolve_discovery_binary(SupportedProvider::Grok, Some(home), env_path)?;
-        let mut env = SetupProbeEnv::for_production(data_dir);
-        env.home = home.to_path_buf();
-        if let Some(path) = env_path {
-            env.path = path.to_string();
-        }
-        let run = run_cli_command(&bin, &["usage"], &env).await;
-        if run.timed_out || run.code != Some(0) {
-            return None;
-        }
-        parse_grok_usage_output(&run.stdout)
+        None
     }
 }
 
@@ -1071,9 +1780,8 @@ mod tests {
 
         let quota = GrokAdapter
             .probe_quota(&dir, &dir, Some(&dir.display().to_string()), None)
-            .await
-            .expect("quota");
-        assert_eq!(quota[0].used_percent, Some(25.0));
+            .await;
+        assert!(quota.is_none());
 
         let long_pad = "x".repeat(400);
         fs::write(
@@ -1090,5 +1798,607 @@ mod tests {
         let stderr_line = detail.lines().nth(1).expect("stderr line");
         assert!(stderr_line.len() <= 320);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grok_descriptor_capabilities_and_login_payload_enforce_isolation() {
+        let desc = &GrokAdapter::DESCRIPTOR;
+        let caps = GrokAdapter::ACCOUNT_CAPABILITIES;
+        assert!(caps.official_login);
+        assert!(caps.identity_verification);
+        assert!(caps.isolated_multi_profile);
+        assert!(caps.individual_logout);
+        assert!(caps.concurrent_multi_account);
+        assert!(!caps.per_account_usage_source);
+        assert!(!caps.latest_version_check);
+        assert!(!caps.opt_in_auto_update);
+        assert_eq!(
+            crate::providers::validate_account_descriptor_invariants(desc, caps),
+            Ok(())
+        );
+        assert_eq!(desc.quota_refresh, QuotaRefreshPolicy::NotTracked);
+        assert!(desc.setup.remote_login_args.is_empty());
+        assert_eq!(
+            desc.setup.remote_login_interaction,
+            Some(af_protocol::provider_login::ProviderLoginInteraction::HostTerminal)
+        );
+        let blocked = desc.config_root.expect("config root").blocked_files;
+        assert!(blocked.contains(&"auth.json"));
+        assert!(blocked.contains(&"mcp_credentials.json"));
+        assert!(blocked.contains(&"auth-xai-subscription-token.json"));
+        assert!(
+            desc.account_env
+                .subscription_env_removals
+                .contains(&"GROK_CODE_XAI_API_KEY")
+        );
+
+        let data_dir = Path::new("/tmp").join(format!(
+            "af-g-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let profile_a = data_dir.join("profiles/a");
+        fs::create_dir_all(&profile_a).expect("mkdir profile_a");
+        let payload = GrokAdapter
+            .build_login_command_payload("acc-a", &data_dir, Some(&profile_a))
+            .expect("isolated login payload");
+        assert_eq!(payload["env"]["GROK_HOME"], profile_a.display().to_string());
+        let env_remove = payload["envRemove"].as_array().expect("envRemove");
+        assert!(env_remove.iter().any(|v| v == "XAI_API_KEY"));
+        assert!(env_remove.iter().any(|v| v == "GROK_API_KEY"));
+        assert!(env_remove.iter().any(|v| v == "GROK_CODE_XAI_API_KEY"));
+        let expected_sock = profile_a.join("leader.sock").display().to_string();
+        let argv = payload["argv"].as_array().expect("argv");
+        assert!(
+            argv.windows(2)
+                .any(|w| w[0] == "--leader-socket" && w[1] == expected_sock)
+        );
+        let cmd = payload["command"].as_str().expect("command");
+        assert!(cmd.contains("GROK_HOME="));
+        assert!(cmd.contains("--leader-socket"));
+        assert!(cmd.contains("-u GROK_CODE_XAI_API_KEY"));
+
+        let host_payload = GrokAdapter
+            .build_login_command_payload("host:grok", &data_dir, None)
+            .expect("host login payload");
+        assert_eq!(host_payload["env"], json!({}));
+        assert!(
+            !host_payload["command"]
+                .as_str()
+                .expect("command")
+                .contains("GROK_HOME=")
+        );
+
+        let host_grok = resolve_user_home_dir(&data_dir).join(".grok");
+        assert!(
+            GrokAdapter
+                .build_login_command_payload("acc-bad", &data_dir, Some(&host_grok))
+                .is_none()
+        );
+
+        let long_a = data_dir.join(format!("nested/{}/a", "segment-".repeat(14)));
+        let long_b = data_dir.join(format!("nested/{}/b", "segment-".repeat(14)));
+        fs::create_dir_all(&long_a).expect("mkdir long_a");
+        fs::create_dir_all(&long_b).expect("mkdir long_b");
+        assert!(long_a.join("leader.sock").to_string_lossy().len() > GROK_MAX_UNIX_SOCKET_LEN);
+        let sock_a = grok_leader_socket_arg(&long_a).expect("short sock_a");
+        let sock_b = grok_leader_socket_arg(&long_b).expect("short sock_b");
+        assert!(sock_a.len() <= GROK_MAX_UNIX_SOCKET_LEN);
+        assert!(sock_b.len() <= GROK_MAX_UNIX_SOCKET_LEN);
+        assert_ne!(sock_a, sock_b);
+        assert_eq!(grok_leader_socket_arg(&long_a).expect("stable"), sock_a);
+        let long_payload = GrokAdapter
+            .build_login_command_payload("acc-long", &data_dir, Some(&long_a))
+            .expect("long login payload");
+        let long_argv = long_payload["argv"].as_array().expect("long argv");
+        assert!(
+            long_argv
+                .windows(2)
+                .any(|w| w[0] == "--leader-socket" && w[1] == sock_a)
+        );
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn grok_whoami_json_parser_handles_verified_unauthenticated_api_key_and_missing_identity() {
+        let unauth = r#"{"status":"unauthenticated","isAuthenticated":false,"hasAccessToken":false,"hasRefreshToken":false,"message":"Not logged in"}"#;
+        let parsed_unauth = parse_grok_whoami_json(unauth).expect("unauth json");
+        assert!(!parsed_unauth.authenticated);
+        assert!(!parsed_unauth.api_key_auth);
+
+        let authed = r#"{"status":"authenticated","isAuthenticated":true,"userId":"usr-1","email":"Dev@Example.com","orgId":"ORG-1"}"#;
+        let parsed_authed = parse_grok_whoami_json(authed).expect("authed json");
+        assert!(parsed_authed.authenticated);
+        assert_eq!(parsed_authed.account_id.as_deref(), Some("usr-1"));
+        assert_eq!(parsed_authed.email.as_deref(), Some("Dev@Example.com"));
+        assert_eq!(parsed_authed.org_id.as_deref(), Some("org-1"));
+
+        let api_key = r#"{"status":"authenticated","isAuthenticated":true,"authMethod":"api_key","email":"dev@example.com"}"#;
+        let parsed_api_key = parse_grok_whoami_json(api_key).expect("api_key json");
+        assert!(parsed_api_key.authenticated);
+        assert!(parsed_api_key.api_key_auth);
+
+        let no_id = r#"{"status":"authenticated","isAuthenticated":true}"#;
+        let parsed_no_id = parse_grok_whoami_json(no_id).expect("no_id json");
+        assert!(parsed_no_id.authenticated);
+        assert!(parsed_no_id.account_id.is_none());
+        assert!(parsed_no_id.email.is_none());
+
+        assert!(parse_grok_whoami_json("Not logged in").is_none());
+    }
+
+    #[tokio::test]
+    async fn grok_isolated_accounts_support_concurrent_launch_dedup_logout_and_models_socket() {
+        let root = Path::new("/tmp").join(format!(
+            "af-g-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let bin_dir = root.join("bin");
+        let prof_a = root.join("profiles/a");
+        let prof_b = root.join("profiles/b");
+        let prof_no_id = root.join("profiles/noid");
+        let prof_api = root.join("profiles/api");
+        let prof_dup = root.join("profiles/dup");
+        let prof_sticky = root.join("profiles/sticky");
+        let prof_long = root.join(format!("profiles/{}/long", "segment-".repeat(14)));
+        for dir in [
+            &bin_dir,
+            &prof_a,
+            &prof_b,
+            &prof_no_id,
+            &prof_api,
+            &prof_dup,
+            &prof_sticky,
+            &prof_long,
+        ] {
+            fs::create_dir_all(dir).expect("mkdir");
+        }
+        fs::write(
+            prof_a.join("auth.json"),
+            r#"{"status":"authenticated","isAuthenticated":true,"userId":"u-a","email":"a@example.com","orgId":"org-a"}"#,
+        )
+        .expect("write a");
+        fs::write(
+            prof_b.join("auth.json"),
+            r#"{"status":"authenticated","isAuthenticated":true,"userId":"u-b","email":"b@example.com","orgId":"org-b"}"#,
+        )
+        .expect("write b");
+        fs::write(
+            prof_dup.join("auth.json"),
+            r#"{"status":"authenticated","isAuthenticated":true,"userId":"u-a","email":"a@example.com","orgId":"org-a"}"#,
+        )
+        .expect("write dup");
+        fs::write(
+            prof_no_id.join("auth.json"),
+            r#"{"status":"authenticated","isAuthenticated":true}"#,
+        )
+        .expect("write noid");
+        fs::write(
+            prof_api.join("auth.json"),
+            r#"{"status":"authenticated","isAuthenticated":true,"authMethod":"api_key","email":"api@example.com"}"#,
+        )
+        .expect("write api");
+        fs::write(
+            prof_sticky.join("auth.json"),
+            r#"{"status":"authenticated","isAuthenticated":true,"userId":"u-s","email":"s@example.com","orgId":"org-s"}"#,
+        )
+        .expect("write sticky");
+        fs::write(prof_sticky.join("sticky-logout"), "keep").expect("write sticky marker");
+        fs::write(
+            prof_long.join("auth.json"),
+            r#"{"status":"authenticated","isAuthenticated":true,"userId":"u-l","email":"l@example.com","orgId":"org-l"}"#,
+        )
+        .expect("write long");
+
+        let bin = bin_dir.join("grok");
+        let script = r#"#!/bin/sh
+PATH="/usr/bin:/bin:$PATH"
+if [ -n "$XAI_API_KEY" ] || [ -n "$GROK_API_KEY" ] || [ -n "$GROK_CODE_XAI_API_KEY" ]; then
+  echo 'leaked api key env' >&2
+  exit 9
+fi
+AUTH_FILE="$GROK_HOME/auth.json"
+case "$1" in
+  whoami)
+    if [ ! -f "$AUTH_FILE" ]; then
+      printf '{"status":"unauthenticated","isAuthenticated":false,"hasAccessToken":false,"hasRefreshToken":false,"message":"Not logged in"}\n'
+      exit 0
+    fi
+    cat "$AUTH_FILE"
+    printf '\n'
+    ;;
+  logout)
+    if [ -f "$GROK_HOME/sticky-logout" ]; then
+      exit 0
+    fi
+    rm -f "$AUTH_FILE"
+    ;;
+  models)
+    if [ "$2" != "--leader-socket" ] || [ -z "$3" ]; then
+      echo 'missing leader-socket' >&2
+      exit 4
+    fi
+    printf '* grok-4.7 (default)\n'
+    ;;
+  usage)
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#;
+        fs::write(&bin, script).expect("write fake grok");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let probe_env = SetupProbeEnv::for_isolated_path(
+            bin_dir.clone(),
+            root.clone(),
+            std::time::Duration::from_secs(5),
+        );
+        let acc_a = json!({"id":"acc-a","providerKind":"grok","authMode":"subscription_cli","profileIsolation":"isolated_dir","profileDir":prof_a.display().to_string(),"enabled":true});
+        let acc_b = json!({"id":"acc-b","providerKind":"grok","authMode":"subscription_cli","profileIsolation":"isolated_dir","profileDir":prof_b.display().to_string(),"enabled":true});
+        let acc_dup = json!({"id":"acc-dup","providerKind":"grok","authMode":"subscription_cli","profileIsolation":"isolated_dir","profileDir":prof_dup.display().to_string(),"enabled":true});
+        let acc_no_id = json!({"id":"acc-noid","providerKind":"grok","authMode":"subscription_cli","profileIsolation":"isolated_dir","profileDir":prof_no_id.display().to_string(),"enabled":true});
+        let acc_api = json!({"id":"acc-api","providerKind":"grok","authMode":"subscription_cli","profileIsolation":"isolated_dir","profileDir":prof_api.display().to_string(),"enabled":true});
+        let acc_sticky = json!({"id":"acc-sticky","providerKind":"grok","authMode":"subscription_cli","profileIsolation":"isolated_dir","profileDir":prof_sticky.display().to_string(),"enabled":true});
+        let acc_long = json!({"id":"acc-long","providerKind":"grok","authMode":"subscription_cli","profileIsolation":"isolated_dir","profileDir":prof_long.display().to_string(),"enabled":true});
+        let acc_host = json!({"id":"acc-host","providerKind":"grok","authMode":"subscription_cli","profileIsolation":"host_default","enabled":true});
+
+        let out_a = GrokAdapter
+            .probe_account_identity(&AccountIdentityProbeContext {
+                data_dir: &root,
+                account_id: "acc-a",
+                account: &acc_a,
+                profile_dir: Some(&prof_a),
+                auth_generation: 1,
+                probe_env: &probe_env,
+            })
+            .await;
+        let out_b = GrokAdapter
+            .probe_account_identity(&AccountIdentityProbeContext {
+                data_dir: &root,
+                account_id: "acc-b",
+                account: &acc_b,
+                profile_dir: Some(&prof_b),
+                auth_generation: 1,
+                probe_env: &probe_env,
+            })
+            .await;
+        let out_dup = GrokAdapter
+            .probe_account_identity(&AccountIdentityProbeContext {
+                data_dir: &root,
+                account_id: "acc-dup",
+                account: &acc_dup,
+                profile_dir: Some(&prof_dup),
+                auth_generation: 1,
+                probe_env: &probe_env,
+            })
+            .await;
+        assert_eq!(out_a.verification_state, AccountVerificationState::Verified);
+        assert_eq!(
+            out_a.isolation_status,
+            AccountIsolationStatus::IsolatedVerified
+        );
+        assert_eq!(out_b.verification_state, AccountVerificationState::Verified);
+        assert_ne!(out_a.identity_subject, out_b.identity_subject);
+        assert_eq!(out_a.identity_subject, out_dup.identity_subject);
+
+        let snap_a = out_a.snapshot.as_ref().expect("snap_a");
+        assert_eq!(snap_a.quota_status, None);
+
+        let out_long = GrokAdapter
+            .probe_account_identity(&AccountIdentityProbeContext {
+                data_dir: &root,
+                account_id: "acc-long",
+                account: &acc_long,
+                profile_dir: Some(&prof_long),
+                auth_generation: 1,
+                probe_env: &probe_env,
+            })
+            .await;
+        assert_eq!(
+            out_long.verification_state,
+            AccountVerificationState::Verified
+        );
+        assert_eq!(
+            out_long.isolation_status,
+            AccountIsolationStatus::IsolatedVerified
+        );
+
+        let existing = [
+            crate::account_auth_runtime::AccountIdentityClaim {
+                account_id: "acc-a",
+                provider_kind: "grok",
+                subject: out_a.identity_subject.as_deref(),
+                org: out_a.identity_org.as_deref(),
+            },
+            crate::account_auth_runtime::AccountIdentityClaim {
+                account_id: "acc-b",
+                provider_kind: "grok",
+                subject: out_b.identity_subject.as_deref(),
+                org: out_b.identity_org.as_deref(),
+            },
+        ];
+        let dup = crate::account_auth_runtime::find_duplicate_account_identity(
+            &existing,
+            "acc-dup",
+            "grok",
+            out_dup.identity_subject.as_deref(),
+            out_dup.identity_org.as_deref(),
+        )
+        .expect("duplicate identity must be detected");
+        assert_eq!(dup.existing_account_id, "acc-a");
+
+        let out_no_id = GrokAdapter
+            .probe_account_identity(&AccountIdentityProbeContext {
+                data_dir: &root,
+                account_id: "acc-noid",
+                account: &acc_no_id,
+                profile_dir: Some(&prof_no_id),
+                auth_generation: 1,
+                probe_env: &probe_env,
+            })
+            .await;
+        assert_eq!(
+            out_no_id.verification_state,
+            AccountVerificationState::Unverified
+        );
+        assert!(out_no_id.identity_subject.is_none());
+
+        let out_api = GrokAdapter
+            .probe_account_identity(&AccountIdentityProbeContext {
+                data_dir: &root,
+                account_id: "acc-api",
+                account: &acc_api,
+                profile_dir: Some(&prof_api),
+                auth_generation: 1,
+                probe_env: &probe_env,
+            })
+            .await;
+        assert_eq!(
+            out_api.verification_state,
+            AccountVerificationState::Unverified
+        );
+
+        let host_grok = root.join(".grok");
+        let out_host_path = GrokAdapter
+            .probe_account_identity(&AccountIdentityProbeContext {
+                data_dir: &root,
+                account_id: "acc-bad",
+                account: &acc_a,
+                profile_dir: Some(&host_grok),
+                auth_generation: 1,
+                probe_env: &probe_env,
+            })
+            .await;
+        assert_eq!(
+            out_host_path.verification_state,
+            AccountVerificationState::Unverified
+        );
+        assert_eq!(
+            out_host_path.isolation_status,
+            AccountIsolationStatus::HostShared
+        );
+
+        let (env_a, remove_a) = grok_account_cmd_env(&root, Some(&prof_a));
+        let (env_b, remove_b) = grok_account_cmd_env(&root, Some(&prof_b));
+        let rt_a = AccountRuntimeEnv {
+            env: env_a,
+            env_remove: remove_a,
+            ..AccountRuntimeEnv::default()
+        };
+        let rt_b = AccountRuntimeEnv {
+            env: env_b,
+            env_remove: remove_b,
+            ..AccountRuntimeEnv::default()
+        };
+        let instructions = TurnInstructions::for_test(None);
+        let perm = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::Supervised,
+            false,
+        );
+        let transport_a = GrokAdapter.launch(&make_req(&instructions, &rt_a, perm));
+        let spec_a = transport_a.spawn_spec();
+        let transport_b = GrokAdapter.launch(&make_req(&instructions, &rt_b, perm));
+        let spec_b = transport_b.spawn_spec();
+        assert_eq!(
+            spec_a.env.get(GROK_HOME_ENV),
+            Some(&prof_a.display().to_string())
+        );
+        assert_eq!(
+            spec_b.env.get(GROK_HOME_ENV),
+            Some(&prof_b.display().to_string())
+        );
+        assert!(
+            spec_a
+                .env_remove
+                .iter()
+                .any(|k| k == "GROK_CODE_XAI_API_KEY")
+        );
+        let sock_a = prof_a.join("leader.sock").display().to_string();
+        let sock_b = prof_b.join("leader.sock").display().to_string();
+        assert!(
+            spec_a
+                .args
+                .windows(2)
+                .any(|w| w == ["--leader-socket", &sock_a])
+        );
+        assert!(
+            spec_b
+                .args
+                .windows(2)
+                .any(|w| w == ["--leader-socket", &sock_b])
+        );
+
+        let bad_rt = AccountRuntimeEnv {
+            env: BTreeMap::from([(GROK_HOME_ENV.to_string(), "/tmp/bad\0dir".to_string())]),
+            env_remove: Vec::new(),
+            ..AccountRuntimeEnv::default()
+        };
+        assert!(matches!(
+            GrokAdapter.checked_launch(&make_req(&instructions, &bad_rt, perm)),
+            Err(ProviderError::IsolationRejected {
+                code: "grok_leader_socket_unavailable",
+                ..
+            })
+        ));
+
+        let (env_long, remove_long) = grok_account_cmd_env(&root, Some(&prof_long));
+        let rt_long = AccountRuntimeEnv {
+            env: env_long.clone(),
+            env_remove: remove_long,
+            ..AccountRuntimeEnv::default()
+        };
+        let transport_long = GrokAdapter
+            .checked_launch(&make_req(&instructions, &rt_long, perm))
+            .expect("long checked launch");
+        let spec_long = transport_long.spawn_spec();
+        let sock_long = grok_leader_socket_arg(&prof_long).expect("sock_long");
+        assert!(sock_long.len() <= GROK_MAX_UNIX_SOCKET_LEN);
+        assert!(
+            spec_long
+                .args
+                .windows(2)
+                .any(|w| w == ["--leader-socket", &sock_long])
+        );
+
+        let child_env_a = crate::model_discovery::ChildDiscoveryEnv {
+            path: bin_dir.display().to_string(),
+            home: root.clone(),
+            user: None,
+            extra: env_long,
+            remove: Vec::new(),
+            subscription_only: true,
+        };
+        let models_long = GrokAdapter
+            .discover(&DiscoveryContext {
+                bin_path: &bin,
+                child_env: &child_env_a,
+                extra_env: None,
+            })
+            .await
+            .expect("models with leader socket");
+        assert_eq!(models_long.len(), 1);
+
+        assert!(
+            GrokAdapter
+                .probe_quota(
+                    &root,
+                    &root,
+                    Some(&bin_dir.display().to_string()),
+                    Some(&acc_a),
+                )
+                .await
+                .is_none()
+        );
+        assert!(
+            GrokAdapter
+                .probe_quota(
+                    &root,
+                    &root,
+                    Some(&bin_dir.display().to_string()),
+                    Some(&acc_b),
+                )
+                .await
+                .is_none()
+        );
+
+        let selected = crate::account_selection::select_active_account_for_provider_with_fallback(
+            &[acc_a.clone(), acc_b.clone()],
+            "grok",
+            Some("acc-b"),
+            false,
+            GrokAdapter::ACCOUNT_CAPABILITIES,
+        )
+        .expect("selected acc-b");
+        assert_eq!(selected["id"], "acc-b");
+
+        let dummy_guard = crate::providers::AccountLogoutGuard::none();
+        let host_logout = GrokAdapter
+            .logout_account_for_route(&RouteAccountLogoutRequest {
+                data_dir: &root,
+                account_id: "acc-host",
+                account: &acc_host,
+                isolated: false,
+                profile_dir: None,
+                probe_env: &probe_env,
+                guard: &dummy_guard,
+            })
+            .await;
+        assert!(matches!(
+            host_logout,
+            RouteAccountLogoutOutcome::Unsupported(_)
+        ));
+
+        let sticky_logout = GrokAdapter
+            .logout_account_for_route(&RouteAccountLogoutRequest {
+                data_dir: &root,
+                account_id: "acc-sticky",
+                account: &acc_sticky,
+                isolated: true,
+                profile_dir: Some(&prof_sticky),
+                probe_env: &probe_env,
+                guard: &dummy_guard,
+            })
+            .await;
+        assert!(matches!(
+            sticky_logout,
+            RouteAccountLogoutOutcome::Failed {
+                code: "account_logout_failed",
+                ..
+            }
+        ));
+        assert!(prof_sticky.join("auth.json").exists());
+
+        let logout_a = GrokAdapter
+            .logout_account_for_route(&RouteAccountLogoutRequest {
+                data_dir: &root,
+                account_id: "acc-a",
+                account: &acc_a,
+                isolated: true,
+                profile_dir: Some(&prof_a),
+                probe_env: &probe_env,
+                guard: &dummy_guard,
+            })
+            .await;
+        assert!(matches!(
+            logout_a,
+            RouteAccountLogoutOutcome::LoggedOut { .. }
+        ));
+        assert!(!prof_a.join("auth.json").exists());
+        assert!(prof_b.join("auth.json").exists());
+
+        let after_logout_a = GrokAdapter
+            .probe_account_identity(&AccountIdentityProbeContext {
+                data_dir: &root,
+                account_id: "acc-a",
+                account: &acc_a,
+                profile_dir: Some(&prof_a),
+                auth_generation: 2,
+                probe_env: &probe_env,
+            })
+            .await;
+        assert_eq!(
+            after_logout_a.verification_state,
+            AccountVerificationState::NeedsLogin
+        );
+
+        let after_logout_b = GrokAdapter
+            .probe_account_identity(&AccountIdentityProbeContext {
+                data_dir: &root,
+                account_id: "acc-b",
+                account: &acc_b,
+                profile_dir: Some(&prof_b),
+                auth_generation: 1,
+                probe_env: &probe_env,
+            })
+            .await;
+        assert_eq!(
+            after_logout_b.verification_state,
+            AccountVerificationState::Verified
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

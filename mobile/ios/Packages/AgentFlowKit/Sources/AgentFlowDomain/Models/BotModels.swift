@@ -1166,7 +1166,10 @@ public struct RoutineWriteSpec: Sendable, Equatable {
     public let cron: String?
     public let timezone: String
     public let deepDrill: Bool
-    public let paused: Bool
+    public let paused: Bool?
+    public let omitScheduleFields: Bool
+    public let omitTimezone: Bool
+    public let omitDeepDrill: Bool
 
     public init(
         title: String,
@@ -1178,7 +1181,10 @@ public struct RoutineWriteSpec: Sendable, Equatable {
         cron: String? = nil,
         timezone: String = "Asia/Seoul",
         deepDrill: Bool = false,
-        paused: Bool = false
+        paused: Bool? = false,
+        omitScheduleFields: Bool = false,
+        omitTimezone: Bool = false,
+        omitDeepDrill: Bool = false
     ) {
         self.title = title
         self.promptMd = promptMd
@@ -1190,6 +1196,9 @@ public struct RoutineWriteSpec: Sendable, Equatable {
         self.timezone = timezone
         self.deepDrill = deepDrill
         self.paused = paused
+        self.omitScheduleFields = omitScheduleFields
+        self.omitTimezone = omitTimezone
+        self.omitDeepDrill = omitDeepDrill
     }
 }
 

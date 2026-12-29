@@ -262,7 +262,8 @@ class DynamicHostInterceptor @Inject constructor(
 
         val response = chain.proceed(requestBuilder.build())
         if (isTargetOrigin && endpoint != null) {
-            if (response.code == 401) {
+            val isTicketWsPath = effectiveUrl.encodedPath == "/ws/live-surface"
+            if (response.code == 401 && !isTicketWsPath) {
                 connectionIdStore.clearForBinding(endpoint.binding)
                 if (!endpoint.bearerToken.isNullOrBlank()) {
                     registry.notifyUnauthorized(endpoint)

@@ -297,8 +297,8 @@ class NaraLiveActivityMirroringPolishTest {
 
         compose.onNodeWithTag("live-surface-more").performClick()
         compose.onNodeWithTag("live-surface-action-stop").assertIsDisplayed()
-        compose.onNodeWithText("기기 종료").assertIsDisplayed()
-        compose.onAllNodesWithText("미러링 종료").assertCountEquals(0)
+        compose.onNodeWithText("미러링 종료").assertIsDisplayed()
+        compose.onAllNodesWithText("기기 종료").assertCountEquals(0)
         compose.onNodeWithTag("live-surface-action-stop").performClick()
         assertEquals("s-and", stoppedSurface)
     }

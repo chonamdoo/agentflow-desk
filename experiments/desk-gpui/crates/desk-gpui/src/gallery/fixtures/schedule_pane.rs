@@ -29,7 +29,6 @@ fn noop_callbacks() -> SchedulePaneCallbacks {
         on_new_schedule: Arc::new(|| {}),
         on_edit_routine: Arc::new(|_, _| {}),
         on_run_routine: Arc::new(|_, _| {}),
-        on_toggle_pause: Arc::new(|_, _, _| {}),
         on_delete_routine: Arc::new(|_, _| {}),
         on_open_bot: Arc::new(|_| {}),
         on_open_automations: Arc::new(|| {}),

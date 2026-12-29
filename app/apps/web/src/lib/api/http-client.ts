@@ -86,6 +86,7 @@ import {
 import { clearSnapshotCoalesce, coalesceSnapshotRequest } from "@/lib/snapshot-coalesce";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
+import { useSessionReadStore } from "@/stores/session-read";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { httpAutomationsApi } from "./automations-api";
 import { httpBotBackupsApi } from "./bot-backups-api";
@@ -120,6 +121,7 @@ import { providerBindingRequestBody } from "./provider-binding-body";
 import { httpQaApi } from "./qa-api";
 import { httpQueueApi } from "./queue-api";
 import { RealtimeSocket } from "./realtime-socket";
+import { httpRemoteWorkApi } from "./remote-work-api";
 import { parseRiskBriefing } from "./risk-briefing-api";
 import { httpSecretRequestsApi } from "./secret-requests-api";
 import { httpSelfImprovementApi } from "./self-improvement-api";
@@ -242,18 +244,24 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     string,
     { at: number; epoch: number; accountScope: string | null; list: SessionFileList }
   >();
+  const handleAuthLoss = (status: 401 | 403, code?: string) => {
+    if (isPermissionRevocation(status, code)) {
+      revokeContinuity();
+    }
+    fileCache.clear();
+    clearSnapshotCoalesce(client);
+    socket?.clearConnectionId();
+    if (status === 401) {
+      useTranscriptsStore.getState().clearAll();
+      useSessionReadStore.getState().clearForAuthLoss();
+    } else {
+      useTranscriptsStore.getState().clearSubagentControls();
+    }
+  };
   const http = createFetcher(origin, {
     onUnauthorized: opts.onUnauthorized,
     getConnectionId: () => socket?.getConnectionId() ?? null,
-    onAuthLoss: (status, code) => {
-      if (isPermissionRevocation(status, code)) {
-        revokeContinuity();
-      }
-      fileCache.clear();
-      clearSnapshotCoalesce(client);
-      socket?.clearConnectionId();
-      useTranscriptsStore.getState().clearSubagentControls();
-    },
+    onAuthLoss: handleAuthLoss,
   });
   const { get, post, call } = http;
   const wsBase = origin.replace(/^http/, "ws");
@@ -262,7 +270,8 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     onAuthRevoked: (reason) => {
       fileCache.clear();
       clearSnapshotCoalesce(client);
-      useTranscriptsStore.getState().clearSubagentControls();
+      useTranscriptsStore.getState().clearAll();
+      useSessionReadStore.getState().clearForAuthLoss();
       if (opts.onUnauthorized) {
         opts.onUnauthorized(reason);
       } else {
@@ -796,6 +805,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     botBackups: httpBotBackupsApi(http),
     selfImprovement: httpSelfImprovementApi(http),
     mobileAccess: httpMobileAccessApi(http),
+    remoteWork: httpRemoteWorkApi(http),
     secretRequests: httpSecretRequestsApi(http),
     prFeedbackFix: httpPrFeedbackFixApi(http),
     turnTiming: httpTurnTimingApi(http),
@@ -806,14 +816,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       (signal) => probeTicketedRealtimeConnection(origin, signal),
       {
         onUnauthorized: opts.onUnauthorized,
-        onAuthLoss: (status, code) => {
-          if (isPermissionRevocation(status, code)) {
-            revokeContinuity();
-          }
-          fileCache.clear();
-          liveSocket.clearConnectionId();
-          useTranscriptsStore.getState().clearSubagentControls();
-        },
+        onAuthLoss: handleAuthLoss,
       },
     ),
 

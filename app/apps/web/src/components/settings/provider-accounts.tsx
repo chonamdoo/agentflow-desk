@@ -527,7 +527,7 @@ export function ProviderAccountsSettings({
   const [addProvider, setAddProvider] = useState<ProviderKind | undefined>(undefined);
   const [detailAccountId, setDetailAccountId] = useState<string | null>(null);
   const [renameTargetId, setRenameTargetId] = useState<string | null>(null);
-  const [renameInput, setRenameInput] = useState("");
+  const [renameInput, setRenameInput] = useState<string | null>(null);
   const [renameError, setRenameError] = useState<string | null>(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
@@ -647,6 +647,14 @@ export function ProviderAccountsSettings({
   const renameSameProvider = renameAccount
     ? accountsByProvider(normalizeAccountFailoverProvider(renameAccount.account.providerKind))
     : [];
+  const renameBaseInput = renameAccount
+    ? (() => {
+        const base = defaultAccountNumberLabel(renameAccount, renameSameProvider);
+        const current = effectiveAccountDisplayName(renameAccount, renameSameProvider);
+        return current === base ? "" : current;
+      })()
+    : "";
+  const effectiveRenameInput = renameInput ?? renameBaseInput;
 
   const impactAccount = impactDialog
     ? (accounts.find((entry) => entry.account.id === impactDialog.accountId) ?? null)
@@ -839,7 +847,11 @@ export function ProviderAccountsSettings({
   const handleSaveRename = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!renameAccount) return;
-    const validation = validateAccountAlias(renameInput, renameAccount, renameSameProvider);
+    const validation = validateAccountAlias(
+      effectiveRenameInput,
+      renameAccount,
+      renameSameProvider,
+    );
     if (!validation.ok) {
       setRenameError(validation.message);
       return;
@@ -1795,7 +1807,7 @@ export function ProviderAccountsSettings({
                 <Input
                   id="rename-account-alias"
                   maxLength={ACCOUNT_ALIAS_MAX_LEN}
-                  value={renameInput}
+                  value={effectiveRenameInput}
                   onChange={(e) => {
                     setRenameInput(e.target.value);
                     if (renameError) setRenameError(null);
@@ -2057,6 +2069,16 @@ export function ProviderAccountsSettings({
         onClose={closeLogin}
         onProbe={(id) => void handleProbe(id)}
         onVerified={refresh}
+        onRename={(id) => {
+          const target = accounts.find((entry) => entry.account.id === id);
+          if (target) {
+            openRenameDialog(target);
+            return;
+          }
+          setRenameTargetId(id);
+          setRenameInput(null);
+          setRenameError(null);
+        }}
         formatError={formatProviderAccountMutationError}
       />
     </div>

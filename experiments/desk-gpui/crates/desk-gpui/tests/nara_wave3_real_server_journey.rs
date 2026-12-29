@@ -127,11 +127,19 @@ fn start_server() -> RealServer {
         ),
     )
     .expect("write stub claude");
+    let stub_adb = bin_dir.join("adb");
+    std::fs::write(
+        &stub_adb,
+        "#!/bin/sh\ncase \"$*\" in\n*\"devices -l\"*) printf 'List of devices attached\\nemulator-5554 device model:stub\\nemulator-5556 device model:stub\\n';;\n*\"wm size\"*) printf 'Physical size: 1080x1920\\n';;\n*) exit 0;;\nesac\n",
+    )
+    .expect("write stub adb");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&stub_claude, std::fs::Permissions::from_mode(0o755))
             .expect("chmod stub claude");
+        std::fs::set_permissions(&stub_adb, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub adb");
     }
     let token = format!("gpui-nara-w3-token-{nanos}");
     let mut child = Command::new(crate::test_server_bin::af_desk_server_bin())
@@ -671,8 +679,365 @@ pub fn run() {
                     assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Wide);
                     assert!(app.overview_open(1440.0, 900.0));
                     assert_eq!(app.nara_fold.saved_right_panel(), None);
+
+                    app.live_surface_width_px = 620.0;
+                    app.live_surface_panel.update(cx, |panel, _| {
+                        panel.state.dismissed = false;
+                    });
+                    app.overview_override = None;
+                    app.show_sidebar = true;
+                    app.right_panel.open_live_surface();
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.workspace_rail_width_for_viewport(1440.0, 900.0), 0.0);
+                    assert!(app.show_sidebar);
+                    assert!(app.sidebar_auto_collapsed_for_live_surface(1440.0, 900.0));
+                    assert!(app.live_surface_resize_focus.tab_stop);
+
+                    app.toggle_overview(1440.0, 900.0, cx);
+                    assert!(!app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+                    assert_eq!(app.live_surface_width_px, 620.0);
+                    assert_eq!(
+                        app.workspace_rail_width_for_viewport(1440.0, 900.0),
+                        crate::theme::nara_layout::SIDEBAR_WIDE_PX
+                    );
+
+                    app.live_surface_width_px = 760.0;
+                    app.sync_nara_fold(1180.0, 900.0, cx);
+                    app.right_panel.open_live_surface();
+                    assert!(!app.overview_open(1180.0, 900.0));
+                    assert!(app.sidebar_auto_collapsed_for_live_surface(1180.0, 900.0));
+                    assert_eq!(app.workspace_rail_width_for_viewport(1180.0, 900.0), 0.0);
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    app.live_surface_width_px = 620.0;
+                    app.right_panel.open_live_surface();
+
+                    app.right_panel.close_live_surface();
+                    assert!(!app.overview_open(1440.0, 900.0));
+                    app.right_panel.open_live_surface();
+                    assert!(!app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+
+                    app.toggle_overview(1440.0, 900.0, cx);
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+                    assert_eq!(app.live_surface_width_px, 620.0);
+
+                    app.right_panel.close_live_surface();
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(
+                        app.workspace_rail_width_for_viewport(1440.0, 900.0),
+                        crate::theme::nara_layout::SIDEBAR_WIDE_PX
+                    );
+
+                    app.right_panel.open_live_surface();
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    app.sync_nara_fold(960.0, 720.0, cx);
+                    assert!(!app.right_panel.live_surface_open);
+                    assert_eq!(
+                        app.nara_fold.saved_right_panel(),
+                        Some(FoldableRightPanel::LiveSurface)
+                    );
+                    assert_eq!(app.live_surface_width_px, 620.0);
+                    app.right_panel.open_live_surface();
+                    app.overview_override = Some((app.center_mode, true));
+                    app.toggle_overview(960.0, 720.0, cx);
+                    assert_eq!(app.overview_override, Some((app.center_mode, true)));
+                    app.show_sidebar = true;
+                    app.live_surface_width_px = 440.0;
+                    assert!(!app.sidebar_auto_collapsed_for_live_surface(960.0, 720.0));
+                    assert_eq!(
+                        app.workspace_rail_width_for_viewport(960.0, 720.0),
+                        crate::theme::nara_layout::SIDEBAR_NARROW_PX
+                    );
+                    app.live_surface_width_px = 620.0;
+                    assert!(!app.sidebar_auto_collapsed_for_live_surface(1100.0, 720.0));
+                    assert_eq!(
+                        app.workspace_rail_width_for_viewport(1100.0, 720.0),
+                        crate::theme::nara_layout::SIDEBAR_WIDE_PX
+                    );
+                    app.right_panel.close_live_surface();
+                    assert!(app.overview_open(960.0, 720.0));
+                    app.overview_override = None;
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    assert!(app.right_panel.live_surface_open);
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.live_surface_width_px, 620.0);
+
+                    app.sync_nara_fold(960.0, 720.0, cx);
+                    app.live_surface_panel.update(cx, |panel, _| {
+                        panel.state.dismiss();
+                    });
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    assert!(!app.right_panel.live_surface_open);
+                    app.live_surface_panel.update(cx, |panel, _| {
+                        panel.state.dismissed = false;
+                    });
+                    app.overview_override = None;
                 })
                 .expect("verify 3->2->1 fold restore");
+
+                let ls_sid = real_session_id.clone();
+                let (ls_cap_status, ls_cap_body) =
+                    http_json(&server_url, "GET", "/api/snapshot", &server_token, None);
+                assert_eq!(ls_cap_status, 200, "snapshot={ls_cap_body}");
+                let ls_caps: desk_protocol::Capabilities =
+                    serde_json::from_value(ls_cap_body["capabilities"].clone())
+                        .expect("decode snapshot capabilities");
+                assert!(
+                    matches!(
+                        ls_caps
+                            .items
+                            .get(desk_protocol::live_surface::CAP_LIVE_SURFACE),
+                        Some(desk_protocol::CapabilityState::Available)
+                    ),
+                    "expected live.surface available with isolated stub adb"
+                );
+                let (ls1_status, ls1_body) = http_json(
+                    &server_url,
+                    "POST",
+                    &format!("/api/sessions/{ls_sid}/live-surfaces"),
+                    &server_token,
+                    Some(&json!({
+                        "kind": "android",
+                        "targetId": "emulator-5554",
+                        "viewerMode": "expanded",
+                        "maxFps": 10
+                    })),
+                );
+                assert_eq!(ls1_status, 201, "create ls1={ls1_body}");
+                let ls1_id = ls1_body["surfaceId"].as_str().expect("ls1 id").to_string();
+                let (ls2_status, ls2_body) = http_json(
+                    &server_url,
+                    "POST",
+                    &format!("/api/sessions/{ls_sid}/live-surfaces"),
+                    &server_token,
+                    Some(&json!({
+                        "kind": "android",
+                        "targetId": "emulator-5556",
+                        "viewerMode": "expanded",
+                        "maxFps": 10
+                    })),
+                );
+                assert_eq!(ls2_status, 201, "create ls2={ls2_body}");
+                let ls2_id = ls2_body["surfaceId"].as_str().expect("ls2 id").to_string();
+
+                app.update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, _| {
+                        pane.composer.replace_text_in_range(None, "미러 초안 유지");
+                    });
+                    app.overview_override = Some((app.center_mode, true));
+                    app.live_surface_width_px = 440.0;
+                    let conn_gen = app.backend.connection_generation();
+                    app.live_surface_panel.update(cx, |panel, cx| {
+                        panel.set_capabilities(Some(ls_caps.clone()), cx);
+                        panel.set_session(Some(ls_sid.clone()), conn_gen, cx);
+                        panel.refresh_list(cx);
+                    });
+                })
+                .expect("seed live surface panel against real server");
+                let ls_list_start = Instant::now();
+                loop {
+                    let count = app
+                        .read_with(cx, |app, cx| {
+                            app.live_surface_panel.read(cx).state.surfaces.len()
+                        })
+                        .expect("read live surface count");
+                    if count == 2 {
+                        break;
+                    }
+                    assert!(
+                        ls_list_start.elapsed() < StdDuration::from_secs(10),
+                        "timed out waiting for 2 live surfaces, got {count}"
+                    );
+                    cx.background_executor()
+                        .timer(StdDuration::from_millis(25))
+                        .await;
+                }
+
+                app.update(cx, |app, cx| {
+                    app.live_surface_panel.update(cx, |panel, cx| {
+                        panel.expand_to_right_panel(cx);
+                    });
+                    app.right_panel.open_live_surface();
+                })
+                .expect("open live surface right panel");
+                cx.update_window(window, |_, win, cx| {
+                    win.resize(size(px(1440.0), px(900.0)));
+                    win.draw(cx).clear();
+                })
+                .expect("draw wide chat mirror thread");
+                let ls_conn_start = Instant::now();
+                loop {
+                    let connected = app
+                        .read_with(cx, |app, cx| {
+                            app.live_surface_panel.read(cx).state.connected
+                        })
+                        .expect("read live surface connected");
+                    if connected {
+                        break;
+                    }
+                    assert!(
+                        ls_conn_start.elapsed() < StdDuration::from_secs(10),
+                        "timed out waiting for real /ws/live-surface connection"
+                    );
+                    cx.background_executor()
+                        .timer(StdDuration::from_millis(25))
+                        .await;
+                }
+
+                let before_resize_w = app
+                    .read_with(cx, |app, _| app.live_surface_width_px)
+                    .expect("read width before keyboard resize");
+                cx.update_window(window, |_, win, cx| {
+                    let focus = app.read(cx).live_surface_resize_focus.clone();
+                    focus.focus(win);
+                    assert!(focus.is_focused(win), "resize handle must accept focus");
+                    win.draw(cx).clear();
+                    win.dispatch_keystroke(gpui::Keystroke::parse("left").expect("left key"), cx);
+                    win.draw(cx).clear();
+                })
+                .expect("dispatch keyboard resize left");
+                let after_left_w = app
+                    .read_with(cx, |app, _| app.live_surface_width_px)
+                    .expect("read width after left key");
+                assert!(
+                    after_left_w > before_resize_w,
+                    "expected left arrow to widen mirror: before={before_resize_w} after={after_left_w}"
+                );
+                cx.update_window(window, |_, win, cx| {
+                    win.dispatch_keystroke(gpui::Keystroke::parse("right").expect("right key"), cx);
+                    win.draw(cx).clear();
+                })
+                .expect("dispatch keyboard resize right");
+                let after_right_w = app
+                    .read_with(cx, |app, _| app.live_surface_width_px)
+                    .expect("read width after right key");
+                assert_eq!(after_right_w, before_resize_w);
+
+                app.update(cx, |app, cx| {
+                    app.live_surface_panel.update(cx, |panel, cx| {
+                        panel.dismiss(cx);
+                    });
+                    app.right_panel.close_live_surface();
+                })
+                .expect("dismiss live surface via X");
+                let (after_x_status, after_x_body) = http_json(
+                    &server_url,
+                    "GET",
+                    &format!("/api/sessions/{ls_sid}/live-surfaces"),
+                    &server_token,
+                    None,
+                );
+                assert_eq!(after_x_status, 200, "list after X={after_x_body}");
+                assert_eq!(
+                    after_x_body["surfaces"].as_array().map(|a| a.len()),
+                    Some(2),
+                    "X must keep both server surfaces alive: {after_x_body}"
+                );
+                app.read_with(cx, |app, cx| {
+                    let panel = app.live_surface_panel.read(cx);
+                    assert!(panel.state.dismissed);
+                    assert!(!panel.state.connected);
+                    assert!(!panel.state.holds_local_control_lease);
+                    assert_eq!(app.overview_override, Some((app.center_mode, true)));
+                    assert_eq!(
+                        app.thread_pane.read(cx).composer.text(),
+                        "미러 초안 유지"
+                    );
+                })
+                .expect("verify state preserved after X");
+
+                let deleted_id = app
+                    .read_with(cx, |app, cx| {
+                        app.live_surface_panel
+                            .read(cx)
+                            .state
+                            .active_surface_id
+                            .clone()
+                    })
+                    .expect("read active surface id before delete")
+                    .expect("active surface id must exist");
+                assert!(
+                    deleted_id == ls1_id || deleted_id == ls2_id,
+                    "unexpected active surface id: {deleted_id}"
+                );
+                let expected_kept_id = if deleted_id == ls1_id {
+                    ls2_id.clone()
+                } else {
+                    ls1_id.clone()
+                };
+                app.update(cx, |app, cx| {
+                    app.live_surface_panel.update(cx, |panel, cx| {
+                        panel.expand_to_right_panel(cx);
+                        panel.request_delete_confirmation(cx);
+                        assert!(panel.state.confirm_delete_matches_active());
+                        panel.delete_active_surface(cx);
+                    });
+                })
+                .expect("confirm and delete active surface");
+                let ls_del_start = Instant::now();
+                loop {
+                    let remaining = app
+                        .read_with(cx, |app, cx| {
+                            app.live_surface_panel.read(cx).state.surfaces.len()
+                        })
+                        .expect("read remaining surfaces");
+                    if remaining == 1 {
+                        break;
+                    }
+                    assert!(
+                        ls_del_start.elapsed() < StdDuration::from_secs(10),
+                        "timed out waiting for active surface deletion, remaining={remaining}"
+                    );
+                    cx.background_executor()
+                        .timer(StdDuration::from_millis(25))
+                        .await;
+                }
+                let (after_del_status, after_del_body) = http_json(
+                    &server_url,
+                    "GET",
+                    &format!("/api/sessions/{ls_sid}/live-surfaces"),
+                    &server_token,
+                    None,
+                );
+                assert_eq!(after_del_status, 200, "list after del={after_del_body}");
+                let remaining_arr = after_del_body["surfaces"].as_array().expect("surfaces arr");
+                assert_eq!(remaining_arr.len(), 1);
+                assert_eq!(
+                    remaining_arr[0]["surfaceId"].as_str(),
+                    Some(expected_kept_id.as_str())
+                );
+                let (clean_status, _) = http_json(
+                    &server_url,
+                    "DELETE",
+                    &format!("/api/live-surfaces/{expected_kept_id}"),
+                    &server_token,
+                    None,
+                );
+                assert_eq!(clean_status, 200);
+                app.update(cx, |app, cx| {
+                    let conn_gen = app.backend.connection_generation();
+                    app.live_surface_panel.update(cx, |panel, cx| {
+                        panel.dismiss(cx);
+                        panel.set_session(None, conn_gen, cx);
+                    });
+                    app.right_panel.close_live_surface();
+                    app.live_surface_width_px = crate::media_preview::LIVE_SURFACE_DEFAULT_WIDTH_PX;
+                    app.overview_override = None;
+                    app.show_sidebar = true;
+                    app.thread_pane.update(cx, |pane, _| {
+                        pane.composer.clear();
+                    });
+                    cx.notify();
+                })
+                .expect("clean up live surface panel state");
+                cx.update_window(window, |_, win, cx| {
+                    win.draw(cx).clear();
+                })
+                .expect("redraw after live surface cleanup");
 
                 let sid_for_ui = real_session_id.clone();
                 let url_for_ui = server_url.clone();
@@ -1084,14 +1449,645 @@ pub fn run() {
                         "unscrolled short real pinned session unexpectedly rendered thread-top-fade"
                     );
                 }
+
+                let (orig_host_resources, orig_host_menu_open) = app
+                    .read_with(cx, |app, _| {
+                        (
+                            app.surface_state.host_resources.clone(),
+                            app.surface_state.host_alert_menu_open,
+                        )
+                    })
+                    .expect("save host resources state");
+                let host_cases = vec![
+                    (
+                        "cpu-collapsed",
+                        1440.0_f32,
+                        false,
+                        crate::ui_components::nara::HostResourcesSnapshot {
+                            host_name: Some("작업실".to_string()),
+                            cpu_busy_ratio: Some(0.94),
+                            overloaded: true,
+                            pressure_kind: Some(crate::ui_components::nara::HostPressureKind::Cpu),
+                            memory_total_bytes: None,
+                            memory_used_bytes: None,
+                            disk_free_bytes: None,
+                            disk_low: false,
+                            waiting_tasks_count: Some(2),
+                        },
+                        true,
+                        false,
+                        Some(46.0_f32),
+                        false,
+                    ),
+                    (
+                        "cpu-expanded",
+                        1440.0_f32,
+                        true,
+                        crate::ui_components::nara::HostResourcesSnapshot {
+                            host_name: Some("작업실".to_string()),
+                            cpu_busy_ratio: Some(0.94),
+                            overloaded: true,
+                            pressure_kind: Some(crate::ui_components::nara::HostPressureKind::Cpu),
+                            memory_total_bytes: None,
+                            memory_used_bytes: None,
+                            disk_free_bytes: None,
+                            disk_low: false,
+                            waiting_tasks_count: Some(2),
+                        },
+                        true,
+                        true,
+                        None,
+                        false,
+                    ),
+                    (
+                        "disk-collapsed",
+                        1440.0_f32,
+                        false,
+                        crate::ui_components::nara::HostResourcesSnapshot {
+                            host_name: Some("작업실".to_string()),
+                            cpu_busy_ratio: None,
+                            overloaded: false,
+                            pressure_kind: Some(crate::ui_components::nara::HostPressureKind::Disk),
+                            memory_total_bytes: None,
+                            memory_used_bytes: None,
+                            disk_free_bytes: Some(4_200_000_000),
+                            disk_low: true,
+                            waiting_tasks_count: None,
+                        },
+                        true,
+                        false,
+                        Some(46.0_f32),
+                        false,
+                    ),
+                    (
+                        "cpu-disk-collapsed",
+                        1440.0_f32,
+                        false,
+                        crate::ui_components::nara::HostResourcesSnapshot {
+                            host_name: Some("작업실".to_string()),
+                            cpu_busy_ratio: Some(0.94),
+                            overloaded: true,
+                            pressure_kind: Some(crate::ui_components::nara::HostPressureKind::Cpu),
+                            memory_total_bytes: None,
+                            memory_used_bytes: None,
+                            disk_free_bytes: Some(4_200_000_000),
+                            disk_low: true,
+                            waiting_tasks_count: Some(2),
+                        },
+                        true,
+                        false,
+                        Some(46.0_f32),
+                        false,
+                    ),
+                    (
+                        "cpu-disk-expanded",
+                        1440.0_f32,
+                        true,
+                        crate::ui_components::nara::HostResourcesSnapshot {
+                            host_name: Some("작업실".to_string()),
+                            cpu_busy_ratio: Some(0.94),
+                            overloaded: true,
+                            pressure_kind: Some(crate::ui_components::nara::HostPressureKind::Cpu),
+                            memory_total_bytes: None,
+                            memory_used_bytes: None,
+                            disk_free_bytes: Some(4_200_000_000),
+                            disk_low: true,
+                            waiting_tasks_count: Some(2),
+                        },
+                        true,
+                        true,
+                        None,
+                        false,
+                    ),
+                    (
+                        "memory-collapsed",
+                        1440.0_f32,
+                        false,
+                        crate::ui_components::nara::HostResourcesSnapshot {
+                            host_name: Some("작업실".to_string()),
+                            cpu_busy_ratio: None,
+                            overloaded: false,
+                            pressure_kind: Some(
+                                crate::ui_components::nara::HostPressureKind::Memory,
+                            ),
+                            memory_total_bytes: Some(32 * 1024_u64.pow(3)),
+                            memory_used_bytes: Some(30 * 1024_u64.pow(3)),
+                            disk_free_bytes: None,
+                            disk_low: false,
+                            waiting_tasks_count: None,
+                        },
+                        true,
+                        false,
+                        Some(46.0_f32),
+                        false,
+                    ),
+                ];
+                for (
+                    case_name,
+                    win_w,
+                    menu_open,
+                    snap,
+                    expect_action,
+                    expect_expanded,
+                    max_banner_h,
+                    allow_narrow_fade,
+                ) in host_cases
+                {
+                    let notice = app
+                        .update(cx, |app, cx| {
+                            let dev = app.host_alert_device_id();
+                            let now_ms = chrono::Utc::now().timestamp_millis();
+                            app.surface_state.set_host_resources(&dev, Some(snap), now_ms);
+                            app.surface_state.host_alert_menu_open = menu_open;
+                            cx.notify();
+                            app.surface_state
+                                .visible_host_resource_notice(&dev, now_ms)
+                                .expect("injected host resource notice must be visible")
+                        })
+                        .expect("inject host resources");
+                    if case_name == "disk-collapsed" {
+                        assert!(
+                            notice.metrics.contains("남은 공간 4.2 GB")
+                                && notice.metrics.contains("빌드가 멈출 수 있어요"),
+                            "disk collapsed notice must keep consequence copy, got {:?}",
+                            notice.metrics
+                        );
+                        assert!(notice.can_free_disk && !notice.can_snooze);
+                    }
+                    if case_name.starts_with("cpu-disk-") {
+                        assert!(
+                            notice.metrics.contains("남은 공간 4.2 GB")
+                                && notice.metrics.contains("CPU 94%")
+                                && notice.metrics.contains("대기 2"),
+                            "{case_name}: multi-warning metrics lost data: {:?}",
+                            notice.metrics
+                        );
+                        assert!(notice.reason.is_some() && !notice.can_snooze);
+                    }
+                    thread_probe.lock().expect("thread_probe").clear();
+                    for _ in 0..3 {
+                        window
+                            .update(cx, |_, w, cx| {
+                                let _ = w.draw(cx);
+                            })
+                            .expect("draw injected host notice");
+                    }
+                    let map = thread_probe.lock().expect("thread_probe");
+                    let banner_b = *map
+                        .get("host-notice-banner")
+                        .unwrap_or_else(|| panic!("{case_name}: missing host-notice-banner"));
+                    let action_b = map.get("host-notice-action").copied();
+                    let expanded_b = map.get("host-notice-expanded").copied();
+                    let list_b = map.get("thread-list").copied();
+                    let has_fade = map.contains_key("thread-top-fade");
+                    println!(
+                        "[host_notice:{case_name}] win_w={win_w:.0} banner=({:.1}..{:.1} w={:.1} h={:.1}) action={:?} expanded={:?} list_h={:.1} top_fade={has_fade}",
+                        f32::from(banner_b.origin.x),
+                        f32::from(banner_b.origin.x + banner_b.size.width),
+                        f32::from(banner_b.size.width),
+                        f32::from(banner_b.size.height),
+                        action_b.map(|b| (
+                            f32::from(b.origin.x),
+                            f32::from(b.origin.x + b.size.width),
+                            f32::from(b.size.height),
+                        )),
+                        expanded_b.map(|b| (
+                            f32::from(b.origin.y),
+                            f32::from(b.origin.y + b.size.height),
+                            f32::from(b.size.height),
+                        )),
+                        list_b.map(|b| f32::from(b.size.height)).unwrap_or(0.0),
+                    );
+                    assert!(
+                        f32::from(banner_b.origin.x) >= -1.0
+                            && f32::from(banner_b.origin.x + banner_b.size.width) <= win_w + 1.0,
+                        "{case_name}: host-notice-banner overflowed window width {win_w}: {banner_b:?}"
+                    );
+                    if let Some(max_h) = max_banner_h {
+                        assert!(
+                            f32::from(banner_b.size.height) <= max_h,
+                            "{case_name}: collapsed host-notice-banner exceeded {max_h:.1}px: {banner_b:?}"
+                        );
+                    }
+                    assert_eq!(
+                        action_b.is_some(),
+                        expect_action,
+                        "{case_name}: unexpected host-notice-action presence"
+                    );
+                    if let Some(ab) = action_b {
+                        assert!(
+                            f32::from(ab.origin.x) >= f32::from(banner_b.origin.x) - 1.0
+                                && f32::from(ab.origin.x + ab.size.width)
+                                    <= f32::from(banner_b.origin.x + banner_b.size.width) + 1.0
+                                && f32::from(ab.origin.y + ab.size.height)
+                                    <= f32::from(banner_b.origin.y + banner_b.size.height) + 1.0,
+                            "{case_name}: action clipped outside banner (banner={banner_b:?}, action={ab:?})"
+                        );
+                    }
+                    assert_eq!(
+                        expanded_b.is_some(),
+                        expect_expanded,
+                        "{case_name}: unexpected host-notice-expanded presence"
+                    );
+                    if let Some(eb) = expanded_b {
+                        assert!(
+                            f32::from(eb.origin.y + eb.size.height)
+                                <= f32::from(banner_b.origin.y + banner_b.size.height) + 1.0,
+                            "{case_name}: expanded clipped outside banner (banner={banner_b:?}, expanded={eb:?})"
+                        );
+                    }
+                    if !allow_narrow_fade {
+                        assert!(
+                            list_b.is_some(),
+                            "{case_name}: expected thread-list to render"
+                        );
+                        assert!(
+                            !has_fade,
+                            "{case_name}: unscrolled short pinned session unexpectedly rendered thread-top-fade (list={list_b:?}, banner={banner_b:?})"
+                        );
+                    }
+                }
+                {
+                    let live_w = DeskApp::resolve_host_notice_center_width(
+                        1180.0 - 240.0,
+                        NaraDesktopTier::Wide,
+                        false,
+                        false,
+                        true,
+                        false,
+                    );
+                    assert!(
+                        (live_w - 500.0).abs() < 0.5 && DeskApp::is_host_notice_bar_compact(live_w),
+                        "expected 1180/240/440 live/image drawer center=500 compact=true, got {live_w}"
+                    );
+                    let diff_w = DeskApp::resolve_host_notice_center_width(
+                        1180.0 - 260.0,
+                        NaraDesktopTier::Wide,
+                        false,
+                        true,
+                        false,
+                        false,
+                    );
+                    assert!(
+                        (diff_w - 540.0).abs() < 0.5 && DeskApp::is_host_notice_bar_compact(diff_w),
+                        "expected 1180/260/380 diff drawer center=540 compact=true, got {diff_w}"
+                    );
+                    let wf_w = DeskApp::resolve_host_notice_center_width(
+                        1180.0 - 240.0,
+                        NaraDesktopTier::Wide,
+                        true,
+                        false,
+                        false,
+                        false,
+                    );
+                    assert!(
+                        (wf_w - 652.0).abs() < 0.5 && DeskApp::is_host_notice_bar_compact(wf_w),
+                        "expected 1180/240/288 workflow drawer center=652 compact=true, got {wf_w}"
+                    );
+                    let wide_ov_w = DeskApp::resolve_host_notice_center_width(
+                        1440.0 - 240.0,
+                        NaraDesktopTier::Wide,
+                        false,
+                        false,
+                        false,
+                        true,
+                    );
+                    assert!(
+                        wide_ov_w > 728.0 && !DeskApp::is_host_notice_bar_compact(wide_ov_w),
+                        "expected 1440/240/overview side non-compact, got {wide_ov_w}"
+                    );
+                    let medium_w = DeskApp::resolve_host_notice_center_width(
+                        960.0 - 240.0,
+                        NaraDesktopTier::Medium,
+                        false,
+                        true,
+                        false,
+                        false,
+                    );
+                    assert!(
+                        (medium_w - 720.0).abs() < 0.5
+                            && DeskApp::is_host_notice_bar_compact(medium_w),
+                        "expected Medium overlay drawer not subtracted from center=720, got {medium_w}"
+                    );
+
+                    let orig_diff_open = app
+                        .read_with(cx, |app, _| app.right_panel.diff_open)
+                        .expect("read orig diff_open");
+                    app.update(cx, |app, cx| {
+                        let dev = app.host_alert_device_id();
+                        let now_ms = chrono::Utc::now().timestamp_millis();
+                        app.right_panel.set_diff_open(true);
+                        app.surface_state.set_host_resources(
+                            &dev,
+                            Some(crate::ui_components::nara::HostResourcesSnapshot {
+                                host_name: Some(
+                                    "very-long-development-workstation-hostname-01".to_string(),
+                                ),
+                                cpu_busy_ratio: Some(0.94),
+                                overloaded: true,
+                                pressure_kind: Some(
+                                    crate::ui_components::nara::HostPressureKind::Cpu,
+                                ),
+                                memory_total_bytes: None,
+                                memory_used_bytes: None,
+                                disk_free_bytes: Some(4_200_000_000),
+                                disk_low: true,
+                                waiting_tasks_count: Some(2),
+                            }),
+                            now_ms,
+                        );
+                        app.surface_state.host_alert_menu_open = false;
+                        cx.notify();
+                    })
+                    .expect("open diff drawer with host notice");
+                    thread_probe.lock().expect("thread_probe").clear();
+                    for _ in 0..3 {
+                        window
+                            .update(cx, |_, w, cx| {
+                                let _ = w.draw(cx);
+                            })
+                            .expect("draw diff drawer with host notice");
+                    }
+                    {
+                        let map = thread_probe.lock().expect("thread_probe");
+                        let bb = *map
+                            .get("host-notice-banner")
+                            .expect("diff-drawer host-notice-banner");
+                        let ab = *map
+                            .get("host-notice-action")
+                            .expect("diff-drawer host-notice-action");
+                        let lb = *map.get("thread-list").expect("diff-drawer thread-list");
+                        println!(
+                            "[host_notice:diff-drawer-1440] banner=({:.1}..{:.1} w={:.1} h={:.1}) action=({:.1}..{:.1} h={:.1}) list_w={:.1} list_h={:.1} top_fade={}",
+                            f32::from(bb.origin.x),
+                            f32::from(bb.origin.x + bb.size.width),
+                            f32::from(bb.size.width),
+                            f32::from(bb.size.height),
+                            f32::from(ab.origin.x),
+                            f32::from(ab.origin.x + ab.size.width),
+                            f32::from(ab.size.height),
+                            f32::from(lb.size.width),
+                            f32::from(lb.size.height),
+                            map.contains_key("thread-top-fade"),
+                        );
+                        assert!(
+                            f32::from(bb.origin.x + bb.size.width)
+                                <= f32::from(lb.origin.x + lb.size.width) + 1.0,
+                            "diff-drawer banner overflowed center column (banner={bb:?}, list={lb:?})"
+                        );
+                        assert!(
+                            f32::from(ab.origin.x + ab.size.width)
+                                <= f32::from(bb.origin.x + bb.size.width) + 1.0,
+                            "diff-drawer action clipped outside banner (banner={bb:?}, action={ab:?})"
+                        );
+                    }
+                    app.update(cx, |app, cx| {
+                        app.right_panel.set_diff_open(orig_diff_open);
+                        cx.notify();
+                    })
+                    .expect("restore orig diff_open");
+
+                    struct DeskAppHostBannerHost {
+                        app: Entity<DeskApp>,
+                        center_width: f32,
+                    }
+                    impl gpui::Render for DeskAppHostBannerHost {
+                        fn render(
+                            &mut self,
+                            _window: &mut gpui::Window,
+                            cx: &mut gpui::Context<Self>,
+                        ) -> impl gpui::IntoElement {
+                            use gpui::{ParentElement, Styled, div};
+                            let palette =
+                                crate::theme::ThemePalette::for_mode(crate::theme::ThemeMode::Dark);
+                            let banner = self.app.update(cx, |app, cx| {
+                                app.render_host_notice_banner(self.center_width, palette, cx)
+                            });
+                            div().w(px(self.center_width)).children(banner)
+                        }
+                    }
+                    let narrow_cases = [
+                        (
+                            "narrow-disk-collapsed",
+                            false,
+                            crate::ui_components::nara::HostResourcesSnapshot {
+                                host_name: Some("작업실".to_string()),
+                                cpu_busy_ratio: None,
+                                overloaded: false,
+                                pressure_kind: Some(
+                                    crate::ui_components::nara::HostPressureKind::Disk,
+                                ),
+                                memory_total_bytes: None,
+                                memory_used_bytes: None,
+                                disk_free_bytes: Some(4_200_000_000),
+                                disk_low: true,
+                                waiting_tasks_count: None,
+                            },
+                            true,
+                            false,
+                            96.0_f32,
+                        ),
+                        (
+                            "narrow-cpu-expanded",
+                            true,
+                            crate::ui_components::nara::HostResourcesSnapshot {
+                                host_name: Some("작업실".to_string()),
+                                cpu_busy_ratio: Some(0.94),
+                                overloaded: true,
+                                pressure_kind: Some(
+                                    crate::ui_components::nara::HostPressureKind::Cpu,
+                                ),
+                                memory_total_bytes: None,
+                                memory_used_bytes: None,
+                                disk_free_bytes: None,
+                                disk_low: false,
+                                waiting_tasks_count: Some(2),
+                            },
+                            true,
+                            true,
+                            148.0_f32,
+                        ),
+                        (
+                            "narrow-cpu-disk-collapsed",
+                            false,
+                            crate::ui_components::nara::HostResourcesSnapshot {
+                                host_name: Some(
+                                    "very-long-development-workstation-hostname-01".to_string(),
+                                ),
+                                cpu_busy_ratio: Some(0.94),
+                                overloaded: true,
+                                pressure_kind: Some(
+                                    crate::ui_components::nara::HostPressureKind::Cpu,
+                                ),
+                                memory_total_bytes: None,
+                                memory_used_bytes: None,
+                                disk_free_bytes: Some(4_200_000_000),
+                                disk_low: true,
+                                waiting_tasks_count: Some(2),
+                            },
+                            true,
+                            false,
+                            116.0_f32,
+                        ),
+                        (
+                            "narrow-cpu-disk-expanded",
+                            true,
+                            crate::ui_components::nara::HostResourcesSnapshot {
+                                host_name: Some(
+                                    "very-long-development-workstation-hostname-01".to_string(),
+                                ),
+                                cpu_busy_ratio: Some(0.94),
+                                overloaded: true,
+                                pressure_kind: Some(
+                                    crate::ui_components::nara::HostPressureKind::Cpu,
+                                ),
+                                memory_total_bytes: None,
+                                memory_used_bytes: None,
+                                disk_free_bytes: Some(4_200_000_000),
+                                disk_low: true,
+                                waiting_tasks_count: Some(2),
+                            },
+                            true,
+                            true,
+                            148.0_f32,
+                        ),
+                        (
+                            "narrow-memory-empty-metrics",
+                            false,
+                            crate::ui_components::nara::HostResourcesSnapshot {
+                                host_name: Some("작업실".to_string()),
+                                cpu_busy_ratio: None,
+                                overloaded: false,
+                                pressure_kind: Some(
+                                    crate::ui_components::nara::HostPressureKind::Memory,
+                                ),
+                                memory_total_bytes: Some(32 * 1024_u64.pow(3)),
+                                memory_used_bytes: None,
+                                disk_free_bytes: None,
+                                disk_low: false,
+                                waiting_tasks_count: None,
+                            },
+                            true,
+                            false,
+                            64.0_f32,
+                        ),
+                    ];
+                    for (name, menu_open, snap, expect_action, expect_expanded, max_h) in
+                        narrow_cases
+                    {
+                        let notice = app
+                            .update(cx, |app, cx| {
+                                let dev = app.host_alert_device_id();
+                                let now_ms = chrono::Utc::now().timestamp_millis();
+                                app.surface_state
+                                    .set_host_resources(&dev, Some(snap), now_ms);
+                                app.surface_state.host_alert_menu_open = menu_open;
+                                cx.notify();
+                                app.surface_state
+                                    .visible_host_resource_notice(&dev, now_ms)
+                                    .expect("narrow notice")
+                            })
+                            .expect("inject narrow host resources");
+                        if name == "narrow-memory-empty-metrics" {
+                            assert!(notice.metrics.is_empty());
+                        }
+                        thread_probe.lock().expect("thread_probe").clear();
+                        let app_for_host = app.clone();
+                        let nwin = cx
+                            .open_window(
+                                WindowOptions {
+                                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                        point(px(-20000.0), px(-20000.0)),
+                                        size(px(500.0), px(360.0)),
+                                    ))),
+                                    titlebar: None,
+                                    show: false,
+                                    focus: false,
+                                    ..Default::default()
+                                },
+                                move |_, cx| {
+                                    cx.new(|_| DeskAppHostBannerHost {
+                                        app: app_for_host,
+                                        center_width: 500.0,
+                                    })
+                                },
+                            )
+                            .expect("open narrow real DeskApp host notice window");
+                        let nwin_handle: AnyWindowHandle = nwin.into();
+                        for _ in 0..2 {
+                            cx.update_window(nwin_handle, |_, w, cx| {
+                                let _ = w.draw(cx);
+                            })
+                            .expect("draw narrow real DeskApp host notice");
+                        }
+                        {
+                            let map = thread_probe.lock().expect("thread_probe");
+                            let bb = *map.get("host-notice-banner").expect("narrow banner");
+                            let ab = map.get("host-notice-action").copied();
+                            let eb = map.get("host-notice-expanded").copied();
+                            println!(
+                                "[host_notice:{name}] center_w=500 banner=({:.1}..{:.1} w={:.1} h={:.1}) action={:?} expanded={:?}",
+                                f32::from(bb.origin.x),
+                                f32::from(bb.origin.x + bb.size.width),
+                                f32::from(bb.size.width),
+                                f32::from(bb.size.height),
+                                ab.map(|b| (
+                                    f32::from(b.origin.x),
+                                    f32::from(b.origin.x + b.size.width),
+                                    f32::from(b.size.height),
+                                )),
+                                eb.map(|b| (
+                                    f32::from(b.origin.y),
+                                    f32::from(b.origin.y + b.size.height),
+                                    f32::from(b.size.height),
+                                )),
+                            );
+                            assert!(
+                                f32::from(bb.origin.x + bb.size.width) <= 500.0 + 1.0,
+                                "{name}: banner overflowed 500px: {bb:?}"
+                            );
+                            assert!(
+                                f32::from(bb.size.height) <= max_h,
+                                "{name}: banner wrapped too tall (>{max_h:.1}px): {bb:?}"
+                            );
+                            assert_eq!(ab.is_some(), expect_action, "{name}: action mismatch");
+                            if let Some(ab) = ab {
+                                assert!(
+                                    f32::from(ab.origin.x + ab.size.width)
+                                        <= f32::from(bb.origin.x + bb.size.width) + 1.0
+                                        && f32::from(ab.origin.y + ab.size.height)
+                                            <= f32::from(bb.origin.y + bb.size.height) + 1.0,
+                                    "{name}: action clipped outside banner (banner={bb:?}, action={ab:?})"
+                                );
+                            }
+                            assert_eq!(eb.is_some(), expect_expanded, "{name}: expanded mismatch");
+                            if let Some(eb) = eb {
+                                assert!(
+                                    f32::from(eb.origin.y + eb.size.height)
+                                        <= f32::from(bb.origin.y + bb.size.height) + 1.0,
+                                    "{name}: expanded clipped outside banner (banner={bb:?}, expanded={eb:?})"
+                                );
+                            }
+                        }
+                        cx.update_window(nwin_handle, |_, w, _| {
+                            w.remove_window();
+                        })
+                        .expect("close narrow real DeskApp host notice window");
+                    }
+                }
                 app.update(cx, |app, cx| {
+                    let dev = app.host_alert_device_id();
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    app.surface_state
+                        .set_host_resources(&dev, orig_host_resources, now_ms);
+                    app.surface_state.host_alert_menu_open = orig_host_menu_open;
                     app.thread_pane.update(cx, |pane, _| {
                         pane.pending_approvals.clear();
                         pane.layout_probe = None;
                     });
                     cx.notify();
                 })
-                .expect("detach pinned thread fade probe");
+                .expect("restore host resources and detach probe");
 
                 let seq_before_unpin = ws_state_rx.borrow().last_seq;
                 let unpinned_session = rt_pin
@@ -1283,10 +2279,386 @@ pub fn run() {
                 })
                 .expect("draw window");
 
+                verify_settings_overlay_journey(cx, window, &app, &archived_sid).await;
+
                 drop(server_slot.lock().ok().and_then(|mut slot| slot.take()));
                 println!("PASS nara_wave3_real_server_journey");
                 std::process::exit(0);
             })
             .detach();
         });
+}
+
+async fn verify_settings_overlay_journey(
+    cx: &mut gpui::AsyncApp,
+    window: gpui::AnyWindowHandle,
+    app: &gpui::Entity<crate::DeskApp>,
+    session_id: &str,
+) {
+    let initial_mode = app
+        .read_with(cx, |app, _| app.center_mode)
+        .expect("read initial center_mode");
+    cx.update_window(window, |_, w, cx| {
+        app.update(cx, |app, cx| {
+            app.thread_pane.read(cx).focus_handle.focus(w);
+        });
+    })
+    .expect("focus thread pane");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw before opening settings");
+
+    let dispatch_key = |cx: &mut gpui::AsyncApp, spec: &str| {
+        let keystroke = gpui::Keystroke::parse(spec).expect("valid keystroke spec");
+        cx.update_window(window, |_, w, cx| {
+            w.dispatch_keystroke(keystroke, cx);
+        })
+        .expect("dispatch keystroke");
+    };
+
+    app.update(cx, |app, cx| {
+        app.open_settings_overlay(None, cx);
+        app.find_settings(cx);
+    })
+    .expect("open settings overlay and focus search");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw settings search focus");
+    let search_focused = cx
+        .update_window(window, |_, w, cx| {
+            app.read_with(cx, |app, cx| {
+                app.settings_open
+                    && app.center_mode == initial_mode
+                    && app.settings_search_input.read(cx).focus_handle.is_focused(w)
+            })
+        })
+        .expect("check settings search focus");
+    assert!(
+        search_focused,
+        "find_settings must keep focus on settings_search_input while preserving center_mode"
+    );
+
+    for (w_px, h_px, expect_single) in [
+        (1280.0_f32, 800.0_f32, false),
+        (960.0_f32, 720.0_f32, false),
+        (640.0_f32, 640.0_f32, true),
+    ] {
+        let target = gpui::size(gpui::px(w_px), gpui::px(h_px));
+        cx.update_window(window, |_, w, _| {
+            w.resize(target);
+        })
+        .expect("resize settings overlay viewport");
+        let resize_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let current = cx
+                .update_window(window, |_, w, _| w.viewport_size())
+                .expect("read viewport size");
+            if current == target {
+                break;
+            }
+            if std::time::Instant::now() >= resize_deadline {
+                panic!("timed out waiting for viewport resize to {target:?}, got {current:?}");
+            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(16))
+                .await;
+        }
+        cx.update_window(window, |_, w, cx| {
+            w.draw(cx).clear();
+        })
+        .expect("draw resized settings overlay");
+        let mut seen_handles: Vec<gpui::FocusHandle> = Vec::new();
+        for spec in [
+            "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "shift-tab", "shift-tab",
+            "shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab",
+        ] {
+            dispatch_key(cx, spec);
+            let (trapped, handle, single_col) = cx
+                .update_window(window, |_, w, cx| {
+                    app.read_with(cx, |app, cx| {
+                        (
+                            app.is_focus_inside_settings(w, cx),
+                            w.focused(cx),
+                            app.settings_single_column,
+                        )
+                    })
+                })
+                .expect("inspect focus after real Tab keystroke");
+            assert_eq!(single_col, expect_single);
+            assert!(
+                trapped,
+                "real {spec} keystroke escaped settings overlay at {w_px}x{h_px}"
+            );
+            if let Some(h) = handle
+                && !seen_handles.iter().any(|existing| existing == &h)
+            {
+                seen_handles.push(h);
+            }
+        }
+        if !expect_single {
+            assert!(
+                !seen_handles.is_empty(),
+                "expected active focus handles inside settings overlay at {w_px}x{h_px}"
+            );
+        }
+    }
+
+    app.update(cx, |app, cx| {
+        app.choose_settings_page(
+            crate::SettingsPage::Native(crate::settings_pane::SettingsTab::General),
+            cx,
+        );
+    })
+    .expect("open general settings page for edit lifecycle check");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw general settings");
+    let prev_saved_custom = app
+        .read_with(cx, |app, cx| {
+            app.settings_pane
+                .read(cx)
+                .settings
+                .response_style
+                .custom_text
+                .clone()
+        })
+        .expect("read previous response style text");
+    cx.update_window(window, |_, w, cx| {
+        app.update(cx, |app, cx| {
+            app.settings_pane.update(cx, |pane, cx| {
+                pane.active_field =
+                    Some(crate::settings_pane::SettingsTextField::ResponseStyleCustom);
+                pane.response_style_custom_input = crate::composer::ComposerBuffer::default();
+                pane.response_style_custom_input
+                    .replace_and_mark_text_in_range(None, "간결한", Some(0..3));
+                pane.focus_handle.focus(w);
+                cx.notify();
+            });
+        });
+    })
+    .expect("seed Hangul IME composition in ResponseStyleCustom");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw active IME input");
+
+    dispatch_key(cx, "tab");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw after Tab out of field");
+    app.read_with(cx, |app, cx| {
+        let pane = app.settings_pane.read(cx);
+        assert!(
+            pane.active_field.is_none(),
+            "Tab must deactivate previous input field"
+        );
+        assert!(
+            pane.response_style_custom_input.marked_range().is_none(),
+            "Tab must clear active Hangul IME composition"
+        );
+        assert_eq!(
+            pane.response_style_custom_input.text(),
+            "간결한",
+            "Tab must preserve Hangul draft text"
+        );
+        assert!(
+            !pane.response_style_pending_patch() && !pane.busy,
+            "Tab must not trigger unintended save"
+        );
+        assert_eq!(
+            pane.settings.response_style.custom_text, prev_saved_custom,
+            "Tab must not mutate saved response style"
+        );
+    })
+    .expect("verify Tab edit lifecycle invariants");
+
+    for spec in ["enter", "space", "x"] {
+        dispatch_key(cx, spec);
+    }
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw after Enter/Space/char outside field");
+    app.read_with(cx, |app, cx| {
+        let pane = app.settings_pane.read(cx);
+        assert!(pane.active_field.is_none());
+        assert_eq!(
+            pane.response_style_custom_input.text(),
+            "간결한",
+            "Enter/Space/char outside previous input must not mutate draft"
+        );
+        assert!(
+            !pane.response_style_pending_patch() && !pane.busy,
+            "Enter outside previous input must not trigger unintended save"
+        );
+        assert_eq!(
+            pane.settings.response_style.custom_text, prev_saved_custom,
+            "Enter outside previous input must not submit saved value"
+        );
+    })
+    .expect("verify Enter/Space/char isolation");
+
+    dispatch_key(cx, "shift-tab");
+    dispatch_key(cx, "secondary-f");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw after Cmd+F following Shift+Tab");
+    let cmd_f_focused = cx
+        .update_window(window, |_, w, cx| {
+            app.read_with(cx, |app, cx| {
+                app.settings_open
+                    && app.settings_search_input.read(cx).focus_handle.is_focused(w)
+            })
+        })
+        .expect("check Cmd+F focuses settings search");
+    assert!(
+        cmd_f_focused,
+        "Cmd+F must focus settings_search_input after editing and Shift+Tab"
+    );
+
+    app.update(cx, |app, cx| {
+        app.choose_settings_page(crate::SettingsPage::Devices, cx);
+        app.show_mobile_pairing_modal = true;
+        app.pending_mobile_pairing_focus = true;
+        app.mobile_pairing_view.update(cx, |view, cx| {
+            view.display_lang = crate::ui_components::nara::NaraDisplayLang::En;
+            view.request_tailscale_opt_in(cx);
+            assert!(view.pending_tailscale_opt_in);
+            view.cancel_tailscale_opt_in(cx);
+            assert!(!view.pending_tailscale_opt_in);
+            view.request_tailscale_opt_in(cx);
+        });
+        cx.notify();
+    })
+    .expect("open devices and mobile pairing opt-in");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw mobile pairing modal");
+    app.update(cx, |app, cx| {
+        app.handle_backend_msg(
+            crate::backend::BackendMsg::CloseMobilePairing,
+            &app.session_slot.clone(),
+            cx,
+        );
+    })
+    .expect("close mobile pairing");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw after closing mobile pairing");
+    let pairing_restored = cx
+        .update_window(window, |_, w, cx| {
+            app.read_with(cx, |app, cx| {
+                !app.show_mobile_pairing_modal
+                    && !app.mobile_pairing_view.read(cx).pending_tailscale_opt_in
+                    && app.settings_open
+                    && app.is_focus_inside_settings(w, cx)
+            })
+        })
+        .expect("check focus restored to settings after closing pairing modal");
+    assert!(
+        pairing_restored,
+        "closing mobile pairing must clear opt-in and restore focus to settings"
+    );
+
+    app.update(cx, |app, cx| {
+        app.show_mobile_pairing_modal = true;
+        app.pending_mobile_pairing_focus = true;
+        let opt_in_clean = !app.mobile_pairing_view.read(cx).pending_tailscale_opt_in;
+        assert!(opt_in_clean, "reopening mobile pairing must start without pending opt-in");
+        app.handle_backend_msg(
+            crate::backend::BackendMsg::CloseMobilePairing,
+            &app.session_slot.clone(),
+            cx,
+        );
+    })
+    .expect("reopen and close mobile pairing");
+
+    app.update(cx, |app, cx| {
+        app.open_usage_overlay(cx);
+        assert!(!app.settings_open);
+        assert!(app.usage_overlay.open);
+        app.close_usage_overlay(cx);
+        app.open_settings_overlay(Some(crate::SettingsPage::Native(crate::settings_pane::SettingsTab::General)), cx);
+        assert!(app.settings_open);
+        app.select_session_inner(session_id.to_string(), true, None, cx);
+        assert!(!app.settings_open, "select_session_inner must dismiss settings overlay");
+    })
+    .expect("verify usage overlay and session jump dismiss settings");
+
+    app.update(cx, |app, cx| {
+        app.open_settings_overlay(Some(crate::SettingsPage::Native(crate::settings_pane::SettingsTab::Models)), cx);
+        app.open_subscription = Some(crate::subscription_rail::Selection::All);
+    })
+    .expect("open subscription popup inside models settings");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw subscription popup atop settings");
+    let sub_popup_kept = app
+        .read_with(cx, |app, _| {
+            app.settings_open
+                && app.open_subscription == Some(crate::subscription_rail::Selection::All)
+        })
+        .expect("read subscription popup state");
+    assert!(
+        sub_popup_kept,
+        "Selection::All subscription popup must remain open atop Models settings"
+    );
+
+    let before_reopen_mode = cx
+        .update_window(window, |_, w, cx| {
+            app.update(cx, |app, cx| {
+                app.close_settings_overlay(Some(w), cx);
+                app.thread_pane.read(cx).focus_handle.focus(w);
+                app.center_mode
+            })
+        })
+        .expect("close settings and focus thread pane");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw before reopen");
+    app.update(cx, |app, cx| {
+        app.open_settings_overlay(
+            Some(crate::SettingsPage::Native(
+                crate::settings_pane::SettingsTab::General,
+            )),
+            cx,
+        );
+    })
+    .expect("reopen settings for close focus restore");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw settings before close");
+    dispatch_key(cx, "escape");
+    dispatch_key(cx, "escape");
+    cx.update_window(window, |_, w, cx| {
+        w.draw(cx).clear();
+    })
+    .expect("draw after real Escape");
+    let restored_to_thread = cx
+        .update_window(window, |_, w, cx| {
+            app.read_with(cx, |app, cx| {
+                !app.settings_open
+                    && app.center_mode == before_reopen_mode
+                    && app.thread_pane.read(cx).focus_handle.is_focused(w)
+            })
+        })
+        .expect("check focus restored to thread pane");
+    assert!(
+        restored_to_thread,
+        "Escape must close settings overlay and restore focus and center_mode"
+    );
+
+    println!(
+        "SETTINGS_OVERLAY_REAL_EVENTS_PROOF ok=true real_keystrokes=true ime_draft_preserved=true no_stale_save=true enter_space_isolated=true full_tab_shift_tab_wrap=true cmd_f=true esc_close=true qr_opt_in_reopen=true nav_dismiss=true focus_restore=true"
+    );
 }

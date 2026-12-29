@@ -494,6 +494,7 @@ fun BotThreadScreen(
     onCreateRoutine: (RoutineWriteSpec, () -> Unit) -> Unit = { _, _ -> },
     onUpdateRoutine: (String, RoutineWriteSpec, () -> Unit) -> Unit = { _, _, _ -> },
     onDeleteRoutine: (String) -> Unit = {},
+    onDeleteRoutineWithDone: ((String, () -> Unit) -> Unit)? = null,
     onRunRoutineNow: (String) -> Unit = {},
     onResolveWorkflowHandoff: (String, String, Boolean) -> Unit = { _, _, _ -> },
     qaRequests: ImmutableList<QaRequest> = persistentListOf(),
@@ -748,7 +749,11 @@ fun BotThreadScreen(
             onCreateRoutine = onCreateRoutine,
             onUpdateRoutine = onUpdateRoutine,
             onDeleteRoutine = onDeleteRoutine,
+            onDeleteRoutineWithDone = onDeleteRoutineWithDone,
             onRunRoutineNow = onRunRoutineNow,
+            routineErrorRoutineId = live.routineErrorRoutineId,
+            routineErrorMessage = live.routineErrorMessage,
+            routineErrorSeq = live.routineErrorSeq,
             workflows = live.workflows,
             busyWorkflowRunIds = live.busyWorkflowRunIds,
             onResolveWorkflowHandoff = onResolveWorkflowHandoff,
@@ -929,7 +934,11 @@ private fun BotThreadMessageList(
     onCreateRoutine: (RoutineWriteSpec, () -> Unit) -> Unit = { _, _ -> },
     onUpdateRoutine: (String, RoutineWriteSpec, () -> Unit) -> Unit = { _, _, _ -> },
     onDeleteRoutine: (String) -> Unit = {},
+    onDeleteRoutineWithDone: ((String, () -> Unit) -> Unit)? = null,
     onRunRoutineNow: (String) -> Unit = {},
+    routineErrorRoutineId: String? = null,
+    routineErrorMessage: String? = null,
+    routineErrorSeq: Int = 0,
     workflows: ImmutableList<WorkflowRunSummary>,
     busyWorkflowRunIds: ImmutableSet<String>,
     onResolveWorkflowHandoff: (String, String, Boolean) -> Unit,
@@ -953,9 +962,45 @@ private fun BotThreadMessageList(
 ) {
     val tokens = AgentFlowTokens.colors
     var showCreateRoutineSheet by remember { mutableStateOf(false) }
-    var editingRoutine by remember { mutableStateOf<BotRoutineSummary?>(null) }
-    var deletingRoutine by remember { mutableStateOf<BotRoutineSummary?>(null) }
-    var pendingRunRoutine by remember { mutableStateOf<BotRoutineSummary?>(null) }
+    var createRoutineSessionSeq by remember { mutableStateOf(0) }
+    var selectedRoutineKey by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var editingRoutineSnapshot by remember { mutableStateOf<BotRoutineSummary?>(null) }
+    var editRoutineSessionSeq by remember { mutableStateOf(0) }
+    var routineEditorErrorBaseline by remember { mutableStateOf(0) }
+    var pendingPauseRoutineKey by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var deletingRoutineKey by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingRunRoutineKey by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val selectedRoutine = selectedRoutineKey?.let { (botId, routineId) ->
+        routines.firstOrNull { it.botId == botId && it.routineId == routineId }
+    }
+    val pendingPauseRoutine = pendingPauseRoutineKey?.let { (botId, routineId) ->
+        routines.firstOrNull { it.botId == botId && it.routineId == routineId }
+    }
+    val deletingRoutine = deletingRoutineKey?.let { (botId, routineId) ->
+        routines.firstOrNull { it.botId == botId && it.routineId == routineId }
+    }
+    val pendingRunRoutine = pendingRunRoutineKey?.let { (botId, routineId) ->
+        routines.firstOrNull { it.botId == botId && it.routineId == routineId }
+    }
+    val deviceTimezone = remember {
+        SchedulePreview.deviceDefaultTimezone()
+    }
+    LaunchedEffect(routines, selectedRoutineKey) {
+        if (selectedRoutineKey != null && selectedRoutine == null) {
+            selectedRoutineKey = null
+        }
+    }
+    LaunchedEffect(estopActive, hostMode, scope) {
+        if (pendingPauseRoutine != null && !BotControlPolicy.canToggleRoutine(scope, estopActive, hostMode, pendingPauseRoutine.paused)) {
+            pendingPauseRoutineKey = null
+        }
+        if (pendingRunRoutine != null && !BotControlPolicy.canRunRoutineNow(scope, estopActive, hostMode)) {
+            pendingRunRoutineKey = null
+        }
+        if (deletingRoutine != null && !BotControlPolicy.canManageRoutines(scope, estopActive, hostMode)) {
+            deletingRoutineKey = null
+        }
+    }
     val botChatMessages = remember(timelineRows) {
         timelineRows.filterIsInstance<BotThreadTimelineRow.Chat>().map { it.message }
     }
@@ -1237,7 +1282,6 @@ private fun BotThreadMessageList(
             }
         }
         val canManageRoutines = BotControlPolicy.canManageRoutines(scope, estopActive, hostMode)
-        val canRunRoutineNow = BotControlPolicy.canRunRoutineNow(scope, estopActive, hostMode)
         val showRoutineControls = MobileScope.isMobileOwner(scope)
         if (routines.isNotEmpty() || showRoutineControls) {
             item(key = "routines-section", contentType = "section") {
@@ -1250,7 +1294,11 @@ private fun BotThreadMessageList(
                     if (canManageRoutines) {
                         TextAction(
                             label = "+ 스케줄 추가",
-                            onClick = { showCreateRoutineSheet = true },
+                            onClick = {
+                                routineEditorErrorBaseline = routineErrorSeq
+                                createRoutineSessionSeq += 1
+                                showCreateRoutineSheet = true
+                            },
                             modifier = Modifier.testTag("bot-add-routine-button"),
                         )
                     }
@@ -1282,20 +1330,12 @@ private fun BotThreadMessageList(
                 ScheduleRoutineCard(
                     routine = routine,
                     nowMs = nowMs,
-                    showControls = showRoutineControls,
-                    canToggle = BotControlPolicy.canToggleRoutine(
-                        scope = scope,
-                        estopActive = estopActive,
-                        hostMode = hostMode,
-                        currentlyPaused = routine.paused,
-                    ),
-                    canManage = canManageRoutines,
-                    canRunNow = canRunRoutineNow,
+                    showControls = false,
+                    canToggle = false,
+                    canManage = false,
+                    canRunNow = false,
                     isBusy = routine.routineId in busyRoutineIds,
-                    onToggle = { onToggleRoutinePaused(routine.routineId, !routine.paused) },
-                    onRunNow = { pendingRunRoutine = routine },
-                    onEdit = { editingRoutine = routine },
-                    onDelete = { deletingRoutine = routine },
+                    onOpenBot = { selectedRoutineKey = routine.botId to routine.routineId },
                 )
             }
         }
@@ -1413,47 +1453,135 @@ private fun BotThreadMessageList(
             }
         }
     }
+    val manageBlockedReason = scheduleManageBlockedReason(scope, estopActive, hostMode)
+    val canManageBotRoutines = BotControlPolicy.canManageRoutines(scope, estopActive, hostMode)
+    val canRunBotRoutineNow = BotControlPolicy.canRunRoutineNow(scope, estopActive, hostMode)
+    selectedRoutine?.takeIf {
+        editingRoutineSnapshot == null &&
+            pendingRunRoutine == null &&
+            pendingPauseRoutine == null &&
+            deletingRoutine == null
+    }?.let { routine ->
+        val canToggle = BotControlPolicy.canToggleRoutine(
+            scope = scope,
+            estopActive = estopActive,
+            hostMode = hostMode,
+            currentlyPaused = routine.paused,
+        )
+        RoutineDetailSheet(
+            routine = routine,
+            defaultTimezone = deviceTimezone,
+            nowMs = nowMs,
+            canToggle = canToggle,
+            canManage = canManageBotRoutines,
+            canRunNow = canRunBotRoutineNow,
+            isBusy = routine.routineId in busyRoutineIds,
+            blockedReason = routineToggleBlockedReason(
+                scope = scope,
+                estopActive = estopActive,
+                hostMode = hostMode,
+                currentlyPaused = routine.paused,
+            ),
+            errorMessage = routineErrorMessage?.takeIf { routineErrorRoutineId == routine.routineId },
+            onOpenBot = { selectedRoutineKey = null },
+            onToggle = {
+                if (routine.paused) {
+                    onToggleRoutinePaused(routine.routineId, false)
+                } else {
+                    pendingPauseRoutineKey = routine.botId to routine.routineId
+                }
+            },
+            onEdit = {
+                routineEditorErrorBaseline = routineErrorSeq
+                editRoutineSessionSeq += 1
+                editingRoutineSnapshot = routine
+            },
+            onRunNow = { pendingRunRoutineKey = routine.botId to routine.routineId },
+            onDelete = { deletingRoutineKey = routine.botId to routine.routineId },
+            onDismiss = { selectedRoutineKey = null },
+        )
+    }
     if (showCreateRoutineSheet && bot != null) {
+        val visibleEditorError = routineErrorMessage?.takeIf { routineErrorSeq > routineEditorErrorBaseline }
         RoutineEditorSheet(
-            titleLabel = "새 스케줄 만들기",
+            titleLabel = "새 일정 만들기",
             bots = persistentListOf(bot),
             initialBotId = bot.botId,
             lockBot = true,
             initialRoutine = null,
             isSaving = isSavingRoutine,
+            defaultTimezone = deviceTimezone,
+            nowMs = nowMs,
+            canManage = canManageBotRoutines,
+            permissionMessage = manageBlockedReason,
+            errorMessage = visibleEditorError,
+            sessionKey = "bot-create-$createRoutineSessionSeq-${bot.botId}",
             onDismiss = { showCreateRoutineSheet = false },
             onSubmit = { _, spec ->
-                onCreateRoutine(spec) { showCreateRoutineSheet = false }
+                onCreateRoutine(spec.copy(paused = true)) { showCreateRoutineSheet = false }
             },
         )
     }
-    editingRoutine?.let { routine ->
+    editingRoutineSnapshot?.let { routine ->
         if (bot != null) {
+            val visibleEditorError = routineErrorMessage?.takeIf { routineErrorSeq > routineEditorErrorBaseline }
             RoutineEditorSheet(
-                titleLabel = "스케줄 편집",
+                titleLabel = "일정 편집",
                 bots = persistentListOf(bot),
-                initialBotId = bot.botId,
+                initialBotId = routine.botId,
                 lockBot = true,
                 initialRoutine = routine,
                 isSaving = isSavingRoutine,
-                onDismiss = { editingRoutine = null },
+                defaultTimezone = deviceTimezone,
+                nowMs = nowMs,
+                canManage = canManageBotRoutines,
+                permissionMessage = manageBlockedReason,
+                errorMessage = visibleEditorError,
+                sessionKey = "bot-edit-$editRoutineSessionSeq-${routine.botId}-${routine.routineId}",
+                onDismiss = { editingRoutineSnapshot = null },
                 onSubmit = { _, spec ->
-                    onUpdateRoutine(routine.routineId, spec) { editingRoutine = null }
+                    onUpdateRoutine(routine.routineId, spec.copy(includePaused = false)) {
+                        editingRoutineSnapshot = null
+                    }
                 },
             )
         }
     }
+    pendingPauseRoutine?.let { target ->
+        val spec = NaraAlertSpec(
+            title = "이 일정 일시정지",
+            body = "'${target.title}' 일정에만 적용합니다. 이미 시작한 실행과 다른 봇·일정의 상태는 바뀌지 않습니다.",
+            confirmLabel = "일시정지",
+            cancelLabel = "취소",
+            onConfirm = {
+                onToggleRoutinePaused(target.routineId, true)
+                pendingPauseRoutineKey = null
+            },
+            onDismiss = { pendingPauseRoutineKey = null },
+        )
+        NaraAlert(spec = spec, onConfirm = spec.onConfirm, onDismiss = spec.onDismiss)
+    }
     deletingRoutine?.let { target ->
         val spec = NaraAlertSpec(
             title = "스케줄을 삭제할까요?",
-            body = "'${target.title}' 스케줄을 삭제합니다.",
+            body = "'${target.title}' 스케줄을 삭제합니다. 다른 봇과 일정에는 영향을 주지 않습니다.",
             confirmLabel = "삭제",
             cancelLabel = "취소",
             onConfirm = {
-                onDeleteRoutine(target.routineId)
-                deletingRoutine = null
+                val closeDetail = {
+                    if (selectedRoutineKey == (target.botId to target.routineId)) {
+                        selectedRoutineKey = null
+                    }
+                }
+                deletingRoutineKey = null
+                if (onDeleteRoutineWithDone != null) {
+                    onDeleteRoutineWithDone(target.routineId, closeDetail)
+                } else {
+                    onDeleteRoutine(target.routineId)
+                    closeDetail()
+                }
             },
-            onDismiss = { deletingRoutine = null },
+            onDismiss = { deletingRoutineKey = null },
         )
         NaraAlert(spec = spec, onConfirm = spec.onConfirm, onDismiss = spec.onDismiss)
     }
@@ -1462,9 +1590,9 @@ private fun BotThreadMessageList(
             routine = target,
             onConfirm = {
                 onRunRoutineNow(target.routineId)
-                pendingRunRoutine = null
+                pendingRunRoutineKey = null
             },
-            onDismiss = { pendingRunRoutine = null },
+            onDismiss = { pendingRunRoutineKey = null },
         )
     }
 }

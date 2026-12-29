@@ -2512,6 +2512,25 @@ impl SettingsPane {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn response_style_pending_patch(&self) -> bool {
+        self.response_style_ui.pending_patch
+    }
+
+    pub(crate) fn is_editing_focused(&self, window: &Window) -> bool {
+        self.active_field.is_some() && self.focus_handle.is_focused(window)
+    }
+
+    pub(crate) fn end_field_editing(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.active_field.is_none() {
+            return false;
+        }
+        self.clear_active_ime();
+        self.active_field = None;
+        cx.notify();
+        true
+    }
+
     fn clear_active_ime(&mut self) {
         if let Some(buf) = self.active_composer_mut() {
             buf.unmark_text();
@@ -2552,11 +2571,19 @@ impl SettingsPane {
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" && self.app_update.guide_open {
             self.app_update.close_install_guide();
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+        if !self.focus_handle.is_focused(window) {
+            self.end_field_editing(cx);
+            return;
+        }
+        if event.keystroke.key == "tab" {
+            self.end_field_editing(cx);
             return;
         }
         let Some(field) = self.active_field else {
@@ -2571,7 +2598,7 @@ impl SettingsPane {
         };
 
         if primary && key.eq_ignore_ascii_case("v") {
-            self.on_paste(&SettingsPanePaste, _window, cx);
+            self.on_paste(&SettingsPanePaste, window, cx);
             cx.stop_propagation();
             return;
         }
@@ -2682,8 +2709,7 @@ impl SettingsPane {
                 cx.stop_propagation();
             }
             "escape" => {
-                self.active_field = None;
-                cx.notify();
+                self.end_field_editing(cx);
                 cx.stop_propagation();
             }
             _ => {

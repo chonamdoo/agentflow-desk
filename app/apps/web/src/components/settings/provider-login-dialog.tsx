@@ -244,6 +244,7 @@ export function ProviderLoginDialog({
   onClose,
   onProbe,
   onVerified,
+  onRename,
   formatError,
 }: {
   readonly accountId: string | null;
@@ -262,6 +263,7 @@ export function ProviderLoginDialog({
   readonly onClose: () => void;
   readonly onProbe: (id: string) => void;
   readonly onVerified: () => void;
+  readonly onRename?: (accountId: string) => void;
   readonly formatError: (error: unknown, fallback: string) => string;
 }) {
   const client = useClient();
@@ -705,6 +707,24 @@ export function ProviderLoginDialog({
         return cancellableAttempt
           ? [cancelButton, recheckButton(true)]
           : [closeButton, startButton("providers.login.retry", false), recheckButton(true)];
+      case "connected":
+        return !viewOnly && onRename && accountId
+          ? [
+              closeButton,
+              <Button
+                key="rename"
+                type="button"
+                data-testid="login-session-rename-btn"
+                onClick={() => {
+                  const id = accountId;
+                  close();
+                  onRename(id);
+                }}
+              >
+                {t("providers.login.rename")}
+              </Button>,
+            ]
+          : [closeButton];
       case "expired":
         return [closeButton, startButton("providers.login.retry")];
       default:

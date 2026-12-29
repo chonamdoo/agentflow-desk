@@ -496,6 +496,7 @@ public struct RootView: View {
                     router.botsPath.append(.roomDetail(roomId: room.id, roomName: room.name))
                 },
                 onOpenSchedules: {
+                    router.pendingScheduleRoutineId = nil
                     router.botsPath.append(.schedules)
                 },
                 onOpenCatalog: {
@@ -1027,7 +1028,10 @@ public struct RootView: View {
                         router.push(.newProjectSession(projectId: project.id, projectName: project.name))
                     },
                     onOpenBots: openBots,
-                    onOpenSchedules: { router.push(.schedules) },
+                    onOpenSchedules: {
+                        router.pendingScheduleRoutineId = nil
+                        router.push(.schedules)
+                    },
                     onOpenUsage: { router.isUsagePresented = true },
                     onOpenAppUpdates: { router.push(.appUpdates) },
                     onPair: { router.isPairingPresented = true },
@@ -1090,7 +1094,10 @@ public struct RootView: View {
                         router.push(.newProjectSession(projectId: project.id, projectName: project.name))
                     },
                     onOpenBots: openBots,
-                    onOpenSchedules: { router.push(.schedules) },
+                    onOpenSchedules: {
+                        router.pendingScheduleRoutineId = nil
+                        router.push(.schedules)
+                    },
                     onOpenUsage: { router.isUsagePresented = true },
                     onOpenAppUpdates: { router.push(.appUpdates) },
                     onPair: { router.isPairingPresented = true },
@@ -1142,7 +1149,10 @@ public struct RootView: View {
                             router.push(.newProjectSession(projectId: project.id, projectName: project.name))
                         },
                         onOpenBots: openBots,
-                        onOpenSchedules: { router.push(.schedules) },
+                        onOpenSchedules: {
+                        router.pendingScheduleRoutineId = nil
+                        router.push(.schedules)
+                    },
                         onOpenUsage: { router.isUsagePresented = true },
                         onOpenAppUpdates: { router.push(.appUpdates) },
                         onPair: { router.isPairingPresented = true },
@@ -1328,6 +1338,7 @@ public struct RootView: View {
         case .approvals:
             router.selectedTab = .confirmations
         case .schedules:
+            router.pendingScheduleRoutineId = nil
             router.push(.schedules)
         case .usage:
             router.isUsagePresented = true
@@ -1832,6 +1843,11 @@ public struct RootView: View {
                     stores.bots.send(.toggleRoutine(botId: botId, routineId: routineId, paused: paused))
                 },
                 onOpenSchedules: {
+                    router.pendingScheduleRoutineId = nil
+                    router.push(.schedules)
+                },
+                onOpenScheduleDetail: { routineId in
+                    router.pendingScheduleRoutineId = routineId
                     router.push(.schedules)
                 },
                 onCompleteHandoff: { wfRunId, handoffId, decision, reason in
@@ -1925,6 +1941,8 @@ public struct RootView: View {
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
+                initialRoutineId: router.pendingScheduleRoutineId,
+                onConsumeInitialRoutineId: { router.pendingScheduleRoutineId = nil },
                 onOpenBot: { bot in
                     stores.bots.send(.selectBot(bot.id))
                     router.push(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
