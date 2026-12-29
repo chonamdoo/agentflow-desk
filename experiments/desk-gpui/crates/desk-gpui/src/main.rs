@@ -3356,6 +3356,8 @@ pub struct DeskApp {
     connections_hub_tab: connections_hub::ConnectionsHubTab,
     connections_hub_tab_focus: [FocusHandle; 3],
     external_bots_hub: connections_hub::ExternalBotsHubState,
+    external_bot_inputs: Entity<connections_hub::ExternalBotFormInputs>,
+    _external_bot_inputs_sub: gpui::Subscription,
     settings_single_column: bool,
     settings_detail_open: bool,
     review_outcomes: review_outcomes::ReviewOutcomes,
@@ -6814,6 +6816,17 @@ impl DeskApp {
             )
         });
 
+        let external_bot_inputs = cx.new(connections_hub::ExternalBotFormInputs::new);
+        let _external_bot_inputs_sub = cx.subscribe(
+            &external_bot_inputs,
+            |this, _, event: &connections_hub::ExternalBotFormEvent, cx| {
+                let connections_hub::ExternalBotFormEvent::FieldChanged { field, value } = event;
+                this.external_bots_hub
+                    .update_pair_field(*field, value.clone());
+                cx.notify();
+            },
+        );
+
         let center_mode = CenterMode::Home;
 
         let bench_enabled = bench.lock().expect("bench").has_output_path();
@@ -7082,6 +7095,8 @@ impl DeskApp {
             connections_hub_tab: connections_hub::ConnectionsHubTab::Mcp,
             connections_hub_tab_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             external_bots_hub: connections_hub::ExternalBotsHubState::default(),
+            external_bot_inputs,
+            _external_bot_inputs_sub,
             settings_single_column: false,
             settings_detail_open: false,
             review_outcomes: Default::default(),
@@ -10511,9 +10526,31 @@ impl DeskApp {
         self.reset_external_bots_on_disconnect(cx);
     }
 
+    fn sync_external_bot_input_gate(&self, cx: &mut Context<Self>) {
+        let mode = self.external_bots_hub.action_mode;
+        let enabled =
+            !self.external_bots_hub.is_busy() && self.external_bots_hub.pairing_supported();
+        self.external_bot_inputs.update(cx, |inputs, cx| {
+            inputs.set_interaction_gate(mode, enabled);
+            cx.notify();
+        });
+    }
+
+    fn sync_external_bot_inputs(&self, cx: &mut Context<Self>) {
+        let draft = self.external_bots_hub.pair_form.clone();
+        let mode = self.external_bots_hub.action_mode;
+        let enabled =
+            !self.external_bots_hub.is_busy() && self.external_bots_hub.pairing_supported();
+        self.external_bot_inputs.update(cx, |inputs, cx| {
+            inputs.set_interaction_gate(mode, enabled);
+            inputs.sync_from_draft(&draft, cx);
+        });
+    }
+
     fn reset_external_bots_on_disconnect(&mut self, cx: &mut Context<Self>) {
         self.hydration.connections_hydrated = false;
         self.external_bots_hub.reset();
+        self.sync_external_bot_inputs(cx);
         self.connections_pane.update(cx, |pane, cx| {
             pane.set_connections_capabilities(None, cx);
         });
@@ -14407,6 +14444,24 @@ impl DeskApp {
                     .external_bots_hub
                     .apply_issued_code_with_seq(seq, result)
                 {
+                    self.sync_external_bot_input_gate(cx);
+                    cx.notify();
+                }
+            }
+            BackendMsg::ExternalBotPaired {
+                seq,
+                bot_id: _,
+                result,
+            } => {
+                let (applied, should_refresh) = self
+                    .external_bots_hub
+                    .apply_paired_bot_with_seq(seq, result);
+                if applied {
+                    self.sync_external_bot_inputs(cx);
+                    if should_refresh {
+                        let bots_seq = self.external_bots_hub.next_external_bots_req_seq();
+                        self.backend.refresh_external_paired_bots(bots_seq);
+                    }
                     cx.notify();
                 }
             }
@@ -14420,6 +14475,7 @@ impl DeskApp {
                     .external_bots_hub
                     .apply_revoked_bot_with_seq(seq, &bot_id, result)
                 {
+                    self.sync_external_bot_input_gate(cx);
                     if should_refresh {
                         let bots_seq = self.external_bots_hub.next_external_bots_req_seq();
                         self.backend.refresh_external_paired_bots(bots_seq);
@@ -28958,6 +29014,7 @@ impl DeskApp {
         palette: &'static ThemePalette,
         viewport_width: f32,
         viewport_height: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         if !self.settings_open {
@@ -29053,7 +29110,7 @@ impl DeskApp {
                 )
                 .child(self.settings_close_button(palette, cx));
 
-            let body = self.render_settings_body(palette, layout.width_px, cx);
+            let body = self.render_settings_body(palette, layout.width_px, window, cx);
             let mut detail_col = div()
                 .id("settings-detail-pane")
                 .flex_1()
@@ -29114,6 +29171,7 @@ impl DeskApp {
         &self,
         palette: &'static ThemePalette,
         wide_content: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let active_tab = self.connections_hub_tab;
@@ -29145,168 +29203,281 @@ impl DeskApp {
             theme::workspace_content::settings(wide_content),
             div().flex().flex_col().child(tab_header),
         );
-        let content =
-            match active_tab {
-                connections_hub::ConnectionsHubTab::Mcp => {
-                    render_fill_column().child(render_block_scroll_viewport(
-                        "settings-body-scroll",
-                        &self.settings_scroll,
-                        ui_components::render_workspace_content(
-                            theme::workspace_content::settings(wide_content),
-                            div()
-                                .flex()
-                                .flex_col()
-                                .child(self.mcp_marketplace_pane.clone()),
-                        ),
-                    ))
-                }
-                connections_hub::ConnectionsHubTab::Channels => {
-                    render_fill_clip().child(self.connections_pane.clone())
-                }
-                connections_hub::ConnectionsHubTab::ExternalBots => {
-                    let gate_blocked = !self.surface_state.can_start_work()
-                        || self.bots_estop
-                        || self.latest_gate.blocked;
-                    let available_rooms: Vec<(String, String)> = self
-                        .task_pane
-                        .read(cx)
-                        .rooms
-                        .iter()
-                        .map(|r| (r.room_id.clone(), r.name.clone()))
-                        .collect();
-                    let now_ms = now_epoch_ms();
-                    let weak_refresh = cx.weak_entity();
-                    let weak_toggle_room = cx.weak_entity();
-                    let weak_issue = cx.weak_entity();
-                    let weak_copy = cx.weak_entity();
-                    let weak_dismiss = cx.weak_entity();
-                    let weak_request_revoke = cx.weak_entity();
-                    let weak_confirm_revoke = cx.weak_entity();
-                    let weak_cancel_revoke = cx.weak_entity();
-                    let callbacks = connections_hub::ExternalBotsTabCallbacks {
-                        on_refresh: std::rc::Rc::new(move |_, cx| {
-                            let _ = weak_refresh.update(cx, |this, cx| {
-                                this.ensure_external_bots_hydrated(true, cx);
+        let content = match active_tab {
+            connections_hub::ConnectionsHubTab::Mcp => {
+                render_fill_column().child(render_block_scroll_viewport(
+                    "settings-body-scroll",
+                    &self.settings_scroll,
+                    ui_components::render_workspace_content(
+                        theme::workspace_content::settings(wide_content),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(self.mcp_marketplace_pane.clone()),
+                    ),
+                ))
+            }
+            connections_hub::ConnectionsHubTab::Channels => {
+                render_fill_clip().child(self.connections_pane.clone())
+            }
+            connections_hub::ConnectionsHubTab::ExternalBots => {
+                let gate_blocked = !self.surface_state.can_start_work()
+                    || self.bots_estop
+                    || self.latest_gate.blocked;
+                let available_rooms: Vec<(String, String)> = self
+                    .task_pane
+                    .read(cx)
+                    .rooms
+                    .iter()
+                    .map(|r| (r.room_id.clone(), r.name.clone()))
+                    .collect();
+                let now_ms = now_epoch_ms();
+                let weak_refresh = cx.weak_entity();
+                let weak_mode = cx.weak_entity();
+                let weak_toggle_room = cx.weak_entity();
+                let weak_issue = cx.weak_entity();
+                let weak_use_code = cx.weak_entity();
+                let weak_copy = cx.weak_entity();
+                let weak_dismiss = cx.weak_entity();
+                let weak_provider = cx.weak_entity();
+                let weak_request_pair = cx.weak_entity();
+                let weak_confirm_pair = cx.weak_entity();
+                let weak_cancel_pair = cx.weak_entity();
+                let weak_reset_pair = cx.weak_entity();
+                let weak_reconnect = cx.weak_entity();
+                let weak_request_revoke = cx.weak_entity();
+                let weak_confirm_revoke = cx.weak_entity();
+                let weak_cancel_revoke = cx.weak_entity();
+                let callbacks = connections_hub::ExternalBotsTabCallbacks {
+                    on_refresh: std::rc::Rc::new(move |_, cx| {
+                        let _ = weak_refresh.update(cx, |this, cx| {
+                            this.ensure_external_bots_hydrated(true, cx);
+                            cx.notify();
+                        });
+                    }),
+                    on_select_action_mode: std::rc::Rc::new(move |mode, _, cx| {
+                        let _ = weak_mode.update(cx, |this, cx| {
+                            this.external_bots_hub.set_action_mode(mode);
+                            let enabled = !this.external_bots_hub.is_busy()
+                                && this.external_bots_hub.pairing_supported();
+                            this.external_bot_inputs.update(cx, |inputs, cx| {
+                                inputs.set_interaction_gate(mode, enabled);
                                 cx.notify();
                             });
-                        }),
-                        on_toggle_room: std::rc::Rc::new(move |room_id, _, cx| {
-                            let _ = weak_toggle_room.update(cx, |this, cx| {
-                                this.external_bots_hub.toggle_selected_room(&room_id);
+                            cx.notify();
+                        });
+                    }),
+                    on_toggle_room: std::rc::Rc::new(move |room_id, _, cx| {
+                        let _ = weak_toggle_room.update(cx, |this, cx| {
+                            this.external_bots_hub.toggle_selected_room(&room_id);
+                            cx.notify();
+                        });
+                    }),
+                    on_issue_code: std::rc::Rc::new(move |_, cx| {
+                        let _ = weak_issue.update(cx, |this, cx| {
+                            let blocked = !this.surface_state.can_start_work()
+                                || this.bots_estop
+                                || this.latest_gate.blocked;
+                            let current_room_ids: Vec<String> = this
+                                .task_pane
+                                .read(cx)
+                                .rooms
+                                .iter()
+                                .map(|r| r.room_id.clone())
+                                .collect();
+                            this.external_bots_hub
+                                .sync_selected_rooms(&current_room_ids);
+                            let allowed_room_ids = this
+                                .external_bots_hub
+                                .selected_rooms_for_issue(&current_room_ids);
+                            if allowed_room_ids.is_empty()
+                                || !this.external_bots_hub.can_issue_pairing_code(blocked)
+                            {
+                                return;
+                            }
+                            let target_bot_id =
+                                match this.external_bots_hub.issue_target_bot_id_for_request() {
+                                    Ok(v) => v,
+                                    Err(err) => {
+                                        this.external_bots_hub.action_error = Some(err.to_string());
+                                        this.external_bots_hub.action_notice = None;
+                                        cx.notify();
+                                        return;
+                                    }
+                                };
+                            let seq = this.external_bots_hub.begin_pairing_code_issue();
+                            let mode = this.external_bots_hub.action_mode;
+                            this.external_bot_inputs.update(cx, |inputs, cx| {
+                                inputs.set_interaction_gate(mode, false);
                                 cx.notify();
                             });
-                        }),
-                        on_issue_code: std::rc::Rc::new(move |_, cx| {
-                            let _ = weak_issue.update(cx, |this, cx| {
-                                let blocked = !this.surface_state.can_start_work()
-                                    || this.bots_estop
-                                    || this.latest_gate.blocked;
-                                let current_room_ids: Vec<String> = this
-                                    .task_pane
-                                    .read(cx)
-                                    .rooms
-                                    .iter()
-                                    .map(|r| r.room_id.clone())
-                                    .collect();
+                            this.backend.issue_external_bot_pairing_code(
+                                seq,
+                                allowed_room_ids,
+                                target_bot_id,
+                            );
+                            cx.notify();
+                        });
+                    }),
+                    on_use_issued_code: std::rc::Rc::new(move |_, cx| {
+                        let _ = weak_use_code.update(cx, |this, cx| {
+                            if this
+                                .external_bots_hub
+                                .use_issued_code_for_registration(now_epoch_ms())
+                            {
+                                this.sync_external_bot_inputs(cx);
+                            }
+                            cx.notify();
+                        });
+                    }),
+                    on_copy_code: std::rc::Rc::new(move |mut code, _, cx| {
+                        let _ = weak_copy.update(cx, |this, cx| {
+                            let expired =
                                 this.external_bots_hub
-                                    .sync_selected_rooms(&current_room_ids);
-                                let allowed_room_ids = this
-                                    .external_bots_hub
-                                    .selected_rooms_for_issue(&current_room_ids);
-                                if allowed_room_ids.is_empty()
-                                    || !this.external_bots_hub.can_issue_pairing_code(blocked)
-                                {
-                                    return;
-                                }
-                                let seq = this.external_bots_hub.begin_pairing_code_issue();
-                                this.backend
-                                    .issue_external_bot_pairing_code(seq, allowed_room_ids);
+                                    .issued_code
+                                    .as_ref()
+                                    .is_none_or(|issued| {
+                                        connections_hub::is_issued_code_expired(
+                                            issued,
+                                            now_epoch_ms(),
+                                        )
+                                    });
+                            if expired {
+                                desk_protocol::secret_requests::wipe_string(&mut code);
                                 cx.notify();
-                            });
-                        }),
-                        on_copy_code: std::rc::Rc::new(move |code, _, cx| {
-                            let _ = weak_copy.update(cx, |this, cx| {
-                                let expired =
-                                    this.external_bots_hub.issued_code.as_ref().is_none_or(
-                                        |issued| {
-                                            connections_hub::is_issued_code_expired(
-                                                issued,
-                                                now_epoch_ms(),
-                                            )
-                                        },
-                                    );
-                                if expired {
+                                return;
+                            }
+                            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                            desk_protocol::secret_requests::wipe_string(&mut code);
+                            this.external_bots_hub.code_copied = true;
+                            this.external_bots_hub.action_notice =
+                                Some("참여 키를 클립보드에 복사했습니다.".to_string());
+                            this.external_bots_hub.action_error = None;
+                            cx.notify();
+                        });
+                    }),
+                    on_dismiss_code: std::rc::Rc::new(move |_, cx| {
+                        let _ = weak_dismiss.update(cx, |this, cx| {
+                            this.external_bots_hub.clear_issued_code();
+                            cx.notify();
+                        });
+                    }),
+                    on_select_provider: std::rc::Rc::new(move |provider_id, _, cx| {
+                        let _ = weak_provider.update(cx, |this, cx| {
+                            this.external_bots_hub.set_pair_provider(&provider_id);
+                            cx.notify();
+                        });
+                    }),
+                    on_request_pair_confirm: std::rc::Rc::new(move |_, cx| {
+                        let _ = weak_request_pair.update(cx, |this, cx| {
+                            let blocked = !this.surface_state.can_start_work()
+                                || this.bots_estop
+                                || this.latest_gate.blocked;
+                            this.external_bots_hub
+                                .request_pair_confirm(now_epoch_ms(), blocked);
+                            cx.notify();
+                        });
+                    }),
+                    on_confirm_pair: std::rc::Rc::new(move |_, cx| {
+                        let _ = weak_confirm_pair.update(cx, |this, cx| {
+                            let blocked = !this.surface_state.can_start_work()
+                                || this.bots_estop
+                                || this.latest_gate.blocked;
+                            if let Some((seq, req)) = this
+                                .external_bots_hub
+                                .begin_confirmed_pair(now_epoch_ms(), blocked)
+                            {
+                                let mode = this.external_bots_hub.action_mode;
+                                this.external_bot_inputs.update(cx, |inputs, cx| {
+                                    inputs.set_interaction_gate(mode, false);
                                     cx.notify();
-                                    return;
-                                }
-                                cx.write_to_clipboard(ClipboardItem::new_string(code));
-                                this.external_bots_hub.code_copied = true;
-                                this.external_bots_hub.action_notice =
-                                    Some("참여 키를 클립보드에 복사했습니다.".to_string());
-                                this.external_bots_hub.action_error = None;
+                                });
+                                this.backend.pair_external_bot(seq, req);
+                            }
+                            cx.notify();
+                        });
+                    }),
+                    on_cancel_pair_confirm: std::rc::Rc::new(move |_, cx| {
+                        let _ = weak_cancel_pair.update(cx, |this, cx| {
+                            this.external_bots_hub.cancel_pair_confirm();
+                            cx.notify();
+                        });
+                    }),
+                    on_reset_pair_form: std::rc::Rc::new(move |_, cx| {
+                        let _ = weak_reset_pair.update(cx, |this, cx| {
+                            this.external_bots_hub.reset_pair_form();
+                            this.sync_external_bot_inputs(cx);
+                            cx.notify();
+                        });
+                    }),
+                    on_reconnect_bot: std::rc::Rc::new(move |bot_id, _, cx| {
+                        let _ = weak_reconnect.update(cx, |this, cx| {
+                            if this.external_bots_hub.prefill_reconnect_bot(&bot_id) {
+                                this.sync_external_bot_inputs(cx);
+                            }
+                            cx.notify();
+                        });
+                    }),
+                    on_request_revoke: std::rc::Rc::new(move |bot_id, _, cx| {
+                        let _ = weak_request_revoke.update(cx, |this, cx| {
+                            let blocked = !this.surface_state.can_start_work()
+                                || this.bots_estop
+                                || this.latest_gate.blocked;
+                            if this
+                                .external_bots_hub
+                                .request_revoke_confirm(&bot_id, blocked)
+                            {
                                 cx.notify();
-                            });
-                        }),
-                        on_dismiss_code: std::rc::Rc::new(move |_, cx| {
-                            let _ = weak_dismiss.update(cx, |this, cx| {
-                                this.external_bots_hub.issued_code = None;
-                                this.external_bots_hub.code_copied = false;
+                            }
+                        });
+                    }),
+                    on_confirm_revoke: std::rc::Rc::new(move |bot_id, _, cx| {
+                        let _ = weak_confirm_revoke.update(cx, |this, cx| {
+                            let blocked = !this.surface_state.can_start_work()
+                                || this.bots_estop
+                                || this.latest_gate.blocked;
+                            if let Some(revoke_seq) = this
+                                .external_bots_hub
+                                .begin_confirmed_revoke(&bot_id, blocked)
+                            {
+                                this.sync_external_bot_input_gate(cx);
+                                this.backend.revoke_external_paired_bot(revoke_seq, bot_id);
                                 cx.notify();
-                            });
-                        }),
-                        on_request_revoke: std::rc::Rc::new(move |bot_id, _, cx| {
-                            let _ = weak_request_revoke.update(cx, |this, cx| {
-                                let blocked = !this.surface_state.can_start_work()
-                                    || this.bots_estop
-                                    || this.latest_gate.blocked;
-                                if this
-                                    .external_bots_hub
-                                    .request_revoke_confirm(&bot_id, blocked)
-                                {
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                        on_confirm_revoke: std::rc::Rc::new(move |bot_id, _, cx| {
-                            let _ = weak_confirm_revoke.update(cx, |this, cx| {
-                                let blocked = !this.surface_state.can_start_work()
-                                    || this.bots_estop
-                                    || this.latest_gate.blocked;
-                                if let Some(revoke_seq) = this
-                                    .external_bots_hub
-                                    .begin_confirmed_revoke(&bot_id, blocked)
-                                {
-                                    this.backend.revoke_external_paired_bot(revoke_seq, bot_id);
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                        on_cancel_revoke: std::rc::Rc::new(move |_, cx| {
-                            let _ = weak_cancel_revoke.update(cx, |this, cx| {
-                                this.external_bots_hub.cancel_revoke_confirm();
-                                cx.notify();
-                            });
-                        }),
-                    };
-                    render_fill_column().child(render_block_scroll_viewport(
-                        "settings-body-scroll",
-                        &self.settings_scroll,
-                        ui_components::render_workspace_content(
-                            theme::workspace_content::settings(wide_content),
-                            div().flex().flex_col().child(
-                                connections_hub::render_external_bots_tab(
-                                    &self.external_bots_hub,
-                                    &available_rooms,
+                            }
+                        });
+                    }),
+                    on_cancel_revoke: std::rc::Rc::new(move |_, cx| {
+                        let _ = weak_cancel_revoke.update(cx, |this, cx| {
+                            this.external_bots_hub.cancel_revoke_confirm();
+                            cx.notify();
+                        });
+                    }),
+                };
+                render_fill_column().child(render_block_scroll_viewport(
+                    "settings-body-scroll",
+                    &self.settings_scroll,
+                    ui_components::render_workspace_content(
+                        theme::workspace_content::settings(wide_content),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(connections_hub::render_external_bots_tab(
+                                connections_hub::ExternalBotsTabView {
+                                    state: &self.external_bots_hub,
+                                    form_inputs: &self.external_bot_inputs,
+                                    available_rooms: &available_rooms,
                                     now_ms,
                                     gate_blocked,
                                     palette,
                                     callbacks,
-                                ),
-                            ),
-                        ),
-                    ))
-                }
-            };
+                                },
+                                window,
+                                cx,
+                            )),
+                    ),
+                ))
+            }
+        };
         div()
             .flex_1()
             .min_w_0()
@@ -29323,6 +29494,7 @@ impl DeskApp {
         &self,
         palette: &'static ThemePalette,
         viewport_width: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let lang = self.display_lang;
@@ -29345,7 +29517,7 @@ impl DeskApp {
             },
         );
         if page == SettingsPage::Connections {
-            return body.child(self.render_connections_hub(palette, wide_content, cx));
+            return body.child(self.render_connections_hub(palette, wide_content, window, cx));
         }
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let estop_active = self.bots_estop;
@@ -30624,6 +30796,7 @@ impl DeskApp {
         confirm_count: usize,
         viewport_width: f32,
         viewport_height: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         self.home_mode_active_slot.store(
@@ -30672,7 +30845,7 @@ impl DeskApp {
                 self.render_project_body(palette, mode_workspace_width, viewport_height, cx)
             }
             CenterMode::Bots => render_fill_clip().child(self.bots_pane.clone()),
-            CenterMode::Connections => self.render_connections_hub(palette, true, cx),
+            CenterMode::Connections => self.render_connections_hub(palette, true, window, cx),
             CenterMode::Schedule => render_fill_clip().child(self.schedule_pane.clone()),
             CenterMode::HealthStudio => render_fill_clip().child(self.health_studio_pane.clone()),
             CenterMode::Reports => render_fill_clip().child(self.reports_pane.clone()),
@@ -32983,6 +33156,7 @@ impl Render for DeskApp {
             confirm_count,
             viewport_width,
             viewport_height,
+            window,
             cx,
         ));
         if self.show_target_switcher_menu {
@@ -33523,7 +33697,7 @@ impl Render for DeskApp {
                 ))
             });
         if let Some(overlay) =
-            self.render_settings_overlay(palette, viewport_width, viewport_height, cx)
+            self.render_settings_overlay(palette, viewport_width, viewport_height, window, cx)
         {
             root = root.child(overlay);
         }
