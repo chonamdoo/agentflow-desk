@@ -26,6 +26,7 @@ import {
   type TurnRailItem,
 } from "@/lib/transcript/turn-rail";
 import { cn } from "@/lib/utils";
+import { useSessionHtmlArtifacts } from "./session-html-artifacts";
 import { TimelineRowView } from "./timeline-row";
 import { isInternalOrchestrationTool } from "./working-card";
 
@@ -109,6 +110,7 @@ export function Transcript({
     useCapabilities(),
     "sessions.completion_checks",
   );
+  const htmlArtifactsByItem = useSessionHtmlArtifacts(sessionId, threadId);
   const rows = useMemo(
     () =>
       buildTimeline(transcript, threadId).filter(
@@ -598,6 +600,9 @@ export function Transcript({
                       closedQuestionRequestIds={closedQuestionRequestIds}
                       hiddenDecisionBlockIds={hiddenDecisionBlockIds}
                       hiddenDecisionBlocksByMessage={hiddenDecisionBlocksByMessage}
+                      htmlArtifacts={
+                        row.type === "assistant" ? htmlArtifactsByItem.get(row.item.id) : undefined
+                      }
                     />
                   </div>
                   {row.key === noticeRowKey && (

@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_desk_db::DeskDb;
 use af_desk_db::turn_results::TurnResultArtifactInput;
 use af_desk_db::write::sha256_lower_hex;
+use af_desk_db::write_sessions::RegisterArtifactParams;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::providers::drivers::TestProviderExecEnv;
@@ -363,6 +364,15 @@ case "$mode" in
     printf 'bravo content\n' > bravo.md
     emit_ok "$@"
     ;;
+  html)
+    printf '<!doctype html><html><body><h2>결과 요약</h2><p>안전 본문</p><script>alert(1)</script><iframe src="https://evil.example"></iframe><img src="https://evil.example/a.png"></body></html>' > summary.html
+    printf '# Note\nplain\n' > note.md
+    emit_ok "$@"
+    ;;
+  html_bravo)
+    printf '<h2>브라보</h2><p>비공개</p>' > bravo.html
+    emit_ok "$@"
+    ;;
   stop)
     printf 'stopped output\n' > stopped-note.md
     printf 'ready\n' > "$markers/stop-ready"
@@ -405,7 +415,12 @@ fn init_git_repo(dir: &Path) {
     run_git(dir, &["commit", "-m", "initial"]);
 }
 
-async fn http_bytes(port: u16, token: &str, method: Method, path: &str) -> (StatusCode, Vec<u8>) {
+async fn http_bytes_with_headers(
+    port: u16,
+    token: &str,
+    method: Method,
+    path: &str,
+) -> (StatusCode, http::HeaderMap, Vec<u8>) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect");
@@ -424,8 +439,14 @@ async fn http_bytes(port: u16, token: &str, method: Method, path: &str) -> (Stat
         .expect("request");
     let resp = sender.send_request(req).await.expect("send");
     let status = resp.status();
+    let headers = resp.headers().clone();
     let bytes = resp.into_body().collect().await.expect("bytes").to_bytes();
-    (status, bytes.to_vec())
+    (status, headers, bytes.to_vec())
+}
+
+async fn http_bytes(port: u16, token: &str, method: Method, path: &str) -> (StatusCode, Vec<u8>) {
+    let (status, _, bytes) = http_bytes_with_headers(port, token, method, path).await;
+    (status, bytes)
 }
 
 async fn http_json(
@@ -768,6 +789,414 @@ async fn turn_results_end_to_end() {
         stop_list[0]["itemId"]
             .as_str()
             .is_some_and(|s| !s.is_empty())
+    );
+
+    harness.shutdown().await;
+}
+
+fn assert_html_preview_security_headers(headers: &http::HeaderMap) {
+    assert_eq!(
+        headers
+            .get(http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        headers
+            .get(http::header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some(af_desk_server::artifact_security::SANDBOXED_ARTIFACT_CSP)
+    );
+    assert_eq!(
+        headers
+            .get(http::header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some(af_desk_server::artifact_security::NOSNIFF_HEADER_VALUE)
+    );
+}
+
+#[tokio::test]
+async fn turn_result_html_preview_contract_and_guards() {
+    let harness = Harness::start("html-preview").await;
+    let alpha_id = harness
+        .create_project("proj-alpha", "Alpha", &harness.repo_alpha)
+        .await;
+    let bravo_id = harness
+        .create_project("proj-bravo", "Bravo", &harness.repo_bravo)
+        .await;
+
+    harness.set_mode("html");
+    let alpha_sid = harness
+        .create_session(&alpha_id, "codex", &harness.repo_alpha, "make html")
+        .await;
+    harness.wait_settled(&alpha_sid).await;
+    let alpha_list = harness.wait_turn_artifacts(&alpha_sid, 2).await;
+    let html_art = alpha_list
+        .iter()
+        .find(|a| a["name"] == "summary.html")
+        .expect("summary.html artifact");
+    let md_art = alpha_list
+        .iter()
+        .find(|a| a["name"] == "note.md")
+        .expect("note.md artifact");
+    let html_id = html_art["id"].as_str().expect("html id");
+    let md_id = md_art["id"].as_str().expect("md id");
+    let item_id = html_art["itemId"].as_str().expect("item id");
+    let thread_id = html_art["threadId"].as_str().expect("thread id");
+    let rel_path = html_art["path"].as_str().expect("rel path");
+    assert_eq!(html_art["mediaType"], "text/html");
+    assert!(html_id.starts_with("tres-"));
+
+    let preview_uri = format!(
+        "/api/artifacts/{html_id}?view=html-preview&sessionId={alpha_sid}&itemId={item_id}"
+    );
+    let (st_ok, headers_ok, raw_ok) =
+        http_bytes_with_headers(harness.port(), TEST_TOKEN, Method::GET, &preview_uri).await;
+    assert_eq!(st_ok, StatusCode::OK);
+    assert_html_preview_security_headers(&headers_ok);
+    let body_ok: Value = serde_json::from_slice(&raw_ok).expect("preview json");
+    let mut keys: Vec<&str> = body_ok
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "artifactId",
+            "htmlPreview",
+            "itemId",
+            "rawSource",
+            "sessionId",
+            "title",
+        ]
+    );
+    assert_eq!(body_ok["artifactId"], html_id);
+    assert_eq!(body_ok["sessionId"], alpha_sid);
+    assert_eq!(body_ok["itemId"], item_id);
+    assert_eq!(body_ok["title"], "summary.html");
+    assert!(
+        body_ok["rawSource"]
+            .as_str()
+            .is_some_and(|s| s.contains("<script>alert(1)</script>"))
+    );
+    assert_eq!(body_ok["htmlPreview"]["schema"], "afdesk.html-preview/1");
+    assert_eq!(body_ok["htmlPreview"]["supported"], true);
+    assert_eq!(body_ok["htmlPreview"]["strippedCount"], 3);
+    assert_eq!(body_ok["htmlPreview"]["nodes"][0]["kind"], "heading");
+    assert_eq!(body_ok["htmlPreview"]["nodes"][0]["text"], "결과 요약");
+    assert_eq!(body_ok["htmlPreview"]["nodes"][1]["kind"], "paragraph");
+    assert_eq!(body_ok["htmlPreview"]["nodes"][1]["text"], "안전 본문");
+
+    let (st_dl, headers_dl, bytes_dl) = http_bytes_with_headers(
+        harness.port(),
+        TEST_TOKEN,
+        Method::GET,
+        &format!("/api/artifacts/{html_id}"),
+    )
+    .await;
+    assert_eq!(st_dl, StatusCode::OK);
+    assert_eq!(
+        headers_dl
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        headers_dl
+            .get(http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=31536000, immutable")
+    );
+    assert!(
+        headers_dl
+            .get(http::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("attachment;"))
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&bytes_dl),
+        body_ok["rawSource"].as_str().expect("rawSource")
+    );
+
+    harness.set_mode("html_bravo");
+    let bravo_sid = harness
+        .create_session(&bravo_id, "claude", &harness.repo_bravo, "make bravo html")
+        .await;
+    harness.wait_settled(&bravo_sid).await;
+    let bravo_list = harness.wait_turn_artifacts(&bravo_sid, 1).await;
+    let bravo_html = &bravo_list[0];
+    let bravo_id_art = bravo_html["id"].as_str().expect("bravo id");
+    let bravo_item_id = bravo_html["itemId"].as_str().expect("bravo item");
+    let bravo_preview_uri = format!(
+        "/api/artifacts/{bravo_id_art}?view=html-preview&sessionId={bravo_sid}&itemId={bravo_item_id}"
+    );
+
+    for phone_tok in [ALPHA_STD_TOKEN, ALPHA_RO_TOKEN] {
+        let (st_a, h_a, _) =
+            http_bytes_with_headers(harness.port(), phone_tok, Method::GET, &preview_uri).await;
+        assert_eq!(st_a, StatusCode::OK);
+        assert_html_preview_security_headers(&h_a);
+
+        let (st_b, h_b, raw_b) =
+            http_bytes_with_headers(harness.port(), phone_tok, Method::GET, &bravo_preview_uri)
+                .await;
+        assert_eq!(st_b, StatusCode::NOT_FOUND);
+        assert_html_preview_security_headers(&h_b);
+        let err_b: Value = serde_json::from_slice(&raw_b).expect("err json");
+        assert!(err_b.get("rawSource").is_none());
+    }
+
+    for bad_uri in [
+        format!("/api/artifacts/{html_id}?view=bogus&sessionId={alpha_sid}&itemId={item_id}"),
+        format!("/api/artifacts/{html_id}?view=html-preview&sessionId={alpha_sid}"),
+        format!("/api/artifacts/{html_id}?view=html-preview&itemId={item_id}"),
+        format!(
+            "/api/artifacts/{html_id}?view=html-preview&view=html-preview&sessionId={alpha_sid}&itemId={item_id}"
+        ),
+        format!(
+            "/api/artifacts/{html_id}?view=html-preview&sessionId={alpha_sid}&sessionId={bravo_sid}&itemId={item_id}"
+        ),
+        format!(
+            "/api/artifacts/{html_id}?view=html-preview&sessionId=%20{alpha_sid}&itemId={item_id}"
+        ),
+        format!(
+            "/api/artifacts/{html_id}?view=html-preview&sessionId={alpha_sid}&itemId={item_id}&itemId=other"
+        ),
+    ] {
+        let (st, hdrs, raw) =
+            http_bytes_with_headers(harness.port(), TEST_TOKEN, Method::GET, &bad_uri).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_uri}");
+        assert_html_preview_security_headers(&hdrs);
+        let v: Value = serde_json::from_slice(&raw).expect("err json");
+        assert_eq!(v["error"]["code"], "invalid_request");
+        assert!(v.get("rawSource").is_none());
+    }
+
+    for nf_uri in [
+        format!(
+            "/api/artifacts/{html_id}?view=html-preview&sessionId={bravo_sid}&itemId={item_id}"
+        ),
+        format!(
+            "/api/artifacts/{html_id}?view=html-preview&sessionId={alpha_sid}&itemId={bravo_item_id}"
+        ),
+        format!("/api/artifacts/{md_id}?view=html-preview&sessionId={alpha_sid}&itemId={item_id}"),
+    ] {
+        let (st, hdrs, raw) =
+            http_bytes_with_headers(harness.port(), TEST_TOKEN, Method::GET, &nf_uri).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{nf_uri}");
+        assert_html_preview_security_headers(&hdrs);
+        let v: Value = serde_json::from_slice(&raw).expect("err json");
+        assert!(v.get("rawSource").is_none());
+    }
+
+    let db = harness.db();
+    let fake_rel = format!("artifacts/{alpha_sid}/results/forged.html");
+    let fake_bytes = b"<p>forged</p>";
+    let fake_sha = sha256_lower_hex(fake_bytes);
+    fs::write(harness.data_dir.join(&fake_rel), fake_bytes).expect("write forged html");
+    db.register_artifact(&RegisterArtifactParams {
+        id: "att-forged-html",
+        kind: "file",
+        name: "forged.html",
+        media_type: "text/html",
+        rel_path: &fake_rel,
+        size_bytes: fake_bytes.len() as i64,
+        sha256: Some(&fake_sha),
+        project_id: Some(&alpha_id),
+        session_id: Some(&alpha_sid),
+        thread_id: Some(thread_id),
+        item_id: Some(item_id),
+    })
+    .expect("register forged html");
+    let (st_forged, h_forged, raw_forged) = http_bytes_with_headers(
+        harness.port(),
+        TEST_TOKEN,
+        Method::GET,
+        &format!("/api/artifacts/att-forged-html?view=html-preview&sessionId={alpha_sid}&itemId={item_id}"),
+    )
+    .await;
+    assert_eq!(st_forged, StatusCode::NOT_FOUND);
+    assert_html_preview_security_headers(&h_forged);
+    assert!(
+        serde_json::from_slice::<Value>(&raw_forged)
+            .expect("json")
+            .get("rawSource")
+            .is_none()
+    );
+
+    let full_html_path = harness.data_dir.join(rel_path);
+    let orig_bytes = fs::read(&full_html_path).expect("read original html");
+    let mut tampered_same_len = orig_bytes.clone();
+    tampered_same_len[0] = b'X';
+    fs::write(&full_html_path, &tampered_same_len).expect("tamper hash");
+    let (st_hash, h_hash, raw_hash) =
+        http_bytes_with_headers(harness.port(), TEST_TOKEN, Method::GET, &preview_uri).await;
+    assert_eq!(st_hash, StatusCode::CONFLICT);
+    assert_html_preview_security_headers(&h_hash);
+    let v_hash: Value = serde_json::from_slice(&raw_hash).expect("err json");
+    assert_eq!(v_hash["error"]["code"], "artifact_integrity_mismatch");
+    assert!(v_hash.get("rawSource").is_none());
+
+    fs::write(&full_html_path, b"<p>short</p>").expect("tamper size");
+    let (st_size, h_size, raw_size) =
+        http_bytes_with_headers(harness.port(), TEST_TOKEN, Method::GET, &preview_uri).await;
+    assert_eq!(st_size, StatusCode::CONFLICT);
+    assert_html_preview_security_headers(&h_size);
+    let v_size: Value = serde_json::from_slice(&raw_size).expect("err json");
+    assert_eq!(v_size["error"]["code"], "artifact_integrity_mismatch");
+    assert!(v_size.get("rawSource").is_none());
+
+    fs::write(&full_html_path, &orig_bytes).expect("restore html");
+    fs::set_permissions(&full_html_path, fs::Permissions::from_mode(0o755)).expect("chmod exec");
+    let (st_exec, h_exec, raw_exec) =
+        http_bytes_with_headers(harness.port(), TEST_TOKEN, Method::GET, &preview_uri).await;
+    assert_eq!(st_exec, StatusCode::FORBIDDEN);
+    assert_html_preview_security_headers(&h_exec);
+    assert!(
+        serde_json::from_slice::<Value>(&raw_exec)
+            .expect("json")
+            .get("rawSource")
+            .is_none()
+    );
+
+    fs::remove_file(&full_html_path).expect("remove html");
+    std::os::unix::fs::symlink(harness.outside_dir.join("secret.md"), &full_html_path)
+        .expect("symlink escape");
+    let (st_sym, h_sym, raw_sym) =
+        http_bytes_with_headers(harness.port(), TEST_TOKEN, Method::GET, &preview_uri).await;
+    assert!(matches!(
+        st_sym,
+        StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+    ));
+    assert_html_preview_security_headers(&h_sym);
+    assert!(
+        serde_json::from_slice::<Value>(&raw_sym)
+            .expect("json")
+            .get("rawSource")
+            .is_none()
+    );
+
+    let alpha_turn_id = db
+        .list_items(&alpha_sid)
+        .expect("items")
+        .into_iter()
+        .next()
+        .expect("first item")
+        .turn_id;
+
+    let bad_utf8_rel = format!("artifacts/{alpha_sid}/results/bad-utf8.html");
+    let bad_utf8_bytes: &[u8] = &[0xff, 0xfe, b'<', b'p', b'>'];
+    let bad_utf8_sha = sha256_lower_hex(bad_utf8_bytes);
+    fs::write(harness.data_dir.join(&bad_utf8_rel), bad_utf8_bytes).expect("write bad utf8");
+    let bad_utf8_reg = db
+        .register_turn_results(
+            &alpha_sid,
+            &alpha_turn_id,
+            &[TurnResultArtifactInput {
+                kind: "file",
+                name: "bad-utf8.html",
+                media_type: "text/html",
+                rel_path: &bad_utf8_rel,
+                size_bytes: bad_utf8_bytes.len() as i64,
+                sha256: Some(&bad_utf8_sha),
+            }],
+        )
+        .expect("register bad utf8");
+    let bad_utf8_id = &bad_utf8_reg.inserted[0].id;
+    let (st_utf8, h_utf8, raw_utf8) = http_bytes_with_headers(
+        harness.port(),
+        TEST_TOKEN,
+        Method::GET,
+        &format!(
+            "/api/artifacts/{bad_utf8_id}?view=html-preview&sessionId={alpha_sid}&itemId={item_id}"
+        ),
+    )
+    .await;
+    assert_eq!(st_utf8, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_html_preview_security_headers(&h_utf8);
+    let v_utf8: Value = serde_json::from_slice(&raw_utf8).expect("err json");
+    assert_eq!(v_utf8["error"]["code"], "invalid_utf8");
+    assert!(v_utf8.get("rawSource").is_none());
+
+    let big_rel = format!("artifacts/{alpha_sid}/results/too-big.html");
+    let big_bytes = vec![b'a'; af_desk_server::html_preview::MAX_HTML_PREVIEW_BYTES + 1];
+    let big_sha = sha256_lower_hex(&big_bytes);
+    fs::write(harness.data_dir.join(&big_rel), &big_bytes).expect("write big html");
+    let big_reg = db
+        .register_turn_results(
+            &alpha_sid,
+            &alpha_turn_id,
+            &[TurnResultArtifactInput {
+                kind: "file",
+                name: "too-big.html",
+                media_type: "text/html",
+                rel_path: &big_rel,
+                size_bytes: big_bytes.len() as i64,
+                sha256: Some(&big_sha),
+            }],
+        )
+        .expect("register big html");
+    let big_id = &big_reg.inserted[0].id;
+    let (st_big, h_big, raw_big) = http_bytes_with_headers(
+        harness.port(),
+        TEST_TOKEN,
+        Method::GET,
+        &format!(
+            "/api/artifacts/{big_id}?view=html-preview&sessionId={alpha_sid}&itemId={item_id}"
+        ),
+    )
+    .await;
+    assert_eq!(st_big, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_html_preview_security_headers(&h_big);
+    let v_big: Value = serde_json::from_slice(&raw_big).expect("err json");
+    assert_eq!(v_big["error"]["code"], "preview_too_large");
+    assert!(v_big.get("rawSource").is_none());
+
+    let user_item_id = db
+        .list_items(&alpha_sid)
+        .expect("items")
+        .into_iter()
+        .find(|i| i.item.get("kind").and_then(Value::as_str) == Some("user_message"))
+        .and_then(|i| i.item.get("id").and_then(Value::as_str).map(String::from))
+        .expect("user item id");
+    let user_art_rel = format!("artifacts/{alpha_sid}/results/user-turn.html");
+    let user_art_bytes = b"<p>not reply</p>";
+    let user_art_sha = sha256_lower_hex(user_art_bytes);
+    fs::write(harness.data_dir.join(&user_art_rel), user_art_bytes).expect("write user html");
+    db.register_artifact(&RegisterArtifactParams {
+        id: &format!("tres-{}", "c".repeat(64)),
+        kind: "file",
+        name: "user-turn.html",
+        media_type: "text/html",
+        rel_path: &user_art_rel,
+        size_bytes: user_art_bytes.len() as i64,
+        sha256: Some(&user_art_sha),
+        project_id: Some(&alpha_id),
+        session_id: Some(&alpha_sid),
+        thread_id: Some(thread_id),
+        item_id: Some(&user_item_id),
+    })
+    .expect("register user-attributed tres html");
+    let (st_user_item, h_user_item, raw_user_item) = http_bytes_with_headers(
+        harness.port(),
+        TEST_TOKEN,
+        Method::GET,
+        &format!(
+            "/api/artifacts/tres-{}?view=html-preview&sessionId={alpha_sid}&itemId={user_item_id}",
+            "c".repeat(64)
+        ),
+    )
+    .await;
+    assert_eq!(st_user_item, StatusCode::NOT_FOUND);
+    assert_html_preview_security_headers(&h_user_item);
+    assert!(
+        serde_json::from_slice::<Value>(&raw_user_item)
+            .expect("json")
+            .get("rawSource")
+            .is_none()
     );
 
     harness.shutdown().await;
