@@ -725,7 +725,7 @@ done
         run: &LoginDenyRun<'_>,
     ) -> bool {
         match rule {
-            LoginDirRule::NoFileTools | LoginDirRule::ArgvWithWrapper(_) => true,
+            LoginDirRule::NoFileTools => true,
             LoginDirRule::AcpSettings => is_acp,
             LoginDirRule::Argv(_) => {
                 let mut args = args.to_vec();
@@ -733,6 +733,18 @@ done
                     && run.dirs.roots().all(|root| {
                         args.iter()
                             .any(|arg| arg.contains(&*root.to_string_lossy()))
+                    })
+            }
+            LoginDirRule::ArgvWithWrapper(deny) => {
+                let mut args = args.to_vec();
+                deny(&mut args, run)
+                    && run.dirs.closed().iter().all(|dir| {
+                        let dir_str = dir.to_string_lossy();
+                        args.iter().any(|arg| arg.contains(&*dir_str))
+                    })
+                    && run.dirs.own().iter().all(|own| {
+                        let own_str = own.to_string_lossy();
+                        !args.iter().any(|arg| arg.contains(&*own_str))
                     })
             }
         }
@@ -797,6 +809,8 @@ done
                         for (unconnected, is_acp) in [
                             (LoginDirRule::Argv(|_, _| false), is_acp),
                             (LoginDirRule::Argv(|_, _| true), is_acp),
+                            (LoginDirRule::ArgvWithWrapper(|_, _| false), is_acp),
+                            (LoginDirRule::ArgvWithWrapper(|_, _| true), is_acp),
                             (LoginDirRule::AcpSettings, false),
                         ] {
                             assert!(
@@ -943,6 +957,16 @@ done
                         Path::new(SANDBOX_EXEC_BIN),
                         "{label}"
                     );
+                    if matches!(
+                        provider.descriptor().login_dir_rule,
+                        LoginDirRule::ArgvWithWrapper(_)
+                    ) {
+                        assert!(
+                            !spec.args.windows(2).any(|w| w == ["--sandbox", "enabled"]),
+                            "{label}: {:?}",
+                            spec.args
+                        );
+                    }
                     let output = stage
                         .cli
                         .command_from_spec(&spec)

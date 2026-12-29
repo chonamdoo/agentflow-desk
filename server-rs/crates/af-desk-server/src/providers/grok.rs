@@ -24,8 +24,8 @@ use crate::providers::{
     TurnTransport, VisualDecisionSupport,
 };
 use crate::setup_status::{
-    SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms, fix_cmd, locate_provider_binary,
-    run_cli_command,
+    SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms, fix_cmd, format_run_detail,
+    locate_provider_binary, run_cli_command,
 };
 
 pub struct GrokAdapter;
@@ -33,6 +33,8 @@ pub struct GrokAdapter;
 const REGISTRATION: &ProviderRegistration = ProviderId::Grok.registration();
 const NO_TOOLS_ALLOWLIST: &str = "";
 const READ_ONLY_ALLOWLIST: &str = "read_file,grep,list_dir";
+const MCP_DISALLOWED_TOOLS: &str = "CallMcpTool,GetMcpTools,FetchMcpResource,ListMcpResources";
+const LOGIN_DIR_DENY_TOOLS: [&str; 5] = ["Read", "Glob", "Grep", "Edit", "Write"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrokPermissionPlan {
@@ -41,6 +43,25 @@ pub struct GrokPermissionPlan {
     pub allowed_tools: Option<&'static str>,
     pub disable_web_search: bool,
     pub no_subagents: bool,
+    pub disable_mcp: bool,
+}
+
+pub(crate) fn escape_grok_deny_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ')' => out.push_str("\\)"),
+            '*' => out.push_str("[*]"),
+            '?' => out.push_str("[?]"),
+            '[' => out.push_str("[[]"),
+            ']' => out.push_str("[]]"),
+            '{' => out.push_str("[{]"),
+            '}' => out.push_str("[}]"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 pub(crate) fn deny_login_dirs(args: &mut Vec<String>, run: &LoginDenyRun<'_>) -> bool {
@@ -55,14 +76,15 @@ pub(crate) fn deny_login_dirs(args: &mut Vec<String>, run: &LoginDenyRun<'_>) ->
         if trimmed.is_empty() {
             continue;
         }
-        for tool in ["Read", "Glob", "Grep", "ListDir", "Edit", "Write"] {
+        let escaped = escape_grok_deny_path(trimmed);
+        for tool in LOGIN_DIR_DENY_TOOLS {
             deny_args.push("--deny".to_string());
-            deny_args.push(format!("{tool}({trimmed}/**)"));
+            deny_args.push(format!("{tool}({escaped}/**)"));
             deny_args.push("--deny".to_string());
-            deny_args.push(format!("{tool}({trimmed})"));
+            deny_args.push(format!("{tool}({escaped})"));
         }
         deny_args.push("--deny".to_string());
-        deny_args.push(format!("Bash(*{trimmed}*)"));
+        deny_args.push(format!("Bash(*{escaped}*)"));
     }
     if deny_args.is_empty() {
         return false;
@@ -228,13 +250,12 @@ impl PermissionMapping for GrokAdapter {
     type Plan = GrokPermissionPlan;
 
     fn permission_plan(&self, permission: ResolvedPermission) -> Self::Plan {
-        let allowed_tools = if permission.profile() == ToolProfile::NoTools {
+        let allowed_tools = if permission.profile() == ToolProfile::NoTools
+            || permission.policy() == TurnPermissionPolicy::UnattendedReject
+        {
             Some(NO_TOOLS_ALLOWLIST)
         } else if permission.profile() == ToolProfile::ReadOnlyExplorer
-            || matches!(
-                permission.policy(),
-                TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject
-            )
+            || permission.policy() == TurnPermissionPolicy::ReadOnly
         {
             Some(READ_ONLY_ALLOWLIST)
         } else {
@@ -269,10 +290,11 @@ impl PermissionMapping for GrokAdapter {
         };
         GrokPermissionPlan {
             permission_mode,
-            sandbox_enabled: true,
+            sandbox_enabled: !cfg!(target_os = "macos"),
             allowed_tools,
             disable_web_search: restricts_tools,
             no_subagents: restricts_tools,
+            disable_mcp: restricts_tools,
         }
     }
 }
@@ -291,11 +313,22 @@ impl TurnLauncher for GrokAdapter {
             "--permission-mode".to_string(),
             plan.permission_mode.to_string(),
         ];
-        if plan.sandbox_enabled {
-            args.extend(["--sandbox".to_string(), "enabled".to_string()]);
-        }
+        let sandbox_value = if plan.sandbox_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        args.extend(["--sandbox".to_string(), sandbox_value.to_string()]);
         if let Some(tools) = plan.allowed_tools {
             args.extend(["--tools".to_string(), tools.to_string()]);
+        }
+        if plan.disable_mcp {
+            args.extend([
+                "--disallowed-tools".to_string(),
+                MCP_DISALLOWED_TOOLS.to_string(),
+                "--deny".to_string(),
+                "MCPTool".to_string(),
+            ]);
         }
         if plan.disable_web_search {
             args.push("--disable-web-search".to_string());
@@ -487,6 +520,7 @@ impl SetupProbe for GrokAdapter {
                 "{} 로그인 상태 확인 시간이 초과되었습니다",
                 desc.setup.label
             );
+            check.detail = Some(format_run_detail("grok whoami", &run));
             check.fix = Some(login);
         } else {
             let (state, logged_in, message) =
@@ -498,11 +532,7 @@ impl SetupProbe for GrokAdapter {
                 check.fix = Some(login);
             }
             if state == "warning" {
-                let raw = format!("{}\n{}", run.stdout.trim(), run.stderr.trim());
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() {
-                    check.detail = Some(af_redact::redact_sensitive_text(trimmed));
-                }
+                check.detail = Some(format_run_detail("grok whoami", &run));
             }
         }
         check.duration_ms = elapsed_ms(started);
@@ -709,13 +739,14 @@ mod tests {
             let plan = adapter
                 .permission_plan(ResolvedPermission::from_parts(profile, policy, unattended));
             assert_eq!(plan.permission_mode, mode);
-            assert!(plan.sandbox_enabled);
+            assert_eq!(plan.sandbox_enabled, !cfg!(target_os = "macos"));
             assert_eq!(
                 plan.allowed_tools, allowed_tools,
                 "{profile:?} {policy:?} unattended={unattended}"
             );
             assert_eq!(plan.disable_web_search, restricts);
             assert_eq!(plan.no_subagents, restricts);
+            assert_eq!(plan.disable_mcp, restricts);
         }
     }
 
@@ -746,7 +777,18 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--permission-mode", "dontAsk"])
         );
-        assert!(spec.args.windows(2).any(|w| w == ["--sandbox", "enabled"]));
+        let expected_sandbox = if cfg!(target_os = "macos") {
+            "disabled"
+        } else {
+            "enabled"
+        };
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|w| w == ["--sandbox", expected_sandbox])
+        );
+        assert!(!spec.args.iter().any(|a| a == "--disallowed-tools"));
+        assert!(!spec.args.windows(2).any(|w| w == ["--deny", "MCPTool"]));
         assert!(!spec.args.iter().any(|a| a == "--model"));
         assert!(
             spec.args
@@ -761,24 +803,67 @@ mod tests {
         assert!(spec.args.windows(2).any(|w| w == ["--system-prompt", "-p"]));
         assert_eq!(spec.args.last().map(String::as_str), Some("-p"));
 
-        let ro_transport = GrokAdapter.launch(&make_req(
-            &instructions,
-            &env,
-            ResolvedPermission::from_parts(
+        for (profile, policy, expected_tools) in [
+            (
                 ToolProfile::ReadOnlyExplorer,
                 TurnPermissionPolicy::ReadOnly,
-                true,
+                READ_ONLY_ALLOWLIST,
             ),
-        ));
-        let ro_spec = ro_transport.spawn_spec();
-        assert!(
-            ro_spec
-                .args
-                .windows(2)
-                .any(|w| w == ["--tools", READ_ONLY_ALLOWLIST])
-        );
-        assert!(ro_spec.args.iter().any(|a| a == "--disable-web-search"));
-        assert!(ro_spec.args.iter().any(|a| a == "--no-subagents"));
+            (
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::ReadOnly,
+                READ_ONLY_ALLOWLIST,
+            ),
+            (
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::Supervised,
+                NO_TOOLS_ALLOWLIST,
+            ),
+            (
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::UnattendedReject,
+                NO_TOOLS_ALLOWLIST,
+            ),
+        ] {
+            let restricted_transport = GrokAdapter.launch(&make_req(
+                &instructions,
+                &env,
+                ResolvedPermission::from_parts(profile, policy, true),
+            ));
+            let restricted_spec = restricted_transport.spawn_spec();
+            assert!(
+                restricted_spec
+                    .args
+                    .windows(2)
+                    .any(|w| w == ["--tools", expected_tools]),
+                "{profile:?} {policy:?}"
+            );
+            assert!(
+                restricted_spec
+                    .args
+                    .windows(2)
+                    .any(|w| w == ["--disallowed-tools", MCP_DISALLOWED_TOOLS]),
+                "{profile:?} {policy:?}"
+            );
+            assert!(
+                restricted_spec
+                    .args
+                    .windows(2)
+                    .any(|w| w == ["--deny", "MCPTool"]),
+                "{profile:?} {policy:?}"
+            );
+            assert!(
+                restricted_spec
+                    .args
+                    .iter()
+                    .any(|a| a == "--disable-web-search"),
+                "{profile:?} {policy:?}"
+            );
+            assert!(
+                restricted_spec.args.iter().any(|a| a == "--no-subagents"),
+                "{profile:?} {policy:?}"
+            );
+        }
 
         let data_dir = std::env::temp_dir().join(format!("af-grok-deny-{}", uuid::Uuid::new_v4()));
         let own_dir = data_dir.join("profiles/acc-a");
@@ -817,12 +902,66 @@ mod tests {
             .display()
             .to_string();
         assert!(
-            args.windows(2)
-                .any(|w| w == ["--deny", &format!("Read({canonical_other}/**)")])
+            !args
+                .windows(2)
+                .any(|w| w[0] == "--deny" && w[1].starts_with("ListDir("))
         );
+        for tool in LOGIN_DIR_DENY_TOOLS {
+            assert!(
+                args.windows(2)
+                    .any(|w| w == ["--deny", &format!("{tool}({canonical_other}/**)")]),
+                "{tool}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|w| w == ["--deny", &format!("{tool}({canonical_other})")]),
+                "{tool}"
+            );
+        }
         assert!(
             args.windows(2)
                 .any(|w| w == ["--deny", &format!("Bash(*{canonical_other}*)")])
+        );
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn grok_deny_path_escaping_handles_paren_and_glob_metacharacters() {
+        assert_eq!(
+            escape_grok_deny_path("/tmp/a(b)c\\*?[]{d}"),
+            "/tmp/a(b\\)c\\\\[*][?][[][]][{]d[}]"
+        );
+        let data_dir = std::env::temp_dir().join(format!("af-grok-esc-{})", uuid::Uuid::new_v4()));
+        let own_dir = data_dir.join("profiles/own");
+        let special_dir = data_dir.join("profiles/acc-(x)*?[y]{z}");
+        fs::create_dir_all(&own_dir).expect("mkdir own");
+        fs::create_dir_all(&special_dir).expect("mkdir special");
+        let dirs =
+            crate::providers::login_dirs::LoginDirs::for_data_dir(&data_dir).with_own(&own_dir);
+        let mut args = vec!["-p".to_string()];
+        let run = LoginDenyRun {
+            dirs: &dirs,
+            settings_at: None,
+            env: &std::collections::BTreeMap::new(),
+            env_remove: &[],
+            inherits_env: false,
+            cwd: Path::new("/tmp"),
+        };
+        assert!(deny_login_dirs(&mut args, &run));
+        let escaped_special = escape_grok_deny_path(
+            fs::canonicalize(&special_dir)
+                .unwrap_or_else(|_| special_dir.clone())
+                .display()
+                .to_string()
+                .trim_end_matches('/'),
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--deny", &format!("Read({escaped_special}/**)")])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--deny", &format!("Bash(*{escaped_special}*)")])
         );
         let _ = fs::remove_dir_all(&data_dir);
     }
@@ -932,6 +1071,21 @@ mod tests {
             .await
             .expect("quota");
         assert_eq!(quota[0].used_percent, Some(25.0));
+
+        let long_pad = "x".repeat(400);
+        fs::write(
+            &bin,
+            format!("#!/bin/sh\necho 'token=sk-secret1234567890 {long_pad}' >&2\nexit 2\n"),
+        )
+        .expect("write warning fake grok");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let warn_check = GrokAdapter.probe(&env).await;
+        assert_eq!(warn_check.state, "warning");
+        let detail = warn_check.detail.expect("detail");
+        assert!(detail.contains("`grok whoami` 종료 코드: 2"));
+        assert!(!detail.contains("sk-secret1234567890"));
+        let stderr_line = detail.lines().nth(1).expect("stderr line");
+        assert!(stderr_line.len() <= 320);
         let _ = fs::remove_dir_all(&dir);
     }
 }

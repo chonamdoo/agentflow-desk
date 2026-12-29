@@ -718,7 +718,18 @@ fn assert_provider_permission_flags(
             assert_eq!(has_sandbox, expect_sandbox);
         }
         SupportedProvider::Grok => {
-            assert!(spec.args.windows(2).any(|w| w == ["--sandbox", "enabled"]));
+            let expected_sandbox = if cfg!(target_os = "macos") {
+                "disabled"
+            } else {
+                "enabled"
+            };
+            assert!(
+                spec.args
+                    .windows(2)
+                    .any(|w| w == ["--sandbox", expected_sandbox]),
+                "grok {profile:?} {policy:?} args={:?}",
+                spec.args
+            );
             let expected_mode = match policy {
                 TurnPermissionPolicy::ReadOnly => "plan",
                 TurnPermissionPolicy::UnattendedReject => "dontAsk",
@@ -734,6 +745,45 @@ fn assert_provider_permission_flags(
                 "grok {profile:?} {policy:?} args={:?}",
                 spec.args
             );
+            let expected_tools = if profile == ToolProfile::NoTools
+                || policy == TurnPermissionPolicy::UnattendedReject
+            {
+                Some("")
+            } else if profile == ToolProfile::ReadOnlyExplorer
+                || policy == TurnPermissionPolicy::ReadOnly
+            {
+                Some("read_file,grep,list_dir")
+            } else {
+                None
+            };
+            if let Some(tools) = expected_tools {
+                assert!(
+                    spec.args.windows(2).any(|w| w == ["--tools", tools]),
+                    "grok {profile:?} {policy:?} args={:?}",
+                    spec.args
+                );
+                assert!(
+                    spec.args.windows(2).any(|w| {
+                        w == [
+                            "--disallowed-tools",
+                            "CallMcpTool,GetMcpTools,FetchMcpResource,ListMcpResources",
+                        ]
+                    }),
+                    "grok {profile:?} {policy:?} args={:?}",
+                    spec.args
+                );
+                assert!(
+                    spec.args.windows(2).any(|w| w == ["--deny", "MCPTool"]),
+                    "grok {profile:?} {policy:?} args={:?}",
+                    spec.args
+                );
+            } else {
+                assert!(
+                    !spec.args.windows(2).any(|w| w == ["--deny", "MCPTool"]),
+                    "grok {profile:?} {policy:?} args={:?}",
+                    spec.args
+                );
+            }
         }
         #[cfg(feature = "synthetic-provider")]
         SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
