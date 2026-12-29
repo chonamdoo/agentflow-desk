@@ -338,7 +338,7 @@ pub fn allows_multiple_recipients(kind: ExternalConnectorKind) -> bool {
 }
 
 pub fn is_send_request_connector(connector: &ExternalConnectorStatus) -> bool {
-    connector.kind != ExternalConnectorKind::ImapSmtp
+    crate::connections_hub::connector_supports_outbound_send(connector)
 }
 
 fn is_current_generation_and_config(
@@ -384,7 +384,19 @@ pub fn build_outbound_send_request(
     input: OutboundSendFormInput<'_>,
 ) -> Result<OutboundSendRequestBody, String> {
     if !is_send_request_connector(input.connector) {
-        return Err("IMAP/SMTP 커넥터는 외부 발송 승인 요청을 지원하지 않습니다.".to_string());
+        let message = match input.connector.kind {
+            ExternalConnectorKind::ImapSmtp => {
+                "IMAP 연결은 읽기 전용이라 외부 발송을 지원하지 않습니다."
+            }
+            ExternalConnectorKind::Gmail => {
+                "이 Gmail 연결에는 발송 권한이 없어 외부 발송을 지원하지 않습니다."
+            }
+            ExternalConnectorKind::Threads => {
+                "이 Threads 연결에는 게시 권한이 없어 외부 발송을 지원하지 않습니다."
+            }
+            _ => "이 연결은 외부 발송을 지원하지 않습니다.",
+        };
+        return Err(message.to_string());
     }
     let bot_id = input.bot_id.trim();
     let run_id = input.run_id.trim();
@@ -5005,14 +5017,31 @@ mod tests {
             .is_err()
         );
 
-        let gmail = sample_connector(
-            "gmail-1",
+        let gmail_read_only = sample_connector(
+            "gmail-ro",
             ExternalConnectorKind::Gmail,
             ConnectorTransportMode::OauthPolling,
             ExternalConnectorState::Connected,
             None,
             None,
         );
+        assert!(!is_send_request_connector(&gmail_read_only));
+        assert!(
+            build_outbound_send_request(OutboundSendFormInput {
+                connector: &gmail_read_only,
+                bot_id: "bot-ops",
+                run_id: "run-2",
+                targets_csv: "a@example.com",
+                subject: "보고",
+                body_preview: "missing send scope rejected",
+            })
+            .is_err()
+        );
+
+        let mut gmail = gmail_read_only;
+        gmail.id = "gmail-1".to_string();
+        gmail.scopes = vec!["https://www.googleapis.com/auth/gmail.send".to_string()];
+        assert!(is_send_request_connector(&gmail));
         let gmail_ok = build_outbound_send_request(OutboundSendFormInput {
             connector: &gmail,
             bot_id: "bot-ops",
@@ -5025,6 +5054,58 @@ mod tests {
         assert_eq!(
             gmail_ok.preview.recipients_or_target,
             vec!["a@example.com", "b@example.com"]
+        );
+
+        let mut threads_read_only = sample_connector(
+            "threads-ro",
+            ExternalConnectorKind::Threads,
+            ConnectorTransportMode::OauthPolling,
+            ExternalConnectorState::Connected,
+            None,
+            None,
+        );
+        assert!(!is_send_request_connector(&threads_read_only));
+        assert!(
+            build_outbound_send_request(OutboundSendFormInput {
+                connector: &threads_read_only,
+                bot_id: "bot-ops",
+                run_id: "run-4",
+                targets_csv: "me",
+                subject: "",
+                body_preview: "missing publish scope rejected",
+            })
+            .is_err()
+        );
+        threads_read_only.scopes = vec!["threads_basic".to_string()];
+        assert!(!is_send_request_connector(&threads_read_only));
+
+        let mut threads = threads_read_only;
+        threads.id = "threads-1".to_string();
+        threads.scopes = vec![
+            "threads_basic".to_string(),
+            "threads_content_publish".to_string(),
+        ];
+        assert!(is_send_request_connector(&threads));
+        let threads_ok = build_outbound_send_request(OutboundSendFormInput {
+            connector: &threads,
+            bot_id: "bot-ops",
+            run_id: "run-4",
+            targets_csv: "me",
+            subject: "",
+            body_preview: "threads post after approval",
+        })
+        .expect("threads post allowed after approval");
+        assert_eq!(threads_ok.preview.connector_id, "threads-1");
+        assert!(
+            build_outbound_send_request(OutboundSendFormInput {
+                connector: &threads,
+                bot_id: "bot-ops",
+                run_id: "run-4",
+                targets_csv: "me, other",
+                subject: "",
+                body_preview: "multi rejected on threads",
+            })
+            .is_err()
         );
 
         let imap = sample_connector(
