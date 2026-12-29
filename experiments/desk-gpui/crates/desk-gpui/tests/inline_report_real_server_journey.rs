@@ -49,13 +49,7 @@ impl Drop for RealServer {
 
 fn write_fake_provider(path: &Path, emit_html_result: bool) {
     let html_step = if emit_html_result {
-        "cat <<'HTML' > result.html\n\
-         <h1>실제 서버 결과</h1><p>안전 본문</p>\
-         <table><thead><tr><th>항목</th><th>값</th></tr></thead>\
-         <tbody><tr><td>건수</td><td>42</td></tr></tbody></table>\
-         <script>window.__blocked=1</script>\
-         <img src=\"https://blocked.example/remote.png\">\n\
-         HTML\n"
+        "printf '%s\\n' '<h1>실제 서버 결과</h1><p>안전 본문</p><table><thead><tr><th>항목</th><th>값</th></tr></thead><tbody><tr><td>건수</td><td>42</td></tr></tbody></table><script>window.__blocked=1</script><img src=\"https://blocked.example/remote.png\">' > result.html\n"
     } else {
         ""
     };
@@ -576,9 +570,48 @@ fn run_html_result_coexistence_check(
             .await
             .expect("get_artifact_html_preview");
         assert_eq!(preview.html_preview.schema, "afdesk.html-preview/1");
-        assert!(preview.html_preview.supported);
-        assert!(preview.html_preview.stripped_count >= 1);
-        assert!(preview.raw_source.contains("<script>"));
+        assert!(
+            preview.html_preview.supported,
+            "html preview unsupported: reason={:?}, stripped={}, raw_len={}, raw={:?}",
+            preview.html_preview.unsupported_reason,
+            preview.html_preview.stripped_count,
+            preview.raw_source.len(),
+            preview.raw_source
+        );
+        assert!(
+            preview.html_preview.nodes.iter().any(|node| matches!(
+                node,
+                desk_protocol::bot_pages::HtmlPreviewNode::Heading { level: 1, text }
+                    if text == "실제 서버 결과"
+            )),
+            "missing heading node: {:?}",
+            preview.html_preview.nodes
+        );
+        assert!(
+            preview.html_preview.nodes.iter().any(|node| matches!(
+                node,
+                desk_protocol::bot_pages::HtmlPreviewNode::Paragraph { text }
+                    if text == "안전 본문"
+            )),
+            "missing paragraph node: {:?}",
+            preview.html_preview.nodes
+        );
+        assert!(
+            preview.html_preview.nodes.iter().any(|node| matches!(
+                node,
+                desk_protocol::bot_pages::HtmlPreviewNode::Table { headers, rows, .. }
+                    if headers == &["항목", "값"] && rows == &[vec!["건수".to_owned(), "42".to_owned()]]
+            )),
+            "missing table node: {:?}",
+            preview.html_preview.nodes
+        );
+        assert!(
+            preview.html_preview.stripped_count >= 2,
+            "expected script and remote img stripped, got {}",
+            preview.html_preview.stripped_count
+        );
+        assert!(preview.raw_source.contains("<script>window.__blocked=1</script>"));
+        assert!(preview.raw_source.contains("https://blocked.example/remote.png"));
         (sid, html_artifact, preview)
     });
 
