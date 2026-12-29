@@ -63,7 +63,7 @@ const hit0=e=>{if(!e)return false;e.scrollIntoView({block:'center'});const r=e.g
 const findT=(t,any)=>{const L=[...layer().querySelectorAll(SEL)];let c=t[0]=='='?[...L.filter(e=>lab(e).includes(t.slice(1))),...L.filter(e=>lab(e)[3].startsWith(t.slice(1)))]:L.filter(e=>e.dataset.a==(t[0]=='#'?t.slice(1):t)||(t.startsWith('go:')&&e.dataset.a?.startsWith(t+':')));if(t[0]=='='&&t.slice(1)=='보내기')c=c.sort((a,b)=>+b.matches('.send')-+a.matches('.send'));c=[...c.filter(e=>!e.closest('.side')),...c.filter(e=>e.closest('.side'))];return any?c[0]:c.find(hit0)}
 const conv0=t=>t.startsWith('go:x_')?'pan:'+t.slice(5):t
 const act0=e=>{e.click();return 1}
-const needFold=t=>{const o=S.xall;S.xall=1;let h='';try{const id=S.sheet?.startsWith?.('n_')?S.sheet.slice(2):S.setOpen&&!S.sheet?S.setPage:S.at=='chat'&&S.pan?'x_'+S.pan:S.at;h=X[id]?.b?.()||''}finally{S.xall=o}const d=document.createElement('div');d.innerHTML=h;return t[0]=='='?[...d.querySelectorAll('button')].some(e=>e.textContent.includes(t.slice(1))||e.getAttribute('aria-label')==t.slice(1)):!!d.querySelector(`[data-a="${t}"]`)}
+const needFold=t=>{const o=S.xall;S.xall=1;let h='';try{const id=S.sheet?.startsWith?.('n_')?S.sheet.slice(2):!ph()&&S.setOpen&&!S.sheet?S.setPage:S.at=='chat'&&S.pan?'x_'+S.pan:S.at;h=X[id]?.b?.()||''}finally{S.xall=o}const d=document.createElement('div');d.innerHTML=h;return t[0]=='='?[...d.querySelectorAll('button')].some(e=>e.textContent.includes(t.slice(1))||e.getAttribute('aria-label')==t.slice(1)):!!d.querySelector(`[data-a="${t}"]`)}
 const step=s=>{const[,t0,see]=s;let n=0;const log=[];if(t0.startsWith('at:')){const k=t0.slice(3);S.cd='';S.sheet='';S.pan='';Z.al=null;if(/^J\d/.test(k)){const[j,m]=k.split('.');go(j,+m);S.no={}}else HD.view(k);draw()}
 else if(t0.startsWith('sx:')){const q=SIT.findIndex(x=>x.t==t0.slice(3));if(q<0)return{ok:0,why:'상황 없음',n,log};HD.sxgo(q);draw()}
 else if(t0.startsWith('sv:')){svE(t0.slice(3));draw()}
@@ -72,7 +72,7 @@ else if(t0.startsWith('w:')){const fo=[...layer().querySelectorAll('[data-a^="op
 else if(t0.startsWith('!')){const e=findT(t0.slice(1));return{ok:+!e,why:e?'눌리면 안 되는데 눌림':'',n,log}}
 else{const t=conv0(t0),g0=t.startsWith('go:')?t.slice(3).split(':')[0]:t.startsWith('pan:')?'x_'+t.slice(4):t.startsWith('sheet:n_')?t.slice(8):t.startsWith('ac1:')?'acct1':'';const tap=a=>{const y=findT(a);if(!y)return 0;log.push(a);n+=act0(y);return 1};let ok=0,nav=0;
 for(let g=0;g<14&&!ok;g++){S.toast='';
-if(t=='go:chat'&&S.at=='chat'&&!S.pan&&!S.sheet&&!S.setOpen||g0&&g0!='chat'&&t.startsWith('go:')&&((!S.setOpen&&S.at==g0)||(S.setOpen&&S.setPage==g0))&&!S.sheet){ok=1;break}
+if(t=='go:chat'&&S.at=='chat'&&!S.pan&&!S.sheet&&!S.setOpen||g0&&g0!='chat'&&t.startsWith('go:')&&((!(!ph()&&S.setOpen)&&S.at==g0)||(!ph()&&S.setOpen&&S.setPage==g0))&&!S.sheet){ok=1;break}
 if(S.pan&&!S.sheet&&(ph()?!(t.startsWith('pan:')&&t!='pan:'):t=='go:chat'&&S.at=='chat')&&!findT(t)&&!needFold(t)&&tap('pan:'))continue;const e=findT(t);if(e){n+=act0(e);ok=1;break}
 {const fo=[...layer().querySelectorAll('[data-a^="open:more"][aria-expanded=false]')][0];if(fo&&t!='close'&&t!='yes'&&(t[0]=='='||S.sheet==''||S.sheet.startsWith('n_')||S.sheet=='nav'&&nrw())&&g<9&&needFold(t)){n+=act0(fo);continue}}
 if(t=='yes'){const q=[...layer().querySelectorAll('[data-a^="apg:"][data-a$=":1"]')].find(hit0);if(q){n+=act0(q);continue}break}
@@ -81,10 +81,10 @@ const ch=X[g0]?PG(g0):[],via=Object.keys(X).find(k=>X[k].sh&&k!=g0&&ch.length&&X
 if(via&&S.sheet!='n_'+via&&tap('sheet:n_'+via))continue;
 if(via&&!ph()&&S.pan&&!S.sheet&&tap('pan:'))continue;
 if(S.sheet&&S.sheet!='nav'&&S.sheet!='pan'){if(tap('close'))continue}
-if(S.setOpen&&t.startsWith('go:')&&!S.sheet&&tap('setnav:'+g0))continue;
-if(S.setOpen&&t.startsWith('go:')&&!S.sheet){const r=ch.find(k=>SET_ROOTS.includes(k));if(r&&r!=S.setPage&&tap('setnav:'+r))continue}
-if(S.setOpen&&!S.sheet&&(t.startsWith('go:')&&!isSetOverlayChild(g0)||t.startsWith('sheet:n_')&&!isSetOverlayChild(g0))&&tap('setclose'))continue;
-if(S.setOpen&&!S.sheet&&S.setHist?.length&&tap('setback'))continue;
+if(!ph()&&S.setOpen&&t.startsWith('go:')&&!S.sheet&&tap('setnav:'+g0))continue;
+if(!ph()&&S.setOpen&&t.startsWith('go:')&&!S.sheet){const r=ch.find(k=>SET_ROOTS.includes(k));if(r&&r!=S.setPage&&tap('setnav:'+r))continue}
+if(!ph()&&S.setOpen&&!S.sheet&&(t.startsWith('go:')&&!isSetOverlayChild(g0)||t.startsWith('sheet:n_')&&!isSetOverlayChild(g0))&&tap('setclose'))continue;
+if(!ph()&&S.setOpen&&!S.sheet&&S.setHist?.length&&tap('setback'))continue;
 if(S.sheet=='pan'&&(t.startsWith('pan:')||(via=='c_more'||g0=='c_more'))){if(via&&tap('sheet:n_'+via))continue;if(!S.open.all&&tap('open:all'))continue}
 if(!ph()&&S.at=='chat'&&!S.setOpen&&(t.startsWith('pan:')||t=='sheet:n_c_more'||t=='sheet:n_c_perm'||t=='go:room1'||t.startsWith('go:bot1')||via=='c_more'||g0=='c_more')){if(S.pan&&tap('pan:'))continue;if(!ovo()&&tap('ov'))continue;if(!S.open.all&&t.startsWith('pan:')&&tap('open:all'))continue}
 if(!ph()&&t=='sheet:n_host'&&['chat','new'].includes(S.at)&&!ovo()&&tap('ov'))continue;

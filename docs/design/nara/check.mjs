@@ -3308,8 +3308,8 @@ const groups = {
         const out = [], eq = (ok, msg) => { if (!ok) out.push(msg); };
         reset(); S.dev = "Mac"; draw();
         HD.go("bots"); draw(); HD.go("bot1", "law"); draw(); HD.go("b_dash"); draw();
-        document.querySelector('.dock .head [aria-label="닫기"]').click(); draw();
-        eq(document.querySelector(".mid > .head h1")?.innerText === "동의 확인 봇", `desktop bot1:law->b_dash->close returned to ${document.querySelector(".mid > .head h1")?.innerText}`);
+        document.querySelector('.config-ov .setpage > .head [data-a="setback"]').click(); draw();
+        eq(document.querySelector(".config-ov .setpage > .head h2")?.innerText === "동의 확인 봇", `desktop bot1:law->b_dash->back returned to ${document.querySelector(".config-ov .setpage > .head h2")?.innerText}`);
         HD.go("pj"); draw(); HD.go("pj1", "village"); draw(); HD.go("work"); draw();
         document.querySelector('.mid > .head [aria-label="마을 이야기 영상 화면으로"]').click(); draw();
         eq(document.querySelector(".mid > .head h1")?.innerText === "마을 이야기 영상", `desktop pj1:village->work->back returned to ${document.querySelector(".mid > .head h1")?.innerText}`);

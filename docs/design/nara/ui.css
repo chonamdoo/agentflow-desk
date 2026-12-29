@@ -266,6 +266,12 @@ button:focus-visible,summary:focus-visible{outline:1.5px solid var(--fg3,#a2a2a8
 .mrv{flex:1;min-height:0;padding:0 16px}.mir .mst{margin:8px 16px 0}.mti input{flex:1;min-width:0;height:44px;padding:0 12px;border:0;border-radius:var(--r2);background:var(--s2);color:var(--fg);font-size:var(--t4)}.mti input:focus-visible{outline:0;background:var(--s3)}.mti input::placeholder{color:var(--fg3);opacity:1}.mst.mti{gap:8px;padding:0}.phone:has(.mir) .toast{bottom:80px}
 .phone.ls .ovr.full-page.mir{inset:0;padding:0 var(--sa) 12px;display:grid;grid-template-columns:minmax(0,300px) minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr) auto;column-gap:16px}.phone.ls.mw .ovr.full-page.mir{padding-inline:12px}.phone.ls .ovr.full-page.mir>.head{grid-area:1/1/2/3;height:44px}.phone.ls.and .ovr.full-page.mir>.head{height:48px}.phone.ls .ovr.full-page.mir>.mhd{grid-area:2/1/3/2;width:100%;margin:0}.phone.ls .ovr.full-page.mir>.mrv{grid-area:2/2/5/3;padding:0}.phone.ls .ovr.full-page.mir>.mst{grid-area:4/1/5/2;margin:0}
 .phone.ls .ovr.full-page.mir>.mirror-menu{grid-area:3/1/4/2;top:var(--s2u);right:0;max-height:calc(100% - var(--s3u))}
+.phone.ls .ovr.full-page.mir:has(>.cnl){grid-template-rows:auto auto auto minmax(0,1fr) auto}
+.phone.ls .ovr.full-page.mir:has(>.cnl)>.cnl{grid-area:2/1/3/3}
+.phone.ls .ovr.full-page.mir:has(>.cnl)>.mhd{grid-area:3/1/4/2}
+.phone.ls .ovr.full-page.mir:has(>.cnl)>.mrv{grid-area:3/2/6/3}
+.phone.ls .ovr.full-page.mir:has(>.cnl)>.mst{grid-area:5/1/6/2}
+.phone.ls .ovr.full-page.mir:has(>.cnl)>.mirror-menu{grid-area:4/1/5/2}
 .mqr:has(.qd){--queue-track:minmax(6rem,1fr)}
 .mqr{display:grid;grid-template-columns:var(--queue-track,1fr) minmax(0,auto) var(--queue-track,1fr);align-items:center;gap:var(--s2u);margin-bottom:var(--s2u)}.phone .mqr .mch{grid-column:2;margin:0}.mqr .qd{margin:0}
 @media(max-width:599px){.mw .mir{inset:0}}
@@ -484,7 +490,7 @@ button:focus-visible,summary:focus-visible{outline:1.5px solid var(--fg3,#a2a2a8
 .pin-row .rw{gap:var(--s2u)}
 .pin-row .rw b{white-space:normal;overflow:visible}
 .side .pin-row small{font-size:var(--t1);color:var(--fg3)}
-.sdm>.pin-row .rw.project-chat{padding-left:var(--s4u)}
+.sdm>.pin-row .rw.project-chat{padding-left:var(--s4u,16px)}
 .sdm>.pin-row+.pj{margin-top:var(--s2u)}
 @media(hover:hover) and (pointer:fine){
 .desk .pin-row:not(:hover,:focus-within) .pin-action[aria-pressed=false]{opacity:0}
