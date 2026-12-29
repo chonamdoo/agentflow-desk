@@ -106,8 +106,9 @@ object RemoteContinuityAvailabilityGate {
 
 interface RemoteContinuityLifecycleListener {
     fun onHostSwitched(nextHostId: String?) {}
-    fun onRelayConnected(hostId: String?, wsSeq: Long?) {}
+    fun onRelayConnected(hostId: String?) {}
     fun onReadCursor(hostId: String?, wsSeq: Long) {}
+    fun onResyncCursorReset(hostId: String?, wsSeq: Long) {}
     fun onRelayDisconnected(hostId: String?) {}
     fun onNetworkChanged(kind: RemoteNetworkLifecycleKind) {}
     fun onPermissionRevoked(hostId: String?) {}

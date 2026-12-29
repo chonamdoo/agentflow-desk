@@ -801,6 +801,7 @@ class DeskRealtimeClient(
         val key: SharedStreamKey,
         val baseUrl: String,
         bufferCapacity: Int,
+        val continuityListener: RemoteContinuityLifecycleListener?,
     ) {
         val hubOwner = Any()
         val stateLock = Any()
@@ -896,7 +897,12 @@ class DeskRealtimeClient(
             existing.refCount += 1
             return@synchronized existing
         }
-        val created = SharedWsHub(key = key, baseUrl = baseUrl, bufferCapacity = eventBufferCapacity)
+        val created = SharedWsHub(
+            key = key,
+            baseUrl = baseUrl,
+            bufferCapacity = eventBufferCapacity,
+            continuityListener = continuityListenerRef.get(),
+        )
         created.refCount = 1
         hubs[key] = created
         created.job = hubScope.launch {
@@ -1150,9 +1156,8 @@ class DeskRealtimeClient(
                                 if (previousSeq == null || hello.seq < previousSeq) {
                                     lastSeenSeq.set(hello.seq)
                                 }
-                                continuityListenerRef.get()?.onRelayConnected(
+                                hub.continuityListener?.onRelayConnected(
                                     hostId = baseUrl.trim().trimEnd('/'),
-                                    wsSeq = hello.seq,
                                 )
                                 webSocket.send("""{"type":"subscribe","fromSeq":$subscribeFromSeq}""")
                                 val hadHandshake = hasCompletedHandshake.getAndSet(true)
@@ -1182,6 +1187,10 @@ class DeskRealtimeClient(
                                 resync.resumeSeq?.let { seq ->
                                     if (resync.reason == "server_restarted") {
                                         lastSeenSeq.set(seq)
+                                        hub.continuityListener?.onResyncCursorReset(
+                                            hostId = baseUrl.trim().trimEnd('/'),
+                                            wsSeq = seq,
+                                        )
                                     } else {
                                         lastSeenSeq.updateAndGet { prev -> if (prev == null) seq else maxOf(prev, seq) }
                                     }
@@ -1211,7 +1220,7 @@ class DeskRealtimeClient(
                             }
                             DeskRealtimeEventParser.parseMaxEventSeq(text)?.let { seq ->
                                 lastSeenSeq.updateAndGet { prev -> if (prev == null) seq else maxOf(prev, seq) }
-                                continuityListenerRef.get()?.onReadCursor(
+                                hub.continuityListener?.onReadCursor(
                                     hostId = baseUrl.trim().trimEnd('/'),
                                     wsSeq = seq,
                                 )
@@ -1236,10 +1245,10 @@ class DeskRealtimeClient(
                                 resetHubConnectionState(hub, clearBinding = authRevoked)
                                 if (authRevoked) {
                                     stopReconnect.set(true)
-                                    continuityListenerRef.get()?.onPermissionRevoked(baseUrl.trim().trimEnd('/'))
+                                    hub.continuityListener?.onPermissionRevoked(baseUrl.trim().trimEnd('/'))
                                     hub.unauthorizedCallbacks.forEach { it() }
                                 } else {
-                                    continuityListenerRef.get()?.onRelayDisconnected(baseUrl.trim().trimEnd('/'))
+                                    hub.continuityListener?.onRelayDisconnected(baseUrl.trim().trimEnd('/'))
                                 }
                                 hub.events.tryEmit(
                                     HubSignal.Event(
@@ -1260,10 +1269,10 @@ class DeskRealtimeClient(
                                 resetHubConnectionState(hub, clearBinding = authRevoked)
                                 if (authRevoked) {
                                     stopReconnect.set(true)
-                                    continuityListenerRef.get()?.onPermissionRevoked(baseUrl.trim().trimEnd('/'))
+                                    hub.continuityListener?.onPermissionRevoked(baseUrl.trim().trimEnd('/'))
                                     hub.unauthorizedCallbacks.forEach { it() }
                                 } else {
-                                    continuityListenerRef.get()?.onRelayDisconnected(baseUrl.trim().trimEnd('/'))
+                                    hub.continuityListener?.onRelayDisconnected(baseUrl.trim().trimEnd('/'))
                                 }
                                 hub.events.tryEmit(
                                     HubSignal.Event(
@@ -1285,13 +1294,13 @@ class DeskRealtimeClient(
                                 resetHubConnectionState(hub, clearBinding = is401 || is403)
                                 if (is401) {
                                     stopReconnect.set(true)
-                                    continuityListenerRef.get()?.onPermissionRevoked(baseUrl.trim().trimEnd('/'))
+                                    hub.continuityListener?.onPermissionRevoked(baseUrl.trim().trimEnd('/'))
                                     hub.unauthorizedCallbacks.forEach { it() }
                                 } else if (t.message == DynamicHostInterceptor.HOST_BINDING_CHANGED_MESSAGE) {
                                     stopReconnect.set(true)
-                                    continuityListenerRef.get()?.onRelayDisconnected(baseUrl.trim().trimEnd('/'))
+                                    hub.continuityListener?.onRelayDisconnected(baseUrl.trim().trimEnd('/'))
                                 } else {
-                                    continuityListenerRef.get()?.onRelayDisconnected(baseUrl.trim().trimEnd('/'))
+                                    hub.continuityListener?.onRelayDisconnected(baseUrl.trim().trimEnd('/'))
                                 }
                                 hub.events.tryEmit(
                                     HubSignal.Event(

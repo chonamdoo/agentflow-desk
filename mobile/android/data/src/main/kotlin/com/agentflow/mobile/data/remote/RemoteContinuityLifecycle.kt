@@ -27,6 +27,7 @@ enum class RemoteMutationRejectionReason {
 
 data class RemoteMutationRegistrationResult(
     val accepted: Boolean,
+    val mutationKey: String? = null,
     val rejection: RemoteMutationRejectionReason? = null,
     val autoRetryAllowed: Boolean = false,
     val idempotencyContractExists: Boolean = false,
@@ -49,6 +50,7 @@ data class RemoteContinuityLifecycleSnapshot(
     val lastAgUiEventId: String?,
     val lastComputerEventId: String?,
     val inFlightMutationCount: Int,
+    val unknownOutcomeMutationCount: Int,
     val settledMutationCount: Int,
 )
 
@@ -73,10 +75,17 @@ class RemoteContinuityLifecycle(
     private var relayState: RemoteRelayLifecycleState = RemoteRelayLifecycleState.IDLE
     private var networkKind: RemoteNetworkLifecycleKind = RemoteNetworkLifecycleKind.UNKNOWN
     private var readRecoveryPending: Boolean = false
+    private data class InFlightMutationEntry(
+        val operation: RemoteOperationKind,
+        val connectionEpoch: Long,
+    )
+
     private var lastWsSeq: Long = 0L
     private var lastAgUiEventId: String? = null
     private var lastComputerEventId: String? = null
-    private val inFlightMutations = LinkedHashMap<String, RemoteOperationKind>()
+    private var nextMutationNonce: Long = 1L
+    private val inFlightMutations = LinkedHashMap<String, InFlightMutationEntry>()
+    private val unknownOutcomeMutations = HashSet<String>()
     private val settledMutations = HashSet<String>()
     private val settledOrder = ArrayDeque<String>()
 
@@ -153,15 +162,12 @@ class RemoteContinuityLifecycle(
         return snapshot()
     }
 
-    override fun onRelayConnected(hostId: String?, wsSeq: Long?) {
+    override fun onRelayConnected(hostId: String?) {
         synchronized(lock) {
             if (revoked) return
             if (!matchesHostKeyLocked(hostId)) return
             relayState = RemoteRelayLifecycleState.CONNECTED
             readRecoveryPending = false
-            if (wsSeq != null && wsSeq > lastWsSeq) {
-                lastWsSeq = wsSeq
-            }
         }
     }
 
@@ -175,15 +181,34 @@ class RemoteContinuityLifecycle(
         }
     }
 
+    override fun onResyncCursorReset(hostId: String?, wsSeq: Long) {
+        synchronized(lock) {
+            if (revoked || wsSeq < 0L) return
+            if (!matchesHostKeyLocked(hostId)) return
+            lastWsSeq = wsSeq
+        }
+    }
+
     override fun onRelayDisconnected(hostId: String?) {
+        val matches = synchronized(lock) { matchesHostKeyLocked(hostId) }
+        if (!matches) return
         disconnectRelay()
     }
 
     fun disconnectRelay(nowMs: Long = clockMs()): RemoteDisconnectLifecycleOutcome {
         val (outcome, notifyAdapter) = synchronized(lock) {
+            val droppedEpoch = connectionEpoch
             connectionEpoch += 1L
             relayState = RemoteRelayLifecycleState.DISCONNECTED
             readRecoveryPending = !revoked
+            val staleKeys = inFlightMutations
+                .filterValues { it.connectionEpoch <= droppedEpoch }
+                .keys
+                .toList()
+            for (key in staleKeys) {
+                inFlightMutations.remove(key)
+                unknownOutcomeMutations.add(key)
+            }
             val shouldNotify = adapter.isEncryptedRemoteEnabled && adapter.trustState != DeviceTrustState.REVOKED
             RemoteDisconnectLifecycleOutcome(
                 relayState = relayState,
@@ -225,6 +250,8 @@ class RemoteContinuityLifecycle(
     }
 
     override fun onPermissionRevoked(hostId: String?) {
+        val matches = synchronized(lock) { matchesHostKeyLocked(hostId) }
+        if (!matches) return
         revokePermission()
     }
 
@@ -320,6 +347,12 @@ class RemoteContinuityLifecycle(
         true
     }
 
+    fun resetReadCursorOnResync(wsSeq: Long): Boolean = synchronized(lock) {
+        if (revoked || wsSeq < 0L) return@synchronized false
+        lastWsSeq = wsSeq
+        true
+    }
+
     fun buildReadRecoveryPlan(): RemoteReadRecoveryPlan = synchronized(lock) {
         buildReadRecoveryPlanLocked()
     }
@@ -328,6 +361,7 @@ class RemoteContinuityLifecycle(
         operation: RemoteOperationKind,
         clientMessageId: String? = null,
         token: RemoteLifecycleRequestToken? = null,
+        requestKey: String? = null,
     ): RemoteMutationRegistrationResult {
         val zeroRttForbidden = operation != RemoteOperationKind.READ
         val idempotencyContractExists = RemoteRetryPolicy.canAutoRetry(operation, clientMessageId)
@@ -337,6 +371,7 @@ class RemoteContinuityLifecycle(
                 if (disposition is RemoteResponseDisposition.Discard) {
                     return@synchronized RemoteMutationRegistrationResult(
                         accepted = false,
+                        mutationKey = null,
                         rejection = mapRejection(disposition.reason),
                         autoRetryAllowed = false,
                         idempotencyContractExists = idempotencyContractExists,
@@ -346,6 +381,7 @@ class RemoteContinuityLifecycle(
             } else if (revoked) {
                 return@synchronized RemoteMutationRegistrationResult(
                     accepted = false,
+                    mutationKey = null,
                     rejection = RemoteMutationRejectionReason.REVOKED,
                     autoRetryAllowed = false,
                     idempotencyContractExists = idempotencyContractExists,
@@ -355,16 +391,18 @@ class RemoteContinuityLifecycle(
             if (operation == RemoteOperationKind.READ) {
                 return@synchronized RemoteMutationRegistrationResult(
                     accepted = false,
+                    mutationKey = null,
                     rejection = RemoteMutationRejectionReason.READ_NOT_MUTATION,
                     autoRetryAllowed = false,
                     idempotencyContractExists = true,
                     zeroRttForbidden = false,
                 )
             }
-            val key = mutationKeyLocked(operation, clientMessageId)
+            val key = mutationKeyLocked(operation, clientMessageId, requestKey)
             if (inFlightMutations.containsKey(key)) {
                 return@synchronized RemoteMutationRegistrationResult(
                     accepted = false,
+                    mutationKey = key,
                     rejection = RemoteMutationRejectionReason.DUPLICATE_IN_FLIGHT,
                     autoRetryAllowed = false,
                     idempotencyContractExists = idempotencyContractExists,
@@ -374,15 +412,21 @@ class RemoteContinuityLifecycle(
             if (idempotencyContractExists && settledMutations.contains(key)) {
                 return@synchronized RemoteMutationRegistrationResult(
                     accepted = false,
+                    mutationKey = key,
                     rejection = RemoteMutationRejectionReason.DUPLICATE_SETTLED,
                     autoRetryAllowed = false,
                     idempotencyContractExists = idempotencyContractExists,
                     zeroRttForbidden = zeroRttForbidden,
                 )
             }
-            inFlightMutations[key] = operation
+            unknownOutcomeMutations.remove(key)
+            inFlightMutations[key] = InFlightMutationEntry(
+                operation = operation,
+                connectionEpoch = token?.connectionEpoch ?: connectionEpoch,
+            )
             RemoteMutationRegistrationResult(
                 accepted = true,
+                mutationKey = key,
                 rejection = null,
                 autoRetryAllowed = false,
                 idempotencyContractExists = idempotencyContractExists,
@@ -395,13 +439,19 @@ class RemoteContinuityLifecycle(
         operation: RemoteOperationKind,
         clientMessageId: String? = null,
         token: RemoteLifecycleRequestToken? = null,
+        mutationKeyOverride: String? = null,
     ): Boolean = synchronized(lock) {
         if (token != null && acceptDispositionLocked(token) !is RemoteResponseDisposition.Accept) {
             return@synchronized false
         }
         if (revoked) return@synchronized false
-        val key = mutationKeyLocked(operation, clientMessageId)
+        val key = if (!mutationKeyOverride.isNullOrEmpty()) {
+            mutationKeyOverride
+        } else {
+            existingOrIdempotentKeyLocked(operation, clientMessageId)
+        }
         val removed = inFlightMutations.remove(key) != null
+        unknownOutcomeMutations.remove(key)
         if (RemoteRetryPolicy.canAutoRetry(operation, clientMessageId) && settledMutations.add(key)) {
             settledOrder.addLast(key)
             if (settledOrder.size > MAX_SETTLED_MUTATIONS) {
@@ -410,6 +460,13 @@ class RemoteContinuityLifecycle(
             }
         }
         removed
+    }
+
+    fun releaseInFlightMutation(mutationKey: String?): Boolean {
+        if (mutationKey.isNullOrEmpty()) return false
+        return synchronized(lock) {
+            inFlightMutations.remove(mutationKey) != null
+        }
     }
 
     fun snapshot(): RemoteContinuityLifecycleSnapshot = synchronized(lock) {
@@ -429,6 +486,7 @@ class RemoteContinuityLifecycle(
             lastAgUiEventId = lastAgUiEventId,
             lastComputerEventId = lastComputerEventId,
             inFlightMutationCount = inFlightMutations.size,
+            unknownOutcomeMutationCount = unknownOutcomeMutations.size,
             settledMutationCount = settledMutations.size,
         )
     }
@@ -469,14 +527,34 @@ class RemoteContinuityLifecycle(
         requiresResync = readRecoveryPending,
     )
 
-    private fun mutationKeyLocked(
+    private fun existingOrIdempotentKeyLocked(
         operation: RemoteOperationKind,
         clientMessageId: String?,
     ): String {
         val scope = hostId.orEmpty()
         val trimmed = clientMessageId?.trim().orEmpty()
-        val suffix = if (trimmed.isEmpty()) "__op:${operation.name}" else trimmed
-        return "$scope\u0000${operation.name}\u0000$suffix"
+        if (trimmed.isNotEmpty()) {
+            return "$scope\u0000${operation.name}\u0000id:$trimmed"
+        }
+        return "$scope\u0000${operation.name}\u0000__op:${operation.name}"
+    }
+
+    private fun mutationKeyLocked(
+        operation: RemoteOperationKind,
+        clientMessageId: String?,
+        requestKey: String?,
+    ): String {
+        val scope = hostId.orEmpty()
+        val trimmed = clientMessageId?.trim().orEmpty()
+        if (trimmed.isNotEmpty()) {
+            return "$scope\u0000${operation.name}\u0000id:$trimmed"
+        }
+        val trimmedRequestKey = requestKey?.trim().orEmpty()
+        if (trimmedRequestKey.isNotEmpty()) {
+            return "$scope\u0000${operation.name}\u0000req:$trimmedRequestKey"
+        }
+        val nonce = nextMutationNonce++
+        return "$scope\u0000${operation.name}\u0000call:$nonce"
     }
 
     private fun resetReadCursorsLocked() {
@@ -487,6 +565,7 @@ class RemoteContinuityLifecycle(
 
     private fun clearMutationTrackingLocked() {
         inFlightMutations.clear()
+        unknownOutcomeMutations.clear()
         settledMutations.clear()
         settledOrder.clear()
     }

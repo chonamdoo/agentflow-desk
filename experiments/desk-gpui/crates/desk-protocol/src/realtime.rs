@@ -385,12 +385,14 @@ impl RealtimeHandle {
 
     pub fn replace_snapshot_for_epoch(&self, epoch: u64, snapshot: Snapshot) -> DeskState {
         let mut applied_caps = None;
+        let mut should_update_caps = false;
         self.state_tx.send_modify(|state| {
             let prev = self.applied_capabilities_epoch.load(Ordering::Acquire);
             let apply_caps = epoch >= prev;
             if apply_caps {
                 self.applied_capabilities_epoch
                     .store(epoch, Ordering::Release);
+                should_update_caps = true;
                 applied_caps = snapshot.capabilities.clone();
             }
             if snapshot.seq >= state.last_seq {
@@ -417,10 +419,10 @@ impl RealtimeHandle {
                 }
             }
         });
-        if let Some(caps) = applied_caps.as_ref()
+        if should_update_caps
             && let Ok(mut c) = self.continuity.lock()
         {
-            c.update_availability(None, Some(caps), None);
+            c.update_availability(None, Some(applied_caps.as_ref()), None);
         }
         self.state_rx.borrow().clone()
     }
@@ -524,11 +526,13 @@ impl RealtimeClient {
         ));
         initial_continuity.update_availability(
             None,
-            state_rx
-                .borrow()
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.capabilities.as_ref()),
+            Some(
+                state_rx
+                    .borrow()
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.capabilities.as_ref()),
+            ),
             None,
         );
         let continuity = Arc::new(Mutex::new(initial_continuity));
@@ -888,11 +892,13 @@ impl RealtimeLoop {
                     .count();
                 let mut effective_seq = next_seq;
                 let mut applied_caps = None;
+                let mut should_update_caps = false;
                 self.state_tx.send_modify(|state| {
                     let prev = self.applied_capabilities_epoch.load(Ordering::Acquire);
                     if epoch >= prev {
                         self.applied_capabilities_epoch
                             .store(epoch, Ordering::Release);
+                        should_update_caps = true;
                         applied_caps = snap.capabilities.clone();
                     } else {
                         snap.capabilities = state
@@ -912,10 +918,14 @@ impl RealtimeLoop {
                     state.last_error = None;
                 });
                 if let Ok(mut c) = self.continuity.lock() {
-                    if let Some(caps) = applied_caps.as_ref() {
-                        c.update_availability(None, Some(caps), None);
+                    if should_update_caps {
+                        c.update_availability(None, Some(applied_caps.as_ref()), None);
                     }
-                    c.record_read_cursor(Some(effective_seq), None, None, true);
+                    if reason == ResyncReason::ServerRestarted {
+                        c.reset_read_cursor_on_resync(effective_seq);
+                    } else {
+                        c.record_read_cursor(Some(effective_seq), None, None, true);
+                    }
                 }
                 self.send_subscribe(write, effective_seq).await?;
                 let _ = self.notice_tx.send(RealtimeNotice::Resynced {

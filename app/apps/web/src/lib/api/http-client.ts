@@ -220,7 +220,7 @@ function withoutSkipped(ids: readonly string[], skipped: readonly string[]): str
 
 export function createHttpClient(origin: string, opts: HttpClientOptions = {}): CodeDenClient {
   let socket: RealtimeSocket | undefined;
-  const continuityLifecycle = new RemoteContinuityLifecycle({ hostId: origin });
+  let continuityLifecycle = new RemoteContinuityLifecycle({ hostId: origin });
   const fileCache = new Map<
     string,
     { at: number; epoch: number; accountScope: string | null; list: SessionFileList }
@@ -239,7 +239,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
   const { get, post, call } = http;
   const wsBase = origin.replace(/^http/, "ws");
   socket = new RealtimeSocket(`${wsBase}/ws`, {
-    continuityLifecycle,
+    getContinuityLifecycle: () => continuityLifecycle,
     onAuthRevoked: (reason) => {
       continuityLifecycle.onPermissionRevoked();
       fileCache.clear();
@@ -310,8 +310,16 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     draftIdentity: httpDraftIdentity(origin),
     getSnapshot: () =>
       coalesceSnapshotRequest(client, async () => {
+        const startedRevoked = continuityLifecycle.snapshot().revoked;
+        const requestLifecycle = continuityLifecycle;
+        const token = requestLifecycle.captureRequestToken();
         const snapshot = await get("/snapshot", (v) => Snapshot.parse(v));
-        continuityLifecycle.updateAvailability({ capabilities: snapshot.capabilities });
+        if (startedRevoked) {
+          continuityLifecycle = new RemoteContinuityLifecycle({ hostId: origin });
+          continuityLifecycle.updateAvailability({ capabilities: snapshot.capabilities });
+        } else if (requestLifecycle.shouldAcceptResponse(token).accept) {
+          requestLifecycle.updateAvailability({ capabilities: snapshot.capabilities });
+        }
         return snapshot;
       }),
     getSessionSnapshot: (id, query = {}) => {
@@ -344,15 +352,38 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     getToolOutput: (id, itemId) =>
       get(`/sessions/${enc(id)}/items/${enc(itemId)}/output`, (v) => ToolOutputResponse.parse(v)),
     async sendMessage(id, input, mode, opts) {
+      const clientMessageId = resolveClientMessageId(opts?.clientMessageId);
       const body: SendMessageRequestInit = {
         input,
         whenBusy: whenBusy[mode],
-        clientMessageId: resolveClientMessageId(opts?.clientMessageId),
+        clientMessageId,
         ...(opts?.materialRef ? { materialRef: opts.materialRef } : {}),
         ...(opts?.clientMessageId ? { clientMessageId: opts.clientMessageId } : {}),
         ...(opts?.serviceTier !== undefined ? { serviceTier: opts.serviceTier } : {}),
       };
-      await post(`/sessions/${enc(id)}/messages`, body);
+      const requestLifecycle = continuityLifecycle;
+      const token = requestLifecycle.captureRequestToken();
+      const registration = requestLifecycle.registerMutation(
+        "send_message",
+        clientMessageId,
+        token,
+      );
+      try {
+        await post(`/sessions/${enc(id)}/messages`, body);
+        if (registration.accepted) {
+          requestLifecycle.settleMutation(
+            "send_message",
+            clientMessageId,
+            token,
+            registration.mutationKey,
+          );
+        }
+      } catch (err) {
+        if (registration.accepted) {
+          requestLifecycle.releaseInFlightMutation(registration.mutationKey);
+        }
+        throw err;
+      }
     },
     async interrupt(id) {
       await post(`/sessions/${enc(id)}/interrupt`);

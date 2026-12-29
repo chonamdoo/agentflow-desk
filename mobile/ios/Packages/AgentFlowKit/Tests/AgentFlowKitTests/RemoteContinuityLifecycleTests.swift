@@ -87,6 +87,9 @@ final class RemoteContinuityLifecycleTests: XCTestCase {
             updateCapability: true
         )
         XCTAssertTrue(lifecycle.isEncryptedRemoteExposed)
+        XCTAssertTrue(lifecycle.recordReadCursor(wsSeq: 500, uiApplied: true))
+        XCTAssertTrue(lifecycle.resetReadCursorOnResync(wsSeq: 3))
+        XCTAssertEqual(lifecycle.snapshot().lastWsSeq, 3)
         XCTAssertTrue(lifecycle.recordReadCursor(wsSeq: 12, uiApplied: true))
         let tokenA = lifecycle.captureRequestToken()
         let send = RemoteRequestDescriptor(kind: .messageSend, clientMessageId: "cmsg-1")
@@ -100,10 +103,20 @@ final class RemoteContinuityLifecycleTests: XCTestCase {
         XCTAssertFalse(dup.accepted)
         XCTAssertEqual(dup.rejection, .duplicateInFlight)
 
+        let approveA = lifecycle.registerMutation(request: RemoteRequestDescriptor(kind: .approve), token: tokenA)
+        let approveB = lifecycle.registerMutation(request: RemoteRequestDescriptor(kind: .approve), token: tokenA)
+        XCTAssertTrue(approveA.accepted)
+        XCTAssertTrue(approveB.accepted)
+        XCTAssertNotEqual(approveA.mutationKey, approveB.mutationKey)
+
         XCTAssertTrue(lifecycle.settleMutation(request: send, token: tokenA))
         let dupSettled = lifecycle.registerMutation(request: send, token: tokenA)
         XCTAssertFalse(dupSettled.accepted)
         XCTAssertEqual(dupSettled.rejection, .duplicateSettled)
+
+        lifecycle.onRelayDisconnected(nowMs: 1_500)
+        XCTAssertEqual(lifecycle.snapshot().inFlightMutationCount, 0)
+        XCTAssertEqual(lifecycle.snapshot().unknownOutcomeMutationCount, 2)
 
         let switched = lifecycle.onHostSwitched(to: "host-b", nowMs: 2_000)
         XCTAssertFalse(switched.encryptedRemoteExposed)

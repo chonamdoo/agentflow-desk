@@ -102,6 +102,7 @@ public enum RemoteMutationRejectionReason: String, Sendable, Equatable {
 
 public struct RemoteMutationRegistrationResult: Sendable, Equatable {
     public let accepted: Bool
+    public let mutationKey: String?
     public let rejection: RemoteMutationRejectionReason?
     public let autoRetryAllowed: Bool
     public let idempotencyContractExists: Bool
@@ -124,6 +125,7 @@ public struct RemoteContinuityLifecycleSnapshot: Sendable, Equatable {
     public let lastAgUiEventId: String?
     public let lastComputerEventId: String?
     public let inFlightMutationCount: Int
+    public let unknownOutcomeMutationCount: Int
     public let settledMutationCount: Int
 }
 
@@ -163,10 +165,17 @@ public final class RemoteContinuityLifecycle: @unchecked Sendable {
     private var relayState: RemoteRelayLifecycleState = .idle
     private var networkKind: RemoteNetworkLifecycleKind = .unknown
     private var readRecoveryPending = false
+    private struct InFlightMutationEntry {
+        let kind: RemoteRequestKind
+        let connectionEpoch: UInt64
+    }
+
     private var lastWsSeq: Int64 = 0
     private var lastAgUiEventId: String?
     private var lastComputerEventId: String?
-    private var inFlightMutations: [String: RemoteRequestKind] = [:]
+    private var nextMutationNonce: UInt64 = 1
+    private var inFlightMutations: [String: InFlightMutationEntry] = [:]
+    private var unknownOutcomeMutations: Set<String> = []
     private var settledMutations: Set<String> = []
     private var settledOrder: [String] = []
 
@@ -273,9 +282,17 @@ public final class RemoteContinuityLifecycle: @unchecked Sendable {
     @discardableResult
     public func onRelayDisconnected(nowMs: Int64 = RemoteContinuityLifecycle.currentUnixMs()) -> RemoteDisconnectLifecycleOutcome {
         let outcome = lock.withLock { () -> (RemoteDisconnectLifecycleOutcome, Bool) in
+            let droppedEpoch = connectionEpoch
             connectionEpoch &+= 1
             relayState = .disconnected
             readRecoveryPending = !revoked
+            let staleKeys = inFlightMutations.compactMap { entry in
+                entry.value.connectionEpoch <= droppedEpoch ? entry.key : nil
+            }
+            for key in staleKeys {
+                inFlightMutations.removeValue(forKey: key)
+                unknownOutcomeMutations.insert(key)
+            }
             let notify = adapter.isEncryptedRemoteEnabled && adapter.stateMachine.isTrusted
             let result = RemoteDisconnectLifecycleOutcome(
                 relayState: relayState,
@@ -411,6 +428,15 @@ public final class RemoteContinuityLifecycle: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    public func resetReadCursorOnResync(wsSeq: Int64) -> Bool {
+        lock.withLock {
+            guard !revoked, wsSeq >= 0 else { return false }
+            lastWsSeq = wsSeq
+            return true
+        }
+    }
+
     public func buildReadRecoveryPlan() -> RemoteReadRecoveryPlan {
         lock.withLock { buildReadRecoveryPlanLocked() }
     }
@@ -418,7 +444,8 @@ public final class RemoteContinuityLifecycle: @unchecked Sendable {
     @discardableResult
     public func registerMutation(
         request: RemoteRequestDescriptor,
-        token: RemoteLifecycleRequestToken? = nil
+        token: RemoteLifecycleRequestToken? = nil,
+        requestKey: String? = nil
     ) -> RemoteMutationRegistrationResult {
         let zeroRttForbidden = request.kind != .idempotentRead
         let idempotencyContractExists = RemoteRetryPolicy.canAutoRetry(request: request)
@@ -427,6 +454,7 @@ public final class RemoteContinuityLifecycle: @unchecked Sendable {
                 if case let .discard(reason) = acceptDispositionLocked(token) {
                     return RemoteMutationRegistrationResult(
                         accepted: false,
+                        mutationKey: nil,
                         rejection: mapRejection(reason),
                         autoRetryAllowed: false,
                         idempotencyContractExists: idempotencyContractExists,
@@ -436,6 +464,7 @@ public final class RemoteContinuityLifecycle: @unchecked Sendable {
             } else if revoked {
                 return RemoteMutationRegistrationResult(
                     accepted: false,
+                    mutationKey: nil,
                     rejection: .revoked,
                     autoRetryAllowed: false,
                     idempotencyContractExists: idempotencyContractExists,
@@ -445,16 +474,18 @@ public final class RemoteContinuityLifecycle: @unchecked Sendable {
             if request.kind == .idempotentRead {
                 return RemoteMutationRegistrationResult(
                     accepted: false,
+                    mutationKey: nil,
                     rejection: .readNotMutation,
                     autoRetryAllowed: false,
                     idempotencyContractExists: true,
                     zeroRttForbidden: false
                 )
             }
-            let key = mutationKeyLocked(request)
+            let key = mutationKeyLocked(request, requestKey: requestKey)
             if inFlightMutations[key] != nil {
                 return RemoteMutationRegistrationResult(
                     accepted: false,
+                    mutationKey: key,
                     rejection: .duplicateInFlight,
                     autoRetryAllowed: false,
                     idempotencyContractExists: idempotencyContractExists,
@@ -464,15 +495,21 @@ public final class RemoteContinuityLifecycle: @unchecked Sendable {
             if idempotencyContractExists && settledMutations.contains(key) {
                 return RemoteMutationRegistrationResult(
                     accepted: false,
+                    mutationKey: key,
                     rejection: .duplicateSettled,
                     autoRetryAllowed: false,
                     idempotencyContractExists: idempotencyContractExists,
                     zeroRttForbidden: zeroRttForbidden
                 )
             }
-            inFlightMutations[key] = request.kind
+            unknownOutcomeMutations.remove(key)
+            inFlightMutations[key] = InFlightMutationEntry(
+                kind: request.kind,
+                connectionEpoch: token?.connectionEpoch ?? connectionEpoch
+            )
             return RemoteMutationRegistrationResult(
                 accepted: true,
+                mutationKey: key,
                 rejection: nil,
                 autoRetryAllowed: false,
                 idempotencyContractExists: idempotencyContractExists,
@@ -484,15 +521,22 @@ public final class RemoteContinuityLifecycle: @unchecked Sendable {
     @discardableResult
     public func settleMutation(
         request: RemoteRequestDescriptor,
-        token: RemoteLifecycleRequestToken? = nil
+        token: RemoteLifecycleRequestToken? = nil,
+        mutationKeyOverride: String? = nil
     ) -> Bool {
         lock.withLock {
             if let token {
                 guard case .accept = acceptDispositionLocked(token) else { return false }
             }
             guard !revoked else { return false }
-            let key = mutationKeyLocked(request)
+            let key: String
+            if let mutationKeyOverride, !mutationKeyOverride.isEmpty {
+                key = mutationKeyOverride
+            } else {
+                key = existingOrIdempotentKeyLocked(request)
+            }
             let removed = inFlightMutations.removeValue(forKey: key) != nil
+            unknownOutcomeMutations.remove(key)
             if RemoteRetryPolicy.canAutoRetry(request: request) && !settledMutations.contains(key) {
                 settledMutations.insert(key)
                 settledOrder.append(key)
@@ -502,6 +546,14 @@ public final class RemoteContinuityLifecycle: @unchecked Sendable {
                 }
             }
             return removed
+        }
+    }
+
+    @discardableResult
+    public func releaseInFlightMutation(mutationKey: String?) -> Bool {
+        guard let mutationKey, !mutationKey.isEmpty else { return false }
+        return lock.withLock {
+            inFlightMutations.removeValue(forKey: mutationKey) != nil
         }
     }
 
@@ -523,6 +575,7 @@ public final class RemoteContinuityLifecycle: @unchecked Sendable {
                 lastAgUiEventId: lastAgUiEventId,
                 lastComputerEventId: lastComputerEventId,
                 inFlightMutationCount: inFlightMutations.count,
+                unknownOutcomeMutationCount: unknownOutcomeMutations.count,
                 settledMutationCount: settledMutations.count
             )
         }
@@ -560,11 +613,31 @@ public final class RemoteContinuityLifecycle: @unchecked Sendable {
         )
     }
 
-    private func mutationKeyLocked(_ request: RemoteRequestDescriptor) -> String {
+    private func existingOrIdempotentKeyLocked(_ request: RemoteRequestDescriptor) -> String {
         let scope = hostId ?? ""
         let trimmed = request.clientMessageId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let suffix = trimmed.isEmpty ? "__op:\(request.kind.rawValue)" : trimmed
-        return "\(scope)\0\(request.kind.rawValue)\0\(suffix)"
+        if !trimmed.isEmpty {
+            return "\(scope)\0\(request.kind.rawValue)\0id:\(trimmed)"
+        }
+        return "\(scope)\0\(request.kind.rawValue)\0__op:\(request.kind.rawValue)"
+    }
+
+    private func mutationKeyLocked(
+        _ request: RemoteRequestDescriptor,
+        requestKey: String?
+    ) -> String {
+        let scope = hostId ?? ""
+        let trimmed = request.clientMessageId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            return "\(scope)\0\(request.kind.rawValue)\0id:\(trimmed)"
+        }
+        let trimmedRequestKey = requestKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedRequestKey.isEmpty {
+            return "\(scope)\0\(request.kind.rawValue)\0req:\(trimmedRequestKey)"
+        }
+        let nonce = nextMutationNonce
+        nextMutationNonce &+= 1
+        return "\(scope)\0\(request.kind.rawValue)\0call:\(nonce)"
     }
 
     private func resetReadCursorsLocked() {
@@ -575,6 +648,7 @@ public final class RemoteContinuityLifecycle: @unchecked Sendable {
 
     private func clearMutationTrackingLocked() {
         inFlightMutations.removeAll()
+        unknownOutcomeMutations.removeAll()
         settledMutations.removeAll()
         settledOrder.removeAll()
     }

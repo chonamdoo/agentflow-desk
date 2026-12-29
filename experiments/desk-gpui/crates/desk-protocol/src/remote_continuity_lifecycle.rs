@@ -116,9 +116,10 @@ pub enum MutationRejectionReason {
     DuplicateSettled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutationRegistrationResult {
     pub accepted: bool,
+    pub mutation_key: Option<String>,
     pub rejection: Option<MutationRejectionReason>,
     pub auto_retry_allowed: bool,
     pub idempotency_contract_exists: bool,
@@ -142,6 +143,7 @@ pub struct RemoteContinuityLifecycleSnapshot {
     pub last_ag_ui_event_id: Option<String>,
     pub last_computer_event_id: Option<String>,
     pub in_flight_mutation_count: usize,
+    pub unknown_outcome_mutation_count: usize,
     pub settled_mutation_count: usize,
 }
 
@@ -169,6 +171,11 @@ pub fn is_encrypted_remote_exposure_allowed(
 }
 
 #[derive(Debug)]
+struct InFlightMutationEntry {
+    connection_epoch: u64,
+}
+
+#[derive(Debug)]
 pub struct RemoteContinuityLifecycle {
     adapter: RemoteContinuityAdapter,
     host_id: Option<String>,
@@ -184,7 +191,9 @@ pub struct RemoteContinuityLifecycle {
     last_ws_seq: u64,
     last_ag_ui_event_id: Option<String>,
     last_computer_event_id: Option<String>,
-    in_flight_mutations: BTreeMap<String, &'static str>,
+    next_mutation_nonce: u64,
+    in_flight_mutations: BTreeMap<String, InFlightMutationEntry>,
+    unknown_outcome_mutations: BTreeSet<String>,
     settled_mutations: BTreeSet<String>,
     settled_order: VecDeque<String>,
 }
@@ -215,7 +224,9 @@ impl RemoteContinuityLifecycle {
             last_ws_seq: 0,
             last_ag_ui_event_id: None,
             last_computer_event_id: None,
+            next_mutation_nonce: 1,
             in_flight_mutations: BTreeMap::new(),
+            unknown_outcome_mutations: BTreeSet::new(),
             settled_mutations: BTreeSet::new(),
             settled_order: VecDeque::new(),
         }
@@ -235,7 +246,7 @@ impl RemoteContinuityLifecycle {
     pub fn update_availability(
         &mut self,
         opt_in_enabled: Option<bool>,
-        capabilities: Option<&Capabilities>,
+        capabilities: Option<Option<&Capabilities>>,
         required_verification_passed: Option<bool>,
     ) -> bool {
         if self.revoked {
@@ -247,9 +258,8 @@ impl RemoteContinuityLifecycle {
         if let Some(opt_in) = opt_in_enabled {
             self.opt_in_enabled = opt_in;
         }
-        if capabilities.is_some() {
-            self.server_capability_available =
-                is_encrypted_remote_capability_available(capabilities);
+        if let Some(caps) = capabilities {
+            self.server_capability_available = is_encrypted_remote_capability_available(caps);
         }
         if let Some(verified) = required_verification_passed {
             self.required_verification_passed = verified;
@@ -315,9 +325,20 @@ impl RemoteContinuityLifecycle {
     }
 
     pub fn on_relay_disconnected(&mut self, now_ms: u64) -> DisconnectLifecycleOutcome {
+        let dropped_epoch = self.connection_epoch;
         self.connection_epoch = self.connection_epoch.saturating_add(1);
         self.relay_state = RemoteRelayLifecycleState::Disconnected;
         self.read_recovery_pending = !self.revoked;
+        let stale_keys: Vec<String> = self
+            .in_flight_mutations
+            .iter()
+            .filter(|(_, entry)| entry.connection_epoch <= dropped_epoch)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale_keys {
+            self.in_flight_mutations.remove(&key);
+            self.unknown_outcome_mutations.insert(key);
+        }
         if self.adapter.is_enabled() && self.adapter.trust_state() != DeviceTrustState::Revoked {
             let _ = self
                 .adapter
@@ -367,10 +388,14 @@ impl RemoteContinuityLifecycle {
         self.read_recovery_pending = false;
         self.reset_read_cursors();
         self.clear_mutation_tracking();
-        if self.adapter.is_enabled() && self.adapter.trust_state() != DeviceTrustState::Revoked {
-            let _ = self
-                .adapter
-                .disconnect(DisconnectKind::DeviceRevoked, now_ms);
+        if self.adapter.trust_state() != DeviceTrustState::Revoked {
+            if self.adapter.is_enabled() {
+                let _ = self
+                    .adapter
+                    .disconnect(DisconnectKind::DeviceRevoked, now_ms);
+            } else {
+                self.adapter.revoke_disabled();
+            }
         }
         RevocationLifecycleOutcome {
             revoked: true,
@@ -453,6 +478,14 @@ impl RemoteContinuityLifecycle {
         true
     }
 
+    pub fn reset_read_cursor_on_resync(&mut self, ws_seq: u64) -> bool {
+        if self.revoked {
+            return false;
+        }
+        self.last_ws_seq = ws_seq;
+        true
+    }
+
     pub fn build_read_recovery_plan(&self) -> ReadRecoveryPlan {
         ReadRecoveryPlan {
             host_id: self.host_id.clone(),
@@ -470,6 +503,15 @@ impl RemoteContinuityLifecycle {
         request: &RemoteRequestKind,
         token: Option<&LifecycleRequestToken>,
     ) -> MutationRegistrationResult {
+        self.register_mutation_with_key(request, token, None)
+    }
+
+    pub fn register_mutation_with_key(
+        &mut self,
+        request: &RemoteRequestKind,
+        token: Option<&LifecycleRequestToken>,
+        request_key: Option<&str>,
+    ) -> MutationRegistrationResult {
         let zero_rtt_forbidden = !matches!(request, RemoteRequestKind::Read);
         let idempotency_contract_exists = can_auto_retry(request);
         if let Some(tok) = token {
@@ -478,6 +520,7 @@ impl RemoteContinuityLifecycle {
                 ResponseDisposition::Discard(reason) => {
                     return MutationRegistrationResult {
                         accepted: false,
+                        mutation_key: None,
                         rejection: Some(map_rejection(reason)),
                         auto_retry_allowed: false,
                         idempotency_contract_exists,
@@ -488,6 +531,7 @@ impl RemoteContinuityLifecycle {
         } else if self.revoked {
             return MutationRegistrationResult {
                 accepted: false,
+                mutation_key: None,
                 rejection: Some(MutationRejectionReason::Revoked),
                 auto_retry_allowed: false,
                 idempotency_contract_exists,
@@ -497,17 +541,18 @@ impl RemoteContinuityLifecycle {
         if matches!(request, RemoteRequestKind::Read) {
             return MutationRegistrationResult {
                 accepted: false,
+                mutation_key: None,
                 rejection: Some(MutationRejectionReason::ReadNotMutation),
                 auto_retry_allowed: false,
                 idempotency_contract_exists: true,
                 zero_rtt_forbidden: false,
             };
         }
-        let op = request_label(request);
-        let key = self.mutation_key(request);
+        let key = self.mutation_key(request, request_key);
         if self.in_flight_mutations.contains_key(&key) {
             return MutationRegistrationResult {
                 accepted: false,
+                mutation_key: Some(key),
                 rejection: Some(MutationRejectionReason::DuplicateInFlight),
                 auto_retry_allowed: false,
                 idempotency_contract_exists,
@@ -517,15 +562,26 @@ impl RemoteContinuityLifecycle {
         if idempotency_contract_exists && self.settled_mutations.contains(&key) {
             return MutationRegistrationResult {
                 accepted: false,
+                mutation_key: Some(key),
                 rejection: Some(MutationRejectionReason::DuplicateSettled),
                 auto_retry_allowed: false,
                 idempotency_contract_exists,
                 zero_rtt_forbidden,
             };
         }
-        self.in_flight_mutations.insert(key, op);
+        let entry_epoch = token
+            .map(|t| t.connection_epoch)
+            .unwrap_or(self.connection_epoch);
+        self.unknown_outcome_mutations.remove(&key);
+        self.in_flight_mutations.insert(
+            key.clone(),
+            InFlightMutationEntry {
+                connection_epoch: entry_epoch,
+            },
+        );
         MutationRegistrationResult {
             accepted: true,
+            mutation_key: Some(key),
             rejection: None,
             auto_retry_allowed: false,
             idempotency_contract_exists,
@@ -538,6 +594,15 @@ impl RemoteContinuityLifecycle {
         request: &RemoteRequestKind,
         token: Option<&LifecycleRequestToken>,
     ) -> bool {
+        self.settle_mutation_with_key(request, token, None)
+    }
+
+    pub fn settle_mutation_with_key(
+        &mut self,
+        request: &RemoteRequestKind,
+        token: Option<&LifecycleRequestToken>,
+        mutation_key_override: Option<&str>,
+    ) -> bool {
         if let Some(tok) = token
             && self.should_accept_response(tok) != ResponseDisposition::Accept
         {
@@ -546,8 +611,12 @@ impl RemoteContinuityLifecycle {
         if self.revoked {
             return false;
         }
-        let key = self.mutation_key(request);
+        let key = mutation_key_override
+            .filter(|k| !k.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.existing_or_idempotent_key(request));
         let removed = self.in_flight_mutations.remove(&key).is_some();
+        self.unknown_outcome_mutations.remove(&key);
         if can_auto_retry(request) && self.settled_mutations.insert(key.clone()) {
             self.settled_order.push_back(key);
             if self.settled_order.len() > MAX_SETTLED_MUTATIONS
@@ -557,6 +626,13 @@ impl RemoteContinuityLifecycle {
             }
         }
         removed
+    }
+
+    pub fn release_in_flight_mutation(&mut self, mutation_key: &str) -> bool {
+        if mutation_key.is_empty() {
+            return false;
+        }
+        self.in_flight_mutations.remove(mutation_key).is_some()
     }
 
     pub fn snapshot(&self) -> RemoteContinuityLifecycleSnapshot {
@@ -576,21 +652,40 @@ impl RemoteContinuityLifecycle {
             last_ag_ui_event_id: self.last_ag_ui_event_id.clone(),
             last_computer_event_id: self.last_computer_event_id.clone(),
             in_flight_mutation_count: self.in_flight_mutations.len(),
+            unknown_outcome_mutation_count: self.unknown_outcome_mutations.len(),
             settled_mutation_count: self.settled_mutations.len(),
         }
     }
 
-    fn mutation_key(&self, request: &RemoteRequestKind) -> String {
+    fn existing_or_idempotent_key(&self, request: &RemoteRequestKind) -> String {
         let host = self.host_id.as_deref().unwrap_or("");
         let label = request_label(request);
         match request {
             RemoteRequestKind::SendMessage { client_message_id }
                 if !client_message_id.trim().is_empty() =>
             {
-                format!("{host}\0{label}\0{}", client_message_id.trim())
+                format!("{host}\0{label}\0id:{}", client_message_id.trim())
             }
             _ => format!("{host}\0{label}\0__op:{label}"),
         }
+    }
+
+    fn mutation_key(&mut self, request: &RemoteRequestKind, request_key: Option<&str>) -> String {
+        let host = self.host_id.as_deref().unwrap_or("");
+        let label = request_label(request);
+        if let RemoteRequestKind::SendMessage { client_message_id } = request
+            && !client_message_id.trim().is_empty()
+        {
+            return format!("{host}\0{label}\0id:{}", client_message_id.trim());
+        }
+        if let Some(key) = request_key
+            && !key.trim().is_empty()
+        {
+            return format!("{host}\0{label}\0req:{}", key.trim());
+        }
+        let nonce = self.next_mutation_nonce;
+        self.next_mutation_nonce = self.next_mutation_nonce.saturating_add(1);
+        format!("{host}\0{label}\0call:{nonce}")
     }
 
     fn reset_read_cursors(&mut self) {
@@ -601,6 +696,7 @@ impl RemoteContinuityLifecycle {
 
     fn clear_mutation_tracking(&mut self) {
         self.in_flight_mutations.clear();
+        self.unknown_outcome_mutations.clear();
         self.settled_mutations.clear();
         self.settled_order.clear();
     }
@@ -747,8 +843,15 @@ mod tests {
     fn discards_late_responses_after_host_switch_and_deduplicates_mutations() {
         let mut lifecycle = RemoteContinuityLifecycle::disabled(Some("https://host-a".into()));
         let caps = available_caps();
-        lifecycle.update_availability(Some(true), Some(&caps), Some(true));
+        lifecycle.update_availability(Some(true), Some(Some(&caps)), Some(true));
         assert!(lifecycle.can_expose_encrypted_remote());
+        lifecycle.update_availability(None, Some(None), None);
+        assert!(!lifecycle.can_expose_encrypted_remote());
+        lifecycle.update_availability(Some(true), Some(Some(&caps)), Some(true));
+        assert!(lifecycle.can_expose_encrypted_remote());
+        lifecycle.record_read_cursor(Some(500), None, None, true);
+        assert!(lifecycle.reset_read_cursor_on_resync(3));
+        assert_eq!(lifecycle.snapshot().last_ws_seq, 3);
         lifecycle.record_read_cursor(Some(10), None, None, true);
         let token_a = lifecycle.capture_request_token();
         let send = RemoteRequestKind::SendMessage {
@@ -767,6 +870,12 @@ mod tests {
             Some(MutationRejectionReason::DuplicateInFlight)
         );
 
+        let approve_a = lifecycle.register_mutation(&RemoteRequestKind::Approve, Some(&token_a));
+        let approve_b = lifecycle.register_mutation(&RemoteRequestKind::Approve, Some(&token_a));
+        assert!(approve_a.accepted);
+        assert!(approve_b.accepted);
+        assert_ne!(approve_a.mutation_key, approve_b.mutation_key);
+
         assert!(lifecycle.settle_mutation(&send, Some(&token_a)));
         let dup_settled = lifecycle.register_mutation(&send, Some(&token_a));
         assert!(!dup_settled.accepted);
@@ -774,6 +883,12 @@ mod tests {
             dup_settled.rejection,
             Some(MutationRejectionReason::DuplicateSettled)
         );
+
+        let approve_c = lifecycle.register_mutation(&RemoteRequestKind::Approve, Some(&token_a));
+        assert!(approve_c.accepted);
+        lifecycle.on_relay_disconnected(1_500);
+        assert_eq!(lifecycle.snapshot().in_flight_mutation_count, 0);
+        assert!(lifecycle.snapshot().unknown_outcome_mutation_count >= 1);
 
         let switched = lifecycle.on_host_switched(Some("https://host-b".into()), 2_000);
         assert!(!switched.encrypted_remote_exposed);
@@ -790,6 +905,7 @@ mod tests {
         assert!(revoked.revoked);
         assert!(revoked.cleared_read_state);
         assert!(revoked.cleared_mutations);
+        assert_eq!(lifecycle.adapter().trust_state(), DeviceTrustState::Revoked);
         assert!(!lifecycle.on_background_return().should_recover_reads);
     }
 }

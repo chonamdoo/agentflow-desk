@@ -90,6 +90,7 @@ export interface BackgroundReturnOutcome {
 
 export interface MutationRegistrationResult {
   readonly accepted: boolean;
+  readonly mutationKey: string | null;
   readonly reason:
     | "accepted"
     | "revoked"
@@ -120,6 +121,7 @@ export interface RemoteContinuityLifecycleSnapshot {
   readonly lastAgUiEventId: string | null;
   readonly lastComputerEventId: string | null;
   readonly inFlightMutationCount: number;
+  readonly unknownOutcomeMutationCount: number;
   readonly settledMutationCount: number;
 }
 
@@ -130,6 +132,11 @@ export interface RemoteContinuityLifecycleOptions {
   readonly adapter?: RemoteContinuityAdapter;
   readonly adapterConfig?: Partial<RemoteContinuityAdapterConfig>;
   readonly now?: () => number;
+}
+
+interface InFlightMutationEntry {
+  readonly operation: RemoteOperationKind;
+  readonly connectionEpoch: number;
 }
 
 function isEncryptedRemoteCapabilityAvailable(capabilities: CapabilitiesLike | undefined): boolean {
@@ -162,7 +169,9 @@ export class RemoteContinuityLifecycle {
   private lastWsSeq = 0;
   private lastAgUiEventId: string | null = null;
   private lastComputerEventId: string | null = null;
-  private readonly inFlightMutations = new Map<string, RemoteOperationKind>();
+  private nextMutationNonce = 1;
+  private readonly inFlightMutations = new Map<string, InFlightMutationEntry>();
+  private readonly unknownOutcomeMutations = new Set<string>();
   private readonly settledMutations = new Set<string>();
   private readonly settledOrder: string[] = [];
 
@@ -210,7 +219,7 @@ export class RemoteContinuityLifecycle {
     if (input.optInEnabled !== undefined) {
       this.optInEnabled = input.optInEnabled === true;
     }
-    if (input.capabilities !== undefined) {
+    if ("capabilities" in input) {
       this.serverCapabilityAvailable = isEncryptedRemoteCapabilityAvailable(input.capabilities);
     }
     if (input.requiredVerificationPassed !== undefined) {
@@ -274,9 +283,16 @@ export class RemoteContinuityLifecycle {
   }
 
   onRelayDisconnected(nowMs = this.now()): DisconnectLifecycleOutcome {
+    const droppedEpoch = this.connectionEpoch;
     this.connectionEpoch += 1;
     this.relayState = "disconnected";
     this.readRecoveryPending = !this.revoked;
+    for (const [key, entry] of this.inFlightMutations) {
+      if (entry.connectionEpoch <= droppedEpoch) {
+        this.inFlightMutations.delete(key);
+        this.unknownOutcomeMutations.add(key);
+      }
+    }
     if (this.adapter.isEnabled() && !this.adapter.isRevoked()) {
       this.adapter.disconnect("transport_lost", nowMs);
     }
@@ -397,6 +413,14 @@ export class RemoteContinuityLifecycle {
     return true;
   }
 
+  resetReadCursorOnResync(wsSeq: number): boolean {
+    if (this.revoked || !Number.isInteger(wsSeq) || wsSeq < 0) {
+      return false;
+    }
+    this.lastWsSeq = wsSeq;
+    return true;
+  }
+
   buildReadRecoveryPlan(): ReadRecoveryPlan {
     return {
       hostId: this.hostId,
@@ -413,6 +437,7 @@ export class RemoteContinuityLifecycle {
     operation: RemoteOperationKind,
     clientMessageId: string | null | undefined,
     token?: LifecycleRequestToken,
+    requestKey?: string | null,
   ): MutationRegistrationResult {
     const zeroRttForbidden = isZeroRttForbiddenOperation(operation);
     const idempotencyContractExists = canAutoRetry({
@@ -424,6 +449,7 @@ export class RemoteContinuityLifecycle {
       if (!disposition.accept) {
         return {
           accepted: false,
+          mutationKey: null,
           reason: disposition.reason,
           autoRetryAllowed: false,
           idempotencyContractExists,
@@ -433,6 +459,7 @@ export class RemoteContinuityLifecycle {
     } else if (this.revoked) {
       return {
         accepted: false,
+        mutationKey: null,
         reason: "revoked",
         autoRetryAllowed: false,
         idempotencyContractExists,
@@ -442,16 +469,18 @@ export class RemoteContinuityLifecycle {
     if (operation === "read") {
       return {
         accepted: false,
+        mutationKey: null,
         reason: "read_not_mutation",
         autoRetryAllowed: false,
         idempotencyContractExists: true,
         zeroRttForbidden: false,
       };
     }
-    const key = this.mutationKey(operation, clientMessageId);
+    const key = this.mutationKey(operation, clientMessageId, requestKey);
     if (this.inFlightMutations.has(key)) {
       return {
         accepted: false,
+        mutationKey: key,
         reason: "duplicate_in_flight",
         autoRetryAllowed: false,
         idempotencyContractExists,
@@ -461,15 +490,21 @@ export class RemoteContinuityLifecycle {
     if (idempotencyContractExists && this.settledMutations.has(key)) {
       return {
         accepted: false,
+        mutationKey: key,
         reason: "duplicate_settled",
         autoRetryAllowed: false,
         idempotencyContractExists,
         zeroRttForbidden,
       };
     }
-    this.inFlightMutations.set(key, operation);
+    this.unknownOutcomeMutations.delete(key);
+    this.inFlightMutations.set(key, {
+      operation,
+      connectionEpoch: token ? token.connectionEpoch : this.connectionEpoch,
+    });
     return {
       accepted: true,
+      mutationKey: key,
       reason: "accepted",
       autoRetryAllowed: false,
       idempotencyContractExists,
@@ -481,6 +516,7 @@ export class RemoteContinuityLifecycle {
     operation: RemoteOperationKind,
     clientMessageId: string | null | undefined,
     token?: LifecycleRequestToken,
+    mutationKeyOverride?: string | null,
   ): boolean {
     if (token && !this.shouldAcceptResponse(token).accept) {
       return false;
@@ -488,8 +524,12 @@ export class RemoteContinuityLifecycle {
     if (this.revoked) {
       return false;
     }
-    const key = this.mutationKey(operation, clientMessageId);
+    const key =
+      typeof mutationKeyOverride === "string" && mutationKeyOverride.length > 0
+        ? mutationKeyOverride
+        : this.existingOrIdempotentKey(operation, clientMessageId);
     const removed = this.inFlightMutations.delete(key);
+    this.unknownOutcomeMutations.delete(key);
     const idempotencyContractExists = canAutoRetry({
       operation,
       clientMessageId: clientMessageId ?? undefined,
@@ -505,6 +545,13 @@ export class RemoteContinuityLifecycle {
       }
     }
     return removed;
+  }
+
+  releaseInFlightMutation(mutationKey: string | null | undefined): boolean {
+    if (typeof mutationKey !== "string" || mutationKey.length === 0) {
+      return false;
+    }
+    return this.inFlightMutations.delete(mutationKey);
   }
 
   snapshot(): RemoteContinuityLifecycleSnapshot {
@@ -524,20 +571,39 @@ export class RemoteContinuityLifecycle {
       lastAgUiEventId: this.lastAgUiEventId,
       lastComputerEventId: this.lastComputerEventId,
       inFlightMutationCount: this.inFlightMutations.size,
+      unknownOutcomeMutationCount: this.unknownOutcomeMutations.size,
       settledMutationCount: this.settledMutations.size,
     };
+  }
+
+  private existingOrIdempotentKey(
+    operation: RemoteOperationKind,
+    clientMessageId: string | null | undefined,
+  ): string {
+    const scope = this.hostId ?? "";
+    const trimmed = typeof clientMessageId === "string" ? clientMessageId.trim() : "";
+    if (trimmed.length > 0) {
+      return `${scope}\0${operation}\0id:${trimmed}`;
+    }
+    return `${scope}\0${operation}\0__op:${operation}`;
   }
 
   private mutationKey(
     operation: RemoteOperationKind,
     clientMessageId: string | null | undefined,
+    requestKey: string | null | undefined,
   ): string {
     const scope = this.hostId ?? "";
-    const normalizedId =
-      typeof clientMessageId === "string" && clientMessageId.trim().length > 0
-        ? clientMessageId.trim()
-        : `__op:${operation}`;
-    return `${scope}\0${operation}\0${normalizedId}`;
+    const trimmedId = typeof clientMessageId === "string" ? clientMessageId.trim() : "";
+    if (trimmedId.length > 0) {
+      return `${scope}\0${operation}\0id:${trimmedId}`;
+    }
+    const trimmedRequestKey = typeof requestKey === "string" ? requestKey.trim() : "";
+    if (trimmedRequestKey.length > 0) {
+      return `${scope}\0${operation}\0req:${trimmedRequestKey}`;
+    }
+    const nonce = this.nextMutationNonce++;
+    return `${scope}\0${operation}\0call:${nonce}`;
   }
 
   private resetReadCursors(): void {
@@ -548,6 +614,7 @@ export class RemoteContinuityLifecycle {
 
   private clearMutationTracking(): void {
     this.inFlightMutations.clear();
+    this.unknownOutcomeMutations.clear();
     this.settledMutations.clear();
     this.settledOrder.length = 0;
   }

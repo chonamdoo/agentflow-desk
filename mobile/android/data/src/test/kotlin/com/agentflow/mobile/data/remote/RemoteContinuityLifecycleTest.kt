@@ -62,8 +62,10 @@ class RemoteContinuityLifecycleTest {
     @Test
     fun separatesNetworkChangeFromRelayDisconnectAndBlocksAutoResend() {
         val lifecycle = RemoteContinuityLifecycle(initialHostId = "host-a")
-        lifecycle.onRelayConnected("host-a", 1L)
+        lifecycle.onRelayConnected("host-a")
         assertTrue(lifecycle.recordReadCursor(wsSeq = 42L, agUiLastEventId = "r:1,g:10", uiApplied = true))
+        lifecycle.onRelayConnected("host-a")
+        assertEquals(42L, lifecycle.snapshot().lastWsSeq)
         val token = lifecycle.captureRequestToken()
 
         val net = lifecycle.notifyNetworkChanged(RemoteNetworkLifecycleKind.CELLULAR)
@@ -71,6 +73,11 @@ class RemoteContinuityLifecycleTest {
         assertFalse(net.treatedAsUserAbort)
         assertEquals(0, net.autoResendMutations)
         assertEquals(RemoteResponseDisposition.Accept, lifecycle.shouldAcceptResponse(token))
+
+        lifecycle.onRelayDisconnected("host-other")
+        assertEquals(RemoteResponseDisposition.Accept, lifecycle.shouldAcceptResponse(token))
+        lifecycle.onPermissionRevoked("host-other")
+        assertFalse(lifecycle.snapshot().revoked)
 
         val drop = lifecycle.disconnectRelay(nowMs = 1_000L)
         assertTrue(drop.readRecoveryPending)
@@ -87,6 +94,9 @@ class RemoteContinuityLifecycleTest {
         assertEquals(0, bg.autoResendMutations)
         assertEquals(42L, bg.readPlan?.wsFromSeq)
         assertEquals("r:1,g:10", bg.readPlan?.agUiLastEventId)
+
+        lifecycle.onResyncCursorReset("host-a", 3L)
+        assertEquals(3L, lifecycle.snapshot().lastWsSeq)
     }
 
     @Test
@@ -114,10 +124,22 @@ class RemoteContinuityLifecycleTest {
         assertFalse(dup.accepted)
         assertEquals(RemoteMutationRejectionReason.DUPLICATE_IN_FLIGHT, dup.rejection)
 
+        val approveA = lifecycle.registerMutation(RemoteOperationKind.APPROVE, null, tokenA)
+        val approveB = lifecycle.registerMutation(RemoteOperationKind.APPROVE, null, tokenA)
+        assertTrue(approveA.accepted)
+        assertTrue(approveB.accepted)
+        assertTrue(approveA.mutationKey != approveB.mutationKey)
+
         assertTrue(lifecycle.settleMutation(RemoteOperationKind.MESSAGE_SEND, "cmsg-1", tokenA))
         val dupSettled = lifecycle.registerMutation(RemoteOperationKind.MESSAGE_SEND, "cmsg-1", tokenA)
         assertFalse(dupSettled.accepted)
         assertEquals(RemoteMutationRejectionReason.DUPLICATE_SETTLED, dupSettled.rejection)
+
+        lifecycle.disconnectRelay(nowMs = 1_500L)
+        assertEquals(0, lifecycle.snapshot().inFlightMutationCount)
+        assertEquals(2, lifecycle.snapshot().unknownOutcomeMutationCount)
+        val retryAfterDisconnect = lifecycle.registerMutation(RemoteOperationKind.APPROVE, null, null, "req-1")
+        assertTrue(retryAfterDisconnect.accepted)
 
         val switched = lifecycle.switchHost("host-b", nowMs = 2_000L)
         assertFalse(switched.encryptedRemoteExposed)

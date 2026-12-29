@@ -59,6 +59,7 @@ export interface RealtimeSocketOptions {
   readonly pingIdleMs?: number;
   readonly pongTimeoutMs?: number;
   readonly continuityLifecycle?: RemoteContinuityLifecycle;
+  readonly getContinuityLifecycle?: () => RemoteContinuityLifecycle | undefined;
 }
 
 interface Subscription {
@@ -116,6 +117,12 @@ export class RealtimeSocket {
 
   clearConnectionId(): void {
     this.connectionId = null;
+  }
+
+  private getContinuity(): RemoteContinuityLifecycle | undefined {
+    return this.options.getContinuityLifecycle
+      ? this.options.getContinuityLifecycle()
+      : this.options.continuityLifecycle;
   }
 
   private setState(state: ConnectionState): void {
@@ -197,11 +204,11 @@ export class RealtimeSocket {
       this.connectionId = null;
       this.setState("closed");
       if (event.code === WS_CLOSE_SESSION_REVOKED) {
-        this.options.continuityLifecycle?.onPermissionRevoked();
+        this.getContinuity()?.onPermissionRevoked();
         this.options.onAuthRevoked?.(event.reason || "session_revoked");
         return;
       }
-      this.options.continuityLifecycle?.onRelayDisconnected();
+      this.getContinuity()?.onRelayDisconnected();
       if (!this.subscription) return;
       if (!opened) void this.stopIfRevoked();
       this.scheduleReconnect();
@@ -236,10 +243,12 @@ export class RealtimeSocket {
     const parsed = UiServerMessage.safeParse(normalizeServerMessage(raw));
     if (!parsed.success) return;
     const msg = parsed.data;
+    let appliedWsSeq: number | null = null;
+    let resyncResetSeq: number | null = null;
     switch (msg.type) {
       case "hello":
         this.connectionId = normalizeConnectionId(msg.connectionId);
-        this.options.continuityLifecycle?.onRelayConnected();
+        this.getContinuity()?.onRelayConnected();
         this.setState("open");
         break;
       case "events": {
@@ -256,17 +265,27 @@ export class RealtimeSocket {
               sub.seq = Math.max(sub.seq, e.seq);
             }
           }
-          this.options.continuityLifecycle?.recordReadCursor({
-            wsSeq: sub.seq,
-            uiApplied: true,
-          });
+          appliedWsSeq = sub.seq;
         }
         break;
       }
+      case "resync":
+        if (msg.reason === "server_restarted") {
+          resyncResetSeq = msg.seq;
+        }
+        break;
       default:
         break;
     }
     this.subscription?.listener(msg);
+    if (resyncResetSeq !== null) {
+      this.getContinuity()?.resetReadCursorOnResync(resyncResetSeq);
+    } else if (appliedWsSeq !== null) {
+      this.getContinuity()?.recordReadCursor({
+        wsSeq: appliedWsSeq,
+        uiApplied: true,
+      });
+    }
   }
 
   private sendSubscribe(): void {
@@ -302,7 +321,7 @@ export class RealtimeSocket {
         this.ws = undefined;
         this.connectionId = null;
         this.setState("closed");
-        this.options.continuityLifecycle?.onRelayDisconnected();
+        this.getContinuity()?.onRelayDisconnected();
         ws.close();
         if (this.subscription) {
           this.scheduleReconnect();
@@ -338,7 +357,7 @@ export class RealtimeSocket {
   private ensureListeners(): void {
     if (!this.onlineCleanup && typeof window !== "undefined") {
       const onOnline = () => {
-        this.options.continuityLifecycle?.onNetworkChanged("online");
+        this.getContinuity()?.onNetworkChanged("online");
         this.reconnectNow();
       };
       window.addEventListener("online", onOnline);
@@ -349,7 +368,7 @@ export class RealtimeSocket {
     }
     if (!this.offlineCleanup && typeof window !== "undefined") {
       const onOffline = () => {
-        this.options.continuityLifecycle?.onNetworkChanged("offline");
+        this.getContinuity()?.onNetworkChanged("offline");
       };
       window.addEventListener("offline", onOffline);
       this.offlineCleanup = () => {
@@ -362,10 +381,17 @@ export class RealtimeSocket {
         if (!this.subscription) return;
         if (!isDocumentHidden()) {
           this.delay = RECONNECT_BASE_DELAY_MS;
-          const returnOutcome = this.options.continuityLifecycle?.onBackgroundReturn();
-          if (returnOutcome?.shouldRecoverReads && !this.ws && !this.resolveAbort && this.timer) {
-            this.reconnectNow();
-          } else if (!this.ws && !this.resolveAbort && this.timer) {
+          const returnOutcome = this.getContinuity()?.onBackgroundReturn();
+          if (returnOutcome?.reason === "revoked") {
+            this.disconnect();
+            return;
+          }
+          if (
+            (!returnOutcome || returnOutcome.shouldRecoverReads) &&
+            !this.ws &&
+            !this.resolveAbort &&
+            this.timer
+          ) {
             this.reconnectNow();
           }
         } else if (!this.ws && !this.resolveAbort && this.timer && !this.timerForHidden) {
@@ -389,6 +415,8 @@ export class RealtimeSocket {
   }
 
   private disconnect(): void {
+    const hadActiveOrConnecting =
+      this.ws !== undefined || this.resolveAbort !== undefined || this.state !== "closed";
     this.connectGen += 1;
     this.clearHeartbeatTimers();
     this.resolveAbort?.abort();
@@ -401,5 +429,8 @@ export class RealtimeSocket {
     this.timerForHidden = false;
     ws?.close();
     this.setState("closed");
+    if (hadActiveOrConnecting) {
+      this.getContinuity()?.onRelayDisconnected();
+    }
   }
 }

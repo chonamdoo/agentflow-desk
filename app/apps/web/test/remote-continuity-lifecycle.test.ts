@@ -97,6 +97,18 @@ describe("RemoteContinuityLifecycle", () => {
       },
     });
     expect(lifecycle.canExposeEncryptedRemote()).toBe(true);
+    lifecycle.updateAvailability({ capabilities: undefined });
+    expect(lifecycle.canExposeEncryptedRemote()).toBe(false);
+    lifecycle.updateAvailability({
+      capabilities: {
+        schema: 1,
+        items: { [REMOTE_ENCRYPTED_CAPABILITY_ID]: { state: "available" } },
+      },
+    });
+    expect(lifecycle.canExposeEncryptedRemote()).toBe(true);
+    lifecycle.recordReadCursor({ wsSeq: 500, uiApplied: true });
+    expect(lifecycle.resetReadCursorOnResync(3)).toBe(true);
+    expect(lifecycle.snapshot().lastWsSeq).toBe(3);
     lifecycle.recordReadCursor({ wsSeq: 12, uiApplied: true });
     const hostAToken = lifecycle.captureRequestToken();
     expect(lifecycle.registerMutation("send_message", "msg-1", hostAToken).accepted).toBe(true);
@@ -132,10 +144,24 @@ describe("RemoteContinuityLifecycle", () => {
     expect(duplicateSettled.accepted).toBe(false);
     expect(duplicateSettled.reason).toBe("duplicate_settled");
 
-    const nonIdempotent = lifecycle.registerMutation("approve", undefined, token);
-    expect(nonIdempotent.accepted).toBe(true);
-    expect(nonIdempotent.idempotencyContractExists).toBe(false);
-    expect(nonIdempotent.autoRetryAllowed).toBe(false);
+    const approveA = lifecycle.registerMutation("approve", undefined, token);
+    const approveB = lifecycle.registerMutation("approve", undefined, token);
+    expect(approveA.accepted).toBe(true);
+    expect(approveB.accepted).toBe(true);
+    expect(approveA.mutationKey).not.toBe(approveB.mutationKey);
+    expect(approveA.idempotencyContractExists).toBe(false);
+    expect(approveA.autoRetryAllowed).toBe(false);
+
+    lifecycle.onRelayDisconnected(2500);
+    expect(lifecycle.snapshot().inFlightMutationCount).toBe(0);
+    expect(lifecycle.snapshot().unknownOutcomeMutationCount).toBe(2);
+    const retryAfterDisconnect = lifecycle.registerMutation(
+      "approve",
+      undefined,
+      undefined,
+      "req-1",
+    );
+    expect(retryAfterDisconnect.accepted).toBe(true);
 
     lifecycle.recordReadCursor({ wsSeq: 7, uiApplied: true });
     const revoked = lifecycle.onPermissionRevoked(3000);

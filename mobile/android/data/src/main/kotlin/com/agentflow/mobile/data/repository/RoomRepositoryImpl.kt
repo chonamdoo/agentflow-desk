@@ -72,16 +72,36 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
         val expired: Boolean,
     )
 
+    private data class BoundHostIdentity(
+        val hostId: String,
+        val normalizedBaseUrl: String,
+        val pairedAtEpochMs: Long,
+    )
+
     private val activeContinuityLock = Any()
     private var activeContinuity: RemoteContinuityLifecycle? = null
+    private var activeHostIdentity: BoundHostIdentity? = null
 
     private fun bindContinuityForHost(
         hostId: String?,
         baseUrl: String? = null,
+        pairedAtEpochMs: Long = 0L,
     ): RemoteContinuityLifecycle =
         synchronized(activeContinuityLock) {
             val existing = activeContinuity
-            if (existing != null && existing.snapshot().hostId == hostId) {
+            val normalizedBase = baseUrl?.trim()?.trimEnd('/').orEmpty()
+            val nextIdentity = hostId?.let {
+                BoundHostIdentity(
+                    hostId = it,
+                    normalizedBaseUrl = normalizedBase,
+                    pairedAtEpochMs = pairedAtEpochMs,
+                )
+            }
+            if (
+                existing != null &&
+                activeHostIdentity == nextIdentity &&
+                !existing.snapshot().revoked
+            ) {
                 return existing
             }
             existing?.switchHost(nextHostId = hostId)
@@ -90,9 +110,21 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
                 initialHostBaseUrl = baseUrl,
             )
             activeContinuity = created
+            activeHostIdentity = nextIdentity
             realtimeClient.setContinuityListener(created)
             created
         }
+
+    private fun handleUnpairedContinuity() {
+        val hadActiveHost = synchronized(activeContinuityLock) {
+            activeHostIdentity != null
+        }
+        if (hadActiveHost) {
+            bindContinuityForHost(null).revokePermission()
+        } else {
+            bindContinuityForHost(null).switchHost(null)
+        }
+    }
 
     override fun observeEvents(): Flow<DeskRealtimeEvent> =
         observeStream(includeDisconnects = false, publishConnectionId = false)
@@ -122,32 +154,32 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
             .flatMapLatest { pair ->
                 val (key, profile) = pair ?: return@flatMapLatest if (includeDisconnects) {
                     flow {
-                        bindContinuityForHost(null).revokePermission()
+                        handleUnpairedContinuity()
                         realtimeClient.clearConnectionId()
                         emit(DeskRealtimeEvent.PersonalAccessRevoked(System.currentTimeMillis()))
                     }
                 } else {
                     flow {
-                        bindContinuityForHost(null).revokePermission()
+                        handleUnpairedContinuity()
                         realtimeClient.clearConnectionId()
                     }
                 }
                 if (key.expired) {
                     return@flatMapLatest if (includeDisconnects) {
                         flow {
-                            bindContinuityForHost(profile.id, profile.baseUrl).revokePermission()
+                            bindContinuityForHost(profile.id, profile.baseUrl, profile.pairedAtEpochMs).revokePermission()
                             realtimeClient.clearConnectionId()
                             emit(DeskRealtimeEvent.PersonalAccessRevoked(System.currentTimeMillis()))
                         }
                     } else {
                         flow {
-                            bindContinuityForHost(profile.id, profile.baseUrl).revokePermission()
+                            bindContinuityForHost(profile.id, profile.baseUrl, profile.pairedAtEpochMs).revokePermission()
                             realtimeClient.clearConnectionId()
                         }
                     }
                 }
                 flow {
-                    val hostContinuity = bindContinuityForHost(profile.id, profile.baseUrl)
+                    val hostContinuity = bindContinuityForHost(profile.id, profile.baseUrl, profile.pairedAtEpochMs)
                     val token = hostRepository.activeBearerToken()
                     val endpoint = registry.snapshot()?.takeIf { it.baseUrl == profile.baseUrl }
                     val allowConnectionId = MobileScope.isMobileOwner(profile.scope)
