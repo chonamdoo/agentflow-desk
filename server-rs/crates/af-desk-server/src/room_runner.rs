@@ -2811,7 +2811,10 @@ async fn run_room_cli_pass(
         }
     };
     let native_routing = match (&mut transport, params.routing) {
-        (crate::providers::TurnTransport::OneShotCli { spawn, dialect, .. }, Some(toolset)) => {
+        (crate::providers::TurnTransport::OneShotCli { spawn, dialect, .. }, Some(toolset))
+            if params.provider.descriptor().capabilities.room_routing
+                == crate::providers::BotRouting::DeskMcpTools =>
+        {
             match crate::agy_routing::RoutingMcpServer::start(toolset.clone()).await {
                 Ok(server) => {
                     server.attach_one_shot(spawn, *dialect);
@@ -3746,14 +3749,19 @@ async fn execute_single_room_bot_cli(
         effective_targeted_single,
         reply_all,
     );
-    let mut routing = build_room_turn_mcp_toolset_with_reply_all(
-        &snapshot.mode,
-        effective_targeted_single,
-        reply_all,
-        active_members,
-        &bot_id,
-        tool_profile,
-    );
+    let mut routing = (provider.descriptor().capabilities.room_routing
+        == crate::providers::BotRouting::DeskMcpTools)
+        .then(|| {
+            build_room_turn_mcp_toolset_with_reply_all(
+                &snapshot.mode,
+                effective_targeted_single,
+                reply_all,
+                active_members,
+                &bot_id,
+                tool_profile,
+            )
+        })
+        .flatten();
     if let Some(RoutingToolset::Room(spec)) = routing.as_mut() {
         spec.grounding = Some(room_grounding_scope(runtime, &snapshot.room_id));
     }
