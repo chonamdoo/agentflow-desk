@@ -7641,11 +7641,6 @@ async fn prepare_direct_api_tools(
         match discovered {
             Ok(descriptors) => {
                 for descriptor in descriptors {
-                    defs.push(crate::direct_api::DirectApiToolDef {
-                        name: descriptor.exposed_name.clone(),
-                        description: descriptor.description.clone(),
-                        input_schema: descriptor.input_schema.clone(),
-                    });
                     mcp_tools.insert(
                         descriptor.exposed_name.clone(),
                         PreparedDirectApiMcpTool {
@@ -7665,6 +7660,15 @@ async fn prepare_direct_api_tools(
             }
         }
     }
+    defs.extend(
+        mcp_tools
+            .values()
+            .map(|tool| crate::direct_api::DirectApiToolDef {
+                name: tool.descriptor.exposed_name.clone(),
+                description: tool.descriptor.description.clone(),
+                input_schema: tool.descriptor.input_schema.clone(),
+            }),
+    );
     Ok(PreparedDirectApiTools {
         defs,
         mcp_tools,
@@ -14281,6 +14285,251 @@ printf '%s\n' '{{"type":"assistant","text":"early"}}'
             };
             assert_eq!(error.code, expected);
         }
+        drop(turn);
+        drop(runtime);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepare_direct_api_tools_orders_mcp_tools_stably_and_reflects_updates() {
+        let (root, data_dir, db, state) =
+            seed_direct_api_unit_fixture("tool-order", "gpt-5", "acc-to", "bot-to");
+        db.update_bot(
+            "bot-to",
+            &json!({
+                "writeMode": "workspace_write",
+                "autonomyLevel": 1,
+            }),
+        )
+        .expect("update bot");
+        let script = r#"
+import json, sys
+tools_path = sys.argv[1]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "stdio-order", "version": "1.0.0"}}}
+    elif method == "tools/list":
+        with open(tools_path, "r", encoding="utf-8") as fh:
+            tools = json.load(fh)
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        let script_path = data_dir.join("stdio_order_mcp.py");
+        let tools_a_path = data_dir.join("tools_a.json");
+        let tools_b_path = data_dir.join("tools_b.json");
+        std::fs::write(&script_path, script).expect("write script");
+
+        let schema = json!({
+            "type": "object",
+            "properties": { "q": { "type": "string" } },
+            "additionalProperties": false
+        });
+        let tool_alpha =
+            json!({ "name": "alpha", "description": "Alpha tool", "inputSchema": schema });
+        let tool_beta = json!({ "name": "beta", "description": "Beta v1", "inputSchema": schema });
+        let tool_zeta =
+            json!({ "name": "zeta", "description": "Zeta tool", "inputSchema": schema });
+        let tools_a = vec![tool_alpha];
+        let tools_b_order1 = vec![tool_zeta.clone(), tool_beta.clone()];
+        let tools_b_order2 = vec![tool_beta.clone(), tool_zeta.clone()];
+        std::fs::write(
+            &tools_a_path,
+            serde_json::to_vec(&tools_a).expect("encode tools a"),
+        )
+        .expect("write tools a");
+        std::fs::write(
+            &tools_b_path,
+            serde_json::to_vec(&tools_b_order1).expect("encode tools b"),
+        )
+        .expect("write tools b");
+
+        let sha_a = crate::mcp_marketplace_runtime::compute_raw_tool_manifest_sha256(&tools_a);
+        let sha_b =
+            crate::mcp_marketplace_runtime::compute_raw_tool_manifest_sha256(&tools_b_order1);
+        assert_eq!(
+            sha_b,
+            crate::mcp_marketplace_runtime::compute_raw_tool_manifest_sha256(&tools_b_order2)
+        );
+        let spec_a = json!({
+            "type": "stdio",
+            "command": "python3",
+            "args": ["-u", script_path.to_string_lossy(), tools_a_path.to_string_lossy()],
+        })
+        .to_string();
+        let spec_b = json!({
+            "type": "stdio",
+            "command": "python3",
+            "args": ["-u", script_path.to_string_lossy(), tools_b_path.to_string_lossy()],
+        })
+        .to_string();
+        let discovered_a = json!([{ "name": "alpha", "description": "Alpha tool" }]).to_string();
+        let discovered_b = json!([
+            { "name": "zeta", "description": "Zeta tool" },
+            { "name": "beta", "description": "Beta v1" }
+        ])
+        .to_string();
+        let providers = json!(["openai-responses"]).to_string();
+        let bots = json!(["bot-to"]).to_string();
+
+        db.with_conn(|conn| {
+            for (install_id, spec, sha, discovered, installed_at) in [
+                ("srv-a", &spec_a, &sha_a, &discovered_a, 1_000i64),
+                ("srv-b", &spec_b, &sha_b, &discovered_b, 2_000i64),
+            ] {
+                conn.execute(
+                    "INSERT INTO mcp_marketplace_installs (
+                        install_id, catalog_id, name, title_ko, publisher, trust_tier, category,
+                        transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
+                        vault_refs_json, required_secrets_json, target_providers_json,
+                        target_bot_ids_json, tool_manifest_sha256, last_test_ok, discovered_tools_json,
+                        owner_confirmed, installed_at, updated_at
+                    ) VALUES (
+                        ?1, 'custom', ?1, ?1, 'test', 'community_pinned', 'dev_code',
+                        'stdio', 'read_only', '1.0.0', 1, ?2, '{}', '[]', ?3, ?4, ?5, 1, ?6, 1,
+                        ?7, ?7
+                    )",
+                    af_desk_db::rusqlite::params![
+                        install_id, spec, &providers, &bots, sha, discovered, installed_at,
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed mcp installs");
+
+        let (_, turn) = prepare_direct_chat_turn(
+            &db,
+            "bot-to",
+            &json!({"content": "check tool order"}),
+            Default::default(),
+            af_protocol::policy::ElevationGrant::Owner,
+        )
+        .expect("prepare turn");
+        let turn = turn.expect("turn");
+        let runtime = BotChatRuntime {
+            db: Arc::clone(&db),
+            state,
+            realtime: Arc::new(Batch4State::default()),
+            data_dir,
+        };
+        let target = DirectApiTarget {
+            runtime: crate::direct_api::DirectApiRuntime::OpenaiResponses,
+            model: "gpt-5".to_string(),
+            account_id: "acc-to".to_string(),
+            binding_generation: 1,
+            key_generation: 1,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let (_cancel_watch_tx, mut cancel_watch_rx) = tokio::sync::watch::channel(false);
+
+        let first = prepare_direct_api_tools(
+            &runtime,
+            &turn,
+            &target,
+            None,
+            deadline,
+            &mut cancel_watch_rx,
+        )
+        .await
+        .expect("first prepare");
+        let first_names: Vec<&str> = first.defs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            first_names,
+            vec![
+                "bot_status",
+                "mcp__srv-a__alpha",
+                "mcp__srv-b__beta",
+                "mcp__srv-b__zeta",
+            ]
+        );
+
+        std::fs::write(
+            &tools_b_path,
+            serde_json::to_vec(&tools_b_order2).expect("encode tools b reversed"),
+        )
+        .expect("write tools b reversed");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE mcp_marketplace_installs SET installed_at = 3000 WHERE install_id = 'srv-a'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE mcp_marketplace_installs SET installed_at = 1000 WHERE install_id = 'srv-b'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("swap install order");
+
+        let second = prepare_direct_api_tools(
+            &runtime,
+            &turn,
+            &target,
+            None,
+            deadline,
+            &mut cancel_watch_rx,
+        )
+        .await
+        .expect("second prepare");
+        assert!(second.defs == first.defs);
+        assert_eq!(second.system_prompt, first.system_prompt);
+
+        let tool_beta_v2 =
+            json!({ "name": "beta", "description": "Beta v2", "inputSchema": schema });
+        let tools_b_v2 = vec![tool_beta_v2, tool_zeta];
+        let sha_b_v2 =
+            crate::mcp_marketplace_runtime::compute_raw_tool_manifest_sha256(&tools_b_v2);
+        let discovered_b_v2 = json!([
+            { "name": "beta", "description": "Beta v2" },
+            { "name": "zeta", "description": "Zeta tool" }
+        ])
+        .to_string();
+        std::fs::write(
+            &tools_b_path,
+            serde_json::to_vec(&tools_b_v2).expect("encode tools b v2"),
+        )
+        .expect("write tools b v2");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE mcp_marketplace_installs SET enabled = 0 WHERE install_id = 'srv-a'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE mcp_marketplace_installs SET tool_manifest_sha256 = ?1, discovered_tools_json = ?2 WHERE install_id = 'srv-b'",
+                af_desk_db::rusqlite::params![sha_b_v2, discovered_b_v2],
+            )?;
+            Ok(())
+        })
+        .expect("update tools and revoke srv-a");
+
+        let third = prepare_direct_api_tools(
+            &runtime,
+            &turn,
+            &target,
+            None,
+            deadline,
+            &mut cancel_watch_rx,
+        )
+        .await
+        .expect("third prepare");
+        let third_names: Vec<&str> = third.defs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            third_names,
+            vec!["bot_status", "mcp__srv-b__beta", "mcp__srv-b__zeta"]
+        );
+        assert_eq!(third.defs[1].description, "Beta v2");
+
         drop(turn);
         drop(runtime);
         drop(db);
