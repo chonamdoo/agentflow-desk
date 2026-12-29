@@ -80,6 +80,8 @@ import { clearSnapshotCoalesce, coalesceSnapshotRequest } from "./snapshot-coale
 import {
   advanceSnapshotEpoch,
   applyLiveInbox,
+  captureConnectionResponseGuard,
+  isConnectionResponseGuardCurrent,
   mergeGuardedSnapshot,
   setSnapshotHost,
   snapshotKey,
@@ -437,8 +439,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
   const refreshPersonalAssistCapability = (refetchEpoch: number) => {
     if (stopped || restartInProgress) return;
-    const authEpoch = getComposerDraftAuthEpoch();
-    const requestedHost = conn().hostInstanceId;
+    const guard = captureConnectionResponseGuard();
     const read = snapshotReadGuard(queryClient);
     clearSnapshotCoalesce(client);
     void coalesceSnapshotRequest(client, () => client.getSnapshot())
@@ -446,14 +447,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         if (
           stopped ||
           restartInProgress ||
-          authEpoch !== getComposerDraftAuthEpoch() ||
-          conn().auth === "unauthorized" ||
-          conn().hostInstanceId !== requestedHost ||
+          !isConnectionResponseGuardCurrent(guard) ||
           !isPersonalAssistEpochCurrent(refetchEpoch)
         ) {
           return;
         }
-        setSnapshotHost(queryClient, requestedHost);
+        setSnapshotHost(queryClient, guard.hostInstanceId);
         queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
           const merged = mergeGuardedSnapshot(current, snap, queryClient, read);
           return merged.capabilities === snap.capabilities
@@ -466,7 +465,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         );
       })
       .catch((error) => {
-        if (stopped || authEpoch !== getComposerDraftAuthEpoch()) return;
+        if (stopped || guard.authEpoch !== getComposerDraftAuthEpoch()) return;
         if (error instanceof ApiRequestError && error.status === 401) {
           conn().setAuth("unauthorized");
         }
@@ -911,16 +910,23 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   const load = async () => {
     const requestedGeneration = generation;
+    const guard = captureConnectionResponseGuard();
     const read = snapshotReadGuard(queryClient);
     const authorityEpoch = getPersonalAssistAuthorityState().epoch;
     const snap = await coalesceSnapshotRequest(client, () => client.getSnapshot());
-    if (stopped || requestedGeneration !== generation || restartInProgress) {
-      return { snap, stale: false };
+    if (
+      stopped ||
+      requestedGeneration !== generation ||
+      restartInProgress ||
+      !isConnectionResponseGuardCurrent(guard)
+    ) {
+      return { snap, stale: false, discarded: true };
     }
     const guardedSnap = isPersonalAssistEpochCurrent(authorityEpoch)
       ? snap
       : withoutPersonalReplyStyleCapability(snap);
     let stale = false;
+    setSnapshotHost(queryClient, guard.hostInstanceId);
     const cached = queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
       stale =
         !!current &&
@@ -928,7 +934,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           (current.seq === guardedSnap.seq && current.generatedAt > guardedSnap.generatedAt));
       return mergeGuardedSnapshot(current, guardedSnap, queryClient, read);
     });
-    return { snap: cached ?? guardedSnap, stale };
+    return { snap: cached ?? guardedSnap, stale, discarded: false };
   };
 
   const loadInitial = async () => {
@@ -941,19 +947,32 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   const recoverRestart = async () => {
     useSessionLimitsStore.getState().clear();
-    const epoch = getComposerDraftAuthEpoch();
-    const requestedHost = conn().hostInstanceId;
+    const guard = captureConnectionResponseGuard();
     const read = snapshotReadGuard(queryClient);
     const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
     try {
       clearSnapshotCoalesce(client);
       const snap = await coalesceSnapshotRequest(client, () => client.getSnapshot());
+      if (stopped) return;
+      const latestConn = conn();
+      if (latestConn.auth === "unauthorized" || getComposerDraftAuthEpoch() !== guard.authEpoch) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+        restartInProgress = false;
+        return;
+      }
       if (
-        stopped ||
-        epoch !== getComposerDraftAuthEpoch() ||
-        conn().auth === "unauthorized" ||
-        conn().hostInstanceId !== requestedHost
+        latestConn.hostInstanceId !== guard.hostInstanceId ||
+        latestConn.accountScope !== guard.accountScope
       ) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+        retryDelay = 500;
+        if (latestConn.hostInstanceId !== null) {
+          void recoverRestart();
+        } else {
+          restartInProgress = false;
+        }
         return;
       }
       const guardedSnap = isPersonalAssistEpochCurrent(refetchEpoch)
@@ -967,7 +986,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         true,
       );
       advanceSnapshotEpoch(queryClient);
-      setSnapshotHost(queryClient, requestedHost);
+      setSnapshotHost(queryClient, guard.hostInstanceId);
       queryClient.setQueryData(snapshotKey, next);
       if (isPersonalAssistEpochCurrent(refetchEpoch)) {
         settlePersonalAssistCapabilityRefetch(
@@ -991,9 +1010,33 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       invalidateOtherQueries();
       connect(next.seq);
     } catch (error) {
-      if (stopped || epoch !== getComposerDraftAuthEpoch()) return;
+      if (stopped) return;
+      const latestConn = conn();
       if (error instanceof ApiRequestError && error.status === 401) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+        restartInProgress = false;
         conn().setAuth("unauthorized");
+        return;
+      }
+      if (latestConn.auth === "unauthorized" || getComposerDraftAuthEpoch() !== guard.authEpoch) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+        restartInProgress = false;
+        return;
+      }
+      if (
+        latestConn.hostInstanceId !== guard.hostInstanceId ||
+        latestConn.accountScope !== guard.accountScope
+      ) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+        retryDelay = 500;
+        if (latestConn.hostInstanceId !== null) {
+          void recoverRestart();
+        } else {
+          restartInProgress = false;
+        }
         return;
       }
       failPersonalAssistCapabilityRefetch(refetchEpoch);
@@ -1017,12 +1060,21 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     }
     if (stopped) return;
     const requestedGeneration = generation;
+    const guard = captureConnectionResponseGuard();
     clearSnapshotCoalesce(client);
     const request = load();
     inFlight = request;
     void request
-      .then(({ snap, stale }) => {
-        if (stopped || requestedGeneration !== generation || restartInProgress) return;
+      .then(({ snap, stale, discarded }) => {
+        if (
+          discarded ||
+          stopped ||
+          requestedGeneration !== generation ||
+          restartInProgress ||
+          !isConnectionResponseGuardCurrent(guard)
+        ) {
+          return;
+        }
         if (reason === "projection_updated") {
           resetProjectionRetry();
           if (stale) projectionPending = true;
@@ -1033,7 +1085,14 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         if (reason !== "projection_updated") connect(effectiveSeq);
       })
       .catch(() => {
-        if (stopped || requestedGeneration !== generation || restartInProgress) return;
+        if (
+          stopped ||
+          requestedGeneration !== generation ||
+          restartInProgress ||
+          !isConnectionResponseGuardCurrent(guard)
+        ) {
+          return;
+        }
         if (reason === "projection_updated") {
           projectionPending = false;
           projectionRetryTimer = setTimeout(() => {
@@ -1048,7 +1107,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       .finally(() => {
         if (inFlight !== request) return;
         inFlight = undefined;
-        if (projectionPending && !stopped) {
+        if (projectionPending && !stopped && conn().auth !== "unauthorized") {
           projectionPending = false;
           refresh("projection_updated");
         }

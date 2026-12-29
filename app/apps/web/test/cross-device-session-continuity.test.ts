@@ -10,9 +10,15 @@ import {
   resolveClientMessageId,
   shouldPreserveClientMessageIdOnError,
 } from "@/lib/client-message-id";
-import { useTranscript } from "@/lib/queries";
+import { useEarlierTurns, useTranscript } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
-import { getSnapshotHost, setSnapshotHost, snapshotKey } from "@/lib/snapshot-inbox";
+import {
+  getSnapshotHost,
+  setSnapshotHost,
+  snapshotKey,
+  snapshotQueryOptions,
+} from "@/lib/snapshot-inbox";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import {
   isSessionUnread,
@@ -749,15 +755,116 @@ describe("cross-device and multi-server session continuity (#4293)", () => {
     expect(queryClient.getQueryData(["session-record", "s-live"])).toBeUndefined();
   });
 
-  it("guards recoverRestart against host switches mid-flight and updates snapshotHost when host matches", async () => {
+  it("restarts recoverRestart on host switch mid-flight, clears checkingDrafts, and resumes live events", async () => {
     const { snapshot, client, push } = await liveClient();
-    let resolveRestartSnapshot: ((value: typeof snapshot) => void) | undefined;
+    const hostAWaiters: Array<(value: typeof snapshot) => void> = [];
+    const hostBWaiters: Array<(value: typeof snapshot) => void> = [];
+    let calls = 0;
+    client.getSnapshot = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) return snapshot;
+      if (calls === 2) {
+        return new Promise<typeof snapshot>((resolve) => {
+          hostAWaiters.push(resolve);
+        });
+      }
+      return new Promise<typeof snapshot>((resolve) => {
+        hostBWaiters.push(resolve);
+      });
+    });
+    const draftScopeA = {
+      origin: "http://127.0.0.1:4317",
+      hostEnvironmentId: "env-a",
+      accountScope: null,
+      deviceId: "dev-1",
+    };
+    const draftScopeB = {
+      origin: "http://127.0.0.1:4317",
+      hostEnvironmentId: "env-b",
+      accountScope: null,
+      deviceId: "dev-1",
+    };
+    let activeDraftHost = "host-a";
+    Object.assign(client, {
+      draftIdentity: {
+        origin: "http://127.0.0.1:4317",
+        read: vi.fn(async () => ({
+          scope: activeDraftHost === "host-a" ? draftScopeA : draftScopeB,
+          instanceId: activeDraftHost,
+        })),
+      },
+    });
+    const queryClient = new QueryClient();
+    const subscribe = vi.spyOn(client, "subscribe");
+    stopRealtime = startRealtime(client, queryClient);
+    await expect.poll(() => subscribe.mock.calls.length).toBe(1);
+    await expect.poll(() => useConnectionStore.getState().hostInstanceId).toBe("host-a");
+
+    setSnapshotHost(queryClient, null);
+    push({ type: "resync", reason: "server_restarted", seq: snapshot.seq + 1 });
+    await expect.poll(() => hostAWaiters.length).toBe(1);
+    expect(useConnectionStore.getState().checkingDrafts).toBe(true);
+
+    activeDraftHost = "host-b";
+    useConnectionStore.setState({ hostInstanceId: "host-b" });
+    hostAWaiters[0]?.({ ...snapshot, seq: snapshot.seq + 50 });
+    await expect.poll(() => hostBWaiters.length).toBe(1);
+    expect(queryClient.getQueryData(snapshotKey)).toBeUndefined();
+    expect(getSnapshotHost(queryClient)).toBeNull();
+
+    hostBWaiters[0]?.({ ...snapshot, seq: snapshot.seq + 7 });
+    await expect.poll(() => getSnapshotHost(queryClient)).toBe("host-b");
+    expect(queryClient.getQueryData<typeof snapshot>(snapshotKey)?.seq).toBe(snapshot.seq + 7);
+    await expect.poll(() => useConnectionStore.getState().checkingDrafts).toBe(false);
+    expect(useConnectionStore.getState().draftScope).toEqual(draftScopeB);
+
+    useTranscriptsStore.getState().load(
+      makeSnapshot({
+        sessionId: "s-live-b",
+        projectId: "proj-1",
+        seq: 1,
+        title: "Host B",
+        textPrefix: "b",
+        turns: [1],
+      }),
+      { hostInstanceId: "host-b" },
+    );
+    push({
+      type: "events",
+      events: [
+        {
+          seq: snapshot.seq + 8,
+          sessionId: "s-live-b",
+          ts: at(12),
+          type: "agent.item.completed",
+          payload: {
+            type: "item.completed",
+            threadId: ROOT_THREAD,
+            turnId: "turn-1",
+            item: {
+              id: "item-after-restart",
+              kind: "assistant_message",
+              status: "completed",
+              text: "live resumed",
+            },
+          },
+        },
+      ],
+    });
+    expect(
+      useTranscriptsStore.getState().byId["s-live-b"]?.items["item-after-restart"],
+    ).toBeDefined();
+  });
+
+  it("discards stale general load() snapshot responses on 401 and mid-flight host switch", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const waiters: Array<(value: typeof snapshot) => void> = [];
     let calls = 0;
     client.getSnapshot = vi.fn(async () => {
       calls += 1;
       if (calls === 1) return snapshot;
       return new Promise<typeof snapshot>((resolve) => {
-        resolveRestartSnapshot = resolve;
+        waiters.push(resolve);
       });
     });
     const queryClient = new QueryClient();
@@ -766,41 +873,120 @@ describe("cross-device and multi-server session continuity (#4293)", () => {
     await expect.poll(() => subscribe.mock.calls.length).toBe(1);
 
     useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a" });
-    setSnapshotHost(queryClient, null);
-    push({ type: "resync", reason: "server_restarted", seq: snapshot.seq + 1 });
-    await expect.poll(() => resolveRestartSnapshot).toBeDefined();
+    push({ type: "resync", reason: "gap", seq: snapshot.seq + 1 });
+    await expect.poll(() => waiters.length).toBe(1);
+
+    useConnectionStore.getState().setAuth("unauthorized");
+    waiters[0]?.({ ...snapshot, seq: snapshot.seq + 20 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(queryClient.getQueryData(snapshotKey)).toBeUndefined();
+    expect(subscribe).toHaveBeenCalledTimes(1);
+
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a" });
+    push({ type: "resync", reason: "gap", seq: snapshot.seq + 2 });
+    await expect.poll(() => waiters.length).toBe(2);
 
     useConnectionStore.setState({ hostInstanceId: "host-b" });
-    resolveRestartSnapshot?.({ ...snapshot, seq: snapshot.seq + 50 });
+    waiters[1]?.({ ...snapshot, seq: snapshot.seq + 99 });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(queryClient.getQueryData(snapshotKey)).toBeUndefined();
     expect(getSnapshotHost(queryClient)).toBeNull();
+    expect(subscribe).toHaveBeenCalledTimes(1);
+  });
 
-    stopRealtime();
-    stopRealtime = undefined;
+  it("blocks in-flight useEarlierTurns, transcriptQuery, and snapshotQueryOptions on same-host auth loss or account switch", async () => {
+    const { snapshot } = await liveClient();
+    const sessionWaiters: Array<(value: SessionSnapshot) => void> = [];
+    const snapshotWaiters: Array<(value: typeof snapshot) => void> = [];
+    const client = {
+      getSessionSnapshot: vi.fn(
+        async () =>
+          new Promise<SessionSnapshot>((resolve) => {
+            sessionWaiters.push(resolve);
+          }),
+      ),
+      getSnapshot: vi.fn(
+        async () =>
+          new Promise<typeof snapshot>((resolve) => {
+            snapshotWaiters.push(resolve);
+          }),
+      ),
+      subscribe: () => () => {},
+      onConnectionChange: () => () => {},
+    } as unknown as CodeDenClient;
 
-    let resolveMatchingSnapshot: ((value: typeof snapshot) => void) | undefined;
-    calls = 0;
-    client.getSnapshot = vi.fn(async () => {
-      calls += 1;
-      if (calls === 1) return snapshot;
-      return new Promise<typeof snapshot>((resolve) => {
-        resolveMatchingSnapshot = resolve;
-      });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
     });
-    const queryClient2 = new QueryClient();
-    const subscribe2 = vi.spyOn(client, "subscribe");
-    stopRealtime = startRealtime(client, queryClient2);
-    await expect.poll(() => subscribe2.mock.calls.length).toBe(2);
+    const wrapper = snapshotHookWrapper(client, queryClient);
 
-    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-c" });
-    setSnapshotHost(queryClient2, null);
-    push({ type: "resync", reason: "server_restarted", seq: snapshot.seq + 1 });
-    await expect.poll(() => resolveMatchingSnapshot).toBeDefined();
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a", accountScope: "acct-1" });
+    useTranscriptsStore.getState().setHostScope("host-a");
+    useTranscriptsStore.getState().load(
+      {
+        ...makeSnapshot({
+          sessionId: "s-acct",
+          projectId: "proj-1",
+          seq: 10,
+          title: "Acct 1",
+          textPrefix: "acct1",
+          turns: [2],
+        }),
+        earlierTurns: 1,
+        hasMoreTurns: true,
+      },
+      { hostInstanceId: "host-a" },
+    );
 
-    resolveMatchingSnapshot?.({ ...snapshot, seq: snapshot.seq + 5 });
-    await expect.poll(() => getSnapshotHost(queryClient2)).toBe("host-c");
-    expect(queryClient2.getQueryData<typeof snapshot>(snapshotKey)?.seq).toBe(snapshot.seq + 5);
+    const { result: earlierResult } = renderHook(() => useEarlierTurns("s-acct"), { wrapper });
+    await act(async () => {
+      earlierResult.current.load();
+    });
+    await expect.poll(() => sessionWaiters.length).toBe(1);
+
+    useConnectionStore.setState({ accountScope: "acct-2" });
+    useTranscriptsStore.getState().clearAll();
+    sessionWaiters[0]?.(
+      makeSnapshot({
+        sessionId: "s-acct",
+        projectId: "proj-1",
+        seq: 10,
+        title: "Acct 1 Earlier",
+        textPrefix: "acct1",
+        turns: [1, 2],
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(useTranscriptsStore.getState().byId["s-acct"]).toBeUndefined();
+
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a", accountScope: "acct-1" });
+    const snapshotPromise = queryClient.fetchQuery(snapshotQueryOptions(client, queryClient));
+    await expect.poll(() => snapshotWaiters.length).toBe(1);
+    useComposerDraftAuthEpoch.setState((e) => e + 1);
+    snapshotWaiters[0]?.({ ...snapshot, seq: snapshot.seq + 3 });
+    await expect(snapshotPromise).rejects.toThrow(/Connection scope changed/);
+    expect(queryClient.getQueryData(snapshotKey)).toBeUndefined();
+
+    useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-a", accountScope: "acct-1" });
+    const { result: txResult } = renderHook(() => useTranscript("s-tx"), { wrapper });
+    await expect.poll(() => sessionWaiters.length).toBe(2);
+    useConnectionStore.setState({ accountScope: "acct-2" });
+    sessionWaiters[1]?.(
+      makeSnapshot({
+        sessionId: "s-tx",
+        projectId: "proj-1",
+        seq: 5,
+        title: "Acct 1 TX",
+        textPrefix: "acct1",
+        turns: [1],
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(useTranscriptsStore.getState().byId["s-tx"]).toBeUndefined();
+    expect(txResult.current.transcript).toBeUndefined();
+    expect(
+      queryClient.getQueryData(["session", "s-tx", 20, null, "host-a", "acct-1"]),
+    ).toBeUndefined();
   });
 
   it("clears transcript and active read state when diagnostics probe receives 401", async () => {

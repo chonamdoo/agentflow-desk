@@ -19,12 +19,21 @@ import {
 } from "@tanstack/react-query";
 import { useCallback, useContext, useEffect, useMemo } from "react";
 import { toast } from "sonner";
+import {
+  getComposerDraftAuthEpoch,
+  useComposerDraftAuthEpoch,
+} from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { type CodeDenClient, useClient, useOptionalClient } from "./api";
 import { onLiveEvent } from "./realtime";
 import { sessionLoader } from "./session-batch";
-import { snapshotKey, snapshotQueryOptions } from "./snapshot-inbox";
+import {
+  captureConnectionResponseGuard,
+  isConnectionResponseGuardCurrent,
+  snapshotKey,
+  snapshotQueryOptions,
+} from "./snapshot-inbox";
 import {
   hasEarlierTurns,
   type TranscriptState,
@@ -286,18 +295,30 @@ function transcriptQuery(
   turns: number,
   item: string | undefined,
   hostInstanceId: string | null,
+  accountScope: string | null,
 ) {
   return {
-    queryKey: ["session", sessionId, turns, item ?? null, hostInstanceId ?? null] as const,
+    queryKey: [
+      "session",
+      sessionId,
+      turns,
+      item ?? null,
+      hostInstanceId ?? null,
+      accountScope ?? null,
+    ] as const,
     queryFn: async () => {
-      const requestedHost = hostInstanceId;
+      const guard = {
+        hostInstanceId,
+        accountScope,
+        authEpoch: getComposerDraftAuthEpoch(),
+      };
       const snap = await client.getSessionSnapshot(sessionId ?? "", {
         turns,
         countEarlier: false,
         ...(item ? { item } : {}),
       });
-      if (useConnectionStore.getState().hostInstanceId !== requestedHost) {
-        throw new Error("Host changed while loading session snapshot");
+      if (!isConnectionResponseGuardCurrent(guard)) {
+        throw new Error("Connection scope changed while loading session snapshot");
       }
       return snap;
     },
@@ -351,8 +372,16 @@ function touchesFocusedEvent(
 export function useFocusedTranscript(sessionId: string, item: string | undefined) {
   const client = useClient();
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
+  const accountScope = useConnectionStore((s) => s.accountScope);
   return useQuery({
-    ...transcriptQuery(client, sessionId, TRANSCRIPT_PAGE_TURNS, item, hostInstanceId),
+    ...transcriptQuery(
+      client,
+      sessionId,
+      TRANSCRIPT_PAGE_TURNS,
+      item,
+      hostInstanceId,
+      accountScope,
+    ),
     enabled: Boolean(item),
     select: focusedPage,
   }).data;
@@ -378,16 +407,27 @@ export function useTranscript(
   const turns = opts.turns ?? TRANSCRIPT_PAGE_TURNS;
   const item = opts.item;
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
-  const query = useQuery(transcriptQuery(client, sessionId, turns, item, hostInstanceId));
+  const accountScope = useConnectionStore((s) => s.accountScope);
+  const authEpoch = useComposerDraftAuthEpoch();
+  const query = useQuery(
+    transcriptQuery(client, sessionId, turns, item, hostInstanceId, accountScope),
+  );
   useEffect(() => {
     if (!query.data || query.dataUpdatedAt === 0) return;
-    if (useConnectionStore.getState().hostInstanceId !== hostInstanceId) return;
+    if (!isConnectionResponseGuardCurrent({ hostInstanceId, accountScope, authEpoch })) return;
     useTranscriptsStore.getState().load(query.data, { replace: false, hostInstanceId });
-  }, [query.data, query.dataUpdatedAt, hostInstanceId]);
+  }, [query.data, query.dataUpdatedAt, hostInstanceId, accountScope, authEpoch]);
   const seq = query.data?.seq;
   useEffect(() => {
     if (!sessionId || seq === undefined || !item) return;
-    const { queryKey } = transcriptQuery(client, sessionId, turns, item, hostInstanceId);
+    const { queryKey } = transcriptQuery(
+      client,
+      sessionId,
+      turns,
+      item,
+      hostInstanceId,
+      accountScope,
+    );
     return onLiveEvent((env) => {
       if (!isAgentEnvelope(env) || env.sessionId !== sessionId) return;
       const snapshot = queryClient.getQueryData<SessionSnapshot>(queryKey);
@@ -399,7 +439,7 @@ export function useTranscript(
         void queryClient.invalidateQueries({ queryKey, exact: true }, { cancelRefetch: false });
       }
     });
-  }, [client, hostInstanceId, item, queryClient, sessionId, seq, turns]);
+  }, [accountScope, client, hostInstanceId, item, queryClient, sessionId, seq, turns]);
   const transcript = useTranscriptsStore((s) => (sessionId ? s.byId[sessionId] : undefined));
   const focusedTranscript = useMemo(() => focusedPage(query.data), [query.data]);
   return { transcript, focusedTranscript, isLoading: query.isLoading, error: query.error };
@@ -425,7 +465,7 @@ export function useEarlierTurns(sessionId: string): EarlierTurns {
   });
   const page = useMutation({
     mutationFn: async () => {
-      const requestedHost = useConnectionStore.getState().hostInstanceId;
+      const guard = captureConnectionResponseGuard();
       const t = useTranscriptsStore.getState().byId[sessionId];
       const before = t?.rootThreadId ? t.threads[t.rootThreadId]?.turnIds[0] : undefined;
       if (!t || !before || !hasEarlierTurns(t)) return;
@@ -434,8 +474,13 @@ export function useEarlierTurns(sessionId: string): EarlierTurns {
         before,
         countEarlier: false,
       });
-      if (useConnectionStore.getState().hostInstanceId !== requestedHost) return;
-      useTranscriptsStore.getState().load(snap, { hostInstanceId: requestedHost });
+      if (
+        !isConnectionResponseGuardCurrent(guard) ||
+        !useTranscriptsStore.getState().byId[sessionId]
+      ) {
+        return;
+      }
+      useTranscriptsStore.getState().load(snap, { hostInstanceId: guard.hostInstanceId });
     },
     onError: (error) => toast.error("Couldn't load earlier turns", { description: error.message }),
   });
