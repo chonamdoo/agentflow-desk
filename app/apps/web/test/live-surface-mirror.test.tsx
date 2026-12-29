@@ -2068,8 +2068,15 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
           maxInFlightFrames: 1,
         }),
       );
+      const observedFrameUrls: Array<string | null> = [];
+      const unsub1 = conn1.subscribe(() => {
+        observedFrameUrls.push(conn1.getSnapshot().frameUrl);
+      });
       sock1.triggerMessage(makeFakeFrameBytes(1, 1));
       expect(conn1.getSnapshot().frameUrl).toBe("blob:revoke-1");
+      sock1.triggerMessage(makeFakeFrameBytes(1, 2));
+      expect(conn1.getSnapshot().frameUrl).toBe("blob:revoke-1");
+      const sentBeforeReconnect = sent1.length;
 
       sock1.triggerMessage(
         JSON.stringify({
@@ -2082,15 +2089,16 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
       );
       expect(conn1.getSnapshot().frameUrl).toBeNull();
       expect(revoked).toContain("blob:revoke-1");
-      expect(JSON.parse(sent1.at(-1) ?? "{}")).toEqual({
-        type: "frame.ack",
-        generation: 1,
-        frameSeq: 1,
-      });
+      expect(observedFrameUrls).toEqual(["blob:revoke-1", null]);
+      expect(sent1.slice(sentBeforeReconnect).map((raw) => JSON.parse(raw))).toEqual([
+        { type: "frame.ack", generation: 1, frameSeq: 1 },
+        { type: "frame.ack", generation: 1, frameSeq: 2 },
+      ]);
+      unsub1();
 
-      sock1.triggerMessage(makeFakeFrameBytes(1, 2));
+      sock1.triggerMessage(makeFakeFrameBytes(1, 3));
       expect(conn1.getSnapshot().frameUrl).toBe("blob:revoke-2");
-      expect(conn1.getSnapshot().frameHeader?.frameSeq).toBe(2);
+      expect(conn1.getSnapshot().frameHeader?.frameSeq).toBe(3);
 
       sock1.triggerMessage(
         JSON.stringify({
@@ -2102,11 +2110,11 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
       );
       expect(conn1.getSnapshot().state).toBe("live");
       expect(conn1.getSnapshot().frameUrl).toBe("blob:revoke-2");
-      expect(conn1.ackFrame(1, 2)).toBe(true);
+      expect(conn1.ackFrame(1, 3)).toBe(true);
       expect(JSON.parse(sent1.at(-1) ?? "{}")).toEqual({
         type: "frame.ack",
         generation: 1,
-        frameSeq: 2,
+        frameSeq: 3,
       });
 
       expect(conn1.claimControl()).toBe(true);
@@ -2222,7 +2230,7 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
       await conn3.open("surf-revoke");
       const entry3 = sockets.at(-1);
       if (!entry3) throw new Error("expected socket");
-      const { socket: sock3 } = entry3;
+      const { socket: sock3, sent: sent3 } = entry3;
       sock3.triggerOpen();
       sock3.triggerMessage(
         JSON.stringify({
@@ -2263,6 +2271,8 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
       );
       expect(conn3.getSnapshot().lastTextAck).toBeNull();
       sock3.triggerMessage(makeFakeFrameBytes(1, 7));
+      sock3.triggerMessage(makeFakeFrameBytes(1, 8));
+      const sentBeforeError = sent3.length;
       sock3.triggerMessage(
         JSON.stringify({
           type: "state",
@@ -2272,6 +2282,10 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
           reasonCode: "capture_failed",
         }),
       );
+      expect(sent3.slice(sentBeforeError).map((raw) => JSON.parse(raw))).toEqual([
+        { type: "frame.ack", generation: 1, frameSeq: 7 },
+        { type: "frame.ack", generation: 1, frameSeq: 8 },
+      ]);
       expect(conn3.getSnapshot().frameUrl).toBeNull();
       expect(conn3.getSnapshot().lastTextAck).toBeNull();
       expect(conn3.getSnapshot().holdsLocalControlLease).toBe(false);

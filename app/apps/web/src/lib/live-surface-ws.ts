@@ -598,8 +598,7 @@ export class LiveSurfaceConnection {
           this.activeOpenArgs = null;
           this.pausedByThisViewer = false;
           this.clearPendingInputState();
-          this.pendingFrame = null;
-          this.ackFrame();
+          this.ackDiscardedFrames();
           this.discardFrame({
             ...patch,
             holdsLocalControlLease: false,
@@ -610,8 +609,7 @@ export class LiveSurfaceConnection {
           });
         } else if (ev.state === "reconnecting") {
           this.pendingTextInputId = null;
-          this.pendingFrame = null;
-          this.ackFrame();
+          this.ackDiscardedFrames();
           this.discardFrame({
             ...patch,
             lastTextAck: null,
@@ -836,6 +834,35 @@ export class LiveSurfaceConnection {
       return;
     }
     this.displayFrame(header, blob);
+  }
+
+  private ackDiscardedFrames() {
+    const current = this.inFlightFrame;
+    const pending = this.pendingFrame;
+    const dropped = this.droppedSinceLast;
+    this.droppedSinceLast = 0;
+    this.inFlightFrame = null;
+    this.pendingFrame = null;
+    if (current) {
+      this.sendMessage({
+        type: "frame.ack",
+        generation: current.generation,
+        frameSeq: current.frameSeq,
+        ...(dropped > 0 ? { droppedSinceLast: dropped } : {}),
+      });
+    }
+    if (
+      pending &&
+      (!current ||
+        pending.header.generation !== current.generation ||
+        pending.header.frameSeq !== current.frameSeq)
+    ) {
+      this.sendMessage({
+        type: "frame.ack",
+        generation: pending.header.generation,
+        frameSeq: pending.header.frameSeq,
+      });
+    }
   }
 
   ackFrame(generation?: number, frameSeq?: number): boolean {
