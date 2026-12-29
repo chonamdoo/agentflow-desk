@@ -391,6 +391,9 @@ pub fn build_outbound_send_request(
             ExternalConnectorKind::Gmail => {
                 "이 Gmail 연결에는 발송 권한이 없어 외부 발송을 지원하지 않습니다."
             }
+            ExternalConnectorKind::Threads => {
+                "이 Threads 연결에는 게시 권한이 없어 외부 발송을 지원하지 않습니다."
+            }
             _ => "이 연결은 외부 발송을 지원하지 않습니다.",
         };
         return Err(message.to_string());
@@ -5053,14 +5056,35 @@ mod tests {
             vec!["a@example.com", "b@example.com"]
         );
 
-        let threads = sample_connector(
-            "threads-1",
+        let mut threads_read_only = sample_connector(
+            "threads-ro",
             ExternalConnectorKind::Threads,
             ConnectorTransportMode::OauthPolling,
             ExternalConnectorState::Connected,
             None,
             None,
         );
+        assert!(!is_send_request_connector(&threads_read_only));
+        assert!(
+            build_outbound_send_request(OutboundSendFormInput {
+                connector: &threads_read_only,
+                bot_id: "bot-ops",
+                run_id: "run-4",
+                targets_csv: "me",
+                subject: "",
+                body_preview: "missing publish scope rejected",
+            })
+            .is_err()
+        );
+        threads_read_only.scopes = vec!["threads_basic".to_string()];
+        assert!(!is_send_request_connector(&threads_read_only));
+
+        let mut threads = threads_read_only;
+        threads.id = "threads-1".to_string();
+        threads.scopes = vec![
+            "threads_basic".to_string(),
+            "threads_content_publish".to_string(),
+        ];
         assert!(is_send_request_connector(&threads));
         let threads_ok = build_outbound_send_request(OutboundSendFormInput {
             connector: &threads,

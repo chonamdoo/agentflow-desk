@@ -509,9 +509,10 @@ pub fn oauth_capability_notice(kind: ExternalConnectorKind, include_send_scope: 
             "• {} (올리기 전 승인 묻기 기본 잠금)\n• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.",
             crate::connections_hub::THREADS_CAPABILITY_LABEL
         ),
-        ExternalConnectorKind::Threads => {
-            "• 기본 프로필 읽기 전용 (게시 권한 없음) — 위 토글을 켜야 게시 권한을 함께 요청합니다.\n• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.".to_string()
-        }
+        ExternalConnectorKind::Threads => format!(
+            "• {} — 위 토글을 켜야 게시 권한을 함께 요청합니다.\n• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.",
+            crate::connections_hub::THREADS_READ_ONLY_CAPABILITY_LABEL
+        ),
         _ => "• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 메일 발송·게시글 작성은 항상 사용자 승인 후에만 실행합니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.".to_string(),
     }
 }

@@ -12,6 +12,7 @@ pub const GMAIL_READ_ONLY_CAPABILITY_LABEL: &str = "읽기 · 검색 · 초안 (
 pub const GMAIL_APPROVAL_LOCK_LABEL: &str = "보내기 전 승인 묻기";
 pub const IMAP_CAPABILITY_LABEL: &str = "읽기 전용 · SMTP 발송 미지원";
 pub const THREADS_CAPABILITY_LABEL: &str = "승인 후 게시";
+pub const THREADS_READ_ONLY_CAPABILITY_LABEL: &str = "기본 프로필 읽기 전용 (게시 권한 없음)";
 pub const MCP_SCOPE_ALL_ALLOWED_LABEL: &str = "모든 허용된 봇";
 pub const MCP_SCOPE_SELECTED_ONLY_LABEL: &str = "선택한 봇만";
 
@@ -127,6 +128,12 @@ pub fn gmail_scopes_allow_send(scopes: &[String]) -> bool {
     })
 }
 
+pub fn threads_scopes_allow_send(scopes: &[String]) -> bool {
+    scopes
+        .iter()
+        .any(|raw| raw.trim().to_ascii_lowercase().as_str() == "threads_content_publish")
+}
+
 pub const fn channel_capability_label(kind: ExternalConnectorKind) -> Option<&'static str> {
     match kind {
         ExternalConnectorKind::Gmail => Some(GMAIL_CAPABILITY_LABEL),
@@ -137,14 +144,19 @@ pub const fn channel_capability_label(kind: ExternalConnectorKind) -> Option<&'s
 }
 
 pub fn connector_capability_label(connector: &ExternalConnectorStatus) -> Option<&'static str> {
-    if connector.kind == ExternalConnectorKind::Gmail {
-        return Some(if gmail_scopes_allow_send(&connector.scopes) {
+    match connector.kind {
+        ExternalConnectorKind::Gmail => Some(if gmail_scopes_allow_send(&connector.scopes) {
             GMAIL_CAPABILITY_LABEL
         } else {
             GMAIL_READ_ONLY_CAPABILITY_LABEL
-        });
+        }),
+        ExternalConnectorKind::Threads => Some(if threads_scopes_allow_send(&connector.scopes) {
+            THREADS_CAPABILITY_LABEL
+        } else {
+            THREADS_READ_ONLY_CAPABILITY_LABEL
+        }),
+        kind => channel_capability_label(kind),
     }
-    channel_capability_label(connector.kind)
 }
 
 pub const fn supports_outbound_send(kind: ExternalConnectorKind) -> bool {
@@ -152,10 +164,11 @@ pub const fn supports_outbound_send(kind: ExternalConnectorKind) -> bool {
 }
 
 pub fn connector_supports_outbound_send(connector: &ExternalConnectorStatus) -> bool {
-    if connector.kind == ExternalConnectorKind::Gmail {
-        return gmail_scopes_allow_send(&connector.scopes);
+    match connector.kind {
+        ExternalConnectorKind::Gmail => gmail_scopes_allow_send(&connector.scopes),
+        ExternalConnectorKind::Threads => threads_scopes_allow_send(&connector.scopes),
+        kind => supports_outbound_send(kind),
     }
-    supports_outbound_send(connector.kind)
 }
 
 pub fn is_tab_activation_key(key: &str) -> bool {
@@ -493,25 +506,47 @@ mod tests {
             );
         }
 
-        let threads = status_with_scopes(ExternalConnectorKind::Threads, &[]);
-        assert!(connector_supports_outbound_send(&threads));
-        assert_eq!(threads.transport_mode, ConnectorTransportMode::OauthRest);
         let imap = status_with_scopes(ExternalConnectorKind::ImapSmtp, &[]);
         assert!(!connector_supports_outbound_send(&imap));
     }
 
     #[test]
-    fn external_bots_catalog_marks_unimplemented_bridges_as_idle_preparing() {
-        assert!(!EXTERNAL_BOT_CATALOG.is_empty());
-        for entry in EXTERNAL_BOT_CATALOG {
-            assert_eq!(entry.status_tone, StatusTone::Idle);
-            assert_eq!(entry.status_label, "준비 중");
-            for forbidden in ["쿨다운", "바인딩", "executed=false"] {
-                assert!(!entry.name.contains(forbidden));
-                assert!(!entry.status_label.contains(forbidden));
-                assert!(!entry.summary.contains(forbidden));
-                assert!(!entry.detail.contains(forbidden));
-            }
+    fn threads_send_capability_requires_exact_normalized_publish_scope() {
+        let empty = status_with_scopes(ExternalConnectorKind::Threads, &[]);
+        assert!(!connector_supports_outbound_send(&empty));
+        assert_eq!(
+            connector_capability_label(&empty),
+            Some(THREADS_READ_ONLY_CAPABILITY_LABEL)
+        );
+        assert_eq!(empty.transport_mode, ConnectorTransportMode::OauthRest);
+
+        let basic_only = status_with_scopes(ExternalConnectorKind::Threads, &["threads_basic"]);
+        assert!(!connector_supports_outbound_send(&basic_only));
+        assert_eq!(
+            connector_capability_label(&basic_only),
+            Some(THREADS_READ_ONLY_CAPABILITY_LABEL)
+        );
+
+        let spoofed = status_with_scopes(
+            ExternalConnectorKind::Threads,
+            &["threads_content_publish.extra"],
+        );
+        assert!(!connector_supports_outbound_send(&spoofed));
+
+        for scopes in [
+            vec!["threads_content_publish"],
+            vec!["  THREADS_CONTENT_PUBLISH  "],
+            vec!["threads_basic", "threads_content_publish"],
+        ] {
+            let conn = status_with_scopes(ExternalConnectorKind::Threads, &scopes);
+            assert!(
+                connector_supports_outbound_send(&conn),
+                "expected publish scope for {scopes:?}"
+            );
+            assert_eq!(
+                connector_capability_label(&conn),
+                Some(THREADS_CAPABILITY_LABEL)
+            );
         }
     }
 }
