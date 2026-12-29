@@ -425,14 +425,24 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await expect(panelToggle).toHaveAttribute("aria-expanded", before === "true" ? "false" : "true");
   await panelToggle.click();
 
+  const heartbeat = page.waitForResponse((res) => res.url().endsWith("/health") && res.ok());
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await (await heartbeat).finished();
   await page.context().setOffline(true);
   await expect(page.getByTestId("host-disconnect-banner")).toContainText("연결이 끊겼어요");
   await expect(header.locator("h1")).toContainText(longTitle);
-  await page.setViewportSize({ width: 320, height: 844 });
-  const clippedWidth = await page
-    .getByTestId("host-disconnect-banner")
-    .getByText("연결이 끊겼어요")
-    .evaluate((el) => el.scrollWidth - el.clientWidth);
-  expect(clippedWidth).toBeLessThanOrEqual(0);
+  const banner = page.getByTestId("host-disconnect-banner");
+  for (const width of [280, 320, 1440]) {
+    await page.setViewportSize({ width, height: 844 });
+    for (const part of [
+      banner,
+      banner.getByText("연결이 끊겼어요"),
+      banner.getByTestId("host-disconnect-last"),
+      banner.getByRole("button", { name: "다시 연결" }),
+    ]) {
+      await expect(part).toBeInViewport({ ratio: 1 });
+      expect(await part.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
+    }
+  }
   await page.context().setOffline(false);
 });

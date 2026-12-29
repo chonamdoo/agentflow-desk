@@ -64,7 +64,8 @@ if (isStreamJson) {
   const argsText = args.join(" ");
   let waitingForAnswer = false;
   let emitted = false;
-  const emitAskUserQuestion = () => {
+  const emitAskUserQuestion = (line) => {
+    const multi = (argsText + line).includes("ASK_USER_Q_MARKER_MULTI");
     emitted = true;
     waitingForAnswer = true;
     write({
@@ -85,7 +86,15 @@ if (isStreamJson) {
               ],
               multiSelect: false,
               allowFreeText: false
-            }
+            },
+            ...(multi ? [{
+              id: "q1",
+              header: "범위",
+              question: "어디까지 진행할까요?",
+              options: [{ id: "opt_test", label: "시험" }, { id: "opt_review", label: "검토" }],
+              multiSelect: false,
+              allowFreeText: true
+            }] : [])
           ]
         }
       }
@@ -113,12 +122,12 @@ if (isStreamJson) {
     if (emitted) return;
     if (msg?.type === "control_request" && msg?.request?.subtype === "initialize") {
       if (argsText.includes("ASK_USER_Q_MARKER")) {
-        emitAskUserQuestion();
+        emitAskUserQuestion(line);
       }
       return;
     }
     if (argsText.includes("ASK_USER_Q_MARKER") || line.includes("ASK_USER_Q_MARKER")) {
-      emitAskUserQuestion();
+      emitAskUserQuestion(line);
       return;
     }
     if (argsText.includes("EXPRESS_MULTI_MARKER") || line.includes("EXPRESS_MULTI_MARKER")) {
@@ -667,7 +676,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       role: "agent",
       autonomy: "supervised",
       purpose: "Docked respond e2e",
-      input: { text: "ASK_USER_Q_MARKER" },
+      input: { text: "ASK_USER_Q_MARKER_MULTI" },
     });
     expect(session.status).toBe("started");
 
@@ -681,15 +690,22 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       }
     });
 
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.goto(`${server.url}/inbox`);
+    await expect(
+      page.locator('[data-mode="standalone"][data-question-dock-expanded="true"]').first(),
+    ).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("mobile-bottom-nav")).toBeVisible();
+
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${server.url}/sessions/${session.sessionId}`);
 
     const dock = page.getByTestId("nara-question-dock");
     await expect(dock).toBeVisible({ timeout: 30_000 });
     await expect(dock).toHaveAttribute("data-question-via", "respond");
-    await expect(page.getByTestId("question-dock-header")).toHaveText("질문");
+    await expect(page.getByTestId("question-dock-header")).toHaveText("질문 1 / 2");
     await expect(page.getByTestId("question-dock-recommended-0")).toHaveText("추천");
-    await expect(page.getByTestId("question-dock-submit")).toHaveText("답변 보내기");
+    await expect(page.getByTestId("question-dock-submit")).toHaveText("다음");
     await assertBorderlessLift(page);
 
     await expect(page.getByTestId("question-dock-input")).toHaveCount(0);
@@ -697,13 +713,29 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await page.getByTestId("question-dock-option-0").click();
     await page.getByTestId("question-dock-submit").click();
 
+    const submit = page.getByTestId("question-dock-submit");
+    await expect(submit).toHaveText("답변 보내기");
+    await page.getByTestId("question-dock-input").fill("반영 전에 알려 주세요");
+    await page.getByTestId("question-dock-input").blur();
+    for (const [width, height] of [
+      [500, 400],
+      [480, 400],
+      [260, 300],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      for (const part of ["prev", "stop", "submit"]) {
+        await expect(page.getByTestId(`question-dock-${part}`)).toBeInViewport({ ratio: 1 });
+      }
+      await page.screenshot({ path: test.info().outputPath(`answer-${width}x${height}.png`) });
+    }
+    await submit.click();
     await expect(page.getByText("ACK_ASK_USER_Q_SUBMITTED")).toBeVisible({ timeout: 30_000 });
     expect(respondBodies).toHaveLength(1);
     expect(respondBodies[0]).toEqual({
       requestId: "req-uq-e2e-1",
       response: {
         kind: "answer",
-        answers: { q0: ["opt_merge_id"] },
+        answers: { q0: ["opt_merge_id"], q1: ["반영 전에 알려 주세요"] },
       },
     });
     expect(pageErrors).toEqual([]);

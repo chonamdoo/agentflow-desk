@@ -5384,7 +5384,7 @@
   }
 
   @media (max-height: 580px) {
-    [data-e810-shell="true"]:has([data-question-dock-expanded="true"]) {
+    [data-e810-shell="true"]:has([data-mode="docked"][data-question-dock-expanded="true"]) {
       .mobile-bottom-nav {
         display: none;
       }
@@ -5396,7 +5396,7 @@
   }
 
   @media (max-height: 520px) {
-    [data-e810-shell="true"]:has([data-question-dock-expanded="true"])
+    [data-e810-shell="true"]:has([data-mode="docked"][data-question-dock-expanded="true"])
       [data-part="host-resources-bar"] {
       display: none;
     }
@@ -5621,10 +5621,14 @@
       .nara-qsi-bar {
         margin-top: var(--s1u);
         gap: var(--s1u);
-      }
 
-      .nara-qsi-bar:has([data-testid="question-dock-other-hint"]) {
-        flex-wrap: nowrap;
+        > [role="status"] {
+          flex: 1 1 0;
+        }
+
+        > [role="status"] + span {
+          display: none;
+        }
       }
 
       .nara-qsb {
@@ -5642,6 +5646,27 @@
 
     [data-testid="question-dual-composer"] {
       margin-top: 0;
+    }
+  }
+
+  @media (max-width: 359.98px), (max-width: 599.98px) and (max-height: 520px) {
+    .nara-qsi-bar:has([data-testid="question-dock-stop"]):has(.nara-qsp) {
+      gap: var(--s1u);
+
+      .nara-qsp,
+      .nara-qsn {
+        padding-inline: var(--s1_5u);
+      }
+
+      .nara-qsp {
+        min-width: var(--sz-control-lg);
+      }
+
+      > [role="status"][data-testid="question-dock-other-hint"] {
+        order: -1;
+        flex-basis: 100%;
+        text-align: end;
+      }
     }
   }
 
@@ -5668,7 +5693,7 @@
     }
   }
 
-  @media (max-width: 479.98px) and (max-height: 359.98px) {
+  @media (max-width: 479.98px) and (max-height: 379.98px) {
     [data-e810-shell="true"]:not([data-keyboard-open="true"])
       .nara-qdk[data-question-dock-expanded="true"]
       .nara-qsq {
