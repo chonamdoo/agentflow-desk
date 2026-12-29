@@ -23,10 +23,14 @@ import {
 } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
+import { normalizeAccountFailoverProvider } from "@/lib/api/provider-accounts-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useLiveConnectionLost } from "@/lib/live-connection";
 import { snapshotKey, useOptionalSnapshotData } from "@/lib/queries";
+import { updatesKey } from "@/lib/updates";
 import { cn } from "@/lib/utils";
 import { useBrowserOnline, useUpdateNoticeStore } from "@/lib/web-update-policy";
+import { useConnectionStore } from "@/stores/connection";
 import {
   AUTO_UPDATE_CONSENT_RETRY_NOTE,
   AUTO_UPDATE_CONSENT_SUMMARY,
@@ -52,9 +56,14 @@ export function providerCliUpdateKey(providerId: string) {
 
 export function useProviderCliUpdate(providerId: string, enabled: boolean) {
   const client = useClient();
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: providerCliUpdateKey(providerId),
-    queryFn: () => client.getProviderCliUpdate(providerId),
+    queryFn: async () => {
+      const next = await client.getProviderCliUpdate(providerId);
+      void queryClient.invalidateQueries({ queryKey: updatesKey });
+      return next;
+    },
     enabled,
     staleTime: (query) => (query.state.data?.state === "updating" ? 0 : 60_000),
     refetchInterval: (query) => (query.state.data?.state === "updating" ? 700 : false),
@@ -69,6 +78,7 @@ function useTriggerProviderCliUpdate(providerId: string) {
     mutationFn: () => client.triggerProviderCliUpdate(providerId),
     onSuccess: (next) => {
       queryClient.setQueryData<ProviderCliUpdateStatus>(providerCliUpdateKey(providerId), next);
+      void queryClient.invalidateQueries({ queryKey: updatesKey });
     },
   });
 }
@@ -162,25 +172,36 @@ export function ProviderCliUpdateRow({
   showHeaderTitle?: boolean;
 }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const descriptorCaps = useOptionalSnapshotData((s) => {
+    const target = normalizeAccountFailoverProvider(providerId);
+    const fromRegistered = s.providers?.find(
+      (p) => normalizeAccountFailoverProvider(p.id) === target,
+    )?.capabilities;
+    if (fromRegistered) return fromRegistered;
+    return (
+      s.runner.providers.find((p) => normalizeAccountFailoverProvider(p.id) === target)
+        ?.capabilities ?? null
+    );
+  }, null);
   const savedAutoSetting = useOptionalSnapshotData(
     (s) => s.settings?.providers?.cliAutoUpdate?.[providerId]?.enabled ?? false,
     false,
   );
   const online = useBrowserOnline();
+  const connectionLost = useLiveConnectionLost();
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const hostAvailable = online && !connectionLost;
   const deferredByItem = useUpdateNoticeStore((s) => s.deferredByItem);
   const deferItem = useUpdateNoticeStore((s) => s.deferItem);
   const clearItemDeferral = useUpdateNoticeStore((s) => s.clearItemDeferral);
-  const providerCaps = useOptionalSnapshotData(
-    (s) =>
-      s.runner.providers.find((p) => p.id.toLowerCase() === providerId.toLowerCase())
-        ?.capabilities ?? null,
-    null,
-  );
-  const serverLookupSupported = providerCaps?.latestVersionCheck !== false;
-  const serverAutoUpdateSupported = providerCaps?.optInAutoUpdate === true;
+  const serverLookupSupported = descriptorCaps?.latestVersionCheck !== false;
+  const serverAutoUpdateSupported = descriptorCaps?.optInAutoUpdate === true;
   const cliUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_update");
-  const autoUpdateAvailable =
-    isCapabilityAvailable(capabilities, "providers.cli_auto_update") && serverAutoUpdateSupported;
+  const globalAutoUpdateAvailable = isCapabilityAvailable(
+    capabilities,
+    "providers.cli_auto_update",
+  );
+  const autoUpdateAvailable = globalAutoUpdateAvailable && serverAutoUpdateSupported;
   const enabled = cliUpdateAvailable && installed;
 
   const { data, refetch, isFetching, error: loadError } = useProviderCliUpdate(providerId, enabled);
@@ -231,12 +252,28 @@ export function ProviderCliUpdateRow({
         : "skip";
 
   const handleManualUpdate = () => {
-    if (!online || isUpdating || isUnsupportedMethod || triggerLockRef.current) return;
+    if (
+      !hostAvailable ||
+      viewOnly ||
+      !serverLookupSupported ||
+      isUpdating ||
+      isUnsupportedMethod ||
+      triggerLockRef.current
+    )
+      return;
     setConfirmInstallOpen(true);
   };
 
   const handleConfirmManualUpdate = () => {
-    if (!online || isUpdating || isUnsupportedMethod || triggerLockRef.current) return;
+    if (
+      !hostAvailable ||
+      viewOnly ||
+      !serverLookupSupported ||
+      isUpdating ||
+      isUnsupportedMethod ||
+      triggerLockRef.current
+    )
+      return;
     setConfirmInstallOpen(false);
     triggerLockRef.current = true;
     triggerMutation.mutate(undefined, {
@@ -256,7 +293,7 @@ export function ProviderCliUpdateRow({
   };
 
   const handleAutoToggleChange = (nextChecked: boolean) => {
-    if (autoUpdateMutation.isPending || toggleLockRef.current) return;
+    if (!hostAvailable || viewOnly || autoUpdateMutation.isPending || toggleLockRef.current) return;
     if (nextChecked) {
       if (isUnsupportedMethod) return;
       setConsentOpen(true);
@@ -484,9 +521,18 @@ export function ProviderCliUpdateRow({
               aria-label={`${displayName} 자동 업데이트`}
               data-testid={`provider-cli-auto-toggle-${providerId}`}
               checked={autoEnabled}
-              disabled={autoUpdateMutation.isPending || (isUnsupportedMethod && !autoEnabled)}
+              disabled={
+                !hostAvailable ||
+                viewOnly ||
+                autoUpdateMutation.isPending ||
+                (isUnsupportedMethod && !autoEnabled)
+              }
               onCheckedChange={handleAutoToggleChange}
             />
+          </div>
+        ) : globalAutoUpdateAvailable && !serverAutoUpdateSupported ? (
+          <div className="t-3xs ink3" data-testid={`provider-cli-auto-unsupported-${providerId}`}>
+            이 제공자는 자동 업데이트를 지원하지 않아 수동 업데이트만 사용할 수 있습니다.
           </div>
         ) : null}
 
@@ -621,7 +667,7 @@ export function ProviderCliUpdateRow({
         <Button
           size="xs"
           variant="ghost"
-          disabled={!online || isFetching || isUpdating}
+          disabled={!hostAvailable || !serverLookupSupported || isFetching || isUpdating}
           aria-label={`${displayName} 상태 새로고침`}
           data-testid={`provider-cli-refresh-btn-${providerId}`}
           onClick={() => void refetch()}
@@ -642,7 +688,7 @@ export function ProviderCliUpdateRow({
           <Button
             size="xs"
             variant="outline"
-            disabled={!online || isUpdating}
+            disabled={!hostAvailable || viewOnly || !serverLookupSupported || isUpdating}
             data-testid={`provider-cli-update-btn-${providerId}`}
             onClick={handleManualUpdate}
           >

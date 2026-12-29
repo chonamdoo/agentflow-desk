@@ -532,6 +532,7 @@ public struct BriefingView: View {
             onPair: onPair,
             bots: bots?.state.bots ?? [],
             confirmationsCount: board.state.titleCount,
+            isOnline: !isUnreachable && !connection.state.requiresRepair,
             onOpenBot: onOpenBot,
             onCreateBot: onCreateBot,
             onCreateGroup: onCreateGroup

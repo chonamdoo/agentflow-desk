@@ -239,6 +239,8 @@ struct SettingsHub: View {
     let settings: SettingsView
     let router: AppRouter
     let appUpdates: AppUpdateStore?
+    let isOnline: Bool
+    let hasHostCliUpdate: Bool
     @State private var query = ""
     @State private var page: DeskPreference?
     @State private var secondaryPage: DeskPreference?
@@ -254,13 +256,23 @@ struct SettingsHub: View {
         settings: SettingsView,
         router: AppRouter,
         initialPage: DeskPreference? = nil,
-        appUpdates: AppUpdateStore? = nil
+        appUpdates: AppUpdateStore? = nil,
+        isOnline: Bool = true,
+        hasHostCliUpdate: Bool = false
     ) {
         self.settings = settings
         self.router = router
         self.appUpdates = appUpdates
+        self.isOnline = isOnline
+        self.hasHostCliUpdate = hasHostCliUpdate
         self.initialPage = initialPage
         _page = State(initialValue: initialPage)
+    }
+
+    private var deviceUpdateDotLabel: String? {
+        guard isOnline else { return nil }
+        let hasAppUpdate = appUpdates?.state.showsHomeNotice == true
+        return (hasAppUpdate || hasHostCliUpdate) ? "확인된 새 버전 업데이트 있음" : nil
     }
 
     var body: some View {
@@ -389,6 +401,7 @@ struct SettingsHub: View {
                                                 title: item.title(utilityModelAvailable: images.utilityModelAvailable),
                                                 subtitle: item.detail,
                                                 symbolName: item.symbolName,
+                                                updateDotLabel: item == .device ? deviceUpdateDotLabel : nil,
                                                 palette: palette,
                                                 action: { select(item) }
                                             )
@@ -548,9 +561,7 @@ struct SettingsHub: View {
                 .accessibilityAddTraits(.isHeader)
             VStack(spacing: 0) {
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                    let updateDotLabel = (row.0 == "기기" && appUpdates?.state.showsHomeNotice == true)
-                        ? "확인된 새 버전 업데이트 있음"
-                        : nil
+                    let updateDotLabel = row.0 == "기기" ? deviceUpdateDotLabel : nil
                     settingsHubRow(
                         title: row.0,
                         subtitle: row.1,
@@ -713,6 +724,7 @@ struct PreferenceControls: View {
             }
             Divider()
             DirectoryLink(title: "자동화 관리", detail: "등록된 일정과 실행 여부를 확인합니다.", button: "일정 관리") {
+                router.pendingScheduleRoutineId = nil
                 router.push(.schedules)
             }
         case .device:

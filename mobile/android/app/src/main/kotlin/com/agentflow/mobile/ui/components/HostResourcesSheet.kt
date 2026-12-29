@@ -47,6 +47,7 @@ import com.agentflow.mobile.core.network.dto.HostLocalServerDto
 
 @Immutable
 data class SessionOverviewBindings(
+    val sessionStatusLabel: String? = null,
     val data: SessionOverviewData = SessionOverviewData(),
     val workItems: List<SessionWorkItem> = emptyList(),
     val liveSurfaceDeviceName: String? = null,
@@ -114,6 +115,13 @@ fun HostResourcesSheetBody(
             .testTag("host-resources-sheet"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
+        if (!overview?.sessionStatusLabel.isNullOrBlank()) {
+            NaraRow(
+                title = "상태",
+                trailing = overview?.sessionStatusLabel,
+                modifier = Modifier.testTag("overview-session-status"),
+            )
+        }
         if (!executionHost.isNullOrBlank()) {
             NaraRow(
                 title = executionHost,

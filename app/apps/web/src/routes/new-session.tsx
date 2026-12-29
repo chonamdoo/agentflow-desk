@@ -61,6 +61,7 @@ import {
 } from "@/lib/recall";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import { OrchestratorChatView } from "@/routes/session";
+import { useLayoutStore } from "@/stores/layout";
 import {
   draftActionAllowed,
   getDraft,
@@ -80,7 +81,8 @@ export function ProjectlessNewSessionPage() {
   const { t } = useI18n();
   const { phone } = useViewport();
   const viewportWidth = useWindowWidth();
-  const showRightHost = !phone && viewportWidth >= 1180;
+  const rightOpen = useLayoutStore((s) => s.rightOpen);
+  const showRightHost = !phone && viewportWidth >= 1180 && rightOpen;
   return (
     <div
       data-testid="new-session-projectless-page"
@@ -121,7 +123,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const { lang, t } = useI18n();
   const { drawerNav, phone } = useViewport();
   const viewportWidth = useWindowWidth();
-  const showRightHost = !phone && viewportWidth >= 1180;
+  const rightOpen = useLayoutStore((s) => s.rightOpen);
+  const showRightHost = !phone && viewportWidth >= 1180 && rightOpen;
   const starterCopy = useMemo(() => getStarterCopy(lang), [lang]);
   const draftKey = newSessionDraftKey(projectId);
   const draftEffortGuardRef = useRef(createEffortCycleGuard(draftKey));

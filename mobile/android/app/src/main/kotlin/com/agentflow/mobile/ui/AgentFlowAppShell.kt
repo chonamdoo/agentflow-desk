@@ -253,6 +253,7 @@ fun AgentFlowAppShell(
     val healthStudioViewModel: HealthStudioViewModel = hiltViewModel()
     val schedulesViewModel: SchedulesViewModel = hiltViewModel()
     val appReleaseUpdateViewModel: AppReleaseUpdateViewModel = hiltViewModel()
+    val updatesViewModel: com.agentflow.mobile.viewmodel.UpdatesViewModel = hiltViewModel()
     val personalAssistantViewModel: PersonalAssistantViewModel = hiltViewModel()
     val botParityViewModel: BotParityViewModel = hiltViewModel()
     val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
@@ -331,6 +332,7 @@ fun AgentFlowAppShell(
     val healthStudioState by healthStudioViewModel.state.collectAsStateWithLifecycle()
     val schedulesState by schedulesViewModel.state.collectAsStateWithLifecycle()
     val appReleaseUpdateState by appReleaseUpdateViewModel.state.collectAsStateWithLifecycle()
+    val hostUpdatesState by updatesViewModel.state.collectAsStateWithLifecycle()
 
     val nowMs by produceState(System.currentTimeMillis()) {
         while (true) {
@@ -971,6 +973,9 @@ fun AgentFlowAppShell(
         null
     }
     val overviewBindings = SessionOverviewBindings(
+        sessionStatusLabel = projectSessionState.session
+            ?.takeIf { activeSessionId != null && it.sessionId == activeSessionId }
+            ?.statusLabelKo,
         data = sessionOverviewState.data.takeIf { activeSessionId != null && it.sessionId == activeSessionId }
             ?: com.agentflow.mobile.core.model.SessionOverviewData(),
         workItems = if (activeSessionId != null && projectSessionState.sessionId == activeSessionId) {
@@ -1112,6 +1117,34 @@ fun AgentFlowAppShell(
         },
     ) { splitProjects ->
         Box(Modifier.fillMaxSize()) {
+            LaunchedEffect(
+                activeHost?.id,
+                activeHost?.baseUrl,
+                activeHost?.pairedAtEpochMs,
+                homeState.isHostOffline,
+                homeState.connectionLost,
+                homeState.authExpired,
+            ) {
+                if (activeHost != null && !homeState.isHostOffline && !homeState.connectionLost && !homeState.authExpired) {
+                    updatesViewModel.load(refresh = false)
+                }
+            }
+            val hasHostCliUpdate = activeHost != null &&
+                !homeState.isHostOffline &&
+                !homeState.connectionLost &&
+                !homeState.authExpired &&
+                hostUpdatesState.overview.providerCliTools.any {
+                    it.checkStatus == com.agentflow.mobile.core.model.CliUpdateCheckStatus.UPDATE_AVAILABLE &&
+                        !it.latestVersion.isNullOrBlank()
+                }
+            val hasConfirmedAppUpdate = !homeState.isHostOffline &&
+                appReleaseUpdateState.shouldShowHomeNotice &&
+                appReleaseUpdateState.availableRelease != null
+            val updateNoticeLabel = if (hasConfirmedAppUpdate || hasHostCliUpdate) {
+                "확인된 새 버전 업데이트 있음"
+            } else {
+                null
+            }
             androidx.compose.runtime.CompositionLocalProvider(
                 LocalNaraMotionPaused provides homeState.isHostOffline,
                 LocalTurnJumpBookmarkStore provides turnJumpBookmarkStore,
@@ -1127,11 +1160,7 @@ fun AgentFlowAppShell(
                     onProjectTool = { push(AppDestination.Projects(it)) },
                     onSettingsTool = { push(AppDestination.Settings(it)) },
                     readLimits = usageViewModel::subscriptionLimits,
-                    updateNoticeLabel = if (!homeState.isHostOffline && appReleaseUpdateState.shouldShowHomeNotice && appReleaseUpdateState.availableRelease != null) {
-                        "확인된 새 버전 업데이트 있음"
-                    } else {
-                        null
-                    },
+                    updateNoticeLabel = updateNoticeLabel,
                 ),
                 com.agentflow.mobile.ui.components.LocalComposerUsage provides activeHost?.let { host ->
                     com.agentflow.mobile.ui.components.ComposerUsageSource(
@@ -2246,10 +2275,8 @@ fun AgentFlowAppShell(
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         onSelectCategory = botCatalogViewModel::selectCategory,
                         onRetry = botCatalogViewModel::load,
-                        onToggleBotPaused = botCatalogViewModel::toggleBotPaused,
                         onOpenBot = { botId -> push(AppDestination.BotThread(botId)) },
                         onBack = ::pop,
-                        onDeleteBot = botCatalogViewModel::deleteBot,
                         onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.BotCatalog),
                     )
                 }
@@ -2278,10 +2305,11 @@ fun AgentFlowAppShell(
                         onCreateRoutine = schedulesViewModel::createRoutine,
                         onUpdateRoutine = schedulesViewModel::updateRoutine,
                         onToggleRoutinePaused = schedulesViewModel::toggleRoutinePaused,
-                        onDeleteRoutine = schedulesViewModel::deleteRoutine,
+                        onDeleteRoutine = { botId, routineId -> schedulesViewModel.deleteRoutine(botId, routineId) },
                         onRunRoutineNow = schedulesViewModel::runRoutineNow,
                         onOpenBot = { botId -> push(AppDestination.BotThread(botId)) },
                         onBack = ::pop,
+                        onDeleteRoutineWithDone = schedulesViewModel::deleteRoutine,
                     )
                 }
                 entry<AppDestination.HealthStudio> {
@@ -2588,6 +2616,11 @@ fun AgentFlowAppShell(
                     val onDeleteRoutine = remember(botLiveViewModel, key.botId) {
                         { routineId: String -> botLiveViewModel.deleteRoutine(key.botId, routineId) }
                     }
+                    val onDeleteRoutineWithDone = remember(botLiveViewModel, key.botId) {
+                        { routineId: String, onDone: () -> Unit ->
+                            botLiveViewModel.deleteRoutine(key.botId, routineId, onDone)
+                        }
+                    }
                     val onRunRoutineNow = remember(botLiveViewModel, key.botId) {
                         { routineId: String -> botLiveViewModel.runRoutineNow(key.botId, routineId) }
                     }
@@ -2679,6 +2712,7 @@ fun AgentFlowAppShell(
                         onCreateRoutine = onCreateRoutine,
                         onUpdateRoutine = onUpdateRoutine,
                         onDeleteRoutine = onDeleteRoutine,
+                        onDeleteRoutineWithDone = onDeleteRoutineWithDone,
                         onRunRoutineNow = onRunRoutineNow,
                         onResolveWorkflowHandoff = onResolveWorkflowHandoff,
                         qaRequests = botQaRequests,
@@ -2941,6 +2975,9 @@ fun AgentFlowAppShell(
                         onToggleDefer = { appReleaseUpdateViewModel.toggleDeferCurrentVersion() },
                         onToggleAlerts = appReleaseUpdateViewModel::toggleAlertsEnabled,
                         onBack = ::pop,
+                        host = activeHost,
+                        updatesState = hostUpdatesState,
+                        onRefreshUpdates = { updatesViewModel.load(refresh = true) },
                     )
                 }
                 entry<AppDestination.Pairing> {

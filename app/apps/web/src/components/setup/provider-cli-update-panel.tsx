@@ -91,9 +91,7 @@ export function ProviderCliUpdatePanel() {
                   <span className="min-w-0 truncate text-[length:var(--t-2xs)] font-medium text-foreground">
                     {target.displayName} CLI
                   </span>
-                  <span className="text-[length:var(--t-2xs)] text-muted-foreground">
-                    {target.executablePath ? "미설치" : "미설치 · API 전용"}
-                  </span>
+                  <span className="text-[length:var(--t-2xs)] text-muted-foreground">미설치</span>
                 </div>
               ))}
             </div>

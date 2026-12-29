@@ -16,7 +16,10 @@ export function UpdateNoticeDot({
       role="img"
       aria-label={label}
       data-testid={testId}
-      className={cn("inline-flex shrink-0 size-[var(--s1_5u)] rounded-full bg-[var(--amb)]", className)}
+      className={cn(
+        "inline-flex shrink-0 size-[var(--s1_5u)] rounded-full bg-[var(--amb)]",
+        className,
+      )}
     />
   );
 }

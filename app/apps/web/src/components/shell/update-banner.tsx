@@ -7,9 +7,8 @@ import { useClient } from "@/lib/api";
 import { installSelfUpdate, restartSelfUpdate } from "@/lib/api/updates-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
-import { useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
+import { useSnapshotData } from "@/lib/queries";
 import {
-  dismissUpdate,
   updateDismissed,
   updatedTo,
   updatesKey,
@@ -18,8 +17,6 @@ import {
   useUpdates,
 } from "@/lib/updates";
 import { cn } from "@/lib/utils";
-import { useUpdateNoticeStore } from "@/lib/web-update-policy";
-import { WhatsNewDialog } from "./whats-new-dialog";
 
 type Tone = "info" | "busy" | "done" | "warn";
 
@@ -141,96 +138,19 @@ function InstalledRestartBar({ version, onClose }: { version: string; onClose: (
   );
 }
 
-function AvailableSelfUpdateBanner({
-  data,
-  version,
-  notesOpen,
-  setNotesOpen,
-  onLater,
-}: {
-  data: UpdateStatus;
-  version: string;
-  notesOpen: boolean;
-  setNotesOpen: (open: boolean) => void;
-  onLater: () => void;
-}) {
-  const { t } = useI18n();
-  const client = useClient();
-  const queryClient = useQueryClient();
-  const install = useMutation({
-    mutationFn: () => installSelfUpdate(client.updates),
-    onSuccess: (status: UpdateStatus) => queryClient.setQueryData(updatesKey, status),
-  });
-  return (
-    <>
-      <Bar
-        tone="info"
-        state="available"
-        onClose={onLater}
-        actions={
-          <>
-            <Button size="xs" variant="ghost" onClick={() => setNotesOpen(true)}>
-              {t("update.whatsNew")}
-            </Button>
-            <Button size="xs" onClick={() => install.mutate()} disabled={install.isPending}>
-              {t("update.updateNow")}
-            </Button>
-            <Button size="xs" variant="ghost" onClick={onLater}>
-              {t("update.later")}
-            </Button>
-          </>
-        }
-      >
-        <span className="font-medium">{t("update.available", { version })}</span>{" "}
-        <span className="text-muted-foreground">
-          {data.source === "source"
-            ? t("update.fromSource")
-            : t("update.onVersion", { current: data.current })}
-        </span>
-        {install.error && <span className="ml-1 text-status-failed">{install.error.message}</span>}
-      </Bar>
-      <WhatsNewDialog
-        version={version}
-        open={notesOpen}
-        onOpenChange={setNotesOpen}
-        onUpdate={() => install.mutate()}
-      />
-    </>
-  );
-}
-
 export function UpdateBanner() {
   const { data } = useUpdates();
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
-  const settingsMode = useOptionalSnapshotData((s) => s.settings.updates.mode, "notify");
   const selfUpdateAvailable = isCapabilityAvailable(capabilities, "app.self_update");
   const { t } = useI18n();
   const phase = useHandoverStore((s) => s.phase);
   const handoverTarget = useHandoverStore((s) => s.target);
-  const deferredVersion = useUpdateNoticeStore((s) => s.deferredVersion);
-  const deferVersion = useUpdateNoticeStore((s) => s.deferVersion);
-  const sidebarOwned = useUpdateNoticeStore((s) => s.sidebarNoticeOwners > 0);
-  const [notesOpen, setNotesOpen] = useState(false);
   const [hidden, setHidden] = useState<string | null>(null);
   useHandover(data);
   if (!data) return null;
 
   const view = bannerView(data, phase, handoverTarget);
   if (!view || hidden === view.key) return null;
-  if (
-    view.kind === "available" &&
-    (sidebarOwned || settingsMode === "off" || deferredVersion === view.version)
-  ) {
-    return null;
-  }
-  const later = () => {
-    if (data.latest) {
-      deferVersion(data.latest);
-      dismissUpdate(data.latest);
-      return;
-    }
-    setHidden(view.key);
-  };
 
   switch (view.kind) {
     case "updated":
@@ -288,55 +208,8 @@ export function UpdateBanner() {
           {t("update.restartPrompt")} <Code>{data.restartCommand}</Code>
         </Bar>
       );
-    case "available": {
-      const readOnlyAvailableBanner = (
-        <>
-          <Bar
-            tone="info"
-            state="available"
-            onClose={later}
-            actions={
-              <>
-                <Button size="xs" variant="ghost" onClick={() => setNotesOpen(true)}>
-                  {t("update.whatsNew")}
-                </Button>
-                <Button size="xs" variant="ghost" onClick={later}>
-                  {t("update.later")}
-                </Button>
-              </>
-            }
-          >
-            <span className="font-medium">{t("update.available", { version: view.version })}</span>{" "}
-            <span className="text-muted-foreground">
-              {data.source === "source"
-                ? t("update.fromSource")
-                : t("update.currentVersion", { current: data.current })}
-            </span>
-          </Bar>
-          <WhatsNewDialog
-            version={view.version}
-            open={notesOpen}
-            onOpenChange={setNotesOpen}
-            onUpdate={undefined}
-          />
-        </>
-      );
-      return selfUpdateAvailable ? (
-        canUpdate(data) ? (
-          <AvailableSelfUpdateBanner
-            data={data}
-            version={view.version}
-            notesOpen={notesOpen}
-            setNotesOpen={setNotesOpen}
-            onLater={later}
-          />
-        ) : (
-          readOnlyAvailableBanner
-        )
-      ) : (
-        readOnlyAvailableBanner
-      );
-    }
+    case "available":
+      return null;
   }
 }
 

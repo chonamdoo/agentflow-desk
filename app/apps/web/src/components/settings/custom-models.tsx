@@ -1,6 +1,7 @@
 import type { ProviderInfo } from "@codeden/contracts";
 import { Plus, X } from "lucide-react";
 import { type FormEvent, useState } from "react";
+import { ProviderMark } from "@/components/common/bits";
 import {
   addCustomModel,
   type CustomModels,
@@ -42,7 +43,14 @@ function ProviderCustomModels({
   return (
     <SettingRow
       label={provider.displayName}
-      help={list.length ? t("models.customCount", { count: list.length }) : t("models.customNone")}
+      help={
+        <span className="inline-flex items-center gap-[var(--s1_5u)]">
+          <ProviderMark provider={provider.id} className="size-3.5 shrink-0" />
+          <span>
+            {list.length ? t("models.customCount", { count: list.length }) : t("models.customNone")}
+          </span>
+        </span>
+      }
       stacked
     >
       <div className="space-y-2" data-testid={`custom-models-${provider.id}`}>

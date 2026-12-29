@@ -1,7 +1,7 @@
 pub use af_desk_db_delivery::qa_nodes_leases::{
     CANONICAL_QA_REASON_CODES, DEFAULT_QA_LEASE_TTL_MS, QA_NODE_ONLINE_WINDOW_SECS,
-    QA_REPORT_ARTIFACT_PREFIX, QA_SUMMARY_JSON_ARTIFACT_ID, normalize_qa_reason_code, now_mono_ms,
-    rearm_qa_leases_on_conn,
+    QA_REPORT_ARTIFACT_PREFIX, QA_SUMMARY_JSON_ARTIFACT_ID, QaNodeAttemptAccess, QaNodeBinding,
+    normalize_qa_reason_code, now_mono_ms, rearm_qa_leases_on_conn,
 };
 pub(crate) use af_desk_db_delivery::qa_nodes_leases::{
     is_any_qa_node_online_for_request, sweep_expired_qa_leases_on_conn,
@@ -121,6 +121,13 @@ impl DeskDb {
         DeliveryDb(&self.handle).verify_qa_node_session_active(node_id, session_id)
     }
 
+    pub fn resolve_active_qa_node_by_node_id(
+        &self,
+        node_id: &str,
+    ) -> Result<QaNodeBinding, crate::DbError> {
+        DeliveryDb(&self.handle).resolve_active_qa_node_by_node_id(node_id)
+    }
+
     pub fn verify_qa_node_owns_attempt(
         &self,
         request_id: &str,
@@ -131,6 +138,30 @@ impl DeskDb {
     ) -> Result<(), crate::DbError> {
         DeliveryDb(&self.handle)
             .verify_qa_node_owns_attempt(request_id, platform, attempt, node_id, session_id)
+    }
+
+    pub fn verify_qa_node_attempt_scope_and_owner(
+        &self,
+        access: &QaNodeAttemptAccess<'_>,
+    ) -> Result<(), crate::DbError> {
+        DeliveryDb(&self.handle).verify_qa_node_attempt_scope_and_owner(access)
+    }
+
+    pub fn verify_qa_node_lease_scope(
+        &self,
+        lease_id: &str,
+        node_id: &str,
+        session_id: &str,
+        allowed_project_ids: &[String],
+        allowed_platforms: &[String],
+    ) -> Result<(), crate::DbError> {
+        DeliveryDb(&self.handle).verify_qa_node_lease_scope(
+            lease_id,
+            node_id,
+            session_id,
+            allowed_project_ids,
+            allowed_platforms,
+        )
     }
 
     pub fn get_qa_artifact_meta(
@@ -157,6 +188,14 @@ impl DeskDb {
         input: af_desk_db_core::QaArtifactInput<'_>,
     ) -> Result<Value, crate::DbError> {
         DeliveryDb(&self.handle).record_qa_artifact_idempotent(input)
+    }
+
+    pub fn record_qa_artifact_if_authorized(
+        &self,
+        input: af_desk_db_core::QaArtifactInput<'_>,
+        access: &QaNodeAttemptAccess<'_>,
+    ) -> Result<Value, crate::DbError> {
+        DeliveryDb(&self.handle).record_qa_artifact_if_authorized(input, access)
     }
 
     #[cfg(any(test, feature = "test-support"))]

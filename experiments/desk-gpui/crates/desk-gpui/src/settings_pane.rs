@@ -1359,6 +1359,7 @@ pub struct SettingsPane {
     pub updates: Option<UpdateStatusResponse>,
     pub update_notes: Option<UpdateNotesResponse>,
     pub app_update: crate::app_updates::MacAppUpdateState,
+    pub deferred_cli_versions: std::collections::BTreeMap<String, String>,
     pub app_update_layout_probe: Option<crate::app_updates::AppUpdateLayoutProbe>,
     pub render_inline_guide_modal: bool,
     on_app_update_notice_changed: Option<Arc<dyn Fn(Option<String>) + Send + Sync>>,
@@ -1441,6 +1442,7 @@ impl SettingsPane {
             updates: None,
             update_notes: None,
             app_update: crate::app_updates::MacAppUpdateState::detect_on_launch(),
+            deferred_cli_versions: std::collections::BTreeMap::new(),
             app_update_layout_probe: None,
             render_inline_guide_modal: true,
             on_app_update_notice_changed: None,
@@ -2292,9 +2294,12 @@ impl SettingsPane {
         if !notice_enabled {
             return None;
         }
-        self.updates
-            .as_ref()
-            .and_then(|u| crate::app_updates::confirmed_cli_update_version(&u.cli_update_summary))
+        self.updates.as_ref().and_then(|u| {
+            crate::app_updates::confirmed_cli_update_version(
+                &u.cli_update_summary,
+                &self.deferred_cli_versions,
+            )
+        })
     }
 
     pub fn notify_sidebar_update_notice(&self) {
@@ -2337,6 +2342,7 @@ impl SettingsPane {
                 self.updates = Some(status);
             }
             Err(err) => {
+                self.updates = None;
                 self.notice = Some((err, true));
             }
         }
@@ -2355,9 +2361,15 @@ impl SettingsPane {
         let had_any = self.capabilities.is_some();
         let had_block = self.personal.is_capability_blocked();
         self.capabilities = None;
+        self.updates = None;
+        self.update_notes = None;
+        self.deferred_cli_versions.clear();
+        self.app_update
+            .reset_for_connection(self.app_update.connection_generation.wrapping_add(1));
         self.personal.clear_capability_block();
         self.reset_personal_style();
         self.image_test_busy = false;
+        self.notify_sidebar_update_notice();
         if had_any || had_block {
             cx.notify();
         }
@@ -7324,7 +7336,32 @@ this.spawn_computer_action(cx, async move {
             .map(|u| u.cli_update_summary.as_slice())
             .filter(|items| !items.is_empty())
         {
-            for row in crate::app_updates::render_cli_summary_rows(summary, palette, lang) {
+            let pane_for_defer = cx.entity().clone();
+            let toggle_cb = Arc::new(
+                move |provider_key: String, version: String, app: &mut gpui::App| {
+                    pane_for_defer.update(app, |this, cx| {
+                        if this
+                            .deferred_cli_versions
+                            .get(&provider_key)
+                            .map(String::as_str)
+                            == Some(version.as_str())
+                        {
+                            this.deferred_cli_versions.remove(&provider_key);
+                        } else {
+                            this.deferred_cli_versions.insert(provider_key, version);
+                        }
+                        this.notify_sidebar_update_notice();
+                        cx.notify();
+                    });
+                },
+            );
+            for row in crate::app_updates::render_cli_summary_rows(
+                summary,
+                &self.deferred_cli_versions,
+                toggle_cb,
+                palette,
+                lang,
+            ) {
                 cli_updates_entry = cli_updates_entry.child(row);
             }
         } else {

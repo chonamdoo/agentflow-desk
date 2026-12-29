@@ -241,6 +241,7 @@ public struct RootView: View {
     @State private var sidebarSearching = false
     @State private var sidebarChoosingFor: SidebarProjectAction?
     @State private var sidebarPinErrorMessage: String?
+    @State private var hostCliUpdateAvailable = false
     @State private var overviewModel = OverviewPanelModel()
     @State private var overviewHostSwitcherPresented = false
     @State private var pendingOpenPairingFromHostSwitcher = false
@@ -367,6 +368,22 @@ public struct RootView: View {
     }
 
     @MainActor
+    private func refreshHostCliUpdateAvailability() async {
+        guard stores.networkReachability.isOnline,
+              !stores.connection.state.requiresRepair,
+              let workspace = stores.connection.state.workspace else {
+            hostCliUpdateAvailable = false
+            return
+        }
+        let summary = await workspace.cachedCliUpdateSummary()
+        switch summary {
+        case .available(let items):
+            hostCliUpdateAvailable = items.contains { $0.checkStatus == .updateAvailable }
+        case .unsupportedCheckOnHost, .failed:
+            hostCliUpdateAvailable = false
+        }
+    }
+
     private func handleInboxLoadingChanged(wasLoading: Bool, isLoading: Bool) {
         if wasLoading, !isLoading, inboxNeedsReload, stores.connection.state.activeProfile != nil {
             inboxNeedsReload = false
@@ -496,6 +513,7 @@ public struct RootView: View {
                     router.botsPath.append(.roomDetail(roomId: room.id, roomName: room.name))
                 },
                 onOpenSchedules: {
+                    router.pendingScheduleRoutineId = nil
                     router.botsPath.append(.schedules)
                 },
                 onOpenCatalog: {
@@ -669,7 +687,12 @@ public struct RootView: View {
                         .onTapGesture {
                             layoutState.closeRightPanel()
                         }
-                    adaptiveRightPanel(panelId: panelId, palette: palette)
+                        .accessibilityLabel("패널 닫기")
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction {
+                            layoutState.closeRightPanel()
+                        }
+                    adaptiveRightPanel(panelId: panelId, palette: palette, showCloseButton: true)
                         .frame(width: tier.rightPanelWidth(containerWidth: containerSize.width))
                         .transition(.move(edge: .trailing))
                 }
@@ -891,6 +914,10 @@ public struct RootView: View {
             let offline = !isOnline || stores.connection.state.requiresRepair || stores.connection.state.activeProfile == nil
             stores.hostResources.send(.setOffline(offline))
         }
+        .task(id: "\(stores.connection.state.activeProfile?.id ?? "")|\(stores.networkReachability.isOnline)|\(stores.connection.state.requiresRepair)") {
+            await refreshHostCliUpdateAvailability()
+        }
+        .environment(\.hostCliUpdateAvailable, hostCliUpdateAvailable)
         .onChange(of: stores.connection.state.requiresRepair) { _, requiresRepair in
             if requiresRepair {
                 stores.hostResources.send(.setOffline(true))
@@ -1027,7 +1054,10 @@ public struct RootView: View {
                         router.push(.newProjectSession(projectId: project.id, projectName: project.name))
                     },
                     onOpenBots: openBots,
-                    onOpenSchedules: { router.push(.schedules) },
+                    onOpenSchedules: {
+                        router.pendingScheduleRoutineId = nil
+                        router.push(.schedules)
+                    },
                     onOpenUsage: { router.isUsagePresented = true },
                     onOpenAppUpdates: { router.push(.appUpdates) },
                     onPair: { router.isPairingPresented = true },
@@ -1090,12 +1120,17 @@ public struct RootView: View {
                         router.push(.newProjectSession(projectId: project.id, projectName: project.name))
                     },
                     onOpenBots: openBots,
-                    onOpenSchedules: { router.push(.schedules) },
+                    onOpenSchedules: {
+                        router.pendingScheduleRoutineId = nil
+                        router.push(.schedules)
+                    },
                     onOpenUsage: { router.isUsagePresented = true },
                     onOpenAppUpdates: { router.push(.appUpdates) },
                     onPair: { router.isPairingPresented = true },
                     bots: stores.bots.state.bots,
                     confirmationsCount: stores.board.state.titleCount,
+                    isOnline: stores.networkReachability.isOnline && !stores.connection.state.requiresRepair,
+                    hasHostCliUpdate: hostCliUpdateAvailable,
                     onOpenBot: { bot in
                         stores.bots.send(.selectBot(bot.id))
                         router.selectedTab = .bots
@@ -1142,12 +1177,17 @@ public struct RootView: View {
                             router.push(.newProjectSession(projectId: project.id, projectName: project.name))
                         },
                         onOpenBots: openBots,
-                        onOpenSchedules: { router.push(.schedules) },
+                        onOpenSchedules: {
+                        router.pendingScheduleRoutineId = nil
+                        router.push(.schedules)
+                    },
                         onOpenUsage: { router.isUsagePresented = true },
                         onOpenAppUpdates: { router.push(.appUpdates) },
                         onPair: { router.isPairingPresented = true },
                         bots: stores.bots.state.bots,
                         confirmationsCount: stores.board.state.titleCount,
+                        isOnline: stores.networkReachability.isOnline && !stores.connection.state.requiresRepair,
+                        hasHostCliUpdate: hostCliUpdateAvailable,
                         onOpenBot: { bot in
                             stores.bots.send(.selectBot(bot.id))
                             router.selectedTab = .bots
@@ -1240,7 +1280,10 @@ public struct RootView: View {
             pinErrorMessage: sidebarPinErrorMessage,
             onDismissPinError: { sidebarPinErrorMessage = nil },
             installedVersion: stores.appUpdates.state.installed.version,
-            availableUpdateVersion: stores.appUpdates.state.availableSnapshot?.latestVersion,
+            availableUpdateVersion: stores.networkReachability.isOnline && stores.appUpdates.state.showsHomeNotice
+                ? stores.appUpdates.state.availableSnapshot?.latestVersion
+                : nil,
+            hasUpdateNotice: stores.networkReachability.isOnline && (stores.appUpdates.state.showsHomeNotice || hostCliUpdateAvailable),
             onOpenAppUpdates: {
                 layoutState.setLeftDrawerOpen(false)
                 router.push(.appUpdates)
@@ -1328,6 +1371,7 @@ public struct RootView: View {
         case .approvals:
             router.selectedTab = .confirmations
         case .schedules:
+            router.pendingScheduleRoutineId = nil
             router.push(.schedules)
         case .usage:
             router.isUsagePresented = true
@@ -1344,7 +1388,11 @@ public struct RootView: View {
         }
     }
 
-    private func adaptiveRightPanel(panelId: String, palette: AgentFlowPalette) -> some View {
+    private func adaptiveRightPanel(
+        panelId: String,
+        palette: AgentFlowPalette,
+        showCloseButton: Bool = false
+    ) -> some View {
         let activeSession = activeSessionContext
         let currentProjectId = activeSession?.projectId ?? router.projectDetailId ?? stores.orchestrator.state.selectedProjectId
         let matchedProject = currentProjectId.flatMap { id in
@@ -1366,7 +1414,8 @@ public struct RootView: View {
             onOpenProjectDiff: { projectId in
                 layoutState.closeRightPanel()
                 router.push(.projectDiff(projectId: projectId))
-            }
+            },
+            showCloseButton: showCloseButton
         )
     }
 
@@ -1481,6 +1530,9 @@ public struct RootView: View {
             store: stores.usage,
             connection: stores.connection,
             isOnline: stores.networkReachability.isOnline,
+            hostLinkPhase: stores.hostLink.phase,
+            hostLinkName: hostLinkName,
+            hostLinkLastConfirmedAt: stores.hostLink.state.lastConfirmedAt,
             onRetryConnection: retryHostLink
         )
     }
@@ -1832,6 +1884,11 @@ public struct RootView: View {
                     stores.bots.send(.toggleRoutine(botId: botId, routineId: routineId, paused: paused))
                 },
                 onOpenSchedules: {
+                    router.pendingScheduleRoutineId = nil
+                    router.push(.schedules)
+                },
+                onOpenScheduleDetail: { routineId in
+                    router.pendingScheduleRoutineId = routineId
                     router.push(.schedules)
                 },
                 onCompleteHandoff: { wfRunId, handoffId, decision, reason in
@@ -1925,6 +1982,8 @@ public struct RootView: View {
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
+                initialRoutineId: router.pendingScheduleRoutineId,
+                onConsumeInitialRoutineId: { router.pendingScheduleRoutineId = nil },
                 onOpenBot: { bot in
                     stores.bots.send(.selectBot(bot.id))
                     router.push(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
@@ -2022,7 +2081,9 @@ public struct RootView: View {
                 settings: settings,
                 router: router,
                 initialPage: route.initialPreference,
-                appUpdates: stores.appUpdates
+                appUpdates: stores.appUpdates,
+                isOnline: stores.networkReachability.isOnline,
+                hasHostCliUpdate: hostCliUpdateAvailable
             )
         case .personalDevice:
             SettingsPersonalDeviceGate(
@@ -2033,6 +2094,7 @@ public struct RootView: View {
             AppUpdateView(
                 store: stores.appUpdates,
                 isOnline: stores.networkReachability.isOnline,
+                connection: stores.connection,
                 onDismissAfterDefer: router.dismissal(for: route)
             )
         case .designReference(let reference):
@@ -2044,15 +2106,21 @@ public struct RootView: View {
             case .tokens: TokensReferenceView()
             }
         case .usage:
+            let usageShellBanner = stores.connection.state.requiresRepair || isHostLinkLineVisible
             UsageView(
                 store: stores.usage,
                 connection: stores.connection,
                 isOnline: stores.networkReachability.isOnline,
-                hasShellConnectionBanner: stores.connection.state.requiresRepair || isHostLinkLineVisible,
+                hasShellConnectionBanner: usageShellBanner,
                 onPair: { router.isPairingPresented = true },
                 onRetryConnection: retryHostLink
             )
             .onAppear { stores.usage.send(.load) }
+            .onChange(of: usageShellBanner) { wasBanner, isBanner in
+                if wasBanner && !isBanner {
+                    stores.usage.send(.load)
+                }
+            }
         case .incidents:
             IncidentsView(store: stores.incidents).onAppear { stores.incidents.send(.load) }
         case .halt:

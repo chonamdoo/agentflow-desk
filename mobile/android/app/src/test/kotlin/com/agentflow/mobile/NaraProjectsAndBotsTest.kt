@@ -472,7 +472,6 @@ class NaraProjectsAndBotsTest {
                     hostMode = HostMode.NORMAL,
                     onSelectCategory = {},
                     onRetry = {},
-                    onToggleBotPaused = { _, _ -> },
                     onOpenBot = {},
                     onBack = {},
                 )
@@ -483,8 +482,8 @@ class NaraProjectsAndBotsTest {
         compose.onNodeWithText("정산 봇").assertIsDisplayed()
         compose.onAllNodesWithText(CardState.IDLE.labelKo).assertCountEquals(1)
         compose.onNodeWithText("전체 봇 멈춤이 켜져 있습니다").assertIsDisplayed()
-        compose.onNodeWithText("이 봇 멈추기").assertIsNotEnabled()
-        compose.onNodeWithText("삭제").assertIsNotEnabled()
+        compose.onNodeWithText("이 봇 멈추기").assertDoesNotExist()
+        compose.onNodeWithText("삭제").assertDoesNotExist()
         compose.onNodeWithText("다시 시도").assertIsDisplayed()
     }
 

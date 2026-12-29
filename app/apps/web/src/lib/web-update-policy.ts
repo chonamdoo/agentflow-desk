@@ -69,11 +69,13 @@ export interface WebUpdateEvaluation {
 }
 
 interface UpdateNoticeState {
+  activeHostKey: string | null;
   deferredVersion: string | null;
   deferredByItem: Record<string, string>;
   lastSuccess: WebUpdateLastSuccess | null;
   checkFailure: WebUpdateCheckFailure | null;
   sidebarNoticeOwners: number;
+  ensureHost: (hostKey: string) => void;
   deferVersion: (version: string) => void;
   clearDeferral: () => void;
   deferItem: (itemKey: string, version: string) => void;
@@ -85,11 +87,23 @@ interface UpdateNoticeState {
 }
 
 export const useUpdateNoticeStore = create<UpdateNoticeState>()((set) => ({
+  activeHostKey: null,
   deferredVersion: null,
   deferredByItem: {},
   lastSuccess: null,
   checkFailure: null,
   sidebarNoticeOwners: 0,
+  ensureHost: (hostKey) =>
+    set((s) => {
+      if (s.activeHostKey === hostKey) return s;
+      return {
+        activeHostKey: hostKey,
+        deferredVersion: null,
+        deferredByItem: {},
+        lastSuccess: null,
+        checkFailure: null,
+      };
+    }),
   deferVersion: (version) =>
     set((s) => ({
       deferredVersion: version,
@@ -239,6 +253,19 @@ export function evaluateWebUpdate(input: WebUpdateEvaluationInput): WebUpdateEva
       phase: "checking",
       targetVersion: null,
       sourceKind: "unverified",
+      isDeferred: false,
+      canShowRefreshGuide: false,
+      canShowSidebarNotice: false,
+      errorMessage: null,
+    };
+  }
+
+  if (status && (!status.enabled || status.mode === "off")) {
+    return {
+      ...base,
+      phase: "disabled",
+      targetVersion: null,
+      sourceKind: "disabled",
       isDeferred: false,
       canShowRefreshGuide: false,
       canShowSidebarNotice: false,
@@ -543,6 +570,7 @@ export interface ConfirmedUpdateNoticeSummary {
 export function collectConfirmedToolUpdates(
   summaryItems: UpdateStatus["cliUpdateSummary"],
   deferredByItem: Record<string, string>,
+  hostKey = "local",
 ): ConfirmedToolUpdateEntry[] {
   if (!summaryItems || summaryItems.length === 0) return [];
   const seenProviders = new Set<string>();
@@ -554,7 +582,8 @@ export function collectConfirmedToolUpdates(
     const providerKey = item.provider.trim().toLowerCase();
     if (!providerKey || seenProviders.has(providerKey)) continue;
     const itemKey = `cli:${providerKey}`;
-    if (deferredByItem[itemKey] === latest) continue;
+    const scopedKey = `${hostKey}|${itemKey}`;
+    if (deferredByItem[scopedKey] === latest || deferredByItem[itemKey] === latest) continue;
     seenProviders.add(providerKey);
     out.push({
       itemKey,
@@ -569,6 +598,7 @@ export function summarizeConfirmedUpdateNotice(input: {
   readonly evaluation: WebUpdateEvaluation;
   readonly status: UpdateStatus | undefined;
   readonly deferredByItem: Record<string, string>;
+  readonly hostKey?: string;
   readonly noticesEnabled: boolean;
   readonly online: boolean;
   readonly isKo?: boolean;
@@ -576,20 +606,17 @@ export function summarizeConfirmedUpdateNotice(input: {
   if (!input.noticesEnabled || !input.online) {
     return { hasUpdate: false, appVersion: null, toolUpdates: [], accessibleLabel: null };
   }
-  const appVersion = input.evaluation.canShowSidebarNotice
-    ? input.evaluation.targetVersion
-    : null;
+  const appVersion = input.evaluation.canShowSidebarNotice ? input.evaluation.targetVersion : null;
   const toolUpdates = collectConfirmedToolUpdates(
     input.status?.cliUpdateSummary,
     input.deferredByItem,
+    input.hostKey ?? "local",
   );
   const hasUpdate = appVersion !== null || toolUpdates.length > 0;
   if (!hasUpdate) {
     return { hasUpdate: false, appVersion: null, toolUpdates: [], accessibleLabel: null };
   }
   const isKo = input.isKo ?? true;
-  const accessibleLabel = isKo
-    ? "확인된 새 버전 업데이트 있음"
-    : "Confirmed update available";
+  const accessibleLabel = isKo ? "확인된 새 버전 업데이트 있음" : "Confirmed update available";
   return { hasUpdate: true, appVersion, toolUpdates, accessibleLabel };
 }

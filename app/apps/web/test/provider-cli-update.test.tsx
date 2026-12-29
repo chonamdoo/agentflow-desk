@@ -10,6 +10,8 @@ function makeSnapshot(
   opts: {
     cliUpdateAvailable?: boolean;
     cliAutoUpdateAvailable?: boolean;
+    optInAutoUpdate?: boolean;
+    latestVersionCheck?: boolean;
     cliAutoUpdateSettings?: Record<string, { enabled: boolean }>;
     providers?: Snapshot["runner"]["providers"];
   } = {},
@@ -33,6 +35,8 @@ function makeSnapshot(
             reasoningEffort: false,
             imageInput: false,
             resume: true,
+            latestVersionCheck: opts.latestVersionCheck ?? true,
+            optInAutoUpdate: opts.optInAutoUpdate ?? false,
           },
           models: [],
         },
@@ -47,6 +51,8 @@ function makeSnapshot(
             reasoningEffort: false,
             imageInput: false,
             resume: true,
+            latestVersionCheck: opts.latestVersionCheck ?? true,
+            optInAutoUpdate: opts.optInAutoUpdate ?? false,
           },
           models: [],
         },
@@ -88,6 +94,8 @@ function renderRow(
     providerId?: string;
     cliUpdateAvailable?: boolean;
     cliAutoUpdateAvailable?: boolean;
+    optInAutoUpdate?: boolean;
+    latestVersionCheck?: boolean;
     installed?: boolean;
     cliAutoUpdateSettings?: Record<string, { enabled: boolean }>;
   } = {},
@@ -100,6 +108,8 @@ function renderRow(
     makeSnapshot({
       cliUpdateAvailable: opts.cliUpdateAvailable,
       cliAutoUpdateAvailable: opts.cliAutoUpdateAvailable,
+      optInAutoUpdate: opts.optInAutoUpdate,
+      latestVersionCheck: opts.latestVersionCheck,
       cliAutoUpdateSettings: opts.cliAutoUpdateSettings,
     }),
   );
@@ -203,7 +213,7 @@ describe("ProviderCliUpdateRow", () => {
 
     renderRow(
       { getProviderCliUpdate, updateSettings },
-      { providerId: "codex", cliAutoUpdateAvailable: true },
+      { providerId: "codex", cliAutoUpdateAvailable: true, optInAutoUpdate: true },
     );
 
     const toggle = await screen.findByTestId("provider-cli-auto-toggle-codex");
@@ -287,7 +297,10 @@ describe("ProviderCliUpdateRow", () => {
       .mockResolvedValueOnce(unsupportedDisabled);
     const updateSettings = vi.fn().mockResolvedValue({});
 
-    renderRow({ getProviderCliUpdate, updateSettings }, { cliAutoUpdateAvailable: true });
+    renderRow(
+      { getProviderCliUpdate, updateSettings },
+      { cliAutoUpdateAvailable: true, optInAutoUpdate: true },
+    );
 
     const toggle = (await screen.findByTestId(
       "provider-cli-auto-toggle-claude",
@@ -339,5 +352,59 @@ describe("ProviderCliUpdateRow", () => {
       expect(afOp).toHaveBeenCalledWith("install", { path: "/tmp/repo-a" });
     });
     expect(afOp).toHaveBeenCalledTimes(1);
+  });
+
+  it("hides unsupported auto-update toggle and locks refresh and install when lookup is unsupported", async () => {
+    const getProviderCliUpdate = vi.fn().mockResolvedValue(
+      makeStatus({
+        provider: "claude",
+        currentVersion: "1.0.0",
+        latestVersion: null,
+        checkStatus: "unavailable",
+      }),
+    );
+
+    renderRow(
+      { getProviderCliUpdate },
+      { cliAutoUpdateAvailable: true, optInAutoUpdate: false, latestVersionCheck: false },
+    );
+
+    expect(
+      (await screen.findByTestId("provider-cli-lookup-unsupported-claude")).textContent,
+    ).toContain("최신 버전 조회 미지원");
+    expect(screen.queryByTestId("provider-cli-auto-toggle-claude")).toBeNull();
+    expect(
+      (screen.getByTestId("provider-cli-refresh-btn-claude") as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByTestId("provider-cli-update-btn-claude") as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("hides auto-update toggle when provider descriptor reports optInAutoUpdate false", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(snapshotKey, {
+      ...makeSnapshot({ cliAutoUpdateAvailable: true }),
+      providers: [
+        {
+          id: "claude",
+          displayName: "Claude",
+          capabilities: { optInAutoUpdate: false },
+        },
+      ],
+    });
+    const getProviderCliUpdate = vi.fn().mockResolvedValue(makeStatus());
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={{ getProviderCliUpdate } as unknown as CodeDenClient}>
+          <ProviderCliUpdateRow providerId="claude" providerLabel="Claude" installed />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByTestId("provider-cli-auto-unsupported-claude")).toBeTruthy();
+    expect(screen.queryByTestId("provider-cli-auto-toggle-claude")).toBeNull();
   });
 });

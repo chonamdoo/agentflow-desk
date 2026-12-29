@@ -14,7 +14,6 @@ import {
   Plus,
   Search,
   Settings,
-  Square,
   Users,
   X,
 } from "lucide-react";
@@ -39,9 +38,7 @@ import { isActiveConversation, isSessionPinned } from "@/lib/session-filter";
 import { sidebarPalette } from "@/lib/shell-metrics";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
-import { isSessionUnread, useSessionReadStore } from "@/stores/session-read";
 import { useUiStore } from "@/stores/ui";
-import { useBotsStatus } from "../bots-status";
 import { NavRow, rowBase } from "./nav-row";
 import {
   buildPinnedConversationTasks,
@@ -55,13 +52,10 @@ import {
   sidebarBotStatus,
   useBotApprovals,
   useConfirmCount,
-  usePendingToolApprovals,
   useSidebarBots,
-  withToolApprovals,
 } from "./sidebar-bots";
 import { SidebarFooter, SidebarHistory } from "./sidebar-footer";
 import { SidebarUpdateNotice } from "./sidebar-update-notice";
-import { type SidebarStatusFilter, StatusFilterCapsules } from "./status-filter";
 import { SidebarBrand, SidebarFilter, WorkspaceLinks, WorkToolLinks } from "./workspace-links";
 
 const BOT_CHARACTER: Record<ReturnType<typeof sidebarBotStatus>, BotCharacterState> = {
@@ -161,13 +155,11 @@ export function Sidebar({
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar);
   const openAddProject = useUiStore((s) => s.setAddProjectOpen);
   const setUsageOverlayOpen = useUiStore((s) => s.setUsageOverlayOpen);
-  const setStopAllOpen = useUiStore((s) => s.setStopAllOpen);
   const attemptedPmEnsureRef = useRef<Set<string>>(new Set());
   const { projectId, sessionId } = useParams({ strict: false });
   const [filter, setFilter] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<SidebarStatusFilter>("all");
   const [showProjects, setShowProjects] = useState(false);
   const [generalChatsCollapsed, setGeneralChatsCollapsed] = useState(false);
   const [pinnedSectionState, setPinnedSectionState] = useState<{
@@ -177,9 +169,6 @@ export function Sidebar({
   const [botsCollapsed, setBotsCollapsed] = useState(false);
   const [roomsCollapsed, setRoomsCollapsed] = useState(false);
   const [listFades, setListFades] = useState({ up: false, down: false });
-  const baselineMs = useSessionReadStore((s) => s.baselineMs);
-  const seenUpdatedAt = useSessionReadStore((s) => s.seenUpdatedAt);
-  const toolApprovals = usePendingToolApprovals().data ?? [];
   const [botCtxMenu, setBotCtxMenu] = useState<{
     bot: BotApiSummaryRow;
     x: number;
@@ -271,7 +260,6 @@ export function Sidebar({
 
   const botsQuery = useSidebarBots(enableLiveBots);
   const totalConfirmCount = useConfirmCount(enableLiveBots);
-  const estopActive = useBotsStatus(enableLiveBots, 15_000).data?.estop ?? false;
   const rateLimits = useRateLimits(enableLiveBots);
   const remainingPct = useMemo(() => {
     const windows = rateLimits.data?.windows ?? [];
@@ -296,28 +284,7 @@ export function Sidebar({
   const term = filter.trim().toLowerCase();
   const allProjects = data?.projects ?? [];
   const allSessions = data?.sessions ?? [];
-  const readState = { baselineMs, seenUpdatedAt };
-  const waitingSessionIds = new Set<string>();
-  for (const item of withToolApprovals(data?.inbox ?? [], toolApprovals, allSessions)) {
-    if (item.sessionId && item.status === "open") {
-      waitingSessionIds.add(item.sessionId);
-    }
-  }
   const activeConversations = allSessions.filter(isActiveConversation);
-  const matchesStatus = (s: Session, mode: SidebarStatusFilter): boolean => {
-    if (mode === "all") return true;
-    if (mode === "running") return s.status === "running" || s.status === "starting";
-    if (mode === "waiting") {
-      return s.status === "waiting" || waitingSessionIds.has(s.id);
-    }
-    return isSessionUnread(s, sessionId, readState);
-  };
-  const statusCounts = {
-    all: activeConversations.length,
-    running: activeConversations.filter((s) => matchesStatus(s, "running")).length,
-    waiting: activeConversations.filter((s) => matchesStatus(s, "waiting")).length,
-    unread: activeConversations.filter((s) => matchesStatus(s, "unread")).length,
-  };
   const projectNames = new Map(allProjects.map((project) => [project.id, project.name]));
   const allPinnedConversations = activeConversations.filter(isSessionPinned);
   const pinnedConversationIdKey = allPinnedConversations
@@ -338,44 +305,28 @@ export function Sidebar({
     () => new Set(pinnedConversationIdKey ? pinnedConversationIdKey.split("\n") : []),
     [pinnedConversationIdKey],
   );
-  const pinnedByStatus = allPinnedConversations.filter((s) => matchesStatus(s, statusFilter));
   const pinnedByTerm = term
-    ? pinnedByStatus.filter((s) => {
+    ? allPinnedConversations.filter((s) => {
         const titleMatch = (s.title?.trim() || s.purpose).toLowerCase().includes(term);
         const projectMatch = s.projectId
           ? (projectNames.get(s.projectId) ?? "").toLowerCase().includes(term)
           : false;
         return titleMatch || projectMatch;
       })
-    : pinnedByStatus;
+    : allPinnedConversations;
   const pinnedConversationTasks = buildPinnedConversationTasks(pinnedByTerm, projectNames);
-  const visibleSessions =
-    statusFilter === "all"
-      ? allSessions
-      : activeConversations.filter((s) => matchesStatus(s, statusFilter));
-  const dedupedVisibleSessions = visibleSessions.filter((s) => !pinnedIdSet.has(s.id));
+  const visibleSessions = allSessions;
   const isProjectlessSession = (s: Session) => !s.projectId || s.projectId.trim().length === 0;
-  const projectlessByStatus = activeConversations.filter(
-    (s) => isProjectlessSession(s) && !pinnedIdSet.has(s.id) && matchesStatus(s, statusFilter),
+  const projectlessActive = activeConversations.filter(
+    (s) => isProjectlessSession(s) && !pinnedIdSet.has(s.id),
   );
   const projectlessSessions = term
-    ? projectlessByStatus.filter((s) => (s.title?.trim() || s.purpose).toLowerCase().includes(term))
-    : projectlessByStatus;
+    ? projectlessActive.filter((s) => (s.title?.trim() || s.purpose).toLowerCase().includes(term))
+    : projectlessActive;
   const projectlessTasks = buildProjectlessSessionTasks(projectlessSessions);
-  const projectsWithMatches =
-    statusFilter === "all"
-      ? null
-      : new Set(
-          dedupedVisibleSessions
-            .map((s) => s.projectId)
-            .filter((id): id is string => typeof id === "string" && id.trim().length > 0),
-        );
-  const projectsByTerm = term
+  const projects = term
     ? allProjects.filter((project) => project.name.toLowerCase().includes(term))
     : allProjects;
-  const projects = projectsWithMatches
-    ? projectsByTerm.filter((project) => projectsWithMatches.has(project.id))
-    : projectsByTerm;
   const { pinned, others } = fixedOrder ? { pinned: [], others: projects } : splitPinned(projects);
   const bots = botsQuery.data?.bots ?? [];
   const { requestPause, pauseDialog } = useBotPauseConfirmation(
@@ -511,12 +462,6 @@ export function Sidebar({
               onBlurEmpty={() => setFilterOpen(false)}
             />
           )}
-
-          <StatusFilterCapsules
-            value={statusFilter}
-            counts={statusCounts}
-            onChange={setStatusFilter}
-          />
         </>
       )}
 
@@ -843,8 +788,7 @@ export function Sidebar({
                   sessions={visibleSessions}
                   hiddenSessionIds={pinnedIdSet}
                   label={t("nav.pinnedProjects")}
-                  fixedOrder={Boolean(term) || statusFilter !== "all"}
-                  forceExpand={statusFilter !== "all"}
+                  fixedOrder={Boolean(term)}
                   inDrawer={isDrawer}
                 />
               </section>
@@ -871,7 +815,7 @@ export function Sidebar({
                   <TooltipContent>{t("nav.addAProject")}</TooltipContent>
                 </Tooltip>
               </div>
-              {allProjects.length === 0 && !term && statusFilter === "all" && (
+              {allProjects.length === 0 && !term && (
                 <div
                   data-testid="sidebar-projects-empty"
                   className="flex flex-col items-start gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-3 py-3 text-[length:var(--t-ui)] text-[var(--fg3)]"
@@ -894,8 +838,7 @@ export function Sidebar({
                 sessions={visibleSessions}
                 hiddenSessionIds={pinnedIdSet}
                 label={t("nav.projects")}
-                fixedOrder={fixedOrder || Boolean(term) || folded || statusFilter !== "all"}
-                forceExpand={statusFilter !== "all"}
+                fixedOrder={fixedOrder || Boolean(term) || folded}
                 inDrawer={isDrawer}
                 visible={
                   folded
@@ -903,26 +846,6 @@ export function Sidebar({
                     : undefined
                 }
               />
-              {statusFilter !== "all" &&
-                pinnedConversationTasks.length === 0 &&
-                pinned.length === 0 &&
-                others.length === 0 &&
-                projectlessTasks.length === 0 && (
-                  <div
-                    data-testid="sidebar-filter-empty"
-                    className="flex flex-col items-start gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-3 py-3 text-[length:var(--t-ui)] text-[var(--fg3)]"
-                  >
-                    <span>{t("nav.filterEmpty")}</span>
-                    <button
-                      type="button"
-                      data-testid="sidebar-filter-reset"
-                      onClick={() => setStatusFilter("all")}
-                      className="nara-focus-inset min-h-8 rounded-[var(--r-pill)] bg-[var(--sel)] px-3 text-[length:var(--t-2xs)] font-medium text-[var(--fg)] hover:bg-[var(--s3)] max-md:min-h-[var(--sz-control-lg)]"
-                    >
-                      {t("nav.filterReset")}
-                    </button>
-                  </div>
-                )}
               {compact && (
                 <button
                   type="button"
@@ -941,7 +864,7 @@ export function Sidebar({
 
             {projectlessTasks.length > 0 &&
               (() => {
-                const effectiveCollapsed = generalChatsCollapsed && !term && statusFilter === "all";
+                const effectiveCollapsed = generalChatsCollapsed && !term;
                 return (
                   <section
                     aria-label={t("nav.generalChats")}
@@ -968,7 +891,6 @@ export function Sidebar({
                   </section>
                 );
               })()}
-            {isDrawer && null}
           </div>
         </ScrollArea>
       </div>
@@ -985,70 +907,50 @@ export function Sidebar({
           data-testid="sidebar-pinned-footer"
           className="mt-1 flex shrink-0 flex-col gap-0.5 border-t border-[var(--line)] pt-2"
         >
-            <button
-              type="button"
-              data-sidebar-row=""
-              data-opens-stop-all=""
-              data-testid="statusbar-stop-trigger"
-              onClick={() => setStopAllOpen(true)}
-              className={cn(
-                rowBase,
-                "min-h-9 gap-3 px-2 py-1",
-                estopActive ? "text-[var(--failed)]" : "text-[var(--fg2)]",
-              )}
-            >
-              <span className="grid size-5 shrink-0 place-items-center">
-                <Square className="size-4" aria-hidden="true" />
-              </span>
-              <span className="min-w-0 flex-1 truncate text-left">
-                {estopActive ? t("ambient.releaseEstop") : t("nav.stopAll")}
-              </span>
-            </button>
-
-            <Popover open={toolsOpen} onOpenChange={setToolsOpen}>
-              <PopoverTrigger asChild>
-                <button
-                  type="button"
-                  data-sidebar-row=""
-                  data-testid="sidebar-tools-btn"
-                  className={cn(rowBase, "min-h-9 gap-3 px-2 py-1 text-[var(--fg2)]")}
-                >
-                  <span className="grid size-5 shrink-0 place-items-center">
-                    <LayoutGrid className="size-4" aria-hidden="true" />
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-left">{t("nav.tools")}</span>
-                </button>
-              </PopoverTrigger>
-              <PopoverContent
-                side="right"
-                align="end"
-                sideOffset={8}
-                className="w-60 gap-1 rounded-[var(--r-xl)] border-0 bg-[var(--s1)] p-2 shadow-[var(--lift-2)]"
+          <Popover open={toolsOpen} onOpenChange={setToolsOpen}>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                data-sidebar-row=""
+                data-testid="sidebar-tools-btn"
+                className={cn(rowBase, "min-h-9 gap-3 px-2 py-1 text-[var(--fg2)]")}
               >
-                <WorkToolLinks onNavigate={() => setToolsOpen(false)} />
-                <div className="my-1 border-t border-[var(--line)] pt-1 flex items-center justify-between px-1">
-                  <div className="flex items-center gap-1">
-                    <SidebarHistory />
-                    <SidebarFooter desktop />
-                  </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      setToolsOpen(false);
-                      toggleSidebar();
-                    }}
-                  >
-                    {t("nav.collapseSidebar")}
-                  </Button>
+                <span className="grid size-5 shrink-0 place-items-center">
+                  <LayoutGrid className="size-4" aria-hidden="true" />
+                </span>
+                <span className="min-w-0 flex-1 truncate text-left">{t("nav.tools")}</span>
+              </button>
+            </PopoverTrigger>
+            <PopoverContent
+              side="right"
+              align="end"
+              sideOffset={8}
+              className="w-60 gap-1 rounded-[var(--r-xl)] border-0 bg-[var(--s1)] p-2 shadow-[var(--lift-2)]"
+            >
+              <WorkToolLinks onNavigate={() => setToolsOpen(false)} />
+              <div className="my-1 border-t border-[var(--line)] pt-1 flex items-center justify-between px-1">
+                <div className="flex items-center gap-1">
+                  <SidebarHistory />
+                  <SidebarFooter desktop />
                 </div>
-              </PopoverContent>
-            </Popover>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setToolsOpen(false);
+                    toggleSidebar();
+                  }}
+                >
+                  {t("nav.collapseSidebar")}
+                </Button>
+              </div>
+            </PopoverContent>
+          </Popover>
 
-            {usageButton}
+          {usageButton}
 
-            {settingsRow}
+          {settingsRow}
         </div>
       )}
       {pauseDialog}

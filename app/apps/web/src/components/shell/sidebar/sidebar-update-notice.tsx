@@ -2,6 +2,7 @@ import { CODEDEN_VERSION } from "@codeden/contracts";
 import { useCallback } from "react";
 import { UpdateNoticeDot } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
+import { useLiveConnectionLost } from "@/lib/live-connection";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { useUpdates } from "@/lib/updates";
 import {
@@ -10,6 +11,7 @@ import {
   useBrowserOnline,
   useUpdateNoticeStore,
 } from "@/lib/web-update-policy";
+import { useConnectionStore } from "@/stores/connection";
 
 export function useConfirmedUpdateNotice(webBundleVersion = CODEDEN_VERSION) {
   const { lang } = useI18n();
@@ -17,10 +19,22 @@ export function useConfirmedUpdateNotice(webBundleVersion = CODEDEN_VERSION) {
   const snapshotServerVersion = useOptionalSnapshotData((s) => s.serverVersion, null);
   const settingsMode = useOptionalSnapshotData((s) => s.settings.updates.mode, "notify");
   const online = useBrowserOnline();
+  const connectionLost = useLiveConnectionLost();
+  const hostKey = useConnectionStore((s) => s.hostInstanceId ?? "local");
+  const activeHostKey = useUpdateNoticeStore((s) => s.activeHostKey);
   const deferredVersion = useUpdateNoticeStore((s) => s.deferredVersion);
   const deferredByItem = useUpdateNoticeStore((s) => s.deferredByItem);
   const lastSuccess = useUpdateNoticeStore((s) => s.lastSuccess);
   const checkFailure = useUpdateNoticeStore((s) => s.checkFailure);
+
+  const isSameHost = activeHostKey === null || activeHostKey === hostKey;
+  const scopedDeferredByItem = isSameHost ? deferredByItem : {};
+  const scopedDeferredVersion = isSameHost
+    ? (deferredByItem[`${hostKey}|app`] ?? deferredByItem.app ?? deferredVersion)
+    : null;
+  const scopedLastSuccess = isSameHost ? lastSuccess : null;
+  const scopedCheckFailure = isSameHost ? checkFailure : null;
+  const hostOnline = online && !connectionLost;
   const queryErrorMessage =
     queryError instanceof Error ? queryError.message : queryError ? String(queryError) : null;
   const noticesEnabled = settingsMode !== "off";
@@ -28,20 +42,21 @@ export function useConfirmedUpdateNotice(webBundleVersion = CODEDEN_VERSION) {
     webBundleVersion,
     snapshotServerVersion,
     status,
-    lastSuccess,
+    lastSuccess: scopedLastSuccess,
     checkError: queryErrorMessage,
-    checkFailure,
+    checkFailure: scopedCheckFailure,
     isChecking: fetchStatus === "fetching",
-    online,
-    deferredVersion: deferredByItem.app ?? deferredVersion,
+    online: hostOnline,
+    deferredVersion: scopedDeferredVersion,
     noticesEnabled,
   });
   return summarizeConfirmedUpdateNotice({
     evaluation,
     status,
-    deferredByItem,
+    deferredByItem: scopedDeferredByItem,
+    hostKey,
     noticesEnabled,
-    online,
+    online: hostOnline,
     isKo: lang === "ko",
   });
 }

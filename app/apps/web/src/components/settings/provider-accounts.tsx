@@ -8,7 +8,7 @@ import {
   supportsProviderIndividualLogout,
   supportsProviderMultiAccount,
 } from "@codeden/contracts";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import {
   AlertTriangle,
@@ -85,8 +85,13 @@ import { invalidateLimitResumeSessions } from "@/lib/realtime";
 import { isLoginSessionSupported, needsRemoteLoginTerms } from "@/lib/remote-login";
 import { describeErrorCode, describeRequestError, type ErrorMessages } from "@/lib/request-error";
 import { cn } from "@/lib/utils";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
-import { AddAccountDialog } from "./add-account-dialog";
+import {
+  AddAccountDialog,
+  findProviderContract,
+  resolveProviderAuthSupport,
+} from "./add-account-dialog";
 import { MobileAccountManagementRow } from "./mobile-account-management-row";
 import {
   NoUsableAccountNote,
@@ -98,7 +103,9 @@ import {
   type LoginStartOutcome,
   ProviderLoginDialog,
 } from "./provider-login-dialog";
+import { ProviderRuntimeSettings } from "./provider-runtime-settings";
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
+import { useOwnerSettingsAccess } from "./use-owner-settings-access";
 
 export { formatIsolatedLoginCommand };
 
@@ -108,7 +115,7 @@ const BILLING_COPY: Record<BillingInactiveState, MessageKey> = {
   continues: "settings.autoRotate.billingContinues",
 };
 
-export type ProviderSettingsTab = "accounts" | "cli-updates";
+export type ProviderSettingsTab = "accounts" | "cli-updates" | "runtime";
 
 function verificationStatusLabel(item: ProviderAccountWithStatus): string {
   const vs = item.status.verificationState;
@@ -152,6 +159,21 @@ function verificationToneVar(item: ProviderAccountWithStatus): string {
     case "missing_key":
     case "expiring":
       return "var(--needs)";
+  }
+}
+
+function usageDataSourceLabel(source: string | null | undefined): string {
+  switch (source) {
+    case "official_cli":
+      return "공식 CLI";
+    case "rate_limit_header":
+      return "응답 헤더";
+    case "local_ledger":
+      return "로컬 기록";
+    case "unavailable":
+      return "미제공";
+    default:
+      return "미확인";
   }
 }
 
@@ -471,15 +493,38 @@ export function ProviderAccountsSettings({
       toast.error(formatProviderAccountMutationError(error, t("providers.reorderFailed"))),
     onSettled: () => queryClient.invalidateQueries({ queryKey: providerAccountsKey }),
   });
-  const [activeTab, setActiveTab] = useState<ProviderSettingsTab>(initialTab);
+  const isOwnerRuntimeSettings = useOwnerSettingsAccess() === "owner";
+  const [activeTab, setActiveTab] = useState<ProviderSettingsTab>(
+    initialTab === "runtime" && !isOwnerRuntimeSettings ? "accounts" : initialTab,
+  );
   const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
   if (initialTab !== prevInitialTab) {
     setPrevInitialTab(initialTab);
-    setActiveTab(initialTab);
+    setActiveTab(initialTab === "runtime" && !isOwnerRuntimeSettings ? "accounts" : initialTab);
+  }
+  if (activeTab === "runtime" && !isOwnerRuntimeSettings) {
+    setActiveTab("accounts");
   }
   const accountsTabActive = activeTab === "accounts";
+  const authEpoch = useComposerDraftAuthEpoch();
   const { data, isLoading, isError } = useProviderAccountsList({ enabled: accountsTabActive });
   const { data: usageLimits } = useProviderUsageLimits({ enabled: accountsTabActive });
+  const contractsQuery = useQuery({
+    queryKey: ["diagnostics", "provider-contracts", "catalog", authEpoch] as const,
+    queryFn: ({ signal }) => client.diagnostics.getProviderContracts({ signal }),
+    enabled: accountsTabActive,
+    staleTime: 30_000,
+    retry: false,
+  });
+  const providerContracts = contractsQuery.data?.contracts;
+  const contractsStatus =
+    contractsQuery.data !== undefined
+      ? "ready"
+      : contractsQuery.isError
+        ? "error"
+        : contractsQuery.isPending
+          ? "loading"
+          : "ready";
   const snapshotProjects = useOptionalSnapshotData((s) => s.projects, [] as Project[]);
   const runnerProviders = useOptionalSnapshotData(
     (s) => s.runner.providers,
@@ -1014,9 +1059,26 @@ export function ProviderAccountsSettings({
         >
           CLI 업데이트
         </Button>
+        {isOwnerRuntimeSettings && (
+          <Button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "runtime"}
+            variant={activeTab === "runtime" ? "default" : "ghost"}
+            size="sm"
+            data-testid="provider-tab-runtime"
+            onClick={() => setActiveTab("runtime")}
+          >
+            실행 설정
+          </Button>
+        )}
       </div>
 
-      {activeTab === "cli-updates" ? (
+      {activeTab === "runtime" && isOwnerRuntimeSettings ? (
+        <div data-testid="provider-runtime-tab">
+          <ProviderRuntimeSettings />
+        </div>
+      ) : activeTab === "cli-updates" ? (
         <div data-testid="provider-cli-updates-tab">
           {cliUpdatesSlot ?? (
             <SettingsSection
@@ -1203,6 +1265,23 @@ export function ProviderAccountsSettings({
                   ? t("providers.subscriptionLoginUnavailable")
                   : "공식 CLI로 직접 로그인하며, 서버가 실제 신원을 확인한 계정만 연결됨으로 표시합니다."}
               </p>
+              {contractsQuery.isError && (
+                <div
+                  role="alert"
+                  data-testid="provider-contracts-error"
+                  className="flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--failed)]"
+                >
+                  <span>프로바이더 지원 인증 정보를 불러오지 못했습니다.</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void contractsQuery.refetch()}
+                  >
+                    다시 시도
+                  </Button>
+                </div>
+              )}
               {isError ? (
                 <p role="alert">계정 목록을 불러오지 못했습니다.</p>
               ) : isLoading ? (
@@ -1214,6 +1293,23 @@ export function ProviderAccountsSettings({
                   {providerIdsOrdered.map((providerId) => {
                     const group = accountsByProvider(providerId);
                     const descriptor = descriptorFor(providerId);
+                    const registeredMeta = registeredDescriptors?.find(
+                      (entry) => normalizeAccountFailoverProvider(entry.id) === providerId,
+                    );
+                    const contract = findProviderContract(providerContracts, providerId);
+                    const authSupport = resolveProviderAuthSupport(contract, descriptor);
+                    const authBadges = [
+                      authSupport.allowsCliLogin ? "공식 CLI" : null,
+                      authSupport.allowsApiKey ? "API 키" : null,
+                      authSupport.allowsLocalNone ? "로컬" : null,
+                    ].filter((item): item is string => item !== null);
+                    const perAccountUsageSource =
+                      registeredMeta?.capabilities?.perAccountUsageSource ??
+                      descriptor?.capabilities.perAccountUsageSource;
+                    const minUsageIntervalSecs = registeredMeta?.minUsageIntervalSecs;
+                    const optInAutoUpdate =
+                      registeredMeta?.capabilities?.optInAutoUpdate ??
+                      descriptor?.capabilities.optInAutoUpdate;
                     const multiSupported =
                       descriptor === undefined
                         ? true
@@ -1239,6 +1335,34 @@ export function ProviderAccountsSettings({
                                 {disabled && (
                                   <span className="rounded bg-muted px-[var(--s1_5u)] py-[var(--s0_5u)] text-2xs text-muted-foreground">
                                     꺼짐
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                className="mt-[var(--s0_5u)] flex flex-wrap items-center gap-[var(--s1_5u)] text-2xs text-muted-foreground"
+                                data-testid={`provider-catalog-meta-${providerId}`}
+                              >
+                                {authBadges.length > 0 && (
+                                  <span>인증: {authBadges.join(" · ")}</span>
+                                )}
+                                {perAccountUsageSource !== undefined && (
+                                  <span data-testid={`provider-usage-source-support-${providerId}`}>
+                                    {perAccountUsageSource
+                                      ? "계정별 사용량"
+                                      : "계정별 사용량 미지원"}
+                                  </span>
+                                )}
+                                {minUsageIntervalSecs !== undefined && minUsageIntervalSecs > 0 && (
+                                  <span
+                                    data-testid={`provider-check-interval-${providerId}`}
+                                    className="tabular-nums"
+                                  >
+                                    확인 간격 최소 {minUsageIntervalSecs}초
+                                  </span>
+                                )}
+                                {optInAutoUpdate === false && (
+                                  <span data-testid={`provider-update-support-${providerId}`}>
+                                    수동 업데이트
                                   </span>
                                 )}
                               </div>
@@ -1541,6 +1665,9 @@ export function ProviderAccountsSettings({
         subscriptionLoginSupported={loginSessionSupported}
         initialProvider={addProvider}
         providers={snapshotProviders}
+        contracts={providerContracts}
+        contractsStatus={contractsStatus}
+        onRetryContracts={() => void contractsQuery.refetch()}
         existingAccounts={accounts}
         multiAccountLoginAvailable={multiAccountLoginAvailable}
         onCreated={() => refresh()}
@@ -1598,13 +1725,23 @@ export function ProviderAccountsSettings({
                     <div className="space-y-[var(--s2u)] rounded-md border border-border p-[var(--s3u)]">
                       <div className="flex flex-wrap items-center justify-between gap-[var(--s1u)]">
                         <strong className="text-foreground">구독 사용량 및 초기화 시각</strong>
-                        <span className="text-muted-foreground">
-                          {measured
-                            ? `${measured} 측정`
-                            : fetched
-                              ? `${fetched} 조회`
-                              : "측정 시각 미제공"}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-[var(--s2u)] text-muted-foreground">
+                          {detailAccount.status.usage?.dataSource && (
+                            <span
+                              className="rounded border border-border px-[var(--s1_5u)] py-[var(--s0_5u)] text-2xs"
+                              data-testid="account-usage-source"
+                            >
+                              출처: {usageDataSourceLabel(detailAccount.status.usage.dataSource)}
+                            </span>
+                          )}
+                          <span>
+                            {measured
+                              ? `${measured} 측정`
+                              : fetched
+                                ? `${fetched} 조회`
+                                : "측정 시각 미제공"}
+                          </span>
+                        </div>
                       </div>
                       {detailAccount.account.authMode === "api_key" ? (
                         <p className="text-muted-foreground">

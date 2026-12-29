@@ -117,10 +117,11 @@ test.describe("provider CLI manual update (§32)", () => {
 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/settings/updates`);
-    await expect(page.getByTestId("updates-to-cli-updates-link")).toBeVisible({ timeout: 30_000 });
-    await page.getByTestId("updates-to-cli-updates-link").click();
-
-    await expect(page).toHaveURL(/\/settings\/providers\?tab=cli-updates$/);
+    await expect(page.getByTestId("provider-cli-updates-panel")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("provider-cli-update-row-claude")).toBeVisible({
+      timeout: 30_000,
+    });
+    await page.goto(`${server.url}/settings/providers?tab=cli-updates`);
     await expect(page.getByTestId("provider-tab-cli-updates")).toHaveAttribute(
       "aria-selected",
       "true",

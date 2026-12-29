@@ -5350,7 +5350,6 @@ impl DeskApp {
         let backend_for_bot_browser_caps = backend.clone();
         let backend_for_bot_browser_wall = backend.clone();
         let bot_delete_tx = backend.ui_tx.clone();
-        let backend_for_rt_toggle = backend.clone();
         let backend_for_rt_del = backend.clone();
         let backend_for_rt_dry = backend.clone();
         let backend_for_wf_dry = backend.clone();
@@ -5450,17 +5449,6 @@ impl DeskApp {
                             routine,
                             workflows: None,
                         });
-                    }),
-                    on_toggle_routine_paused: Arc::new(move |bot_id, routine_id, paused| {
-                        backend_for_rt_toggle.patch_bot_routine(
-                            bot_id,
-                            routine_id,
-                            desk_protocol::PatchBotRoutineRequest {
-                                paused: Some(paused),
-                                ..Default::default()
-                            },
-                            false,
-                        );
                     }),
                     on_delete_routine: Arc::new(move |bot_id, routine_id| {
                         backend_for_rt_del.delete_bot_routine(bot_id, routine_id, false);
@@ -6404,9 +6392,27 @@ impl DeskApp {
             )
         });
         let words_backend = backend.clone();
+        let workflows_backend = backend.clone();
         routine_modal.update(cx, |modal, _| {
             modal.read_words =
                 Arc::new(move |text, done| words_backend.read_schedule_words(text, done));
+            modal.load_workflows = Arc::new(move |bot_id, done| {
+                let conn_gen = workflows_backend.connection_generation();
+                let (Some(client), _) = workflows_backend.scoped_client() else {
+                    let _ = done.try_send(Err("Nara 서버에 연결되지 않았습니다.".to_string()));
+                    return;
+                };
+                let live = workflows_backend.realtime_gen.clone();
+                workflows_backend.runtime.spawn(async move {
+                    let res = client
+                        .list_bot_workflows(&bot_id)
+                        .await
+                        .map_err(|err| backend::format_automation_api_error_ko(&err));
+                    if live.load(std::sync::atomic::Ordering::Acquire) == conn_gen {
+                        let _ = done.send(res).await;
+                    }
+                });
+            });
         });
         let backend_for_workflow_save = backend.clone();
         let workflow_close_tx = backend.ui_tx.clone();
@@ -6579,7 +6585,6 @@ impl DeskApp {
         let backend_sched_reload = backend.clone();
         let backend_sched_edit = backend.clone();
         let backend_sched_run = backend.clone();
-        let backend_sched_pause = backend.clone();
         let backend_sched_delete = backend.clone();
         let backend_hs_refresh = backend.clone();
         let hs_client_slot = client_slot.clone();
@@ -6640,17 +6645,6 @@ impl DeskApp {
                     }),
                     on_run_routine: Arc::new(move |bot_id, routine_id| {
                         backend_sched_run.run_bot_routine(bot_id, routine_id);
-                    }),
-                    on_toggle_pause: Arc::new(move |bot_id, routine_id, paused| {
-                        backend_sched_pause.patch_bot_routine(
-                            bot_id,
-                            routine_id,
-                            desk_protocol::PatchBotRoutineRequest {
-                                paused: Some(paused),
-                                ..Default::default()
-                            },
-                            false,
-                        );
                     }),
                     on_delete_routine: Arc::new(move |bot_id, routine_id| {
                         backend_sched_delete.delete_bot_routine(bot_id, routine_id, false);
@@ -12673,6 +12667,9 @@ impl DeskApp {
                     self.backend.refresh_snapshot();
                 }
                 self.surface_state.on_heartbeat_ok(clock_now());
+                if was_disconnected && self.usage_overlay.open {
+                    self.refresh_usage_overlay(cx);
+                }
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = true;
                     cx.notify();
@@ -12752,6 +12749,9 @@ impl DeskApp {
                             cx.notify();
                         });
                         self.surface_state.on_heartbeat_ok(clock_now());
+                        if was_disconnected && self.usage_overlay.open {
+                            self.refresh_usage_overlay(cx);
+                        }
                         self.sync_factory_stop(cx);
                         self.factory_stop
                             .update(cx, |control, cx| control.refresh(cx));
@@ -18630,22 +18630,52 @@ impl DeskApp {
                 routine,
                 workflows,
             } => {
-                let workflows =
-                    workflows.unwrap_or_else(|| self.bots_pane.read(cx).workflows_for_bot(&bot_id));
+                let explicit_workflows = workflows;
+                let initial_workflows = explicit_workflows
+                    .clone()
+                    .unwrap_or_else(|| self.bots_pane.read(cx).workflows_for_bot(&bot_id));
                 let host_mode = self.surface_state.host_mode.mode;
                 let estop_active = self.bots_pane.read(cx).estop_active();
+                let (bot_options, mut workflows_by_bot) = {
+                    let bots_pane = self.bots_pane.read(cx);
+                    let mut opts = Vec::new();
+                    let mut wf_map = std::collections::BTreeMap::new();
+                    for bot in bots_pane.bots() {
+                        if bot.state.trim().eq_ignore_ascii_case("archived") {
+                            continue;
+                        }
+                        opts.push((bot.bot_id.clone(), display_bot_title(bot).to_string()));
+                        let cached = bots_pane.workflows_for_bot(&bot.bot_id);
+                        if !cached.is_empty() {
+                            wf_map.insert(
+                                bot.bot_id.clone(),
+                                crate::routine_modal::BotWorkflowsLoadState::Loaded(cached),
+                            );
+                        }
+                    }
+                    (opts, wf_map)
+                };
+                if let Some(loaded) = explicit_workflows {
+                    workflows_by_bot.insert(
+                        bot_id.clone(),
+                        crate::routine_modal::BotWorkflowsLoadState::Loaded(loaded),
+                    );
+                }
                 self.show_routine_modal = true;
                 self.pending_routine_focus = true;
                 self.pending_thread_focus = false;
                 self.pending_bot_focus = false;
                 self.routine_modal.update(cx, |modal, cx| {
+                    modal.state.set_bot_options(bot_options);
+                    modal.state.set_workflows_by_bot(workflows_by_bot);
                     modal.state.reset_for_bot(
                         bot_id,
                         routine.as_ref(),
-                        workflows,
+                        initial_workflows,
                         host_mode,
                         estop_active,
                     );
+                    modal.ensure_initial_workflows_loaded(cx);
                     cx.notify();
                 });
                 cx.notify();
@@ -26283,6 +26313,7 @@ impl DeskApp {
 
     fn host_came_back(&mut self) {
         let _ = self.surface_state.host_reconnected();
+        self.usage_overlay.clear_transient_errors();
         self.backend.fetch_host_status();
         self.action_notice.take_if(|(text, _)| {
             [true, false]
@@ -29753,14 +29784,6 @@ impl DeskApp {
             .flex()
             .flex_col()
             .gap(px(space::S3_5U))
-            .when(!self.surface_state.connection.connected, |body| {
-                body.child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg2))
-                        .child(lang.text("오프라인 · 다시 연결한 뒤 최신 설정을 확인하세요.", "Offline · Reconnect, then check the latest settings.")),
-                )
-            })
             .children(coding_workflow_card)
             .children(reports_card)
             .when(page == SettingsPage::ReviewOutcomes, |body| {
@@ -29859,14 +29882,31 @@ impl DeskApp {
                 body.child(self.render_factory_settings_card(palette, cx))
                     .child(self.render_self_improvement_settings_card(palette, cx))
                     .child(
-                        ui_components::render_secondary_button(
-                            "settings-automations",
-                            lang.text("자동화와 예약 작업", "Automations and schedules"),
-                            palette,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_session_submode(CenterMode::Automations, window, cx);
-                        })),
+                        ui_components::render_wrap_row_tight()
+                            .child(
+                                ui_components::render_secondary_button(
+                                    "settings-schedule",
+                                    lang.text("예약 일정 열기", "Open schedules"),
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_session_submode(CenterMode::Schedule, window, cx);
+                                })),
+                            )
+                            .child(
+                                ui_components::render_secondary_button(
+                                    "settings-automations",
+                                    lang.text("자동화와 예약 작업", "Automations and schedules"),
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_session_submode(
+                                        CenterMode::Automations,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                            ),
                     )
             })
             .when(
@@ -31488,6 +31528,27 @@ fn status_bar_connection_copy(has_error: bool) -> &'static str {
     }
 }
 
+const DISCONNECTED_NEW_TASK_ERROR: &str = "연결이 끊겨 새 작업을 시작할 수 없습니다.";
+
+fn should_render_server_error_banner(
+    disconnect_banner_shown: bool,
+    server_error: &str,
+    disconnect_reason: Option<&str>,
+    cloud_hosts_load_error: Option<&str>,
+) -> bool {
+    if !disconnect_banner_shown {
+        return true;
+    }
+    if cloud_hosts_load_error.is_some_and(|reg_err| reg_err == server_error) {
+        return true;
+    }
+    if disconnect_reason.is_some_and(|reason| reason == server_error) {
+        return false;
+    }
+    server_error != DISCONNECTED_NEW_TASK_ERROR
+        && server_error != crate::banners::format_connection_error_ko("Not connected to Nara server")
+}
+
 fn status_bar_height(
     has_notice: bool,
     confirm_count: usize,
@@ -32266,14 +32327,18 @@ impl Render for DeskApp {
             .overflow_hidden()
             .child(self.render_top_header(viewport_width, palette, confirm_count, cx));
 
-        if let Some(banner) = render_disconnect_banner(&self.surface_state.connection, palette, {
-            let ui_tx = self.backend.ui_tx.clone();
-            move || {
-                let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
-            }
-        }) {
+        let disconnect_banner_shown = if let Some(banner) =
+            render_disconnect_banner(&self.surface_state.connection, palette, {
+                let ui_tx = self.backend.ui_tx.clone();
+                move || {
+                    let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
+                }
+            }) {
             workspace_col = workspace_col.child(banner);
-        }
+            true
+        } else {
+            false
+        };
 
         if let Some(host_banner) = render_host_mode_banner(
             &self.surface_state.host_mode,
@@ -32392,7 +32457,14 @@ impl Render for DeskApp {
             workspace_col = workspace_col.child(cap_banner);
         }
 
-        if let Some(err) = self.server_error.clone() {
+        if let Some(err) = self.server_error.clone()
+            && should_render_server_error_banner(
+                disconnect_banner_shown,
+                &err,
+                self.surface_state.connection.disconnect_reason.as_deref(),
+                self.cloud_hosts_load_error.as_deref(),
+            )
+        {
             workspace_col = workspace_col.child(self.render_server_error_banner(&err, palette, cx));
         }
 
@@ -35485,6 +35557,31 @@ mod tests {
     fn status_bar_releases_idle_space_and_preserves_actionable_states() {
         assert_eq!(status_bar_connection_copy(false), "");
         assert_eq!(status_bar_connection_copy(true), "다시 연결 중…");
+        assert!(should_render_server_error_banner(false, "err", None, None));
+        assert!(should_render_server_error_banner(
+            true,
+            "로컬 브라우저 열기: 원격 VM 모드에서 비활성 (로컬 전용)",
+            Some("realtime disconnected"),
+            None
+        ));
+        assert!(!should_render_server_error_banner(
+            true,
+            "realtime disconnected",
+            Some("realtime disconnected"),
+            None
+        ));
+        assert!(!should_render_server_error_banner(
+            true,
+            DISCONNECTED_NEW_TASK_ERROR,
+            None,
+            None
+        ));
+        assert!(should_render_server_error_banner(
+            true,
+            "registry-err",
+            Some("registry-err"),
+            Some("registry-err")
+        ));
         assert_eq!(status_bar_height(false, 0, 0, false), 0.);
         for (notice, inbox, working, meters) in [
             (true, 0, 0, false),
@@ -35551,12 +35648,12 @@ mod tests {
         assert_eq!(normalize_session_title("결제 오류 수정"), "결제 오류 수정");
         assert_eq!(SIDEBAR_WIDTH_PX, 260.0);
         let metrics = &crate::theme::SHELL_METRICS;
-        assert_eq!(metrics.top_bar_height(640.), 64.);
-        assert_eq!(metrics.top_bar_height(900.), 58.);
+        assert_eq!(metrics.top_bar_height(640.), 48.);
+        assert_eq!(metrics.top_bar_height(900.), 52.);
         assert_eq!(metrics.home_logo_size(640.), 46.);
         assert_eq!(metrics.home_logo_size(900.), 52.);
-        assert_eq!(metrics.header_height, 60.);
-        assert_eq!(metrics.sidebar.logo, 30.);
+        assert_eq!(metrics.header_height, 52.);
+        assert_eq!(metrics.sidebar.logo, 24.);
         assert_eq!(STATUS_BAR_HEIGHT_PX, 30.0);
     }
 

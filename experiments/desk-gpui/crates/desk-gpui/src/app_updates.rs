@@ -713,6 +713,7 @@ pub fn render_update_notice_dot(id: &'static str, palette: &'static ThemePalette
 
 pub fn confirmed_cli_update_version(
     summary_items: &[desk_protocol::ProviderCliUpdateSummaryItem],
+    deferred_by_provider: &BTreeMap<String, String>,
 ) -> Option<String> {
     for item in summary_items {
         if item.display_state
@@ -720,9 +721,13 @@ pub fn confirmed_cli_update_version(
         {
             continue;
         }
+        let provider_key = item.provider.trim().to_ascii_lowercase();
         if let Some(latest) = item.latest_version.as_deref().map(str::trim)
             && !latest.is_empty()
         {
+            if deferred_by_provider.get(&provider_key).map(String::as_str) == Some(latest) {
+                continue;
+            }
             return Some(latest.to_string());
         }
     }
@@ -761,12 +766,15 @@ pub fn cli_summary_state_label(
 
 pub fn render_cli_summary_rows(
     summary_items: &[desk_protocol::ProviderCliUpdateSummaryItem],
+    deferred_by_provider: &BTreeMap<String, String>,
+    on_toggle_defer: Arc<dyn Fn(String, String, &mut gpui::App) + Send + Sync>,
     palette: &'static ThemePalette,
     lang: NaraDisplayLang,
 ) -> Vec<Div> {
     summary_items
         .iter()
-        .map(|item| {
+        .enumerate()
+        .map(|(idx, item)| {
             let state_text =
                 cli_summary_state_label(item.display_state, item.latest_version.as_deref(), lang);
             let current_text = item
@@ -781,6 +789,42 @@ pub fn render_cli_summary_rows(
                 }
                 desk_protocol::ProviderCliUpdateSummaryDisplayState::UpToDate => rgb(palette.done),
                 _ => rgb(palette.fg3),
+            };
+            let provider_key = item.provider.trim().to_ascii_lowercase();
+            let latest_ver = item
+                .latest_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let defer_btn = if item.display_state
+                == desk_protocol::ProviderCliUpdateSummaryDisplayState::UpdateAvailable
+                && let Some(ver) = latest_ver
+            {
+                let is_deferred = deferred_by_provider.get(&provider_key).map(String::as_str)
+                    == Some(ver.as_str());
+                let cb = on_toggle_defer.clone();
+                let pk = provider_key.clone();
+                let ver_clone = ver.clone();
+                Some(
+                    div()
+                        .id(("cli-summary-defer-btn", idx))
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::MD))
+                        .cursor_pointer()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .hover(|s| s.bg(rgba(palette.hov)))
+                        .on_click(move |_, _, cx| cb(pk.clone(), ver_clone.clone(), cx))
+                        .child(if is_deferred {
+                            lang.text("알림 다시 켜기", "Show notice again")
+                        } else {
+                            lang.text("나중에", "Later")
+                        }),
+                )
+            } else {
+                None
             };
             div()
                 .w_full()
@@ -818,46 +862,20 @@ pub fn render_cli_summary_rows(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(type_scale::XS2))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(state_color)
-                        .child(state_text),
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(state_color)
+                                .child(state_text),
+                        )
+                        .children(defer_btn),
                 )
         })
         .collect()
-}
-
-pub fn render_sidebar_update_notice(
-    version: &str,
-    palette: &'static ThemePalette,
-    probe: Option<AppUpdateLayoutProbe>,
-    on_open: impl Fn() + Send + Sync + 'static,
-    lang: NaraDisplayLang,
-) -> Div {
-    let _ = (version, lang);
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(space::S3U))
-        .pt(px(space::S1U))
-        .pb(px(space::S2U))
-        .flex()
-        .items_center()
-        .justify_end()
-        .when_some(probe, |el, p| {
-            el.on_children_prepainted(move |children, _, _| {
-                if let Ok(mut map) = p.lock()
-                    && let Some(bounds) = children.first().copied()
-                {
-                    map.insert("sidebar-update-notice", bounds);
-                }
-            })
-        })
-        .child(
-            render_update_notice_dot("sidebar-update-notice", palette)
-                .cursor_pointer()
-                .on_click(move |_, _, _| on_open()),
-        )
 }
 
 pub struct MacUpdateCardCallbacks {

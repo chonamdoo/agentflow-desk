@@ -176,7 +176,7 @@ const AUTH_LOSS_FORBIDDEN_CODES = new Set([
 const MOBILE_DEVICE_REFUSAL = "This endpoint is not permitted for this mobile session.";
 
 const STANDARD_ALSO_REFUSED_ALL_METHOD_PATH =
-  /^\/api\/(?:qa-node|network|secrets|shutdown|files|agent-config|directories|fs|skills\/sync\/trust-key|bots\/backups|studios\/backup|lsp|updates\/deployment|webhooks)(?:$|\/)|^\/api\/sessions\/[^/]+\/agent-config\/loaded(?:$|\/)|^\/api\/providers\/[^/]+\/update(?:$|\/)|^\/api\/provider-accounts\/(?:active-env|[^/]+\/impact)(?:$|\/)/;
+  /^\/api\/(?:qa-node|network|secrets|shutdown|files|agent-config|directories|fs|skills\/sync\/trust-key|bots\/backups|studios\/backup|lsp|updates\/deployment|webhooks)(?:$|\/)|^\/api\/sessions\/[^/]+\/agent-config\/loaded(?:$|\/)|^\/api\/providers\/(?:[^/]+\/update|runtime-settings)(?:$|\/)|^\/api\/provider-accounts\/(?:active-env|[^/]+\/impact)(?:$|\/)/;
 
 const STANDARD_ALSO_REFUSED_WRITE_PATH =
   /^\/api\/(?:provider-accounts|qa-evidence|channels\/(?:pairings|connectors|tickets|inbound)|connectors|mcp-marketplace|bots\/(?:import|packs|templates))(?:$|\/)/;
@@ -228,7 +228,7 @@ function isUnauthenticatedApiPath(path: string): boolean {
 export interface CreateFetcherOptions {
   readonly onUnauthorized?: (code: string) => void;
   readonly getConnectionId?: () => string | null;
-  readonly onAuthLoss?: (status: 401 | 403) => void;
+  readonly onAuthLoss?: (status: 401 | 403, code?: string) => void;
 }
 
 export function createFetcher(
@@ -345,7 +345,7 @@ export function createFetcher(
           useConnectionStore.getState().setViewOnly(sentInPeriod);
         }
         if (errCode !== undefined && AUTH_LOSS_FORBIDDEN_CODES.has(errCode)) {
-          fetcherOpts.onAuthLoss?.(403);
+          fetcherOpts.onAuthLoss?.(403, errCode);
         }
       }
       const hasAfResult =

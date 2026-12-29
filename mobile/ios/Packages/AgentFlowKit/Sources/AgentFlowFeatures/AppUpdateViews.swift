@@ -51,15 +51,18 @@ public struct AppUpdateView: View {
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     let store: AppUpdateStore
     let isOnline: Bool
+    let connection: ConnectionStore?
     let onDismissAfterDefer: (() -> Void)?
 
     public init(
         store: AppUpdateStore,
         isOnline: Bool = true,
+        connection: ConnectionStore? = nil,
         onDismissAfterDefer: (() -> Void)? = nil
     ) {
         self.store = store
         self.isOnline = isOnline
+        self.connection = connection
         self.onDismissAfterDefer = onDismissAfterDefer
     }
 
@@ -96,21 +99,26 @@ public struct AppUpdateView: View {
                     }
                 )
 
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    Text("연결한 컴퓨터 · 개발 도구")
-                        .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
-                        .foregroundStyle(palette.fg)
-                    Text("휴대폰에서는 개발 도구 CLI 버전을 읽기 전용으로만 확인합니다. 업데이트와 재시작은 연결한 컴퓨터의 설정 화면에서 진행합니다.")
-                        .font(.system(size: AgentFlowTypeSize.xxs, weight: .regular))
-                        .foregroundStyle(palette.fg3)
+                if let connection {
+                    ProviderCliUpdateReadOnlySection(connection: connection)
+                        .accessibilityIdentifier("app-update-host-cli-readonly-card")
+                } else {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        Text("연결한 컴퓨터 · 개발 도구")
+                            .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
+                            .foregroundStyle(palette.fg)
+                        Text("휴대폰에서는 개발 도구 CLI 버전을 읽기 전용으로만 확인합니다. 업데이트와 재시작은 연결한 컴퓨터의 설정 화면에서 진행합니다.")
+                            .font(.system(size: AgentFlowTypeSize.xxs, weight: .regular))
+                            .foregroundStyle(palette.fg3)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(AgentFlowSpace.u4)
+                    .background(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                            .fill(palette.s1)
+                    )
+                    .accessibilityIdentifier("app-update-host-cli-readonly-card")
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(AgentFlowSpace.u4)
-                .background(
-                    RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                        .fill(palette.s1)
-                )
-                .accessibilityIdentifier("app-update-host-cli-readonly-card")
             }
             .padding(.horizontal, AgentFlowSpace.u5)
             .padding(.top, AgentFlowSpace.u3)

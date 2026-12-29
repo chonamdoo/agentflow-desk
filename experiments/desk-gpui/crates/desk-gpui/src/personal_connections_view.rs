@@ -258,8 +258,9 @@ impl PersonalConnectionsView {
     }
 
     pub fn reload_personal_actions(&mut self, cx: &mut Context<Self>) {
-        if !crate::parity_panels::PersonalActionsPanelState::can_use_actions(
+        if !desk_protocol::is_capability_available(
             self.personal_action_caps.as_ref(),
+            desk_protocol::CapabilityId::PersonalAssistAction,
         ) {
             self.actions_panel.clear();
             cx.notify();
@@ -2176,14 +2177,22 @@ impl Render for PersonalConnectionsView {
                                     .text_color(rgb(palette.fg))
                                     .child("승인된 개인 작업"),
                             )
-                            .child(self.render_pill_button(
-                                "personal-actions-refresh".into(),
-                                "목록 새로고침".to_string(),
-                                (!self.busy && self.personal_action_cap_allowed, false, false),
-                                palette,
-                                |this, _, cx| this.reload_personal_actions(cx),
-                                cx,
-                            )),
+                            .when(
+                                desk_protocol::is_capability_available(
+                                    self.personal_action_caps.as_ref(),
+                                    desk_protocol::CapabilityId::PersonalAssistAction,
+                                ),
+                                |d| {
+                                    d.child(self.render_pill_button(
+                                        "personal-actions-refresh".into(),
+                                        "목록 새로고침".to_string(),
+                                        (!self.busy, false, false),
+                                        palette,
+                                        |this, _, cx| this.reload_personal_actions(cx),
+                                        cx,
+                                    ))
+                                },
+                            ),
                     );
                 if let Some(notice) = &self.actions_panel.notice {
                     actions_card = actions_card.child(

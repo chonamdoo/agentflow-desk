@@ -1,8 +1,8 @@
 import { createServer, type Server } from "node:http";
 import { CODEDEN_VERSION } from "@codeden/contracts";
 import { expect, test } from "@playwright/test";
-import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { expectComposerValue } from "./support/composer";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 interface FeedState {
@@ -148,27 +148,17 @@ test.describe("Web update flow and reply composer (#1045)", () => {
 
     const notice = page.getByTestId("sidebar-update-notice");
     await expect(notice).toBeVisible();
-    await expect(notice).toContainText(`새 버전 ${feedState.latest}`);
+    await expect(notice).toHaveAttribute("aria-label", "확인된 새 버전 업데이트 있음");
     await expect(page.getByTestId("update-banner")).toHaveCount(0);
-
-    const noticeMetrics = await notice.evaluate((el) => {
-      const rect = el.getBoundingClientRect();
-      const cs = getComputedStyle(el);
-      return {
-        height: Math.round(rect.height),
-        borderRadius: cs.borderRadius,
-        gap: cs.gap,
-      };
-    });
-    expect(noticeMetrics.height).toBeGreaterThanOrEqual(44);
-    expect(noticeMetrics.borderRadius).toBe("16px");
-    expect(noticeMetrics.gap).toBe("8px");
 
     await page.evaluate(() => {
       (window as unknown as { __noReloadToken: string }).__noReloadToken = "alive";
     });
 
-    await page.getByTestId("sidebar-update-notice").click();
+    await page.locator('a[href="/settings"]').first().click();
+    await expect(page.getByTestId("settings-nav-updates-dot")).toBeVisible();
+    await page.locator('[data-testid="settings-rail"] a[href="/settings/updates"]').click();
+    await expect(page.getByTestId("settings-nav-updates-dot")).toHaveCount(0);
     await expect(page.getByTestId("web-update-card")).toBeVisible();
     await page.getByTestId("web-update-guide-btn").click();
     await expect(page.getByTestId("web-refresh-guide-dialog")).toBeVisible();
