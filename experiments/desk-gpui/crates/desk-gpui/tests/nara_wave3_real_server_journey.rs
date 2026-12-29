@@ -1792,6 +1792,19 @@ pub fn run() {
                     pinned_title_w > 40.0,
                     "real-server pinned row title collapsed to w={pinned_title_w:.1}"
                 );
+                app.read_with(cx, |app, cx| {
+                    let tp = app.task_pane.read(cx);
+                    let entry_matches = tp
+                        .filtered_entries()
+                        .iter()
+                        .filter(|e| matches!(e, crate::task_pane::TaskEntry::Session(s) if s.id == sid_for_ui))
+                        .count();
+                    assert_eq!(
+                        entry_matches, 1,
+                        "expected pinned session {sid_for_ui} to appear once in sidebar entries, got {entry_matches}"
+                    );
+                })
+                .expect("verify no duplicate pinned sidebar entry");
                 app.update(cx, |app, cx| {
                     app.task_pane.update(cx, |pane, _| {
                         pane.layout_probe = None;
@@ -2648,7 +2661,13 @@ pub fn run() {
                         .await;
                 }
 
+                let pin_draft_text = "고정 토글 중 초안 유지";
                 app.update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, cx| {
+                        pane.composer.clear();
+                        pane.composer.replace_text_in_range(None, pin_draft_text);
+                        cx.notify();
+                    });
                     app.action_notice = None;
                     app.task_pane.update(cx, |pane, cx| {
                         let mut next = pane.sessions.clone();
@@ -2683,6 +2702,11 @@ pub fn run() {
                     assert!(
                         rolled_back.is_none(),
                         "expected pin rollback to baseline None on archived session {archived_sid}, got {rolled_back:?}"
+                    );
+                    assert_eq!(
+                        app.thread_pane.read(cx).composer.text(),
+                        pin_draft_text,
+                        "expected composer draft preserved across failed pin toggle"
                     );
                 })
                 .expect("verify pin rollback state");

@@ -25309,20 +25309,31 @@ impl DeskApp {
             pane.sync_sessions(next, active);
             cx.notify();
         });
+        let session_timestamps: HashMap<String, (String, String)> = self
+            .backend
+            .shared_realtime_slot()
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                let handle = guard.as_ref()?;
+                let state = handle.state();
+                let borrowed = state.borrow();
+                let snap = borrowed.snapshot.as_ref()?;
+                Some(
+                    snap.sessions
+                        .iter()
+                        .map(|s| (s.id.clone(), (s.updated_at.clone(), s.created_at.clone())))
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
         for project in &mut self.projects {
             for task in &mut project.tasks {
                 if task.session_id.as_deref() == Some(session_id) {
                     task.pinned_at = pinned_at.clone();
                 }
             }
-            project.tasks.sort_by(|a, b| {
-                task_pane::compare_pinned_at_desc_id_asc(
-                    a.pinned_at.as_deref(),
-                    a.session_id.as_deref().unwrap_or(&a.id),
-                    b.pinned_at.as_deref(),
-                    b.session_id.as_deref().unwrap_or(&b.id),
-                )
-            });
+            sort_project_tasks_by_pin(&mut project.tasks, &session_timestamps);
         }
         self.sync_sidebar_projects(cx);
     }
@@ -35679,6 +35690,42 @@ fn apply_slot_collapse_if_unowned(
     false
 }
 
+fn sort_project_tasks_by_pin(
+    tasks: &mut [ProjectTaskItem],
+    session_timestamps: &HashMap<String, (String, String)>,
+) {
+    tasks.sort_by(|a, b| {
+        let pin_ord = task_pane::compare_pinned_at_desc_id_asc(
+            a.pinned_at.as_deref(),
+            a.session_id.as_deref().unwrap_or(&a.id),
+            b.pinned_at.as_deref(),
+            b.session_id.as_deref().unwrap_or(&b.id),
+        );
+        if pin_ord != std::cmp::Ordering::Equal {
+            return pin_ord;
+        }
+        match (a.is_card_state, b.is_card_state) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => {
+                let a_ts = a
+                    .session_id
+                    .as_deref()
+                    .and_then(|sid| session_timestamps.get(sid));
+                let b_ts = b
+                    .session_id
+                    .as_deref()
+                    .and_then(|sid| session_timestamps.get(sid));
+                match (a_ts, b_ts) {
+                    (Some((au, ac)), Some((bu, bc))) => bu.cmp(au).then_with(|| bc.cmp(ac)),
+                    _ => std::cmp::Ordering::Equal,
+                }
+            }
+            (true, true) => std::cmp::Ordering::Equal,
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -43060,6 +43107,57 @@ mod tests {
         assert_eq!(
             plan_diff_inspector_reload("s-no-project", &sessions_meta, None, &modes),
             loaded
+        );
+    }
+
+    #[test]
+    fn sort_project_tasks_by_pin_restores_card_and_timestamp_order_on_unpin() {
+        let make = |id: &str, is_card_state: bool, pinned_at: Option<&str>| ProjectTaskItem {
+            id: id.to_string(),
+            session_id: (!is_card_state).then(|| id.to_string()),
+            project_id: "p1".to_string(),
+            project_name: "P1".to_string(),
+            title: id.to_string(),
+            origin: "앱 대화".to_string(),
+            status_key: "idle".to_string(),
+            is_card_state,
+            branch_or_worktree: None,
+            af_run: None,
+            af_request_id: None,
+            pinned_at: pinned_at.map(str::to_string),
+        };
+        let timestamps = HashMap::from([
+            (
+                "s-newer".to_string(),
+                (
+                    "2026-12-29T12:00:00Z".to_string(),
+                    "2026-12-29T10:00:00Z".to_string(),
+                ),
+            ),
+            (
+                "s-older".to_string(),
+                (
+                    "2026-12-29T11:00:00Z".to_string(),
+                    "2026-12-29T09:00:00Z".to_string(),
+                ),
+            ),
+        ]);
+        let mut tasks = vec![
+            make("card-1", true, None),
+            make("s-newer", false, None),
+            make("s-older", false, None),
+        ];
+        tasks[2].pinned_at = Some("2026-12-29T13:00:00Z".to_string());
+        sort_project_tasks_by_pin(&mut tasks, &timestamps);
+        assert_eq!(
+            tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["s-older", "card-1", "s-newer"]
+        );
+        tasks[0].pinned_at = None;
+        sort_project_tasks_by_pin(&mut tasks, &timestamps);
+        assert_eq!(
+            tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["card-1", "s-newer", "s-older"]
         );
     }
 }
