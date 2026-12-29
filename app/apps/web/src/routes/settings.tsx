@@ -11,7 +11,6 @@ import {
   DatabaseBackup,
   GitBranch,
   GitPullRequest,
-  Home,
   ImageIcon,
   Info,
   Keyboard,
@@ -30,16 +29,18 @@ import {
   type CSSProperties,
   type MouseEvent,
   type ReactNode,
+  useCallback,
   useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
+import { isImeComposingEvent } from "@/components/af/af-task-navigation";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
 import { ConnectionsHub } from "@/components/connections/connections-hub";
 import { type ConnectionsTab, isConnectionsTab } from "@/components/connections/connections-model";
 import type { BotOptionItem } from "@/components/mcp-marketplace/McpInstallDrawer";
-import { LIVE_BOTS, useSidebarBots } from "@/components/shell/sidebar/sidebar-bots";
+import { useNaraSheetGuard } from "@/components/nara";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
 import { AutonomySettings } from "@/components/settings/autonomy-settings";
 import { BotBackupsSettings } from "@/components/settings/bot-backups";
@@ -64,7 +65,9 @@ import { SkillEvaluationSettings } from "@/components/settings/skill-evaluation"
 import { UpdateCheck } from "@/components/settings/update-check";
 import { UsageSettings } from "@/components/settings/usage-settings";
 import { WebUpdateSection } from "@/components/settings/web-update-card";
+import { HostDisconnectBanner } from "@/components/shell/host-mode-banner";
 import { Logo } from "@/components/shell/logo";
+import { LIVE_BOTS, useSidebarBots } from "@/components/shell/sidebar/sidebar-bots";
 import { Button } from "@/components/ui/button";
 import { isMockMode } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -388,6 +391,7 @@ const SECTIONS: SettingsSectionDef[] = [
                 to="/settings/$section"
                 params={{ section: "providers" }}
                 search={{ tab: "cli-updates" }}
+                replace
               >
                 도구별 버전 보기
               </Link>
@@ -519,6 +523,8 @@ function useCompactNav(): boolean {
   return useSyncExternalStore(subscribeCompactNav, readCompactNav, () => false);
 }
 
+const SETTINGS_TAKEOVER_SOURCES = ["shell-mobile-nav"] as const;
+
 export function SettingsPage({
   section,
   providerTab,
@@ -541,7 +547,11 @@ export function SettingsPage({
     return true;
   });
   const resolvedSectionId =
-    section === "network" ? "updates" : section === "voice" ? "notifications" : section || "general";
+    section === "network"
+      ? "updates"
+      : section === "voice"
+        ? "notifications"
+        : section || "general";
   const active = visibleSections.find((s) => s.id === resolvedSectionId) ?? visibleSections[0];
   const [searchQuery, setSearchQuery] = useState("");
   const navigate = useNavigate();
@@ -570,36 +580,116 @@ export function SettingsPage({
   };
   const { t } = useI18n();
   const { viewportRef, innerRef, selectedRef } = useVisibleSelection<HTMLAnchorElement>();
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const { blocked, bindRef: bindSheetGuard } = useNaraSheetGuard(true, "settings-overlay", false, {
+    takeoverFrom: SETTINGS_TAKEOVER_SOURCES,
+  });
   const [indexFor, setIndexFor] = useState<string | null>(isIndexRoute ? section : null);
   const indexOpen = indexFor === section;
   const backRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
-  useLayoutEffect(() => {
-    if (indexOpen) {
-      const index = innerRef.current;
-      const target =
-        index?.querySelector<HTMLElement>('[aria-current="page"]') ?? index?.querySelector("input");
-      target?.focus();
-    } else if (returnFocus.current) {
-      backRef.current?.focus({ preventScroll: true });
-      returnFocus.current = false;
-    }
-  }, [indexOpen, innerRef]);
   const compactNav = useCompactNav();
-  const handleBack = () => {
+  const handleBack = useCallback(() => {
     if (router?.history?.canGoBack()) {
       router.history.back();
       return;
     }
     void navigate({ to: "/" });
-  };
+  }, [navigate, router]);
+  const keyStateRef = useRef({ blocked, compactNav, indexOpen, section, handleBack });
+  keyStateRef.current = { blocked, compactNav, indexOpen, section, handleBack };
+  const bindDialogRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      dialogRef.current = node;
+      if (!node) return;
+      const releaseGuard = bindSheetGuard(node);
+      const focusableSelector =
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      const hasNestedLayer = () =>
+        Boolean(
+          document.querySelector(
+            '[role="dialog"]:not([data-testid="settings-shell"]), [role="alertdialog"], [role="menu"], [role="listbox"]',
+          ),
+        );
+      const getFocusable = (root: HTMLDivElement, compact: boolean, idxOpen: boolean) =>
+        Array.from(root.querySelectorAll<HTMLElement>(focusableSelector)).filter((el) => {
+          if (el.hidden || el.tabIndex < 0 || el.closest("[inert]")) return false;
+          if (compact && idxOpen && el.closest(".set-workspace")) return false;
+          if (compact && !idxOpen && el.closest(".set-rail")) return false;
+          return true;
+        });
+      const onKeyDown = (event: KeyboardEvent) => {
+        const state = keyStateRef.current;
+        if (
+          state.blocked ||
+          event.defaultPrevented ||
+          isImeComposingEvent(event) ||
+          hasNestedLayer()
+        )
+          return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (state.compactNav && !state.indexOpen) {
+            setIndexFor(state.section);
+            return;
+          }
+          state.handleBack();
+          return;
+        }
+        if (event.key === "Tab") {
+          const focusables = getFocusable(node, state.compactNav, state.indexOpen);
+          if (focusables.length === 0) {
+            event.preventDefault();
+            node.focus({ preventScroll: true });
+            return;
+          }
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (!first || !last) return;
+          const current = document.activeElement;
+          if (event.shiftKey) {
+            if (current === first || current === node || !node.contains(current)) {
+              event.preventDefault();
+              last.focus({ preventScroll: true });
+            }
+          } else if (current === last || !node.contains(current)) {
+            event.preventDefault();
+            first.focus({ preventScroll: true });
+          }
+        }
+      };
+      window.addEventListener("keydown", onKeyDown);
+      return () => {
+        window.removeEventListener("keydown", onKeyDown);
+        releaseGuard?.();
+      };
+    },
+    [bindSheetGuard],
+  );
+  useLayoutEffect(() => {
+    if (compactNav && indexOpen) {
+      const index = innerRef.current;
+      const target =
+        index?.querySelector<HTMLElement>('[aria-current="page"]') ?? index?.querySelector("input");
+      target?.focus({ preventScroll: true });
+    } else if (compactNav && returnFocus.current) {
+      backRef.current?.focus({ preventScroll: true });
+      returnFocus.current = false;
+    } else if (dialogRef.current && !dialogRef.current.contains(document.activeElement)) {
+      const target = compactNav
+        ? (backRef.current ?? dialogRef.current)
+        : (dialogRef.current.querySelector<HTMLElement>('[aria-current="page"]') ??
+          dialogRef.current);
+      target.focus({ preventScroll: true });
+    }
+  }, [compactNav, indexOpen, innerRef]);
   const queryTerms = searchQuery.trim().normalize("NFC").toLowerCase().split(/\s+/).filter(Boolean);
   const matchesQuery = (label: string, extra: string) => {
     if (queryTerms.length === 0) return true;
     const haystack = `${label} ${extra}`.normalize("NFC").toLowerCase();
     return queryTerms.every((term) => haystack.includes(term));
   };
-  const activeGroup = GROUP_ORDER.find((g) => g.id === active?.group) ?? GROUP_ORDER[0];
   const filteredGroups = GROUP_ORDER.map((group) => ({
     ...group,
     sections: visibleSections.filter(
@@ -611,185 +701,211 @@ export function SettingsPage({
   })).filter((g) => g.sections.length > 0 || g.links.length > 0);
 
   return (
-    <div
-      className="set min-h-0 flex-1"
-      data-testid="settings-shell"
-      data-index-open={indexOpen || undefined}
-    >
-      <aside
-        aria-label={t("settings.sectionNav")}
-        style={{ ...sidebarPalette, "--set-rail-width": "248px" } as CSSProperties}
-        className="set-rail"
-        data-testid="settings-rail"
+    <>
+      {!compactNav && (
+        <button
+          type="button"
+          aria-label={t("settings.close")}
+          data-testid="settings-scrim"
+          className="nara-scrim border-0 p-0"
+          onClick={handleBack}
+        />
+      )}
+      <div
+        ref={bindDialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("settings.title")}
+        className="set"
+        data-testid="settings-shell"
+        data-mode={compactNav ? "fullscreen" : "overlay"}
+        data-index-open={indexOpen || undefined}
       >
-        <div ref={viewportRef} className="set-rail-content scroll-thin">
-          <Button
-            type="button"
-            variant="unstyled"
-            size="unstyled"
-            onClick={handleBack}
-            title={t("settings.exitToWork")}
-            data-testid="settings-exit-btn"
-            className="set-exit ds-press compact-navigation:hidden"
-          >
-            <ArrowLeft className="size-4 shrink-0" />
-            <span>{t("settings.exitToWork")}</span>
-          </Button>
-          <div className="set-index-head flex items-center gap-1 px-2 pt-3 pb-1 compact-navigation:py-0">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={handleBack}
-              aria-label={t("settings.exitToWork")}
-              className="hidden size-11 shrink-0 compact-navigation:inline-flex"
-            >
-              <ArrowLeft className="size-5" />
-            </Button>
-            <h2 className="set-index-title">{t("settings.title")}</h2>
-          </div>
-          <div
-            ref={innerRef}
-            className="set-index scroll-thin"
-            data-testid="settings-section-picker"
-          >
-            <label className="set-search">
-              <Search className="size-[var(--sz-icon-md)] shrink-0" aria-hidden="true" />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                aria-label={t("settings.searchPlaceholder")}
-                placeholder={t("settings.searchPlaceholder")}
-                data-testid="settings-search-input"
-              />
-            </label>
-            {filteredGroups.length > 0 ? (
-              filteredGroups.map((group) => (
-                <section
-                  key={group.id}
-                  className="set-group"
-                  data-settings-group={group.id}
-                  aria-labelledby={`settings-group-${group.id}`}
+        <nav
+          aria-label={t("settings.sectionNav")}
+          style={{ ...sidebarPalette, "--set-rail-width": "248px" } as CSSProperties}
+          className="set-rail"
+          data-testid="settings-rail"
+        >
+          <div ref={viewportRef} className="set-rail-content scroll-thin">
+            <div className="set-index-head">
+              {compactNav && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  onClick={handleBack}
+                  aria-label={t("settings.close")}
+                  title={t("settings.close")}
+                  data-testid="settings-exit-btn"
+                  className="size-11 shrink-0"
                 >
-                  <div id={`settings-group-${group.id}`} className="set-group-title">
-                    {t(group.labelKey)}
-                  </div>
-                  {group.sections.map((s) => {
-                    const current = s.id === active?.id;
-                    const linkProps = {
-                      ref: current ? selectedRef : undefined,
-                      to: "/settings/$section",
-                      params: { section: s.id },
-                      state: true,
-                      replace: true,
-                      "aria-current": current ? "page" : undefined,
-                      onClick: (event: MouseEvent<HTMLAnchorElement>) => {
-                        if (
-                          !indexOpen ||
-                          event.button !== 0 ||
-                          event.ctrlKey ||
-                          event.altKey ||
-                          event.shiftKey ||
-                          event.metaKey
-                        )
-                          return;
-                        returnFocus.current = true;
-                        setIndexFor(null);
-                      },
-                      "data-section": s.id,
-                      className:
-                        "set-row nara-focus-inset ds-press hover:bg-[var(--hov)] hover:text-[var(--fg)] pointer-coarse:min-h-[var(--sz-control-lg)]",
-                    } as const;
-                    const content = (
-                      <>
-                        <s.icon
-                          className={cn(
-                            "size-[var(--sz-icon-md)] shrink-0",
-                            current ? "text-[var(--tile-fg)]" : "text-[var(--fg3)]",
-                          )}
-                        />
-                        <span className="min-w-0 flex-1">
-                          {t(s.labelKey)}
-                          <small className="hidden text-[length:var(--t-ui)] font-normal text-[var(--fg3)] compact-navigation:block">
-                            {t(s.descKey)}
-                          </small>
-                        </span>
-                        <ChevronRight className="hidden size-[var(--sz-icon-md)] shrink-0 compact-navigation:block" />
-                      </>
-                    );
-                    return s.id === "usage" ? (
-                      <Link key={s.id} {...linkProps} data-testid="settings-nav-usage">
-                        {content}
-                      </Link>
-                    ) : s.id === "connections" ? (
-                      <Link key={s.id} {...linkProps} data-testid="settings-nav-connections">
-                        {content}
-                      </Link>
-                    ) : (
-                      <Link key={s.id} {...linkProps}>
-                        {content}
-                      </Link>
-                    );
-                  })}
-                  {group.links.map((link) => (
-                    <SettingsCrossNavLink key={link.to} link={link} label={t(link.labelKey)} />
-                  ))}
-                </section>
-              ))
-            ) : (
-              <p
-                className="mt-[var(--s6u)] px-[var(--s2_5u)] text-[length:var(--t-body)] text-[var(--fg3)]"
-                data-testid="settings-search-empty"
-              >
-                {t("settings.searchEmpty")}
-              </p>
-            )}
-          </div>
-        </div>
-      </aside>
-
-      <div className="set-workspace">
-        <header className="set-head" data-testid="settings-head" data-mobile-topbar="true">
-          <Button
-            ref={backRef}
-            type="button"
-            size="default"
-            variant="ghost"
-            onClick={() => setIndexFor(section)}
-            data-testid="settings-mobile-back-btn"
-            className="hidden min-h-11 gap-1.5 px-2 compact-navigation:inline-flex"
-          >
-            <ArrowLeft className="size-5" />
-            <span>{t("settings.title")}</span>
-          </Button>
-          {active && !compactNav ? (
-            <h1
-              className="min-w-0 flex-1 truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)]"
-              data-testid="settings-section-heading"
+                  <ArrowLeft className="size-5" aria-hidden="true" />
+                </Button>
+              )}
+              <h2 className="set-index-title">{t("settings.title")}</h2>
+            </div>
+            <div
+              ref={innerRef}
+              className="set-index scroll-thin"
+              data-testid="settings-section-picker"
             >
-              {t(active.headingKey ?? active.labelKey)}
-            </h1>
-          ) : null}
-        </header>
-        <div className="set-body scroll-thin" key={active?.id}>
-          <div className={cn("set-detail", active?.id === "connections" && "max-w-5xl")}>
-            {active && compactNav ? (
-              <h1 className="set-heading" data-testid="settings-section-heading">
+              <label className="set-search">
+                <Search className="size-[var(--sz-icon-md)] shrink-0" aria-hidden="true" />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  aria-label={t("settings.searchPlaceholder")}
+                  placeholder={t("settings.searchPlaceholder")}
+                  data-testid="settings-search-input"
+                />
+              </label>
+              {filteredGroups.length > 0 ? (
+                filteredGroups.map((group) => (
+                  <section
+                    key={group.id}
+                    className="set-group"
+                    data-settings-group={group.id}
+                    aria-labelledby={`settings-group-${group.id}`}
+                  >
+                    <div id={`settings-group-${group.id}`} className="set-group-title">
+                      {t(group.labelKey)}
+                    </div>
+                    {group.sections.map((s) => {
+                      const current = s.id === active?.id;
+                      const linkProps = {
+                        ref: current ? selectedRef : undefined,
+                        to: "/settings/$section",
+                        params: { section: s.id },
+                        state: true,
+                        replace: true,
+                        "aria-current": current ? "page" : undefined,
+                        onClick: (event: MouseEvent<HTMLAnchorElement>) => {
+                          if (
+                            !indexOpen ||
+                            event.button !== 0 ||
+                            event.ctrlKey ||
+                            event.altKey ||
+                            event.shiftKey ||
+                            event.metaKey
+                          )
+                            return;
+                          returnFocus.current = true;
+                          setIndexFor(null);
+                        },
+                        "data-section": s.id,
+                        className:
+                          "set-row nara-focus-inset ds-press hover:bg-[var(--hov)] hover:text-[var(--fg)] pointer-coarse:min-h-[var(--sz-control-lg)]",
+                      } as const;
+                      const content = (
+                        <>
+                          <s.icon
+                            className={cn(
+                              "size-[var(--sz-icon-md)] shrink-0",
+                              current ? "text-[var(--tile-fg)]" : "text-[var(--fg3)]",
+                            )}
+                          />
+                          <span className="min-w-0 flex-1">
+                            {t(s.labelKey)}
+                            <small className="hidden text-[length:var(--t-ui)] font-normal text-[var(--fg3)] compact-navigation:block">
+                              {t(s.descKey)}
+                            </small>
+                          </span>
+                          <ChevronRight className="hidden size-[var(--sz-icon-md)] shrink-0 compact-navigation:block" />
+                        </>
+                      );
+                      return s.id === "usage" ? (
+                        <Link key={s.id} {...linkProps} data-testid="settings-nav-usage">
+                          {content}
+                        </Link>
+                      ) : s.id === "connections" ? (
+                        <Link key={s.id} {...linkProps} data-testid="settings-nav-connections">
+                          {content}
+                        </Link>
+                      ) : (
+                        <Link key={s.id} {...linkProps}>
+                          {content}
+                        </Link>
+                      );
+                    })}
+                    {group.links.map((link) => (
+                      <SettingsCrossNavLink key={link.to} link={link} label={t(link.labelKey)} />
+                    ))}
+                  </section>
+                ))
+              ) : (
+                <p
+                  className="mt-[var(--s6u)] px-[var(--s2_5u)] text-[length:var(--t-body)] text-[var(--fg3)]"
+                  data-testid="settings-search-empty"
+                >
+                  {t("settings.searchEmpty")}
+                </p>
+              )}
+            </div>
+          </div>
+        </nav>
+
+        <div className="set-workspace">
+          <header
+            className="set-head"
+            data-testid="settings-head"
+            data-mobile-topbar={compactNav ? "true" : undefined}
+          >
+            {compactNav && (
+              <Button
+                ref={backRef}
+                type="button"
+                size="icon"
+                variant="ghost"
+                aria-label={t("settings.title")}
+                title={t("settings.title")}
+                onClick={() => setIndexFor(section)}
+                data-testid="settings-mobile-back-btn"
+                className="size-11 shrink-0"
+              >
+                <ArrowLeft className="size-5" aria-hidden="true" />
+              </Button>
+            )}
+            {active ? (
+              <h1
+                className="min-w-0 flex-1 truncate text-[length:var(--t-title)] font-semibold text-[var(--fg)]"
+                data-testid="settings-section-heading"
+              >
                 {t(active.headingKey ?? active.labelKey)}
               </h1>
             ) : null}
-            {active?.render(
-              section || "general",
-              providerTab,
-              isConnectionsTab(connectionsTab) ? connectionsTab : undefined,
-              handleConnectionsTabChange,
-              botOptions,
-              handleOpenExternalBotRoom,
+            {!compactNav && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                onClick={handleBack}
+                aria-label={t("settings.close")}
+                title={t("settings.close")}
+                data-testid="settings-exit-btn"
+                className="size-9 shrink-0 rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)] pointer-coarse:size-11"
+              >
+                <X className="size-5" aria-hidden="true" />
+              </Button>
             )}
+          </header>
+          <HostDisconnectBanner />
+          <div className="set-body scroll-thin" key={active?.id}>
+            <div className={cn("set-detail", active?.id === "connections" && "max-w-5xl")}>
+              {active?.render(
+                section || "general",
+                providerTab,
+                isConnectionsTab(connectionsTab) ? connectionsTab : undefined,
+                handleConnectionsTabChange,
+                botOptions,
+                handleOpenExternalBotRoom,
+              )}
+            </div>
           </div>
         </div>
       </div>
-    </div>
+    </>
   );
 }

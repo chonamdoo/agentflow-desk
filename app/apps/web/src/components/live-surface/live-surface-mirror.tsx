@@ -267,14 +267,6 @@ export function LiveSurfaceMirrorPanel({
   const switchBtnRef = useRef<HTMLButtonElement | null>(null);
   const currentSurfaceIdRef = useRef(activeSurface.surfaceId);
   currentSurfaceIdRef.current = activeSurface.surfaceId;
-  const bindCloseButton = useCallback(
-    (node: HTMLButtonElement | null) => {
-      if (node && mode === "fullscreen") {
-        node.focus();
-      }
-    },
-    [mode],
-  );
 
   const effectiveKind = snapshot.kind !== "unknown" ? snapshot.kind : activeSurface.kind;
   const effectiveState = snapshot.surfaceId ? snapshot.state : activeSurface.state;
@@ -493,6 +485,9 @@ export function LiveSurfaceMirrorPanel({
     if (!node || typeof window === "undefined") return;
     const previousFocus =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!node.contains(previousFocus)) {
+      node.querySelector<HTMLElement>('[data-testid="live-surface-close"]')?.focus();
+    }
     const onWindowKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         escapeHandlerRef.current(event);
@@ -562,7 +557,6 @@ export function LiveSurfaceMirrorPanel({
           )}
         >
           <Button
-            ref={bindCloseButton}
             type="button"
             variant="ghost"
             size="icon"

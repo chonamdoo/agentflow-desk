@@ -27,6 +27,7 @@ pub mod personal_oauth;
 pub mod personal_safety;
 pub mod personal_web_sessions;
 pub mod personal_workflow;
+pub mod remote_trust;
 pub mod telegram_receive;
 
 pub use channel_pairings::{

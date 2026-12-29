@@ -2805,6 +2805,7 @@ mod tests {
             provider: "codex".to_string(),
             label: "Team".to_string(),
             auth_mode: "subscription_cli".to_string(),
+            profile_isolation: "isolated_dir".to_string(),
             active: true,
         }];
         active_cache.trigger_host_quota_probe_if_needed(
@@ -2826,6 +2827,7 @@ mod tests {
             provider: "codex".to_string(),
             label: "Codex API".to_string(),
             auth_mode: "api_key".to_string(),
+            profile_isolation: "host_default".to_string(),
             active: true,
         }];
         active_cache.trigger_host_quota_probe_if_needed(

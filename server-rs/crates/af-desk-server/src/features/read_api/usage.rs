@@ -30,47 +30,62 @@ pub async fn handle(
             Err(err) => return Some(db_error_response(err, ctx)),
         };
         let (from, to) = default_range(&q, tz_offset);
-        let project_id = q
-            .get("projectId")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let provider = q
-            .get("provider")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let model = q
-            .get("model")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let role = q
-            .get("role")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let source = q
-            .get("source")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let opt_param = |key: &str| {
+            q.get(key)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+        let host_filter = opt_param("hostId");
+        let project_id = opt_param("projectId");
+        let provider = opt_param("provider");
+        let account_id = opt_param("accountId");
+        let model = opt_param("model");
+        let role = opt_param("role");
+        let source = opt_param("source");
+        let server_host_id = ctx.host_state.host_id().map(ToString::to_string);
+        let host_mismatch = host_filter
+            .as_deref()
+            .is_some_and(|want| server_host_id.as_deref() != Some(want));
+        let query_host_id = host_filter.clone();
+        let response_host_id = server_host_id.clone();
         let res = run_db(ctx.db, move |db| {
             let projects = ScopedUsageProjects::resolve(db, &scope, project_id.as_deref())?;
-            let mut report = db.usage_report_with_filters(
-                &from,
-                &to,
-                tz_offset,
-                af_desk_db::read::UsageReportFilters {
-                    project_id: projects.requested.as_deref(),
-                    allowed_project_ids: projects.allowed.as_deref(),
-                    provider: provider.as_deref(),
-                    model: model.as_deref(),
-                    role: role.as_deref(),
-                    source: source.as_deref(),
-                },
-            )?;
+            let mut report = if host_mismatch {
+                empty_usage_report_for_host(
+                    db.data_dir(),
+                    &from,
+                    &to,
+                    tz_offset,
+                    af_desk_db::read::UsageReportFilters {
+                        project_id: projects.requested.as_deref(),
+                        allowed_project_ids: projects.allowed.as_deref(),
+                        provider: provider.as_deref(),
+                        account_id: account_id.as_deref(),
+                        model: model.as_deref(),
+                        role: role.as_deref(),
+                        source: source.as_deref(),
+                    },
+                )?
+            } else {
+                db.usage_report_with_filters(
+                    &from,
+                    &to,
+                    tz_offset,
+                    af_desk_db::read::UsageReportFilters {
+                        project_id: projects.requested.as_deref(),
+                        allowed_project_ids: projects.allowed.as_deref(),
+                        provider: provider.as_deref(),
+                        account_id: account_id.as_deref(),
+                        model: model.as_deref(),
+                        role: role.as_deref(),
+                        source: source.as_deref(),
+                    },
+                )?
+            };
             projects.publish_report(&mut report);
+            apply_host_id_to_report(&mut report, response_host_id.as_deref());
+            report.query.host_id = query_host_id;
             if report.query.project_id.is_some() {
                 report.query.project_id = project_id;
             }
@@ -106,8 +121,10 @@ pub async fn handle(
             group_by,
             from,
             to,
+            host_id: opt_param("hostId"),
             project_id: opt_param("projectId"),
             provider: opt_param("provider"),
+            account_id: opt_param("accountId"),
             model: opt_param("model"),
             role: opt_param("role"),
             source: opt_param("source"),
@@ -270,6 +287,7 @@ pub async fn handle(
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
             let data_dir_db = ctx.data_dir.to_owned();
+            let owned_host_id = ctx.host_state.host_id().map(ToString::to_string);
             let res = run_db(ctx.db, move |db| {
                 let aliases = Registry::aliases(db)?;
                 let storage_project_id = req_project_id.map(|mut id| {
@@ -286,11 +304,21 @@ pub async fn handle(
                         message: "Project access denied for headroom query".to_string(),
                     });
                 }
-                let (limits, _) = db.usage_limits_with_accounts()?;
+                let (limits, accounts) = db.usage_limits_with_accounts()?;
                 let (window_meta, _) =
                     crate::quota_summary::load_active_window_meta_and_generations(db)?;
-                let enriched_windows =
-                    crate::quota_summary::enrich_windows(limits.windows, &window_meta);
+                let window_account_meta = super::usage_summary::classify_window_account_meta(
+                    &accounts,
+                    &limits.windows,
+                    &data_dir_db,
+                    owned_host_id.as_deref(),
+                );
+                let enriched_windows = crate::quota_summary::enrich_windows_with_origin(
+                    limits.windows,
+                    &window_meta,
+                    owned_host_id.as_deref(),
+                    &window_account_meta,
+                );
                 let now = Utc::now();
                 let headroom = crate::provider_headroom::evaluate_new_task_headroom_from_db(
                     db,
@@ -299,12 +327,18 @@ pub async fn handle(
                     &std::collections::BTreeMap::new(),
                     now,
                 )?;
-                Ok(json!({
+                let mut payload = json!({
                     "windows": enriched_windows,
                     "warnPercent": limits.warn_percent,
                     "billing": limits.billing,
                     "headroom": headroom,
-                }))
+                });
+                if let Some(hid) = owned_host_id
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("hostId".to_string(), Value::String(hid));
+                }
+                Ok(payload)
             })
             .await;
             return Some(match res {
@@ -373,13 +407,16 @@ pub async fn handle(
                     );
                 }
                 let payload = super::usage_summary::response_with_cache(
-                    limits,
-                    accounts,
-                    &data_dir,
-                    &host_providers,
-                    ctx.usage_cache.map(std::sync::Arc::as_ref),
-                    &window_meta,
-                    &account_generations,
+                    super::usage_summary::SummaryRequest {
+                        host_id: ctx.host_state.host_id(),
+                        limits,
+                        accounts,
+                        dir: &data_dir,
+                        host_providers: &host_providers,
+                        usage_cache: ctx.usage_cache.map(std::sync::Arc::as_ref),
+                        window_meta: Some(&window_meta),
+                        account_generations: &account_generations,
+                    },
                 );
                 json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
             }
@@ -452,12 +489,98 @@ pub(crate) struct UsageBreakdownParams {
     pub group_by: String,
     pub from: String,
     pub to: String,
+    pub host_id: Option<String>,
     pub project_id: Option<String>,
     pub provider: Option<String>,
+    pub account_id: Option<String>,
     pub model: Option<String>,
     pub role: Option<String>,
     pub source: Option<String>,
     pub tz_offset: i32,
+}
+
+fn empty_usage_report_for_host(
+    data_dir: Option<&std::path::Path>,
+    from: &str,
+    to: &str,
+    tz_offset_minutes: i32,
+    filters: af_desk_db::read::UsageReportFilters<'_>,
+) -> Result<UsageReportResponse, DbError> {
+    let range = af_desk_db::read::resolve_usage_date_range(from, to, tz_offset_minutes)?;
+    let (from_date, to_date) = af_desk_db::read::resolve_report_calendar_bounds(from, to, &range);
+    let days = af_desk_db::read::enumerate_report_days(from_date, to_date);
+    let timezone = af_desk_db::read::resolve_usage_timezone(data_dir, tz_offset_minutes);
+    let empty = af_desk_db::read::empty_totals();
+    Ok(UsageReportResponse {
+        from: from.to_string(),
+        to: to.to_string(),
+        host_id: None,
+        query: af_desk_db::models::UsageQueryEcho {
+            from: from_date.format("%Y-%m-%d").to_string(),
+            to: to_date.format("%Y-%m-%d").to_string(),
+            host_id: None,
+            project_id: filters.project_id.map(ToString::to_string),
+            provider: filters
+                .provider
+                .map(af_desk_db::read::normalize_usage_provider_id),
+            account_id: filters.account_id.map(ToString::to_string),
+            model: filters.model.map(ToString::to_string),
+            role: af_desk_db::read::parse_usage_role_filter(filters.role).map(ToString::to_string),
+            source: af_desk_db::read::parse_usage_source_filter(filters.source)
+                .map(ToString::to_string),
+        },
+        timezone,
+        days,
+        totals: empty.clone(),
+        previous_totals: empty,
+        series: ["provider", "model", "project", "role", "source"]
+            .into_iter()
+            .map(|dim| (dim.to_string(), Vec::new()))
+            .collect(),
+        account_series: Vec::new(),
+        top_sessions: Vec::new(),
+        automations: af_desk_db::models::UsageAutomationsSummary {
+            manual_cost_usd: 0.0,
+            manual_resolved_cost_usd: None,
+            manual_unpriced_turns: 0,
+            automation_cost_usd: 0.0,
+            automation_resolved_cost_usd: None,
+            automation_unpriced_turns: 0,
+            factory_cost_usd: 0.0,
+            factory_resolved_cost_usd: None,
+            factory_unpriced_turns: 0,
+            by_automation: Vec::new(),
+        },
+        averages: af_desk_db::models::UsageAveragesSummary {
+            per_session_usd: None,
+            per_merged_pr_usd: None,
+            merged_prs: 0,
+            unpriced_turns: 0,
+            cost_status: "no_data".to_string(),
+        },
+        billing: std::collections::BTreeMap::new(),
+        by_day: Vec::new(),
+        by_provider: Vec::new(),
+        by_account: Vec::new(),
+        daily_by_account: Vec::new(),
+        by_model: Vec::new(),
+        by_project: Vec::new(),
+        by_initiator_kind: Vec::new(),
+    })
+}
+
+fn apply_host_id_to_report(report: &mut UsageReportResponse, host_id: Option<&str>) {
+    let owned = host_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    report.host_id = owned.clone();
+    for bucket in &mut report.by_account {
+        bucket.host_id = owned.clone();
+    }
+    for row in &mut report.daily_by_account {
+        row.host_id = owned.clone();
+    }
 }
 
 struct ScopedUsageProjects {
@@ -523,26 +646,43 @@ pub(crate) async fn handle_usage_breakdown(
         group_by,
         from,
         to,
+        host_id: host_filter,
         project_id,
         provider,
+        account_id,
         model,
         role,
         source,
         tz_offset,
     } = params;
+    let server_host_id = ctx.host_state.host_id().map(ToString::to_string);
+    let host_mismatch = host_filter
+        .as_deref()
+        .is_some_and(|want| server_host_id.as_deref() != Some(want));
+    let response_host_id = server_host_id.clone();
     let res = run_db(ctx.db, move |db| {
         let projects = ScopedUsageProjects::resolve(db, &scope, project_id.as_deref())?;
         let filters = af_desk_db::read::UsageReportFilters {
             project_id: projects.requested.as_deref(),
             allowed_project_ids: projects.allowed.as_deref(),
             provider: provider.as_deref(),
+            account_id: account_id.as_deref(),
             model: model.as_deref(),
             role: role.as_deref(),
             source: source.as_deref(),
         };
-        let mut report = db.usage_report_with_filters(&from, &to, tz_offset, filters.clone())?;
-        let af = db.usage_af_run_breakdown_with_filters(&from, &to, tz_offset, filters)?;
+        let (mut report, af) = if host_mismatch {
+            (
+                empty_usage_report_for_host(db.data_dir(), &from, &to, tz_offset, filters)?,
+                af_desk_db::models::AfRunUsageBreakdown::default(),
+            )
+        } else {
+            let report = db.usage_report_with_filters(&from, &to, tz_offset, filters.clone())?;
+            let af = db.usage_af_run_breakdown_with_filters(&from, &to, tz_offset, filters)?;
+            (report, af)
+        };
         projects.publish_report(&mut report);
+        apply_host_id_to_report(&mut report, response_host_id.as_deref());
         Ok((report, af))
     })
     .await;
@@ -553,6 +693,14 @@ pub(crate) async fn handle_usage_breakdown(
                     .by_provider
                     .iter()
                     .map(breakdown_bucket_json)
+                    .collect(),
+                "account" | "by_account" => {
+                    report.by_account.iter().map(account_bucket_json).collect()
+                }
+                "account_day" | "by_account_day" => report
+                    .daily_by_account
+                    .iter()
+                    .map(daily_account_bucket_json)
                     .collect(),
                 "model" | "by_model" => report.by_model.iter().map(breakdown_bucket_json).collect(),
                 "project" | "by_project" => report
@@ -574,6 +722,7 @@ pub(crate) async fn handle_usage_breakdown(
                 StatusCode::OK,
                 &json!({
                     "groupBy": group_by,
+                    "hostId": report.host_id,
                     "from": report.from,
                     "to": report.to,
                     "totals": breakdown_totals_json(&report.totals),
@@ -588,6 +737,31 @@ pub(crate) async fn handle_usage_breakdown(
         }
         Err(err) => db_error_response(err, ctx),
     }
+}
+
+fn account_bucket_json(bucket: &af_desk_db::models::UsageAccountBucket) -> Value {
+    json!({
+        "key": bucket.key,
+        "label": bucket.label,
+        "hostId": bucket.host_id,
+        "provider": bucket.provider,
+        "accountId": bucket.account_id,
+        "accountSource": bucket.account_source,
+        "totals": breakdown_totals_json(&bucket.totals),
+    })
+}
+
+fn daily_account_bucket_json(row: &af_desk_db::models::UsageDailyAccountRow) -> Value {
+    json!({
+        "key": format!("{}:{}:{}", row.date, row.provider, row.account_id),
+        "label": row.label,
+        "date": row.date,
+        "hostId": row.host_id,
+        "provider": row.provider,
+        "accountId": row.account_id,
+        "accountSource": row.account_source,
+        "totals": breakdown_totals_json(&row.totals),
+    })
 }
 
 fn breakdown_totals_json(totals: &TokenCountsSummary) -> Value {
@@ -787,4 +961,150 @@ fn sanitize_filename_part(s: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::HostMode;
+    use crate::routes_wave0::HostRuntimeState;
+    use http_body_util::BodyExt;
+
+    async fn read_json(resp: Response<Full<Bytes>>) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        let val = serde_json::from_slice(&bytes).expect("json");
+        (status, val)
+    }
+
+    #[tokio::test]
+    async fn usage_http_routes_preserve_host_id_account_breakdown_and_host_mismatch() {
+        let dir = std::env::temp_dir().join(format!("af-usage-http-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = std::sync::Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        db.record_turn_usage(af_desk_db::write_usage::RecordTurnUsageInput {
+            session_id: "s-1".to_string(),
+            turn_id: "t-1".to_string(),
+            thread_id: "th-1".to_string(),
+            provider: "acme".to_string(),
+            account_id: Some("acc-acme-1".to_string()),
+            model: "acme-m1".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            input_tokens: 100,
+            output_tokens: 50,
+            ts: Some("2026-12-05T10:00:00Z".to_string()),
+            ..Default::default()
+        })
+        .expect("record turn");
+
+        let host_state = HostRuntimeState::new(HostMode::Normal).with_host_id("mac-node-a".into());
+        let setup = std::sync::Arc::new(crate::setup_status::SetupStatusCache::default());
+        let ctx_with_query = |raw_query: Option<&'static str>| Batch1Context {
+            grant: af_policy::ElevationGrant::Absent,
+            actor: "owner",
+            db: &db,
+            af_attach: None,
+            data_dir: &dir,
+            version: "test",
+            started_at: std::time::Instant::now(),
+            host_state: &host_state,
+            model_discovery: None,
+            usage_cache: None,
+            csp_host: None,
+            skip_csp: true,
+            host_mode: HostMode::Normal,
+            raw_query,
+            capability_probe: crate::capability::ProbeCtx::default(),
+            recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
+            subagent_control: None,
+            work_tasks: None,
+        };
+
+        let (st, report) = read_json(
+            handle(
+                "/usage/report",
+                &ctx_with_query(Some("from=2026-12-05&to=2026-12-05&accountId=acc-acme-1")),
+                &setup,
+            )
+            .await
+            .expect("report response"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(report["hostId"], "mac-node-a");
+        assert_eq!(report["query"]["accountId"], "acc-acme-1");
+        assert!(report["series"].get("account").is_none());
+        assert_eq!(report["accountSeries"][0]["accountId"], "acc-acme-1");
+        assert_eq!(report["byAccount"][0]["hostId"], "mac-node-a");
+        assert_eq!(report["byAccount"][0]["accountId"], "acc-acme-1");
+        assert_eq!(report["dailyByAccount"][0]["date"], "2026-12-05");
+        assert_eq!(report["dailyByAccount"][0]["hostId"], "mac-node-a");
+
+        let (st_mm, mismatch) = read_json(
+            handle(
+                "/usage/report",
+                &ctx_with_query(Some("from=2026-12-05&to=2026-12-05&hostId=other-host")),
+                &setup,
+            )
+            .await
+            .expect("mismatch response"),
+        )
+        .await;
+        assert_eq!(st_mm, StatusCode::OK);
+        assert_eq!(mismatch["hostId"], "mac-node-a");
+        assert_eq!(mismatch["query"]["hostId"], "other-host");
+        assert_eq!(mismatch["totals"]["turns"], 0);
+        assert_eq!(mismatch["totals"]["usageStatus"], "no_data");
+        for dim in ["provider", "model", "project", "role", "source"] {
+            assert_eq!(mismatch["series"][dim], json!([]));
+        }
+        assert!(mismatch["series"].get("account").is_none());
+        assert_eq!(mismatch["accountSeries"], json!([]));
+
+        let (st_bd, bd) = read_json(
+            handle(
+                "/usage/breakdown",
+                &ctx_with_query(Some("from=2026-12-05&to=2026-12-05&groupBy=account_day")),
+                &setup,
+            )
+            .await
+            .expect("breakdown response"),
+        )
+        .await;
+        assert_eq!(st_bd, StatusCode::OK);
+        assert_eq!(bd["hostId"], "mac-node-a");
+        assert_eq!(bd["buckets"][0]["date"], "2026-12-05");
+        assert_eq!(bd["buckets"][0]["provider"], "acme");
+        assert_eq!(bd["buckets"][0]["accountId"], "acc-acme-1");
+        assert_eq!(bd["buckets"][0]["hostId"], "mac-node-a");
+
+        let (st_lim, lim) = read_json(
+            handle("/usage/limits", &ctx_with_query(None), &setup)
+                .await
+                .expect("limits response"),
+        )
+        .await;
+        assert_eq!(st_lim, StatusCode::OK);
+        assert_eq!(lim["hostId"], "mac-node-a");
+
+        let no_host_state = HostRuntimeState::new(HostMode::Normal);
+        let no_host_ctx = Batch1Context {
+            host_state: &no_host_state,
+            ..ctx_with_query(Some("headroom=new_task"))
+        };
+        let (st_hr, hr) = read_json(
+            handle("/usage/limits", &no_host_ctx, &setup)
+                .await
+                .expect("headroom response"),
+        )
+        .await;
+        assert_eq!(st_hr, StatusCode::OK);
+        assert!(hr.get("hostId").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

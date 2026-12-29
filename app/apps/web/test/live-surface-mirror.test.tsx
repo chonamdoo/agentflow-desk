@@ -22,7 +22,11 @@ import * as liveSurfaceApi from "@/lib/live-surface-api";
 import { buildLiveSurfaceWsUrl, LiveSurfaceApiError } from "@/lib/live-surface-api";
 import { LiveSurfaceConnection, type LiveSurfaceSocketLike } from "@/lib/live-surface-ws";
 import { snapshotKey } from "@/lib/queries";
-import { resolveLiveMirrorPanelLayout, useLiveSurfaceStore } from "@/stores/live-surface";
+import {
+  resolveLiveMirrorPanelLayout,
+  resolveWorkspacePaneLayout,
+  useLiveSurfaceStore,
+} from "@/stores/live-surface";
 
 function makeSurface(overrides: Partial<LiveSurfaceSummary> = {}): LiveSurfaceSummary {
   return {
@@ -1657,5 +1661,103 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
         requestedWidth: 420,
       }),
     ).toEqual({ mode: "docked", width: 420, minWidth: 320, maxWidth: 504 });
+  });
+
+  it("collapses left sidebar first at 1440px/1100px to keep chat-mirror-thread inline and restores fullscreen opener focus", () => {
+    const wide = resolveWorkspacePaneLayout({
+      viewportWidth: 1440,
+      isPhone: false,
+      inlineSidebar: true,
+      railNav: false,
+      sidebarCollapsed: false,
+      sidebarForceExpanded: false,
+      savedSidebarWidth: 248,
+      sheetPanels: false,
+      hasRightPanel: true,
+      rightOpen: true,
+      requestedRightWidth: 450,
+      liveMirrorActive: true,
+      requestedMirrorWidth: 420,
+    });
+    expect(wide.autoCollapseSidebarForMirror).toBe(true);
+    expect(wide.collapsed).toBe(true);
+    expect(wide.rightPanelLayout).toEqual({ mode: "inline", width: 450, maxWidth: 704 });
+    expect(wide.liveMirrorLayout).toEqual({
+      mode: "docked",
+      width: 420,
+      minWidth: 320,
+      maxWidth: 574,
+    });
+
+    const narrow1100 = resolveWorkspacePaneLayout({
+      viewportWidth: 1100,
+      isPhone: false,
+      inlineSidebar: true,
+      railNav: false,
+      sidebarCollapsed: false,
+      sidebarForceExpanded: false,
+      savedSidebarWidth: 248,
+      sheetPanels: true,
+      hasRightPanel: true,
+      rightOpen: true,
+      requestedRightWidth: null,
+      liveMirrorActive: true,
+      requestedMirrorWidth: null,
+    });
+    expect(narrow1100.autoCollapseSidebarForMirror).toBe(true);
+    expect(narrow1100.rightPanelLayout.mode).toBe("inline");
+    expect(narrow1100.liveMirrorLayout.mode).toBe("docked");
+
+    const opener = document.createElement("button");
+    opener.textContent = "기기 열기";
+    document.body.appendChild(opener);
+    opener.focus();
+    expect(document.activeElement).toBe(opener);
+
+    const surface = makeSurface({ surfaceId: "surf-focus", kind: "android", displayName: "Pixel" });
+    const { unmount } = render(
+      <LiveSurfaceMirrorPanel
+        mode="fullscreen"
+        surfaces={[surface]}
+        activeSurface={surface}
+        snapshot={{
+          surfaceId: surface.surfaceId,
+          kind: "android",
+          state: "live",
+          generation: 1,
+          controlEpoch: 1,
+          controlOwner: "agent",
+          controlOwnerLabel: "Agent",
+          canControl: true,
+          holdsLocalControlLease: false,
+          actions: surface.actions,
+          geometry: surface.geometry ?? null,
+          frameUrl: null,
+          frameHeader: null,
+          lastFrameAt: null,
+          reasonCode: null,
+          message: null,
+          lastErrorCode: null,
+          lastErrorMessage: null,
+          lastTextAck: null,
+          connected: true,
+        }}
+        readOnly={false}
+        onClose={() => {}}
+        onSelectSurface={() => {}}
+        onClaimControl={() => {}}
+        onReleaseControl={() => {}}
+        onTap={() => {}}
+        onSwipe={() => {}}
+        onScroll={() => {}}
+        onKey={() => {}}
+        onSendText={() => null}
+        onReconnect={() => {}}
+      />,
+    );
+    expect(document.activeElement).toBe(screen.getByTestId("live-surface-close"));
+    unmount();
+    expect(document.activeElement).toBe(opener);
+    opener.remove();
   });
 });

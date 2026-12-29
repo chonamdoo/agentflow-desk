@@ -707,7 +707,7 @@ export function RightPanel({
       fill={fill}
       mobileFullScreen={mobileFullScreen}
       onToggleWide={onToggleWide}
-      onClose={() => togglePanel(false, sessionId)}
+      onClose={mobileFullScreen ? () => togglePanel(false, sessionId) : undefined}
       closeLabel={
         mobileFullScreen ? t("search.back") : locale === "ko" ? "패널 닫기" : "Close panel"
       }
