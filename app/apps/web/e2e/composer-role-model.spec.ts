@@ -379,6 +379,8 @@ test("custom model add, search, and hide controls connect to the model picker", 
     const customId = "claude-custom-e2e-4282";
     const customLabel = "Custom E2E Model";
 
+    await page.goto(server.launchUrl);
+    await openOrchestratorChat(page, server);
     await page.goto(`${server.url}/settings/providers`);
     const customGroup = page.getByTestId("custom-models-claude");
     await expect(customGroup).toBeVisible();
