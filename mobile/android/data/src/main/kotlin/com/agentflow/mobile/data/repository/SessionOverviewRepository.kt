@@ -184,7 +184,7 @@ class SessionOverviewRepositoryImpl internal constructor(
             SessionOverviewData(
                 sessionId = id,
                 flow = flowResult ?: base?.flow ?: SessionFlowSnapshot(),
-                artifacts = artifactsResult ?: base?.artifacts.orEmpty(),
+                artifacts = artifactsResult.orEmpty(),
                 github = githubResult ?: base?.github ?: SessionGithubLinks(),
                 diff = diffResult ?: base?.diff,
             )
@@ -382,7 +382,7 @@ class SessionOverviewRepositoryImpl internal constructor(
                     val code = parseApiError(response.errorBody()?.string())?.code
                     val message = when {
                         status == 413 || code == "preview_too_large" ->
-                            "파일이 커서 미리 볼 수 없어요. 결과 탭에서 원문을 받으세요."
+                            "파일이 커서 미리 볼 수 없어요. 데스크톱에서 원본 파일을 확인해 주세요."
                         code == "preview_changed" || code == "artifact_integrity_mismatch" ->
                             "HTML 결과가 바뀌었거나 무결성 확인에 실패해 표시하지 않았어요."
                         else -> "HTML 결과를 불러오지 못했어요."

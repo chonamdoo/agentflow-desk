@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -11,6 +12,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.width
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ArtifactHtmlPreview
 import com.agentflow.mobile.core.model.BotChatRole
@@ -26,6 +29,7 @@ import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.SessionArtifactSummary
+import com.agentflow.mobile.core.model.SessionDiffSummary
 import com.agentflow.mobile.core.model.SessionHtmlArtifacts
 import com.agentflow.mobile.core.model.SessionHtmlPreviewError
 import com.agentflow.mobile.core.model.SessionOverviewData
@@ -292,12 +296,13 @@ class SessionHtmlArtifactsTest {
                 override suspend fun previewHost(baseUrl: String) = HostPreview()
                 override suspend fun signOutActiveDevice(): Result<Unit> = Result.success(Unit)
             }
-            val workspace = java.lang.reflect.Proxy.newProxyInstance(
-                Workspace::class.java.classLoader,
-                arrayOf(Workspace::class.java),
-            ) { _, method, _ ->
-                if (method.name == "toString") "UnusedWorkspace" else throw UnsupportedOperationException(method.name)
-            } as Workspace
+            val workspaceApi = NetworkModule.provideWorkspaceApi(retrofit)
+            val workspace = com.agentflow.mobile.data.repository.WorkspaceRepository(
+                hostRepo,
+                registry,
+                workspaceApi,
+                expiry,
+            ) { error("unused") }
             val repo = SessionOverviewRepositoryImpl(
                 hostRepository = hostRepo,
                 api = api,
@@ -329,15 +334,44 @@ class SessionHtmlArtifactsTest {
             val err413 = tooLarge.exceptionOrNull() as SessionHtmlPreviewError
             assertEquals(413, err413.httpStatus)
             assertEquals("preview_too_large", err413.errorCode)
-            assertEquals("파일이 커서 미리 볼 수 없어요. 결과 탭에서 원문을 받으세요.", err413.message)
+            assertEquals("파일이 커서 미리 볼 수 없어요. 데스크톱에서 원본 파일을 확인해 주세요.", err413.message)
             assertFalse(err413.message.orEmpty().contains("secret"))
 
-            server.enqueue(
-                MockResponse()
-                    .setResponseCode(401)
-                    .addHeader("Content-Type", "application/json")
-                    .setBody("""{"error":{"code":"unauthorized","message":"expired"},"rawSource":"<script>secret</script>"}"""),
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    return when {
+                        path.startsWith("/api/artifacts?") -> MockResponse()
+                            .setResponseCode(500)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{"error":{"code":"internal","message":"boom"}}""")
+                        path.endsWith("/diff") -> MockResponse()
+                            .setResponseCode(200)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{"files":[{"path":"A.kt","additions":1,"deletions":0}]}""")
+                        path.endsWith("/flow") -> MockResponse()
+                            .setResponseCode(404)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{}""")
+                        path.endsWith("/github") -> MockResponse()
+                            .setResponseCode(200)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{}""")
+                        else -> MockResponse()
+                            .setResponseCode(401)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{"error":{"code":"unauthorized","message":"expired"},"rawSource":"<script>secret</script>"}""")
+                    }
+                }
+            }
+            val prevWithArtifact = SessionOverviewData(
+                sessionId = "s1",
+                artifacts = listOf(artifact()),
+                diff = SessionDiffSummary(additions = 1, deletions = 0, fileCount = 1),
             )
+            val partialFail = repo.loadOverview(host, "s1", previous = prevWithArtifact).getOrThrow()
+            assertTrue(partialFail.artifacts.isEmpty())
+
             val unauth = repo.loadArtifactHtmlPreview(host, artifact(), "s1", "m1")
             assertTrue(unauth.exceptionOrNull() is UnauthorizedSessionException)
             assertTrue(expiry.isExpired(host))
@@ -373,21 +407,25 @@ class SessionHtmlArtifactsTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         Dispatchers.setMain(dispatcher)
         try {
-            val overviewDeferred = CompletableDeferred<Result<SessionOverviewData>>()
-            val previewDeferred = CompletableDeferred<Result<ArtifactHtmlPreview>>()
-            var overviewCalls = 0
+            val previewFirst = CompletableDeferred<Result<ArtifactHtmlPreview>>()
+            val previewSecond = CompletableDeferred<Result<ArtifactHtmlPreview>>()
+            var previewCalls = 0
+            var currentArt = artifact()
+            var failOverview = false
             val repo = object : SessionOverviewRepository {
                 override suspend fun loadOverview(
                     host: HostProfile,
                     sessionId: String,
                     previous: SessionOverviewData?,
                 ): Result<SessionOverviewData> {
-                    overviewCalls += 1
-                    return when (overviewCalls) {
-                        1 -> Result.success(SessionOverviewData(sessionId = sessionId, artifacts = listOf(artifact())))
-                        2 -> overviewDeferred.await()
-                        else -> Result.success(SessionOverviewData(sessionId = sessionId, artifacts = listOf(artifact())))
-                    }
+                    if (failOverview) return Result.failure(java.io.IOException("boom"))
+                    return Result.success(
+                        SessionOverviewData(
+                            sessionId = sessionId,
+                            artifacts = listOf(currentArt),
+                            diff = SessionDiffSummary(additions = 5, deletions = 1, fileCount = 1),
+                        ),
+                    )
                 }
 
                 override suspend fun loadArtifactHtmlPreview(
@@ -395,10 +433,13 @@ class SessionHtmlArtifactsTest {
                     artifact: SessionArtifactSummary,
                     sessionId: String,
                     itemId: String,
-                ): Result<ArtifactHtmlPreview> = if (overviewCalls == 1) {
-                    Result.success(previewModel())
-                } else {
-                    previewDeferred.await()
+                ): Result<ArtifactHtmlPreview> {
+                    previewCalls += 1
+                    return when (previewCalls) {
+                        2 -> previewFirst.await()
+                        3 -> previewSecond.await()
+                        else -> Result.success(previewModel(title = artifact.name))
+                    }
                 }
             }
 
@@ -406,26 +447,64 @@ class SessionHtmlArtifactsTest {
             vm.bindSession(hostA, "s1")
             advanceUntilIdle()
             assertTrue(vm.state.value.htmlPreviewsByArtifactId[art1] is SessionHtmlPreviewState.Loaded)
+            assertEquals(1, previewCalls)
             val epochAfterLoad = vm.state.value.htmlPreviewEpoch
 
-            vm.onRealtimeEvent(DeskRealtimeEvent.ArtifactCreated(art2, "p1", "s1", 10L))
+            vm.onRealtimeEvent(DeskRealtimeEvent.PersonalAccessRevoked(10L))
+            assertFalse(vm.state.value.isRevoked)
+            assertTrue(vm.state.value.htmlPreviewsByArtifactId[art1] is SessionHtmlPreviewState.Loaded)
+            assertEquals(epochAfterLoad, vm.state.value.htmlPreviewEpoch)
+
+            vm.refresh()
             advanceUntilIdle()
-            assertEquals(2, overviewCalls)
+            assertEquals(1, previewCalls)
+            assertEquals(epochAfterLoad, vm.state.value.htmlPreviewEpoch)
+            assertTrue(vm.state.value.htmlPreviewsByArtifactId[art1] is SessionHtmlPreviewState.Loaded)
+
+            vm.openArtifactsSheet()
+            vm.onRealtimeEvent(DeskRealtimeEvent.Disconnected("lost", 11L))
+            assertTrue(vm.state.value.isOffline)
+            assertTrue(vm.state.value.htmlPreviewsByArtifactId.isEmpty())
+            assertEquals(5, vm.state.value.data.diff?.additions)
+            assertTrue(vm.state.value.artifactsSheetOpen)
+
+            vm.onRealtimeEvent(DeskRealtimeEvent.Reconnected("back", 12L))
+            advanceUntilIdle()
+            assertFalse(vm.state.value.isOffline)
+            assertTrue(vm.state.value.htmlPreviewsByArtifactId[art1] is SessionHtmlPreviewState.Loading)
+
+            currentArt = artifact(sha256 = "b".repeat(64), name = "updated.html")
+            vm.onRealtimeEvent(DeskRealtimeEvent.ArtifactCreated(art1, "p1", "s1", 13L))
+            advanceUntilIdle()
+            previewSecond.complete(Result.success(previewModel(title = "updated.html")))
+            advanceUntilIdle()
+            previewFirst.complete(Result.success(previewModel(title = "stale.html")))
+            advanceUntilIdle()
+            assertEquals(
+                "updated.html",
+                (vm.state.value.htmlPreviewsByArtifactId[art1] as SessionHtmlPreviewState.Loaded).preview.title,
+            )
+
+            failOverview = true
+            vm.refresh()
+            advanceUntilIdle()
+            assertTrue(vm.state.value.htmlPreviewsByArtifactId[art1] is SessionHtmlPreviewState.Error)
+
+            failOverview = false
+            vm.onSessionHidden()
+            assertTrue(vm.state.value.htmlPreviewsByArtifactId.isEmpty())
+            vm.onSessionVisible()
+            advanceUntilIdle()
+            assertTrue(vm.state.value.htmlPreviewsByArtifactId[art1] is SessionHtmlPreviewState.Loaded)
 
             vm.bindSession(hostA.copy(environmentId = "env-b"), "s1")
             advanceUntilIdle()
             assertTrue(vm.state.value.htmlPreviewEpoch > epochAfterLoad)
 
-            vm.bindSession(hostA.copy(environmentId = "env-b"), "s1", offline = true)
-            overviewDeferred.complete(Result.success(SessionOverviewData(sessionId = "s1", artifacts = listOf(artifact()))))
-            previewDeferred.complete(Result.success(previewModel()))
-            advanceUntilIdle()
-            assertTrue(vm.state.value.htmlPreviewsByArtifactId.isEmpty())
-            assertTrue(vm.state.value.isOffline)
-
-            vm.onRealtimeEvent(DeskRealtimeEvent.PersonalAccessRevoked(20L))
+            vm.bindSession(hostA.copy(environmentId = "env-b"), "s1", revoked = true)
             assertTrue(vm.state.value.isRevoked)
             assertTrue(vm.state.value.htmlPreviewsByArtifactId.isEmpty())
+            assertTrue(vm.state.value.data.artifacts.isEmpty())
         } finally {
             Dispatchers.resetMain()
         }
@@ -594,7 +673,7 @@ class SessionHtmlArtifactsTest {
     }
 
     @Test
-    @Config(sdk = [34], qualifiers = "w840dp-h520dp-xhdpi")
+    @Config(sdk = [34], qualifiers = "w1100dp-h600dp-xhdpi")
     fun htmlCardRendersAndClosesCleanlyInFoldableLandscapeWidth() {
         val state = ProjectSessionUiState(
             sessionId = "s1",
@@ -609,7 +688,7 @@ class SessionHtmlArtifactsTest {
                     messageId = "m1",
                     role = BotChatRole.ASSISTANT,
                     content = "결과 확인",
-                    threadId = "t1",
+                    threadId = null,
                 ),
             ),
         )
@@ -634,7 +713,10 @@ class SessionHtmlArtifactsTest {
             }
         }
         composeRule.onNodeWithTag("html-result-expand-btn").performScrollTo().performClick()
-        composeRule.onNodeWithTag("html-result-expanded-dialog").assertExists()
+        val dialogBounds = composeRule.onNodeWithTag("html-result-expanded-dialog").getUnclippedBoundsInRoot()
+        val expandedCardBounds = composeRule.onNodeWithTag("html-result-card-expanded").getUnclippedBoundsInRoot()
+        assertTrue(expandedCardBounds.width <= 960.dp)
+        assertTrue(expandedCardBounds.left > dialogBounds.left)
         composeRule.onNodeWithTag("html-result-expanded-close").performClick()
         composeRule.onAllNodesWithTag("html-result-expanded-dialog").assertCountEquals(0)
         composeRule.onNodeWithTag("html-result-card").assertExists()

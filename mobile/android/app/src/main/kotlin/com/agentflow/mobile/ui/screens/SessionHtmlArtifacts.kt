@@ -89,7 +89,7 @@ internal fun SessionHtmlArtifactCards(
                                 .testTag("session-html-artifact-error"),
                         )
                     }
-                    SessionHtmlPreviewState.Loading, null -> {
+                    SessionHtmlPreviewState.Loading -> {
                         Text(
                             text = "HTML 결과를 확인하고 있어요…",
                             style = MaterialTheme.typography.bodySmall,
@@ -98,6 +98,16 @@ internal fun SessionHtmlArtifactCards(
                                 .fillMaxWidth()
                                 .semantics { liveRegion = LiveRegionMode.Polite }
                                 .testTag("session-html-artifact-loading"),
+                        )
+                    }
+                    null -> {
+                        NoticeBox(
+                            title = "HTML 결과",
+                            body = "HTML 결과를 불러오지 못했어요.",
+                            tone = NoticeTone.WARN,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("session-html-artifact-error"),
                         )
                     }
                 }

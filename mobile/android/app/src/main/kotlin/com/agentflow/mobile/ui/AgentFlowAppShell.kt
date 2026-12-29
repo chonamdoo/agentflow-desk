@@ -405,7 +405,7 @@ fun AgentFlowAppShell(
             homeViewModel.activePinOverridesForHost = { emptyMap() }
         }
     }
-    LaunchedEffect(settingsViewModel, schedulesViewModel, botParityViewModel) {
+    LaunchedEffect(settingsViewModel, schedulesViewModel, botParityViewModel, sessionOverviewViewModel) {
         settingsViewModel.realtimeEvents.collect { event ->
             schedulesViewModel.onRealtimeEvent(event)
             botParityViewModel.onRealtimeEvent(event)
@@ -1755,10 +1755,12 @@ fun AgentFlowAppShell(
                                 Lifecycle.Event.ON_START -> {
                                     projectSessionViewModel.setVisible(key.sessionId, true, key.focusItemId)
                                     liveSurfaceViewModel.onAppForegrounded()
+                                    sessionOverviewViewModel.onSessionVisible()
                                 }
                                 Lifecycle.Event.ON_STOP -> {
                                     projectSessionViewModel.setVisible(key.sessionId, false)
                                     liveSurfaceViewModel.onAppBackgrounded()
+                                    sessionOverviewViewModel.onSessionHidden()
                                 }
                                 else -> Unit
                             }
@@ -1775,6 +1777,18 @@ fun AgentFlowAppShell(
                     val sessionOffline = homeState.isHostOffline ||
                         projectSessionState.isConnectionLost ||
                         (!homeState.authExpired && HomeBriefingHelpers.isConnectivityError(projectSessionState.errorMessage))
+                    val sessionInaccessible = projectSessionState.errorMessage != null &&
+                        com.agentflow.mobile.ui.screens.isInaccessibleSessionError(
+                            projectSessionState.errorHttpStatus,
+                            projectSessionState.errorCode,
+                        )
+                    LaunchedEffect(key.sessionId, sessionOffline, projectSessionState.isDeleted, sessionInaccessible) {
+                        if (sessionOffline || projectSessionState.isDeleted || sessionInaccessible) {
+                            sessionOverviewViewModel.onSessionHidden()
+                        } else {
+                            sessionOverviewViewModel.onSessionVisible()
+                        }
+                    }
                     ReadFinishedAnswers(
                         screen = key.sessionId,
                         conversation = key.sessionId,
