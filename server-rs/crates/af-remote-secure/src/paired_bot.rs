@@ -31,6 +31,7 @@ const DEFAULT_MAX_PAIRING_ATTEMPTS: u32 = 5;
 const DEFAULT_MAX_ACTIVE_CODES: usize = 256;
 const MAX_STORED_TOKENS: usize = 8_192;
 const MAX_CONSUMED_REFRESH_PER_FAMILY: usize = 32;
+const MAX_GLOBAL_CONSUMED_REFRESH_TOKENS: usize = MAX_STORED_TOKENS / 2;
 const MAX_REFRESH_TOKEN_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 const UNKNOWN_CODE_WINDOW_MS: u64 = 60 * 1_000;
 const MAX_UNKNOWN_CODE_ATTEMPTS_CAP: usize = 64;
@@ -1075,29 +1076,57 @@ impl PairedBotRegistry {
             .iter()
             .map(|t| t.token_family_id.clone())
             .collect();
-        for token in &self.refresh_tokens {
+        let mut keep = vec![false; self.refresh_tokens.len()];
+        let mut live_count = 0usize;
+        for (idx, token) in self.refresh_tokens.iter().enumerate() {
             if !token.revoked && !token.consumed && token.expires_at_ms > effective_now {
                 active_families.insert(token.token_family_id.clone());
+                keep[idx] = true;
+                live_count += 1;
             }
         }
+        let consumed_budget = MAX_GLOBAL_CONSUMED_REFRESH_TOKENS.min(
+            MAX_STORED_TOKENS
+                .saturating_sub(live_count)
+                .saturating_sub(1),
+        );
         let mut kept_consumed: BTreeMap<String, usize> = BTreeMap::new();
-        let mut keep = vec![false; self.refresh_tokens.len()];
+        let mut kept_consumed_total = 0usize;
         for (idx, token) in self.refresh_tokens.iter().enumerate().rev() {
-            if token.revoked || token.expires_at_ms <= effective_now {
+            if kept_consumed_total >= consumed_budget {
+                break;
+            }
+            if token.revoked
+                || !token.consumed
+                || token.expires_at_ms <= effective_now
+                || !active_families.contains(&token.token_family_id)
+            {
                 continue;
             }
-            if !token.consumed {
+            if !kept_consumed.contains_key(&token.token_family_id) {
+                kept_consumed.insert(token.token_family_id.clone(), 1);
+                kept_consumed_total += 1;
                 keep[idx] = true;
+            }
+        }
+        for (idx, token) in self.refresh_tokens.iter().enumerate().rev() {
+            if kept_consumed_total >= consumed_budget {
+                break;
+            }
+            if keep[idx]
+                || token.revoked
+                || !token.consumed
+                || token.expires_at_ms <= effective_now
+                || !active_families.contains(&token.token_family_id)
+            {
                 continue;
             }
-            if active_families.contains(&token.token_family_id) {
-                let count = kept_consumed
-                    .entry(token.token_family_id.clone())
-                    .or_insert(0);
-                if *count < MAX_CONSUMED_REFRESH_PER_FAMILY {
-                    *count += 1;
-                    keep[idx] = true;
-                }
+            if let Some(count) = kept_consumed.get_mut(&token.token_family_id)
+                && *count < MAX_CONSUMED_REFRESH_PER_FAMILY
+            {
+                *count += 1;
+                kept_consumed_total += 1;
+                keep[idx] = true;
             }
         }
         let mut idx = 0usize;
@@ -3086,6 +3115,88 @@ mod tests {
             time_reg.refresh_token("muse-time", &prev_t, tnow + 1),
             Err(PairedBotError::RefreshTokenReplayed)
         );
+    }
+
+    #[test]
+    fn many_active_families_enforce_global_consumed_budget_without_cache_full() {
+        let family_count = 260usize;
+        let mut reg = PairedBotRegistry::new(PairedBotConfig {
+            enabled: true,
+            access_token_ttl_ms: 100_000,
+            refresh_token_ttl_ms: 1_000_000,
+            max_active_codes: family_count,
+            ..PairedBotConfig::default()
+        })
+        .expect("registry");
+
+        let mut families: Vec<(String, PairedBotTokenPair, String)> =
+            Vec::with_capacity(family_count);
+        let mut now = 1_000u64;
+        for idx in 0..family_count {
+            let bot_id = format!("bot-{idx}");
+            let code = reg
+                .issue_pairing_code(vec!["room-1".to_owned()], None, now)
+                .expect("code");
+            let pair = reg
+                .exchange_pairing_code(&pairing_req(code.code.expose(), &bot_id, "Bot"), now)
+                .expect("pair");
+            let prev_refresh = pair.refresh_token.expose().to_owned();
+            families.push((bot_id, pair, prev_refresh));
+        }
+
+        let quiet_prev = {
+            let (bot_id, pair, prev) = &mut families[0];
+            now += 1;
+            *prev = pair.refresh_token.expose().to_owned();
+            *pair = reg
+                .refresh_token(bot_id, prev, now)
+                .expect("quiet family initial rotation");
+            prev.clone()
+        };
+
+        for _ in 0..(MAX_CONSUMED_REFRESH_PER_FAMILY + 1) {
+            now += 1;
+            for (bot_id, pair, prev_refresh) in families.iter_mut().skip(1) {
+                *prev_refresh = pair.refresh_token.expose().to_owned();
+                *pair = reg
+                    .refresh_token(bot_id, prev_refresh, now)
+                    .expect("rotation never hits CacheFull");
+            }
+            assert!(
+                reg.refresh_tokens.len() <= MAX_GLOBAL_CONSUMED_REFRESH_TOKENS + family_count + 1
+            );
+            assert!(reg.refresh_tokens.len() < MAX_STORED_TOKENS);
+        }
+
+        let quiet_prev_hash = hash_with_domain(REFRESH_TOKEN_HASH_DOMAIN, quiet_prev.as_bytes());
+        assert!(find_refresh_token_index(&reg.refresh_tokens, &quiet_prev_hash).is_some());
+
+        for (bot_id, pair, prev_refresh) in families.iter_mut() {
+            now += 1;
+            *prev_refresh = pair.refresh_token.expose().to_owned();
+            *pair = reg
+                .refresh_token(bot_id, prev_refresh, now)
+                .expect("all 260 active families continue refreshing cleanly");
+        }
+        assert!(reg.refresh_tokens.len() < MAX_STORED_TOKENS);
+
+        let (victim_bot, victim_pair, victim_prev) = families[0].clone();
+        assert_eq!(
+            reg.refresh_token(&victim_bot, &victim_prev, now + 1),
+            Err(PairedBotError::RefreshTokenReplayed)
+        );
+        assert_eq!(
+            reg.refresh_token(&victim_bot, victim_pair.refresh_token.expose(), now + 2),
+            Err(PairedBotError::TokenInvalid)
+        );
+        assert_eq!(
+            reg.verify_active_access_token(&victim_bot, victim_pair.access_token.expose(), now + 3),
+            Err(PairedBotError::TokenInvalid)
+        );
+
+        let (survivor_bot, survivor_pair, _) = families[family_count - 1].clone();
+        reg.refresh_token(&survivor_bot, survivor_pair.refresh_token.expose(), now + 4)
+            .expect("other active families remain unaffected");
     }
 
     #[test]
