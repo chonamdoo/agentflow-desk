@@ -1,8 +1,12 @@
 package com.agentflow.mobile.ui.screens
 
+import com.agentflow.mobile.core.model.ChannelCapabilityDescriptor
+import com.agentflow.mobile.core.model.ConnectionsCapabilities
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
+import com.agentflow.mobile.core.model.ExternalBotsCapabilities
 import com.agentflow.mobile.core.model.ExternalConnectorKind
 import com.agentflow.mobile.core.model.ExternalConnectorState
+import com.agentflow.mobile.core.model.McpConnectionsCapabilities
 import java.util.Locale
 
 internal enum class ConnectionTab(val label: String, val testTag: String) {
@@ -20,15 +24,28 @@ internal object ConnectionsCopy {
     const val GMAIL_CAPABILITY = "읽기 · 검색 · 승인 후 답장 발송"
     const val GMAIL_READ_ONLY_CAPABILITY = "읽기 · 검색 전용 · 발송 권한 없음"
     const val IMAP_CAPABILITY = "읽기 전용 · SMTP 발송 미지원"
-    const val THREADS_CAPABILITY = "초안 전용"
+    const val THREADS_CAPABILITY = "수신 · 승인 후 게시"
+    const val THREADS_READ_ONLY_CAPABILITY = "수신 전용 · 게시 권한 없음"
     const val MESSENGER_CAPABILITY = "수신 · 승인 후 발송"
+    const val MESSENGER_AUTO_RECEIVE_CAPABILITY = "수신 · 자동 수신 · 승인 후 발송"
     const val SOCIAL_DRAFT_CAPABILITY = "초안 · 승인 후 게시"
+    const val SOCIAL_SEND_CAPABILITY = "승인 후 게시"
+    const val CHANNEL_CAPABILITY_UNVERIFIED = "기능 정보 확인 필요 · 발송 승인 잠김"
+    const val CHANNEL_CAPABILITY_READ_ONLY_FALLBACK = "읽기 전용 · 발송 미지원"
+    const val CHANNEL_CAPABILITY_DRAFT_ONLY_FALLBACK = "초안 전용 · 발송 미지원"
     const val EXPIRED_CHANNEL_STATUS = "다시 로그인 필요"
     const val EXPIRED_CHANNEL_PRESERVED = "기존 봇과 방 설정은 유지돼요"
     const val EXTERNAL_BOT_CAPABILITY = "읽기 전용 · 도구 실행 꺼짐"
     const val EXTERNAL_BOT_POLICY_BODY = "외부 봇은 허용된 대화방의 메시지만 읽고 답장해요. 도구 실행과 파일 변경은 꺼져 있어요."
+    const val EXTERNAL_BOT_DESKTOP_ONLY_BODY = "외부 봇 연결·해제는 데스크톱(웹·Mac)에서 할 수 있어요."
     const val EXTERNAL_BOT_EMPTY_TITLE = "연결된 외부 봇이 없어요"
-    const val EXTERNAL_BOT_EMPTY_BODY = "외부 봇 연결, 참여 키 발급, 상태 관리는 Mac에서 설정할 수 있어요. 모바일 조회와 연결 해제 기능은 아직 연결되지 않았어요."
+    const val EXTERNAL_BOT_EMPTY_BODY = "외부 봇 연결·해제는 데스크톱(웹·Mac)에서 할 수 있어요."
+    const val EXTERNAL_BOT_CATALOG_SECTION = "외부 봇 카탈로그"
+    const val EXTERNAL_BOT_CATALOG_PLANNED = "준비 중"
+    const val EXTERNAL_BOT_OPT_IN_OFF = "기본 꺼짐"
+    const val EXTERNAL_BOT_PAIRING_UNSUPPORTED = "새 연결 미지원"
+    const val CAPABILITIES_ERROR_TITLE = "연결 기능 정보를 불러오지 못했어요"
+    const val CAPABILITIES_ERROR_SUBTITLE = "서버 기능 정보를 확인하기 전에는 발송 승인을 잠가요."
     const val REVOKE_ACTION = "연결 해제"
     const val REVOKE_CONFIRM_TITLE = "연결을 해제할까요?"
     const val REVOKE_CONFIRM_BODY = "이 기기에서 연결 해제를 요청해요. 자격 증명 삭제와 차단은 Mac에서 동기화된 뒤 반영돼요."
@@ -46,7 +63,13 @@ internal data class ChannelCapability(
     val canDraft: Boolean,
     val canApproveSend: Boolean,
     val supportsOutboundSend: Boolean,
-)
+    val requiresApproval: Boolean = true,
+    val supportsAutoIngest: Boolean = false,
+    val readOnlyMode: Boolean = !supportsOutboundSend && !canDraft,
+) {
+    val canReceive: Boolean get() = canRead
+    val canSend: Boolean get() = supportsOutboundSend
+}
 
 internal fun mcpBotScopeLabel(botCount: Int): String =
     if (botCount <= 0) ConnectionsCopy.MCP_ALL_PERMITTED_BOTS
@@ -54,6 +77,22 @@ internal fun mcpBotScopeLabel(botCount: Int): String =
 
 internal fun mcpBotScopeLabel(targetBotIds: List<String>): String =
     mcpBotScopeLabel(targetBotIds.size)
+
+internal fun mcpScopeModesSummaryKo(mcp: McpConnectionsCapabilities?): String {
+    if (mcp == null) return "새 도구 설치는 Mac에서 진행할 수 있어요."
+    val modes = mcp.scopeModes.mapNotNull { mode ->
+        when (mode) {
+            "all_allowed_bots" -> ConnectionsCopy.MCP_ALL_PERMITTED_BOTS
+            "selected_bots_only" -> ConnectionsCopy.MCP_SELECTED_BOTS_PREFIX
+            else -> null
+        }
+    }
+    val scopeNote = if (modes.isNotEmpty()) "지원 범위: ${modes.joinToString(" · ")}" else null
+    val installNote = if (mcp.desktopOnlyInstall) "새 도구 설치는 Mac에서 진행할 수 있어요." else null
+    return listOfNotNull(installNote, scopeNote).joinToString(" · ").ifBlank {
+        "새 도구 설치는 Mac에서 진행할 수 있어요."
+    }
+}
 
 private val gmailSendScopes = setOf(
     "https://mail.google.com/",
@@ -64,6 +103,10 @@ private val gmailSendScopes = setOf(
     "gmail.send",
 )
 
+private val threadsSendScopes = setOf(
+    "threads_content_publish",
+)
+
 internal fun gmailHasSendPermission(account: ConnectorHealthSummary?): Boolean {
     if (account == null) return true
     return account.scopes.any { scope ->
@@ -71,67 +114,189 @@ internal fun gmailHasSendPermission(account: ConnectorHealthSummary?): Boolean {
     }
 }
 
+internal fun threadsHasSendPermission(account: ConnectorHealthSummary?): Boolean {
+    if (account == null) return false
+    return account.scopes.any { scope ->
+        scope.trim().lowercase(Locale.ROOT) in threadsSendScopes
+    }
+}
+
+private fun unverifiedChannelCapability(): ChannelCapability = ChannelCapability(
+    summaryKo = ConnectionsCopy.CHANNEL_CAPABILITY_UNVERIFIED,
+    canRead = false,
+    canSearch = false,
+    canDraft = false,
+    canApproveSend = false,
+    supportsOutboundSend = false,
+    requiresApproval = true,
+    supportsAutoIngest = false,
+    readOnlyMode = true,
+)
+
 internal fun channelCapabilityFor(
     kind: ExternalConnectorKind,
     account: ConnectorHealthSummary? = null,
-): ChannelCapability = when (kind) {
-    ExternalConnectorKind.GMAIL -> if (gmailHasSendPermission(account)) {
-        ChannelCapability(
-            summaryKo = ConnectionsCopy.GMAIL_CAPABILITY,
-            canRead = true,
-            canSearch = true,
-            canDraft = true,
-            canApproveSend = true,
-            supportsOutboundSend = true,
-        )
-    } else {
-        ChannelCapability(
-            summaryKo = ConnectionsCopy.GMAIL_READ_ONLY_CAPABILITY,
-            canRead = true,
-            canSearch = true,
-            canDraft = false,
-            canApproveSend = false,
-            supportsOutboundSend = false,
-        )
+    descriptor: ChannelCapabilityDescriptor? = null,
+): ChannelCapability {
+    val server = descriptor ?: return unverifiedChannelCapability()
+    val hasGmailSend = gmailHasSendPermission(account)
+    val hasThreadsSend = account == null || threadsHasSendPermission(account)
+    return when (kind) {
+        ExternalConnectorKind.GMAIL -> {
+            val allowSend = server.canSendAfterApproval && hasGmailSend
+            val allowDraft = server.canDraft && hasGmailSend
+            val summary = when {
+                allowSend -> ConnectionsCopy.GMAIL_CAPABILITY
+                server.canReceive -> ConnectionsCopy.GMAIL_READ_ONLY_CAPABILITY
+                else -> ConnectionsCopy.CHANNEL_CAPABILITY_READ_ONLY_FALLBACK
+            }
+            ChannelCapability(
+                summaryKo = summary,
+                canRead = server.canReceive,
+                canSearch = server.canReceive,
+                canDraft = allowDraft,
+                canApproveSend = allowSend,
+                supportsOutboundSend = allowSend,
+                requiresApproval = true,
+                supportsAutoIngest = server.supportsAutoIngest,
+                readOnlyMode = server.readOnlyMode || (!allowSend && !allowDraft),
+            )
+        }
+        ExternalConnectorKind.IMAP_SMTP -> {
+            val allowSend = server.canSendAfterApproval
+            val allowDraft = server.canDraft
+            val summary = when {
+                !allowSend && !server.supportsSmtp -> ConnectionsCopy.IMAP_CAPABILITY
+                allowSend -> ConnectionsCopy.MESSENGER_CAPABILITY
+                else -> ConnectionsCopy.CHANNEL_CAPABILITY_READ_ONLY_FALLBACK
+            }
+            ChannelCapability(
+                summaryKo = summary,
+                canRead = server.canReceive,
+                canSearch = server.canReceive,
+                canDraft = allowDraft,
+                canApproveSend = allowSend,
+                supportsOutboundSend = allowSend,
+                requiresApproval = true,
+                supportsAutoIngest = server.supportsAutoIngest,
+                readOnlyMode = server.readOnlyMode || (!allowSend && !allowDraft),
+            )
+        }
+        ExternalConnectorKind.THREADS -> {
+            val allowSend = server.canSendAfterApproval && hasThreadsSend
+            val allowDraft = server.canDraft
+            val summary = when {
+                allowSend && server.canReceive -> ConnectionsCopy.THREADS_CAPABILITY
+                allowSend -> ConnectionsCopy.SOCIAL_SEND_CAPABILITY
+                server.canReceive -> ConnectionsCopy.THREADS_READ_ONLY_CAPABILITY
+                allowDraft -> ConnectionsCopy.CHANNEL_CAPABILITY_DRAFT_ONLY_FALLBACK
+                else -> ConnectionsCopy.CHANNEL_CAPABILITY_READ_ONLY_FALLBACK
+            }
+            ChannelCapability(
+                summaryKo = summary,
+                canRead = server.canReceive,
+                canSearch = false,
+                canDraft = allowDraft,
+                canApproveSend = allowSend,
+                supportsOutboundSend = allowSend,
+                requiresApproval = true,
+                supportsAutoIngest = server.supportsAutoIngest,
+                readOnlyMode = server.readOnlyMode || (!allowSend && !allowDraft),
+            )
+        }
+        ExternalConnectorKind.TELEGRAM,
+        ExternalConnectorKind.SLACK,
+        ExternalConnectorKind.DISCORD,
+        ExternalConnectorKind.WHATSAPP,
+        -> {
+            val allowSend = server.canSendAfterApproval
+            val allowDraft = server.canDraft
+            val summary = when {
+                allowSend && server.supportsAutoIngest -> ConnectionsCopy.MESSENGER_AUTO_RECEIVE_CAPABILITY
+                allowSend -> ConnectionsCopy.MESSENGER_CAPABILITY
+                allowDraft -> ConnectionsCopy.CHANNEL_CAPABILITY_DRAFT_ONLY_FALLBACK
+                else -> ConnectionsCopy.CHANNEL_CAPABILITY_READ_ONLY_FALLBACK
+            }
+            ChannelCapability(
+                summaryKo = summary,
+                canRead = server.canReceive,
+                canSearch = false,
+                canDraft = allowDraft,
+                canApproveSend = allowSend,
+                supportsOutboundSend = allowSend,
+                requiresApproval = true,
+                supportsAutoIngest = server.supportsAutoIngest,
+                readOnlyMode = server.readOnlyMode || (!allowSend && !allowDraft),
+            )
+        }
+        ExternalConnectorKind.X,
+        ExternalConnectorKind.LINKEDIN,
+        -> {
+            val allowSend = server.canSendAfterApproval
+            val allowDraft = server.canDraft
+            val summary = when {
+                allowSend && allowDraft -> ConnectionsCopy.SOCIAL_DRAFT_CAPABILITY
+                allowSend -> ConnectionsCopy.SOCIAL_SEND_CAPABILITY
+                allowDraft -> ConnectionsCopy.CHANNEL_CAPABILITY_DRAFT_ONLY_FALLBACK
+                else -> ConnectionsCopy.CHANNEL_CAPABILITY_READ_ONLY_FALLBACK
+            }
+            ChannelCapability(
+                summaryKo = summary,
+                canRead = server.canReceive,
+                canSearch = false,
+                canDraft = allowDraft,
+                canApproveSend = allowSend,
+                supportsOutboundSend = allowSend,
+                requiresApproval = true,
+                supportsAutoIngest = server.supportsAutoIngest,
+                readOnlyMode = server.readOnlyMode || (!allowSend && !allowDraft),
+            )
+        }
     }
-    ExternalConnectorKind.IMAP_SMTP -> ChannelCapability(
-        summaryKo = ConnectionsCopy.IMAP_CAPABILITY,
-        canRead = true,
-        canSearch = true,
-        canDraft = false,
-        canApproveSend = false,
-        supportsOutboundSend = false,
-    )
-    ExternalConnectorKind.THREADS -> ChannelCapability(
-        summaryKo = ConnectionsCopy.THREADS_CAPABILITY,
-        canRead = false,
-        canSearch = false,
-        canDraft = true,
-        canApproveSend = false,
-        supportsOutboundSend = false,
-    )
-    ExternalConnectorKind.TELEGRAM,
-    ExternalConnectorKind.SLACK,
-    ExternalConnectorKind.DISCORD,
-    ExternalConnectorKind.WHATSAPP,
-    -> ChannelCapability(
-        summaryKo = ConnectionsCopy.MESSENGER_CAPABILITY,
-        canRead = true,
-        canSearch = false,
-        canDraft = true,
-        canApproveSend = true,
-        supportsOutboundSend = true,
-    )
-    ExternalConnectorKind.X,
-    ExternalConnectorKind.LINKEDIN,
-    -> ChannelCapability(
-        summaryKo = ConnectionsCopy.SOCIAL_DRAFT_CAPABILITY,
-        canRead = false,
-        canSearch = false,
-        canDraft = true,
-        canApproveSend = true,
-        supportsOutboundSend = true,
-    )
+}
+
+internal fun resolveChannelCapability(
+    kind: ExternalConnectorKind,
+    account: ConnectorHealthSummary?,
+    serverCapabilities: ConnectionsCapabilities?,
+): ChannelCapability = channelCapabilityFor(
+    kind = kind,
+    account = account,
+    descriptor = serverCapabilities?.channelForKind(kind),
+)
+
+internal fun externalBotLockLabelKo(lock: String): String? =
+    when (lock.trim().lowercase(Locale.ROOT)) {
+        "read_only" -> "읽기 전용"
+        "no_tools" -> "도구 실행 꺼짐"
+        "no_host_access" -> "호스트 접근 차단"
+        else -> null
+    }
+
+internal fun externalBotCatalogNameKo(id: String): String =
+    when (id.trim().lowercase(Locale.ROOT)) {
+        "muse_ai" -> "Muse AI"
+        "pickle" -> "Pickle"
+        else -> id.replace('_', ' ').replaceFirstChar { it.titlecase(Locale.ROOT) }
+    }
+
+internal fun externalBotCatalogStatusKo(status: String): String =
+    when (status.trim().lowercase(Locale.ROOT)) {
+        "planned" -> ConnectionsCopy.EXTERNAL_BOT_CATALOG_PLANNED
+        "available" -> "데스크톱에서 연결 가능"
+        else -> "상태 확인 필요"
+    }
+
+internal fun externalBotPolicyNoteKo(caps: ExternalBotsCapabilities?): String {
+    if (caps == null) return ConnectionsCopy.EXTERNAL_BOT_DESKTOP_ONLY_BODY
+    val locks = caps.fixedSecurityLocks.mapNotNull(::externalBotLockLabelKo)
+    val parts = buildList {
+        if (locks.isNotEmpty()) add("고정 잠금: ${locks.joinToString(" · ")}")
+        if (caps.optInDefaultOff) add(ConnectionsCopy.EXTERNAL_BOT_OPT_IN_OFF)
+        if (!caps.pairingSupported) add(ConnectionsCopy.EXTERNAL_BOT_PAIRING_UNSUPPORTED)
+        add(ConnectionsCopy.EXTERNAL_BOT_DESKTOP_ONLY_BODY)
+    }
+    return parts.joinToString(" · ")
 }
 
 private val authExpiryMarkers = listOf(
@@ -173,7 +338,8 @@ internal fun channelPreservedSettingsNote(account: ConnectorHealthSummary?): Str
 
 internal fun canApproveOutgoingSend(entry: ServiceEntry): Boolean {
     val account = entry.account ?: return false
-    return channelCapabilityFor(account.kind, account).canApproveSend
+    val descriptor = entry.serverCapability ?: return false
+    return channelCapabilityFor(account.kind, account, descriptor).canApproveSend
 }
 
 internal fun hasDesktopOnlyNotice(tab: ConnectionTab): Boolean = when (tab) {
