@@ -159,6 +159,14 @@ impl DeskDb {
         self.handle.set_select_counter(counter)
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn add_test_conn_hook(
+        &self,
+        hook: impl Fn(&Connection) -> Result<(), DbError> + Send + Sync + 'static,
+    ) -> Result<(), DbError> {
+        self.handle.add_test_conn_hook(hook)
+    }
+
     pub(crate) fn with_search_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, DbError>,

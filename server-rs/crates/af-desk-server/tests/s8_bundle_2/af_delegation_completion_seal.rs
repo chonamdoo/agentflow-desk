@@ -1399,10 +1399,13 @@ async fn boot_retry_marks_unknown_only_on_not_found_and_preserves_pending_on_tra
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let not_found_receipt = rig_not_found.record().receipt_json.expect("receipt");
+    assert_eq!(not_found_receipt["afAbort"], "unknown");
     assert_eq!(
-        rig_not_found.record().receipt_json.expect("receipt")["afAbort"],
-        "unknown"
+        not_found_receipt["afAbortReason"],
+        "af_abort_target_unavailable"
     );
+    assert_eq!(abort_calls(&rig_not_found.root), 0);
 
     let rig_transient = Rig::new().await;
     FakeAf::new(&rig_transient.repo.base, Some(&rig_transient.repo.base))
@@ -1418,20 +1421,35 @@ async fn boot_retry_marks_unknown_only_on_not_found_and_preserves_pending_on_tra
             receipt_json: Some(json!({ "terminalStatus": "cancelled", "afAbort": "pending" })),
         })
         .expect("cancel with pending abort");
+    assert_eq!(
+        rig_transient
+            .db
+            .with_read_conn(|conn| Ok(
+                conn.query_row("PRAGMA query_only;", [], |r| r.get::<_, i64>(0))?
+            ))
+            .expect("read pool query_only"),
+        1
+    );
     let query_blocked = Arc::new(AtomicU64::new(0));
     let query_blocked_clone = Arc::clone(&query_blocked);
     let fail_hit = Arc::new(Notify::new());
     let fail_hit_clone = Arc::clone(&fail_hit);
+    let fail_hits = Arc::new(AtomicU64::new(0));
+    let fail_hits_clone = Arc::clone(&fail_hits);
     rig_transient
         .db
-        .with_conn(|conn| {
+        .add_test_conn_hook(move |conn| {
+            let query_blocked_cb = Arc::clone(&query_blocked_clone);
+            let fail_hit_cb = Arc::clone(&fail_hit_clone);
+            let fail_hits_cb = Arc::clone(&fail_hits_clone);
             conn.create_scalar_function(
                 "nd_wp13b_query_fail",
                 0,
                 FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
                 move |_| -> af_desk_db::rusqlite::Result<i64> {
-                    if query_blocked_clone.load(Ordering::Acquire) > 0 {
-                        fail_hit_clone.notify_one();
+                    if query_blocked_cb.load(Ordering::Acquire) > 0 {
+                        fail_hits_cb.fetch_add(1, Ordering::AcqRel);
+                        fail_hit_cb.notify_one();
                         Err(af_desk_db::rusqlite::Error::UserFunctionError(
                             std::io::Error::other("transient db read error").into(),
                         ))
@@ -1440,6 +1458,12 @@ async fn boot_retry_marks_unknown_only_on_not_found_and_preserves_pending_on_tra
                     }
                 },
             )?;
+            Ok(())
+        })
+        .expect("register transient query scalar on all connections");
+    rig_transient
+        .db
+        .with_conn(|conn| {
             conn.execute_batch(
                 "PRAGMA foreign_keys = OFF;
                  ALTER TABLE projects RENAME TO projects_hidden;
@@ -1458,10 +1482,12 @@ async fn boot_retry_marks_unknown_only_on_not_found_and_preserves_pending_on_tra
     tokio::time::timeout(Duration::from_secs(5), fail_hit.notified())
         .await
         .expect("query fail scalar should interrupt transient query");
+    assert!(fail_hits.load(Ordering::Acquire) >= 1);
     tokio::time::sleep(Duration::from_millis(50)).await;
     query_blocked.store(0, Ordering::Release);
     let receipt = rig_transient.record().receipt_json.expect("receipt");
     assert_eq!(receipt["afAbort"], "pending", "{receipt}");
+    assert_eq!(abort_calls(&rig_transient.root), 0);
     af_desk_server::features::af_cli::delegation::resume_active_af_delegations_on_boot(
         Arc::clone(&rig_transient.db),
         Arc::new(Batch4State::default()),
@@ -1472,6 +1498,7 @@ async fn boot_retry_marks_unknown_only_on_not_found_and_preserves_pending_on_tra
         let updated = rig_transient.record().receipt_json.expect("receipt");
         if updated["afAbort"] != "pending" {
             assert_eq!(updated["afAbort"], "ok", "{updated}");
+            assert_eq!(abort_calls(&rig_transient.root), 1);
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
