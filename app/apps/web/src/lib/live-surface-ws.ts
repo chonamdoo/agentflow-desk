@@ -103,6 +103,7 @@ export interface LiveSurfaceConnectionDeps {
   readonly maxReconnectAttempts?: number;
   readonly onTerminalSurface?: (surfaceId: string, status: number | null) => void;
   readonly onVisibilityVisible?: () => void;
+  readonly onAutoClosed?: () => void;
 }
 
 const DEFAULT_RECONNECT_DELAY_MS = 1000;
@@ -196,10 +197,12 @@ export class LiveSurfaceConnection {
     readonly maxReconnectAttempts: number;
     readonly onTerminalSurface?: (surfaceId: string, status: number | null) => void;
     readonly onVisibilityVisible?: () => void;
+    readonly onAutoClosed?: () => void;
   };
   private callbacks: {
     onTerminalSurface?: (surfaceId: string, status: number | null) => void;
     onVisibilityVisible?: () => void;
+    onAutoClosed?: () => void;
   } = {};
 
   constructor(deps: LiveSurfaceConnectionDeps = {}) {
@@ -213,19 +216,24 @@ export class LiveSurfaceConnection {
       maxReconnectAttempts: deps.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS,
       onTerminalSurface: deps.onTerminalSurface,
       onVisibilityVisible: deps.onVisibilityVisible,
+      onAutoClosed: deps.onAutoClosed,
     };
     this.callbacks = {
       onTerminalSurface: deps.onTerminalSurface,
       onVisibilityVisible: deps.onVisibilityVisible,
+      onAutoClosed: deps.onAutoClosed,
     };
   }
 
   setCallbacks(callbacks: {
     onTerminalSurface?: (surfaceId: string, status: number | null) => void;
     onVisibilityVisible?: () => void;
+    onAutoClosed?: () => void;
   }) {
     this.callbacks = callbacks;
   }
+
+  isDisposed = (): boolean => this.disposed;
 
   getSnapshot = (): LiveSurfaceSnapshot => this.snapshot;
 
@@ -276,6 +284,7 @@ export class LiveSurfaceConnection {
           this.unmountCloseTimer = null;
           if (this.listeners.size === 0) {
             this.close();
+            this.callbacks.onAutoClosed?.();
           }
         }, 0);
       }

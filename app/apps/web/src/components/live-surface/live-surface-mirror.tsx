@@ -31,6 +31,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { toast } from "sonner";
+import { isImeComposingEvent } from "@/components/af/af-task-navigation";
 import { ResizeHandle } from "@/components/shell/resize-handle";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -42,6 +43,7 @@ import {
 import { LiveSurfaceConnection, type LiveSurfaceSnapshot } from "@/lib/live-surface-ws";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import { useViewport } from "@/lib/viewport";
 import { useConnectionStore } from "@/stores/connection";
 import { LIVE_MIRROR_PANEL, useLiveSurfaceStore } from "@/stores/live-surface";
 
@@ -164,6 +166,20 @@ function surfaceKindLabel(kind: LiveSurfaceSummary["kind"]): string {
   return "기기";
 }
 
+function getFocusableElements(root: HTMLElement): HTMLElement[] {
+  const selector = [
+    "button:not([disabled])",
+    "a[href]",
+    "input:not([disabled])",
+    "select:not([disabled])",
+    "textarea:not([disabled])",
+    '[tabindex]:not([tabindex="-1"])',
+  ].join(",");
+  return Array.from(root.querySelectorAll<HTMLElement>(selector)).filter(
+    (el) => el.getAttribute("aria-hidden") !== "true",
+  );
+}
+
 export function LiveSurfaceMirrorPanel({
   mode = "docked",
   surfaces,
@@ -183,6 +199,12 @@ export function LiveSurfaceMirrorPanel({
   onPowerOff,
   onCapture,
   onFrameRendered,
+  initialRotatedSurfaceId,
+  onRotatedSurfaceIdChange,
+  initialTextBarOpen,
+  onTextBarOpenChange,
+  initialTextValue,
+  onTextValueChange,
 }: {
   readonly mode?: "docked" | "fullscreen";
   readonly surfaces: readonly LiveSurfaceSummary[];
@@ -202,18 +224,42 @@ export function LiveSurfaceMirrorPanel({
   readonly onPowerOff?: () => Promise<void> | void;
   readonly onCapture?: (frameUrl: string) => void;
   readonly onFrameRendered?: (generation: number, frameSeq: number) => void;
+  readonly initialRotatedSurfaceId?: string | null;
+  readonly onRotatedSurfaceIdChange?: (next: string | null) => void;
+  readonly initialTextBarOpen?: boolean;
+  readonly onTextBarOpenChange?: (next: boolean) => void;
+  readonly initialTextValue?: string;
+  readonly onTextValueChange?: (next: string) => void;
 }) {
   const [menuMode, setMenuMode] = useState<"none" | "switch" | "more">("none");
   const [menuOpenedFrom, setMenuOpenedFrom] = useState<"more" | "switch">("more");
-  const [rotatedSurfaceId, setRotatedSurfaceId] = useState<string | null>(null);
+  const [rotatedSurfaceIdState, setRotatedSurfaceIdState] = useState<string | null>(
+    initialRotatedSurfaceId ?? null,
+  );
   const [powerOffConfirmOpen, setPowerOffConfirmOpen] = useState(false);
   const [poweringOff, setPoweringOff] = useState(false);
   const [powerOffError, setPowerOffError] = useState<string | null>(null);
-  const [textBarOpen, setTextBarOpen] = useState(false);
-  const [textValue, setTextValue] = useState("");
+  const [textBarOpenState, setTextBarOpenState] = useState(initialTextBarOpen ?? false);
+  const [textValueState, setTextValueState] = useState(initialTextValue ?? "");
   const [textNotice, setTextNotice] = useState<string | null>(null);
   const [pendingTextInputId, setPendingTextInputId] = useState<string | null>(null);
   const [composing, setComposing] = useState(false);
+  const rotatedSurfaceId = initialRotatedSurfaceId !== undefined ? initialRotatedSurfaceId : rotatedSurfaceIdState;
+  const setRotatedSurfaceId = (next: string | null | ((prev: string | null) => string | null)) => {
+    const resolved = typeof next === "function" ? next(rotatedSurfaceId) : next;
+    setRotatedSurfaceIdState(resolved);
+    onRotatedSurfaceIdChange?.(resolved);
+  };
+  const textBarOpen = initialTextBarOpen !== undefined ? initialTextBarOpen : textBarOpenState;
+  const setTextBarOpen = (next: boolean) => {
+    setTextBarOpenState(next);
+    onTextBarOpenChange?.(next);
+  };
+  const textValue = initialTextValue !== undefined ? initialTextValue : textValueState;
+  const setTextValue = (next: string) => {
+    setTextValueState(next);
+    onTextValueChange?.(next);
+  };
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const menuRef = useRef<HTMLFieldSetElement | null>(null);
@@ -243,22 +289,48 @@ export function LiveSurfaceMirrorPanel({
   const deviceLocked = effectiveReasonCode === "device_locked";
   const disconnected =
     effectiveState === "reconnecting" || effectiveState === "ended" || effectiveState === "error";
+  const isUserControlling =
+    effectiveCanControl && effectiveOwner === "user" && snapshot.holdsLocalControlLease;
+  const inputBlocked = disconnected || sensitiveRedacted || deviceLocked || !isUserControlling;
 
   const [prevSurfaceId, setPrevSurfaceId] = useState(activeSurface.surfaceId);
   const [prevDisconnected, setPrevDisconnected] = useState(disconnected);
-  if (prevSurfaceId !== activeSurface.surfaceId || prevDisconnected !== disconnected) {
+  const [prevSensitiveRedacted, setPrevSensitiveRedacted] = useState(sensitiveRedacted);
+  const [prevDeviceLocked, setPrevDeviceLocked] = useState(deviceLocked);
+  const [prevInputBlocked, setPrevInputBlocked] = useState(inputBlocked);
+  if (
+    prevSurfaceId !== activeSurface.surfaceId ||
+    prevDisconnected !== disconnected ||
+    prevSensitiveRedacted !== sensitiveRedacted ||
+    prevDeviceLocked !== deviceLocked ||
+    prevInputBlocked !== inputBlocked
+  ) {
     const surfaceChanged = prevSurfaceId !== activeSurface.surfaceId;
+    const hardBlocked =
+      surfaceChanged ||
+      prevDisconnected !== disconnected ||
+      prevSensitiveRedacted !== sensitiveRedacted ||
+      prevDeviceLocked !== deviceLocked;
     setPrevSurfaceId(activeSurface.surfaceId);
     setPrevDisconnected(disconnected);
+    setPrevSensitiveRedacted(sensitiveRedacted);
+    setPrevDeviceLocked(deviceLocked);
+    setPrevInputBlocked(inputBlocked);
     dragStartRef.current = null;
-    setPendingTextInputId(null);
-    setTextNotice(null);
-    setComposing(false);
-    setTextBarOpen(false);
-    setMenuMode("none");
-    setPowerOffConfirmOpen(false);
-    setPoweringOff(false);
-    setPowerOffError(null);
+    if (hardBlocked || inputBlocked) {
+      setPendingTextInputId(null);
+      setComposing(false);
+      if (hardBlocked || pendingTextInputId !== null) {
+        setTextNotice(null);
+      }
+    }
+    if (hardBlocked) {
+      setTextBarOpen(false);
+      setMenuMode("none");
+      setPowerOffConfirmOpen(false);
+      setPoweringOff(false);
+      setPowerOffError(null);
+    }
     if (surfaceChanged) {
       setTextValue("");
       setRotatedSurfaceId(null);
@@ -282,8 +354,6 @@ export function LiveSurfaceMirrorPanel({
   const textSupported = effectiveActions.unicodeText;
   const canClaimOrOperate =
     effectiveCanControl && !disconnected && !sensitiveRedacted && !deviceLocked;
-  const isUserControlling =
-    effectiveCanControl && effectiveOwner === "user" && snapshot.holdsLocalControlLease;
   const isOtherDeviceControlling =
     effectiveCanControl && effectiveOwner === "user" && !snapshot.holdsLocalControlLease;
   const canOperateKeys = isUserControlling && !disconnected && !sensitiveRedacted && !deviceLocked;
@@ -386,8 +456,10 @@ export function LiveSurfaceMirrorPanel({
       ? "fixed inset-0 z-50 h-dvh w-screen pt-[env(safe-area-inset-top)]"
       : "h-full w-full min-w-0 border-l border-[var(--line)] bg-[var(--s1)]",
   );
-  const handlePanelKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
-    if (event.key !== "Escape") return;
+  const processEscapeKey = (
+    event: Pick<KeyboardEvent, "preventDefault" | "stopPropagation" | "isComposing" | "keyCode">,
+  ) => {
+    if (composing || isImeComposingEvent(event)) return;
     if (powerOffConfirmOpen) {
       event.preventDefault();
       event.stopPropagation();
@@ -410,6 +482,53 @@ export function LiveSurfaceMirrorPanel({
     event.stopPropagation();
     handleClose();
   };
+  const escapeHandlerRef = useRef(processEscapeKey);
+  escapeHandlerRef.current = processEscapeKey;
+  const handlePanelKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
+    if (event.key !== "Escape") return;
+    if (composing || isImeComposingEvent(event)) return;
+    processEscapeKey(event.nativeEvent);
+  };
+  const bindFullscreenDialog = useCallback((node: HTMLDivElement | null) => {
+    if (!node || typeof window === "undefined") return;
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        escapeHandlerRef.current(event);
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const focusable = getFocusableElements(node);
+      if (focusable.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!first || !last) {
+        event.preventDefault();
+        return;
+      }
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (!active || !node.contains(active) || active === first) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!active || !node.contains(active) || active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onWindowKeyDown);
+      if (previousFocus && previousFocus.isConnected) {
+        previousFocus.focus();
+      }
+    };
+  }, []);
   const handlePanelPointerDownCapture = (event: ReactPointerEvent<HTMLElement>) => {
     if (menuMode === "none") return;
     const target = event.target as Node | null;
@@ -683,7 +802,9 @@ export function LiveSurfaceMirrorPanel({
               className="flex items-center gap-2"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (!isUserControlling || composing || !textValue.trim()) return;
+                if (!isUserControlling || composing || pendingTextInputId !== null || !textValue.trim()) {
+                  return;
+                }
                 const sentId = onSendText(textValue, false);
                 if (sentId) {
                   setPendingTextInputId(sentId);
@@ -697,8 +818,7 @@ export function LiveSurfaceMirrorPanel({
                 onCompositionStart={() => setComposing(true)}
                 onCompositionEnd={() => setComposing(false)}
                 onKeyDown={(e) => {
-                  const native = e.nativeEvent as KeyboardEvent;
-                  if (e.key === "Enter" && (composing || native.isComposing || e.keyCode === 229)) {
+                  if (e.key === "Enter" && (composing || isImeComposingEvent(e))) {
                     e.preventDefault();
                   }
                 }}
@@ -799,6 +919,15 @@ export function LiveSurfaceMirrorPanel({
             >
               <ShieldAlert className="size-4 text-[var(--fg3)]" aria-hidden="true" />
               <span>보기만 할 수 있어요 · 조작은 허용한 컴퓨터에서 해요</span>
+            </div>
+          ) : sensitiveRedacted ? (
+            <div
+              role="status"
+              data-testid="live-surface-sensitive-footer"
+              className="flex items-center gap-1.5 text-[var(--fg2)]"
+            >
+              <ShieldAlert className="size-4 text-[var(--fg3)]" aria-hidden="true" />
+              <span>민감한 화면 보호 중 · 조작할 수 없어요</span>
             </div>
           ) : (
             <div className="flex w-full items-center justify-between gap-2 text-[var(--fg2)]">
@@ -1025,6 +1154,7 @@ export function LiveSurfaceMirrorPanel({
   if (isFullscreen) {
     return (
       <div
+        ref={bindFullscreenDialog}
         data-testid="live-surface-panel"
         data-mode={mode}
         role="dialog"
@@ -1079,6 +1209,9 @@ function LiveSurfaceActivePanel({
     connection.getSnapshot,
     connection.getSnapshot,
   );
+  const [rotatedSurfaceId, setRotatedSurfaceId] = useState<string | null>(null);
+  const [textBarOpen, setTextBarOpen] = useState(false);
+  const [textValue, setTextValue] = useState("");
 
   const captureFrame = (frameUrl: string) => {
     const ext = snapshot.frameHeader?.codec === "png" ? "png" : "jpg";
@@ -1126,6 +1259,12 @@ function LiveSurfaceActivePanel({
       onFrameRendered={(generation, frameSeq) => {
         connection.ackFrame(generation, frameSeq);
       }}
+      initialRotatedSurfaceId={rotatedSurfaceId}
+      onRotatedSurfaceIdChange={setRotatedSurfaceId}
+      initialTextBarOpen={textBarOpen}
+      onTextBarOpenChange={setTextBarOpen}
+      initialTextValue={textValue}
+      onTextValueChange={setTextValue}
     />
   );
 }
@@ -1362,9 +1501,11 @@ export function useLiveSurfaceSession(
     [queryClient],
   );
 
+  const { phone: isPhone } = useViewport();
   const openSurface = useCallback(
     (surfaceId: string) => {
       storeOpenSurface(sessionIdRef.current, surfaceId, {
+        viewerMode: isPhone ? "mobile_single" : "expanded",
         callbacks: {
           onTerminalSurface: (targetSessionId, removedId) => {
             queryClient.setQueryData<LiveSurfaceListResponse>(
@@ -1394,7 +1535,7 @@ export function useLiveSurfaceSession(
         },
       });
     },
-    [queryClient, storeOpenSurface],
+    [isPhone, queryClient, storeOpenSurface],
   );
 
   const openDefault = useCallback(() => {
@@ -1680,18 +1821,15 @@ export function LiveSurfaceMirrorHost({
     />
   );
 
-  if (mode === "fullscreen") {
-    return panel;
-  }
-
   const resolvedWidth = width ?? LIVE_MIRROR_PANEL.default;
   const resolvedMin = minWidth ?? LIVE_MIRROR_PANEL.min;
   const resolvedMax = maxWidth ?? LIVE_MIRROR_PANEL.max;
 
   return (
     <>
-      {onResize && (
+      {mode === "docked" && onResize && (
         <ResizeHandle
+          key="live-surface-resize-handle"
           testId="live-surface-resize-handle"
           label="실행 화면 패널 너비 조절"
           value={resolvedWidth}
@@ -1704,9 +1842,10 @@ export function LiveSurfaceMirrorHost({
         />
       )}
       <div
+        key="live-surface-panel-slot"
         data-testid="live-surface-dock-slot"
-        className="flex h-full min-h-0 shrink-0"
-        style={{ width: resolvedWidth }}
+        className={mode === "fullscreen" ? "contents" : "flex h-full min-h-0 shrink-0"}
+        style={mode === "fullscreen" ? undefined : { width: resolvedWidth }}
       >
         {panel}
       </div>

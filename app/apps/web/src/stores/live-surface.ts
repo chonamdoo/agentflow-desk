@@ -25,18 +25,20 @@ export function resolveLiveMirrorPanelLayout({
   viewportWidth,
   isPhone,
   sidebarWidth,
+  rightPanelWidth = 0,
   requestedWidth,
 }: {
   readonly viewportWidth: number;
   readonly isPhone: boolean;
   readonly sidebarWidth: number;
+  readonly rightPanelWidth?: number;
   readonly requestedWidth: number | null;
 }): LiveMirrorPanelLayout {
   if (isPhone) {
     return { mode: "fullscreen" };
   }
   if (viewportWidth > 0) {
-    const available = viewportWidth - sidebarWidth;
+    const available = viewportWidth - sidebarWidth - rightPanelWidth;
     const maxDockedWidth = Math.floor(available - LIVE_MIRROR_PANEL.minChatWidth);
     if (maxDockedWidth < LIVE_MIRROR_PANEL.min) {
       return { mode: "fullscreen" };
@@ -122,20 +124,32 @@ export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => (
       current.open &&
       current.sessionId === sessionId &&
       current.surfaceId === surfaceId &&
-      current.connection !== null
+      current.connection !== null &&
+      !current.connection.isDisposed()
     ) {
+      const reusedConnection = current.connection;
       if (options?.callbacks) {
-        current.connection.setCallbacks({
+        reusedConnection.setCallbacks({
           onTerminalSurface: (removedId, status) => {
             options.callbacks?.onTerminalSurface?.(sessionId, removedId, status);
           },
           onVisibilityVisible: () => {
             options.callbacks?.onVisibilityVisible?.(sessionId);
           },
+          onAutoClosed: () => {
+            if (get().connection !== reusedConnection) return;
+            set({
+              open: false,
+              sessionId: null,
+              surfaceId: null,
+              connection: null,
+              powerOffInFlight: null,
+            });
+          },
         });
       }
       options?.callbacks?.onRefreshSurfaces?.(sessionId);
-      return current.connection;
+      return reusedConnection;
     }
     if (current.connection) {
       current.connection.close();
@@ -149,6 +163,16 @@ export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => (
       },
       onVisibilityVisible: () => {
         options?.callbacks?.onVisibilityVisible?.(sessionId);
+      },
+      onAutoClosed: () => {
+        if (get().connection !== nextConnection) return;
+        set({
+          open: false,
+          sessionId: null,
+          surfaceId: null,
+          connection: null,
+          powerOffInFlight: null,
+        });
       },
     });
     set({

@@ -53,7 +53,11 @@ import {
   resolveSidebarWidth,
   useLayoutStore,
 } from "@/stores/layout";
-import { resolveLiveMirrorPanelLayout, useLiveSurfaceStore } from "@/stores/live-surface";
+import {
+  LIVE_MIRROR_PANEL,
+  resolveLiveMirrorPanelLayout,
+  useLiveSurfaceStore,
+} from "@/stores/live-surface";
 import { useUiStore } from "@/stores/ui";
 import { AmbientStatusFooter, AmbientTopBar, UnifiedHeaderProvider } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";
@@ -164,7 +168,12 @@ function Workspace() {
       ? params.projectId
       : undefined;
   const projectChat = useRoleSession("pm", projectChatId ?? null);
+  const isOrchestratorNewRoute =
+    pathname === "/" || pathname === "/new" || pathname === "/new/";
+  const orchestratorSession = useRoleSession("orchestrator", null);
   const sideChatParentId = sessionId ?? (projectChatId ? projectChat?.id : undefined);
+  const liveSurfaceSessionId =
+    sideChatParentId ?? (isOrchestratorNewRoute ? orchestratorSession?.id : undefined);
   const hasSideChat = Boolean(
     sideChatParentId && layout.sideChat?.parentSessionId === sideChatParentId,
   );
@@ -237,10 +246,39 @@ function Workspace() {
   );
   useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();
+  const liveMirrorOpen = useLiveSurfaceStore((s) => s.open);
+  const liveMirrorSessionId = useLiveSurfaceStore((s) => s.sessionId);
+  const liveMirrorWidth = useLiveSurfaceStore((s) => s.panelWidth);
+  const setLiveMirrorWidth = useLiveSurfaceStore((s) => s.setPanelWidth);
+  const liveMirrorActive = Boolean(
+    liveSurfaceSessionId && liveMirrorOpen && liveMirrorSessionId === liveSurfaceSessionId,
+  );
   const inlineSidebar = !viewport.drawerNav && !isSettingsRoute;
-  const collapsed = viewport.railNav || layout.sidebarCollapsed;
   const sidebarWidth = resolveSidebarWidth(layout.sidebarWidth, viewportWidth);
-  const rightPanelLayout = resolveRightPanelLayout({
+  const hasChild = Boolean(sideChatParentId && layout.childThread?.sessionId === sideChatParentId);
+  const hasSessionDock =
+    hasWorkbench || (Boolean(params.sessionId) && hasSessionPanel(currentSession));
+  const panel =
+    sideChatParentId && (hasSessionDock || hasSideChat || hasChild) ? sideChatParentId : null;
+  const inlineRightWanted = Boolean(panel && !viewport.sheetPanels && layout.rightOpen);
+  const neededWidthWithSidebar =
+    (inlineSidebar && !viewport.railNav && !layout.sidebarCollapsed
+      ? sidebarWidth
+      : SIDEBAR.rail) +
+    LIVE_MIRROR_PANEL.minChatWidth +
+    LIVE_MIRROR_PANEL.min +
+    (inlineRightWanted ? RIGHT.min : 0);
+  const autoCollapseSidebarForMirror = Boolean(
+    liveMirrorActive &&
+      !viewport.phone &&
+      inlineSidebar &&
+      !layout.sidebarCollapsed &&
+      viewportWidth > 0 &&
+      viewportWidth < neededWidthWithSidebar,
+  );
+  const collapsed = viewport.railNav || layout.sidebarCollapsed || autoCollapseSidebarForMirror;
+  const effectiveSidebarWidth = !inlineSidebar ? 0 : collapsed ? SIDEBAR.rail : sidebarWidth;
+  const baseRightPanelLayout = resolveRightPanelLayout({
     viewportWidth,
     inlineSidebar,
     sidebarCollapsed: collapsed,
@@ -248,12 +286,25 @@ function Workspace() {
     requestedRightWidth: layout.rightWidth,
     sheetPanels: viewport.sheetPanels,
   });
+  const rightPanelLayout =
+    baseRightPanelLayout.mode === "inline" && liveMirrorActive && !viewport.phone && viewportWidth > 0
+      ? (() => {
+          const maxForMirror = Math.floor(
+            viewportWidth -
+              effectiveSidebarWidth -
+              LIVE_MIRROR_PANEL.minChatWidth -
+              LIVE_MIRROR_PANEL.min,
+          );
+          if (maxForMirror < RIGHT.min) return baseRightPanelLayout;
+          const maxWidth = Math.min(baseRightPanelLayout.maxWidth, maxForMirror);
+          return {
+            mode: "inline" as const,
+            width: Math.min(baseRightPanelLayout.width, maxWidth),
+            maxWidth,
+          };
+        })()
+      : baseRightPanelLayout;
   const useSheetPanel = rightPanelLayout.mode === "sheet";
-  const hasChild = Boolean(sideChatParentId && layout.childThread?.sessionId === sideChatParentId);
-  const hasSessionDock =
-    hasWorkbench || (Boolean(params.sessionId) && hasSessionPanel(currentSession));
-  const panel =
-    sideChatParentId && (hasSessionDock || hasSideChat || hasChild) ? sideChatParentId : null;
   const sideChatFallback =
     panel && hasSideChat && (!hasSessionDock || layout.rightTab === "side-chat")
       ? panel
@@ -270,27 +321,22 @@ function Workspace() {
   const effectiveBottomChrome =
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
   const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
-  const liveMirrorOpen = useLiveSurfaceStore((s) => s.open);
-  const liveMirrorSessionId = useLiveSurfaceStore((s) => s.sessionId);
-  const liveMirrorWidth = useLiveSurfaceStore((s) => s.panelWidth);
-  const setLiveMirrorWidth = useLiveSurfaceStore((s) => s.setPanelWidth);
-  const liveMirrorActive = Boolean(
-    sideChatParentId && liveMirrorOpen && liveMirrorSessionId === sideChatParentId,
-  );
-  const effectiveSidebarWidth = !inlineSidebar ? 0 : collapsed ? SIDEBAR.rail : sidebarWidth;
+  const inlineDockOpen = Boolean(panel && rightPanelLayout.mode === "inline" && layout.rightOpen);
+  const effectiveRightPanelWidth =
+    inlineDockOpen && rightPanelLayout.mode === "inline" ? rightPanelLayout.width : 0;
   const liveMirrorLayout = resolveLiveMirrorPanelLayout({
     viewportWidth,
     isPhone: viewport.phone,
     sidebarWidth: effectiveSidebarWidth,
+    rightPanelWidth: effectiveRightPanelWidth,
     requestedWidth: liveMirrorWidth,
   });
   const dockedLiveMirrorOpen = liveMirrorActive && liveMirrorLayout.mode === "docked";
-  const inlineDockOpen = Boolean(
-    panel && rightPanelLayout.mode === "inline" && layout.rightOpen && !dockedLiveMirrorOpen,
+  const fullscreenLiveMirrorOpen = liveMirrorActive && liveMirrorLayout.mode === "fullscreen";
+  const showRightStack = Boolean(
+    panel && !inlineDockOpen && !dockedLiveMirrorOpen && !viewport.phone,
   );
-  const rightOverviewVisible = Boolean(
-    panel && !inlineDockOpen && !dockedLiveMirrorOpen && responsive.showRightOverview,
-  );
+  const rightOverviewVisible = Boolean(showRightStack && responsive.showRightOverview);
   const activeHostProjectId = currentSession?.projectId ?? routeProject?.id;
   const dockWide =
     inlineDockOpen &&
@@ -329,7 +375,11 @@ function Workspace() {
       className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--fg)]"
     >
       {inlineSidebar ? (
-        <div key="shell-sidebar" className="flex shrink-0">
+        <div
+          key="shell-sidebar"
+          inert={fullscreenLiveMirrorOpen || undefined}
+          className="flex shrink-0"
+        >
           {collapsed ? (
             <SidebarRail onExpand={viewport.railNav ? () => setNavOpen(true) : undefined} />
           ) : (
@@ -354,6 +404,7 @@ function Workspace() {
       <div className="flex min-h-0 min-w-0 flex-1">
         <main
           key="shell-main"
+          inert={fullscreenLiveMirrorOpen || undefined}
           className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--paper)]"
         >
           <div className="flex min-h-0 flex-1 flex-col">
@@ -398,9 +449,7 @@ function Workspace() {
             <AfUnregisteredScopesBanner />
             <div
               key="shell-outlet"
-              data-nara-stack-host={
-                panel && !inlineDockOpen && !viewport.phone ? "true" : undefined
-              }
+              data-nara-stack-host={showRightStack ? "true" : undefined}
               className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
             >
               <div
@@ -411,7 +460,7 @@ function Workspace() {
                   <Outlet />
                 </UnifiedHeaderProvider>
               </div>
-              {panel && !inlineDockOpen && !dockedLiveMirrorOpen && !viewport.phone ? (
+              {showRightStack && panel ? (
                 <SessionRightStack sessionId={panel} showOverview={responsive.showRightOverview} />
               ) : null}
             </div>
@@ -468,7 +517,22 @@ function Workspace() {
             </SheetContent>
           </Sheet>
         )}
-        {panel && rightPanelLayout.mode === "inline" && layout.rightOpen && !dockedLiveMirrorOpen && (
+        <LiveSurfaceMirrorHost
+          sessionId={liveSurfaceSessionId}
+          mode={liveMirrorLayout.mode}
+          width={liveMirrorLayout.mode === "docked" ? liveMirrorLayout.width : undefined}
+          minWidth={liveMirrorLayout.mode === "docked" ? liveMirrorLayout.minWidth : undefined}
+          maxWidth={liveMirrorLayout.mode === "docked" ? liveMirrorLayout.maxWidth : undefined}
+          onResize={
+            liveMirrorLayout.mode === "docked"
+              ? (next) => setLiveMirrorWidth(Math.min(next, liveMirrorLayout.maxWidth))
+              : undefined
+          }
+          onResetWidth={
+            liveMirrorLayout.mode === "docked" ? () => setLiveMirrorWidth(null) : undefined
+          }
+        />
+        {panel && rightPanelLayout.mode === "inline" && layout.rightOpen && (
           <>
             <ResizeHandle
               label="Resize panel"
@@ -479,9 +543,10 @@ function Workspace() {
               className="-mr-[var(--shell-stroke)]"
             />
             <div
+              inert={fullscreenLiveMirrorOpen || undefined}
               className="flex shrink-0 p-2 pl-0"
               style={
-                layout.rightWidth === null
+                layout.rightWidth === null && !liveMirrorActive
                   ? {
                       width: `${RIGHT.workspaceShare * 100}%`,
                       minWidth: RIGHT.min,
@@ -502,21 +567,6 @@ function Workspace() {
             </div>
           </>
         )}
-        <LiveSurfaceMirrorHost
-          sessionId={sideChatParentId}
-          mode={liveMirrorLayout.mode}
-          width={liveMirrorLayout.mode === "docked" ? liveMirrorLayout.width : undefined}
-          minWidth={liveMirrorLayout.mode === "docked" ? liveMirrorLayout.minWidth : undefined}
-          maxWidth={liveMirrorLayout.mode === "docked" ? liveMirrorLayout.maxWidth : undefined}
-          onResize={
-            liveMirrorLayout.mode === "docked"
-              ? (next) => setLiveMirrorWidth(Math.min(next, liveMirrorLayout.maxWidth))
-              : undefined
-          }
-          onResetWidth={
-            liveMirrorLayout.mode === "docked" ? () => setLiveMirrorWidth(null) : undefined
-          }
-        />
       </div>
       {(viewport.drawerNav || viewport.railNav) && <MobileNavDrawer />}
       <CommandPalette />

@@ -311,7 +311,7 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
     await expect(pill).toBeVisible();
 
     await page.getByTestId("live-surface-chip").click();
-    const dialog = page.getByTestId("live-surface-dialog");
+    const dialog = page.getByTestId("live-surface-panel");
     const canvas = page.getByTestId("live-surface-canvas");
     await expect(dialog).toBeVisible();
     await expect(page.getByTestId("live-surface-mirror-bar")).toBeVisible();
@@ -384,13 +384,17 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
     await expect(page.getByTestId("live-surface-device-name")).toHaveText(surface2.displayName);
 
     await page.getByTestId("live-surface-more").click();
-    await expect(page.getByTestId("live-surface-power-off")).toContainText("기기 종료");
+    await expect(page.getByTestId("live-surface-power-off")).toContainText("실행 화면 종료");
     await page.getByTestId("live-surface-power-off").click();
+    await expect(page.getByTestId("live-surface-power-off-confirm")).toBeVisible();
+    await page.getByTestId("live-surface-power-off-confirm-btn").click();
     await expect(dialog).toBeVisible();
     await expect(page.getByTestId("live-surface-device-name")).toHaveText(surface1.displayName);
 
     await page.getByTestId("live-surface-more").click();
     await page.getByTestId("live-surface-power-off").click();
+    await expect(page.getByTestId("live-surface-power-off-confirm")).toBeVisible();
+    await page.getByTestId("live-surface-power-off-confirm-btn").click();
     await expect(dialog).toBeHidden();
     await expect(pill).toBeHidden();
 
@@ -437,6 +441,8 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
 
     await page.getByTestId("live-surface-more").click();
     await page.getByTestId("live-surface-power-off").click();
+    await expect(page.getByTestId("live-surface-power-off-confirm")).toBeVisible();
+    await page.getByTestId("live-surface-power-off-confirm-btn").click();
     await expect(dialog).toBeHidden();
     await expect(pill).toBeHidden();
 
