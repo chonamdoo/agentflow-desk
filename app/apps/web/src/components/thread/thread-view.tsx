@@ -1,10 +1,4 @@
-import type {
-  ItemOf,
-  MaterialRef,
-  RuntimeResponse,
-  Snapshot,
-  UserInputInit,
-} from "@codeden/contracts";
+import type { ItemOf, MaterialRef, RuntimeResponse, UserInputInit } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Sparkles } from "lucide-react";
@@ -21,12 +15,18 @@ import {
   formatA2UiMessagesReply,
   fromUserQuestionItem,
   initialSelectionsFromA2Ui,
+  isUncertainQuestionOutcomeError,
   LiveActivityPill,
   matchesA2UiExpressReply,
   NaraQuestionClosedNotice,
   NaraQuestionDock,
   parseA2UiExpressQuestionCard,
+  patchInboxRequestStatus,
+  QUESTION_STILL_OPEN_NOTICE,
+  type QuestionCheckFirstState,
   type QuestionDockPayload,
+  recheckExpressQuestionOutcome,
+  recheckRespondQuestionOutcome,
 } from "@/components/nara";
 import type { HomeProjectInterceptDecision } from "@/components/orchestration/home-project-request-controller";
 import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/start-fresh";
@@ -376,7 +376,17 @@ export function ThreadView({
   >(() => new Map());
   const [collapsedDockKey, setCollapsedDockKey] = useState<string | null>(null);
   const [questionError, setQuestionError] = useState<string | null>(null);
+  const [uncertainDock, setUncertainDock] = useState<{
+    readonly dockKey: string;
+    readonly checkState: QuestionCheckFirstState;
+    readonly message: string | null;
+  } | null>(null);
+  const [checkedOpenNotice, setCheckedOpenNotice] = useState<{
+    readonly dockKey: string;
+    readonly message: string;
+  } | null>(null);
   const questionInFlightRef = useRef(false);
+  const questionCheckInFlightRef = useRef(false);
   const questionFailedIdsRef = useRef<Map<string, { text: string; clientMessageId: string }>>(
     new Map(),
   );
@@ -446,6 +456,16 @@ export function ThreadView({
     !dockedPayload &&
     !pendingQuestionInTimeline;
 
+  const isDockUncertain = activeDockKey !== null && uncertainDock?.dockKey === activeDockKey;
+  const activeCheckFirstState: QuestionCheckFirstState = isDockUncertain
+    ? (uncertainDock?.checkState ?? "idle")
+    : "idle";
+  const activeCheckFirstMessage = isDockUncertain
+    ? (uncertainDock?.message ?? null)
+    : activeDockKey !== null && checkedOpenNotice?.dockKey === activeDockKey
+      ? checkedOpenNotice.message
+      : null;
+
   const respondMutation = useMutation({
     networkMode: "always",
     retry: false,
@@ -455,22 +475,13 @@ export function ThreadView({
       }
       return client.respond(sessionId, requestId, response);
     },
-    onMutate: () => setQuestionError(null),
+    onMutate: () => {
+      setQuestionError(null);
+      setCheckedOpenNotice(null);
+    },
     onSuccess: (_data, { requestId }) => {
-      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-        s
-          ? {
-              ...s,
-              inbox: s.inbox.map((entry) =>
-                entry.sessionId === sessionId &&
-                entry.requestId === requestId &&
-                entry.status === "open"
-                  ? { ...entry, status: "resolved" }
-                  : entry,
-              ),
-            }
-          : s,
-      );
+      setUncertainDock((prev) => (prev?.dockKey === `respond:${requestId}` ? null : prev));
+      patchInboxRequestStatus(queryClient, sessionId, requestId, "resolved");
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
       setScrollSignal((n) => n + 1);
@@ -481,6 +492,16 @@ export function ThreadView({
       const kind = classifyRespondError(e);
       if (kind === "already_settled" || kind === "turn_not_active") {
         setClosedRequestIds((prev) => new Set(prev).add(requestId));
+        setUncertainDock((prev) => (prev?.dockKey === `respond:${requestId}` ? null : prev));
+        return;
+      }
+      if (isUncertainQuestionOutcomeError(e)) {
+        setUncertainDock({
+          dockKey: `respond:${requestId}`,
+          checkState: "idle",
+          message: null,
+        });
+        setQuestionError(null);
         return;
       }
       setQuestionError(e.message);
@@ -509,9 +530,13 @@ export function ThreadView({
       }
       return client.sendMessage(sessionId, { text }, "send", { clientMessageId });
     },
-    onMutate: () => setQuestionError(null),
+    onMutate: () => {
+      setQuestionError(null);
+      setCheckedOpenNotice(null);
+    },
     onSuccess: (_data, { dockKey, messageId, blockId }) => {
       questionFailedIdsRef.current.delete(dockKey);
+      setUncertainDock((prev) => (prev?.dockKey === `messages:${dockKey}` ? null : prev));
       useUiStore.getState().setAccountBlocked(sessionId, undefined);
       setSubmittedExpressEntries((prev) => {
         const next = new Map(prev);
@@ -527,6 +552,16 @@ export function ThreadView({
         questionFailedIdsRef.current.delete(dockKey);
       }
       if (reportAccountUnavailable(queryClient, sessionId, session?.accountId ?? null, e)) return;
+      void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+      if (isUncertainQuestionOutcomeError(e)) {
+        setUncertainDock({
+          dockKey: `messages:${dockKey}`,
+          checkState: "idle",
+          message: null,
+        });
+        setQuestionError(null);
+        return;
+      }
       setQuestionError(e.message);
       toast.error(t("role.sendError"), { description: e.message });
     },
@@ -534,6 +569,81 @@ export function ThreadView({
       questionInFlightRef.current = false;
     },
   });
+
+  const handleCheckFirstQuestion = async () => {
+    if (!activeDockKey || questionCheckInFlightRef.current) return;
+    const targetDockKey = activeDockKey;
+    questionCheckInFlightRef.current = true;
+    setUncertainDock({ dockKey: targetDockKey, checkState: "checking", message: null });
+    try {
+      if (activeRespondQuestion) {
+        const result = await recheckRespondQuestionOutcome({
+          client,
+          queryClient,
+          sessionId,
+          itemId: activeRespondQuestion.id,
+          requestId: activeRespondQuestion.requestId,
+          lang,
+        });
+        if (result.kind === "settled") {
+          setUncertainDock((prev) => (prev?.dockKey === targetDockKey ? null : prev));
+          return;
+        }
+        if (result.kind === "missing") {
+          setClosedRequestIds((prev) => new Set(prev).add(activeRespondQuestion.requestId));
+          setUncertainDock((prev) => (prev?.dockKey === targetDockKey ? null : prev));
+          return;
+        }
+        if (result.kind === "open") {
+          setUncertainDock((prev) => (prev?.dockKey === targetDockKey ? null : prev));
+          setCheckedOpenNotice({ dockKey: targetDockKey, message: QUESTION_STILL_OPEN_NOTICE });
+          return;
+        }
+        setUncertainDock({ dockKey: targetDockKey, checkState: "error", message: result.message });
+        return;
+      }
+      if (activeExpressQuestion) {
+        const result = await recheckExpressQuestionOutcome({
+          client,
+          queryClient,
+          sessionId,
+          messageId: activeExpressQuestion.messageId,
+          payload: activeExpressQuestion.payload,
+          lang,
+        });
+        if (result.kind === "settled") {
+          questionFailedIdsRef.current.delete(activeExpressQuestion.dockKey);
+          setUncertainDock((prev) => (prev?.dockKey === targetDockKey ? null : prev));
+          setSubmittedExpressEntries((prev) => {
+            const next = new Map(prev);
+            next.set(activeExpressQuestion.dockKey, {
+              messageId: activeExpressQuestion.messageId,
+              blockId: activeExpressQuestion.blockId,
+            });
+            return next;
+          });
+          setScrollSignal((n) => n + 1);
+          return;
+        }
+        if (result.kind === "missing") {
+          setUncertainDock({
+            dockKey: targetDockKey,
+            checkState: "error",
+            message: "대화에서 원래 질문을 찾지 못했어요. 대화 내역을 확인해 주세요.",
+          });
+          return;
+        }
+        if (result.kind === "open") {
+          setUncertainDock((prev) => (prev?.dockKey === targetDockKey ? null : prev));
+          setCheckedOpenNotice({ dockKey: targetDockKey, message: QUESTION_STILL_OPEN_NOTICE });
+          return;
+        }
+        setUncertainDock({ dockKey: targetDockKey, checkState: "error", message: result.message });
+      }
+    } finally {
+      questionCheckInFlightRef.current = false;
+    }
+  };
 
   const stopMutation = useMutation({
     networkMode: "always",
@@ -546,6 +656,7 @@ export function ThreadView({
     },
     onSuccess: (requestId) => {
       setClosedRequestIds((prev) => new Set(prev).add(requestId));
+      setUncertainDock((prev) => (prev?.dockKey === `respond:${requestId}` ? null : prev));
       void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
     },
     onError: (e) => {
@@ -764,13 +875,17 @@ export function ThreadView({
                     offline={offline}
                     disabledReason={readOnlyReason}
                     errorText={questionError}
+                    unknownOutcome={isDockUncertain}
+                    checkFirstState={activeCheckFirstState}
+                    checkFirstMessage={activeCheckFirstMessage}
+                    onCheckFirst={() => void handleCheckFirstQuestion()}
                     onExpandedChange={(expanded) =>
                       setCollapsedDockKey(expanded ? null : activeDockKey)
                     }
                     onCancel={
                       activeRespondQuestion?.mcpServer
                         ? () => {
-                            if (questionInFlightRef.current) return;
+                            if (questionInFlightRef.current || isDockUncertain) return;
                             questionInFlightRef.current = true;
                             respondMutation.mutate({
                               requestId: activeRespondQuestion.requestId,
@@ -781,11 +896,14 @@ export function ThreadView({
                     }
                     onStop={
                       activeRespondQuestion
-                        ? () => stopMutation.mutate(activeRespondQuestion.requestId)
+                        ? () => {
+                            if (isDockUncertain) return;
+                            stopMutation.mutate(activeRespondQuestion.requestId);
+                          }
                         : undefined
                     }
                     onSubmit={(answers) => {
-                      if (questionInFlightRef.current) return;
+                      if (questionInFlightRef.current || isDockUncertain) return;
                       if (activeRespondQuestion) {
                         questionInFlightRef.current = true;
                         respondMutation.mutate({

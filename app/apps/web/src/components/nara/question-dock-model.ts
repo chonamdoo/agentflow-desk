@@ -1,4 +1,5 @@
 import {
+  type A2UiComponentNode,
   type AnswerFormat,
   extractA2UiButtonTexts,
   hasA2UiScriptInjection,
@@ -9,7 +10,7 @@ import {
   isRejectedA2UiCatalogComponent,
   nodeAsksForSecret,
   parseNumberAnswer,
-  type A2UiComponentNode,
+  type SessionSnapshot,
 } from "@codeden/contracts";
 
 export interface QuestionDockOption {
@@ -42,6 +43,14 @@ export type QuestionAnswerMap = Readonly<Record<string, readonly string[]>>;
 export type QuestionTextMap = Readonly<Record<string, string>>;
 
 export type RespondErrorKind = "already_settled" | "turn_not_active" | "view_only" | "other";
+export type QuestionCheckFirstState = "idle" | "checking" | "error";
+
+export const QUESTION_STILL_OPEN_NOTICE =
+  "확인했어요. 아직 답이 반영되지 않았어요. 내용을 확인한 뒤 다시 보내 주세요.";
+export const QUESTION_UNKNOWN_OUTCOME_NOTICE =
+  "답이 전달됐는지 확인하지 못했어요. 다시 보내지 말고 먼저 확인해 주세요.";
+export const QUESTION_CHECKING_NOTICE = "처리 결과를 확인하는 중이에요. 답을 다시 보내지 않아요.";
+export const QUESTION_CHECK_FAILED_NOTICE = "처리 결과를 확인하지 못했어요. 다시 확인해 주세요.";
 
 const RECOMMENDED_MARKER_RE = /^\((?:추천|Recommended)\)\s*|\s*\((?:추천|Recommended)\)$/i;
 const EDITABLE_SELECTOR = "input, textarea, select, [contenteditable]";
@@ -454,4 +463,83 @@ export function classifyRespondError(error: unknown): RespondErrorKind {
     return "view_only";
   }
   return "other";
+}
+
+export function isUncertainQuestionOutcomeError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as {
+    status?: unknown;
+    code?: unknown;
+    timedOut?: unknown;
+  };
+  const code = typeof record.code === "string" ? record.code : "";
+  if (code === "offline") return false;
+  const kind = classifyRespondError(error);
+  if (kind === "already_settled" || kind === "turn_not_active" || kind === "view_only") {
+    return false;
+  }
+  if (
+    record.timedOut === true ||
+    code === "af_timeout" ||
+    code === "timeout" ||
+    code === "network"
+  ) {
+    return true;
+  }
+  if (typeof record.status !== "number") return true;
+  return record.status === 0 || record.status === 408 || record.status >= 500;
+}
+
+export type QuestionOutcomeCheckResult =
+  | { readonly kind: "settled"; readonly item?: ItemOf<"user_question"> }
+  | { readonly kind: "open" }
+  | { readonly kind: "missing" }
+  | { readonly kind: "error"; readonly message: string };
+
+export function findUserQuestionInSnapshots(
+  snapshots: readonly SessionSnapshot[],
+  itemId: string,
+  requestId: string,
+): ItemOf<"user_question"> | undefined {
+  for (const snapshot of snapshots) {
+    const pools = snapshot.focused ? [snapshot.items, snapshot.focused.items] : [snapshot.items];
+    for (const pool of pools) {
+      for (const entry of pool) {
+        if (
+          entry.item.kind === "user_question" &&
+          (entry.item.id === itemId || entry.item.requestId === requestId)
+        ) {
+          return entry.item;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+export function evaluateExpressReplyInSnapshots(
+  snapshots: readonly SessionSnapshot[],
+  messageId: string,
+  payload: QuestionDockPayload,
+): "settled" | "open" | "missing" {
+  let sawCard = false;
+  for (const snapshot of snapshots) {
+    const pools = snapshot.focused ? [snapshot.items, snapshot.focused.items] : [snapshot.items];
+    for (const pool of pools) {
+      const cardIndex = pool.findIndex((entry) => entry.item.id === messageId);
+      if (cardIndex < 0) continue;
+      sawCard = true;
+      for (let i = cardIndex + 1; i < pool.length; i += 1) {
+        const entry = pool[i]?.item;
+        if (
+          entry?.kind === "user_message" &&
+          entry.input.text &&
+          matchesA2UiExpressReply(payload, entry.input.text)
+        ) {
+          return "settled";
+        }
+      }
+    }
+  }
+  return sawCard ? "open" : "missing";
 }

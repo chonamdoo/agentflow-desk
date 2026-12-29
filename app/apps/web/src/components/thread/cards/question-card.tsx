@@ -1,4 +1,4 @@
-import type { ItemOf, RuntimeResponse, Snapshot } from "@codeden/contracts";
+import type { ItemOf, RuntimeResponse } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { MessageCircleQuestion } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
@@ -6,9 +6,14 @@ import { toast } from "sonner";
 import {
   classifyRespondError,
   fromUserQuestionItem,
+  isUncertainQuestionOutcomeError,
   NaraQuestionAnsweredSummary,
   NaraQuestionClosedNotice,
   NaraQuestionDock,
+  patchInboxRequestStatus,
+  QUESTION_STILL_OPEN_NOTICE,
+  type QuestionCheckFirstState,
+  recheckRespondQuestionOutcome,
 } from "@/components/nara";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
@@ -37,9 +42,33 @@ export function QuestionCard({
   const readOnlyReason = useReadOnlyReason();
   const offline = useClientDisconnected();
   const inFlightRef = useRef(false);
+  const checkInFlightRef = useRef(false);
+  const [syncedRequestId, setSyncedRequestId] = useState(item.requestId);
   const [closed, setClosed] = useState(false);
-  const payload = useMemo(() => fromUserQuestionItem(item), [item]);
-  const pending = item.status === "in_progress";
+  const [unknownOutcome, setUnknownOutcome] = useState(false);
+  const [checkFirstState, setCheckFirstState] = useState<QuestionCheckFirstState>("idle");
+  const [checkFirstMessage, setCheckFirstMessage] = useState<string | null>(null);
+  const [errorText, setErrorText] = useState<string | null>(null);
+  const [checkedItem, setCheckedItem] = useState<ItemOf<"user_question"> | null>(null);
+
+  if (syncedRequestId !== item.requestId) {
+    setSyncedRequestId(item.requestId);
+    setClosed(false);
+    setUnknownOutcome(false);
+    setCheckFirstState("idle");
+    setCheckFirstMessage(null);
+    setErrorText(null);
+    setCheckedItem(null);
+  }
+
+  const effectiveItem =
+    item.status !== "in_progress"
+      ? item
+      : checkedItem && checkedItem.requestId === item.requestId
+        ? checkedItem
+        : item;
+  const payload = useMemo(() => fromUserQuestionItem(effectiveItem), [effectiveItem]);
+  const pending = effectiveItem.status === "in_progress";
   const isClosed = closedProp || closed;
 
   const submit = useMutation({
@@ -51,21 +80,12 @@ export function QuestionCard({
       }
       return client.respond(sessionId, item.requestId, response);
     },
+    onMutate: () => {
+      setErrorText(null);
+      setCheckFirstMessage(null);
+    },
     onSuccess: () => {
-      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-        s
-          ? {
-              ...s,
-              inbox: s.inbox.map((entry) =>
-                entry.sessionId === sessionId &&
-                entry.requestId === item.requestId &&
-                entry.status === "open"
-                  ? { ...entry, status: "resolved" }
-                  : entry,
-              ),
-            }
-          : s,
-      );
+      patchInboxRequestStatus(queryClient, sessionId, item.requestId, "resolved");
       void queryClient.invalidateQueries({ queryKey: snapshotKey });
       void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
     },
@@ -75,8 +95,19 @@ export function QuestionCard({
       const kind = classifyRespondError(e);
       if (kind === "already_settled" || kind === "turn_not_active") {
         setClosed(true);
+        setUnknownOutcome(false);
+        setCheckFirstState("idle");
+        setCheckFirstMessage(null);
         return;
       }
+      if (isUncertainQuestionOutcomeError(e)) {
+        setUnknownOutcome(true);
+        setCheckFirstState("idle");
+        setCheckFirstMessage(null);
+        setErrorText(null);
+        return;
+      }
+      setErrorText(e.message);
       toast.error("Couldn't send your answer", { description: e.message });
     },
     onSettled: () => {
@@ -84,13 +115,60 @@ export function QuestionCard({
     },
   });
 
+  const handleCheckFirst = async () => {
+    if (checkInFlightRef.current) return;
+    checkInFlightRef.current = true;
+    setCheckFirstState("checking");
+    setCheckFirstMessage(null);
+    try {
+      const result = await recheckRespondQuestionOutcome({
+        client,
+        queryClient,
+        sessionId,
+        itemId: item.id,
+        requestId: item.requestId,
+        lang,
+      });
+      if (result.kind === "settled") {
+        if (result.item) setCheckedItem(result.item);
+        setUnknownOutcome(false);
+        setCheckFirstState("idle");
+        setCheckFirstMessage(null);
+        return;
+      }
+      if (result.kind === "missing") {
+        setClosed(true);
+        setUnknownOutcome(false);
+        setCheckFirstState("idle");
+        setCheckFirstMessage(null);
+        return;
+      }
+      if (result.kind === "open") {
+        setUnknownOutcome(false);
+        setCheckFirstState("idle");
+        setCheckFirstMessage(QUESTION_STILL_OPEN_NOTICE);
+        return;
+      }
+      setCheckFirstState("error");
+      setCheckFirstMessage(result.message);
+    } finally {
+      checkInFlightRef.current = false;
+    }
+  };
+
   if (!pending) {
     return (
       <NaraQuestionAnsweredSummary
         payload={payload}
-        answers={item.answers ?? {}}
-        status={item.status === "completed" ? "completed" : item.status === "declined" ? "declined" : "cancelled"}
-        decidedBy={item.decidedBy}
+        answers={effectiveItem.answers ?? {}}
+        status={
+          effectiveItem.status === "completed"
+            ? "completed"
+            : effectiveItem.status === "declined"
+              ? "declined"
+              : "cancelled"
+        }
+        decidedBy={effectiveItem.decidedBy}
       />
     );
   }
@@ -114,7 +192,14 @@ export function QuestionCard({
   }
 
   const sendResponse = (response: RuntimeResponse) => {
-    if (inFlightRef.current || submit.isPending || submit.isSuccess || readOnlyReason || offline) {
+    if (
+      inFlightRef.current ||
+      submit.isPending ||
+      submit.isSuccess ||
+      unknownOutcome ||
+      readOnlyReason ||
+      offline
+    ) {
       return;
     }
     inFlightRef.current = true;
@@ -128,6 +213,11 @@ export function QuestionCard({
       pending={submit.isPending || submit.isSuccess}
       offline={offline}
       disabledReason={readOnlyReason}
+      errorText={errorText}
+      unknownOutcome={unknownOutcome}
+      checkFirstState={checkFirstState}
+      checkFirstMessage={checkFirstMessage}
+      onCheckFirst={() => void handleCheckFirst()}
       onSubmit={(answers) => sendResponse({ kind: "answer", answers })}
       onCancel={item.mcpServer ? () => sendResponse({ kind: "cancel" }) : undefined}
     />

@@ -1,0 +1,549 @@
+import type {
+  AssistantGenuiBlock,
+  Item,
+  ItemOf,
+  SessionSnapshot,
+  Snapshot,
+} from "@codeden/contracts";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  evaluateExpressReplyInSnapshots,
+  findUserQuestionInSnapshots,
+  isUncertainQuestionOutcomeError,
+  parseA2UiExpressQuestionCard,
+  QUESTION_CHECK_FAILED_NOTICE,
+  QUESTION_CHECKING_NOTICE,
+  QUESTION_STILL_OPEN_NOTICE,
+  QUESTION_UNKNOWN_OUTCOME_NOTICE,
+} from "@/components/nara";
+import { QuestionCard } from "@/components/thread/cards/question-card";
+import { ThreadView } from "@/components/thread/thread-view";
+import { ApiRequestError } from "@/lib/api/http";
+import { createMockClient } from "@/lib/api/mock";
+import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { useConnectionStore } from "@/stores/connection";
+import { useLayoutStore } from "@/stores/layout";
+import { useTranscriptsStore } from "@/stores/transcripts";
+import { renderWithClient } from "./utils";
+
+const EXPRESS_CARD: Record<string, unknown> = {
+  version: "1.0",
+  surfaceId: "express-check-first",
+  catalogId: "agentflow.a2ui.v1",
+  root: "root",
+  components: [
+    { id: "root", component: "Card", child: "c1" },
+    { id: "c1", component: "Column", children: ["title", "pick", "send"] },
+    { id: "title", component: "Text", text: "배포 확인", variant: "h3" },
+    {
+      id: "pick",
+      component: "ChoicePicker",
+      label: "어떻게 진행할까요?",
+      options: [
+        { id: "ship", label: "배포 진행", recommended: true },
+        { id: "hold", label: "보류" },
+      ],
+      value: { "@path": "/pick" },
+    },
+    {
+      id: "send",
+      component: "Button",
+      label: "보내기",
+      action: { event: { name: "choice.submit", context: { pick: { "@path": "/pick" } } } },
+    },
+  ],
+  dataModel: { pick: "" },
+};
+
+function makeQuestionItem(
+  overrides: Partial<ItemOf<"user_question">> = {},
+): ItemOf<"user_question"> {
+  return {
+    id: "q-item-1",
+    kind: "user_question",
+    status: "in_progress",
+    requestId: "req-q-1",
+    mcpServer: "deploy",
+    questions: [
+      {
+        id: "q0",
+        header: "Deploy",
+        question: "계속 진행할까요?",
+        options: [
+          { id: "yes", label: "진행" },
+          { id: "no", label: "중지" },
+        ],
+        multiSelect: false,
+        allowFreeText: true,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makeSessionSnapshot(
+  sessionId: string,
+  threadId: string,
+  items: Item[],
+  session = makeSession({
+    id: sessionId,
+    role: "agent",
+    status: "waiting",
+    provider: "codex",
+    purpose: "Check first verification",
+    workKey: `issue:${sessionId}`,
+    rootThreadId: threadId,
+  }),
+): SessionSnapshot {
+  const ts = "2026-12-29T06:00:00.000Z";
+  return {
+    session,
+    seq: items.length,
+    earlierTurns: 0,
+    threads: [
+      {
+        id: threadId,
+        sessionId,
+        parentThreadId: null,
+        parentItemId: null,
+        title: null,
+        agentType: null,
+        createdAt: ts,
+      },
+    ],
+    turns: [
+      {
+        id: "t-1",
+        threadId,
+        sessionId,
+        status: items.some((it) => it.status === "in_progress") ? "running" : "completed",
+        kind: "work",
+        startedAt: ts,
+        completedAt: null,
+        error: null,
+      },
+    ],
+    items: items.map((item, position) => ({
+      sessionId,
+      threadId,
+      turnId: "t-1",
+      position,
+      createdAt: ts,
+      updatedAt: ts,
+      item,
+    })),
+  };
+}
+
+function stubViewportObservers() {
+  const origRO = globalThis.ResizeObserver;
+  const rect = {
+    x: 0,
+    y: 0,
+    top: 0,
+    left: 0,
+    right: 390,
+    bottom: 844,
+    width: 390,
+    height: 844,
+    toJSON: () => ({}),
+  } as DOMRect;
+  const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(rect);
+  const clientHeightSpy = vi
+    .spyOn(HTMLElement.prototype, "clientHeight", "get")
+    .mockReturnValue(844);
+  globalThis.ResizeObserver = class {
+    constructor(private readonly cb: ResizeObserverCallback) {}
+    observe(target: Element) {
+      this.cb(
+        [{ target, contentRect: rect } as ResizeObserverEntry],
+        this as unknown as ResizeObserver,
+      );
+    }
+    unobserve() {}
+    disconnect() {}
+  };
+  return () => {
+    globalThis.ResizeObserver = origRO;
+    rectSpy.mockRestore();
+    clientHeightSpy.mockRestore();
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  useConnectionStore.setState({ viewOnly: false, disconnected: false });
+  useLayoutStore.setState({ childThread: null });
+  useTranscriptsStore.setState({ byId: {} });
+  vi.restoreAllMocks();
+});
+
+describe("question uncertain outcome helpers", () => {
+  it("classifies uncertain vs definite question response errors", () => {
+    expect(
+      isUncertainQuestionOutcomeError(new ApiRequestError(0, "network", "Can't reach server")),
+    ).toBe(true);
+    expect(isUncertainQuestionOutcomeError(new ApiRequestError(408, "http_error", "timeout"))).toBe(
+      true,
+    );
+    expect(
+      isUncertainQuestionOutcomeError(new ApiRequestError(502, "http_error", "bad gateway")),
+    ).toBe(true);
+    expect(
+      isUncertainQuestionOutcomeError(new ApiRequestError(503, "http_error", "unavailable")),
+    ).toBe(true);
+    expect(
+      isUncertainQuestionOutcomeError(new ApiRequestError(504, "http_error", "gateway timeout")),
+    ).toBe(true);
+    expect(
+      isUncertainQuestionOutcomeError(
+        new ApiRequestError(200, "af_timeout", "timed out", { timedOut: true }),
+      ),
+    ).toBe(true);
+    expect(isUncertainQuestionOutcomeError(new SyntaxError("Unexpected end of JSON input"))).toBe(
+      true,
+    );
+
+    expect(isUncertainQuestionOutcomeError(new ApiRequestError(0, "offline", "offline"))).toBe(
+      false,
+    );
+    expect(
+      isUncertainQuestionOutcomeError(new ApiRequestError(400, "invalid_request", "bad input")),
+    ).toBe(false);
+    expect(
+      isUncertainQuestionOutcomeError(new ApiRequestError(403, "readonly_forbidden", "readonly")),
+    ).toBe(false);
+    expect(
+      isUncertainQuestionOutcomeError(
+        new ApiRequestError(409, "request_already_settled", "settled"),
+      ),
+    ).toBe(false);
+    expect(
+      isUncertainQuestionOutcomeError(new ApiRequestError(409, "turn_not_active", "inactive")),
+    ).toBe(false);
+  });
+
+  it("finds user_question items and express replies from snapshot pools", () => {
+    const q = makeQuestionItem();
+    const snap = makeSessionSnapshot("s1", "th-1", [q]);
+    expect(findUserQuestionInSnapshots([snap], "q-item-1", "req-q-1")?.id).toBe("q-item-1");
+
+  const parsed = parseA2UiExpressQuestionCard(EXPRESS_CARD);
+  expect(parsed).not.toBeNull();
+  if (!parsed) throw new Error("Expected parsed Express card");
+    const openSnap = makeSessionSnapshot("s1", "th-1", [
+      {
+        id: "a-1",
+        kind: "assistant_message",
+        status: "completed",
+        text: "배포할까요?",
+        genuiBlocks: [
+          {
+            blockId: "b-1",
+            fenceIndex: 0,
+            block: { kind: "choice_list", title: "배포 확인", options: [] },
+            a2ui: EXPRESS_CARD as unknown as AssistantGenuiBlock["a2ui"],
+          },
+        ],
+      },
+    ]);
+    expect(evaluateExpressReplyInSnapshots([openSnap], "a-1", parsed)).toBe("open");
+
+    const cardEntry = openSnap.items[0];
+    if (!cardEntry) throw new Error("Expected card item");
+    const settledSnap = makeSessionSnapshot("s1", "th-1", [
+      cardEntry.item,
+      {
+        id: "u-1",
+        kind: "user_message",
+        status: "completed",
+        input: { text: "배포 확인\n어떻게 진행할까요?: 배포 진행", attachments: [] },
+      },
+    ]);
+    expect(evaluateExpressReplyInSnapshots([settledSnap], "a-1", parsed)).toBe("settled");
+    expect(evaluateExpressReplyInSnapshots([settledSnap], "missing-id", parsed)).toBe("missing");
+  });
+});
+
+describe("QuestionCard uncertain outcome check-first flow", () => {
+  it("hides mutation controls, handles loading/error/open states, preserves answer, and settles without resending", async () => {
+    const item = makeQuestionItem();
+    const client = createMockClient();
+    const respond = vi
+      .spyOn(client, "respond")
+      .mockRejectedValueOnce(new ApiRequestError(0, "network", "Connection dropped"));
+
+    const getSessionSnapshot = vi.spyOn(client, "getSessionSnapshot");
+    const checkGate = Promise.withResolvers<SessionSnapshot>();
+    getSessionSnapshot.mockImplementationOnce(() => checkGate.promise);
+
+    renderWithClient(<QuestionCard item={item} sessionId="s-card" />, client);
+
+    const input = screen.getByTestId("question-dock-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "배포 메모 유지" } });
+    fireEvent.click(screen.getByTestId("question-dock-submit"));
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("nara-ask-check-first")).toHaveLength(1);
+    });
+    expect(screen.queryByTestId("question-dock-submit")).toBeNull();
+    expect(screen.queryByTestId("question-dock-cancel")).toBeNull();
+    expect(screen.getByTestId("nara-question-card").getAttribute("data-unknown")).toBe("true");
+    expect(screen.getByTestId("question-dock-outcome-notice").textContent).toBe(
+      QUESTION_UNKNOWN_OUTCOME_NOTICE,
+    );
+    expect(input.value).toBe("배포 메모 유지");
+    expect(input.disabled).toBe(true);
+    expect((screen.getByTestId("question-dock-option-0") as HTMLButtonElement).disabled).toBe(true);
+    expect(respond).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(respond).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId("nara-ask-check-first"));
+    await waitFor(() => {
+      expect(screen.getByTestId("nara-question-card").getAttribute("data-state")).toBe("loading");
+    });
+    expect((screen.getByTestId("nara-ask-check-first") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("nara-ask-check-first").textContent).toBe("확인 중…");
+    expect(screen.getByTestId("question-dock-outcome-notice").textContent).toBe(
+      QUESTION_CHECKING_NOTICE,
+    );
+
+    await act(async () => {
+      checkGate.reject(new ApiRequestError(503, "http_error", "Still unreachable"));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("nara-question-card").getAttribute("data-state")).toBe("failed");
+    });
+    expect(screen.getByTestId("question-dock-outcome-notice").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("question-dock-outcome-notice").textContent).toContain(
+      QUESTION_CHECK_FAILED_NOTICE,
+    );
+    expect(screen.queryByTestId("question-dock-submit")).toBeNull();
+    expect(respond).toHaveBeenCalledTimes(1);
+
+    getSessionSnapshot.mockResolvedValueOnce(makeSessionSnapshot("s-card", "th-card", [item]));
+    fireEvent.click(screen.getByTestId("nara-ask-check-first"));
+    await waitFor(() => {
+      expect(screen.getByTestId("question-dock-submit")).toBeTruthy();
+    });
+    expect(screen.getByTestId("question-dock-cancel")).toBeTruthy();
+    expect(screen.queryByTestId("nara-ask-check-first")).toBeNull();
+    expect(screen.getByTestId("question-dock-outcome-notice").textContent).toBe(
+      QUESTION_STILL_OPEN_NOTICE,
+    );
+    expect(input.value).toBe("배포 메모 유지");
+    expect(respond).toHaveBeenCalledTimes(1);
+
+    respond.mockRejectedValueOnce(new ApiRequestError(504, "http_error", "Gateway timeout"));
+    fireEvent.click(screen.getByTestId("question-dock-submit"));
+    await waitFor(() => {
+      expect(screen.getByTestId("nara-ask-check-first")).toBeTruthy();
+    });
+    expect(respond).toHaveBeenCalledTimes(2);
+
+    getSessionSnapshot.mockResolvedValueOnce(
+      makeSessionSnapshot("s-card", "th-card", [
+        makeQuestionItem({ status: "completed", answers: { q0: ["yes"] } }),
+      ]),
+    );
+    fireEvent.click(screen.getByTestId("nara-ask-check-first"));
+    await waitFor(() => {
+      expect(screen.getByTestId("answered-question-card")).toBeTruthy();
+    });
+    expect(screen.getByTestId("answered-question-card").textContent).toContain("진행");
+    expect(respond).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not enter unknownOutcome on definite 400 rejection", async () => {
+    const item = makeQuestionItem();
+    const client = createMockClient();
+    vi.spyOn(client, "respond").mockRejectedValueOnce(
+      new ApiRequestError(400, "invalid_request", "Bad answer format"),
+    );
+
+    renderWithClient(<QuestionCard item={item} sessionId="s-card-400" />, client);
+    fireEvent.click(screen.getByTestId("question-dock-option-0"));
+    fireEvent.click(screen.getByTestId("question-dock-submit"));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("Bad answer format");
+    });
+    expect(screen.queryByTestId("nara-ask-check-first")).toBeNull();
+    expect(screen.getByTestId("question-dock-submit")).toBeTruthy();
+  });
+});
+
+describe("ThreadView docked question uncertain outcome check-first flow", () => {
+  it("requeries real docked /respond question at 390px phone viewport without resending mutation", async () => {
+    const restoreObservers = stubViewportObservers();
+    try {
+      const baseClient = createMockClient();
+      const baseSnap = await baseClient.getSnapshot();
+      const sessionId = "s-thread-respond-uncertain";
+      const threadId = `th-${sessionId}`;
+      const session = makeSession({
+        id: sessionId,
+        projectId: baseSnap.projects[0]?.id ?? "p-storefront",
+        role: "agent",
+        status: "waiting",
+        provider: "codex",
+        purpose: "Docked respond uncertain check-first",
+        workKey: `issue:${sessionId}`,
+        rootThreadId: threadId,
+      });
+      const openItem = makeQuestionItem();
+      const settledItem = makeQuestionItem({ status: "completed", answers: { q0: ["yes"] } });
+      let currentSnapshot = makeSessionSnapshot(sessionId, threadId, [openItem], session);
+      let failSnapshotReads = false;
+
+      const client = {
+        ...baseClient,
+        getSnapshot: async (): Promise<Snapshot> => ({
+          ...baseSnap,
+          sessions: [session, ...baseSnap.sessions],
+        }),
+        getSessionSnapshot: vi.fn(async () => {
+          if (failSnapshotReads) {
+            throw new ApiRequestError(0, "network", "Still unreachable");
+          }
+          return currentSnapshot;
+        }),
+        respond: vi.fn(async () => {
+          currentSnapshot = makeSessionSnapshot(sessionId, threadId, [settledItem], {
+            ...session,
+            status: "running",
+          });
+          failSnapshotReads = true;
+          throw new ApiRequestError(0, "network", "Response lost");
+        }),
+      };
+
+      renderWithClient(<ThreadView sessionId={sessionId} />, client);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("nara-question-dock")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByTestId("question-dock-option-0"));
+      fireEvent.click(screen.getByTestId("question-dock-submit"));
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("nara-ask-check-first")).toHaveLength(1);
+      });
+      expect(screen.queryByTestId("question-dock-submit")).toBeNull();
+      expect(screen.queryByTestId("question-dock-cancel")).toBeNull();
+      expect(screen.queryByTestId("question-dock-stop")).toBeNull();
+      expect(client.respond).toHaveBeenCalledTimes(1);
+
+      failSnapshotReads = false;
+      const callsBeforeCheck = client.getSessionSnapshot.mock.calls.length;
+      fireEvent.click(screen.getByTestId("nara-ask-check-first"));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("nara-question-dock")).toBeNull();
+      });
+      expect(screen.getByTestId("answered-question-card").textContent).toContain("진행");
+      expect(client.getSessionSnapshot.mock.calls.length).toBeGreaterThan(callsBeforeCheck);
+      expect(client.respond).toHaveBeenCalledTimes(1);
+    } finally {
+      restoreObservers();
+    }
+  });
+
+  it("requeries docked A2UI Express question after uncertain sendMessage failure without resending", async () => {
+    const restoreObservers = stubViewportObservers();
+    try {
+      const baseClient = createMockClient();
+      const baseSnap = await baseClient.getSnapshot();
+      const sessionId = "s-thread-express-uncertain";
+      const threadId = `th-${sessionId}`;
+      const session = makeSession({
+        id: sessionId,
+        projectId: baseSnap.projects[0]?.id ?? "p-storefront",
+        role: "agent",
+        status: "idle",
+        provider: "codex",
+        purpose: "Docked express uncertain check-first",
+        workKey: `issue:${sessionId}`,
+        rootThreadId: threadId,
+      });
+      const cardItem: Item = {
+        id: "a-express-1",
+        kind: "assistant_message",
+        status: "completed",
+        text: "배포할까요?",
+        genuiBlocks: [
+          {
+            blockId: "b-express-1",
+            fenceIndex: 0,
+            block: { kind: "choice_list", title: "배포 확인", options: [] },
+            a2ui: EXPRESS_CARD as unknown as AssistantGenuiBlock["a2ui"],
+          },
+        ],
+      };
+      let currentSnapshot = makeSessionSnapshot(sessionId, threadId, [cardItem], session);
+      let failSnapshotReads = false;
+
+      const client = {
+        ...baseClient,
+        getSnapshot: async (): Promise<Snapshot> => ({
+          ...baseSnap,
+          sessions: [session, ...baseSnap.sessions],
+        }),
+        getSessionSnapshot: vi.fn(async () => {
+          if (failSnapshotReads) {
+            throw new ApiRequestError(504, "http_error", "Still timing out");
+          }
+          return currentSnapshot;
+        }),
+        sendMessage: vi.fn(async () => {
+          currentSnapshot = makeSessionSnapshot(
+            sessionId,
+            threadId,
+            [
+              cardItem,
+              {
+                id: "u-express-reply",
+                kind: "user_message",
+                status: "completed",
+                input: { text: "배포 확인\n어떻게 진행할까요?: 배포 진행", attachments: [] },
+              },
+            ],
+            { ...session, status: "running" },
+          );
+          failSnapshotReads = true;
+          throw new ApiRequestError(504, "http_error", "Gateway timeout");
+        }),
+      };
+
+      renderWithClient(<ThreadView sessionId={sessionId} />, client);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("nara-question-dock")).toBeTruthy();
+      });
+      expect(screen.getByTestId("nara-question-dock").getAttribute("data-question-via")).toBe(
+        "messages",
+      );
+      fireEvent.click(screen.getByTestId("question-dock-option-0"));
+      fireEvent.click(screen.getByTestId("question-dock-submit"));
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId("nara-ask-check-first")).toHaveLength(1);
+      });
+      expect(screen.queryByTestId("question-dock-submit")).toBeNull();
+      expect(client.sendMessage).toHaveBeenCalledTimes(1);
+
+      failSnapshotReads = false;
+      fireEvent.click(screen.getByTestId("nara-ask-check-first"));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("nara-question-dock")).toBeNull();
+      });
+      expect(client.sendMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      restoreObservers();
+    }
+  });
+});
