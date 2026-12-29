@@ -25,9 +25,13 @@ pub enum TelegramReceiveStep {
     Running,
 }
 
+pub fn connector_supports_auto_receive(kind: &str) -> bool {
+    kind == "telegram"
+}
+
 impl ConnectorRuntimeRecord {
     pub fn auto_receive(&self) -> Option<bool> {
-        (self.kind == "telegram").then(|| {
+        connector_supports_auto_receive(&self.kind).then(|| {
             self.config_nonsecret
                 .get(AUTO_RECEIVE_KEY)
                 .and_then(Value::as_bool)

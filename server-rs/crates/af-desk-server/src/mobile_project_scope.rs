@@ -601,6 +601,11 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::ProjectScopedFilter,
     ),
     route_policy(
+        "/api/connections/capabilities",
+        "/api/connections/capabilities",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
         "/api/remote-image/*",
         "/api/remote-image/grant-1",
         MobileReadScopePolicy::GlobalSafeNoProjectData,

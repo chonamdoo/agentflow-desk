@@ -4361,3 +4361,127 @@ async fn a_send_cut_off_by_a_restart_is_unknown_and_never_repeated() {
     assert_eq!(rig.sent(), 1, "a restart sends nothing again");
     rig.stop().await;
 }
+
+#[tokio::test]
+async fn connections_capabilities_endpoint_enforces_auth_and_exposes_real_matrix() {
+    let rig = PhoneRig::start("conn-caps").await;
+    let port = rig.srv.port();
+
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let unauth_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/connections/capabilities")
+        .header("host", format!("127.0.0.1:{port}"))
+        .body(Full::new(bytes::Bytes::new()))
+        .expect("build req");
+    let unauth_resp = sender.send_request(unauth_req).await.expect("send req");
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut post_sender, post_conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = post_conn.await;
+    });
+    let post_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/connections/capabilities")
+        .header("host", format!("127.0.0.1:{port}"))
+        .header(AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(bytes::Bytes::from_static(b"{}")))
+        .expect("build req");
+    let post_resp = post_sender.send_request(post_req).await.expect("send req");
+    assert_eq!(post_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        post_resp
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        post_resp
+            .headers()
+            .get(http::header::ALLOW)
+            .and_then(|v| v.to_str().ok()),
+        Some("GET")
+    );
+
+    let project_id = rig.project("caps-proj").await;
+    let standard = rig.phone("mobile:standard", &[]).await;
+    let project_scoped = rig.phone("mobile:standard", &[project_id.as_str()]).await;
+    let readonly = rig.phone("mobile:readonly", &[]).await;
+    let project_readonly = rig.phone("mobile:readonly", &[project_id.as_str()]).await;
+
+    for token in [
+        TOKEN,
+        standard.as_str(),
+        project_scoped.as_str(),
+        readonly.as_str(),
+        project_readonly.as_str(),
+    ] {
+        let (st, cache_ctrl, body) = http_as(
+            port,
+            token,
+            Method::GET,
+            "/api/connections/capabilities",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(cache_ctrl.as_deref(), Some("no-store"));
+
+        let channels = body["channels"].as_array().expect("channels array");
+        let by_id = |id: &str| {
+            channels
+                .iter()
+                .find(|entry| entry["id"] == id)
+                .unwrap_or_else(|| panic!("missing channel {id}"))
+        };
+
+        assert_eq!(by_id("gmail")["canSendAfterApproval"], true);
+        assert_eq!(by_id("gmail")["canDraft"], true);
+        assert_eq!(by_id("imap")["canSendAfterApproval"], false);
+        assert_eq!(by_id("imap")["supportsSmtp"], false);
+        assert_eq!(by_id("imap")["readOnlyMode"], true);
+        assert_eq!(by_id("threads")["canSendAfterApproval"], true);
+        assert_eq!(by_id("threads")["readOnlyMode"], false);
+        assert_eq!(by_id("threads")["canDraft"], false);
+        assert_eq!(by_id("linkedin")["canReceive"], false);
+        assert_eq!(by_id("x")["canReceive"], false);
+        assert_eq!(by_id("telegram")["supportsAutoIngest"], true);
+        assert_eq!(body["mcp"]["desktopOnlyInstall"], true);
+        assert_eq!(
+            body["mcp"]["scopeModes"],
+            json!(["all_allowed_bots", "selected_bots_only"])
+        );
+        assert_eq!(body["externalBots"]["pairingSupported"], false);
+        assert_eq!(body["externalBots"]["optInDefaultOff"], true);
+        assert_eq!(
+            body["externalBots"]["fixedSecurityLocks"],
+            json!(["read_only", "no_tools", "no_host_access"])
+        );
+        assert_eq!(body["externalBots"]["oneClickRevoke"], true);
+        assert_eq!(
+            body["externalBots"]["catalog"],
+            json!([
+                { "id": "muse_ai", "status": "planned" },
+                { "id": "pickle", "status": "planned" }
+            ])
+        );
+    }
+
+    rig.stop().await;
+}

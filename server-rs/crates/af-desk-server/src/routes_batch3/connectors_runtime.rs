@@ -2119,6 +2119,13 @@ fn telegram_updates_url(
     Ok(format!("{base}/bot{token}/getUpdates?{query}"))
 }
 
+pub(crate) fn supports_receive(kind: &str) -> bool {
+    matches!(
+        kind,
+        "gmail" | "slack" | "telegram" | "discord" | "whatsapp" | "threads" | "imap_smtp"
+    )
+}
+
 fn build_sync_spec(
     rec: &ConnectorRuntimeRecord,
     secrets: &Map<String, Value>,
@@ -3023,6 +3030,13 @@ pub async fn handle_connector_send_request(
 
 pub use crate::mcp_contract::{WorkSendShape, work_send_shape};
 
+pub(crate) fn supports_outbound_send(kind: &str) -> bool {
+    matches!(
+        kind,
+        "gmail" | "slack" | "telegram" | "discord" | "whatsapp" | "x" | "threads" | "linkedin"
+    )
+}
+
 fn build_outbound_send_spec(
     rec: &ConnectorRuntimeRecord,
     secrets: &Map<String, Value>,
@@ -3816,6 +3830,41 @@ mod tests {
         }
         for kind in ["threads", "imap_smtp"] {
             assert!(work_send_shape(kind).is_none(), "{kind}");
+        }
+        for kind in af_desk_db::EXTERNAL_CONNECTOR_KINDS {
+            let rec = ConnectorRuntimeRecord {
+                id: "cap".to_string(),
+                kind: kind.to_string(),
+                label: "cap".to_string(),
+                transport_mode: String::new(),
+                state: String::new(),
+                vault_ref: None,
+                config_nonsecret: json!({}),
+                cursor: json!({}),
+                allowlist: json!([]),
+                bound_bot_count: 0,
+                last_inbound_at: None,
+                last_outbound_at: None,
+                last_error: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            };
+            let preview = OutboundSendPreviewData {
+                connector_id: "cap".to_string(),
+                kind: kind.to_string(),
+                account_label: "cap".to_string(),
+                recipients_or_target: vec!["target".to_string()],
+                subject: Some("subject".to_string()),
+                body_preview: "body".to_string(),
+                attachment_count: 0,
+                attachment_sha256s: Vec::new(),
+                thread_id: None,
+            };
+            assert_eq!(
+                supports_outbound_send(kind),
+                build_outbound_send_spec(&rec, &secrets, &preview).is_ok(),
+                "{kind} supports_outbound_send"
+            );
         }
     }
 
