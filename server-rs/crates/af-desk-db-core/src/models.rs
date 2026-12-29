@@ -1237,6 +1237,8 @@ pub struct UsageReportResponse {
     pub totals: TokenCountsSummary,
     pub previous_totals: TokenCountsSummary,
     pub series: BTreeMap<String, Vec<UsageSeriesRecord>>,
+    #[serde(default)]
+    pub account_series: Vec<UsageSeriesRecord>,
     pub top_sessions: Vec<UsageSessionRowRecord>,
     pub automations: UsageAutomationsSummary,
     pub averages: UsageAveragesSummary,

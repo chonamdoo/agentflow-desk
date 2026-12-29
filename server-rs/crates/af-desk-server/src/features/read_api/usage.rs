@@ -327,13 +327,18 @@ pub async fn handle(
                     &std::collections::BTreeMap::new(),
                     now,
                 )?;
-                Ok(json!({
-                    "hostId": owned_host_id,
+                let mut payload = json!({
                     "windows": enriched_windows,
                     "warnPercent": limits.warn_percent,
                     "billing": limits.billing,
                     "headroom": headroom,
-                }))
+                });
+                if let Some(hid) = owned_host_id
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("hostId".to_string(), Value::String(hid));
+                }
+                Ok(payload)
             })
             .await;
             return Some(match res {
@@ -528,7 +533,11 @@ fn empty_usage_report_for_host(
         days,
         totals: empty.clone(),
         previous_totals: empty,
-        series: std::collections::BTreeMap::new(),
+        series: ["provider", "model", "project", "role", "source"]
+            .into_iter()
+            .map(|dim| (dim.to_string(), Vec::new()))
+            .collect(),
+        account_series: Vec::new(),
         top_sessions: Vec::new(),
         automations: af_desk_db::models::UsageAutomationsSummary {
             manual_cost_usd: 0.0,
@@ -1028,6 +1037,8 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(report["hostId"], "mac-node-a");
         assert_eq!(report["query"]["accountId"], "acc-acme-1");
+        assert!(report["series"].get("account").is_none());
+        assert_eq!(report["accountSeries"][0]["accountId"], "acc-acme-1");
         assert_eq!(report["byAccount"][0]["hostId"], "mac-node-a");
         assert_eq!(report["byAccount"][0]["accountId"], "acc-acme-1");
         assert_eq!(report["dailyByAccount"][0]["date"], "2026-12-05");
@@ -1048,6 +1059,11 @@ mod tests {
         assert_eq!(mismatch["query"]["hostId"], "other-host");
         assert_eq!(mismatch["totals"]["turns"], 0);
         assert_eq!(mismatch["totals"]["usageStatus"], "no_data");
+        for dim in ["provider", "model", "project", "role", "source"] {
+            assert_eq!(mismatch["series"][dim], json!([]));
+        }
+        assert!(mismatch["series"].get("account").is_none());
+        assert_eq!(mismatch["accountSeries"], json!([]));
 
         let (st_bd, bd) = read_json(
             handle(
@@ -1074,6 +1090,20 @@ mod tests {
         .await;
         assert_eq!(st_lim, StatusCode::OK);
         assert_eq!(lim["hostId"], "mac-node-a");
+
+        let no_host_state = HostRuntimeState::new(HostMode::Normal);
+        let no_host_ctx = Batch1Context {
+            host_state: &no_host_state,
+            ..ctx_with_query(Some("headroom=new_task"))
+        };
+        let (st_hr, hr) = read_json(
+            handle("/usage/limits", &no_host_ctx, &setup)
+                .await
+                .expect("headroom response"),
+        )
+        .await;
+        assert_eq!(st_hr, StatusCode::OK);
+        assert!(hr.get("hostId").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

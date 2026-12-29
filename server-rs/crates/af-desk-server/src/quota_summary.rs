@@ -203,6 +203,84 @@ pub(crate) fn window_meta_lookup<'a>(
     meta.get(&key)
 }
 
+struct EvaluatedWindow<'a> {
+    observed_dt: Option<DateTime<Utc>>,
+    reset_state: ResetState<'a>,
+    is_expired: bool,
+    is_stale: bool,
+    is_invalid_ts: bool,
+    is_limited: bool,
+    is_restricted: bool,
+    is_warning: bool,
+    is_ok: bool,
+    used_percent_at: Option<(DateTime<Utc>, &'a str)>,
+    measured_remaining: Option<f64>,
+}
+
+fn evaluate_window_measurement<'a>(
+    w: &'a RateLimitWindowRecord,
+    is_synthetic: bool,
+    now: DateTime<Utc>,
+) -> EvaluatedWindow<'a> {
+    let observed_dt = parse_rfc3339_utc(&w.observed_at);
+    let reset_state = match w.resets_at.as_deref() {
+        None => ResetState::ValidNone,
+        Some(raw) => match parse_rfc3339_utc(raw) {
+            Some(dt) if dt <= now => ResetState::Elapsed,
+            Some(dt) => ResetState::ValidFuture(dt, raw),
+            None => ResetState::Invalid,
+        },
+    };
+    let is_expired =
+        w.status.eq_ignore_ascii_case("expired") || matches!(reset_state, ResetState::Elapsed);
+    let is_invalid_ts = observed_dt.is_none() || matches!(reset_state, ResetState::Invalid);
+    let is_stale = w.stale || w.status.eq_ignore_ascii_case("stale");
+    let is_limited = w.status.eq_ignore_ascii_case("limited");
+    let is_restricted = w.status.eq_ignore_ascii_case("restricted");
+    let is_warning = w.status.eq_ignore_ascii_case("warning");
+    let is_ok = w.status.eq_ignore_ascii_case("ok");
+    let used_percent_at = w
+        .used_percent_at
+        .as_deref()
+        .and_then(|raw| parse_rfc3339_utc(raw).map(|dt| (dt, raw)));
+    let raw_measured = if is_synthetic {
+        None
+    } else {
+        w.used_percent
+            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+    };
+    let measured_remaining = if is_expired || is_stale || is_invalid_ts {
+        None
+    } else {
+        match (raw_measured, observed_dt) {
+            (Some(used), Some(obs_dt)) if is_limited || is_restricted => {
+                let fresh_measurement =
+                    used_percent_at.is_some_and(|(measured_dt, _)| measured_dt >= obs_dt);
+                if used >= 100.0 || fresh_measurement {
+                    Some(normalize_zero(100.0 - used))
+                } else {
+                    None
+                }
+            }
+            (Some(used), Some(_)) => Some(normalize_zero(100.0 - used)),
+            _ => None,
+        }
+    };
+    EvaluatedWindow {
+        observed_dt,
+        reset_state,
+        is_expired,
+        is_stale,
+        is_invalid_ts,
+        is_limited,
+        is_restricted,
+        is_warning,
+        is_ok,
+        used_percent_at,
+        measured_remaining,
+    }
+}
+
 pub fn classify_window_quota_origin(
     window: &RateLimitWindowRecord,
     meta: Option<&WindowScopeMeta>,
@@ -217,32 +295,24 @@ pub fn classify_window_quota_origin(
         source,
         Some(RateLimitObservationSource::OfficialCli | RateLimitObservationSource::RateLimitHeader)
     );
-    let reset_elapsed = window
-        .resets_at
-        .as_deref()
-        .and_then(parse_rfc3339_utc)
-        .is_some_and(|dt| dt <= now);
-    let is_expired = window.status.eq_ignore_ascii_case("expired") || reset_elapsed;
-    let is_stale = window.stale || window.status.eq_ignore_ascii_case("stale");
-    let valid_remaining = window
-        .used_percent
-        .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
-        .map(|used| normalize_zero(100.0 - used));
-    let remaining_is_zero = if verified && !is_expired && !is_stale {
-        valid_remaining.map(|rem| rem == 0.0)
+    let eval = evaluate_window_measurement(window, !verified, now);
+    let remaining_is_zero = if verified {
+        eval.measured_remaining.map(|rem| rem == 0.0)
     } else {
         None
     };
-    let origin = if is_shared {
-        QuotaOrigin::Shared
-    } else if !verified {
+    let origin = if !verified {
         QuotaOrigin::Unknown
-    } else if is_expired || is_stale {
+    } else if eval.is_expired || eval.is_stale || eval.is_invalid_ts {
         QuotaOrigin::Stale
     } else if remaining_is_zero == Some(true) {
         QuotaOrigin::Zero
-    } else if valid_remaining.is_some() {
-        QuotaOrigin::Measured
+    } else if eval.measured_remaining.is_some() {
+        if is_shared {
+            QuotaOrigin::Shared
+        } else {
+            QuotaOrigin::Measured
+        }
     } else {
         QuotaOrigin::Unknown
     };
@@ -411,8 +481,8 @@ pub fn summarize_windows_with_optional_meta(
             _ => {}
         }
 
-        let observed_dt = parse_rfc3339_utc(&w.observed_at);
-        if let Some(dt) = observed_dt {
+        let eval = evaluate_window_measurement(w, is_synthetic, now);
+        if let Some(dt) = eval.observed_dt {
             let replace = latest_any_observed.is_none_or(|(best_dt, best_raw)| {
                 dt.cmp(&best_dt)
                     .then_with(|| best_raw.cmp(w.observed_at.as_str()))
@@ -423,30 +493,16 @@ pub fn summarize_windows_with_optional_meta(
             }
         }
 
-        let reset_state = match w.resets_at.as_deref() {
-            None => ResetState::ValidNone,
-            Some(raw) => match parse_rfc3339_utc(raw) {
-                Some(dt) if dt <= now => ResetState::Elapsed,
-                Some(dt) => ResetState::ValidFuture(dt, raw),
-                None => ResetState::Invalid,
-            },
-        };
-
-        let is_expired =
-            w.status.eq_ignore_ascii_case("expired") || matches!(reset_state, ResetState::Elapsed);
-        let is_invalid_ts = observed_dt.is_none() || matches!(reset_state, ResetState::Invalid);
-        let is_stale = w.stale || w.status.eq_ignore_ascii_case("stale");
-
-        if is_expired {
+        if eval.is_expired {
             has_expired = true;
             continue;
         }
-        if is_stale || is_invalid_ts {
+        if eval.is_stale || eval.is_invalid_ts {
             has_stale = true;
             continue;
         }
 
-        let Some(obs_dt) = observed_dt else {
+        let Some(obs_dt) = eval.observed_dt else {
             continue;
         };
         has_active_window = true;
@@ -461,7 +517,7 @@ pub fn summarize_windows_with_optional_meta(
             latest_active_observed = Some((obs_dt, w.observed_at.as_str()));
         }
 
-        let future_reset = match reset_state {
+        let future_reset = match eval.reset_state {
             ResetState::ValidFuture(dt, raw) => {
                 let replace = earliest_resets.is_none_or(|(best_dt, best_raw)| {
                     dt.cmp(&best_dt).then_with(|| raw.cmp(best_raw)).is_lt()
@@ -474,56 +530,27 @@ pub fn summarize_windows_with_optional_meta(
             _ => None,
         };
 
-        let is_limited = w.status.eq_ignore_ascii_case("limited");
-        let is_restricted = w.status.eq_ignore_ascii_case("restricted");
-        let is_warning = w.status.eq_ignore_ascii_case("warning");
-        let is_ok = w.status.eq_ignore_ascii_case("ok");
-
-        if is_limited {
+        if eval.is_limited {
             has_limited = true;
-        } else if is_restricted {
+        } else if eval.is_restricted {
             has_restricted = true;
-        } else if is_warning {
+        } else if eval.is_warning {
             has_warning = true;
         }
 
-        let used_percent_at = w
-            .used_percent_at
-            .as_deref()
-            .and_then(|raw| parse_rfc3339_utc(raw).map(|dt| (dt, raw)));
-        let raw_measured = if is_synthetic {
-            None
-        } else {
-            w.used_percent
-                .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
-        };
-        let measured_remaining = match raw_measured {
-            Some(used) if is_limited || is_restricted => {
-                let fresh_measurement =
-                    used_percent_at.is_some_and(|(measured_dt, _)| measured_dt >= obs_dt);
-                if used >= 100.0 || fresh_measurement {
-                    Some(normalize_zero(100.0 - used))
-                } else {
-                    None
-                }
-            }
-            Some(used) => Some(normalize_zero(100.0 - used)),
-            None => None,
-        };
-
-        if (is_limited || is_restricted) && measured_remaining.is_none() {
+        if (eval.is_limited || eval.is_restricted) && eval.measured_remaining.is_none() {
             has_unmeasured_active_limit = true;
             continue;
         }
 
-        if (is_ok || is_warning || is_limited || is_restricted)
-            && let Some(remaining_percent) = measured_remaining
+        if (eval.is_ok || eval.is_warning || eval.is_limited || eval.is_restricted)
+            && let Some(remaining_percent) = eval.measured_remaining
         {
             let candidate = LimitingCandidate {
                 window_id: w.window_id.as_str(),
                 remaining_percent,
                 resets_at: future_reset,
-                used_percent_at,
+                used_percent_at: eval.used_percent_at,
                 observed_dt: obs_dt,
             };
             let replace = best_limiting
@@ -1311,5 +1338,94 @@ mod tests {
                 "newcli {window_id}"
             );
         }
+    }
+
+    #[test]
+    fn classify_window_quota_origin_matches_summary_for_unmeasured_limit_invalid_ts_and_shared() {
+        let now = parse_rfc3339_utc("2026-12-29T12:00:00Z").unwrap();
+        let meta = WindowScopeMeta {
+            auth_generation: 1,
+            observation_source: RateLimitObservationSource::OfficialCli,
+            observed_at: "2026-12-29T11:55:00Z".to_string(),
+        };
+        let stale_limited = mk(
+            "weekly",
+            "limited",
+            Some(97.0),
+            Some("2026-12-29T11:40:00Z"),
+            Some("2026-12-29T18:00:00Z"),
+            "2026-12-29T11:55:00Z",
+            false,
+        );
+        let (origin, _, _, is_zero) =
+            classify_window_quota_origin(&stale_limited, Some(&meta), None, now);
+        assert_eq!(origin, QuotaOrigin::Unknown);
+        assert_eq!(is_zero, None);
+
+        let invalid_obs = mk(
+            "weekly",
+            "ok",
+            Some(20.0),
+            Some("2026-12-29T11:40:00Z"),
+            Some("2026-12-29T18:00:00Z"),
+            "not-a-timestamp",
+            false,
+        );
+        let (inv_origin, _, _, inv_zero) =
+            classify_window_quota_origin(&invalid_obs, Some(&meta), None, now);
+        assert_eq!(inv_origin, QuotaOrigin::Stale);
+        assert_eq!(inv_zero, None);
+
+        let invalid_reset = mk(
+            "weekly",
+            "ok",
+            Some(20.0),
+            Some("2026-12-29T11:40:00Z"),
+            Some("bad-reset"),
+            "2026-12-29T11:55:00Z",
+            false,
+        );
+        let (reset_origin, _, _, reset_zero) =
+            classify_window_quota_origin(&invalid_reset, Some(&meta), None, now);
+        assert_eq!(reset_origin, QuotaOrigin::Stale);
+        assert_eq!(reset_zero, None);
+
+        let shared_meta = WindowAccountQuotaMeta {
+            scope: QuotaScope::SharedHost,
+            shared_pool_id: Some("env-1:acme:host".to_string()),
+            shared_pool: true,
+        };
+        let (shared_stale_origin, shared_stale_scope, _, _) =
+            classify_window_quota_origin(&invalid_obs, Some(&meta), Some(&shared_meta), now);
+        assert_eq!(shared_stale_origin, QuotaOrigin::Stale);
+        assert_eq!(shared_stale_scope, QuotaScope::SharedHost);
+
+        let zero_win = mk(
+            "weekly",
+            "limited",
+            Some(100.0),
+            Some("2026-12-29T11:40:00Z"),
+            Some("2026-12-29T18:00:00Z"),
+            "2026-12-29T11:55:00Z",
+            false,
+        );
+        let (shared_zero_origin, shared_zero_scope, _, shared_zero_flag) =
+            classify_window_quota_origin(&zero_win, Some(&meta), Some(&shared_meta), now);
+        assert_eq!(shared_zero_origin, QuotaOrigin::Zero);
+        assert_eq!(shared_zero_scope, QuotaScope::SharedHost);
+        assert_eq!(shared_zero_flag, Some(true));
+
+        let unverified_meta = WindowScopeMeta {
+            observation_source: RateLimitObservationSource::Synthetic,
+            ..meta
+        };
+        let (synth_origin, synth_scope, _, _) = classify_window_quota_origin(
+            &zero_win,
+            Some(&unverified_meta),
+            Some(&shared_meta),
+            now,
+        );
+        assert_eq!(synth_origin, QuotaOrigin::Unknown);
+        assert_eq!(synth_scope, QuotaScope::SharedHost);
     }
 }

@@ -779,8 +779,12 @@ fn usage_report_preserves_account_daily_dates_and_avoids_double_counting() {
         .expect("work day 2");
     assert_eq!(work_d2.totals.total_tokens, 500);
 
-    let account_series = report.series.get("account").expect("account series");
-    for s in account_series {
+    let series_keys: Vec<&str> = report.series.keys().map(String::as_str).collect();
+    assert_eq!(
+        series_keys,
+        vec!["model", "project", "provider", "role", "source"]
+    );
+    for s in &report.account_series {
         let sum_daily: i64 = s.daily_tokens.iter().sum();
         assert_eq!(sum_daily, s.tokens, "series mismatch for {}", s.key);
     }
@@ -851,4 +855,34 @@ fn usage_report_preserves_account_daily_dates_and_avoids_double_counting() {
         assert_eq!(sum_daily, s.tokens, "rfc3339 drop for {}", s.key);
     }
     assert_eq!(rfc_report.totals.total_tokens, 1_100);
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "s-host-alias".to_string(),
+        turn_id: "t-ha1".to_string(),
+        thread_id: "th-ha1".to_string(),
+        provider: "claude".to_string(),
+        account_id: Some("default:claude-code".to_string()),
+        model: "claude-sonnet-5-5".to_string(),
+        role: "agent".to_string(),
+        source: "user".to_string(),
+        input_tokens: 150,
+        output_tokens: 50,
+        ts: Some("2026-12-02T03:00:00Z".to_string()),
+        ..Default::default()
+    })
+    .expect("record legacy host alias");
+    let alias_report = db
+        .usage_report_with_filters(
+            "2026-12-01",
+            "2026-12-02",
+            540,
+            UsageReportFilters {
+                account_id: Some("default:claude"),
+                ..Default::default()
+            },
+        )
+        .expect("alias filtered report");
+    assert_eq!(alias_report.totals.total_tokens, 200);
+    assert_eq!(alias_report.by_account.len(), 1);
+    assert_eq!(alias_report.by_account[0].account_id, "default:claude");
 }

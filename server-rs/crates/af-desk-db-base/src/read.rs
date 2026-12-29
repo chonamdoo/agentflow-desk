@@ -606,11 +606,49 @@ pub fn normalize_usage_provider_id(raw: &str) -> String {
 
 pub fn normalize_usage_account_id(norm_provider: &str, raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        format!("default:{norm_provider}")
-    } else {
-        trimmed.to_string()
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return format!("default:{norm_provider}");
     }
+    if trimmed.eq_ignore_ascii_case("host") {
+        return format!("host:{norm_provider}");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(suffix) = lower.strip_prefix("default:") {
+        let norm_suffix = normalize_usage_provider_id(suffix);
+        if norm_suffix == norm_provider {
+            return format!("default:{norm_provider}");
+        }
+        return format!("default:{norm_suffix}");
+    }
+    if let Some(suffix) = lower.strip_prefix("host:") {
+        let norm_suffix = normalize_usage_provider_id(suffix);
+        if norm_suffix == norm_provider {
+            return format!("host:{norm_provider}");
+        }
+        return format!("host:{norm_suffix}");
+    }
+    trimmed.to_string()
+}
+
+pub fn resolve_usage_account_id(
+    norm_provider: &str,
+    raw: &str,
+    registered_exact_match: bool,
+) -> String {
+    let trimmed = raw.trim();
+    if registered_exact_match && !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if af_protocol::providers::ProviderId::resolve(norm_provider).is_some_and(|provider| {
+        provider
+            .registration()
+            .legacy_account_aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(trimmed))
+    }) {
+        return format!("default:{norm_provider}");
+    }
+    normalize_usage_account_id(norm_provider, raw)
 }
 
 pub fn usage_account_source(
@@ -910,8 +948,9 @@ pub fn row_matches_filters(
         }
     }
     if let Some(account_id) = filters.account_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let row_account = normalize_usage_account_id(norm_provider, &row.account_id);
-        if row_account != account_id {
+        let row_account = resolve_usage_account_id(norm_provider, &row.account_id, false);
+        let want_account = resolve_usage_account_id(norm_provider, account_id, false);
+        if row_account != want_account {
             return false;
         }
     }
@@ -1530,8 +1569,9 @@ pub fn usage_row_matches_filters_with_account(
         }
     }
     if let Some(want_account) = filters.account_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let row_account = normalize_usage_account_id(norm_provider, account_id);
-        if row_account != want_account {
+        let row_account = resolve_usage_account_id(norm_provider, account_id, false);
+        let want_norm = resolve_usage_account_id(norm_provider, want_account, false);
+        if row_account != want_norm {
             return false;
         }
     }

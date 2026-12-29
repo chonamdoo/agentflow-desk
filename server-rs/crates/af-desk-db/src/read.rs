@@ -2211,7 +2211,12 @@ impl DeskDb {
                     continue;
                 }
                 let norm_provider = normalize_usage_provider_id(&row.provider);
-                let norm_account_id = normalize_usage_account_id(&norm_provider, &row.account_id);
+                let raw_account_trimmed = row.account_id.trim();
+                let registered_exact = account_scopes
+                    .get(raw_account_trimmed)
+                    .is_some_and(|scope| scope.provider == norm_provider);
+                let norm_account_id =
+                    resolve_usage_account_id(&norm_provider, &row.account_id, registered_exact);
                 let registered_match = account_scopes
                     .get(&norm_account_id)
                     .is_some_and(|scope| scope.provider == norm_provider);
@@ -2224,12 +2229,27 @@ impl DeskDb {
                 let account_key = format!("{norm_provider}:{norm_account_id}");
                 let norm_role = normalize_usage_role(&row.role);
                 let norm_source = normalize_usage_source(&row.source, row.automation_id.as_deref());
+                if let Some(want_account) = effective_filters.account_id {
+                    let want_norm = resolve_usage_account_id(
+                        &norm_provider,
+                        want_account,
+                        account_scopes
+                            .get(want_account)
+                            .is_some_and(|scope| scope.provider == norm_provider),
+                    );
+                    if norm_account_id != want_norm {
+                        continue;
+                    }
+                }
                 if !row_matches_filters(
                     &row,
                     &norm_provider,
                     norm_role,
                     norm_source,
-                    &effective_filters,
+                    &UsageReportFilters {
+                        account_id: None,
+                        ..effective_filters
+                    },
                 ) {
                     continue;
                 }
@@ -2506,11 +2526,11 @@ impl DeskDb {
 
             let mut series = BTreeMap::new();
             series.insert("provider".to_string(), finalize_series(series_provider));
-            series.insert("account".to_string(), finalize_series(series_account));
             series.insert("model".to_string(), finalize_series(series_model));
             series.insert("project".to_string(), finalize_series(series_project));
             series.insert("role".to_string(), finalize_series(series_role));
             series.insert("source".to_string(), finalize_series(series_source));
+            let account_series = finalize_series(series_account);
 
             let session_meta = load_session_report_metadata(conn)?;
             let mut merged_prs = 0i64;
@@ -2642,6 +2662,7 @@ impl DeskDb {
                 totals: totals.clone(),
                 previous_totals,
                 series,
+                account_series,
                 top_sessions,
                 automations: UsageAutomationsSummary {
                     manual_cost_usd: round_usd(manual_acc.known_cost_usd),

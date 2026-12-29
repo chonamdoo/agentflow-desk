@@ -169,66 +169,137 @@ fn verified_subject_pool_key(snapshot: &AccountProbeSnapshot) -> Option<(String,
     let org = snapshot
         .bound_org
         .as_deref()
-        .or(snapshot.identity_org.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            snapshot
+                .identity_org
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .map(ToString::to_string);
     Some((subject.to_string(), org))
+}
+
+fn find_root(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+fn union_nodes(parent: &mut [usize], a: usize, b: usize) {
+    let ra = find_root(parent, a);
+    let rb = find_root(parent, b);
+    if ra != rb {
+        if ra < rb {
+            parent[rb] = ra;
+        } else {
+            parent[ra] = rb;
+        }
+    }
+}
+
+fn probe_for_pool_member<'a>(
+    probes: &'a BTreeMap<String, AccountProbeSnapshot>,
+    provider: &str,
+    account_id: &str,
+    source_and_iso: &str,
+    now: DateTime<Utc>,
+) -> Option<&'a AccountProbeSnapshot> {
+    if source_and_iso == "host"
+        && let Ok(kind) = SupportedProvider::from_id(provider)
+    {
+        let default_id = format!("default:{}", kind.id());
+        let host_id = format!("host:{}", kind.id());
+        return resolve_host_probe_snapshot(probes, kind, &default_id, &host_id, now);
+    }
+    probes.get(account_id)
 }
 
 fn resolve_shared_pools_for_accounts(
     members: &[(usize, &str, &str, &str)],
     probes: &BTreeMap<String, AccountProbeSnapshot>,
     host_id: Option<&str>,
-) -> (
-    HashMap<usize, (String, u32, QuotaScope)>,
-    HashMap<usize, (String, u32, QuotaScope)>,
-) {
-    let mut host_pool_members: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut subject_pool_members: HashMap<String, Vec<usize>> = HashMap::new();
+) -> HashMap<usize, (String, u32, QuotaScope)> {
+    let now = Utc::now();
+    let n = members.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut is_host_member = vec![false; n];
+    let mut host_group_first: HashMap<String, usize> = HashMap::new();
+    let mut subject_group_first: HashMap<String, usize> = HashMap::new();
+    let mut member_subject_pool_id: Vec<Option<String>> = vec![None; n];
 
-    for &(idx, provider, account_id, source_and_iso) in members {
+    for (pos, &(idx, provider, account_id, source_and_iso)) in members.iter().enumerate() {
         let norm_provider = normalize_provider_key(provider);
-        let probe = probes.get(account_id);
+        let probe = probe_for_pool_member(probes, provider, account_id, source_and_iso, now);
         let is_host_source = source_and_iso == "host";
         let is_host_shared_account = source_and_iso == "host_default"
             || probe.and_then(|p| p.isolation_status.as_deref()) == Some("host_shared");
         if is_host_source || is_host_shared_account {
-            let pool_id = format_host_pool_id(host_id, &norm_provider);
-            host_pool_members.entry(pool_id).or_default().push(idx);
-            continue;
+            is_host_member[pos] = source_and_iso != "host";
+            let pool_key = format_host_pool_id(host_id, &norm_provider);
+            if let Some(&first) = host_group_first.get(&pool_key) {
+                union_nodes(&mut parent, first, pos);
+            } else {
+                host_group_first.insert(pool_key, pos);
+            }
         }
         if let Some(snap) = probe
             && let Some((subject, org)) = verified_subject_pool_key(snap)
         {
             let pool_id = format_subject_pool_id(host_id, &norm_provider, &subject, org.as_deref());
-            subject_pool_members.entry(pool_id).or_default().push(idx);
+            member_subject_pool_id[pos] = Some(pool_id.clone());
+            if let Some(&first) = subject_group_first.get(&pool_id) {
+                union_nodes(&mut parent, first, pos);
+            } else {
+                subject_group_first.insert(pool_id, pos);
+            }
         }
+        let _ = idx;
     }
 
-    let mut explicit_host_shared = HashMap::new();
-    for (pool_id, pool_members) in host_pool_members {
-        let count = pool_members.len() as u32;
-        let has_registered_host_member = pool_members.iter().any(|&idx| members[idx].3 != "host");
-        if count >= 2 || has_registered_host_member {
-            for idx in pool_members {
-                explicit_host_shared.insert(idx, (pool_id.clone(), count, QuotaScope::SharedHost));
+    let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
+    for pos in 0..n {
+        let root = find_root(&mut parent, pos);
+        components.entry(root).or_default().push(pos);
+    }
+
+    let mut out = HashMap::new();
+    for comp in components.into_values() {
+        let count = comp.len() as u32;
+        let has_host_source = comp.iter().any(|&pos| members[pos].3 == "host");
+        let has_registered_host_member = comp.iter().any(|&pos| is_host_member[pos]);
+        let is_host_pool = has_registered_host_member || (has_host_source && count >= 2);
+        if is_host_pool {
+            let norm_provider = normalize_provider_key(members[comp[0]].1);
+            let pool_id = format_host_pool_id(host_id, &norm_provider);
+            for pos in comp {
+                out.insert(
+                    members[pos].0,
+                    (pool_id.clone(), count, QuotaScope::SharedHost),
+                );
+            }
+        } else if count >= 2 {
+            let pool_id = comp
+                .iter()
+                .find_map(|&pos| member_subject_pool_id[pos].clone())
+                .unwrap_or_else(|| {
+                    let norm_provider = normalize_provider_key(members[comp[0]].1);
+                    format_host_pool_id(host_id, &norm_provider)
+                });
+            for pos in comp {
+                out.insert(
+                    members[pos].0,
+                    (pool_id.clone(), count, QuotaScope::SharedAccountPool),
+                );
             }
         }
     }
 
-    let mut shared_subject_map = HashMap::new();
-    for (pool_id, pool_members) in subject_pool_members {
-        if pool_members.len() >= 2 {
-            let count = pool_members.len() as u32;
-            for idx in pool_members {
-                shared_subject_map
-                    .insert(idx, (pool_id.clone(), count, QuotaScope::SharedAccountPool));
-            }
-        }
-    }
-
-    (explicit_host_shared, shared_subject_map)
+    out
 }
 
 pub(super) fn classify_window_account_meta(
@@ -237,11 +308,16 @@ pub(super) fn classify_window_account_meta(
     dir: &Path,
     host_id: Option<&str>,
 ) -> HashMap<(String, String), WindowAccountQuotaMeta> {
+    let disabled = read_disabled_providers(dir);
     let probes = read_probes_map(dir);
     let mut members: Vec<(usize, &str, &str, &str)> = Vec::new();
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
     for acc in accounts {
-        if !acc.active || acc.auth_mode == "local_none" || acc.auth_mode == "api_key" {
+        if !acc.active
+            || acc.auth_mode == "local_none"
+            || acc.auth_mode == "api_key"
+            || is_provider_disabled(acc.provider.as_str(), &disabled)
+        {
             continue;
         }
         if seen.insert((acc.provider.as_str(), acc.id.as_str())) {
@@ -254,6 +330,9 @@ pub(super) fn classify_window_account_meta(
         }
     }
     for w in windows {
+        if is_provider_disabled(w.provider.as_str(), &disabled) {
+            continue;
+        }
         let is_host = w.account_id.strip_prefix("default:") == Some(w.provider.as_str())
             || w.account_id.strip_prefix("host:") == Some(w.provider.as_str());
         if is_host && seen.insert((w.provider.as_str(), w.account_id.as_str())) {
@@ -265,14 +344,11 @@ pub(super) fn classify_window_account_meta(
             ));
         }
     }
-    let (explicit_host_shared, shared_subject_map) =
-        resolve_shared_pools_for_accounts(&members, &probes, host_id);
+    let shared_pools = resolve_shared_pools_for_accounts(&members, &probes, host_id);
     let mut out = HashMap::new();
     for &(idx, provider, account_id, _) in &members {
         let (scope, shared_pool_id, shared_pool) =
-            if let Some((pool_id, _, scope)) = explicit_host_shared.get(&idx) {
-                (*scope, Some(pool_id.clone()), true)
-            } else if let Some((pool_id, _, scope)) = shared_subject_map.get(&idx) {
+            if let Some((pool_id, _, scope)) = shared_pools.get(&idx) {
                 (*scope, Some(pool_id.clone()), true)
             } else {
                 (QuotaScope::Account, None, false)
@@ -331,15 +407,17 @@ fn classify_entry_quota(
             (dense_idx, provider, account_id, kind)
         })
         .collect();
-    let (host_shared_dense, subject_shared_dense) =
-        resolve_shared_pools_for_accounts(&dense_members, probes, host_id);
-    let mut explicit_host_shared: HashMap<usize, (String, u32)> = HashMap::new();
-    for (dense_idx, (pool_id, count, _)) in host_shared_dense {
-        explicit_host_shared.insert(members[dense_idx].0, (pool_id, count));
-    }
-    let mut shared_subject_map: HashMap<usize, (String, u32)> = HashMap::new();
-    for (dense_idx, (pool_id, count, _)) in subject_shared_dense {
-        shared_subject_map.insert(members[dense_idx].0, (pool_id, count));
+    let shared_dense = resolve_shared_pools_for_accounts(&dense_members, probes, host_id);
+    let mut shared_map: HashMap<usize, (String, u32, QuotaScope)> = HashMap::new();
+    let mut pool_has_fresh_measurement: HashMap<String, bool> = HashMap::new();
+    for (dense_idx, (pool_id, count, scope)) in shared_dense {
+        let entry_idx = members[dense_idx].0;
+        let row = &entries[entry_idx];
+        let is_fresh_measured = row.validity == "fresh" && row.limiting_remaining_percent.is_some();
+        if is_fresh_measured {
+            pool_has_fresh_measurement.insert(pool_id.clone(), true);
+        }
+        shared_map.insert(entry_idx, (pool_id, count, scope));
     }
 
     let mut window_account_meta = HashMap::new();
@@ -352,22 +430,21 @@ fn classify_entry_quota(
         row.remaining_is_zero = remaining_is_zero;
 
         let (origin, scope, shared_pool_id, shared_account_count, shared_pool) =
-            if let Some((pool_id, count)) = explicit_host_shared.remove(&idx) {
-                (
-                    QuotaOrigin::Shared,
-                    QuotaScope::SharedHost,
-                    Some(pool_id),
-                    Some(count),
-                    true,
-                )
-            } else if let Some((pool_id, count)) = shared_subject_map.remove(&idx) {
-                (
-                    QuotaOrigin::Shared,
-                    QuotaScope::SharedAccountPool,
-                    Some(pool_id),
-                    Some(count),
-                    true,
-                )
+            if let Some((pool_id, count, scope)) = shared_map.remove(&idx) {
+                let has_fresh = pool_has_fresh_measurement
+                    .get(&pool_id)
+                    .copied()
+                    .unwrap_or(false);
+                let origin = if row.validity == "fresh" && remaining_is_zero == Some(true) {
+                    QuotaOrigin::Zero
+                } else if matches!(row.validity, "stale" | "expired") {
+                    QuotaOrigin::Stale
+                } else if has_fresh {
+                    QuotaOrigin::Shared
+                } else {
+                    QuotaOrigin::Unknown
+                };
+                (origin, scope, Some(pool_id), Some(count), true)
             } else if row.state == "unmetered" || row.unavailable_reason == Some("not_supported") {
                 (QuotaOrigin::Unknown, QuotaScope::Unknown, None, None, false)
             } else if matches!(row.validity, "stale" | "expired") {
@@ -1817,6 +1894,211 @@ mod tests {
             .expect("zero window");
         assert_eq!(zero_win["quotaOrigin"], "zero");
         assert_eq!(zero_win["remainingIsZero"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_pool_merges_host_and_isolated_same_subject_handles_empty_org_stale_and_disabled() {
+        let dir =
+            std::env::temp_dir().join(format!("af-usage-pool-merge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let now = Utc::now();
+        let future_reset = (now + chrono::TimeDelta::hours(4)).to_rfc3339();
+        let observed = (now - chrono::TimeDelta::minutes(1)).to_rfc3339();
+        let probe = |subject: &str, bound_org: Option<&str>, id_org: Option<&str>, iso: &str| {
+            AccountProbeSnapshot {
+                auth_state: "ready".to_string(),
+                verification_state: Some("verified".to_string()),
+                isolation_status: Some(iso.to_string()),
+                identity_subject: Some(subject.to_string()),
+                identity_org: id_org.map(ToString::to_string),
+                bound_subject: Some(subject.to_string()),
+                bound_org: bound_org.map(ToString::to_string),
+                last_checked_at: observed.clone(),
+                ..AccountProbeSnapshot::default()
+            }
+        };
+        let probes = BTreeMap::from([
+            (
+                "default:codex".to_string(),
+                probe("shared-sub", Some(""), Some("org-x"), "host_shared"),
+            ),
+            (
+                "acc-iso-1".to_string(),
+                probe(
+                    "shared-sub",
+                    Some("org-x"),
+                    Some("org-x"),
+                    "isolated_verified",
+                ),
+            ),
+            (
+                "acc-iso-2".to_string(),
+                probe("shared-sub", Some(""), Some("org-x"), "isolated_verified"),
+            ),
+            (
+                "acc-off-1".to_string(),
+                probe(
+                    "off-sub",
+                    Some("org-off"),
+                    Some("org-off"),
+                    "isolated_verified",
+                ),
+            ),
+            (
+                "acc-off-2".to_string(),
+                probe(
+                    "off-sub",
+                    Some("org-off"),
+                    Some("org-off"),
+                    "isolated_verified",
+                ),
+            ),
+        ]);
+        std::fs::write(
+            dir.join(crate::provider_secrets_store::PROBE_CACHE_FILE_NAME),
+            serde_json::to_string(&probes).expect("serialize probes"),
+        )
+        .expect("write probes");
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"providers":{"disabled":["claude"]}}"#,
+        )
+        .expect("write settings");
+
+        let mk_win =
+            |provider: &str, account_id: &str, status: &str, used: Option<f64>, stale: bool| {
+                RateLimitWindowRecord {
+                    account_id: account_id.to_string(),
+                    account_label: None,
+                    provider: provider.to_string(),
+                    window_id: "weekly".to_string(),
+                    label: "weekly".to_string(),
+                    status: status.to_string(),
+                    used_percent: used,
+                    used_percent_at: used.map(|_| observed.clone()),
+                    resets_at: Some(future_reset.clone()),
+                    window_minutes: None,
+                    observed_at: observed.clone(),
+                    stale,
+                    session_id: None,
+                }
+            };
+
+        let mk_accounts = || {
+            vec![
+                UsageAccount {
+                    id: "acc-iso-1".to_string(),
+                    provider: "codex".to_string(),
+                    label: "Iso 1".to_string(),
+                    auth_mode: "subscription_cli".to_string(),
+                    profile_isolation: "isolated_dir".to_string(),
+                    active: true,
+                },
+                UsageAccount {
+                    id: "acc-iso-2".to_string(),
+                    provider: "codex".to_string(),
+                    label: "Iso 2".to_string(),
+                    auth_mode: "subscription_cli".to_string(),
+                    profile_isolation: "isolated_dir".to_string(),
+                    active: true,
+                },
+                UsageAccount {
+                    id: "acc-off-1".to_string(),
+                    provider: "claude".to_string(),
+                    label: "Off 1".to_string(),
+                    auth_mode: "subscription_cli".to_string(),
+                    profile_isolation: "isolated_dir".to_string(),
+                    active: true,
+                },
+                UsageAccount {
+                    id: "acc-off-2".to_string(),
+                    provider: "claude".to_string(),
+                    label: "Off 2".to_string(),
+                    auth_mode: "subscription_cli".to_string(),
+                    profile_isolation: "isolated_dir".to_string(),
+                    active: true,
+                },
+            ]
+        };
+        let windows = vec![mk_win("codex", "default:codex", "ok", Some(25.0), false)];
+        let window_meta = HashMap::from([(
+            (
+                "codex".to_string(),
+                "default:codex".to_string(),
+                "weekly".to_string(),
+            ),
+            WindowScopeMeta {
+                auth_generation: 0,
+                observation_source: af_protocol::RateLimitObservationSource::OfficialCli,
+                observed_at: observed.clone(),
+            },
+        )]);
+        let account_generations = HashMap::from([
+            ("acc-iso-1".to_string(), ("codex".to_string(), 1)),
+            ("acc-iso-2".to_string(), ("codex".to_string(), 1)),
+        ]);
+
+        let res = response_with_cache(SummaryRequest {
+            host_id: Some("env-abc"),
+            limits: RateLimitsResponse {
+                windows: windows.clone(),
+                warn_percent: 85,
+                billing: BTreeMap::new(),
+            },
+            accounts: mk_accounts(),
+            dir: &dir,
+            host_providers: &[],
+            usage_cache: None,
+            window_meta: Some(&window_meta),
+            account_generations: &account_generations,
+        });
+        let h = find_entry(&res, "default:codex");
+        let i1 = find_entry(&res, "acc-iso-1");
+        let i2 = find_entry(&res, "acc-iso-2");
+        assert_eq!(h.quota_scope, QuotaScope::SharedHost);
+        assert_eq!(i1.quota_scope, QuotaScope::SharedHost);
+        assert_eq!(i2.quota_scope, QuotaScope::SharedHost);
+        assert_eq!(h.shared_pool_id.as_deref(), Some("env-abc:codex:host"));
+        assert_eq!(i1.shared_pool_id, h.shared_pool_id);
+        assert_eq!(i2.shared_pool_id, h.shared_pool_id);
+        assert_eq!(h.shared_account_count, Some(3));
+        assert_eq!(i1.shared_account_count, Some(3));
+        assert_eq!(i2.shared_account_count, Some(3));
+        assert_eq!(h.quota_origin, QuotaOrigin::Shared);
+        assert_eq!(i1.quota_origin, QuotaOrigin::Shared);
+        assert_eq!(i2.quota_origin, QuotaOrigin::Shared);
+        assert_eq!(h.limiting_remaining_percent, Some(75.0));
+        assert_eq!(i1.limiting_remaining_percent, None);
+        assert_eq!(i2.limiting_remaining_percent, None);
+
+        let meta_map =
+            classify_window_account_meta(&mk_accounts(), &windows, &dir, Some("env-abc"));
+        assert!(!meta_map.contains_key(&("claude".to_string(), "acc-off-1".to_string())));
+        assert!(!meta_map.contains_key(&("claude".to_string(), "acc-off-2".to_string())));
+
+        let stale_windows = vec![mk_win("codex", "default:codex", "stale", Some(25.0), true)];
+        let stale_res = response_with_cache(SummaryRequest {
+            host_id: Some("env-abc"),
+            limits: RateLimitsResponse {
+                windows: stale_windows,
+                warn_percent: 85,
+                billing: BTreeMap::new(),
+            },
+            accounts: mk_accounts(),
+            dir: &dir,
+            host_providers: &[],
+            usage_cache: None,
+            window_meta: Some(&window_meta),
+            account_generations: &account_generations,
+        });
+        let stale_h = find_entry(&stale_res, "default:codex");
+        let stale_i1 = find_entry(&stale_res, "acc-iso-1");
+        assert_eq!(stale_h.quota_scope, QuotaScope::SharedHost);
+        assert_eq!(stale_h.quota_origin, QuotaOrigin::Stale);
+        assert_eq!(stale_i1.quota_scope, QuotaScope::SharedHost);
+        assert_eq!(stale_i1.quota_origin, QuotaOrigin::Unknown);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
