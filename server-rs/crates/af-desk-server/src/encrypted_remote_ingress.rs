@@ -2608,6 +2608,7 @@ impl EncryptedRemoteTestPeer {
             key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
             permission_scope: scope.to_owned(),
             can_approve_enrollments: false,
+            project_scope_restricted: !allowed_project_ids.is_empty(),
             allowed_project_ids,
             approved_by: "qr:test".to_owned(),
             approved_at_ms: now_ms.saturating_sub(1_000),
@@ -2740,6 +2741,7 @@ pub fn handshake_hub_and_session_for_test(
         key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
         permission_scope: scope.to_owned(),
         can_approve_enrollments: false,
+        project_scope_restricted: !allowed_project_ids.is_empty(),
         allowed_project_ids,
         approved_by: "qr:test".to_owned(),
         approved_at_ms: now_ms.saturating_sub(1_000),
@@ -2859,6 +2861,7 @@ mod tests {
                 key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
                 permission_scope: scope.to_owned(),
                 can_approve_enrollments: false,
+                project_scope_restricted: !allowed_project_ids.is_empty(),
                 allowed_project_ids: allowed_project_ids.into_iter().map(str::to_owned).collect(),
                 approved_by: "qr:test-invite".to_owned(),
                 approved_at_ms: now_ms,
@@ -2920,6 +2923,7 @@ mod tests {
                 key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
                 permission_scope: scope.to_owned(),
                 can_approve_enrollments: false,
+                project_scope_restricted: !allowed_project_ids.is_empty(),
                 allowed_project_ids: allowed_project_ids.into_iter().map(str::to_owned).collect(),
                 approved_by: "qr:test-invite".to_owned(),
                 approved_at_ms: now_ms,
@@ -3254,6 +3258,7 @@ mod tests {
             permission_scope: "owner".to_owned(),
             can_approve_enrollments: false,
             allowed_project_ids: vec![],
+            project_scope_restricted: false,
             approved_by: "qr:test".to_owned(),
             approved_at_ms: 1_000,
             expires_at_ms: None,
@@ -4717,6 +4722,7 @@ mod tests {
             device_key_epoch: 1,
             role: RemoteRole::DesktopAttach,
             allowed_project_ids: vec!["proj-a".to_owned()],
+            project_scope_restricted: true,
             connection_generation: 1,
             server_seq: 0,
             resumption_ticket: None,
@@ -4733,7 +4739,7 @@ mod tests {
         let (mut client_secure, parsed_ok) = client_unauth
             .complete_initiator_auth_ok(&encrypted_auth_ok, "host-seoul-1", 1, "dev-phone-1", 1)
             .unwrap();
-        assert_eq!(parsed_ok.role, RemoteRole::DesktopAttach);
+        assert_eq!(parsed_ok.role(), RemoteRole::DesktopAttach);
 
         let ct = client_secure
             .encrypt_frame(
