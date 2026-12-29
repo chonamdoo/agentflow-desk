@@ -34,6 +34,8 @@ const LIST_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 const DEFAULT_MAX_FPS: u8 = 15;
+const SWIPE_MIN_DISTANCE: f64 = 0.04;
+const SWIPE_DURATION_MS: u32 = 250;
 
 pub type PanelOpenHandler = Arc<dyn Fn() + Send + Sync>;
 pub type PanelCloseHandler = Arc<dyn Fn() + Send + Sync>;
@@ -76,6 +78,7 @@ pub struct LiveSurfacePanel {
     on_collapse: Option<PanelCloseHandler>,
     menu_open: bool,
     text_field_open: bool,
+    drag_start: Option<LiveSurfaceNormalizedPoint>,
 }
 
 impl LiveSurfacePanel {
@@ -113,6 +116,7 @@ impl LiveSurfacePanel {
             on_collapse: None,
             menu_open: false,
             text_field_open: false,
+            drag_start: None,
         }
     }
 
@@ -258,6 +262,7 @@ impl LiveSurfacePanel {
 
     pub fn collapse_to_pip(&mut self, cx: &mut Context<Self>) {
         self.menu_open = false;
+        self.drag_start = None;
         self.state.collapse_to_pip();
         if let Some(callback) = self.on_collapse.clone() {
             callback();
@@ -284,6 +289,7 @@ impl LiveSurfacePanel {
 
     fn clear_device_input_and_confirm(&mut self, cx: &mut Context<Self>) {
         self.text_field_open = false;
+        self.drag_start = None;
         self.state.text_notice = None;
         self.state.cancel_delete_confirmation();
         self.text_field
@@ -359,6 +365,7 @@ impl LiveSurfacePanel {
         self.stream_task = None;
         self.reconnect_task = None;
         self.stream_paused_for_hidden = false;
+        self.drag_start = None;
         if let Some(handle) = self.connect_abort.take() {
             handle.abort();
         }
@@ -903,22 +910,55 @@ impl LiveSurfacePanel {
         cx.notify();
     }
 
-    fn handle_canvas_click(
+    fn handle_canvas_pointer_down(
         &mut self,
         pos: Point<Pixels>,
         bounds: Option<Bounds<Pixels>>,
         cx: &mut Context<Self>,
     ) {
-        let Some(point) = self.map_event_point(pos, bounds) else {
+        if !self.state.can_send_input() {
+            self.drag_start = None;
+            return;
+        }
+        self.drag_start = self.map_event_point(pos, bounds);
+        cx.notify();
+    }
+
+    fn handle_canvas_pointer_up(
+        &mut self,
+        pos: Point<Pixels>,
+        bounds: Option<Bounds<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(start) = self.drag_start.take() else {
             return;
         };
-        let input_id = self.next_input_id("tap");
-        if let Some(input) = self.state.build_tap_input(point, input_id)
-            && let Some(stream) = &self.stream
-        {
-            let _ = stream.send_input(input);
+        let Some(end) = self.map_event_point(pos, bounds) else {
+            return;
+        };
+        let dist = (end.x - start.x).hypot(end.y - start.y);
+        if dist > SWIPE_MIN_DISTANCE && self.state.actions.swipe {
+            let input_id = self.next_input_id("swipe");
+            if let Some(input) =
+                self.state
+                    .build_swipe_input(start, end, SWIPE_DURATION_MS, input_id)
+                && let Some(stream) = &self.stream
+            {
+                let _ = stream.send_input(input);
+            }
+        } else {
+            let input_id = self.next_input_id("tap");
+            if let Some(input) = self.state.build_tap_input(end, input_id)
+                && let Some(stream) = &self.stream
+            {
+                let _ = stream.send_input(input);
+            }
         }
         cx.notify();
+    }
+
+    fn cancel_canvas_drag(&mut self) {
+        self.drag_start = None;
     }
 
     fn handle_canvas_scroll(
@@ -1486,14 +1526,6 @@ impl LiveSurfacePanel {
                         this.reconnect(cx);
                     })),
                 )
-                .child(menu_action_row(
-                    "live-surface-app-switch",
-                    lang.text("최근 앱", "Recent apps"),
-                    Some(lang.text("미지원", "N/A")),
-                    false,
-                    false,
-                    palette,
-                ))
                 .child(
                     menu_action_row(
                         "live-surface-rotate",
@@ -1546,7 +1578,7 @@ impl LiveSurfacePanel {
                     }),
                 );
             }
-            if remote_control_allowed {
+            if remote_control_allowed && self.state.actions.unicode_text {
                 menu = menu.child(
                     menu_action_row(
                         "live-surface-text-toggle",
@@ -1594,21 +1626,21 @@ impl LiveSurfacePanel {
                         this.collapse_to_pip(cx);
                     })),
                 )
-                .child(
-                    menu_action_row(
-                        "live-surface-delete",
-                        lang.text("기기 종료", "End device"),
-                        (!can_power_off).then_some(lang.text("미지원", "N/A")),
-                        can_power_off,
-                        true,
-                        palette,
-                    )
-                    .when(can_power_off, |el| {
-                        el.on_click(cx.listener(|this, _, _, cx| {
+                .when(can_power_off, |m| {
+                    m.child(
+                        menu_action_row(
+                            "live-surface-delete",
+                            lang.text("기기 종료", "End device"),
+                            None,
+                            true,
+                            true,
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.request_delete_confirmation(cx);
-                        }))
-                    }),
-                );
+                        })),
+                    )
+                });
 
             div()
                 .absolute()
@@ -1700,7 +1732,8 @@ impl LiveSurfacePanel {
         });
 
         let measured = Rc::new(Cell::new(None));
-        let click_bounds = measured.clone();
+        let down_bounds = measured.clone();
+        let up_bounds = measured.clone();
         let wheel_bounds = measured.clone();
         let viewport = if self.state.can_render_frame()
             && let Some(frame) = &self.frame
@@ -1724,10 +1757,23 @@ impl LiveSurfacePanel {
                     cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                         if this.menu_open {
                             this.menu_open = false;
+                            this.cancel_canvas_drag();
                             cx.notify();
                             return;
                         }
-                        this.handle_canvas_click(event.position, click_bounds.get(), cx);
+                        this.handle_canvas_pointer_down(event.position, down_bounds.get(), cx);
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                        this.handle_canvas_pointer_up(event.position, up_bounds.get(), cx);
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        this.cancel_canvas_drag();
                     }),
                 )
                 .on_scroll_wheel(

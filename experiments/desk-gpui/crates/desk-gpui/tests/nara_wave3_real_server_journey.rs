@@ -676,9 +676,40 @@ pub fn run() {
                     app.live_surface_panel.update(cx, |panel, _| {
                         panel.state.dismissed = false;
                     });
+                    app.overview_override = None;
+                    app.show_sidebar = true;
                     app.right_panel.open_live_surface();
                     app.sync_nara_fold(1440.0, 900.0, cx);
                     assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.workspace_rail_width_for_viewport(1440.0, 900.0), 0.0);
+                    assert!(app.show_sidebar);
+
+                    app.toggle_overview(1440.0, 900.0, cx);
+                    assert!(!app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+                    assert_eq!(app.live_surface_width_px, 620.0);
+
+                    app.right_panel.close_live_surface();
+                    assert!(!app.overview_open(1440.0, 900.0));
+                    app.right_panel.open_live_surface();
+                    assert!(!app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+
+                    app.toggle_overview(1440.0, 900.0, cx);
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+                    assert_eq!(app.live_surface_width_px, 620.0);
+
+                    app.right_panel.close_live_surface();
+                    assert!(app.overview_open(1440.0, 900.0));
+                    assert_eq!(
+                        app.workspace_rail_width_for_viewport(1440.0, 900.0),
+                        crate::theme::nara_layout::SIDEBAR_WIDE_PX
+                    );
+
+                    app.right_panel.open_live_surface();
+                    app.sync_nara_fold(1440.0, 900.0, cx);
                     app.sync_nara_fold(960.0, 720.0, cx);
                     assert!(!app.right_panel.live_surface_open);
                     assert_eq!(
@@ -688,6 +719,7 @@ pub fn run() {
                     assert_eq!(app.live_surface_width_px, 620.0);
                     app.sync_nara_fold(1440.0, 900.0, cx);
                     assert!(app.right_panel.live_surface_open);
+                    assert!(app.overview_open(1440.0, 900.0));
                     assert_eq!(app.live_surface_width_px, 620.0);
 
                     app.sync_nara_fold(960.0, 720.0, cx);
@@ -699,6 +731,7 @@ pub fn run() {
                     app.live_surface_panel.update(cx, |panel, _| {
                         panel.state.dismissed = false;
                     });
+                    app.overview_override = None;
                 })
                 .expect("verify 3->2->1 fold restore");
 

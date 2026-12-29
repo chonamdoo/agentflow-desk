@@ -622,6 +622,31 @@ impl LiveSurfaceViewState {
         input.validate().ok().map(|()| input)
     }
 
+    pub fn build_swipe_input(
+        &self,
+        start: LiveSurfaceNormalizedPoint,
+        end: LiveSurfaceNormalizedPoint,
+        duration_ms: u32,
+        input_id: String,
+    ) -> Option<ControlInput> {
+        if !self.can_send_input() || !self.actions.swipe || duration_ms == 0 {
+            return None;
+        }
+        let start = clamp_normalized_point(start.x, start.y)?;
+        let end = clamp_normalized_point(end.x, end.y)?;
+        let input = ControlInput {
+            input_id,
+            control_epoch: Some(self.control_epoch),
+            is_composing: Some(false),
+            action: LiveSurfaceInputAction::Swipe {
+                start,
+                end,
+                duration_ms,
+            },
+        };
+        input.validate().ok().map(|()| input)
+    }
+
     pub fn build_scroll_input(
         &self,
         point: LiveSurfaceNormalizedPoint,
@@ -1369,5 +1394,75 @@ mod tests {
         assert!(st.remove_surface("a1"));
         assert_eq!(st.active_surface_id.as_deref(), Some("c1"));
         assert_eq!(st.surfaces.len(), 1);
+    }
+
+    #[test]
+    fn swipe_input_respects_permission_action_flag_and_bounds() {
+        let mut st = LiveSurfaceViewState {
+            capabilities: Some(all_live_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        st.reset_for_session(Some("sess-1".to_owned()), 1);
+        let mut summary = sample_summary(
+            "a1",
+            "sess-1",
+            LiveSurfaceKind::Android,
+            LiveSurfaceState::Live,
+        );
+        summary.control_owner = LiveSurfaceControlOwnerKind::User;
+        st.apply_surface_list(
+            "sess-1",
+            1,
+            LiveSurfaceListResponse {
+                surfaces: vec![summary],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        st.connected = true;
+        st.holds_local_control_lease = true;
+
+        let swipe = st
+            .build_swipe_input(
+                LiveSurfaceNormalizedPoint { x: -0.1, y: 0.8 },
+                LiveSurfaceNormalizedPoint { x: 1.2, y: 0.2 },
+                250,
+                "sw-1".to_owned(),
+            )
+            .expect("swipe allowed");
+        match swipe.action {
+            LiveSurfaceInputAction::Swipe {
+                start,
+                end,
+                duration_ms,
+            } => {
+                assert_eq!(start.x, 0.0);
+                assert_eq!(start.y, 0.8);
+                assert_eq!(end.x, 1.0);
+                assert_eq!(end.y, 0.2);
+                assert_eq!(duration_ms, 250);
+            }
+            other => panic!("expected swipe, got {other:?}"),
+        }
+
+        assert!(
+            st.build_swipe_input(
+                LiveSurfaceNormalizedPoint { x: 0.2, y: 0.8 },
+                LiveSurfaceNormalizedPoint { x: 0.2, y: 0.2 },
+                0,
+                "sw-0".to_owned(),
+            )
+            .is_none()
+        );
+
+        st.actions.swipe = false;
+        assert!(
+            st.build_swipe_input(
+                LiveSurfaceNormalizedPoint { x: 0.2, y: 0.8 },
+                LiveSurfaceNormalizedPoint { x: 0.2, y: 0.2 },
+                250,
+                "sw-off".to_owned(),
+            )
+            .is_none()
+        );
     }
 }

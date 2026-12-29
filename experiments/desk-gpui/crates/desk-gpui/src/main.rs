@@ -229,9 +229,9 @@ use crate::media_preview::{
     ActiveRightPanel, IMAGE_PREVIEW_PANE_WIDTH_PX, ImagePreviewPanelCallbacks,
     LIVE_SURFACE_DEFAULT_WIDTH_PX, LIVE_SURFACE_MAX_WIDTH_PX, LIVE_SURFACE_MIN_WIDTH_PX,
     LIVE_SURFACE_RESIZE_STEP_PX, RightDrawerLayout, RightPanelSlotState, available_workspace_width,
-    clamp_right_drawer_width, max_side_right_drawer_width, render_image_preview_panel,
-    resolve_resizable_right_drawer_layout, resolve_right_drawer_layout, right_drawer_container,
-    step_right_drawer_width,
+    clamp_right_drawer_width, live_surface_effective_sidebar_width, max_side_right_drawer_width,
+    render_image_preview_panel, resolve_resizable_right_drawer_layout, resolve_right_drawer_layout,
+    right_drawer_container, step_right_drawer_width,
 };
 use crate::mobile_pairing_view::{MobilePairingCallbacks, MobilePairingView, RevokeDeviceUpdate};
 use crate::model_picker::{
@@ -24436,7 +24436,11 @@ impl DeskApp {
             }
         }
         if collapse_overview {
-            self.overview_override = Some((self.center_mode, false));
+            if live_surface_changed && preserve_for_restore {
+                self.overview_override = None;
+            } else {
+                self.overview_override = Some((self.center_mode, false));
+            }
         } else if matches!(self.overview_override, Some((_, true))) {
             self.overview_override = None;
         }
@@ -24576,7 +24580,23 @@ impl DeskApp {
         {
             theme::nara_layout::ZERO_PX
         } else if self.show_sidebar {
-            sidebar_width_for_viewport(viewport_width, viewport_height)
+            let base_sidebar = sidebar_width_for_viewport(viewport_width, viewport_height);
+            let live_open = self.active_right_panel() == ActiveRightPanel::LiveSurface;
+            let overview_side = overview_rail::overview_placement(
+                self.overview_open(viewport_width, viewport_height),
+                viewport_width,
+                viewport_height,
+            ) == overview_rail::OverviewPlacement::Side;
+            if live_open && overview_side {
+                live_surface_effective_sidebar_width(
+                    viewport_width,
+                    base_sidebar,
+                    theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX,
+                    self.live_surface_width_px,
+                )
+            } else {
+                base_sidebar
+            }
         } else {
             theme::nara_layout::ZERO_PX
         }
@@ -29946,157 +29966,239 @@ impl DeskApp {
                 .live_surface_panel
                 .update(cx, |p, cx| p.render_right_panel(palette, cx))
                 .into_any_element();
-            if fold_tier != ui_components::nara::NaraDesktopTier::Wide {
+            let overview_w = if overview == overview_rail::OverviewPlacement::Side {
+                theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+            } else {
+                theme::nara_layout::ZERO_PX
+            };
+            let mirror_workspace_width = available_workspace_width(
+                viewport_width,
+                self.workspace_rail_width_for_viewport(viewport_width, viewport_height)
+                    + overview_w,
+            );
+            let with_mirror = if fold_tier != ui_components::nara::NaraDesktopTier::Wide {
                 self.live_surface_resize_drag = None;
-                return Self::render_overlay_right_drawer(
-                    center,
-                    panel,
-                    fold_tier,
-                    viewport_width,
-                    palette,
+                Self::render_overlay_right_drawer(center, panel, fold_tier, viewport_width, palette)
+            } else {
+                let layout = resolve_resizable_right_drawer_layout(
+                    mirror_workspace_width,
+                    self.live_surface_width_px,
+                    LIVE_SURFACE_MIN_WIDTH_PX,
+                    LIVE_SURFACE_MAX_WIDTH_PX,
                 );
-            }
-            let layout = resolve_resizable_right_drawer_layout(
-                workspace_width,
-                self.live_surface_width_px,
-                LIVE_SURFACE_MIN_WIDTH_PX,
-                LIVE_SURFACE_MAX_WIDTH_PX,
-            );
-            if let RightDrawerLayout::Side { width_px } = layout {
-                let is_dragging = self.live_surface_resize_drag.is_some();
-                let focus_handle = self.live_surface_resize_focus.clone();
-                let resize_handle = div()
-                    .id("live-surface-resize-handle")
-                    .track_focus(&focus_handle)
-                    .absolute()
-                    .top(px(theme::nara_layout::ZERO_PX))
-                    .bottom(px(theme::nara_layout::ZERO_PX))
-                    .left(px(theme::nara_layout::ZERO_PX))
-                    .w(px(space::S1_5U))
-                    .cursor(gpui::CursorStyle::ResizeLeftRight)
-                    .hover(|s| s.bg(rgba(palette.hov)))
-                    .when(is_dragging, |s| s.bg(palette.active_border()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                            this.live_surface_resize_drag =
-                                Some((f32::from(event.position.x), width_px));
-                            this.live_surface_resize_focus.focus(window);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-                        let step = if event.keystroke.modifiers.shift {
-                            LIVE_SURFACE_RESIZE_STEP_PX + LIVE_SURFACE_RESIZE_STEP_PX
-                        } else {
-                            LIVE_SURFACE_RESIZE_STEP_PX
-                        };
-                        let key = event.keystroke.key.as_str();
-                        match key {
-                            "left" => {
-                                this.live_surface_width_px = step_right_drawer_width(
-                                    width_px,
-                                    step,
-                                    workspace_width,
-                                    LIVE_SURFACE_MIN_WIDTH_PX,
-                                    LIVE_SURFACE_MAX_WIDTH_PX,
-                                );
+                if let RightDrawerLayout::Side { width_px } = layout {
+                    let is_dragging = self.live_surface_resize_drag.is_some();
+                    let focus_handle = self.live_surface_resize_focus.clone();
+                    let resize_handle = div()
+                        .id("live-surface-resize-handle")
+                        .track_focus(&focus_handle)
+                        .absolute()
+                        .top(px(theme::nara_layout::ZERO_PX))
+                        .bottom(px(theme::nara_layout::ZERO_PX))
+                        .left(px(theme::nara_layout::ZERO_PX))
+                        .w(px(space::S1_5U))
+                        .cursor(gpui::CursorStyle::ResizeLeftRight)
+                        .hover(|s| s.bg(rgba(palette.hov)))
+                        .when(is_dragging, |s| s.bg(palette.active_border()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                this.live_surface_resize_drag =
+                                    Some((f32::from(event.position.x), width_px));
+                                this.live_surface_resize_focus.focus(window);
                                 cx.stop_propagation();
                                 cx.notify();
-                            }
-                            "right" => {
-                                this.live_surface_width_px = step_right_drawer_width(
-                                    width_px,
-                                    -step,
-                                    workspace_width,
-                                    LIVE_SURFACE_MIN_WIDTH_PX,
-                                    LIVE_SURFACE_MAX_WIDTH_PX,
-                                );
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                            "home" => {
-                                this.live_surface_width_px = clamp_right_drawer_width(
-                                    workspace_width,
-                                    max_side_right_drawer_width(
-                                        workspace_width,
+                            }),
+                        )
+                        .on_key_down(cx.listener(
+                            move |this, event: &gpui::KeyDownEvent, _, cx| {
+                                let step = if event.keystroke.modifiers.shift {
+                                    LIVE_SURFACE_RESIZE_STEP_PX + LIVE_SURFACE_RESIZE_STEP_PX
+                                } else {
+                                    LIVE_SURFACE_RESIZE_STEP_PX
+                                };
+                                let key = event.keystroke.key.as_str();
+                                let base_sidebar = if this.show_sidebar {
+                                    theme::nara_layout::sidebar_width_for_viewport(
+                                        viewport_width,
+                                        viewport_height,
+                                    )
+                                } else {
+                                    theme::nara_layout::ZERO_PX
+                                };
+                                let max_avail = available_workspace_width(
+                                    viewport_width,
+                                    live_surface_effective_sidebar_width(
+                                        viewport_width,
+                                        base_sidebar,
+                                        overview_w,
                                         LIVE_SURFACE_MAX_WIDTH_PX,
-                                    ),
-                                    LIVE_SURFACE_MIN_WIDTH_PX,
-                                    LIVE_SURFACE_MAX_WIDTH_PX,
+                                    ) + overview_w,
                                 );
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                            "end" => {
-                                this.live_surface_width_px = clamp_right_drawer_width(
-                                    workspace_width,
-                                    LIVE_SURFACE_MIN_WIDTH_PX,
-                                    LIVE_SURFACE_MIN_WIDTH_PX,
-                                    LIVE_SURFACE_MAX_WIDTH_PX,
-                                );
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                            "enter" | "space" => {
-                                this.live_surface_width_px = clamp_right_drawer_width(
-                                    workspace_width,
-                                    LIVE_SURFACE_DEFAULT_WIDTH_PX,
-                                    LIVE_SURFACE_MIN_WIDTH_PX,
-                                    LIVE_SURFACE_MAX_WIDTH_PX,
-                                );
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                            "escape" => {
-                                if let Some((_, start_w)) = this.live_surface_resize_drag.take() {
-                                    this.live_surface_width_px = start_w;
-                                    cx.stop_propagation();
-                                    cx.notify();
+                                match key {
+                                    "left" => {
+                                        let desired = width_px + step;
+                                        let eff_avail = available_workspace_width(
+                                            viewport_width,
+                                            live_surface_effective_sidebar_width(
+                                                viewport_width,
+                                                base_sidebar,
+                                                overview_w,
+                                                desired,
+                                            ) + overview_w,
+                                        );
+                                        this.live_surface_width_px = step_right_drawer_width(
+                                            width_px,
+                                            step,
+                                            eff_avail,
+                                            LIVE_SURFACE_MIN_WIDTH_PX,
+                                            LIVE_SURFACE_MAX_WIDTH_PX,
+                                        );
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                    "right" => {
+                                        let desired = width_px - step;
+                                        let eff_avail = available_workspace_width(
+                                            viewport_width,
+                                            live_surface_effective_sidebar_width(
+                                                viewport_width,
+                                                base_sidebar,
+                                                overview_w,
+                                                desired,
+                                            ) + overview_w,
+                                        );
+                                        this.live_surface_width_px = step_right_drawer_width(
+                                            width_px,
+                                            -step,
+                                            eff_avail,
+                                            LIVE_SURFACE_MIN_WIDTH_PX,
+                                            LIVE_SURFACE_MAX_WIDTH_PX,
+                                        );
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                    "home" => {
+                                        this.live_surface_width_px = clamp_right_drawer_width(
+                                            max_avail,
+                                            max_side_right_drawer_width(
+                                                max_avail,
+                                                LIVE_SURFACE_MAX_WIDTH_PX,
+                                            ),
+                                            LIVE_SURFACE_MIN_WIDTH_PX,
+                                            LIVE_SURFACE_MAX_WIDTH_PX,
+                                        );
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                    "end" => {
+                                        this.live_surface_width_px = clamp_right_drawer_width(
+                                            mirror_workspace_width,
+                                            LIVE_SURFACE_MIN_WIDTH_PX,
+                                            LIVE_SURFACE_MIN_WIDTH_PX,
+                                            LIVE_SURFACE_MAX_WIDTH_PX,
+                                        );
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                    "enter" | "space" => {
+                                        let eff_avail = available_workspace_width(
+                                            viewport_width,
+                                            live_surface_effective_sidebar_width(
+                                                viewport_width,
+                                                base_sidebar,
+                                                overview_w,
+                                                LIVE_SURFACE_DEFAULT_WIDTH_PX,
+                                            ) + overview_w,
+                                        );
+                                        this.live_surface_width_px = clamp_right_drawer_width(
+                                            eff_avail,
+                                            LIVE_SURFACE_DEFAULT_WIDTH_PX,
+                                            LIVE_SURFACE_MIN_WIDTH_PX,
+                                            LIVE_SURFACE_MAX_WIDTH_PX,
+                                        );
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                    "escape" => {
+                                        if let Some((_, start_w)) =
+                                            this.live_surface_resize_drag.take()
+                                        {
+                                            this.live_surface_width_px = start_w;
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    }
+                                    _ => {}
                                 }
-                            }
-                            _ => {}
-                        }
-                    }));
-                let resizable_panel = div()
-                    .relative()
-                    .size_full()
-                    .min_h_0()
-                    .child(panel)
-                    .child(resize_handle)
-                    .into_any_element();
-                if is_dragging {
-                    let drawer_slot = div()
-                        .h_full()
+                            },
+                        ));
+                    let resizable_panel = div()
+                        .relative()
+                        .size_full()
                         .min_h_0()
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .w(px(width_px))
-                        .child(resizable_panel)
+                        .child(panel)
+                        .child(resize_handle)
                         .into_any_element();
-                    return right_drawer_container(center, drawer_slot, layout);
+                    if is_dragging {
+                        let drawer_slot = div()
+                            .h_full()
+                            .min_h_0()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .w(px(width_px))
+                            .child(resizable_panel)
+                            .into_any_element();
+                        right_drawer_container(center, drawer_slot, layout)
+                    } else {
+                        wrap_animated_right_drawer(
+                            center,
+                            resizable_panel,
+                            layout,
+                            palette,
+                            "live-surface-drawer-slide",
+                            "live-surface-drawer-stacked-fade",
+                            motion::legacy::RATIO0_76,
+                        )
+                    }
+                } else {
+                    self.live_surface_resize_drag = None;
+                    wrap_animated_right_drawer(
+                        center,
+                        panel,
+                        layout,
+                        palette,
+                        "live-surface-drawer-slide",
+                        "live-surface-drawer-stacked-fade",
+                        motion::legacy::RATIO0_76,
+                    )
                 }
-                return wrap_animated_right_drawer(
-                    center,
-                    resizable_panel,
-                    layout,
-                    palette,
-                    "live-surface-drawer-slide",
-                    "live-surface-drawer-stacked-fade",
-                    motion::legacy::RATIO0_76,
-                );
-            }
-            self.live_surface_resize_drag = None;
-            return wrap_animated_right_drawer(
-                center,
-                panel,
-                layout,
+            };
+            let stack_height =
+                (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
+                    .max(theme::nara_layout::ZERO_PX);
+            let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
+            let overview_card = self.render_overview(
+                confirm_count,
+                viewport_height,
+                None,
+                pip_collapsed,
                 palette,
-                "live-surface-drawer-slide",
-                "live-surface-drawer-stacked-fade",
-                motion::legacy::RATIO0_76,
+                cx,
             );
+            let mirror_overview_placement =
+                if fold_tier == ui_components::nara::NaraDesktopTier::Wide {
+                    overview
+                } else {
+                    overview_rail::OverviewPlacement::Hidden
+                };
+            return render_fill_row_clip()
+                .relative()
+                .child(Self::place_overview(
+                    with_mirror,
+                    overview_card,
+                    mirror_overview_placement,
+                ));
         }
 
         let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
@@ -32268,14 +32370,37 @@ impl Render for DeskApp {
                         let Some((start_x, start_w)) = this.live_surface_resize_drag else {
                             return;
                         };
-                        let avail = available_workspace_width(
-                            viewport_width,
-                            this.workspace_rail_width(viewport_width),
-                        );
                         let delta_x = start_x - f32::from(event.position.x);
+                        let desired_w = start_w + delta_x;
+                        let overview_w = if overview_rail::overview_placement(
+                            this.overview_open(viewport_width, this.last_viewport_height),
+                            viewport_width,
+                            this.last_viewport_height,
+                        ) == overview_rail::OverviewPlacement::Side
+                        {
+                            theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+                        } else {
+                            theme::nara_layout::ZERO_PX
+                        };
+                        let base_sidebar = if this.show_sidebar {
+                            theme::nara_layout::sidebar_width_for_viewport(
+                                viewport_width,
+                                this.last_viewport_height,
+                            )
+                        } else {
+                            theme::nara_layout::ZERO_PX
+                        };
+                        let eff_sidebar = live_surface_effective_sidebar_width(
+                            viewport_width,
+                            base_sidebar,
+                            overview_w,
+                            desired_w,
+                        );
+                        let avail =
+                            available_workspace_width(viewport_width, eff_sidebar + overview_w);
                         let next_w = clamp_right_drawer_width(
                             avail,
-                            start_w + delta_x,
+                            desired_w,
                             LIVE_SURFACE_MIN_WIDTH_PX,
                             LIVE_SURFACE_MAX_WIDTH_PX,
                         );

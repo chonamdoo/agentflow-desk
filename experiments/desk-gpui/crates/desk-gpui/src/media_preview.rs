@@ -866,6 +866,44 @@ pub fn available_workspace_width(viewport_width: f32, sidebar_width: f32) -> f32
     (viewport_width - sidebar_width).max(0.0)
 }
 
+pub fn should_auto_collapse_sidebar_for_live_surface(
+    viewport_width: f32,
+    sidebar_width: f32,
+    overview_width: f32,
+    mirror_preferred_width: f32,
+) -> bool {
+    if !viewport_width.is_finite()
+        || !sidebar_width.is_finite()
+        || !overview_width.is_finite()
+        || !mirror_preferred_width.is_finite()
+        || sidebar_width <= 0.0
+        || overview_width <= 0.0
+    {
+        return false;
+    }
+    let target_mirror =
+        mirror_preferred_width.clamp(LIVE_SURFACE_MIN_WIDTH_PX, LIVE_SURFACE_MAX_WIDTH_PX);
+    viewport_width - sidebar_width - overview_width < MIN_CHAT_COLUMN_WIDTH_PX + target_mirror
+}
+
+pub fn live_surface_effective_sidebar_width(
+    viewport_width: f32,
+    base_sidebar_width: f32,
+    overview_width: f32,
+    mirror_preferred_width: f32,
+) -> f32 {
+    if should_auto_collapse_sidebar_for_live_surface(
+        viewport_width,
+        base_sidebar_width,
+        overview_width,
+        mirror_preferred_width,
+    ) {
+        0.0
+    } else {
+        base_sidebar_width
+    }
+}
+
 pub fn max_side_right_drawer_width(available_width: f32, max_width: f32) -> f32 {
     if !available_width.is_finite() {
         return max_width;
@@ -2362,5 +2400,54 @@ http://127.0.0.1:9999/ignored
             LIVE_SURFACE_MAX_WIDTH_PX,
         );
         assert_eq!(narrowed, LIVE_SURFACE_MIN_WIDTH_PX);
+    }
+
+    #[test]
+    fn live_surface_with_thread_rail_folds_sidebar_first_when_tight() {
+        const SIDEBAR: f32 = 248.0;
+        const OVERVIEW: f32 = 268.0;
+
+        assert!(!should_auto_collapse_sidebar_for_live_surface(
+            1440.0, SIDEBAR, OVERVIEW, 440.0
+        ));
+        assert_eq!(
+            live_surface_effective_sidebar_width(1440.0, SIDEBAR, OVERVIEW, 440.0),
+            SIDEBAR
+        );
+
+        assert!(should_auto_collapse_sidebar_for_live_surface(
+            1180.0, SIDEBAR, OVERVIEW, 440.0
+        ));
+        assert_eq!(
+            live_surface_effective_sidebar_width(1180.0, SIDEBAR, OVERVIEW, 440.0),
+            0.0
+        );
+        let avail_1180 = available_workspace_width(1180.0, OVERVIEW);
+        assert_eq!(
+            resolve_resizable_right_drawer_layout(
+                avail_1180,
+                440.0,
+                LIVE_SURFACE_MIN_WIDTH_PX,
+                LIVE_SURFACE_MAX_WIDTH_PX,
+            ),
+            RightDrawerLayout::Side { width_px: 440.0 }
+        );
+        assert!(avail_1180 - 440.0 >= MIN_CHAT_COLUMN_WIDTH_PX);
+
+        assert!(should_auto_collapse_sidebar_for_live_surface(
+            1440.0, SIDEBAR, OVERVIEW, 640.0
+        ));
+        assert_eq!(
+            live_surface_effective_sidebar_width(1440.0, SIDEBAR, OVERVIEW, 640.0),
+            0.0
+        );
+
+        assert!(!should_auto_collapse_sidebar_for_live_surface(
+            1180.0, SIDEBAR, 0.0, 440.0
+        ));
+        assert_eq!(
+            live_surface_effective_sidebar_width(1180.0, SIDEBAR, 0.0, 440.0),
+            SIDEBAR
+        );
     }
 }

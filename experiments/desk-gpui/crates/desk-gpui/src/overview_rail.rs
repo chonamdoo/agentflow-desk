@@ -633,8 +633,11 @@ impl DeskApp {
         )
     }
 
-    fn right_drawer_open(&self) -> bool {
-        self.active_right_panel() != ActiveRightPanel::None || self.is_workflow_drawer_visible()
+    fn right_drawer_hides_overview(&self) -> bool {
+        matches!(
+            self.active_right_panel(),
+            ActiveRightPanel::DiffOrBrowser | ActiveRightPanel::ImagePreview
+        ) || self.is_workflow_drawer_visible()
     }
 
     pub(super) fn overview_open(&self, viewport_width: f32, viewport_height: f32) -> bool {
@@ -642,7 +645,7 @@ impl DeskApp {
             self.center_mode,
             self.project_tab,
             self.show_target_switcher_menu,
-            self.right_drawer_open(),
+            self.right_drawer_hides_overview(),
             self.overview_override,
             viewport_width,
             viewport_height,
@@ -656,8 +659,12 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) {
         let next = !self.overview_open(viewport_width, viewport_height);
-        if next {
+        let live_surface_active = self.active_right_panel() == ActiveRightPanel::LiveSurface;
+        if next && !live_surface_active {
             self.close_right_drawers(cx);
+            self.narrow_start_rail_expanded = false;
+            self.nara_fold.set_left_drawer_open(false);
+        } else if next {
             self.narrow_start_rail_expanded = false;
             self.nara_fold.set_left_drawer_open(false);
         }
