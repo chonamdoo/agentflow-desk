@@ -231,8 +231,7 @@ function Workspace() {
       ? params.projectId
       : undefined;
   const projectChat = useRoleSession("pm", projectChatId ?? null);
-  const isOrchestratorNewRoute =
-    pathname === "/" || pathname === "/new" || pathname === "/new/";
+  const isOrchestratorNewRoute = pathname === "/" || pathname === "/new" || pathname === "/new/";
   const orchestratorSession = useRoleSession("orchestrator", null);
   const sideChatParentId = sessionId ?? (projectChatId ? projectChat?.id : undefined);
   const sideChatParentIdRef = useRef(sideChatParentId);
@@ -367,12 +366,14 @@ function Workspace() {
   useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();
   const liveMirrorOpen = useLiveSurfaceStore((s) => s.open);
+  const liveMirrorExpanded = useLiveSurfaceStore((s) => s.expanded);
   const liveMirrorSessionId = useLiveSurfaceStore((s) => s.sessionId);
   const liveMirrorWidth = useLiveSurfaceStore((s) => s.panelWidth);
   const sidebarForceExpanded = useLiveSurfaceStore((s) => s.sidebarForceExpanded);
   const autoCollapsedSidebarStored = useLiveSurfaceStore((s) => s.autoCollapsedSidebar);
   const keepRightInlineAfterMirror = useLiveSurfaceStore((s) => s.keepRightInlineAfterMirror);
   const setLiveMirrorWidth = useLiveSurfaceStore((s) => s.setPanelWidth);
+  const toggleLiveMirrorExpanded = useLiveSurfaceStore((s) => s.toggleExpanded);
   const setSidebarForceExpanded = useLiveSurfaceStore((s) => s.setSidebarForceExpanded);
   const setAutoCollapsedSidebar = useLiveSurfaceStore((s) => s.setAutoCollapsedSidebar);
   const liveMirrorActive = Boolean(
@@ -430,7 +431,31 @@ function Workspace() {
   const inlineDockOpen = Boolean(
     hasDockPanel && rightPanelLayout.mode === "inline" && layout.rightOpen,
   );
-  const fullscreenLiveMirrorOpen = liveMirrorActive && liveMirrorLayout.mode === "fullscreen";
+  const canExpandLiveMirror = liveMirrorLayout.mode === "docked";
+  const desktopExpandedLiveMirror = liveMirrorActive && canExpandLiveMirror && liveMirrorExpanded;
+  const mirrorFrame = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const frame = mirrorFrame.current;
+    if (!frame || !liveSurfaceSessionId || !desktopExpandedLiveMirror || !hasUnifiedThreadHeader)
+      return;
+    const outlet = frame.querySelector('[data-nara-content-slot="true"]');
+    const header = outlet?.querySelector('[data-chat-header="true"]');
+    if (!outlet || !header) return;
+    const align = () => {
+      const top = header.getBoundingClientRect().bottom - frame.getBoundingClientRect().top;
+      frame.style.setProperty("--mirror-content-top", `${Math.max(0, top)}px`);
+    };
+    align();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(align);
+    observer?.observe(outlet);
+    observer?.observe(header);
+    return () => {
+      observer?.disconnect();
+      frame.style.removeProperty("--mirror-content-top");
+    };
+  }, [desktopExpandedLiveMirror, hasUnifiedThreadHeader, liveSurfaceSessionId]);
+  const mobileFullscreenLiveMirror = liveMirrorActive && liveMirrorLayout.mode === "fullscreen";
+  const fullscreenLiveMirrorOpen = mobileFullscreenLiveMirror;
   const showRightStack = Boolean(
     panel && !inlineDockOpen && !viewport.phone && (hasDockPanel || layout.rightOpen),
   );
@@ -520,7 +545,7 @@ function Workspace() {
         <div key="shell-sidebar-divider" className="w-px shrink-0" />
       )}
 
-      <div className="flex min-h-0 min-w-0 flex-1">
+      <div ref={mirrorFrame} className="relative flex min-h-0 min-w-0 flex-1">
         <main
           key="shell-main"
           inert={fullscreenLiveMirrorOpen || undefined}
@@ -554,9 +579,13 @@ function Workspace() {
               isAuditedCleanRoute ? null : (
               <AmbientTopBar key="shell-top-bar" />
             )}
-            {isSettingsRoute || usageOverlayActive ? null : <HostDisconnectBanner />}
+            {isSettingsRoute || usageOverlayActive ? null : (
+              <div className="shrink-0">
+                <HostDisconnectBanner />
+              </div>
+            )}
             <div
-              className="contents"
+              className={isSettingsRoute ? "shrink-0" : "contents"}
               inert={isSettingsRoute || undefined}
               aria-hidden={isSettingsRoute || undefined}
             >
@@ -575,6 +604,7 @@ function Workspace() {
             <div
               key="shell-outlet"
               data-nara-stack-host={showRightStack ? "true" : undefined}
+              inert={desktopExpandedLiveMirror && !hasUnifiedThreadHeader ? true : undefined}
               className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
             >
               <div
@@ -586,24 +616,42 @@ function Workspace() {
                 </UnifiedHeaderProvider>
               </div>
               {showRightStack && panel ? (
-                <SessionRightStack sessionId={panel} showOverview={responsive.showRightOverview} />
+                <div
+                  className={
+                    desktopExpandedLiveMirror ? "pointer-events-none absolute inset-0" : "contents"
+                  }
+                  inert={desktopExpandedLiveMirror || undefined}
+                >
+                  <SessionRightStack
+                    sessionId={panel}
+                    showOverview={responsive.showRightOverview}
+                  />
+                </div>
               ) : null}
             </div>
-            {panel && !inlineDockOpen ? <SessionPipStrip sessionId={panel} /> : null}
+            {panel && !inlineDockOpen ? (
+              <div className="shrink-0" inert={desktopExpandedLiveMirror || undefined}>
+                <SessionPipStrip sessionId={panel} />
+              </div>
+            ) : null}
             {effectiveBottomChrome === "desktop-footer" ? (
               pmProject || isAuditedCleanRoute ? null : (
-                <AmbientStatusFooter
-                  key="shell-desktop-footer"
-                  sessionActive={Boolean(sessionId)}
-                />
+                <div className="shrink-0" inert={desktopExpandedLiveMirror || undefined}>
+                  <AmbientStatusFooter
+                    key="shell-desktop-footer"
+                    sessionActive={Boolean(sessionId)}
+                  />
+                </div>
               )
             ) : effectiveBottomChrome === "mobile-tabs" &&
               !mobileSubpageOpen &&
               !mobileUsageOpen ? (
-              <MobileBottomNav
-                key="shell-mobile-bottom-nav"
-                activeTab={shellChrome.route.mobileTab}
-              />
+              <div className="shrink-0" inert={desktopExpandedLiveMirror || undefined}>
+                <MobileBottomNav
+                  key="shell-mobile-bottom-nav"
+                  activeTab={shellChrome.route.mobileTab}
+                />
+              </div>
             ) : null}
           </div>
         </main>
@@ -648,31 +696,50 @@ function Workspace() {
         <LiveSurfaceMirrorHost
           sessionId={liveSurfaceSessionId}
           mode={liveMirrorLayout.mode}
-          width={liveMirrorLayout.mode === "docked" ? liveMirrorLayout.width : undefined}
-          minWidth={liveMirrorLayout.mode === "docked" ? liveMirrorLayout.minWidth : undefined}
-          maxWidth={liveMirrorLayout.mode === "docked" ? liveMirrorLayout.maxWidth : undefined}
+          expanded={desktopExpandedLiveMirror}
+          canExpand={canExpandLiveMirror}
+          onToggleExpand={canExpandLiveMirror ? toggleLiveMirrorExpanded : undefined}
+          width={
+            !desktopExpandedLiveMirror && liveMirrorLayout.mode === "docked"
+              ? liveMirrorLayout.width
+              : undefined
+          }
+          minWidth={
+            !desktopExpandedLiveMirror && liveMirrorLayout.mode === "docked"
+              ? liveMirrorLayout.minWidth
+              : undefined
+          }
+          maxWidth={
+            !desktopExpandedLiveMirror && liveMirrorLayout.mode === "docked"
+              ? liveMirrorLayout.maxWidth
+              : undefined
+          }
           onResize={
-            liveMirrorLayout.mode === "docked"
+            !desktopExpandedLiveMirror && liveMirrorLayout.mode === "docked"
               ? (next) => setLiveMirrorWidth(Math.min(next, liveMirrorLayout.maxWidth))
               : undefined
           }
           onResetWidth={
-            liveMirrorLayout.mode === "docked" ? () => setLiveMirrorWidth(null) : undefined
+            !desktopExpandedLiveMirror && liveMirrorLayout.mode === "docked"
+              ? () => setLiveMirrorWidth(null)
+              : undefined
           }
         />
         {hasDockPanel && rightPanelLayout.mode === "inline" && layout.rightOpen && (
           <>
-            <ResizeHandle
-              label="Resize panel"
-              value={rightPanelLayout.width}
-              direction={-1}
-              onResize={(next) => layout.setRightWidth(Math.min(next, rightPanelLayout.maxWidth))}
-              onReset={() => layout.setRightWidth(null)}
-              className="-mr-[var(--shell-stroke)]"
-            />
+            {!desktopExpandedLiveMirror && (
+              <ResizeHandle
+                label="Resize panel"
+                value={rightPanelLayout.width}
+                direction={-1}
+                onResize={(next) => layout.setRightWidth(Math.min(next, rightPanelLayout.maxWidth))}
+                onReset={() => layout.setRightWidth(null)}
+                className="-mr-[var(--shell-stroke)]"
+              />
+            )}
             <div
-              inert={fullscreenLiveMirrorOpen || undefined}
-              className="flex shrink-0 p-2 pl-0"
+              inert={fullscreenLiveMirrorOpen || desktopExpandedLiveMirror || undefined}
+              className={desktopExpandedLiveMirror ? "hidden" : "flex shrink-0 p-2 pl-0"}
               style={
                 layout.rightWidth === null && !liveMirrorActive
                   ? {

@@ -30650,9 +30650,12 @@ impl DeskApp {
             self.live_surface_panel.update(cx, |p, _| {
                 p.set_menu_suppressed(modals_open);
             });
+            let can_expand = fold_tier == ui_components::nara::NaraDesktopTier::Wide;
+            let mirror_expanded =
+                can_expand && self.live_surface_panel.read(cx).state.expanded;
             let panel = self
                 .live_surface_panel
-                .update(cx, |p, cx| p.render_right_panel(palette, cx))
+                .update(cx, |p, cx| p.render_right_panel(palette, can_expand, cx))
                 .into_any_element();
             let overview_w = if overview == overview_rail::OverviewPlacement::Side {
                 theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
@@ -30664,7 +30667,29 @@ impl DeskApp {
                 self.workspace_rail_width_for_viewport(viewport_width, viewport_height)
                     + overview_w,
             );
-            let with_mirror = if fold_tier != ui_components::nara::NaraDesktopTier::Wide {
+            let with_mirror = if mirror_expanded {
+                self.live_surface_resize_drag = None;
+                div()
+                    .relative()
+                    .size_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(center)
+                    .child(
+                        gpui::deferred(
+                            div()
+                                .id("live-surface-expanded-overlay")
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .bg(rgb(palette.s1))
+                                .overflow_hidden()
+                                .occlude()
+                                .child(panel),
+                        )
+                        .with_priority(1),
+                    )
+            } else if fold_tier != ui_components::nara::NaraDesktopTier::Wide {
                 self.live_surface_resize_drag = None;
                 Self::render_overlay_right_drawer(center, panel, fold_tier, viewport_width, palette)
             } else {
@@ -30876,7 +30901,7 @@ impl DeskApp {
                 cx,
             );
             let mirror_overview_placement =
-                if fold_tier == ui_components::nara::NaraDesktopTier::Wide {
+                if fold_tier == ui_components::nara::NaraDesktopTier::Wide && !mirror_expanded {
                     overview
                 } else {
                     overview_rail::OverviewPlacement::Hidden

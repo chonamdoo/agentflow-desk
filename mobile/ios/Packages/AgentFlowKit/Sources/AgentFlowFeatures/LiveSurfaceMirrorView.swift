@@ -117,8 +117,14 @@ public final class LiveSurfaceMirrorViewModel {
     private var activeClient: (any LiveSurfaceClientProtocol)?
     private var inputCounter: UInt64 = 0
     private var droppedSinceLastAck: UInt64 = 0
+    private enum PendingControlAction: Equatable {
+        case key(LiveSurfaceKey)
+        case openTextInput
+    }
+
     private var pendingControlClaimId: String?
     private var pendingControlClaimPrevEpoch: UInt64?
+    private var pendingControlAction: PendingControlAction?
     private var localControlEpoch: UInt64?
     private var pausedForBackground = false
 
@@ -464,7 +470,7 @@ public final class LiveSurfaceMirrorViewModel {
     }
 
     public var canCaptureCurrentFrame: Bool {
-        guard let surface = activeSurface, latestFrameData != nil, !isInputLocked else { return false }
+        guard !isReadonly, let surface = activeSurface, latestFrameData != nil, !isInputLocked else { return false }
         return surface.state == .live
     }
 
@@ -492,10 +498,15 @@ public final class LiveSurfaceMirrorViewModel {
         statusToast = message
     }
 
-    private func clearLocalControlLease() {
-        holdsLocalControlLease = false
+    private func clearPendingControlClaim() {
         pendingControlClaimId = nil
         pendingControlClaimPrevEpoch = nil
+        pendingControlAction = nil
+    }
+
+    private func clearLocalControlLease() {
+        holdsLocalControlLease = false
+        clearPendingControlClaim()
         localControlEpoch = nil
     }
 
@@ -1436,6 +1447,7 @@ public final class LiveSurfaceMirrorViewModel {
         case .controlChanged(let surfaceId, let epoch, let owner, let label, let canControl, let previousEpoch):
             guard let index = surfaces.firstIndex(where: { $0.surfaceId == surfaceId }) else { return }
             let current = surfaces[index]
+            var grantedAction: PendingControlAction?
             if !canControl || owner != .user {
                 clearLocalControlLease()
             } else if surfaceId == activeSurfaceId {
@@ -1444,12 +1456,14 @@ public final class LiveSurfaceMirrorViewModel {
                 if claimMatched {
                     holdsLocalControlLease = true
                     localControlEpoch = epoch
+                    grantedAction = pendingControlAction
                 } else {
                     holdsLocalControlLease = false
                     localControlEpoch = nil
                 }
                 pendingControlClaimId = nil
                 pendingControlClaimPrevEpoch = nil
+                pendingControlAction = nil
             }
             surfaces[index] = LiveSurfaceSummary(
                 surfaceId: current.surfaceId,
@@ -1470,6 +1484,14 @@ public final class LiveSurfaceMirrorViewModel {
                 reasonCode: current.reasonCode,
                 message: current.message
             )
+            if let grantedAction {
+                switch grantedAction {
+                case .key(let key):
+                    sendKey(key)
+                case .openTextInput:
+                    openTextInput()
+                }
+            }
         case .geometry(let surfaceId, _, let geometry):
             if surfaceId == activeSurface?.surfaceId {
                 latestGeometry = geometry
@@ -1495,14 +1517,17 @@ public final class LiveSurfaceMirrorViewModel {
             } else if code == LiveSurfaceContract.errorDeviceLocked {
                 markForcedPause(code)
             } else if code == LiveSurfaceContract.errorDeviceBooting {
+                clearPendingControlClaim()
                 statusToast = LiveSurfaceOpenCopy.deviceBooting
             } else if let mapped = LiveSurfaceOpenCopy.reasonMessage(code: code) {
+                clearPendingControlClaim()
                 statusToast = mapped
             } else if Self.authRevokedErrorCodes.contains(code.lowercased()) {
                 clearFrameAndPendingState()
                 isAuthRevoked = true
                 errorMessage = Self.koreanMessage(message, fallback: "이 실행 화면을 볼 권한이 없어요.")
             } else {
+                clearPendingControlClaim()
                 statusToast = Self.koreanMessage(message, fallback: "요청을 처리하지 못했어요.")
             }
         case .ended(let surfaceId, _, let reasonCode, let message):
@@ -1527,8 +1552,7 @@ public final class LiveSurfaceMirrorViewModel {
     private func holdForPause() {
         latestFrameData = nil
         pendingTextInputId = nil
-        pendingControlClaimId = nil
-        pendingControlClaimPrevEpoch = nil
+        clearPendingControlClaim()
         needsResumeOnLive = true
     }
 
@@ -1648,13 +1672,14 @@ public final class LiveSurfaceMirrorViewModel {
             statusToast = blockedControlMessage(surface)
             return
         }
-        guard isControllingLocally else {
-            statusToast = "넘겨받기를 누르면 직접 다룰 수 있어요"
-            return
-        }
         if key == .home && !surface.actions.home { return }
         if key == .back && !(surface.kind.supportsBackButton && surface.actions.back) { return }
         if key == .enter && !surface.actions.enter { return }
+        guard isControllingLocally else {
+            pendingControlAction = .key(key)
+            toggleControl()
+            return
+        }
         let epoch = localControlEpoch ?? surface.controlEpoch
         inputCounter &+= 1
         if let text = LiveSurfaceClientMessageEncoder.key(
@@ -1672,18 +1697,22 @@ public final class LiveSurfaceMirrorViewModel {
             statusToast = blockedControlMessage(surface)
             return
         }
-        guard isControllingLocally else {
-            statusToast = "넘겨받기를 누르면 직접 다룰 수 있어요"
-            return
-        }
         guard surface.actions.unicodeText else {
             statusToast = "이 화면에서는 글자 입력을 지원하지 않아요"
+            return
+        }
+        guard isControllingLocally else {
+            pendingControlAction = .openTextInput
+            toggleControl()
             return
         }
         isShowingTextInput = true
     }
 
     public func closeTextInput() {
+        if pendingControlAction == .openTextInput {
+            pendingControlAction = nil
+        }
         isShowingTextInput = false
     }
 
@@ -1892,9 +1921,20 @@ public struct LiveSurfaceMirrorView: View {
                         .padding(.bottom, AgentFlowSpace.u2)
                 }
 
-                controlFooter(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected, isReconnecting: isReconnecting)
-                    .padding(.horizontal, AgentFlowSpace.u4)
-                    .padding(.bottom, AgentFlowSpace.u4)
+                if isReadonly || isDisconnected || isReconnecting || surface.state == .paused || surface.isTerminalBootFailure {
+                    controlFooter(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected, isReconnecting: isReconnecting)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .padding(.bottom, AgentFlowSpace.u2)
+                }
+
+                Divider().overlay(palette.line)
+
+                mirrorToolbar(
+                    surface: surface,
+                    isReadonly: isReadonly,
+                    isDisconnected: isDisconnected || isReconnecting,
+                    palette: palette
+                )
             } else {
                 NaraHead(
                     title: "실행 화면",
@@ -1947,11 +1987,79 @@ public struct LiveSurfaceMirrorView: View {
         isDisconnected: Bool,
         palette: AgentFlowPalette
     ) -> some View {
-        let actions = headActions(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected)
-        let menuItems = overflowActions(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected)
-        let trailingWidth = CGFloat(actions.count + 1) * AgentFlowComponentSize.composerButton + CGFloat(actions.count) * AgentFlowSpace.u2
-        let titleSideInset = max(AgentFlowComponentSize.composerButton, trailingWidth) + AgentFlowSpace.u2
+        let switches = switchActions()
+        let statusTitle = headerStatusText(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected)
+        let dotColor: Color = isDisconnected
+            ? palette.failed
+            : (surface.state == .paused
+                ? palette.needs
+                : (isReadonly ? palette.fg3 : (viewModel.isControllingLocally ? palette.done : palette.running)))
         return HStack(spacing: AgentFlowSpace.u2) {
+            if !switches.isEmpty {
+                Menu {
+                    ForEach(switches) { choice in
+                        Button(action: choice.action) {
+                            Label(choice.label, systemImage: choice.systemImage)
+                            if let detail = choice.detail {
+                                Text(detail)
+                            }
+                        }
+                        .disabled(!choice.isEnabled)
+                        .accessibilityIdentifier(choice.id)
+                    }
+                } label: {
+                    HStack(spacing: AgentFlowSpace.u1) {
+                        Image(systemName: surface.kind.systemIconName)
+                            .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                            .foregroundStyle(palette.fg2)
+                        Text(verbatim: viewModel.displayName(of: surface))
+                            .font(AgentFlowFont.ui.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                            .foregroundStyle(palette.fg3)
+                    }
+                    .padding(.horizontal, AgentFlowSpace.u2)
+                    .frame(minHeight: AgentFlowComponentSize.composerButton)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .layoutPriority(1)
+                .accessibilityLabel("기기 바꾸기, 지금 \(viewModel.displayName(of: surface))")
+                .accessibilityIdentifier("live-surface-switcher")
+            } else {
+                HStack(spacing: AgentFlowSpace.u1_5) {
+                    Image(systemName: surface.kind.systemIconName)
+                        .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+                        .foregroundStyle(palette.fg2)
+                    Text(verbatim: viewModel.displayName(of: surface))
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, AgentFlowSpace.u2)
+                .frame(minHeight: AgentFlowComponentSize.composerButton)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("live-surface-device-name")
+            }
+
+            Spacer(minLength: AgentFlowSpace.u1)
+
+            HStack(spacing: AgentFlowSpace.u1_5) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: AgentFlowSpace.u2, height: AgentFlowSpace.u2)
+                Text(statusTitle)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg2)
+                    .lineLimit(1)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("live-surface-status")
+
             Button {
                 viewModel.closeOverlay(client: client)
             } label: {
@@ -1962,16 +2070,50 @@ public struct LiveSurfaceMirrorView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(TactilePillButtonStyle())
-            .accessibilityLabel("닫기")
+            .accessibilityLabel("미러링 닫기")
             .accessibilityIdentifier("live-surface-close")
+        }
+        .padding(.horizontal, AgentFlowSpace.u2)
+        .padding(.vertical, AgentFlowSpace.u1)
+        .background(palette.bg)
+    }
 
-            Spacer(minLength: 0)
+    private func headerStatusText(
+        surface: LiveSurfaceSummary,
+        isReadonly: Bool,
+        isDisconnected: Bool
+    ) -> String {
+        if surface.state.isTerminal { return "연결 끊김" }
+        if isDisconnected { return "다시 연결 중" }
+        if surface.isSensitivePaused { return "민감한 화면" }
+        if surface.isDeviceLockedPaused { return "잠김" }
+        if surface.state == .paused { return "일시정지" }
+        if surface.state == .starting { return "여는 중" }
+        if isReadonly { return "보기 전용" }
+        if viewModel.isControllingLocally { return "내가 다루는 중" }
+        if surface.controlOwner == .user { return "다른 기기" }
+        return "AI가 다루는 중"
+    }
 
+    private func mirrorToolbar(
+        surface: LiveSurfaceSummary,
+        isReadonly: Bool,
+        isDisconnected: Bool,
+        palette: AgentFlowPalette
+    ) -> some View {
+        let actions = headActions(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected)
+        let menuItems = overflowActions(surface: surface, isReadonly: isReadonly, isDisconnected: isDisconnected)
+        let canUseTools = !isReadonly && !isDisconnected && surface.state != .paused && surface.state != .starting
+        let showText = canUseTools && surface.actions.unicodeText
+        let showCapture = !isReadonly && viewModel.canCaptureCurrentFrame && onCaptureScreenshot != nil
+        let hasNavGroup = !actions.isEmpty
+        let hasToolGroup = showText || showCapture
+        return HStack(spacing: AgentFlowSpace.u1) {
             ForEach(actions) { item in
                 Button(action: item.action) {
                     Image(systemName: item.systemImage)
                         .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
-                        .foregroundStyle(palette.fg)
+                        .foregroundStyle(palette.fg2)
                         .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
                         .contentShape(Rectangle())
                 }
@@ -1979,6 +2121,55 @@ public struct LiveSurfaceMirrorView: View {
                 .disabled(!item.isEnabled)
                 .accessibilityLabel(item.label)
                 .accessibilityIdentifier(item.id)
+            }
+
+            if hasNavGroup && hasToolGroup {
+                Divider()
+                    .frame(height: AgentFlowSpace.u5)
+                    .overlay(palette.line)
+                    .padding(.horizontal, AgentFlowSpace.u1)
+            }
+
+            if showText {
+                Button {
+                    viewModel.openTextInput()
+                } label: {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                        .foregroundStyle(viewModel.isShowingTextInput ? palette.fg : palette.fg2)
+                        .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                        .background(viewModel.isShowingTextInput ? palette.sel : Color.clear, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(TactilePillButtonStyle())
+                .accessibilityLabel("글 입력")
+                .accessibilityIdentifier("live-surface-open-text")
+            }
+
+            if showCapture {
+                Button {
+                    if let data = viewModel.latestFrameData, let onCaptureScreenshot {
+                        onCaptureScreenshot(data)
+                    } else {
+                        viewModel.setCaptureToast("저장할 화면이 아직 없어요")
+                    }
+                } label: {
+                    Image(systemName: "camera")
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                        .foregroundStyle(palette.fg2)
+                        .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(TactilePillButtonStyle())
+                .accessibilityLabel("화면 캡처")
+                .accessibilityIdentifier("live-surface-capture")
+            }
+
+            if hasNavGroup || hasToolGroup {
+                Divider()
+                    .frame(height: AgentFlowSpace.u5)
+                    .overlay(palette.line)
+                    .padding(.horizontal, AgentFlowSpace.u1)
             }
 
             Menu {
@@ -2016,30 +2207,21 @@ public struct LiveSurfaceMirrorView: View {
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
-                    .foregroundStyle(palette.fg)
+                    .foregroundStyle(palette.fg2)
                     .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .tint(palette.fg)
-            .accessibilityLabel("기기 옵션")
+            .tint(palette.fg2)
+            .accessibilityLabel("더보기")
             .accessibilityIdentifier("live-surface-menu")
         }
-        .overlay {
-            Text(verbatim: viewModel.displayName(of: surface))
-                .font(AgentFlowFont.ui.weight(.semibold))
-                .foregroundStyle(palette.fg)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, titleSideInset)
-                .allowsHitTesting(false)
-                .accessibilityAddTraits(.isHeader)
-                .accessibilityIdentifier("live-surface-device-name")
-        }
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, AgentFlowSpace.u2)
-        .padding(.vertical, AgentFlowSpace.u1)
+        .padding(.vertical, AgentFlowSpace.u1_5)
         .background(palette.bg)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("live-surface-toolbar")
     }
 
     func headActions(
@@ -2049,7 +2231,17 @@ public struct LiveSurfaceMirrorView: View {
     ) -> [NaraHeadAction] {
         guard !isReadonly && !isDisconnected && surface.state != .paused && surface.state != .starting else { return [] }
         var list: [NaraHeadAction] = []
-        if surface.actions.home {
+        if surface.kind == .android && surface.kind.supportsBackButton && surface.actions.back {
+            list.append(
+                NaraHeadAction(
+                    id: "live-surface-key-back",
+                    systemImage: "arrow.left",
+                    label: "뒤로",
+                    action: { viewModel.sendKey(.back) }
+                )
+            )
+        }
+        if surface.kind != .chrome && surface.actions.home {
             list.append(
                 NaraHeadAction(
                     id: "live-surface-key-home",
@@ -2067,67 +2259,45 @@ public struct LiveSurfaceMirrorView: View {
         isReadonly: Bool,
         isDisconnected: Bool
     ) -> [NaraHeadAction] {
+        let canOperate = !isReadonly && !isDisconnected && surface.state != .paused && surface.state != .starting
         var list: [NaraHeadAction] = []
         list.append(
             NaraHeadAction(
                 id: "live-surface-menu-reload",
                 systemImage: "arrow.clockwise",
-                label: "화면 새로고침",
+                label: "스트림 새로고침",
                 isEnabled: client != nil,
                 action: { viewModel.reloadStream(client: client) }
             )
         )
-        list.append(
-            NaraHeadAction(
-                id: "live-surface-menu-rotate",
-                systemImage: "rotate.right",
-                label: "화면 회전",
-                action: { viewModel.toggleRotation() }
+        if canOperate && (surface.kind == .android || surface.kind == .ios) {
+            list.append(
+                NaraHeadAction(
+                    id: "live-surface-menu-rotate",
+                    systemImage: "rotate.right",
+                    label: "화면 회전",
+                    action: { viewModel.toggleRotation() }
+                )
             )
-        )
-        if !isReadonly && !isDisconnected && surface.state != .paused && surface.state != .starting && surface.actions.swipe && (surface.kind == .android || surface.kind == .ios) {
+        }
+        if canOperate && surface.actions.swipe && (surface.kind == .android || surface.kind == .ios) {
             list.append(
                 NaraHeadAction(
                     id: "live-surface-menu-recents",
                     systemImage: "square.stack",
-                    label: "앱 전환",
+                    label: "최근 앱",
                     action: { viewModel.openRecents() }
                 )
             )
         }
-        if !isReadonly && !isDisconnected && surface.state != .paused && surface.state != .starting && surface.kind.supportsBackButton && surface.actions.back {
+        if canOperate {
             list.append(
                 NaraHeadAction(
-                    id: "live-surface-key-back",
-                    systemImage: "chevron.left",
-                    label: "뒤로",
-                    action: { viewModel.sendKey(.back) }
-                )
-            )
-        }
-        if viewModel.canCaptureCurrentFrame {
-            list.append(
-                NaraHeadAction(
-                    id: "live-surface-capture",
-                    systemImage: "photo",
-                    label: "화면 캡처",
-                    action: {
-                        if let data = viewModel.latestFrameData, let onCaptureScreenshot {
-                            onCaptureScreenshot(data)
-                        } else {
-                            viewModel.setCaptureToast("저장할 화면이 아직 없어요")
-                        }
-                    }
-                )
-            )
-        }
-        if !isReadonly && !isDisconnected && surface.state != .starting && !surface.isForcedPaused && surface.actions.unicodeText {
-            list.append(
-                NaraHeadAction(
-                    id: "live-surface-open-text",
-                    systemImage: "keyboard",
-                    label: "글자 입력",
-                    action: { viewModel.openTextInput() }
+                    id: "live-surface-control-toggle",
+                    systemImage: viewModel.isControllingLocally ? "hand.raised.slash" : "hand.tap",
+                    label: viewModel.isControllingLocally ? "돌려주기" : (viewModel.isAwaitingControlClaim ? "넘겨받는 중" : "넘겨받기"),
+                    isEnabled: viewModel.isControllingLocally || (!viewModel.isAwaitingControlClaim && viewModel.canControlActiveSurface()),
+                    action: { viewModel.toggleControl() }
                 )
             )
         }

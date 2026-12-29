@@ -630,18 +630,19 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
     expect(screen.getByTestId("live-surface-control-owner").textContent).toBe(
       "다른 기기에서 다루는 중",
     );
+    expect((screen.getByTestId("live-surface-key-home") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("live-surface-key-back") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByTestId("live-surface-text-toggle")).toBeNull();
+    fireEvent.load(screen.getByAltText("Pixel 10 live frame"));
+    expect(onFrameRendered).toHaveBeenCalledWith(1, 7);
+    fireEvent.click(screen.getByTestId("live-surface-capture"));
+    expect(onCapture).toHaveBeenCalledWith("blob:frame-preview");
+    fireEvent.click(screen.getByTestId("live-surface-more"));
     expect(screen.getByTestId("live-surface-control-toggle").textContent).toBe("넘겨받기");
     expect(screen.getByTestId("live-surface-last-frame-at").textContent).toMatch(
       /^\d{2}:\d{2}:\d{2}$/,
     );
-    expect((screen.getByTestId("live-surface-key-home") as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.load(screen.getByAltText("Pixel 10 live frame"));
-    expect(onFrameRendered).toHaveBeenCalledWith(1, 7);
-    fireEvent.click(screen.getByTestId("live-surface-more"));
-    expect((screen.getByTestId("live-surface-menu-back") as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.queryByTestId("live-surface-text-toggle")).toBeNull();
-    fireEvent.click(screen.getByTestId("live-surface-capture"));
-    expect(onCapture).toHaveBeenCalledWith("blob:frame-preview");
+    fireEvent.keyDown(screen.getByTestId("live-surface-panel"), { key: "Escape" });
 
     rerender(
       <>
@@ -691,14 +692,10 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
 
     expect(screen.getByTestId("live-surface-control-owner").textContent).toBe("내가 다루는 중");
     expect(screen.queryByTestId("live-surface-key-home")).toBeNull();
+    expect(screen.queryByTestId("live-surface-key-back")).toBeNull();
     fireEvent.click(screen.getByTestId("live-surface-chip"));
     expect(onOpen).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByTestId("live-surface-more"));
-    expect(screen.getByTestId("live-surface-menu-back")).toBeTruthy();
-    fireEvent.click(screen.getByTestId("live-surface-menu-back"));
-    expect(onKey).toHaveBeenCalledWith("back");
 
-    fireEvent.click(screen.getByTestId("live-surface-more"));
     fireEvent.click(screen.getByTestId("live-surface-text-toggle"));
     const input = screen.getByTestId("live-surface-text-input") as HTMLInputElement;
     fireEvent.change(input, { target: { value: "안녕하세요" } });
@@ -801,11 +798,12 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
     );
 
     expect(screen.queryByTestId("live-surface-key-home")).toBeNull();
-    expect(screen.getByTestId("live-surface-sensitive-notice")).toBeTruthy();
-    expect(screen.getByTestId("live-surface-readonly-notice")).toBeTruthy();
-    fireEvent.click(screen.getByTestId("live-surface-more"));
-    expect(screen.queryByTestId("live-surface-menu-back")).toBeNull();
+    expect(screen.queryByTestId("live-surface-key-back")).toBeNull();
     expect(screen.queryByTestId("live-surface-capture")).toBeNull();
+    expect(screen.getByTestId("live-surface-sensitive-notice")).toBeTruthy();
+    expect(screen.queryByTestId("live-surface-readonly-notice")).toBeNull();
+    fireEvent.click(screen.getByTestId("live-surface-more"));
+    expect(screen.queryByTestId("live-surface-control-toggle")).toBeNull();
 
     rerender(
       <>
@@ -959,7 +957,6 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
     fireEvent.wheel(canvas, { clientX: 120, clientY: 120, deltaX: 12, deltaY: 34 });
     expect(onScroll).toHaveBeenLastCalledWith({ x: 0.5, y: 0.5 }, 34, -12);
 
-    fireEvent.click(screen.getByTestId("live-surface-more"));
     fireEvent.click(screen.getByTestId("live-surface-text-toggle"));
     const input = screen.getByTestId("live-surface-text-input") as HTMLInputElement;
     fireEvent.compositionStart(input);
@@ -987,7 +984,6 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
     );
     expect(screen.queryByTestId("live-surface-text-bar")).toBeNull();
 
-    fireEvent.click(screen.getByTestId("live-surface-more"));
     fireEvent.click(screen.getByTestId("live-surface-text-toggle"));
     const iosInput = screen.getByTestId("live-surface-text-input") as HTMLInputElement;
     fireEvent.change(iosInput, { target: { value: "새 입력" } });
@@ -1283,7 +1279,6 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
     const panel = screen.getByTestId("live-surface-panel");
     expect(panel.getAttribute("data-mode")).toBe("fullscreen");
     expect(panel.getAttribute("role")).toBe("dialog");
-    fireEvent.click(screen.getByTestId("live-surface-more"));
     fireEvent.click(screen.getByTestId("live-surface-text-toggle"));
     const input = screen.getByTestId("live-surface-text-input");
     fireEvent.change(input, { target: { value: "한글" } });
@@ -1514,7 +1509,6 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
       />,
     );
 
-    fireEvent.click(screen.getByTestId("live-surface-more"));
     fireEvent.click(screen.getByTestId("live-surface-text-toggle"));
     const input = screen.getByTestId("live-surface-text-input");
     fireEvent.change(input, { target: { value: "중복 방지" } });
@@ -1610,6 +1604,9 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
     fireEvent.keyDown(window, { key: "Escape", isComposing: true });
     expect(onClose).not.toHaveBeenCalled();
     fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(screen.queryByTestId("live-surface-text-bar")).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(document.body, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
 
     rerender(
@@ -1652,7 +1649,7 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
         onReconnect={() => {}}
       />,
     );
-    expect(screen.getByTestId("live-surface-sensitive-footer")).toBeTruthy();
+    expect(screen.getByTestId("live-surface-sensitive-notice")).toBeTruthy();
     expect(screen.queryByTestId("live-surface-control-toggle")).toBeNull();
     expect(
       resolveLiveMirrorPanelLayout({
@@ -1913,5 +1910,99 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
         preserveSideChatSheet: false,
       }),
     ).toMatchObject({ rightOpen: false, rightSheetOpen: false });
+  });
+
+  it("handles R1 fixes: desktop expand Escape restores before close, Chrome reload label, and fullscreen switcher safe-area", () => {
+    const chrome = makeSurface({
+      surfaceId: "surf-chrome-r1",
+      kind: "chrome",
+      displayName: "Chrome",
+    });
+    const android = makeSurface({
+      surfaceId: "surf-and-r1",
+      kind: "android",
+      displayName: "Pixel 10",
+    });
+    const onClose = vi.fn();
+    const onToggleExpand = vi.fn();
+    const snapshot = {
+      surfaceId: chrome.surfaceId,
+      kind: "chrome" as const,
+      state: "live" as const,
+      generation: 1,
+      controlEpoch: 2,
+      controlOwner: "user" as const,
+      controlOwnerLabel: "You",
+      canControl: true,
+      holdsLocalControlLease: true,
+      actions: chrome.actions,
+      geometry: chrome.geometry ?? null,
+      frameUrl: null,
+      frameHeader: null,
+      lastFrameAt: null,
+      reasonCode: null,
+      message: null,
+      lastErrorCode: null,
+      lastErrorMessage: null,
+      lastTextAck: null,
+      connected: true,
+    };
+
+    const { rerender } = render(
+      <LiveSurfaceMirrorPanel
+        mode="docked"
+        expanded
+        canExpand
+        onToggleExpand={onToggleExpand}
+        surfaces={[chrome, android]}
+        activeSurface={chrome}
+        snapshot={snapshot}
+        readOnly={false}
+        onClose={onClose}
+        onSelectSurface={() => {}}
+        onClaimControl={() => {}}
+        onReleaseControl={() => {}}
+        onTap={() => {}}
+        onSwipe={() => {}}
+        onScroll={() => {}}
+        onKey={() => {}}
+        onSendText={() => null}
+        onReconnect={() => {}}
+      />,
+    );
+
+    const panel = screen.getByTestId("live-surface-panel");
+    expect(panel.className).not.toContain("fixed inset-0");
+    fireEvent.click(screen.getByTestId("live-surface-more"));
+    expect(screen.getByTestId("live-surface-reload").textContent).toContain("스트림 새로고침");
+    fireEvent.keyDown(panel, { key: "Escape" });
+    fireEvent.keyDown(panel, { key: "Escape" });
+    expect(onToggleExpand).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+
+    rerender(
+      <LiveSurfaceMirrorPanel
+        mode="fullscreen"
+        surfaces={[chrome, android]}
+        activeSurface={chrome}
+        snapshot={snapshot}
+        readOnly={false}
+        onClose={onClose}
+        onSelectSurface={() => {}}
+        onClaimControl={() => {}}
+        onReleaseControl={() => {}}
+        onTap={() => {}}
+        onSwipe={() => {}}
+        onScroll={() => {}}
+        onKey={() => {}}
+        onSendText={() => null}
+        onReconnect={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("live-surface-switcher"));
+    expect(screen.getByTestId("live-surface-options-menu").className).toContain(
+      "env(safe-area-inset-top)+52px",
+    );
   });
 });

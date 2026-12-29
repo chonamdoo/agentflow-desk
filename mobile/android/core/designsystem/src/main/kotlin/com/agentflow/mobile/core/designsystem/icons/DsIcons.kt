@@ -274,6 +274,11 @@ object DsIcons {
         "rotate",
         line("M4 10V5h5M4 5l3 3m13 6v5h-5m5 0-3-3M2 14l8 8 12-12-8-8Z"),
     )
+    val Camera = build(
+        "camera",
+        line("M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z"),
+        line("M12 16.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"),
+    )
 
     // card_state glyphs, identical to the desktop badge vocabulary
     val GlyphQueued = build(

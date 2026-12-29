@@ -275,6 +275,7 @@ export interface LiveSurfaceCallbacks {
 
 export interface LiveSurfaceStoreState {
   readonly open: boolean;
+  readonly expanded: boolean;
   readonly sessionId: string | null;
   readonly surfaceId: string | null;
   readonly connection: LiveSurfaceConnection | null;
@@ -304,6 +305,8 @@ export interface LiveSurfaceStoreState {
   syncSession: (nextSessionId: string | null) => void;
   reconnect: (viewerMode?: LiveSurfaceViewerMode, onRefresh?: () => void) => void;
   setPanelWidth: (width: number | null) => void;
+  setExpanded: (expanded: boolean) => void;
+  toggleExpanded: () => void;
   setSidebarForceExpanded: (expanded: boolean) => void;
   setAutoCollapsedSidebar: (collapsed: boolean) => void;
   setKeepRightInlineAfterMirror: (keep: boolean) => void;
@@ -319,6 +322,7 @@ export interface LiveSurfaceStoreState {
 
 export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => ({
   open: false,
+  expanded: false,
   sessionId: null,
   surfaceId: null,
   connection: null,
@@ -352,6 +356,7 @@ export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => (
             if (state.powerOffInFlight?.connection === reusedConnection) return;
             set({
               open: false,
+              expanded: false,
               sessionId: null,
               surfaceId: null,
               connection: null,
@@ -384,6 +389,7 @@ export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => (
         if (state.powerOffInFlight?.connection === nextConnection) return;
         set({
           open: false,
+          expanded: false,
           sessionId: null,
           surfaceId: null,
           connection: null,
@@ -395,6 +401,7 @@ export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => (
     });
     set({
       open: true,
+      expanded: options?.viewerMode === "mobile_single" ? false : get().expanded,
       sessionId,
       surfaceId,
       connection: nextConnection,
@@ -419,6 +426,7 @@ export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => (
         window.innerHeight >= 480);
     set({
       open: false,
+      expanded: false,
       sessionId: null,
       surfaceId: null,
       connection: null,
@@ -439,6 +447,7 @@ export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => (
     }
     set({
       open: false,
+      expanded: false,
       sessionId: null,
       surfaceId: null,
       connection: null,
@@ -459,6 +468,8 @@ export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => (
       panelWidth:
         width === null ? null : clamp(width, LIVE_MIRROR_PANEL.min, LIVE_MIRROR_PANEL.max),
     }),
+  setExpanded: (expanded) => set({ expanded }),
+  toggleExpanded: () => set((state) => ({ expanded: !state.expanded })),
   setSidebarForceExpanded: (sidebarForceExpanded) => set({ sidebarForceExpanded }),
   setAutoCollapsedSidebar: (autoCollapsedSidebar) =>
     set((state) =>

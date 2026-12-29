@@ -62,10 +62,14 @@ pub enum IconName {
     Pin,
     Bookmark,
     BookmarkFilled,
+    ArrowLeft,
+    Keyboard,
+    Maximize,
+    Minimize,
 }
 
 impl IconName {
-    pub const ALL: [IconName; 51] = [
+    pub const ALL: [IconName; 55] = [
         IconName::Home,
         IconName::Folder,
         IconName::File,
@@ -117,6 +121,10 @@ impl IconName {
         IconName::Pin,
         IconName::Bookmark,
         IconName::BookmarkFilled,
+        IconName::ArrowLeft,
+        IconName::Keyboard,
+        IconName::Maximize,
+        IconName::Minimize,
     ];
 
     pub const BOT_SHAPES: [IconName; 7] = [
@@ -182,6 +190,10 @@ impl IconName {
             IconName::Pin => "icons/pin.svg",
             IconName::Bookmark => "icons/bookmark.svg",
             IconName::BookmarkFilled => "icons/bookmark-filled.svg",
+            IconName::ArrowLeft => "icons/arrow-left.svg",
+            IconName::Keyboard => "icons/keyboard.svg",
+            IconName::Maximize => "icons/maximize.svg",
+            IconName::Minimize => "icons/minimize.svg",
         }
     }
 
@@ -240,6 +252,10 @@ impl IconName {
             IconName::Pin => include_bytes!("../../../assets/icons/pin.svg"),
             IconName::Bookmark => include_bytes!("../../../assets/icons/bookmark.svg"),
             IconName::BookmarkFilled => include_bytes!("../../../assets/icons/bookmark-filled.svg"),
+            IconName::ArrowLeft => include_bytes!("../../../assets/icons/arrow-left.svg"),
+            IconName::Keyboard => include_bytes!("../../../assets/icons/keyboard.svg"),
+            IconName::Maximize => include_bytes!("../../../assets/icons/maximize.svg"),
+            IconName::Minimize => include_bytes!("../../../assets/icons/minimize.svg"),
         }
     }
 }

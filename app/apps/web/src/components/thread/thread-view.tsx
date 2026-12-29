@@ -78,6 +78,7 @@ import { checksRunning } from "@/lib/transcript/checks";
 import { activeTurn, hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { latestFollowups } from "@/lib/transcript/timeline";
 import { useReadOnlyReason } from "@/lib/view-only";
+import { useViewport } from "@/lib/viewport";
 import {
   isCompactionRetryAllowed,
   resolveEffectiveCompactionStatus,
@@ -85,6 +86,7 @@ import {
 } from "@/stores/compaction-status";
 import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
+import { useLiveSurfaceStore } from "@/stores/live-surface";
 import { useNewSessionStore } from "@/stores/new-session";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useUiStore } from "@/stores/ui";
@@ -285,6 +287,12 @@ export function ThreadView({
   const queryClient = useQueryClient();
   const offline = useClientDisconnected();
   const readOnlyReason = useReadOnlyReason();
+  const viewport = useViewport();
+  const liveMirrorOpen = useLiveSurfaceStore((s) => s.open);
+  const liveMirrorExpanded = useLiveSurfaceStore((s) => s.expanded);
+  const liveMirrorSessionId = useLiveSurfaceStore((s) => s.sessionId);
+  const desktopMirrorExpanded =
+    !viewport.phone && liveMirrorOpen && liveMirrorExpanded && liveMirrorSessionId === sessionId;
   const {
     pendingQuestion,
     hasPendingApproval,
@@ -879,6 +887,11 @@ export function ThreadView({
         hideProjectMenu={hideProjectMenu}
         headerEnd={headerEnd}
       />
+      <div
+        data-testid="thread-body-below-header"
+        inert={desktopMirrorExpanded || undefined}
+        className="flex min-h-0 flex-1 flex-col"
+      >
       {belowHeader}
       <McpNotice session={session} />
       <WorktreeConflictNotice
@@ -1147,6 +1160,7 @@ export function ThreadView({
             </div>
           </>
         ))}
+      </div>
     </div>
   );
 }

@@ -330,16 +330,18 @@ final class LiveSurfaceDevicesTests: XCTestCase {
         await model.open(try choice(model, .android), client: stub)
         await waitForScreen("연결") { stub.sockets.first?.socket.isReceiving == true }
         XCTAssertEqual(model.activeSurface?.state, .live)
-        let screen = HostedScreen(LiveSurfaceStageView(viewModel: model, client: stub), height: 844)
-        defer { screen.close() }
-        XCTAssertNotNil(screen.element("live-surface-control-toggle"))
-        XCTAssertFalse(screen.isEnabled("live-surface-control-toggle"))
+        let view = LiveSurfaceMirrorView(viewModel: model, client: stub)
+        let beforeReadyMenu = view.overflowActions(surface: try XCTUnwrap(model.activeSurface), isReadonly: false, isDisconnected: false)
+        let beforeClaim = try XCTUnwrap(beforeReadyMenu.first { $0.id == "live-surface-control-toggle" })
+        XCTAssertFalse(beforeClaim.isEnabled)
         model.toggleControl()
         XCTAssertFalse(model.isAwaitingControlClaim)
 
         model.handleServerEvent(ready(android))
-        screen.settle()
-        XCTAssertTrue(screen.press("live-surface-control-toggle"))
+        let readyMenu = view.overflowActions(surface: try XCTUnwrap(model.activeSurface), isReadonly: false, isDisconnected: false)
+        let claimItem = try XCTUnwrap(readyMenu.first { $0.id == "live-surface-control-toggle" })
+        XCTAssertTrue(claimItem.isEnabled)
+        claimItem.action()
         await waitForScreen("제어 요청") { stub.sockets[0].socket.types().filter { $0 == "control.claim" }.count == 1 }
         model.close()
     }
@@ -405,13 +407,13 @@ final class LiveSurfaceDevicesTests: XCTestCase {
             XCTAssertEqual(view.headActions(surface: item, isReadonly: false, isDisconnected: false).map(\.id), ["live-surface-key-home"])
         }
         let menu = view.overflowActions(surface: forged, isReadonly: false, isDisconnected: false)
-        XCTAssertEqual(menu.map(\.label), ["화면 새로고침", "화면 회전", "앱 전환", "글자 입력", "기기 전환", "미러링 종료", "전원 종료"])
+        XCTAssertEqual(menu.map(\.label), ["스트림 새로고침", "화면 회전", "최근 앱", "넘겨받기", "기기 전환", "미러링 종료", "전원 종료"])
         XCTAssertEqual(menu[4].choices.map(\.label), ["iPhone 17", "Pixel 10", "Tablet", "Chrome"])
         XCTAssertEqual(menu[4].choices[2].detail, "Android 에뮬레이터 · 꺼짐 · 켜기")
 
         await model.load(sessionId: "s-1", contextKey: "desk", scope: .readonly, capabilities: allTools, client: stub)
         await model.openDevices(client: stub)
-        XCTAssertEqual(view.overflowActions(surface: forged, isReadonly: true, isDisconnected: false).map(\.label), ["화면 새로고침", "화면 회전"])
+        XCTAssertEqual(view.overflowActions(surface: forged, isReadonly: true, isDisconnected: false).map(\.label), ["스트림 새로고침"])
         model.close()
     }
 
@@ -608,18 +610,23 @@ final class LiveSurfaceDevicesTests: XCTestCase {
                 list.close()
 
                 let mirror = HostedScreen(LiveSurfaceStageView(viewModel: model, client: stub), colorScheme: scheme, width: width, height: 700)
-                let controls = try [
-                    "live-surface-close", "live-surface-device-name", "live-surface-key-home", "live-surface-menu"
+                let headControls = try [
+                    "live-surface-switcher", "live-surface-status", "live-surface-close"
                 ].map { try XCTUnwrap(mirror.frame($0), "\($0) \(mirror.identifiers())") }
-                for (left, right) in zip(controls, controls.dropFirst()) {
+                for (left, right) in zip(headControls, headControls.dropFirst()) {
                     XCTAssertLessThanOrEqual(left.maxX, right.minX + 1, name)
                 }
-                for control in controls where control != controls[1] { XCTAssertGreaterThanOrEqual(control.height, 44, name) }
-                XCTAssertLessThanOrEqual((controls.last?.maxX ?? 0) - (controls.first?.minX ?? 0), width, name)
-                let toggle = try XCTUnwrap(mirror.frame("live-surface-control-toggle"), "\(mirror.identifiers())")
+                XCTAssertGreaterThanOrEqual(headControls[2].height, 44, name)
+                let bottomControls = try [
+                    "live-surface-key-back", "live-surface-key-home", "live-surface-open-text", "live-surface-menu"
+                ].map { try XCTUnwrap(mirror.frame($0), "\($0) \(mirror.identifiers())") }
+                for (left, right) in zip(bottomControls, bottomControls.dropFirst()) {
+                    XCTAssertLessThanOrEqual(left.maxX, right.minX + 1, name)
+                }
+                for control in bottomControls { XCTAssertGreaterThanOrEqual(control.height, 44, name) }
                 let viewport = try XCTUnwrap(mirror.frame("live-surface-viewport"), "\(mirror.identifiers())")
-                XCTAssertGreaterThanOrEqual(viewport.minY - toggle.maxY, 8, name)
-                XCTAssertGreaterThanOrEqual(controls[0].minY - viewport.maxY, 8, name)
+                XCTAssertGreaterThanOrEqual(headControls[2].minY - viewport.maxY, 8, name)
+                XCTAssertGreaterThanOrEqual(viewport.minY - bottomControls[0].maxY, 8, name)
                 mirror.close()
                 model.close()
             }
@@ -740,7 +747,7 @@ final class LiveSurfaceDevicesTests: XCTestCase {
             let view = LiveSurfaceMirrorView(viewModel: model, client: stub)
             XCTAssertTrue(view.headActions(surface: starting, isReadonly: false, isDisconnected: false).isEmpty)
             let startingMenu = view.overflowActions(surface: starting, isReadonly: false, isDisconnected: false).map(\.label)
-            XCTAssertEqual(startingMenu, ["화면 새로고침", "화면 회전", "기기 전환", "미러링 종료"])
+            XCTAssertEqual(startingMenu, ["스트림 새로고침", "기기 전환", "미러링 종료"])
             XCTAssertEqual(model.statusDot, .reconnecting)
             await waitForScreen("부팅 WS 연결") { stub.sockets.first?.socket.isReceiving == true }
             let stateJson = "{\"type\":\"state\",\"surfaceId\":\"s-boot\",\"state\":\"error\",\"generation\":1,\"reasonCode\":\"\(code)\",\"message\":\"boot error\"}"

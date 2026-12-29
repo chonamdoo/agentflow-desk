@@ -479,21 +479,18 @@ describe("LiveSurfaceMirrorPanel minimal bar and options popover", () => {
     expect(screen.queryByTestId("live-surface-options-menu")).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
 
+    fireEvent.click(screen.getByTestId("live-surface-key-back"));
+    expect(onKey).toHaveBeenCalledWith("back");
+
     fireEvent.click(screen.getByTestId("live-surface-more"));
     const menu = screen.getByTestId("live-surface-options-menu");
     expect(menu.getAttribute("data-mode")).toBe("more");
     expect(screen.getByTestId("live-surface-reload")).toBeTruthy();
-    expect(screen.getByTestId("live-surface-menu-back")).toBeTruthy();
-    expect(screen.queryByTestId("live-surface-recents")).toBeNull();
+    expect(screen.getByTestId("live-surface-recents")).toBeTruthy();
     expect(screen.getByTestId("live-surface-rotate")).toBeTruthy();
     expect(screen.getByTestId("live-surface-power-off").textContent).toContain("실행 화면 종료");
     expect(screen.getByTestId("live-surface-switch-trigger")).toBeTruthy();
 
-    fireEvent.click(screen.getByTestId("live-surface-menu-back"));
-    expect(onKey).toHaveBeenCalledWith("back");
-    expect(screen.queryByTestId("live-surface-options-menu")).toBeNull();
-
-    fireEvent.click(screen.getByTestId("live-surface-more"));
     fireEvent.click(screen.getByTestId("live-surface-switch-trigger"));
     expect(screen.getByTestId("live-surface-options-menu").getAttribute("data-mode")).toBe("switch");
     fireEvent.keyDown(panel, { key: "Escape" });
