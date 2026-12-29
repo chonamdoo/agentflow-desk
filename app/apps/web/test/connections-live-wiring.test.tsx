@@ -1576,12 +1576,38 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
     expect(screen.queryByTestId("connections-notice")).toBeNull();
   });
 
-  it("gates tab-specific queries and refreshAll to the active tab and uses plain Korean transport labels", async () => {
+  it("keeps channel error badge live on mount, gates MCP and advanced queries by active tab, and uses plain Korean transport labels", async () => {
+    const errorConnectorsPayload = {
+      connectors: [
+        {
+          id: "slack-broken",
+          kind: "slack",
+          label: "오류 Slack",
+          transportMode: "socket_mode",
+          state: "error",
+          hasCredentials: true,
+          credentialFingerprint: "sha256:s1",
+          accountLabel: "@broken",
+          scopes: [],
+          allowlist: { allowlistedSenders: [], allowlistedChannels: [], ownerOnlyChat: true },
+          boundBotCount: 0,
+          lastInboundAt: null,
+          lastOutboundAt: null,
+          lastError: "auth_expired",
+          updatedAt: "2026-12-29T00:00:00.000Z",
+        },
+      ],
+      mcpConnectors: [],
+      oauthConfiguredProviders: [],
+      gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+    };
     const counts = {
       capabilities: 0,
       connectors: 0,
       messenger: 0,
       ingress: 0,
+      pairings: 0,
+      tickets: 0,
     };
     vi.stubGlobal(
       "fetch",
@@ -1611,14 +1637,17 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
             },
           });
         }
+        if (url.includes("/api/channels/pairings")) {
+          counts.pairings += 1;
+          return jsonResponse({ pairings: [], pending: [] });
+        }
+        if (url.includes("/api/channels/tickets")) {
+          counts.tickets += 1;
+          return jsonResponse({ tickets: [] });
+        }
         if (url.includes("/api/connectors")) {
           counts.connectors += 1;
-          return jsonResponse({
-            connectors: [],
-            mcpConnectors: [],
-            oauthConfiguredProviders: [],
-            gate: { blocked: false, code: null, hostMode: "normal", estop: false },
-          });
+          return jsonResponse(errorConnectorsPayload);
         }
         return jsonResponse({});
       }),
@@ -1631,33 +1660,40 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
       expect(mcpClient.mcpMarketplace.catalog).toHaveBeenCalledTimes(1);
       expect(mcpClient.mcpMarketplace.installs).toHaveBeenCalledTimes(1);
       expect(counts.capabilities).toBe(1);
+      expect(counts.connectors).toBe(1);
+      expect(counts.messenger).toBe(1);
+      expect(screen.getByTestId("connections-tab-channels").textContent).toBe(
+        "메신저·이메일 채널 1",
+      );
     });
-    expect(counts.connectors).toBe(0);
-    expect(counts.messenger).toBe(0);
     expect(counts.ingress).toBe(0);
+    expect(counts.pairings).toBe(0);
+    expect(counts.tickets).toBe(0);
 
     fireEvent.click(screen.getByTestId("connections-refresh-btn"));
     await waitFor(() => {
       expect(mcpClient.mcpMarketplace.catalog).toHaveBeenCalledTimes(2);
       expect(mcpClient.mcpMarketplace.installs).toHaveBeenCalledTimes(2);
       expect(counts.capabilities).toBe(2);
+      expect(counts.connectors).toBe(2);
+      expect(counts.messenger).toBe(2);
     });
-    expect(counts.connectors).toBe(0);
-    expect(counts.messenger).toBe(0);
     expect(counts.ingress).toBe(0);
+    expect(counts.pairings).toBe(0);
+    expect(counts.tickets).toBe(0);
 
     fireEvent.click(screen.getByTestId("connections-tab-channels"));
     await waitFor(() => {
-      expect(counts.connectors).toBe(1);
-      expect(counts.messenger).toBe(1);
       expect(counts.ingress).toBe(1);
     });
+    expect(counts.pairings).toBe(0);
+    expect(counts.tickets).toBe(0);
     expect(mcpClient.mcpMarketplace.catalog).toHaveBeenCalledTimes(2);
     expect(mcpClient.mcpMarketplace.installs).toHaveBeenCalledTimes(2);
 
     const expectedLabels = [
       ["telegram", "주기적 수신"],
-      ["slack", "실시간 연결"],
+      ["slack-broken", "실시간 연결"],
       ["discord", "실시간 연결"],
       ["signed_webhook", "서명 검증"],
     ] as const;
@@ -1671,18 +1707,56 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
       expect(detail.textContent).not.toContain("HMAC-SHA256");
     }
 
+    fireEvent.click(screen.getByTestId("channels-advanced-toggle"));
+    await waitFor(() => {
+      expect(counts.pairings).toBe(1);
+    });
+    expect(counts.tickets).toBe(0);
+
+    fireEvent.click(screen.getByTestId("channels-tab-tickets"));
+    await waitFor(() => {
+      expect(counts.tickets).toBe(1);
+      expect(counts.pairings).toBe(1);
+    });
+
     fireEvent.click(screen.getByTestId("connections-refresh-btn"));
     await waitFor(() => {
       expect(counts.capabilities).toBe(3);
-      expect(counts.connectors).toBe(2);
-      expect(counts.messenger).toBe(2);
+      expect(counts.connectors).toBe(3);
+      expect(counts.messenger).toBe(3);
       expect(counts.ingress).toBe(2);
+      expect(counts.pairings).toBe(2);
+      expect(counts.tickets).toBe(2);
     });
     expect(mcpClient.mcpMarketplace.catalog).toHaveBeenCalledTimes(2);
     expect(mcpClient.mcpMarketplace.installs).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByTestId("connections-tab-mcp"));
+    await waitFor(() => {
+      expect(mcpClient.mcpMarketplace.catalog).toHaveBeenCalledTimes(3);
+      expect(mcpClient.mcpMarketplace.installs).toHaveBeenCalledTimes(3);
+    });
+    fireEvent.click(screen.getByTestId("connections-refresh-btn"));
+    await waitFor(() => {
+      expect(counts.capabilities).toBe(4);
+      expect(counts.connectors).toBe(4);
+      expect(counts.messenger).toBe(4);
+      expect(mcpClient.mcpMarketplace.catalog).toHaveBeenCalledTimes(4);
+      expect(mcpClient.mcpMarketplace.installs).toHaveBeenCalledTimes(4);
+    });
+    expect(counts.ingress).toBe(2);
+    expect(counts.pairings).toBe(2);
+    expect(counts.tickets).toBe(2);
     mcpView.unmount();
 
-    const chCounts = { capabilities: 0, connectors: 0, messenger: 0, ingress: 0 };
+    const chCounts = {
+      capabilities: 0,
+      connectors: 0,
+      messenger: 0,
+      ingress: 0,
+      pairings: 0,
+      tickets: 0,
+    };
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL) => {
@@ -1699,6 +1773,14 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
           chCounts.ingress += 1;
           return jsonResponse({});
         }
+        if (url.includes("/api/channels/pairings")) {
+          chCounts.pairings += 1;
+          return jsonResponse({ pairings: [], pending: [] });
+        }
+        if (url.includes("/api/channels/tickets")) {
+          chCounts.tickets += 1;
+          return jsonResponse({ tickets: [] });
+        }
         if (url.includes("/api/connectors")) {
           chCounts.connectors += 1;
           return jsonResponse({
@@ -1713,7 +1795,7 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
     );
 
     const chClient = makeClient();
-    renderWithClient(<ConnectionsHub initialTab="channels" />, chClient);
+    const chView = renderWithClient(<ConnectionsHub initialTab="channels" />, chClient);
     await waitFor(() => {
       expect(chCounts.capabilities).toBe(1);
       expect(chCounts.connectors).toBe(1);
@@ -1722,6 +1804,8 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
     });
     expect(chClient.mcpMarketplace.catalog).toHaveBeenCalledTimes(0);
     expect(chClient.mcpMarketplace.installs).toHaveBeenCalledTimes(0);
+    expect(chCounts.pairings).toBe(0);
+    expect(chCounts.tickets).toBe(0);
 
     fireEvent.click(screen.getByTestId("connections-tab-mcp"));
     await waitFor(() => {
@@ -1731,5 +1815,72 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
     expect(chCounts.connectors).toBe(1);
     expect(chCounts.messenger).toBe(1);
     expect(chCounts.ingress).toBe(1);
+    chView.unmount();
+
+    const extCounts = {
+      capabilities: 0,
+      connectors: 0,
+      messenger: 0,
+      ingress: 0,
+      pairings: 0,
+      tickets: 0,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/connections/capabilities")) {
+          extCounts.capabilities += 1;
+          return jsonResponse(SERVER_CAPABILITIES_FIXTURE);
+        }
+        if (url.includes("/api/external-bots")) {
+          return jsonResponse({ bots: [] });
+        }
+        if (url.includes("/api/channels/connectors")) {
+          extCounts.messenger += 1;
+          return jsonResponse({ connectors: [], recentEvents: [] });
+        }
+        if (url.includes("/api/channels/ingress")) {
+          extCounts.ingress += 1;
+          return jsonResponse({});
+        }
+        if (url.includes("/api/channels/pairings")) {
+          extCounts.pairings += 1;
+          return jsonResponse({ pairings: [], pending: [] });
+        }
+        if (url.includes("/api/channels/tickets")) {
+          extCounts.tickets += 1;
+          return jsonResponse({ tickets: [] });
+        }
+        if (url.includes("/api/connectors")) {
+          extCounts.connectors += 1;
+          return jsonResponse(errorConnectorsPayload);
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    const extClient = makeClient();
+    const extView = renderWithClient(<ConnectionsHub initialTab="external-bots" />, extClient);
+    await waitFor(() => {
+      expect(extCounts.capabilities).toBe(1);
+      expect(extCounts.connectors).toBe(1);
+      expect(extCounts.messenger).toBe(1);
+      expect(screen.getByTestId("connections-tab-channels").textContent).toBe(
+        "메신저·이메일 채널 1",
+      );
+    });
+    expect(extClient.mcpMarketplace.catalog).toHaveBeenCalledTimes(0);
+    expect(extClient.mcpMarketplace.installs).toHaveBeenCalledTimes(0);
+    expect(extCounts.ingress).toBe(0);
+    expect(extCounts.pairings).toBe(0);
+    expect(extCounts.tickets).toBe(0);
+
+    fireEvent.click(screen.getByTestId("connections-tab-mcp"));
+    await waitFor(() => {
+      expect(extClient.mcpMarketplace.catalog).toHaveBeenCalledTimes(1);
+      expect(extClient.mcpMarketplace.installs).toHaveBeenCalledTimes(1);
+    });
+    extView.unmount();
   });
 });

@@ -241,14 +241,10 @@ export function ConnectionsHub({
     ...externalPairedBotsQuery,
     enabled: activeTab === "external-bots" && useLiveExternalBots,
   });
-  const unifiedQuery = useQuery({
-    ...unifiedConnectorsQuery,
-    enabled: activeTab === "channels",
-  });
+  const unifiedQuery = useQuery(unifiedConnectorsQuery);
   const messengerQuery = useQuery({
     queryKey: ["channels", "connectors"],
     queryFn: ({ signal }) => fetchChannelConnectors(signal),
-    enabled: activeTab === "channels",
   });
   const ingressQuery = useQuery({
     queryKey: ["channels", "ingress"],
@@ -332,7 +328,7 @@ export function ConnectionsHub({
       ...(activeTab === "external-bots" && useLiveExternalBots
         ? [externalBotsQuery.refetch()]
         : []),
-      ...(activeTab === "channels" ? [refreshChannels(cancelPending)] : []),
+      refreshChannels(cancelPending),
     ]);
   };
 
@@ -827,10 +823,10 @@ export function ConnectionsHub({
             className={cn(
               "size-4",
               (capabilitiesQuery.isFetching ||
+                unifiedQuery.isFetching ||
+                messengerQuery.isFetching ||
                 (activeTab === "mcp" && (catalogQuery.isFetching || installsQuery.isFetching)) ||
-                (activeTab === "external-bots" && externalBotsQuery.isFetching) ||
-                (activeTab === "channels" &&
-                  (unifiedQuery.isFetching || messengerQuery.isFetching))) &&
+                (activeTab === "external-bots" && externalBotsQuery.isFetching)) &&
                 "animate-spin",
             )}
             aria-hidden="true"
