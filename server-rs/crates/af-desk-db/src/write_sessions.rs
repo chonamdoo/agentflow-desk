@@ -672,6 +672,8 @@ pub fn is_retryable_failure_code(error_code: &str) -> bool {
         error_code.trim(),
         "auth_required"
             | "usage_limit_reached"
+            | "billing_inactive"
+            | "subscription_suspended"
             | "aborted"
             | "endpoint_host_not_allowed"
             | "unsupported_model"

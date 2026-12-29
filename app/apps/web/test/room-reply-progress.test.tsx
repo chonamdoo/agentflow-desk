@@ -59,6 +59,37 @@ it("rejects duplicate, ambiguous and unexecuted reply evidence without guessing 
     expect(RoomReplyProgress.safeParse({ ...progress(), pairs }).success).toBe(false);
   }
   expect(RoomReplyProgress.safeParse({ ...progress(), complete: true }).success).toBe(false);
+  const degraded = {
+    chainId: "c",
+    complete: false,
+    settled: true,
+    result: "partial",
+    answeredCount: 1,
+    skippedCount: 1,
+    pairs: [
+      {
+        originMessageId: "q1",
+        recipientId: "a",
+        outcome: "answered",
+        executed: true,
+        handedOff: false,
+        replyMessageId: "a1",
+        resolvedAt: 1700000000000,
+      },
+      {
+        originMessageId: "q1",
+        recipientId: "b",
+        outcome: "skipped_quota",
+        executed: false,
+        handedOff: false,
+        replyMessageId: null,
+        retryAfter: "2026-12-30T00:00:00Z",
+        resolvedAt: 1700000000100,
+      },
+    ],
+  };
+  expect(RoomReplyProgress.safeParse(degraded).success).toBe(true);
+  expect(RoomReplyProgress.safeParse({ ...degraded, unexpected: true }).success).toBe(false);
 });
 
 function TestPage() {

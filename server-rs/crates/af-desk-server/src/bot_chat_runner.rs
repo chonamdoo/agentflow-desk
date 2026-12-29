@@ -5502,6 +5502,8 @@ fn is_rate_limit_turn_error(err: &CliTurnError) -> bool {
     if matches!(
         err.code,
         "auth_required"
+            | "billing_inactive"
+            | "subscription_suspended"
             | "endpoint_host_not_allowed"
             | "invalid_api_key"
             | "login_required"
@@ -6336,6 +6338,19 @@ async fn run_pass_with_failover_and_evidence(
         Err(pair) => *pair,
     };
 
+    if first_err.code == "billing_inactive" {
+        let probe_id = primary_cli.account_id.clone().unwrap_or_else(|| {
+            crate::bot_account_gate::default_account_probe_id(&primary_cli.provider)
+        });
+        let started_gen = primary_cli.auth_generation.unwrap_or(0);
+        crate::account_selection::mark_probe_billing_inactive_if_not_stale(
+            &runtime.data_dir,
+            &probe_id,
+            started_gen,
+            &first_err.message,
+        );
+    }
+
     if !pool.failover_on_limit
         || crate::account_auth_runtime::is_client_access_disabled_error(&first_err.message)
         || !is_rate_limit_turn_error(&first_err)
@@ -6694,6 +6709,18 @@ async fn run_pass_with_failover_and_evidence(
                 }
                 Err(boxed) => {
                     let (b_err, b_ev) = *boxed;
+                    if b_err.code == "billing_inactive" {
+                        let probe_id = backup_cli.account_id.clone().unwrap_or_else(|| {
+                            crate::bot_account_gate::default_account_probe_id(&backup_cli.provider)
+                        });
+                        let started_gen = backup_cli.auth_generation.unwrap_or(0);
+                        crate::account_selection::mark_probe_billing_inactive_if_not_stale(
+                            &runtime.data_dir,
+                            &probe_id,
+                            started_gen,
+                            &b_err.message,
+                        );
+                    }
                     if crate::account_auth_runtime::is_client_access_disabled_error(&b_err.message)
                     {
                         return Err(Box::new((b_err, b_ev)));
@@ -10591,6 +10618,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         }
         for excluded_code in [
             "auth_required",
+            "billing_inactive",
+            "subscription_suspended",
             "invalid_api_key",
             "login_required",
             "unauthorized",

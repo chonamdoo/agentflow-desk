@@ -920,6 +920,7 @@ pub async fn resolve_account_runtime_env_with_generation(
             == SubscriptionGuard::StripEnvAndPreflight
     });
     let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        crate::bot_account_gate::ensure_default_account_usable(data_dir, &norm_provider)?;
         if subscription_only || guards_subscription {
             env_remove = provider_subscription_env_removals(&norm_provider, false);
         }
@@ -946,16 +947,25 @@ pub async fn resolve_account_runtime_env_with_generation(
             auth_generation: Some(0),
         });
     };
-    let accounts = run_db(db, |d| d.list_provider_accounts())
-        .await
-        .map_err(bot_db_error)?;
-    let acc = crate::bot_account_gate::usable_account(
-        accounts
-            .iter()
-            .find(|a| a.get("id").and_then(Value::as_str) == Some(aid)),
-        aid,
-        &norm_provider,
-    )?;
+    let aid_owned = aid.to_string();
+    let provider_owned = norm_provider.clone();
+    let data_dir_owned = data_dir.to_path_buf();
+    let acc_value = run_db(
+        db,
+        move |d| match crate::bot_account_gate::load_usable_account_on_db(
+            d,
+            Some(&data_dir_owned),
+            &aid_owned,
+            &provider_owned,
+        ) {
+            Ok(acc) => Ok(Ok(acc)),
+            Err(crate::bot_account_gate::AccountGateError::Blocked(err)) => Ok(Err(err)),
+            Err(crate::bot_account_gate::AccountGateError::Db(err)) => Err(err),
+        },
+    )
+    .await
+    .map_err(bot_db_error)??;
+    let acc = &acc_value;
     let is_isolated_dir =
         acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
     if is_isolated_dir {

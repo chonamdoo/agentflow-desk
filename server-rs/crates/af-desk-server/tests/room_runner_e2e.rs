@@ -402,9 +402,31 @@ case "$prompt" in
         printf '%s\n' "$$" > "$root/slow.pid"
         while true; do /bin/sleep 0.05; done
         ;;
+    *"WAIT_RELEASE_TURN"*)
+        printf '%s\n' "$$" > "$root/wait-release.pid"
+        while [ ! -f "$root/release-turn" ]; do /bin/sleep 0.05; done
+        printf '%s\n' "{\"thread_id\":\"released-$count\",\"last_agent_message\":\"RELEASED_OK_$count\"}"
+        exit 0
+        ;;
     *"FAIL_RAW_JSON"*)
         printf '%s\n' '{"type":"error","error":{"code":"usage_limit_reached","message":"Quota exceeded","internal":"raw-leak-marker"}}'
         exit 1
+        ;;
+    *"MIXED_QUOTA_SKIP_BOT_B"*)
+        if [ "$provider" = "claude" ]; then
+            printf '%s\n' '{"type":"error","error":{"code":"usage_limit_reached","message":"Quota exceeded"}}'
+            exit 1
+        fi
+        printf '%s\n' "{\"thread_id\":\"mixed-ok-$count\",\"last_agent_message\":\"HEALTHY_BOT_ANSWER_$count\"}"
+        exit 0
+        ;;
+    *"MIXED_BILLING_BOT_B"*)
+        if [ "$provider" = "claude" ]; then
+            printf '%s\n' '{"type":"error","error":{"status":402,"code":"billing_error","message":"no subscription allowance"}}'
+            exit 1
+        fi
+        printf '%s\n' "{\"thread_id\":\"mixed-bill-ok-$count\",\"last_agent_message\":\"HEALTHY_BOT_ANSWER_$count\"}"
+        exit 0
         ;;
     *"LOOP_PING_PONG"*)
         if [ "$provider" = "codex" ]; then
@@ -7543,5 +7565,435 @@ async fn steered_followup_mentioning_removed_bot_halts_without_broadcasting() {
         "steered message targeting removed @bot-b must not broadcast to bot-a"
     );
     wait_for_room_runner_exit(&fixture, "room-steer-removed-mention").await;
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn mixed_room_degrades_billing_inactive_and_quota_bots_without_deadlocking_healthy_bots() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (st_c, bot_c) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-c",
+                "slug": "bot-gamma",
+                "displayName": "감마 봇",
+                "role": "verifier",
+                "agentHarness": "codex",
+                "model": "codex-test-model",
+                "instructionsMd": "Verify the final result."
+            }),
+        )
+        .await;
+    assert_eq!(st_c, StatusCode::CREATED, "{bot_c}");
+
+    let (st_room, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "mixed-quota-room",
+                "mode": "standup",
+                "memberBotIds": ["bot-a", "bot-b", "bot-c"]
+            }),
+        )
+        .await;
+    assert_eq!(st_room, StatusCode::CREATED);
+
+    let (st_send, sent_quota) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/mixed-quota-room/messages",
+            json!({
+                "content": "MIXED_QUOTA_SKIP_BOT_B check all bots",
+                "replyTarget": { "mode": "all" }
+            }),
+        )
+        .await;
+    assert_eq!(st_send, StatusCode::OK, "{sent_quota}");
+    let quota_chain = sent_quota["activeChainId"].as_str().unwrap();
+    let quota_done = fixture
+        .wait_for_room_state("mixed-quota-room", "COMPLETED")
+        .await;
+    wait_for_room_runner_exit(&fixture, "mixed-quota-room").await;
+
+    let quota_msgs = quota_done["messages"].as_array().unwrap();
+    let b_skip_msg = quota_msgs
+        .iter()
+        .find(|m| m["senderBotId"] == "bot-b")
+        .expect("bot-b skip notice");
+    assert_eq!(b_skip_msg["status"], "skipped");
+    assert!(
+        b_skip_msg["content"]
+            .as_str()
+            .unwrap()
+            .contains("응답 불가 · 요금제 한도 도달"),
+        "{b_skip_msg}"
+    );
+    assert!(
+        quota_msgs
+            .iter()
+            .any(|m| m["senderBotId"] == "bot-a" && m["status"] == "done")
+    );
+    assert!(
+        quota_msgs
+            .iter()
+            .any(|m| m["senderBotId"] == "bot-c" && m["status"] == "done")
+    );
+    let q_prog = &quota_done["replyProgress"];
+    assert_eq!(q_prog["chainId"], quota_chain);
+    assert_eq!(q_prog["complete"], false, "{q_prog}");
+    assert_eq!(q_prog["settled"], true, "{q_prog}");
+    assert_eq!(q_prog["result"], "partial", "{q_prog}");
+    assert_eq!(q_prog["answeredCount"], 2, "{q_prog}");
+    assert_eq!(q_prog["skippedCount"], 1, "{q_prog}");
+    let q_pairs = q_prog["pairs"].as_array().unwrap();
+    let q_b_pair = q_pairs
+        .iter()
+        .find(|p| p["recipientId"] == "bot-b")
+        .unwrap();
+    assert_eq!(q_b_pair["outcome"], "skipped_quota");
+    assert_eq!(q_b_pair["executed"], true);
+    assert_eq!(q_b_pair["replyMessageId"], Value::Null);
+    assert_eq!(fixture.call_count(), 3);
+
+    let db = fixture.open_db();
+    db.with_write_tx(|tx| {
+        tx.execute(
+            "INSERT INTO provider_accounts (
+                id, provider_kind, label, auth_mode, profile_isolation,
+                enabled, priority, created_at, updated_at, auth_generation
+             ) VALUES (
+                'acc-b-billing', 'claude', 'Billing Suspended', 'subscription_cli', 'host_default',
+                1, 1, '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z', 1
+             )",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+
+    let (st_patch_b, patched_b) = fixture
+        .request(
+            Method::PATCH,
+            "/api/bots/bot-b",
+            json!({ "accountId": "acc-b-billing" }),
+        )
+        .await;
+    assert_eq!(st_patch_b, StatusCode::OK, "{patched_b}");
+
+    let (st_allow, allow_resp) = fixture
+        .request(
+            Method::PATCH,
+            "/api/settings",
+            json!({
+                "providers": {
+                    "allowlist": [
+                        {"provider":"claude","account":"default","model":"claude-test-model"},
+                        {"provider":"claude","account":"acc-b-billing","model":"claude-test-model"},
+                        {"provider":"codex","account":"default","model":"codex-test-model"},
+                        {"provider":"claude","account":"default","model":"claude-sonnet-5-5"},
+                        {"provider":"codex","account":"default","model":"gpt-6.2"},
+                        {"provider":"agy","account":"default","model":"gemini-4-neon"},
+                        {"provider":"agy","account":"default","model":"gemini-4-neon-high"}
+                    ]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(st_allow, StatusCode::OK, "{allow_resp}");
+
+    let probe_path = fixture.data_dir().join("provider-account-probes.json");
+
+    let (st_bill_room, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "mixed-billing-room",
+                "mode": "standup",
+                "memberBotIds": ["bot-a", "bot-b", "bot-c"]
+            }),
+        )
+        .await;
+    assert_eq!(st_bill_room, StatusCode::CREATED);
+
+    let calls_before_first_billing = fixture.call_count();
+    let (st_bf, sent_first_billing) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/mixed-billing-room/messages",
+            json!({
+                "content": "MIXED_BILLING_BOT_B trigger real billing_inactive",
+                "replyTarget": { "mode": "all" }
+            }),
+        )
+        .await;
+    assert_eq!(st_bf, StatusCode::OK, "{sent_first_billing}");
+    let first_billing_done = fixture
+        .wait_for_room_state("mixed-billing-room", "COMPLETED")
+        .await;
+    wait_for_room_runner_exit(&fixture, "mixed-billing-room").await;
+
+    assert_eq!(
+        fixture.call_count() - calls_before_first_billing,
+        3,
+        "first billing_inactive failure must come from a real CLI turn"
+    );
+    let first_b_pair = first_billing_done["replyProgress"]["pairs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["recipientId"] == "bot-b")
+        .unwrap();
+    assert_eq!(first_b_pair["outcome"], "skipped_subscription");
+    assert_eq!(first_b_pair["executed"], true);
+    assert!(first_b_pair["resolvedAt"].is_i64());
+
+    let persisted_probes: Value =
+        serde_json::from_str(&fs::read_to_string(&probe_path).expect("probe file persisted"))
+            .expect("valid probe json");
+    assert_eq!(
+        persisted_probes["acc-b-billing"]["failureClass"],
+        "billing_inactive"
+    );
+    assert_eq!(persisted_probes["acc-b-billing"]["authGeneration"], 1);
+
+    let (st_preblock_room, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "mixed-billing-preblock-room",
+                "mode": "standup",
+                "memberBotIds": ["bot-a", "bot-b", "bot-c"]
+            }),
+        )
+        .await;
+    assert_eq!(st_preblock_room, StatusCode::CREATED);
+
+    let calls_before_billing = fixture.call_count();
+    let (st_bs, sent_billing) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/mixed-billing-preblock-room/messages",
+            json!({
+                "content": "MIXED_BILLING_BOT_B check billing preblock",
+                "replyTarget": { "mode": "all" }
+            }),
+        )
+        .await;
+    assert_eq!(st_bs, StatusCode::OK, "{sent_billing}");
+    let billing_done = fixture
+        .wait_for_room_state("mixed-billing-preblock-room", "COMPLETED")
+        .await;
+    wait_for_room_runner_exit(&fixture, "mixed-billing-preblock-room").await;
+
+    assert_eq!(
+        fixture.call_count() - calls_before_billing,
+        2,
+        "persisted billing_inactive probe must pre-block bot-b without spawning CLI"
+    );
+    let b_bill_msg = billing_done["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["senderBotId"] == "bot-b")
+        .expect("bot-b billing skip notice");
+    assert_eq!(b_bill_msg["status"], "skipped");
+    assert!(
+        b_bill_msg["content"]
+            .as_str()
+            .unwrap()
+            .contains("응답 불가 · 구독 비활성"),
+        "{b_bill_msg}"
+    );
+    let b_prog = &billing_done["replyProgress"];
+    assert_eq!(b_prog["complete"], false, "{b_prog}");
+    assert_eq!(b_prog["settled"], true, "{b_prog}");
+    assert_eq!(b_prog["result"], "partial", "{b_prog}");
+    assert_eq!(b_prog["answeredCount"], 2, "{b_prog}");
+    assert_eq!(b_prog["skippedCount"], 1, "{b_prog}");
+    let b_pair = b_prog["pairs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["recipientId"] == "bot-b")
+        .unwrap();
+    assert_eq!(b_pair["outcome"], "skipped_subscription");
+    assert_eq!(b_pair["executed"], false);
+    assert_eq!(b_pair["replyMessageId"], Value::Null);
+
+    let (st_single_room, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "single-billing-room",
+                "mode": "standup",
+                "memberBotIds": ["bot-a", "bot-b", "bot-c"]
+            }),
+        )
+        .await;
+    assert_eq!(st_single_room, StatusCode::CREATED);
+
+    let calls_before_single = fixture.call_count();
+    let (st_single, sent_single) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/single-billing-room/messages",
+            json!({
+                "content": "MIXED_QUOTA_SKIP_BOT_B direct single bot",
+                "replyTarget": { "mode": "bot", "botId": "bot-b" }
+            }),
+        )
+        .await;
+    assert_eq!(st_single, StatusCode::OK, "{sent_single}");
+    let single_failed = fixture
+        .wait_for_room_state("single-billing-room", "IDLE")
+        .await;
+    wait_for_room_runner_exit(&fixture, "single-billing-room").await;
+
+    assert_eq!(
+        fixture.call_count() - calls_before_single,
+        0,
+        "single @bot-b billing_inactive target must fail closed with 0 CLI calls to any bot"
+    );
+    let single_msgs = single_failed["messages"].as_array().unwrap();
+    assert_eq!(single_msgs.len(), 2);
+    assert_eq!(single_msgs[1]["senderBotId"], "bot-b");
+    assert_eq!(single_msgs[1]["status"], "failed");
+    assert!(
+        !single_msgs
+            .iter()
+            .any(|m| matches!(m["senderBotId"].as_str(), Some("bot-a" | "bot-c"))),
+        "no other bot may answer single @bot-b request"
+    );
+
+    let (st_solo_room, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "solo-standup-billing-room",
+                "mode": "standup",
+                "memberBotIds": ["bot-b"]
+            }),
+        )
+        .await;
+    assert_eq!(st_solo_room, StatusCode::CREATED);
+    let (st_solo_send, solo_send) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/solo-standup-billing-room/messages",
+            json!({
+                "content": "MIXED_BILLING_BOT_B solo standup must hard-fail",
+                "replyTarget": { "mode": "all" }
+            }),
+        )
+        .await;
+    assert_eq!(st_solo_send, StatusCode::OK, "{solo_send}");
+    let solo_failed = fixture
+        .wait_for_room_state("solo-standup-billing-room", "IDLE")
+        .await;
+    wait_for_room_runner_exit(&fixture, "solo-standup-billing-room").await;
+    let solo_msgs = solo_failed["messages"].as_array().unwrap();
+    assert_eq!(
+        solo_msgs.last().unwrap()["status"],
+        "failed",
+        "{solo_msgs:?}"
+    );
+
+    let (st_q_room, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "queued-first-bot-billing-room",
+                "mode": "standup",
+                "memberBotIds": ["bot-b", "bot-a"]
+            }),
+        )
+        .await;
+    assert_eq!(st_q_room, StatusCode::CREATED);
+    let calls_before_q = fixture.call_count();
+    let (st_q1, q1_sent) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/queued-first-bot-billing-room/messages",
+            json!({
+                "content": "WAIT_RELEASE_TURN hold room active",
+                "replyTarget": { "mode": "bot", "botId": "bot-a" }
+            }),
+        )
+        .await;
+    assert_eq!(st_q1, StatusCode::OK, "{q1_sent}");
+    let wait_pid_path = fixture.root.join("wait-release.pid");
+    let pid_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !wait_pid_path.exists() {
+        assert!(
+            tokio::time::Instant::now() < pid_deadline,
+            "wait-release.pid did not appear"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (st_q2, q2_sent) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/queued-first-bot-billing-room/messages",
+            json!({
+                "content": "MIXED_BILLING_BOT_B queued all with blocked first bot",
+                "sendMode": "queue",
+                "replyTarget": { "mode": "all" }
+            }),
+        )
+        .await;
+    assert_eq!(st_q2, StatusCode::OK, "{q2_sent}");
+    fs::write(fixture.root.join("release-turn"), "ok").unwrap();
+    let q_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let q_done = loop {
+        let (st, body) = fixture
+            .request(
+                Method::GET,
+                "/api/bots/rooms/queued-first-bot-billing-room",
+                Value::Null,
+            )
+            .await;
+        if st == StatusCode::OK
+            && body["state"] == "COMPLETED"
+            && body["queuedCount"] == 0
+            && body["replyProgress"]["pairs"]
+                .as_array()
+                .is_some_and(|p| p.len() == 2)
+        {
+            break body;
+        }
+        assert!(
+            tokio::time::Instant::now() < q_deadline,
+            "queued-first-bot-billing-room did not complete queued chain: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    wait_for_room_runner_exit(&fixture, "queued-first-bot-billing-room").await;
+    let q_chain = q_done["activeChainId"].as_str().unwrap();
+    let q_prog = &q_done["replyProgress"];
+    assert_eq!(q_prog["chainId"], q_chain);
+    assert_eq!(q_prog["settled"], true, "{q_prog}");
+    assert_eq!(q_prog["result"], "partial", "{q_prog}");
+    assert_eq!(q_prog["answeredCount"], 1, "{q_prog}");
+    assert_eq!(q_prog["skippedCount"], 1, "{q_prog}");
+    let q_b = q_prog["pairs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["recipientId"] == "bot-b")
+        .unwrap();
+    assert_eq!(q_b["outcome"], "skipped_subscription");
+    assert_eq!(q_b["executed"], false);
+    assert_eq!(fixture.call_count() - calls_before_q, 2, "{q_done}");
+
     fixture.finish().await;
 }

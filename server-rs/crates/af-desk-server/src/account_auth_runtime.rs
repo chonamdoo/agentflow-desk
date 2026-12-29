@@ -208,6 +208,11 @@ pub const BILLING_DOWNGRADE_CONFIRMATION_THRESHOLD: u32 = 2;
 const PERMANENT_ACCOUNT_EXCLUSION_SIGNALS: &[&str] = &[
     "billing_inactive",
     "billing inactive",
+    "billing_error",
+    "billing error",
+    "no_allowance",
+    "no allowance",
+    "no subscription allowance",
     "subscription_inactive",
     "subscription inactive",
     "subscription_expired",
@@ -249,6 +254,9 @@ const HTTP_402_BILLING_WORDING_SIGNALS: &[&str] = &[
     "plan expired",
     "plan_expired",
     "no active plan",
+    "no_allowance",
+    "no allowance",
+    "allowance",
 ];
 
 const CLIENT_ACCESS_DISABLED_SIGNALS: &[&str] = &[
@@ -484,6 +492,75 @@ pub fn classify_cli_failure(
         });
     }
 
+    let account_inactive_tag = tags.iter().any(|t| {
+        matches!(
+            t.to_ascii_lowercase().as_str(),
+            "billing_inactive"
+                | "subscription_inactive"
+                | "subscription_expired"
+                | "subscription_canceled"
+                | "subscription_cancelled"
+                | "plan_expired"
+                | "payment_required"
+                | "account_deactivated"
+                | "account_suspended"
+        )
+    });
+    let explicit_model_tag = tag_has("model_restricted") || tag_has("model_not_allowed");
+    let model_restricted = !account_inactive_tag
+        && !tag_has("unsupported_model")
+        && (explicit_model_tag
+            || contains_any_ci(
+                &combined,
+                &[
+                    "model_restricted",
+                    "does not have access to model",
+                    "does not have access to this model",
+                    "not have access to the model",
+                    "no access to model",
+                    "model is restricted",
+                    "model access denied",
+                    "model not available on your plan",
+                    "model not available on your subscription",
+                    "model is not supported on your plan",
+                    "model is not supported on this plan",
+                    "model is not supported on your subscription",
+                    "model is not supported on this subscription",
+                    "model is not supported for your account",
+                    "not entitled to model",
+                    "unsupported for your plan",
+                ],
+            ));
+    if model_restricted {
+        return Some(ClassifiedCliFailure {
+            code: "model_restricted",
+            failure_class: AccountFailureClass::ModelRestricted,
+            message_prefix: "선택한 모델은 현재 계정 권한 또는 플랜에서 사용할 수 없습니다",
+        });
+    }
+
+    let soft_billing_downgrade = is_soft_billing_downgrade_error(&combined)
+        || tags.iter().any(|t| is_soft_billing_downgrade_error(t));
+    let permanent_billing_inactive = account_inactive_tag
+        || tags.iter().any(|t| {
+            matches!(
+                t.to_ascii_lowercase().as_str(),
+                "billing_error" | "no_allowance"
+            )
+        })
+        || is_permanent_account_exclusion_error(&combined);
+    let billing_inactive = permanent_billing_inactive
+        || (!soft_billing_downgrade
+            && status_code == Some(402)
+            && contains_any_ci(&combined, HTTP_402_BILLING_WORDING_SIGNALS));
+    if billing_inactive {
+        return Some(ClassifiedCliFailure {
+            code: "billing_inactive",
+            failure_class: AccountFailureClass::BillingInactive,
+            message_prefix: "구독이 비활성화되었거나 계정이 정지되어 실행할 수 없습니다",
+        });
+    }
+
     if tag_has("usage_api_failed")
         || tag_has("usage_fetch_failed")
         || contains_any_ci(
@@ -500,58 +577,6 @@ pub fn classify_cli_failure(
             code: "usage_api_failed",
             failure_class: AccountFailureClass::UsageApiFailed,
             message_prefix: "사용량 조회에 일시적으로 실패했습니다(로그인은 유지됩니다)",
-        });
-    }
-
-    let model_restricted = tag_has("model_restricted")
-        || tag_has("model_not_allowed")
-        || contains_any_ci(
-            &combined,
-            &[
-                "does not have access to model",
-                "not have access to the model",
-                "no access to model",
-                "model is restricted",
-                "model access denied",
-                "model not available on your plan",
-                "not entitled to model",
-                "unsupported for your plan",
-                "organization does not have access to",
-            ],
-        );
-    if model_restricted {
-        return Some(ClassifiedCliFailure {
-            code: "model_restricted",
-            failure_class: AccountFailureClass::ModelRestricted,
-            message_prefix: "선택한 모델은 현재 계정 권한 또는 플랜에서 사용할 수 없습니다",
-        });
-    }
-
-    let soft_billing_downgrade = is_soft_billing_downgrade_error(&combined)
-        || tags.iter().any(|t| is_soft_billing_downgrade_error(t));
-    let permanent_billing_inactive = tags.iter().any(|t| {
-        matches!(
-            t.as_str(),
-            "billing_inactive"
-                | "subscription_inactive"
-                | "subscription_expired"
-                | "subscription_canceled"
-                | "subscription_cancelled"
-                | "plan_expired"
-                | "payment_required"
-                | "account_deactivated"
-                | "account_suspended"
-        )
-    }) || is_permanent_account_exclusion_error(&combined);
-    let billing_inactive = permanent_billing_inactive
-        || (!soft_billing_downgrade
-            && status_code == Some(402)
-            && contains_any_ci(&combined, HTTP_402_BILLING_WORDING_SIGNALS));
-    if billing_inactive {
-        return Some(ClassifiedCliFailure {
-            code: "billing_inactive",
-            failure_class: AccountFailureClass::BillingInactive,
-            message_prefix: "구독이 비활성화되었거나 계정이 정지되어 실행할 수 없습니다",
         });
     }
 
@@ -1455,6 +1480,10 @@ mod tests {
 
         for sample in [
             "billing_inactive",
+            "billing_error",
+            "no_allowance",
+            "no subscription allowance",
+            "billing_error: quota api unavailable",
             "subscription_inactive",
             "subscription_expired",
             "No active subscription found",
@@ -1511,6 +1540,131 @@ mod tests {
             classify_cli_failure(Some(402), &[], Some("billing payment overdue"), None, false)
                 .expect("402 with billing wording classified");
         assert_eq!(http_402.failure_class, AccountFailureClass::BillingInactive);
+
+        for (tags, msg) in [
+            (
+                vec!["model_restricted".to_string()],
+                "billing_error: restricted model",
+            ),
+            (vec![], "model_restricted for requested tier"),
+            (vec![], "model not available on your subscription"),
+            (vec![], "model is not supported on this subscription"),
+        ] {
+            let classified = classify_cli_failure(Some(402), &tags, Some(msg), None, false)
+                .expect("402 model restricted classified");
+            assert_eq!(classified.code, "model_restricted", "{msg}");
+            assert_eq!(
+                classified.failure_class,
+                AccountFailureClass::ModelRestricted,
+                "{msg}"
+            );
+        }
+        for msg in ["billing_error", "no_allowance"] {
+            let classified = classify_cli_failure(Some(402), &[], Some(msg), None, false)
+                .expect("402 billing classified");
+            assert_eq!(classified.code, "billing_inactive", "{msg}");
+            assert_eq!(
+                classified.failure_class,
+                AccountFailureClass::BillingInactive,
+                "{msg}"
+            );
+        }
+
+        for (status, tags, msg) in [
+            (
+                Some(402),
+                vec!["subscription_expired".to_string()],
+                "Your organization does not have access to this service because your subscription expired.",
+            ),
+            (
+                None,
+                vec!["subscription_expired".to_string()],
+                "organization does not have access to this workspace",
+            ),
+            (
+                Some(402),
+                vec![],
+                "billing payment required: organization does not have access to this workspace",
+            ),
+            (
+                Some(402),
+                vec!["billing_inactive".to_string()],
+                "model not available on your subscription",
+            ),
+            (
+                None,
+                vec!["account_suspended".to_string()],
+                "organization does not have access to model gpt-x",
+            ),
+        ] {
+            let classified = classify_cli_failure(status, &tags, Some(msg), None, false)
+                .expect("permanent billing must not be shadowed");
+            assert_eq!(classified.code, "billing_inactive", "{msg}");
+            assert_eq!(
+                classified.failure_class,
+                AccountFailureClass::BillingInactive,
+                "{msg}"
+            );
+        }
+        for (status, tags, msg) in [
+            (
+                None,
+                vec![],
+                "organization does not have access to model gpt-x",
+            ),
+            (
+                None,
+                vec![],
+                "organization does not have access to this model",
+            ),
+            (Some(402), vec![], "model not available on your plan"),
+            (
+                Some(402),
+                vec![],
+                "model not available on your subscription",
+            ),
+            (
+                Some(402),
+                vec!["model_restricted".to_string()],
+                "billing payment required",
+            ),
+            (Some(402), vec![], "model is not supported on your plan"),
+            (Some(402), vec![], "model is not supported on this plan"),
+            (
+                Some(402),
+                vec![],
+                "model is not supported on your subscription",
+            ),
+            (Some(402), vec![], "model is not supported for your account"),
+        ] {
+            let classified = classify_cli_failure(status, &tags, Some(msg), None, false)
+                .expect("model-specific restriction classified");
+            assert_eq!(classified.code, "model_restricted", "{msg}");
+            assert_eq!(
+                classified.failure_class,
+                AccountFailureClass::ModelRestricted,
+                "{msg}"
+            );
+        }
+
+        for (status, tags, msg) in [
+            (
+                Some(400),
+                vec!["unsupported_model".to_string()],
+                "model is not supported",
+            ),
+            (
+                Some(400),
+                vec!["unsupported_model".to_string()],
+                "model is not supported on your plan",
+            ),
+            (Some(400), vec![], "model is not supported"),
+        ] {
+            assert!(
+                classify_cli_failure(status, &tags, Some(msg), None, false).is_none(),
+                "unsupported_model must not be classified as model_restricted: {msg}"
+            );
+        }
 
         for block_msg in [
             "client_access_disabled: third-party client blocked",

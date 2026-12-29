@@ -32,14 +32,21 @@ export const RoomReplyProgress = z
   .strictObject({
     chainId: evidenceId,
     complete: z.boolean(),
+    settled: z.boolean().optional(),
+    result: z.enum(["complete", "pending", "partial", "unavailable"]).optional(),
+    answeredCount: z.number().int().nonnegative().optional(),
+    skippedCount: z.number().int().nonnegative().optional(),
     pairs: z
       .array(
         z.strictObject({
           originMessageId: evidenceId,
           recipientId: evidenceId,
+          outcome: z.string().min(1).optional(),
           executed: z.boolean(),
           handedOff: z.boolean(),
           replyMessageId: evidenceId.nullable(),
+          retryAfter: z.string().min(1).nullable().optional(),
+          resolvedAt: z.number().int().nonnegative().nullable().optional(),
         }),
       )
       .min(1),

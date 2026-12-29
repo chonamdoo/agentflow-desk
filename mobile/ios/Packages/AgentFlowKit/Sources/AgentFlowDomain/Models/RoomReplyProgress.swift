@@ -8,11 +8,14 @@ private struct ReplyField: CodingKey {
     init?(intValue: Int) { return nil }
 }
 
-private func replyContainer<Key: CodingKey & CaseIterable>(
-    _ decoder: Decoder, keys: Key.Type
+private func replyContainer<Key: CodingKey>(
+    _ decoder: Decoder,
+    keys: Key.Type,
+    required: Set<String>,
+    optional: Set<String>
 ) throws -> KeyedDecodingContainer<Key> {
-    let fields = try decoder.container(keyedBy: ReplyField.self).allKeys
-    guard Set(fields.map(\.stringValue)) == Set(Key.allCases.map(\.stringValue)) else {
+    let fields = Set(try decoder.container(keyedBy: ReplyField.self).allKeys.map(\.stringValue))
+    guard required.isSubset(of: fields), fields.isSubset(of: required.union(optional)) else {
         throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid reply progress fields"))
     }
     return try decoder.container(keyedBy: keys)
@@ -25,18 +28,37 @@ public struct RoomReplyProgress: Decodable, Sendable, Hashable {
         public let executed: Bool
         public let handedOff: Bool
         public let replyMessageId: String?
+        public let outcome: String?
+        public let retryAfter: String?
+        public let resolvedAt: Int64?
 
-        private enum CodingKeys: CodingKey, CaseIterable {
+        private enum CodingKeys: String, CodingKey {
             case originMessageId, recipientId, executed, handedOff, replyMessageId
+            case outcome, retryAfter, resolvedAt
         }
 
+        private static let requiredKeys: Set<String> = [
+            "originMessageId", "recipientId", "executed", "handedOff", "replyMessageId"
+        ]
+        private static let optionalKeys: Set<String> = [
+            "outcome", "retryAfter", "resolvedAt"
+        ]
+
         public init(from decoder: Decoder) throws {
-            let data = try replyContainer(decoder, keys: CodingKeys.self)
+            let data = try replyContainer(
+                decoder,
+                keys: CodingKeys.self,
+                required: Self.requiredKeys,
+                optional: Self.optionalKeys
+            )
             originMessageId = try data.decode(String.self, forKey: .originMessageId)
             recipientId = try data.decode(String.self, forKey: .recipientId)
             executed = try data.decode(Bool.self, forKey: .executed)
             handedOff = try data.decode(Bool.self, forKey: .handedOff)
             replyMessageId = try data.decode(String?.self, forKey: .replyMessageId)
+            outcome = try data.decodeIfPresent(String.self, forKey: .outcome)
+            retryAfter = try data.decodeIfPresent(String.self, forKey: .retryAfter)
+            resolvedAt = try data.decodeIfPresent(Int64.self, forKey: .resolvedAt)
         }
 
         public func label(name: String) -> String {
@@ -51,16 +73,35 @@ public struct RoomReplyProgress: Decodable, Sendable, Hashable {
     public let chainId: String
     public let complete: Bool
     public let pairs: [Pair]
+    public let settled: Bool?
+    public let result: String?
+    public let answeredCount: Int?
+    public let skippedCount: Int?
 
-    private enum CodingKeys: CodingKey, CaseIterable {
+    private enum CodingKeys: String, CodingKey {
         case chainId, complete, pairs
+        case settled, result, answeredCount, skippedCount
     }
 
+    private static let requiredKeys: Set<String> = ["chainId", "complete", "pairs"]
+    private static let optionalKeys: Set<String> = [
+        "settled", "result", "answeredCount", "skippedCount"
+    ]
+
     public init(from decoder: Decoder) throws {
-        let data = try replyContainer(decoder, keys: CodingKeys.self)
+        let data = try replyContainer(
+            decoder,
+            keys: CodingKeys.self,
+            required: Self.requiredKeys,
+            optional: Self.optionalKeys
+        )
         chainId = try data.decode(String.self, forKey: .chainId)
         complete = try data.decode(Bool.self, forKey: .complete)
         pairs = try data.decode([Pair].self, forKey: .pairs)
+        settled = try data.decodeIfPresent(Bool.self, forKey: .settled)
+        result = try data.decodeIfPresent(String.self, forKey: .result)
+        answeredCount = try data.decodeIfPresent(Int.self, forKey: .answeredCount)
+        skippedCount = try data.decodeIfPresent(Int.self, forKey: .skippedCount)
     }
 
     public var label: String {

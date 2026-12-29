@@ -115,7 +115,7 @@ impl ReplyAttempt {
                     "UPDATE p4_room_reply_pairs SET execution_generation=?5, assigned_generation=?5
                      WHERE room_id=?1 AND chain_id=?2 AND origin_message_id=?3 AND recipient_id=?4
                      AND (assigned_generation=?5 OR (assigned_generation IS NULL AND ?6!=?3))
-                     AND reply_message_id IS NULL AND EXISTS (
+                     AND reply_message_id IS NULL AND outcome='pending' AND EXISTS (
                        SELECT 1 FROM p4_rooms r JOIN p4_room_reply_chains c ON c.chain_id=r.active_chain_id
                        WHERE r.room_id=?1 AND r.active_chain_id=?2 AND NOT c.invalidated
                        AND r.state IN ('TURN_ACTIVE','ROUTING'))",
@@ -125,7 +125,7 @@ impl ReplyAttempt {
                 tx.execute(
                     "UPDATE p4_room_reply_pairs SET assigned_generation=?5
                      WHERE room_id=?1 AND chain_id=?2 AND origin_message_id=?3 AND recipient_id=?4
-                     AND reply_message_id IS NULL AND EXISTS (
+                     AND reply_message_id IS NULL AND outcome='pending' AND EXISTS (
                        SELECT 1 FROM p4_rooms r JOIN p4_room_reply_chains c ON c.chain_id=r.active_chain_id
                        WHERE r.room_id=?1 AND r.active_chain_id=?2 AND NOT c.invalidated
                        AND r.state IN ('TURN_ACTIVE','ROUTING'))",
@@ -176,6 +176,33 @@ impl ReplyAttempt {
                 params![self.room,chain,origin,self.recipient,self.generation,bot_id],
             )?;
         }
+        if let RoomTurnNext::Skipped {
+            outcome,
+            retry_after,
+            ..
+        } = &input.next
+        {
+            let resolved_at = crate::write::now_millis();
+            tx.execute(
+                "UPDATE p4_room_reply_pairs
+                 SET outcome=?6, resolved_at=?7, retry_after=?8, outcome_generation=?5
+                 WHERE room_id=?1 AND chain_id=?2 AND origin_message_id=?3 AND recipient_id=?4
+                 AND assigned_generation=?5 AND reply_message_id IS NULL
+                 AND outcome='pending'
+                 AND EXISTS(SELECT 1 FROM p4_room_reply_chains WHERE room_id=?1 AND chain_id=?2 AND NOT invalidated)",
+                params![
+                    self.room,
+                    chain,
+                    origin,
+                    self.recipient,
+                    self.generation,
+                    outcome,
+                    resolved_at,
+                    retry_after
+                ],
+            )?;
+            return Ok(());
+        }
         if has_answer
             && input.status == "done"
             && !input.content.trim().is_empty()
@@ -189,15 +216,17 @@ impl ReplyAttempt {
                 &self.generation,
                 id,
             )?;
+            let resolved_at = crate::write::now_millis();
             tx.execute(
-                "UPDATE p4_room_reply_pairs SET reply_message_id=?6,reply_digest=?7
+                "UPDATE p4_room_reply_pairs SET reply_message_id=?6,reply_digest=?7,outcome='answered',resolved_at=?8,outcome_generation=?5
                  WHERE room_id=?1 AND chain_id=?2 AND origin_message_id=?3 AND recipient_id=?4
                  AND assigned_generation=?5 AND execution_generation=?5 AND reply_message_id IS NULL
+                 AND outcome='pending'
                  AND EXISTS(SELECT 1 FROM p4_room_reply_chains WHERE room_id=?1 AND chain_id=?2 AND NOT invalidated)
                  AND EXISTS(SELECT 1 FROM p4_room_messages WHERE room_id=?1 AND chain_id=?2
                             AND msg_id=?6 AND origin_class='bot' AND author_ref=?4)
                  AND NOT EXISTS(SELECT 1 FROM p4_room_reply_pairs WHERE room_id=?1 AND reply_message_id=?6)",
-                params![self.room,chain,origin,self.recipient,self.generation,id,digest],
+                params![self.room,chain,origin,self.recipient,self.generation,id,digest,resolved_at],
             )?;
         }
         Ok(())
@@ -217,6 +246,19 @@ fn proof(
     ))?))
 }
 
+fn is_terminal_non_reply_outcome(outcome: &str) -> bool {
+    matches!(
+        outcome,
+        "skipped_quota"
+            | "skipped_subscription"
+            | "skipped_auth"
+            | "skipped_revoked"
+            | "skipped_cli_missing"
+            | "failed"
+            | "blocked_dependency"
+    )
+}
+
 fn progress(conn: &Connection, room: &str, chain: &str) -> Result<Option<Value>, DbError> {
     let check = conn.query_row(
         "SELECT s.completed,s.request_count FROM p4_room_reply_chains s
@@ -228,9 +270,13 @@ fn progress(conn: &Connection, room: &str, chain: &str) -> Result<Option<Value>,
            AND (NOT s.completed OR (c.status='closed' AND (r.active_chain_id IS NOT s.chain_id OR r.state='COMPLETED')))",
         params![room, chain], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
     ).optional()?;
-    let Some((mut complete, expected)) = check else {
+    let Some((chain_completed, expected)) = check else {
         return Ok(None);
     };
+    let mut complete = chain_completed;
+    let mut all_settled = true;
+    let mut answered_count = 0usize;
+    let mut skipped_count = 0usize;
     let mut origins = conn.prepare(
         "SELECT o.origin_message_id,o.recipient_count,o.recipients FROM p4_room_reply_origins o
          JOIN p4_room_messages m ON m.msg_id=o.origin_message_id AND m.room_id=o.room_id
@@ -240,7 +286,9 @@ fn progress(conn: &Connection, room: &str, chain: &str) -> Result<Option<Value>,
     let mut records = origins.query(params![room, chain])?;
     let mut pairs=conn.prepare(
         "SELECT p.recipient_id,p.execution_generation,p.handoff_hop,p.reply_message_id,p.reply_digest,
-            m.msg_id IS NOT NULL AND p.assigned_generation IS p.execution_generation,h.hop IS NOT NULL
+            m.msg_id IS NOT NULL AND p.assigned_generation IS p.execution_generation,h.hop IS NOT NULL,
+            p.outcome,p.retry_after,p.resolved_at,
+            p.outcome_generation IS NOT NULL AND p.outcome_generation IS p.assigned_generation
          FROM p4_room_reply_pairs p
          LEFT JOIN p4_room_messages m ON m.msg_id=p.reply_message_id AND m.room_id=p.room_id
             AND m.chain_id=p.chain_id AND m.origin_class='bot' AND m.author_ref=p.recipient_id
@@ -275,28 +323,60 @@ fn progress(conn: &Connection, room: &str, chain: &str) -> Result<Option<Value>,
             let handed = pair.get::<_, Option<i64>>(2)?.is_some();
             let reply: Option<String> = pair.get(3)?;
             let digest: Option<String> = pair.get(4)?;
+            let stored_outcome: String = pair.get(7)?;
+            let retry_after: Option<String> = pair.get(8)?;
+            let resolved_at: Option<i64> = pair.get(9)?;
+            let outcome_gen_valid: bool = pair.get(10)?;
             if pair.get::<_, String>(0)? != recipient
                 || recipient.trim().is_empty()
                 || (handed && !pair.get::<_, bool>(6)?)
+                || resolved_at.is_some_and(|ts| ts < 0)
             {
                 return Ok(None);
             }
-            if let Some(id) = reply.as_deref() {
+            let effective_outcome = if let Some(id) = reply.as_deref() {
                 let Some(token) = generation.as_deref() else {
                     return Ok(None);
                 };
                 if !pair.get::<_, bool>(5)?
                     || digest != Some(proof(room, chain, &origin, &recipient, token, id)?)
+                    || (stored_outcome != "pending" && stored_outcome != "answered")
+                    || (stored_outcome == "answered" && !outcome_gen_valid)
                 {
                     return Ok(None);
                 }
+                answered_count += 1;
+                "answered"
             } else {
-                if digest.is_some() {
+                if digest.is_some() || stored_outcome == "answered" {
                     return Ok(None);
                 }
                 complete = false;
+                if is_terminal_non_reply_outcome(&stored_outcome) {
+                    if !outcome_gen_valid || !resolved_at.is_some_and(|ts| ts >= 0) {
+                        return Ok(None);
+                    }
+                    skipped_count += 1;
+                } else {
+                    all_settled = false;
+                }
+                stored_outcome.as_str()
+            };
+            let mut item = json!({
+                "originMessageId": origin,
+                "recipientId": recipient,
+                "outcome": effective_outcome,
+                "executed": generation.is_some(),
+                "handedOff": handed,
+                "replyMessageId": reply,
+            });
+            if let Some(ref ra) = retry_after {
+                item["retryAfter"] = json!(ra);
             }
-            all.push(json!({"originMessageId":origin,"recipientId":recipient,"executed":generation.is_some(),"handedOff":handed,"replyMessageId":reply}));
+            if let Some(ts) = resolved_at {
+                item["resolvedAt"] = json!(ts);
+            }
+            all.push(item);
         }
         if evidence.next()?.is_some() {
             return Ok(None);
@@ -305,9 +385,25 @@ fn progress(conn: &Connection, room: &str, chain: &str) -> Result<Option<Value>,
     if count != expected || all.is_empty() {
         return Ok(None);
     }
-    Ok(Some(
-        json!({"chainId":chain,"complete":complete,"pairs":all}),
-    ))
+    let settled = chain_completed && all_settled;
+    let result = if complete {
+        "complete"
+    } else if !settled {
+        "pending"
+    } else if answered_count > 0 {
+        "partial"
+    } else {
+        "unavailable"
+    };
+    Ok(Some(json!({
+        "chainId": chain,
+        "complete": complete,
+        "settled": settled,
+        "result": result,
+        "answeredCount": answered_count,
+        "skippedCount": skipped_count,
+        "pairs": all,
+    })))
 }
 
 pub(super) fn attach(

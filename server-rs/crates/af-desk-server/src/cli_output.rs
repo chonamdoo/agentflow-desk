@@ -743,6 +743,16 @@ fn extract_http_status_code(val: &Value) -> Option<i64> {
         })
 }
 
+fn text_indicates_http_429(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("status: 429")
+        || lower.contains("error: 429")
+        || lower.contains("error 429")
+        || lower.contains("429 too many requests")
+}
+
 pub(crate) fn text_indicates_rate_limit(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("usage limit")
@@ -753,11 +763,7 @@ pub(crate) fn text_indicates_rate_limit(text: &str) -> bool {
         || lower.contains("weekly limit")
         || lower.contains("quota exceeded")
         || lower.contains("too many requests")
-        || lower.contains("http 429")
-        || lower.contains("status 429")
-        || lower.contains("status: 429")
-        || lower.contains("error: 429")
-        || lower.contains("error 429")
+        || text_indicates_http_429(&lower)
 }
 
 pub(crate) fn text_indicates_auth_error(text: &str) -> bool {
@@ -897,6 +903,33 @@ fn classify_error_from_parts(
     fallback_code: &'static str,
     allow_unsupported_model_text: bool,
 ) -> CliTurnError {
+    let classified_failure = crate::account_auth_runtime::classify_cli_failure(
+        status_code.and_then(|v| u16::try_from(v).ok()),
+        tags,
+        raw_hint,
+        human_reason.as_deref(),
+        false,
+    );
+
+    let has_plain_text_429 = raw_hint.is_some_and(text_indicates_http_429)
+        || human_reason.as_deref().is_some_and(text_indicates_http_429);
+
+    if status_code != Some(429)
+        && !has_plain_text_429
+        && let Some(ref classified) = classified_failure
+        && classified.failure_class
+            == crate::account_auth_runtime::AccountFailureClass::BillingInactive
+    {
+        let reason = human_reason.unwrap_or_else(|| classified.message_prefix.to_string());
+        let msg = format!("{} ({reason})", classified.message_prefix);
+        return CliTurnError {
+            code: classified.code,
+            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
+            resets_at: None,
+            usage: None,
+        };
+    }
+
     let is_rate_limit = status_code == Some(429)
         || tags.iter().any(|t| {
             t == "usage_limit_reached"
@@ -923,13 +956,7 @@ fn classify_error_from_parts(
         };
     }
 
-    if let Some(classified) = crate::account_auth_runtime::classify_cli_failure(
-        status_code.and_then(|v| u16::try_from(v).ok()),
-        tags,
-        raw_hint,
-        human_reason.as_deref(),
-        false,
-    ) {
+    if let Some(classified) = classified_failure {
         let reason = human_reason.unwrap_or_else(|| classified.message_prefix.to_string());
         let msg = if classified.code == "auth_required" {
             format_auth_required_message(provider, &reason)
@@ -1178,5 +1205,80 @@ mod tests {
             },
         );
         assert_eq!(windows[0].window_minutes, Some(360));
+    }
+
+    #[test]
+    fn billing_error_402_and_no_allowance_classify_as_billing_inactive_not_rate_limit() {
+        let billing_402 = super::classify_cli_turn_error(
+            "claude",
+            r#"{"type":"error","error":{"status":402,"code":"billing_error","message":"no subscription allowance / quota unavailable"}}"#,
+            "",
+            Some(1),
+        );
+        assert_eq!(billing_402.code, "billing_inactive");
+
+        let no_allowance = super::classify_cli_turn_error(
+            "codex",
+            r#"{"type":"error","error":{"code":"no_allowance","message":"No subscription allowance for this CLI account"}}"#,
+            "",
+            Some(1),
+        );
+        assert_eq!(no_allowance.code, "billing_inactive");
+
+        let rate_429 = super::classify_cli_turn_error(
+            "claude",
+            r#"{"type":"error","error":{"status":429,"code":"billing_error","message":"rate limit exceeded"}}"#,
+            "",
+            Some(1),
+        );
+        assert_eq!(rate_429.code, "usage_limit_reached");
+
+        let plain_429 = super::classify_cli_turn_error(
+            "claude",
+            r#"{"type":"error","error":{"code":"billing_error","message":"HTTP 429 too many requests"}}"#,
+            "",
+            Some(1),
+        );
+        assert_eq!(plain_429.code, "usage_limit_reached");
+
+        let combined_quota_unavail = super::classify_cli_turn_error(
+            "claude",
+            r#"{"type":"error","error":{"code":"billing_error","message":"quota api unavailable"}}"#,
+            "",
+            Some(1),
+        );
+        assert_eq!(combined_quota_unavail.code, "billing_inactive");
+
+        assert!(!af_desk_db::is_retryable_failure_code("billing_inactive"));
+        assert!(!af_desk_db::is_retryable_failure_code(
+            "subscription_suspended"
+        ));
+    }
+
+    #[test]
+    fn http_400_unsupported_model_is_not_shadowed_by_model_restricted() {
+        let tagged = super::classify_cli_turn_error(
+            "codex",
+            r#"{"type":"error","error":{"status":400,"code":"unsupported_model","message":"The requested model is not supported"}}"#,
+            "",
+            Some(1),
+        );
+        assert_eq!(tagged.code, "unsupported_model");
+
+        let tagged_plan_phrase = super::classify_cli_turn_error(
+            "codex",
+            r#"{"type":"error","error":{"status":400,"code":"unsupported_model","message":"The requested model is not supported on your plan"}}"#,
+            "",
+            Some(1),
+        );
+        assert_eq!(tagged_plan_phrase.code, "unsupported_model");
+
+        let plain_stderr = super::classify_cli_turn_error(
+            "codex",
+            "",
+            "The requested model is not supported",
+            Some(1),
+        );
+        assert_eq!(plain_stderr.code, "unsupported_model");
     }
 }

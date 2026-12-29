@@ -151,6 +151,56 @@ pub enum BotState {
     Archived,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ExternalBotAvailability {
+    Ready,
+    QuotaCooldown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<String>,
+    },
+    SubscriptionSuspended {
+        reason_code: String,
+    },
+    AuthExpired,
+    PairingRevoked,
+    CliMissing,
+}
+
+impl ExternalBotAvailability {
+    pub const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    pub const fn skip_outcome(&self) -> Option<&'static str> {
+        match self {
+            Self::Ready => None,
+            Self::QuotaCooldown { .. } => Some("skipped_quota"),
+            Self::SubscriptionSuspended { .. } => Some("skipped_subscription"),
+            Self::AuthExpired => Some("skipped_auth"),
+            Self::PairingRevoked => Some("skipped_revoked"),
+            Self::CliMissing => Some("skipped_cli_missing"),
+        }
+    }
+
+    pub const fn error_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Ready => None,
+            Self::QuotaCooldown { .. } => Some("usage_limit_reached"),
+            Self::SubscriptionSuspended { .. } => Some("billing_inactive"),
+            Self::AuthExpired => Some("auth_required"),
+            Self::PairingRevoked => Some("pairing_revoked"),
+            Self::CliMissing => Some("cli_missing"),
+        }
+    }
+
+    pub const fn can_execute(bot_state: BotState, availability: &Self) -> bool {
+        matches!(bot_state, BotState::Active) && availability.is_ready()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetKind {
