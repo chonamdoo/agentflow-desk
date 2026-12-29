@@ -743,12 +743,9 @@ fn is_mobile_standard_actor(actor: &str) -> bool {
     actor == crate::http_primitives::SCOPE_MOBILE_STANDARD || actor.starts_with("mobile:standard:")
 }
 
-pub fn authorize_secret_request_actor(
+fn precheck_secret_request_actor(
     actor: &str,
     data_dir: &Path,
-    recall_scope: &RecallProjectScope,
-    session_project_id: Option<&str>,
-    aliases: &Registry,
 ) -> Result<(), SecretRequestHttpError> {
     if crate::http_primitives::is_owner_approval_actor(actor) {
         return Ok(());
@@ -768,13 +765,6 @@ pub fn authorize_secret_request_actor(
                 "Secret requests from mobile are disabled by owner settings.",
             ));
         }
-        if !recall_scope.allows(session_project_id, aliases) {
-            return Err(SecretRequestHttpError::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "This mobile session is not permitted to access this project's secret requests.",
-            ));
-        }
         return Ok(());
     }
     Err(SecretRequestHttpError::new(
@@ -782,6 +772,24 @@ pub fn authorize_secret_request_actor(
         "forbidden",
         "This session is not permitted to access secret requests.",
     ))
+}
+
+pub fn authorize_secret_request_actor(
+    actor: &str,
+    data_dir: &Path,
+    recall_scope: &RecallProjectScope,
+    session_project_id: Option<&str>,
+    aliases: &Registry,
+) -> Result<(), SecretRequestHttpError> {
+    precheck_secret_request_actor(actor, data_dir)?;
+    if is_mobile_standard_actor(actor) && !recall_scope.allows(session_project_id, aliases) {
+        return Err(SecretRequestHttpError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "This mobile session is not permitted to access this project's secret requests.",
+        ));
+    }
+    Ok(())
 }
 
 fn check_replay_or_untrusted_issuer(body: &Value) -> Result<(), SecretRequestHttpError> {
@@ -1756,6 +1764,9 @@ async fn handle_list_secret_requests(
 ) -> Response<Full<Bytes>> {
     let actor = ctx.actor.to_string();
     let data_dir = ctx.data_dir.to_path_buf();
+    if let Err(err) = precheck_secret_request_actor(&actor, &data_dir) {
+        return err.into_response(ctx.csp_host, ctx.skip_csp);
+    }
     let sid_read = sid.clone();
     let res = run_db(ctx.db, move |db| {
         let session = db.get_session(&sid_read)?;
@@ -1807,6 +1818,12 @@ async fn handle_answer_secret_request(
     ctx: &RouteRequest<'_>,
     deps: SecretRequestsRouteDeps<'_>,
 ) -> Response<Full<Bytes>> {
+    let actor = ctx.actor.to_string();
+    let data_dir = ctx.data_dir.to_path_buf();
+    if let Err(err) = precheck_secret_request_actor(&actor, &data_dir) {
+        return err.into_response(ctx.csp_host, ctx.skip_csp);
+    }
+
     let body: Value = match serde_json::from_slice(ctx.body) {
         Ok(v) => v,
         Err(_) => {
@@ -1820,8 +1837,6 @@ async fn handle_answer_secret_request(
     };
 
     let scope = deps.recall_scope.clone();
-    let actor = ctx.actor.to_string();
-    let data_dir = ctx.data_dir.to_path_buf();
     let sid_pre = sid.clone();
     let rid_pre = request_id.clone();
     let exists_check = run_db(ctx.db, move |db| {

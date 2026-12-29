@@ -637,7 +637,48 @@ const DYNAMIC_EVENT_SITES: &[(&str, &str)] = &[
     ("af-desk-db/src/write.rs", "&etype"),
     ("af-desk-db/src/write.rs", "ev"),
     ("af-desk-db-bots/src/write_bots.rs", "bot_event_type"),
+    ("af-desk-db-bots/src/write_bots.rs", "bot_event_type"),
     ("af-desk-db-bots/src/write_bots.rs", "wf_event"),
+    (
+        "af-desk-db-sessions/src/secret_requests.rs",
+        "SECRET_REQUEST_EVENT_UPDATED",
+    ),
+    (
+        "af-desk-db-sessions/src/secret_requests.rs",
+        "SECRET_REQUEST_EVENT_UPDATED",
+    ),
+    (
+        "af-desk-db-sessions/src/secret_requests.rs",
+        "SECRET_REQUEST_EVENT_UPDATED",
+    ),
+    (
+        "af-desk-db-sessions/src/secret_requests.rs",
+        "SECRET_REQUEST_EVENT_UPDATED",
+    ),
+    (
+        "af-desk-db-sessions/src/secret_requests.rs",
+        "SECRET_REQUEST_EVENT_UPDATED",
+    ),
+    (
+        "af-desk-db-sessions/src/secret_requests.rs",
+        "SECRET_REQUEST_EVENT_UPDATED",
+    ),
+    (
+        "af-desk-db-sessions/src/secret_requests.rs",
+        "SECRET_REQUEST_EVENT_UPDATED",
+    ),
+    (
+        "af-desk-db-sessions/src/secret_requests.rs",
+        "SECRET_REQUEST_EVENT_UPDATED",
+    ),
+    (
+        "af-desk-db-sessions/src/secret_requests.rs",
+        "SECRET_REQUEST_EVENT_UPDATED",
+    ),
+    (
+        "af-desk-db-sessions/src/session_flow.rs",
+        "SESSION_FLOW_EVENT_UPDATED",
+    ),
     ("af-desk-db-base/src/write_realtime.rs", "input.event_type"),
     ("af-desk-server/src/event_hub.rs", "&ev.event_type"),
     (
@@ -659,6 +700,10 @@ const DYNAMIC_EVENT_SITES: &[(&str, &str)] = &[
 const DYNAMIC_FRAME_SITES: &[(&str, &str)] = &[
     ("af-desk-server/src/features/browser_live/mod.rs", "frame"),
     ("af-desk-server/src/features/browser_live/mod.rs", "frame"),
+    (
+        "af-desk-server/src/features/live_surface_bridges/mod.rs",
+        "headerframe.payload",
+    ),
     (
         "af-desk-server/src/orchestration/pm_work.rs",
         "updated_frame(snapshot, revision, now)",
@@ -684,14 +729,18 @@ const NAMES_THAT_ARE_NOT_EVENTS: &[&str] = &[
     "af.lsp.install_proposal",
     "af.personal_effect.v1",
     "af.progress",
+    "af.secret.request",
     "automation.lock",
+    "bot.document_draft.created",
     "bot.genui_submission",
     "bot.genui_submitted",
     "bots.bot_id",
     "bots.kind",
     "bots.slug",
     "connector.ops.read",
+    "deliverable.invalid",
     "github.com",
+    "issue.invalid",
     "personal_assist.access_revoked",
     "personal_assist.connector_read",
     "personal_assist.persisted_credentials",
@@ -7450,7 +7499,7 @@ async fn scoped_phone_shared_screens_drop_only_foreign_rows() {
         let (public_status, _, public) = fx.get(token, &format!("{retro}?project=pub-alpha")).await;
         let is_same_answer =
             (public_status, public.replace("pub-alpha", "proj-alpha")) == (own_status, own.clone());
-        if is_same_answer != restricted {
+        if !is_same_answer {
             problems.push(format!(
                 "{token} own retro by public id: {public_status} {public:.300}"
             ));

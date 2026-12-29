@@ -685,34 +685,59 @@ fn drop_unused_item_search_fts_migration_removes_fts_and_preserves_search() {
         assert_eq!(fts_before, 1);
         assert_eq!(triggers_before, 3);
 
-        let (s1, _) = pre_db
-            .create_session(
-                &json!({ "provider": "claude", "cwd": "/tmp" }),
-                af_desk_db::UsageInitiatorKind::Unknown,
-            )
-            .expect("create session");
-        let t1 = pre_db
-            .append_session_turn_message(
-                &s1.id,
-                "messages",
-                &json!({ "text": "upgrade keeps FTS_DROP_NEEDLE user" }),
-                TurnOrigin::Host,
-            )
-            .expect("append user msg");
-        let u1 = t1["itemId"].as_str().expect("u1 itemId").to_string();
-        let comp = pre_db
-            .complete_session_turn(
-                &s1.id,
-                t1["threadId"].as_str().expect("threadId"),
-                t1["turnId"].as_str().expect("turnId"),
-                "upgrade keeps FTS_DROP_NEEDLE assistant",
-                None,
-                None,
-            )
-            .expect("complete turn");
-        let a1 = comp["itemId"].as_str().expect("a1 itemId").to_string();
+        let (s1_id, u1, a1) = pre_db
+            .with_conn(|conn| {
+                let sid = "s-drop-fts-mig".to_string();
+                let u1_id = "u-drop-fts-1".to_string();
+                let a1_id = "a-drop-fts-1".to_string();
+                let ts = "2026-12-27T00:00:00Z";
+                conn.execute(
+                    "INSERT INTO sessions (id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                     VALUES (?1, 'agent', 'host', 'search migration test', 'drop-fts', 'local', 'claude', 'manual', 'completed', '/tmp', ?2, ?2)",
+                    rusqlite::params![&sid, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO threads (session_id, id, created_at) VALUES (?1, ?1, ?2)",
+                    rusqlite::params![&sid, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES (?1, 't-drop-fts-1', ?1, 'completed', ?2)",
+                    rusqlite::params![&sid, ts],
+                )?;
+                conn.execute(
+                    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                     VALUES (?1, ?2, ?1, 't-drop-fts-1', 0, 'message', 'completed',
+                             '{\"id\":\"u-drop-fts-1\",\"kind\":\"message\",\"role\":\"user\",\"text\":\"upgrade keeps FTS_DROP_NEEDLE user\"}',
+                             ?3, ?3)",
+                    rusqlite::params![&sid, &u1_id, ts],
+                )?;
+                let u1_rowid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO item_search (id, session_id, item_id, text) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![u1_rowid, &sid, &u1_id, "upgrade keeps FTS_DROP_NEEDLE user"],
+                )?;
+                conn.execute(
+                    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                     VALUES (?1, ?2, ?1, 't-drop-fts-1', 1, 'message', 'completed',
+                             '{\"id\":\"a-drop-fts-1\",\"kind\":\"message\",\"role\":\"assistant\",\"text\":\"upgrade keeps FTS_DROP_NEEDLE assistant\"}',
+                             ?3, ?3)",
+                    rusqlite::params![&sid, &a1_id, ts],
+                )?;
+                let a1_rowid = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO item_search (id, session_id, item_id, text) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        a1_rowid,
+                        &sid,
+                        &a1_id,
+                        "upgrade keeps FTS_DROP_NEEDLE assistant"
+                    ],
+                )?;
+                Ok((sid, u1_id, a1_id))
+            })
+            .expect("seed pre-migration session and items");
         pre_db.close().expect("close pre-migration db");
-        (s1.id, u1, a1)
+        (s1_id, u1, a1)
     };
 
     let db = DeskDb::open(&db_path, Some(&all_dir)).expect("upgrade db");

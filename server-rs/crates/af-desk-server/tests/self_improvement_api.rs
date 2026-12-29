@@ -7131,7 +7131,7 @@ async fn improvement_refutation_r3_fixes() {
 async fn improvement_refutation_r2_fixes() {
     use af_desk_server::self_improvement::project_improvement::{
         ImprovementProposalRunner, ImprovementReviewerRunner, ProposalTurnFuture,
-        ProposalTurnResult, ReviewerTurnFuture, parse_reviewer_verdict_json,
+        ProposalTurnResult, ReviewerTurnFuture, RunProposalTurnInput, parse_reviewer_verdict_json,
         run_proposal_turn_for_report,
     };
 
@@ -9120,17 +9120,17 @@ async fn improvement_refutation_r2_fixes() {
         report: prop_report,
     }));
     let prop_rt = std::sync::Arc::new(af_desk_server::event_hub::Batch4State::default());
-    let (prop_resp, executed_turn_id) = run_proposal_turn_for_report(
-        std::sync::Arc::clone(&prop_db_arc),
-        prop_state,
-        prop_rt,
-        data_dir.clone(),
-        &project_a,
-        "bot-prop",
-        "conv-r2",
-        "cm-r2-proposal-turn",
-        "inspect repo",
-    )
+    let (prop_resp, executed_turn_id) = run_proposal_turn_for_report(RunProposalTurnInput {
+        db: std::sync::Arc::clone(&prop_db_arc),
+        state: prop_state,
+        realtime: prop_rt,
+        data_dir: data_dir.clone(),
+        project_id: &project_a,
+        bot_id: "bot-prop",
+        conversation_id: "conv-r2",
+        client_message_id: "cm-r2-proposal-turn",
+        prompt: "inspect repo",
+    })
     .await
     .expect("run proposal turn");
     let db_prop_check = af_desk_db::DeskDb::open(&db_path, None).expect("open db");

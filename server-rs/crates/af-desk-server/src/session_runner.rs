@@ -88,9 +88,7 @@ pub use crate::cli_output::{
     CODEX_CLIENT_STARTUP_TIMEOUT, CODEX_SERVER_STARTUP_TIMEOUT, InvocationTrace,
     MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, tool_profile_for_session_role,
 };
-pub(crate) use crate::cli_output::{
-    classify_cli_turn_error, extract_claude_or_agy_tool_events, push_activity_event,
-};
+pub(crate) use crate::cli_output::{classify_cli_turn_error, push_activity_event};
 #[cfg(test)]
 pub(crate) use crate::cli_output::{
     collect_rate_limits_from_value, validate_codex_startup_timeouts,

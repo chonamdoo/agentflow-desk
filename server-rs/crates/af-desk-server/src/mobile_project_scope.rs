@@ -1164,6 +1164,10 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
         RealtimeEventScopePolicy::SessionBound,
     ),
     event_policy(
+        "session.queue.attachment_unavailable",
+        RealtimeEventScopePolicy::SessionBound,
+    ),
+    event_policy(
         "session.request.responded",
         RealtimeEventScopePolicy::SessionBound,
     ),
@@ -1409,6 +1413,14 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
     ),
     event_policy(
         "bot.dashboard.revoked",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "deliverable.sealed",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "improvement.candidate.selected",
         RealtimeEventScopePolicy::BotOrRoomBound,
     ),
     event_policy("bot.genui_block", RealtimeEventScopePolicy::BotGenUiBound),

@@ -742,7 +742,7 @@ fn map_db_err(ctx: &Batch3Context<'_>, err: DbError) -> Response<Full<Bytes>> {
 async fn resolve_accessible_project_with_public_id(
     ctx: &Batch3Context<'_>,
     requested_project_id: &str,
-) -> Result<(String, String, String), Response<Full<Bytes>>> {
+) -> Result<(String, String, String), Box<Response<Full<Bytes>>>> {
     let scope = crate::mobile_project_guard::actor_read_scope(ctx.actor);
     let req_pid = requested_project_id.to_string();
     let res = run_db(ctx.db, move |db| {
@@ -765,18 +765,18 @@ async fn resolve_accessible_project_with_public_id(
     })
     .await;
     res.map_err(|_| {
-        with_no_store(ctx.err(
+        Box::new(with_no_store(ctx.err(
             StatusCode::NOT_FOUND,
             "report_not_found",
             "Improvement report or project not found",
-        ))
+        )))
     })
 }
 
 async fn resolve_accessible_project_id(
     ctx: &Batch3Context<'_>,
     requested_project_id: &str,
-) -> Result<(String, String), Response<Full<Bytes>>> {
+) -> Result<(String, String), Box<Response<Full<Bytes>>>> {
     let scope = crate::mobile_project_guard::actor_read_scope(ctx.actor);
     let req_pid = requested_project_id.to_string();
     let res = run_db(ctx.db, move |db| {
@@ -797,11 +797,11 @@ async fn resolve_accessible_project_id(
     })
     .await;
     res.map_err(|_| {
-        with_no_store(ctx.err(
+        Box::new(with_no_store(ctx.err(
             StatusCode::NOT_FOUND,
             "report_not_found",
             "Improvement report or project not found",
-        ))
+        )))
     })
 }
 
@@ -915,16 +915,30 @@ fn parse_report_from_message_events(
     None
 }
 
+struct BuildCandidatesInput<'a> {
+    storage_pid: &'a str,
+    report: &'a ImprovementReport,
+    bot_id: &'a str,
+    proposal_turn_id: Option<&'a str>,
+    verified_tool_calls: &'a HashSet<String>,
+    verified_refs_by_check: &'a HashSet<(String, String)>,
+    verified_measurement_ids: &'a HashSet<String>,
+    current_head_sha: Option<&'a str>,
+}
+
 fn build_candidates_from_report(
-    storage_pid: &str,
-    report: &ImprovementReport,
-    bot_id: &str,
-    proposal_turn_id: Option<&str>,
-    verified_tool_calls: &HashSet<String>,
-    verified_refs_by_check: &HashSet<(String, String)>,
-    verified_measurement_ids: &HashSet<String>,
-    current_head_sha: Option<&str>,
+    input: BuildCandidatesInput<'_>,
 ) -> Vec<CreateImprovementCandidateDbInput> {
+    let BuildCandidatesInput {
+        storage_pid,
+        report,
+        bot_id,
+        proposal_turn_id,
+        verified_tool_calls,
+        verified_refs_by_check,
+        verified_measurement_ids,
+        current_head_sha,
+    } = input;
     let mut out = Vec::new();
     for (idx, finding) in report
         .findings
@@ -1072,19 +1086,36 @@ fn summarize_report_message(report: &ImprovementReport, candidate_count: usize) 
     )
 }
 
+struct PersistVerifiedReportInput<'a> {
+    db: &'a Arc<DeskDb>,
+    realtime: &'a Arc<Batch4State>,
+    storage_pid: &'a str,
+    project_path: &'a str,
+    bot_id: &'a str,
+    conversation_id: &'a str,
+    client_message_id: &'a str,
+    source_kind: &'a str,
+    source_message_id: Option<&'a str>,
+    proposal_turn_id: Option<&'a str>,
+    resolved_report: &'a ImprovementReport,
+}
+
 async fn persist_verified_report(
-    db: &Arc<DeskDb>,
-    realtime: &Arc<Batch4State>,
-    storage_pid: &str,
-    project_path: &str,
-    bot_id: &str,
-    conversation_id: &str,
-    client_message_id: &str,
-    source_kind: &str,
-    source_message_id: Option<&str>,
-    proposal_turn_id: Option<&str>,
-    resolved_report: &ImprovementReport,
+    input: PersistVerifiedReportInput<'_>,
 ) -> Result<CreateImprovementReportResponse, DbError> {
+    let PersistVerifiedReportInput {
+        db,
+        realtime,
+        storage_pid,
+        project_path,
+        bot_id,
+        conversation_id,
+        client_message_id,
+        source_kind,
+        source_message_id,
+        proposal_turn_id,
+        resolved_report,
+    } = input;
     let report_json = serde_json::to_string(resolved_report)?;
     let message_content = summarize_report_message(
         resolved_report,
@@ -1188,16 +1219,16 @@ async fn persist_verified_report(
             .await
             .ok()
             .flatten();
-    let candidates = build_candidates_from_report(
+    let candidates = build_candidates_from_report(BuildCandidatesInput {
         storage_pid,
-        resolved_report,
+        report: resolved_report,
         bot_id,
         proposal_turn_id,
-        &verified_tool_calls,
-        &verified_refs_by_check,
-        &verified_measurement_ids,
-        current_head_sha.as_deref(),
-    );
+        verified_tool_calls: &verified_tool_calls,
+        verified_refs_by_check: &verified_refs_by_check,
+        verified_measurement_ids: &verified_measurement_ids,
+        current_head_sha: current_head_sha.as_deref(),
+    });
     let evidence_digest = sha256_lower_hex(
         serde_json::to_string(&json!({
             "commit": resolved_report.commit,
@@ -1254,17 +1285,32 @@ async fn persist_verified_report(
     })
 }
 
+pub struct RunProposalTurnInput<'a> {
+    pub db: Arc<DeskDb>,
+    pub state: Arc<Batch3State>,
+    pub realtime: Arc<Batch4State>,
+    pub data_dir: PathBuf,
+    pub project_id: &'a str,
+    pub bot_id: &'a str,
+    pub conversation_id: &'a str,
+    pub client_message_id: &'a str,
+    pub prompt: &'a str,
+}
+
 pub async fn run_proposal_turn_for_report(
-    db: Arc<DeskDb>,
-    state: Arc<Batch3State>,
-    realtime: Arc<Batch4State>,
-    data_dir: PathBuf,
-    project_id: &str,
-    bot_id: &str,
-    conversation_id: &str,
-    client_message_id: &str,
-    prompt: &str,
+    input: RunProposalTurnInput<'_>,
 ) -> Result<(CreateImprovementReportResponse, String), DbError> {
+    let RunProposalTurnInput {
+        db,
+        state,
+        realtime,
+        data_dir,
+        project_id,
+        bot_id,
+        conversation_id,
+        client_message_id,
+        prompt,
+    } = input;
     let pid_owned = project_id.to_string();
     let project_path = run_db(&db, move |db| {
         let project = db.get_project(&pid_owned)?;
@@ -1326,19 +1372,19 @@ pub async fn run_proposal_turn_for_report(
             message: "proposal report.projectId does not match target projectId".to_string(),
         });
     }
-    let resp = persist_verified_report(
-        &db,
-        &realtime,
-        project_id,
-        &project_path,
+    let resp = persist_verified_report(PersistVerifiedReportInput {
+        db: &db,
+        realtime: &realtime,
+        storage_pid: project_id,
+        project_path: &project_path,
         bot_id,
         conversation_id,
         client_message_id,
-        "structured",
-        None,
-        Some(&result.proposal_turn_id),
-        &result.report,
-    )
+        source_kind: "structured",
+        source_message_id: None,
+        proposal_turn_id: Some(&result.proposal_turn_id),
+        resolved_report: &result.report,
+    })
     .await?;
     Ok((resp, result.proposal_turn_id))
 }
@@ -1371,7 +1417,7 @@ async fn handle_create_report(project_id: &str, ctx: &Batch3Context<'_>) -> Resp
     }
     let (storage_pid, project_path) = match resolve_accessible_project_id(ctx, project_id).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let (resolved_report, source_kind, source_message_id, proposal_turn_id) = match &req.report {
         ImprovementReportSource::Structured(report) => {
@@ -1454,19 +1500,19 @@ async fn handle_create_report(project_id: &str, ctx: &Batch3Context<'_>) -> Resp
         }
     };
 
-    match persist_verified_report(
-        ctx.db,
-        ctx.realtime,
-        &storage_pid,
-        &project_path,
-        &req.bot_id,
-        &req.conversation_id,
-        &req.client_message_id,
+    match persist_verified_report(PersistVerifiedReportInput {
+        db: ctx.db,
+        realtime: ctx.realtime,
+        storage_pid: &storage_pid,
+        project_path: &project_path,
+        bot_id: &req.bot_id,
+        conversation_id: &req.conversation_id,
+        client_message_id: &req.client_message_id,
         source_kind,
-        source_message_id.as_deref(),
-        proposal_turn_id.as_deref(),
-        &resolved_report,
-    )
+        source_message_id: source_message_id.as_deref(),
+        proposal_turn_id: proposal_turn_id.as_deref(),
+        resolved_report: &resolved_report,
+    })
     .await
     {
         Ok(body) => json_response_opts(StatusCode::CREATED, &body, ctx.csp_host, ctx.skip_csp),
@@ -1481,7 +1527,7 @@ async fn handle_get_report(
 ) -> Response<Full<Bytes>> {
     let (storage_pid, project_path) = match resolve_accessible_project_id(ctx, project_id).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let rid = report_id.to_string();
     let sp = storage_pid.clone();
@@ -2032,7 +2078,7 @@ async fn handle_refute_candidate(
     }
     let (storage_pid, project_path) = match resolve_accessible_project_id(ctx, project_id).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let sp = storage_pid.clone();
     let rid = report_id.to_string();
@@ -2186,7 +2232,7 @@ async fn handle_select_candidate(
     let (storage_pid, public_pid, project_path) =
         match resolve_accessible_project_with_public_id(ctx, project_id).await {
             Ok(triple) => triple,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
     let path_for_head = project_path.clone();
     let live_head =
