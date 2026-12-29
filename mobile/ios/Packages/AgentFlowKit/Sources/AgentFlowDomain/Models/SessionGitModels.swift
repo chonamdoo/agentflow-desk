@@ -93,9 +93,15 @@ public struct GitHubPrSummary: Identifiable, Sendable, Equatable {
 
 public struct SessionGitHubLinks: Sendable, Equatable {
     public let linkedPr: GitHubPrSummary?
+    public let linkedIssue: SessionGitHubIssueSummary?
 
-    public init(linkedPr: GitHubPrSummary?) {
+    public var linkedCount: Int {
+        (linkedPr != nil ? 1 : 0) + (linkedIssue != nil ? 1 : 0)
+    }
+
+    public init(linkedPr: GitHubPrSummary?, linkedIssue: SessionGitHubIssueSummary? = nil) {
         self.linkedPr = linkedPr
+        self.linkedIssue = linkedIssue
     }
 }
 

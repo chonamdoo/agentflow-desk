@@ -577,6 +577,18 @@ public enum HostResourcesFormatter {
         "\(server.host):\(server.port)"
     }
 
+    public static func serverOpenURL(_ server: HostLocalServer) -> URL? {
+        if let direct = OverviewSummary.safeOpenURL(server.url) {
+            return direct
+        }
+        let host = server.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, server.port > 0, server.port <= 65535 else {
+            return nil
+        }
+        let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        return OverviewSummary.safeOpenURL("http://\(formattedHost):\(server.port)")
+    }
+
     public static func formatServerSubtitle(_ server: HostLocalServer) -> String {
         let sourceLabel = HostServerSource.fromWire(server.source).labelKo
         let address = formatServerAddress(server)

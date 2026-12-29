@@ -241,6 +241,8 @@ public struct RootView: View {
     @State private var sidebarSearching = false
     @State private var sidebarChoosingFor: SidebarProjectAction?
     @State private var sidebarPinErrorMessage: String?
+    @State private var overviewModel = OverviewPanelModel()
+    @State private var overviewHostSwitcherPresented = false
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
 
@@ -1339,11 +1341,6 @@ public struct RootView: View {
     }
 
     private func adaptiveRightPanel(panelId: String, palette: AgentFlowPalette) -> some View {
-        let hostResourcesState = stores.hostResources.state
-        let hostLine = HostIdentityLine.text(
-            profile: stores.connection.state.activeProfile,
-            hostName: hostResourcesState.hostResources?.hostName
-        )
         let activeSession = activeSessionContext
         let currentProjectId = activeSession?.projectId ?? router.projectDetailId ?? stores.orchestrator.state.selectedProjectId
         let matchedProject = currentProjectId.flatMap { id in
@@ -1353,108 +1350,30 @@ public struct RootView: View {
             matchedProject?.sessions.first { $0.id == ctx.sessionId }
                 ?? stores.projects.state.projectlessSessions.first { $0.id == ctx.sessionId }
         }
-        let visiblePressure = hostResourcesState.visiblePressureKind(now: Date())
-        let pressureAlert = visiblePressure.flatMap {
-            HostResourcesFormatter.formatPressureAlert(hostResourcesState.hostResources, kind: $0, compact: false)
-        }
-        let pendingApprovals = stores.inbox.state.approvals.count
-        let runningSessionCount = stores.projects.state.projects.flatMap(\.sessions).filter { $0.isActiveTurn }.count
-
-        return VStack(spacing: 0) {
-            NaraHead(
-                title: panelId == "overview" ? "한눈에 보기" : panelId,
-                actions: [
-                    NaraHeadAction(
-                        id: "nara-right-panel-close",
-                        systemImage: "xmark",
-                        label: NaraCopy.closeAction,
-                        action: { layoutState.closeRightPanel() }
-                    )
-                ]
-            )
-            ScrollView {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    if let hostLine, !hostLine.isEmpty {
-                        NaraRow(
-                            title: hostLine,
-                            trailingText: hostResourcesState.isOffline ? "연결 끊김" : nil,
-                            state: .normal
-                        ) {
-                            Image(systemName: "desktopcomputer")
-                                .foregroundStyle(palette.fg2)
-                        }
-                    }
-
-                    if let pressureAlert {
-                        let detail = [pressureAlert.reason, pressureAlert.metrics]
-                            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                            .filter { !$0.isEmpty }
-                            .joined(separator: "\n")
-                        NaraNote(
-                            message: pressureAlert.title,
-                            reason: detail.isEmpty ? nil : detail,
-                            tone: .neutral
-                        )
-                    }
-
-                    HostServersSectionView(
-                        servers: hostResourcesState.servers,
-                        currentProjectId: currentProjectId
-                    )
-
-                    if let activeSession {
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                            SectionHeading(text: "현재 대화")
-                            NaraRow(
-                                title: matchedSession?.title ?? activeSession.title,
-                                subtitle: activeSession.projectName,
-                                trailingText: matchedSession?.statusLabelKo,
-                                state: matchedSession?.statusTone == .done ? .done : .normal
-                            ) {
-                                Image(systemName: "bubble.left")
-                                    .foregroundStyle(palette.fg2)
-                            }
-                            if let model = matchedSession?.model, !model.isEmpty {
-                                NaraRow(
-                                    title: model,
-                                    subtitle: matchedSession?.provider,
-                                    state: .normal
-                                ) {
-                                    Image(systemName: "cpu")
-                                        .foregroundStyle(palette.fg2)
-                                }
-                            }
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                        SectionHeading(text: "진행 상태")
-                        NaraRow(
-                            title: "실행 중인 대화",
-                            trailingText: "\(runningSessionCount)",
-                            state: .normal
-                        ) {
-                            Image(systemName: "bolt")
-                                .foregroundStyle(palette.fg2)
-                        }
-                        NaraRow(
-                            title: "기다리는 승인",
-                            trailingText: "\(pendingApprovals)",
-                            state: .normal
-                        ) {
-                            Image(systemName: "checkmark.shield")
-                                .foregroundStyle(palette.fg2)
-                        }
-                    }
-                }
-                .padding(.horizontal, AgentFlowSpace.u3)
-                .padding(.vertical, AgentFlowSpace.u2)
+        return OverviewRightPanelView(
+            title: panelId == "overview" ? "한눈에 보기" : panelId,
+            model: overviewModel,
+            stores: stores,
+            activeSession: activeSession,
+            matchedSession: matchedSession,
+            currentProjectId: currentProjectId,
+            onClosePanel: { layoutState.closeRightPanel() },
+            onOpenHostSwitcher: { openOverviewHostSwitcher() },
+            onOpenProjectDiff: { projectId in
+                layoutState.closeRightPanel()
+                router.push(.projectDiff(projectId: projectId))
             }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.lift)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("nara-right-panel")
+        )
+    }
+
+    private func openOverviewHostSwitcher() {
+        guard router.sheetCoordinator.presentSheet(id: OverviewSheetDestination.hostSwitcher.id) else { return }
+        overviewHostSwitcherPresented = true
+    }
+
+    private func closeOverviewHostSwitcher() {
+        overviewHostSwitcherPresented = false
+        router.sheetCoordinator.dismissSheet(id: OverviewSheetDestination.hostSwitcher.id)
     }
 
     private func materialAccess(
@@ -1528,8 +1447,24 @@ public struct RootView: View {
             hostIdentity: HostIdentityLine.text(
                 profile: stores.connection.state.activeProfile,
                 hostName: stores.hostResources.state.hostResources?.hostName
-            )
+            ),
+            onSwitchHost: { openOverviewHostSwitcher() }
         )
+        .sheet(
+            isPresented: $overviewHostSwitcherPresented,
+            onDismiss: {
+                router.sheetCoordinator.dismissSheet(id: OverviewSheetDestination.hostSwitcher.id)
+            }
+        ) {
+            OverviewHostSwitcherSheet(
+                connection: stores.connection,
+                onPair: {
+                    closeOverviewHostSwitcher()
+                    router.isPairingPresented = true
+                },
+                onClose: { closeOverviewHostSwitcher() }
+            )
+        }
         UsageSheetHostView(
             router: router,
             store: stores.usage,

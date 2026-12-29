@@ -432,7 +432,18 @@ package struct CompositionSaveResponseDTO: Decodable, Sendable {
     }
 }
 
-private struct GitHubPrWireDTO: Decodable, Sendable {
+struct GitHubIssueWireDTO: Decodable, Sendable {
+    let number: Int?
+    let url: String?
+    let title: String?
+
+    var domain: SessionGitHubIssueSummary? {
+        guard let number, number > 0 else { return nil }
+        return SessionGitHubIssueSummary(number: number, url: url, title: title)
+    }
+}
+
+struct GitHubPrWireDTO: Decodable, Sendable {
     let projectId: String?
     let number: Int?
     let title: String?
@@ -457,6 +468,18 @@ private struct GitHubPrWireDTO: Decodable, Sendable {
             headSha: headSha,
             mergeable: mergeable,
             sessionId: sessionId
+        )
+    }
+}
+
+package struct SessionGitHubLinksEnvelopeDTO: Decodable, Sendable {
+    let pr: GitHubPrWireDTO?
+    let issue: GitHubIssueWireDTO?
+
+    package func domain(fallbackProjectId: String) -> SessionGitHubLinks {
+        SessionGitHubLinks(
+            linkedPr: pr?.domain(fallbackProjectId: fallbackProjectId),
+            linkedIssue: issue?.domain
         )
     }
 }
@@ -529,17 +552,14 @@ extension WorkspaceClient {
         projectId: String
     ) async throws -> SessionGitHubLinks {
         try await execute { context in
-            struct Envelope: Decodable, Sendable {
-                let pr: GitHubPrWireDTO?
-            }
             let encodedId = try segment(sessionId)
-            let envelope: Envelope = try await api.get(
+            let envelope: SessionGitHubLinksEnvelopeDTO = try await api.get(
                 baseURL: context.profile.baseURL,
                 path: "/api/sessions/\(encodedId)/github",
                 bearerToken: context.token,
                 cachePolicy: .reloadIgnoringLocalCacheData
             )
-            return SessionGitHubLinks(linkedPr: envelope.pr?.domain(fallbackProjectId: projectId))
+            return envelope.domain(fallbackProjectId: projectId)
         }
     }
 
