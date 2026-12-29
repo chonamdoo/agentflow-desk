@@ -183,17 +183,31 @@ extension WorkspaceClient {
         }
     }
 
-    package func fetchSessionArtifactContent(artifactId: String, mediaType: String) async throws -> SessionArtifactPreviewContent {
-        try await execute { context in
+    package func fetchSessionArtifactContent(
+        artifactId: String,
+        mediaType: String,
+        expectedSizeBytes: Int64 = 0
+    ) async throws -> SessionArtifactPreviewContent {
+        if let rejection = SessionArtifactPreviewDecoder.sizeLimitRejectionMessage(
+            byteCount: expectedSizeBytes,
+            mediaType: mediaType
+        ) {
+            throw SessionArtifactPreviewError.tooLarge(messageKo: rejection)
+        }
+        return try await execute { context in
             let encodedId = try segment(artifactId)
-            let (data, _) = try await api.getData(
+            let (data, response) = try await api.getData(
                 baseURL: context.profile.baseURL,
                 path: "/api/artifacts/\(encodedId)",
                 bearerToken: context.token,
                 accept: "*/*",
                 cachePolicy: .reloadIgnoringLocalCacheData
             )
-            return SessionArtifactPreviewDecoder.decode(data: data, mediaType: mediaType)
+            return try SessionArtifactPreviewDecoder.validateAndDecode(
+                data: data,
+                declaredMediaType: mediaType,
+                headerMediaType: response.value(forHTTPHeaderField: "Content-Type")
+            )
         }
     }
 

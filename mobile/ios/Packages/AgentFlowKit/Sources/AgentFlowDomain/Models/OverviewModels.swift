@@ -155,14 +155,66 @@ public enum SessionArtifactPreviewContent: Sendable, Equatable {
     case binary(byteCount: Int)
 }
 
+public enum SessionArtifactPreviewError: Error, Equatable, Sendable {
+    case tooLarge(messageKo: String)
+}
+
 public enum SessionArtifactPreviewDecoder {
     public static let maxPreviewBytes = 65_536
+    public static let maxTextDownloadBytes: Int64 = 256 * 1024
+    public static let maxImageDownloadBytes: Int64 = 5 * 1024 * 1024
+
+    public static func normalizedMediaType(_ raw: String) -> String {
+        let base = raw.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? raw
+        return base.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    public static func isImageMediaType(_ mediaType: String) -> Bool {
+        normalizedMediaType(mediaType).hasPrefix("image/")
+    }
+
+    public static func downloadSizeLimit(for mediaType: String) -> Int64 {
+        isImageMediaType(mediaType) ? maxImageDownloadBytes : maxTextDownloadBytes
+    }
+
+    public static func sizeLimitRejectionMessage(byteCount: Int64, mediaType: String) -> String? {
+        let isImage = isImageMediaType(mediaType)
+        let limit = isImage ? maxImageDownloadBytes : maxTextDownloadBytes
+        guard byteCount > limit else { return nil }
+        let limitLabel = OverviewSummary.formatByteSize(limit)
+        if isImage {
+            return "이미지가 너무 커서 미리보기를 불러오지 못했어요 (최대 \(limitLabel))."
+        }
+        return "파일이 너무 커서 미리보기를 불러오지 못했어요 (최대 \(limitLabel))."
+    }
+
+    public static func validateAndDecode(
+        data: Data,
+        declaredMediaType: String,
+        headerMediaType: String? = nil
+    ) throws -> SessionArtifactPreviewContent {
+        let normalizedHeader = headerMediaType.map(normalizedMediaType) ?? ""
+        let normalizedDeclared = normalizedMediaType(declaredMediaType)
+        let effectiveMediaType = normalizedHeader.isEmpty ? declaredMediaType : (headerMediaType ?? declaredMediaType)
+        let byteCount = Int64(data.count)
+        if let rejection = sizeLimitRejectionMessage(byteCount: byteCount, mediaType: effectiveMediaType) {
+            throw SessionArtifactPreviewError.tooLarge(messageKo: rejection)
+        }
+        let declaredIsSpecificText = !normalizedDeclared.isEmpty
+            && normalizedDeclared != "application/octet-stream"
+            && !isImageMediaType(normalizedDeclared)
+        if declaredIsSpecificText,
+           let rejection = sizeLimitRejectionMessage(byteCount: byteCount, mediaType: declaredMediaType) {
+            throw SessionArtifactPreviewError.tooLarge(messageKo: rejection)
+        }
+        return decode(data: data, mediaType: effectiveMediaType)
+    }
 
     public static func decode(data: Data, mediaType: String) -> SessionArtifactPreviewContent {
         if data.isEmpty {
             return .text("", isTruncated: false)
         }
-        let lowerType = mediaType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerType = normalizedMediaType(mediaType)
         let isKnownBinary = lowerType.hasPrefix("image/")
             || lowerType.hasPrefix("video/")
             || lowerType.hasPrefix("audio/")
@@ -226,10 +278,6 @@ public enum OverviewSummary {
         "\(done)/\(total)"
     }
 
-    public static func workItemsRowText(done: Int, total: Int) -> String {
-        "할 일 \(workItemsTrailing(done: done, total: total))"
-    }
-
     public static func diffTotals(_ files: [DiffFile]) -> (additions: Int, deletions: Int) {
         let additions = files.reduce(0) { $0 + max(0, $1.additions) }
         let deletions = files.reduce(0) { $0 + max(0, $1.deletions) }
@@ -240,24 +288,12 @@ public enum OverviewSummary {
         "+\(additions) −\(deletions)"
     }
 
-    public static func diffRowText(additions: Int, deletions: Int) -> String {
-        "Diff \(diffTrailing(additions: additions, deletions: deletions))"
-    }
-
     public static func artifactsTrailing(count: Int) -> String {
         "\(max(0, count))"
     }
 
-    public static func artifactsRowText(count: Int) -> String {
-        "결과 \(artifactsTrailing(count: count))"
-    }
-
     public static func githubTrailing(count: Int) -> String {
         "\(max(0, count))"
-    }
-
-    public static func githubRowText(count: Int) -> String {
-        "이슈 · PR \(githubTrailing(count: count))"
     }
 
     public static func liveSurfaceTrailing(deviceName: String?) -> String {
@@ -265,19 +301,30 @@ public enum OverviewSummary {
         return trimmed.isEmpty ? "기기 보기" : trimmed
     }
 
-    public static func liveSurfaceRowText(deviceName: String?) -> String {
-        let trimmed = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return trimmed.isEmpty ? "실행 화면" : "실행 화면 \(trimmed)"
+    public static func safeOpenURL(_ raw: String?) -> URL? {
+        safeOpenURL(raw, allowLoopback: false)
     }
 
-    public static func safeOpenURL(_ raw: String?) -> URL? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty,
-              let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
+    static func safeOpenURL(_ raw: String?, allowLoopback: Bool) -> URL? {
+        guard let raw,
+              !raw.isEmpty,
+              !raw.unicodeScalars.contains(where: {
+                  CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0)
+              }),
+              let url = URL(string: raw),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
-              let host = url.host,
-              !host.isEmpty else {
+              components.percentEncodedUser == nil,
+              components.percentEncodedPassword == nil,
+              let host = components.host,
+              !host.isEmpty,
+              !host.contains("%"),
+              let percentEncodedHost = components.percentEncodedHost,
+              !percentEncodedHost.contains("%") else {
+            return nil
+        }
+        if !allowLoopback && HostResourcesFormatter.isLoopbackHost(host) {
             return nil
         }
         return url

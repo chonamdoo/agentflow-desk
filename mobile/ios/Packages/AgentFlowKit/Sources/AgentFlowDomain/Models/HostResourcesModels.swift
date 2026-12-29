@@ -618,7 +618,10 @@ public enum HostResourcesFormatter {
             return true
         }
         var v4 = in_addr()
-        if normalized.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+        if normalized.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1, isLoopbackIPv4(v4) {
+            return true
+        }
+        if normalized.withCString({ inet_aton($0, &v4) }) != 0 {
             return isLoopbackIPv4(v4)
         }
         var v6 = in6_addr()
@@ -634,7 +637,7 @@ public enum HostResourcesFormatter {
     }
 
     public static func serverOpenURL(_ server: HostLocalServer) -> URL? {
-        if let direct = OverviewSummary.safeOpenURL(server.url) {
+        if let direct = OverviewSummary.safeOpenURL(server.url, allowLoopback: true) {
             return direct
         }
         let host = server.host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -642,7 +645,7 @@ public enum HostResourcesFormatter {
             return nil
         }
         let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
-        return OverviewSummary.safeOpenURL("http://\(formattedHost):\(server.port)")
+        return OverviewSummary.safeOpenURL("http://\(formattedHost):\(server.port)", allowLoopback: true)
     }
 
     public static func remoteOpenURL(_ server: HostLocalServer) -> URL? {

@@ -6,22 +6,6 @@ import Foundation
 import XCTest
 
 final class OverviewCardTests: XCTestCase {
-    func testOverviewSummaryFormatting() {
-        XCTAssertEqual(OverviewSummary.workItemsTrailing(done: 3, total: 4), "3/4")
-        XCTAssertEqual(OverviewSummary.workItemsRowText(done: 3, total: 4), "할 일 3/4")
-        XCTAssertEqual(OverviewSummary.diffTrailing(additions: 42, deletions: 17), "+42 −17")
-        XCTAssertEqual(OverviewSummary.diffRowText(additions: 42, deletions: 17), "Diff +42 −17")
-        XCTAssertEqual(OverviewSummary.artifactsTrailing(count: 5), "5")
-        XCTAssertEqual(OverviewSummary.artifactsRowText(count: 5), "결과 5")
-        XCTAssertEqual(OverviewSummary.artifactsRowText(count: -2), "결과 0")
-        XCTAssertEqual(OverviewSummary.githubTrailing(count: 2), "2")
-        XCTAssertEqual(OverviewSummary.githubRowText(count: 2), "이슈 · PR 2")
-        XCTAssertEqual(OverviewSummary.liveSurfaceTrailing(deviceName: "Pixel 10"), "Pixel 10")
-        XCTAssertEqual(OverviewSummary.liveSurfaceRowText(deviceName: "Pixel 10"), "실행 화면 Pixel 10")
-        XCTAssertEqual(OverviewSummary.liveSurfaceTrailing(deviceName: "   "), "기기 보기")
-        XCTAssertEqual(OverviewSummary.liveSurfaceRowText(deviceName: nil), "실행 화면")
-    }
-
     func testWorkItemsCountsExcludeDroppedItems() {
         let items = [
             SessionWorkItem(id: "w1", sessionId: "s1", projectId: "p1", originTurnSeq: 1, title: "A", assignee: nil, dependsOn: [], verbatimConstraint: nil, status: .verifiedDone, evidenceRef: nil, revision: 1, createdAt: "", updatedAt: ""),
@@ -33,7 +17,7 @@ final class OverviewCardTests: XCTestCase {
         let counts = OverviewSummary.workItemsCounts(items)
         XCTAssertEqual(counts.done, 3)
         XCTAssertEqual(counts.total, 4)
-        XCTAssertEqual(OverviewSummary.workItemsRowText(done: counts.done, total: counts.total), "할 일 3/4")
+        XCTAssertEqual(OverviewSummary.workItemsTrailing(done: counts.done, total: counts.total), "3/4")
     }
 
     func testDiffTotalsSumAdditionsAndDeletions() {
@@ -44,7 +28,7 @@ final class OverviewCardTests: XCTestCase {
         let totals = OverviewSummary.diffTotals(files)
         XCTAssertEqual(totals.additions, 42)
         XCTAssertEqual(totals.deletions, 17)
-        XCTAssertEqual(OverviewSummary.diffRowText(additions: totals.additions, deletions: totals.deletions), "Diff +42 −17")
+        XCTAssertEqual(OverviewSummary.diffTrailing(additions: totals.additions, deletions: totals.deletions), "+42 −17")
     }
 
     func testFlowHidingRuleRequiresAtLeastTwoSteps() {
@@ -402,6 +386,273 @@ final class OverviewCardTests: XCTestCase {
         let boundaryData = Data(boundaryText.utf8)
         let decodedBoundary = SessionArtifactPreviewDecoder.decode(data: boundaryData, mediaType: "text/plain")
         XCTAssertEqual(decodedBoundary, .text(prefixAscii, isTruncated: true))
+    }
+
+    func testSafeOpenURLRejectsUnsafeAndLoopbackHosts() {
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://github.com/org/repo/issues/101")?.absoluteString,
+            "https://github.com/org/repo/issues/101"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://github.com/owner/repo/pull/1")?.absoluteString,
+            "https://github.com/owner/repo/pull/1"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://8.8.8.8/docs")?.absoluteString,
+            "https://8.8.8.8/docs"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("http://app.example.com:8080/path")?.absoluteString,
+            "http://app.example.com:8080/path"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://100.64.0.10:8443")?.absoluteString,
+            "https://100.64.0.10:8443"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://preview.example.ts.net")?.absoluteString,
+            "https://preview.example.ts.net"
+        )
+        XCTAssertEqual(
+            OverviewSummary.safeOpenURL("https://localhost.example.com")?.absoluteString,
+            "https://localhost.example.com"
+        )
+
+        let rejected = [
+            nil,
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            " https://github.com/org/repo ",
+            "https://github.com/org/repo\n",
+            "https://bad url",
+            "https://user:pass@github.com/org/repo",
+            "https://@github.com/org/repo",
+            "https://github.com@127.0.0.1",
+            "http://localhost:5173",
+            "http://LOCALHOST:5173",
+            "http://localhost.:5173",
+            "http://app.localhost:5173",
+            "http://app.localhost.:5173",
+            "http://127.0.0.1:8080",
+            "http://127.0.0.2:8080",
+            "http://127.255.255.254:8080",
+            "http://127.1:8080",
+            "http://127.1.:8080",
+            "http://127.0.1:8080",
+            "http://2130706433:8080",
+            "http://0x7f000001:8080",
+            "http://0177.0.0.1:8080",
+            "http://0:8080",
+            "http://0.0.0.0:8080",
+            "http://127.0.0.1%00.example.com",
+            "http://[::1]:3000",
+            "http://[0:0:0:0:0:0:0:1]:3000",
+            "http://[0:0:0:0:0:0:0:0001]:3000",
+            "http://[::]:3000",
+            "http://[::ffff:127.0.0.1]:3000",
+            "http://[::ffff:127.0.0.2]:3000",
+            "http://[::ffff:7f00:1]:3000",
+            "http://[::ffff:0.0.0.0]:3000",
+            "http://[::1%25lo0]:3000",
+            "http://[fe80::1%25en0]:3000"
+        ]
+        for raw in rejected {
+            XCTAssertNil(OverviewSummary.safeOpenURL(raw), "Expected nil for \(String(describing: raw))")
+        }
+    }
+
+    func testArtifactPreviewSizeCapEnforcement() throws {
+        let textLimit = SessionArtifactPreviewDecoder.maxTextDownloadBytes
+        let imageLimit = SessionArtifactPreviewDecoder.maxImageDownloadBytes
+
+        XCTAssertNil(SessionArtifactPreviewDecoder.sizeLimitRejectionMessage(byteCount: textLimit, mediaType: "text/plain"))
+        let textRejection = SessionArtifactPreviewDecoder.sizeLimitRejectionMessage(byteCount: textLimit + 1, mediaType: "text/plain")
+        XCTAssertNotNil(textRejection)
+        XCTAssertTrue(textRejection?.contains("256 KB") == true)
+
+        XCTAssertNil(SessionArtifactPreviewDecoder.sizeLimitRejectionMessage(byteCount: imageLimit, mediaType: "image/png"))
+        let imageRejection = SessionArtifactPreviewDecoder.sizeLimitRejectionMessage(byteCount: imageLimit + 1, mediaType: "image/png; charset=binary")
+        XCTAssertNotNil(imageRejection)
+        XCTAssertTrue(imageRejection?.contains("5.0 MB") == true)
+
+        let oversizedTextData = Data(repeating: 0x41, count: Int(textLimit) + 1)
+        XCTAssertThrowsError(
+            try SessionArtifactPreviewDecoder.validateAndDecode(
+                data: oversizedTextData,
+                declaredMediaType: "image/png",
+                headerMediaType: "text/plain; charset=utf-8"
+            )
+        ) { error in
+            guard case SessionArtifactPreviewError.tooLarge(let messageKo) = error else {
+                return XCTFail("Expected tooLarge error, got \(error)")
+            }
+            XCTAssertTrue(messageKo.contains("256 KB"))
+        }
+
+        XCTAssertThrowsError(
+            try SessionArtifactPreviewDecoder.validateAndDecode(
+                data: oversizedTextData,
+                declaredMediaType: "text/plain",
+                headerMediaType: "image/png"
+            )
+        ) { error in
+            guard case SessionArtifactPreviewError.tooLarge = error else {
+                return XCTFail("Expected tooLarge error, got \(error)")
+            }
+        }
+
+        let allowedImageData = Data(repeating: 0x01, count: Int(textLimit) + 10)
+        let decodedImage = try SessionArtifactPreviewDecoder.validateAndDecode(
+            data: allowedImageData,
+            declaredMediaType: "application/octet-stream",
+            headerMediaType: "image/png"
+        )
+        XCTAssertEqual(decodedImage, .binary(byteCount: allowedImageData.count))
+    }
+
+    @MainActor
+    func testOverviewPanelRefreshSurfacesErrorsPreservesSuccessAndClearsOnRetry() async {
+        let model = OverviewPanelModel()
+        let flow = SessionFlowSnapshot(
+            sessionId: "s1",
+            steps: [
+                SessionFlowStep(id: "1", title: "설계", owner: "AI", state: .done),
+                SessionFlowStep(id: "2", title: "구현", owner: "AI", state: .active)
+            ]
+        )
+        let artifact = SessionArtifact(
+            id: "a1",
+            kind: "file",
+            name: "report.md",
+            mediaType: "text/markdown",
+            path: "report.md",
+            sizeBytes: 120,
+            createdAt: "2026-12-29T00:00:00Z"
+        )
+        let item = SessionWorkItem(
+            id: "w1",
+            sessionId: "s1",
+            projectId: "p1",
+            originTurnSeq: 1,
+            title: "테스트",
+            assignee: nil,
+            dependsOn: [],
+            verbatimConstraint: nil,
+            status: .verifiedDone,
+            evidenceRef: nil,
+            revision: 1,
+            createdAt: "",
+            updatedAt: ""
+        )
+        let diff = [DiffFile(path: "a.swift", additions: 5, deletions: 2, lines: [])]
+        let github = SessionGitHubLinks(
+            linkedPr: GitHubPrSummary(projectId: "p1", number: 42, title: "Fix", state: "open"),
+            linkedIssue: nil
+        )
+
+        await model.refresh(
+            sessionId: "s1",
+            hostId: "h1",
+            fetchers: OverviewRefreshFetchers(
+                fetchFlow: { flow },
+                fetchArtifacts: { throw URLError(.badServerResponse) },
+                fetchWorkItems: { [item] },
+                fetchDiff: { throw URLError(.timedOut) },
+                fetchGitHub: { github }
+            )
+        )
+        XCTAssertEqual(model.flow, flow)
+        XCTAssertEqual(model.workItems, [item])
+        XCTAssertEqual(model.githubLinks, github)
+        XCTAssertTrue(model.artifacts.isEmpty)
+        XCTAssertTrue(model.diffFiles.isEmpty)
+        XCTAssertFalse(model.isLoading)
+        XCTAssertEqual(model.loadError?.contains("결과"), true)
+        XCTAssertEqual(model.loadError?.contains("Diff"), true)
+
+        let updatedFlow = SessionFlowSnapshot(
+            sessionId: "s1",
+            steps: [
+                SessionFlowStep(id: "1", title: "설계", owner: "AI", state: .done),
+                SessionFlowStep(id: "2", title: "검증", owner: "사람", state: .waitingForHuman)
+            ]
+        )
+        await model.refresh(
+            sessionId: "s1",
+            hostId: "h1",
+            fetchers: OverviewRefreshFetchers(
+                fetchFlow: { updatedFlow },
+                fetchArtifacts: { throw URLError(.cannotConnectToHost) },
+                fetchWorkItems: { throw URLError(.cannotConnectToHost) },
+                fetchDiff: { diff },
+                fetchGitHub: { throw URLError(.cannotConnectToHost) }
+            )
+        )
+        XCTAssertEqual(model.flow, updatedFlow)
+        XCTAssertEqual(model.workItems, [item])
+        XCTAssertEqual(model.diffFiles, diff)
+        XCTAssertEqual(model.githubLinks, github)
+        XCTAssertNotNil(model.loadError)
+
+        await model.refresh(
+            sessionId: "s1",
+            hostId: "h1",
+            fetchers: OverviewRefreshFetchers(
+                fetchFlow: { updatedFlow },
+                fetchArtifacts: { [artifact] },
+                fetchWorkItems: { [item] },
+                fetchDiff: { diff },
+                fetchGitHub: { github }
+            )
+        )
+        XCTAssertNil(model.loadError)
+        XCTAssertFalse(model.isLoading)
+        XCTAssertEqual(model.artifacts, [artifact])
+        XCTAssertEqual(model.diffFiles, diff)
+    }
+
+    @MainActor
+    func testOverviewPanelRefreshDoesNotSurfaceCancellationAsError() async {
+        let model = OverviewPanelModel()
+        await model.refresh(
+            sessionId: "s1",
+            hostId: "h1",
+            fetchers: OverviewRefreshFetchers(
+                fetchFlow: { throw CancellationError() },
+                fetchArtifacts: { throw URLError(.cancelled) },
+                fetchWorkItems: { throw CancellationError() },
+                fetchDiff: { throw URLError(.cancelled) },
+                fetchGitHub: { throw CancellationError() }
+            )
+        )
+        XCTAssertNil(model.loadError)
+        XCTAssertFalse(model.isLoading)
+
+        let started = XCTestExpectation(description: "refresh started")
+        let task = Task {
+            await model.refresh(
+                sessionId: "s1",
+                hostId: "h1",
+                fetchers: OverviewRefreshFetchers(
+                    fetchFlow: {
+                        started.fulfill()
+                        try await Task.sleep(for: .seconds(5))
+                        return .empty(sessionId: "s1")
+                    },
+                    fetchArtifacts: { [] },
+                    fetchWorkItems: { [] },
+                    fetchDiff: { [] },
+                    fetchGitHub: { SessionGitHubLinks(linkedPr: nil, linkedIssue: nil) }
+                )
+            )
+        }
+        await fulfillment(of: [started], timeout: 2.0)
+        task.cancel()
+        await task.value
+        XCTAssertNil(model.loadError)
+        XCTAssertFalse(model.isLoading)
     }
 }
 
