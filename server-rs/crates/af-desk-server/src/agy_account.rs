@@ -803,7 +803,24 @@ pub fn is_host_login_agy_account(account: Option<&Value>) -> bool {
 pub enum AgyDir {
     Host,
     IsolatedProfile,
+    IsolatedProfileDir,
     IsolatedCli,
+}
+
+pub fn has_isolated_agy_profile_dir(data_dir: &Path, account_id: &str) -> bool {
+    let trimmed = account_id.trim();
+    let mut comps = Path::new(trimmed).components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(name)), None)
+            if name.as_encoded_bytes() == trimmed.as_bytes()
+    ) {
+        return false;
+    }
+    is_agy_dir_initialized(
+        &data_dir.join("profiles").join(trimmed),
+        AgyDir::IsolatedProfileDir,
+    )
 }
 
 pub fn valid_isolated_agy_profile(data_dir: &Path, profile: &Path) -> bool {
@@ -812,13 +829,45 @@ pub fn valid_isolated_agy_profile(data_dir: &Path, profile: &Path) -> bool {
 }
 
 pub fn is_agy_dir_initialized(dir: &Path, kind: AgyDir) -> bool {
-    if matches!(kind, AgyDir::Host) {
-        return dir.is_dir()
-            && [dir.to_path_buf(), dir.join(".gemini/antigravity-cli")]
-                .iter()
-                .any(|path| {
-                    path.join("settings.json").is_file() || path.join("installation_id").is_file()
-                });
+    match kind {
+        AgyDir::Host => {
+            return dir.is_dir()
+                && [dir.to_path_buf(), dir.join(".gemini/antigravity-cli")]
+                    .iter()
+                    .any(|path| {
+                        path.join("settings.json").is_file()
+                            || path.join("installation_id").is_file()
+                    });
+        }
+        AgyDir::IsolatedProfileDir => {
+            let Some(profiles) = dir.parent() else {
+                return false;
+            };
+            let Some(name) = dir.file_name() else {
+                return false;
+            };
+            let has_exact_profile_parent = !dir
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+                && matches!(
+                    profiles.components().next_back(),
+                    Some(std::path::Component::Normal(parent))
+                        if parent == std::ffi::OsStr::new("profiles")
+                )
+                && profiles
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .ends_with(b"profiles")
+                && profiles.join(name).as_os_str().as_encoded_bytes()
+                    == dir.as_os_str().as_encoded_bytes();
+            if !has_exact_profile_parent {
+                return false;
+            }
+            return [profiles, dir].into_iter().all(|path| {
+                std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+            });
+        }
+        AgyDir::IsolatedProfile | AgyDir::IsolatedCli => {}
     }
     let Some(home) = isolated_acp_home(dir) else {
         return false;
