@@ -79,9 +79,15 @@ export function stepResponsiveShellFold<TPanel extends string>(
   options: {
     readonly canRestoreRightPanel?: boolean;
     readonly preserveInlineRight?: boolean;
+    readonly preserveChanged?: boolean;
   } = {},
 ): ResponsiveFoldState<TPanel> {
-  if (prev.widthTierIndex === next.widthTierIndex && prev.isShortHeight === next.isShortHeight) {
+  const preserveChanged = Boolean(options.preserveChanged);
+  if (
+    !preserveChanged &&
+    prev.widthTierIndex === next.widthTierIndex &&
+    prev.isShortHeight === next.isShortHeight
+  ) {
     return state;
   }
 
@@ -103,6 +109,9 @@ export function stepResponsiveShellFold<TPanel extends string>(
         rightOpen = false;
       }
     }
+  } else if (preserveChanged && !preserveInlineRight && !next.isPhone && rightOpen) {
+    savedRightPanel = rightTab;
+    rightOpen = false;
   }
 
   if (next.isShortHeight !== prev.isShortHeight) {

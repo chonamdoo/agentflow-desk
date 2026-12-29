@@ -98,6 +98,7 @@ export function resolveWorkspacePaneLayout({
   requestedRightWidth,
   liveMirrorActive,
   requestedMirrorWidth,
+  keepRightInlineAfterMirror = false,
 }: {
   readonly viewportWidth: number;
   readonly isPhone: boolean;
@@ -112,6 +113,7 @@ export function resolveWorkspacePaneLayout({
   readonly requestedRightWidth: number | null;
   readonly liveMirrorActive: boolean;
   readonly requestedMirrorWidth: number | null;
+  readonly keepRightInlineAfterMirror?: boolean;
 }): {
   readonly sidebarWidth: number;
   readonly autoCollapseSidebarForMirror: boolean;
@@ -124,6 +126,13 @@ export function resolveWorkspacePaneLayout({
   if (!liveMirrorActive || isPhone || viewportWidth <= 0) {
     const collapsed = railNav || sidebarCollapsed;
     const effectiveSidebarWidth = !inlineSidebar ? 0 : collapsed ? SIDEBAR.rail : sidebarWidth;
+    const keepInlineNow =
+      keepRightInlineAfterMirror &&
+      !isPhone &&
+      hasRightPanel &&
+      rightOpen &&
+      viewportWidth >= 860 &&
+      viewportWidth < 1180;
     return {
       sidebarWidth,
       autoCollapseSidebarForMirror: false,
@@ -135,7 +144,7 @@ export function resolveWorkspacePaneLayout({
         sidebarCollapsed: collapsed,
         sidebarWidth: savedSidebarWidth,
         requestedRightWidth,
-        sheetPanels,
+        sheetPanels: keepInlineNow ? false : sheetPanels,
       }),
       liveMirrorLayout: resolveLiveMirrorPanelLayout({
         viewportWidth,
@@ -195,6 +204,26 @@ export function resolveWorkspacePaneLayout({
   const collapsed = railNav || sidebarCollapsed || effectiveAutoCollapse;
   const effectiveSidebarWidth = !inlineSidebar ? 0 : collapsed ? SIDEBAR.rail : sidebarWidth;
   const available = viewportWidth - effectiveSidebarWidth;
+  const minNeededWithCurrentSidebar =
+    LIVE_MIRROR_PANEL.minChatWidth + LIVE_MIRROR_PANEL.min + (inlineRightWanted ? RIGHT.min : 0);
+
+  if (sidebarForceExpanded && available < minNeededWithCurrentSidebar) {
+    return {
+      sidebarWidth,
+      autoCollapseSidebarForMirror: false,
+      collapsed,
+      effectiveSidebarWidth,
+      rightPanelLayout: resolveRightPanelLayout({
+        viewportWidth,
+        inlineSidebar,
+        sidebarCollapsed: collapsed,
+        sidebarWidth: savedSidebarWidth,
+        requestedRightWidth,
+        sheetPanels: inlineRightWanted ? false : sheetPanels,
+      }),
+      liveMirrorLayout: { mode: "fullscreen" },
+    };
+  }
 
   const maxRight = inlineRightWanted
     ? Math.max(
@@ -252,6 +281,7 @@ export interface LiveSurfaceStoreState {
   readonly panelWidth: number | null;
   readonly sidebarForceExpanded: boolean;
   readonly autoCollapsedSidebar: boolean;
+  readonly keepRightInlineAfterMirror: boolean;
   readonly powerOffInFlight: {
     readonly sessionId: string;
     readonly surfaceId: string;
@@ -269,12 +299,14 @@ export interface LiveSurfaceStoreState {
   closeMirror: (options?: {
     readonly refresh?: boolean;
     readonly onRefresh?: (sessionId: string) => void;
+    readonly keepRightInline?: boolean;
   }) => void;
   syncSession: (nextSessionId: string | null) => void;
   reconnect: (viewerMode?: LiveSurfaceViewerMode, onRefresh?: () => void) => void;
   setPanelWidth: (width: number | null) => void;
   setSidebarForceExpanded: (expanded: boolean) => void;
   setAutoCollapsedSidebar: (collapsed: boolean) => void;
+  setKeepRightInlineAfterMirror: (keep: boolean) => void;
   setPowerOffInFlight: (
     pending: {
       readonly sessionId: string;
@@ -293,6 +325,7 @@ export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => (
   panelWidth: null,
   sidebarForceExpanded: false,
   autoCollapsedSidebar: false,
+  keepRightInlineAfterMirror: false,
   powerOffInFlight: null,
   openSurface: (sessionId, surfaceId, options) => {
     const current = get();
@@ -378,6 +411,12 @@ export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => (
     if (current.connection) {
       current.connection.close();
     }
+    const shouldKeepRightInline =
+      options?.keepRightInline ??
+      (typeof window !== "undefined" &&
+        window.innerWidth >= 860 &&
+        window.innerWidth < 1180 &&
+        window.innerHeight >= 480);
     set({
       open: false,
       sessionId: null,
@@ -385,6 +424,7 @@ export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => (
       connection: null,
       sidebarForceExpanded: false,
       autoCollapsedSidebar: false,
+      keepRightInlineAfterMirror: shouldKeepRightInline,
       powerOffInFlight: null,
     });
     if (options?.refresh && previousSessionId) {
@@ -404,6 +444,7 @@ export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => (
       connection: null,
       sidebarForceExpanded: false,
       autoCollapsedSidebar: false,
+      keepRightInlineAfterMirror: false,
       powerOffInFlight: null,
     });
   },
@@ -423,9 +464,24 @@ export const useLiveSurfaceStore = create<LiveSurfaceStoreState>((set, get) => (
     set((state) =>
       state.autoCollapsedSidebar === autoCollapsedSidebar ? state : { autoCollapsedSidebar },
     ),
+  setKeepRightInlineAfterMirror: (keepRightInlineAfterMirror) =>
+    set((state) =>
+      state.keepRightInlineAfterMirror === keepRightInlineAfterMirror
+        ? state
+        : { keepRightInlineAfterMirror },
+    ),
   setPowerOffInFlight: (pending) => set({ powerOffInFlight: pending }),
   clearPowerOffForConnection: (connection) =>
     set((state) =>
       state.powerOffInFlight?.connection === connection ? { powerOffInFlight: null } : state,
     ),
 }));
+
+export function toggleSidebarRespectingMirror(toggleLayoutSidebar: () => void) {
+  const live = useLiveSurfaceStore.getState();
+  if (live.open && (live.autoCollapsedSidebar || live.sidebarForceExpanded)) {
+    live.setSidebarForceExpanded(!live.sidebarForceExpanded);
+    return;
+  }
+  toggleLayoutSidebar();
+}

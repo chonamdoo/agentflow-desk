@@ -552,6 +552,7 @@ export function RightPanel({
   wide,
   fill = false,
   mobileFullScreen = false,
+  allowCloseButton = false,
   canPinPip = false,
   allowSessionTabs = false,
   onToggleWide,
@@ -561,6 +562,7 @@ export function RightPanel({
   wide?: boolean;
   fill?: boolean;
   mobileFullScreen?: boolean;
+  allowCloseButton?: boolean;
   canPinPip?: boolean;
   allowSessionTabs?: boolean;
   onToggleWide?: () => void;
@@ -707,7 +709,9 @@ export function RightPanel({
       fill={fill}
       mobileFullScreen={mobileFullScreen}
       onToggleWide={onToggleWide}
-      onClose={mobileFullScreen ? () => togglePanel(false, sessionId) : undefined}
+      onClose={
+        mobileFullScreen || allowCloseButton ? () => togglePanel(false, sessionId) : undefined
+      }
       closeLabel={
         mobileFullScreen ? t("search.back") : locale === "ko" ? "패널 닫기" : "Close panel"
       }

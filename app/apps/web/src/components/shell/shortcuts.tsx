@@ -23,7 +23,7 @@ import {
 } from "@/lib/shortcuts";
 import { useToggleRightPanel } from "@/lib/side-chat";
 import { useComposerStore } from "@/stores/composer";
-import { useLiveSurfaceStore } from "@/stores/live-surface";
+import { toggleSidebarRespectingMirror } from "@/stores/live-surface";
 import { type RightTab, useLayoutStore } from "@/stores/layout";
 import { useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
@@ -86,14 +86,7 @@ export function useGlobalShortcuts() {
           layout.toggleSidebar();
         }
       },
-      sidebar: () => {
-        const live = useLiveSurfaceStore.getState();
-        if (live.open && (live.autoCollapsedSidebar || live.sidebarForceExpanded)) {
-          live.setSidebarForceExpanded(!live.sidebarForceExpanded);
-          return;
-        }
-        useLayoutStore.getState().toggleSidebar();
-      },
+      sidebar: () => toggleSidebarRespectingMirror(useLayoutStore.getState().toggleSidebar),
       rightPanel: () => togglePanel(),
       focusComposer: () => useComposerStore.getState().focus(),
     };

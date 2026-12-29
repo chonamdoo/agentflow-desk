@@ -313,7 +313,7 @@ test("Nara UX filters, queued 3-buttons & clamp, turn summary/file bundle guard,
     await expect(page.getByTitle("deploy-check.sh", { exact: true })).toBeVisible();
 
     await page
-      .getByRole("button", { name: /Close panel|패널 닫기/ })
+      .getByRole("button", { name: /오른쪽 패널 토글|Toggle right panel/ })
       .first()
       .click();
     const overviewHostRow = page.getByTestId("host-server-row").first();

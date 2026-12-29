@@ -199,6 +199,7 @@ export function ThreadHeader({
   const liveMirrorSessionId = useLiveSurfaceStore((s) => s.sessionId);
   const liveMirrorWidth = useLiveSurfaceStore((s) => s.panelWidth);
   const sidebarForceExpanded = useLiveSurfaceStore((s) => s.sidebarForceExpanded);
+  const keepRightInlineAfterMirror = useLiveSurfaceStore((s) => s.keepRightInlineAfterMirror);
   const liveMirrorActive = Boolean(
     liveMirrorOpen && liveMirrorSessionId === session.id,
   );
@@ -218,6 +219,7 @@ export function ThreadHeader({
     requestedRightWidth: layout.rightWidth,
     liveMirrorActive,
     requestedMirrorWidth: liveMirrorWidth,
+    keepRightInlineAfterMirror,
   });
   const panelOpen = rightPanelLayout.mode === "sheet" ? layout.rightSheetOpen : layout.rightOpen;
   const togglePanel = useToggleRightPanel();

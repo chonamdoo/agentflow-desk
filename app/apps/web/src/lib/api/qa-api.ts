@@ -49,6 +49,8 @@ const QaLocalMobileDeviceSchema = z.object({
   state: z.string(),
   canTouch: z.boolean(),
   touchBlockedReason: z.string().optional(),
+  canBoot: z.boolean().optional(),
+  bootBlockedReason: z.string().optional(),
 });
 
 const QaLocalMobileDevicesResponseSchema = z.object({

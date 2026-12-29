@@ -1823,5 +1823,58 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
         preserveInlineRight: true,
       }).rightOpen,
     ).toBe(false);
+
+    const tier1000 = resolveResponsiveSnapshot({ width: 1000, height: 800, coarse: false });
+    const at1000 = stepResponsiveShellFold(tier1440, tier1000, openState, {
+      canRestoreRightPanel: true,
+      preserveInlineRight: false,
+      preserveChanged: true,
+    });
+    expect(at1000.rightOpen).toBe(false);
+    expect(at1000.savedRightPanel).toBe("details");
+    const back1100SameTier = stepResponsiveShellFold(tier1000, tier1100, at1000, {
+      canRestoreRightPanel: true,
+      preserveInlineRight: true,
+      preserveChanged: true,
+    });
+    expect(back1100SameTier.rightOpen).toBe(true);
+    expect(back1100SameTier.rightTab).toBe("details");
+    expect(back1100SameTier.savedRightPanel).toBeNull();
+
+    const keptAfterClose = resolveWorkspacePaneLayout({
+      viewportWidth: 1100,
+      isPhone: false,
+      inlineSidebar: true,
+      railNav: false,
+      sidebarCollapsed: false,
+      sidebarForceExpanded: false,
+      savedSidebarWidth: 248,
+      sheetPanels: true,
+      hasRightPanel: true,
+      rightOpen: true,
+      requestedRightWidth: null,
+      liveMirrorActive: false,
+      requestedMirrorWidth: null,
+      keepRightInlineAfterMirror: true,
+    });
+    expect(keptAfterClose.rightPanelLayout.mode).toBe("inline");
+
+    const forcedSidebar1100 = resolveWorkspacePaneLayout({
+      viewportWidth: 1100,
+      isPhone: false,
+      inlineSidebar: true,
+      railNav: false,
+      sidebarCollapsed: false,
+      sidebarForceExpanded: true,
+      savedSidebarWidth: 248,
+      sheetPanels: true,
+      hasRightPanel: true,
+      rightOpen: true,
+      requestedRightWidth: null,
+      liveMirrorActive: true,
+      requestedMirrorWidth: null,
+    });
+    expect(forcedSidebar1100.liveMirrorLayout.mode).toBe("fullscreen");
+    expect(forcedSidebar1100.rightPanelLayout.mode).toBe("inline");
   });
 });

@@ -317,15 +317,15 @@ export function LiveSurfaceMirrorPanel({
       }
     }
     if (hardBlocked) {
-      setTextBarOpen(false);
+      setTextBarOpenState(false);
       setMenuMode("none");
       setPowerOffConfirmOpen(false);
       setPoweringOff(false);
       setPowerOffError(null);
     }
     if (surfaceChanged) {
-      setTextValue("");
-      setRotatedSurfaceId(null);
+      setTextValueState("");
+      setRotatedSurfaceIdState(null);
     }
   } else if (
     pendingTextInputId !== null &&
@@ -334,7 +334,7 @@ export function LiveSurfaceMirrorPanel({
   ) {
     setPendingTextInputId(null);
     if (snapshot.lastTextAck.accepted) {
-      setTextValue("");
+      setTextValueState("");
       setTextNotice("글자를 넣었어요");
     } else {
       setTextNotice(snapshot.lastTextAck.message ?? "입력이 거부되었어요");

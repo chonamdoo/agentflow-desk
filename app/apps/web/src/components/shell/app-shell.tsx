@@ -145,6 +145,7 @@ function Workspace() {
   const virtualViewport = useVirtualViewport();
   const viewportWidth = useWindowWidth();
   const prevResponsiveRef = useRef(responsive);
+  const prevPreserveInlineRightRef = useRef(false);
   const setNavOpen = useUiStore((s) => s.setNavOpen);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { t } = useI18n();
@@ -274,13 +275,6 @@ function Workspace() {
       const onChange = () => {
         const next = readCurrent();
         const prev = prevResponsiveRef.current;
-        if (
-          prev.widthTierIndex === next.widthTierIndex &&
-          prev.isShortHeight === next.isShortHeight
-        ) {
-          return;
-        }
-        prevResponsiveRef.current = next;
         const liveState = useLiveSurfaceStore.getState();
         const liveMirrorActiveNow = Boolean(
           liveState.open &&
@@ -294,9 +288,22 @@ function Workspace() {
             viewportWidth: window.innerWidth,
             inlineSidebar: !next.drawerNav,
           });
+        const preserveChanged = prevPreserveInlineRightRef.current !== preserveInlineRight;
+        if (
+          !preserveChanged &&
+          prev.widthTierIndex === next.widthTierIndex &&
+          prev.isShortHeight === next.isShortHeight
+        ) {
+          return;
+        }
+        prevResponsiveRef.current = next;
+        prevPreserveInlineRightRef.current = preserveInlineRight;
+        if (window.innerWidth >= 1180 || window.innerWidth < 860 || next.isPhone) {
+          liveState.setKeepRightInlineAfterMirror(false);
+        }
         const shouldCloseNav = useLayoutStore
           .getState()
-          .applyResponsiveFold(prev, next, true, { preserveInlineRight });
+          .applyResponsiveFold(prev, next, true, { preserveInlineRight, preserveChanged });
         if (shouldCloseNav) {
           setNavOpen(false);
         }
@@ -352,6 +359,7 @@ function Workspace() {
   const liveMirrorWidth = useLiveSurfaceStore((s) => s.panelWidth);
   const sidebarForceExpanded = useLiveSurfaceStore((s) => s.sidebarForceExpanded);
   const autoCollapsedSidebarStored = useLiveSurfaceStore((s) => s.autoCollapsedSidebar);
+  const keepRightInlineAfterMirror = useLiveSurfaceStore((s) => s.keepRightInlineAfterMirror);
   const setLiveMirrorWidth = useLiveSurfaceStore((s) => s.setPanelWidth);
   const setSidebarForceExpanded = useLiveSurfaceStore((s) => s.setSidebarForceExpanded);
   const setAutoCollapsedSidebar = useLiveSurfaceStore((s) => s.setAutoCollapsedSidebar);
@@ -384,6 +392,7 @@ function Workspace() {
     requestedRightWidth: layout.rightWidth,
     liveMirrorActive,
     requestedMirrorWidth: liveMirrorWidth,
+    keepRightInlineAfterMirror,
   });
   const useSheetPanel = rightPanelLayout.mode === "sheet";
   const sideChatFallback =
@@ -609,6 +618,7 @@ function Workspace() {
                   width="100%"
                   fill
                   mobileFullScreen={viewport.phone}
+                  allowCloseButton
                   allowSessionTabs={hasSessionDock}
                 />
               </div>

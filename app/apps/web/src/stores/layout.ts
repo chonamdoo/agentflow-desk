@@ -113,7 +113,10 @@ interface LayoutState {
     prev: ResponsiveSnapshot,
     next: ResponsiveSnapshot,
     canRestore?: boolean,
-    options?: { readonly preserveInlineRight?: boolean },
+    options?: {
+      readonly preserveInlineRight?: boolean;
+      readonly preserveChanged?: boolean;
+    },
   ) => boolean;
   autoOpenRightForSession: (sessionId: string) => void;
   openRightTab: (tab: RightTab) => void;
@@ -200,6 +203,7 @@ export const useLayoutStore = create<LayoutState>()(
             {
               canRestoreRightPanel: canRestore,
               preserveInlineRight: options?.preserveInlineRight,
+              preserveChanged: options?.preserveChanged,
             },
           );
           shouldCloseNav = !folded.navOpen;

@@ -283,7 +283,7 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     const closedNote = page.getByText("물어본 내용은 이 대화의 기록에 남아요.");
     await past.first().click();
     await expect(side).toBeVisible();
-    await page.getByRole("button", { name: "패널 닫기" }).click();
+    await page.getByRole("button", { name: "오른쪽 패널 토글" }).click();
     await expect(side).toHaveCount(0);
     await expect(closedNote).toBeVisible();
     await page.getByRole("button", { name: "다시 열기", exact: true }).click();
@@ -332,7 +332,7 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       await stayedBeside(path, turns);
       await expect(side.getByText("남은 일은?").first()).toBeVisible();
       await page.screenshot({ path: info.outputPath(`beside-${path.split("/").length}.png`) });
-      await page.getByRole("button", { name: "패널 닫기" }).click();
+      await page.getByRole("button", { name: /^(패널 닫기|오른쪽 패널 토글)$/ }).click();
       await expect(side).toHaveCount(0);
       await expect(closedNote).toHaveCount(1);
       await page.getByRole("button", { name: "다시 열기", exact: true }).click();

@@ -203,7 +203,7 @@ test("real server local project servers list, sorting, pagination, copy, routing
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${created.sessionId}`);
-    const closePanel = page.getByRole("button", { name: "패널 닫기" });
+    const closePanel = page.getByRole("button", { name: /^(오른쪽 패널 토글|Toggle right panel)$/ });
     await expect(closePanel).toBeVisible();
     await closePanel.click();
 
