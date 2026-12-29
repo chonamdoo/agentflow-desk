@@ -1,5 +1,7 @@
 # Nara 시안
 
+2026-12-29 검토안 · [화면과 피처맵](Nara-피처맵.html) · [동작 비교](Nara-설정-비교.html) · [코드 근거와 후속 이슈](SETTINGS-REVIEW.md). 이번 안은 승인 대기 중입니다. 홈은 제외합니다.
+
 네 앱(웹, Mac, iPhone, Android)이 따를 유일한 화면 시안 기준입니다. [#3211](https://github.com/chonamdoo/agentflow-desk/issues/3211)에서 관리합니다. 모든 화면 기준은 이 폴더(`docs/design/nara/`)를 따릅니다. `index.html`을 브라우저로 열면 오프라인에서도 봅니다.
 
 구현 전 승인, 공용 부품 변경, 네 플랫폼의 병합·출시 기준은 [ADR-0008 §3.5](../../adr/0008-design-system-ssot-and-shared-components.md#35-ui-변경-운영-절차)를 따릅니다.

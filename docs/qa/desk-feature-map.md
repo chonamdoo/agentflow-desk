@@ -2,7 +2,7 @@
 
 토큰 접두사(`testid:` Web · `gpui-id:` GPUI · `ios-id:` iOS · `android-tag:` Android · `api:` Server)는 `af-feature-map-check` 및 `.agent-flow/arch-rules.toml`(`control-desk-sync`)가 실제 소스·락과 대조 검증합니다.
 
----
+[휴대폰용 피처맵과 시안](../design/nara/Nara-피처맵.html) · [코드 대조 결과와 후속 이슈](../design/nara/SETTINGS-REVIEW.md) · 2026-12-29 기준. 기존 식별자는 제품 동작을 보장하지 않습니다. §9는 제외합니다.
 
 ## 0. 공통 사전 조건 (Baseline Preconditions)
 
@@ -14,7 +14,7 @@
 
 ---
 
-## 1. 홈·프로젝트·세션 시작 (Home / Projects / Sessions)
+## 1. 프로젝트·세션 시작 (Projects / Sessions)
 
 사용자가 Desk에 진입해 프로젝트를 등록·선택하고 새 코딩·PM 세션을 시작해 응답을 확인하는 핵심 여정입니다.
 
@@ -22,7 +22,7 @@
 |---|---|---|---|
 | GPUI | `gpui-id:desk-app-root`, `gpui-id:task-list-pane`, `gpui-id:sidebar-add-project-btn`, `gpui-id:add-project-empty-name-field`, `gpui-id:add-project-empty-submit`, `gpui-id:sidebar-nav-new`, `gpui-id:project-new-task-btn`, `gpui-id:project-tab-chat`, `gpui-id:project-tab-tasks-pr`, `gpui-id:thread-pane`, `gpui-id:thread-composer-card`, `gpui-id:thread-send-btn`, `gpui-id:sidebar-nav-search`, `gpui-id:header-toggle-sidebar-btn`, `gpui-id:header-toggle-overview-btn`, `gpui-id:header-more-btn`, `gpui-id:overview-host-btn`, `gpui-id:host-target-option-local`, `gpui-id:host-switcher-menu`, `gpui-id:overview-diff-btn`, `gpui-id:thread-full-access-indicator`, `gpui-id:global-search-modal` | `desk-doctor` 통과, 격리 `--worktree` | 사이드바에서 프로젝트 추가 또는 선택 → `작업 · PR` / 채팅 탭 전환 → `gpui-id:thread-composer-card` 입력 후 `gpui-id:thread-send-btn` 전송 → `gpui-id:thread-pane`에 턴 표시, `secondary-k` 또는 `gpui-id:sidebar-nav-search`로 `gpui-id:global-search-modal` 열림 → `gpui-id:header-toggle-overview-btn`으로 오른쪽 목록을 열고 맨 위 `gpui-id:overview-host-btn`에서 `gpui-id:host-switcher-menu`로 실행 컴퓨터 확인, `gpui-id:overview-diff-btn`으로 Diff · PR 열림 |
 | Web | `testid:app-sidebar`, `testid:sidebar-projects`, `testid:add-project-submit`, `testid:empty-project-name-input`, `testid:create-empty-project-submit`, `testid:empty-project-error`, `testid:empty-project-open-existing`, `testid:empty-project-created-path`, `testid:add-project-offline`, `testid:add-project-view-only`, `testid:project-tabs`, `testid:project-chat-view`, `testid:session-inline-decision`, `testid:project-work-view`, `testid:new-session`, `testid:new-session-preflight`, `testid:mobile-nav-button`, `testid:mobile-nav` | 격리 로컬 서버, 인증 쿠키 | `testid:sidebar-projects`에서 프로젝트 선택 → `testid:new-session`에서 사전 확인(`testid:new-session-preflight`) 완료 후 프롬프트 전송 → 좁은 폭(`390x844`)에서 `testid:mobile-nav-button`으로 `testid:mobile-nav` 열림, 수평 오버플로 0 |
-| iOS | `ios-id:home-drawer-button`, `ios-id:home-status-pill`, `ios-id:empty-project-name-input`, `ios-id:empty-project-parent-input`, `ios-id:empty-project-create-button`, `ios-id:empty-project-created-notice`, `ios-id:empty-project-open-button`, `ios-id:empty-project-existing-notice`, `ios-id:empty-project-open-existing-button`, `ios-id:empty-project-error-banner`, `ios-id:local-project-path-input`, `ios-id:local-project-add-button`, `ios-id:home-attention-toggle`, `ios-id:resumable-sessions-banner`, `ios-id:composer-model-chip`, `ios-id:composer-model-back`, `ios-id:composer-model-search`, `ios-id:composer-model-favorites`, `ios-id:composer-model-default`, `ios-id:composer-model-empty`, `ios-id:composer-option-effort`, `ios-id:composer-option-permission`, `ios-id:composer-option-permission-detail`, `ios-id:working-card-status`, `ios-id:working-card-stop`, `ios-id:session-question-send`, `ios-id:session-question-dismiss`, `ios-id:project-material-attach`, `ios-id:session-side-chat-field`, `ios-id:session-side-chat-submit` | 인증된 Tailscale HTTPS 페어링, 부팅된 시뮬레이터 UDID | 홈에서 `ios-id:home-status-pill`과 `ios-id:home-drawer-button` 확인 → 프로젝트 목록이 `api:/api/snapshot`과 일치 → `ios-id:composer-model-chip`을 열어 왼쪽 줄에서 제공자나 `ios-id:composer-model-favorites`(즐겨찾기)를 고르고 `ios-id:composer-model-search`로 모델을 찾음. 없으면 `ios-id:composer-model-empty`가 보임 → 모델이나 `ios-id:composer-model-default`(호스트 기본 설정)를 고르고, 모델이 지원하면 `ios-id:composer-option-effort`(생각하는 정도)를 바꿈. `ios-id:composer-option-permission`(실행 권한)은 보기만 되며 누르면 `ios-id:composer-option-permission-detail` 설명이 열리고 권한은 바뀌지 않음 → `ios-id:composer-model-back`으로 닫음 → 실행 중 작업 카드(`ios-id:working-card-status`)와 중지 버튼(`ios-id:working-card-stop`) 동작 → 세션이 질문하면 선택지를 고르고 `ios-id:session-question-send`로 한 번만 답함. 보기 전용·연결 끊김·전체 정지에서는 비활성이고 이유가 보임. 전송에 실패하면 고른 답을 남기고 다시 보낼 수 있음. MCP 질문만 `ios-id:session-question-dismiss`로 닫음 → 세션·봇·그룹 입력창 도구에서 `최근 자료`를 눌러 자료를 고르고 `ios-id:project-material-attach`로 붙임(봇·그룹은 프로젝트를 먼저 고름) → 알림함 항목과 `agentflow://session`·`agentflow://bot`·`agentflow://room` 링크가 해당 화면을 엶 |
+| iOS | `ios-id:home-drawer-button`, `ios-id:home-status-pill`, `ios-id:empty-project-name-input`, `ios-id:empty-project-parent-input`, `ios-id:empty-project-create-button`, `ios-id:empty-project-created-notice`, `ios-id:empty-project-open-button`, `ios-id:empty-project-existing-notice`, `ios-id:empty-project-open-existing-button`, `ios-id:empty-project-error-banner`, `ios-id:local-project-path-input`, `ios-id:local-project-add-button`, `ios-id:home-attention-toggle`, `ios-id:resumable-sessions-banner`, `ios-id:composer-model-chip`, `ios-id:composer-model-back`, `ios-id:composer-model-search`, `ios-id:composer-model-favorites`, `ios-id:composer-model-default`, `ios-id:composer-model-empty`, `ios-id:composer-option-effort`, `ios-id:composer-option-permission`, `ios-id:composer-option-permission-detail`, `ios-id:working-card-status`, `ios-id:working-card-stop`, `ios-id:session-question-send`, `ios-id:session-question-dismiss`, `ios-id:project-material-attach`, `ios-id:session-side-chat-field`, `ios-id:session-side-chat-submit` | 인증된 Tailscale HTTPS 페어링, 부팅된 시뮬레이터 UDID | 프로젝트 목록이 `api:/api/snapshot`과 일치 → `ios-id:composer-model-chip`을 열어 왼쪽 줄에서 제공자나 `ios-id:composer-model-favorites`(즐겨찾기)를 고르고 `ios-id:composer-model-search`로 모델을 찾음. 없으면 `ios-id:composer-model-empty`가 보임 → 모델이나 `ios-id:composer-model-default`(호스트 기본 설정)를 고르고, 모델이 지원하면 `ios-id:composer-option-effort`(생각하는 정도)를 바꿈. `ios-id:composer-option-permission`(실행 권한)은 보기만 되며 누르면 `ios-id:composer-option-permission-detail` 설명이 열리고 권한은 바뀌지 않음 → `ios-id:composer-model-back`으로 닫음 → 실행 중 작업 카드(`ios-id:working-card-status`) 확인 → 세션이 질문하면 선택지를 고르고 `ios-id:session-question-send`로 한 번만 답함. 보기 전용·연결 끊김·전체 정지에서는 비활성이고 이유가 보임. 전송에 실패하면 고른 답을 남기고 다시 보낼 수 있음. MCP 질문만 `ios-id:session-question-dismiss`로 닫음 → 세션·봇·그룹 입력창 도구에서 `최근 자료`를 눌러 자료를 고르고 `ios-id:project-material-attach`로 붙임(봇·그룹은 프로젝트를 먼저 고름) → 알림함 항목과 `agentflow://session`·`agentflow://bot`·`agentflow://room` 링크가 해당 화면을 엶 |
 | Android | `android-tag:composer-voice-mic`, `android-tag:empty-project-name-input`, `android-tag:empty-project-submit`, `android-tag:empty-project-open-existing`, `android-tag:local-project-path-input`, `android-tag:local-project-submit`, `android-tag:project-created-path-notice`, `android-tag:composer-voice-banner`, `android-tag:composer-voice-open-settings`, `android-tag:start-issue-selected`, `android-tag:start-issue-clear`, `android-tag:start-issue-status`, `android-tag:start-issue-retry`, `android-tag:start-issue-error`, `android-tag:compaction-threshold-input`, `android-tag:compaction-policy-save-button`, `android-tag:nara-pending-queue`, `android-tag:global-tool-approvals-section`, `android-tag:side-chat-sheet`, `android-tag:side-chat-input`, `android-tag:drawer-usage-row`, `android-tag:nara-usage-sheet`, `android-tag:nara-usage-filter-toggle`, `android-tag:nara-usage-filter-dot`, `android-tag:nara-usage-stale-banner`, `android-tag:nara-usage-refresh-row` | 인증된 Tailscale HTTPS 페어링, `adb devices` 시리얼 지정 | 프로젝트 조회가 `api:/api/snapshot`과 일치하고, 프로젝트 추가 시트에서 이름(`android-tag:empty-project-name-input`)만 넣고 `android-tag:empty-project-submit`을 누르면 `POST /api/projects/empty`로 빈 프로젝트를 만들고 목록을 다시 확인한 뒤 `android-tag:project-created-path-notice`를 띄운다. 같은 이름 폴더(`409 project_folder_exists`)면 정확한 경로가 목록에 있을 때만 `android-tag:empty-project-open-existing`을 보이고, 이름을 고치면 이전 오류를 지운다. 기존 폴더는 이름 없이 절대 경로(`android-tag:local-project-path-input`)만으로 `android-tag:local-project-submit`이 활성된다. 새 작업 시트에서는 연결 이슈 선택·해제(`android-tag:start-issue-selected`, `android-tag:start-issue-clear`), 상태 안내·재시도(`android-tag:start-issue-status`, `android-tag:start-issue-retry`), 재검증 오류(`android-tag:start-issue-error`)를 노출한다. 세션 컴포저의 음성 입력 컨트롤(`android-tag:composer-voice-mic`) 및 권한 배너(`android-tag:composer-voice-banner`, `android-tag:composer-voice-open-settings`)가 UI 계층에 노출됨(기타 화면 요소는 Compose 의미 라벨·텍스트 계층으로 검증). 서랍 메뉴 `android-tag:drawer-usage-row`(`사용량`)에서 `android-tag:nara-usage-sheet` 바텀시트를 대화 위에 열고, `android-tag:nara-usage-filter-toggle`로 컴퓨터·AI 거르기를 펼치면 고른 값이 있을 때 `android-tag:nara-usage-filter-dot`이 남으며, 새로고침 실패·오래된 한도는 `android-tag:nara-usage-stale-banner`로 알리고 `android-tag:nara-usage-refresh-row`로 다시 잰다. 세션이 사용자에게 물으면 대화 안에 "에이전트의 질문" 카드가 뜬다. 답을 고르거나 쓰고 "답변 보내기"를 누르면 `/api/sessions/{id}/respond`로 한 번 보내고 카드가 "답변 전송됨"으로 바뀐다. 거절·연결 끊김이면 이유와 "답변 다시 보내기"가 뜨고 쓴 답은 남는다. 보기만 권한·오프라인·보관된 대화에서는 이유가 뜨고 비활성이다. 답을 고르기 전에는 "답을 고르거나 입력하면 보낼 수 있습니다."가 뜬다. 거절되는 사이 질문이 끝나도 거절 이유는 남는다. 시간이 지난 질문은 "답변 없이 끝난 질문입니다."로 남는다. |
 | Server API | `api:/api/health`, `api:/api/host/status`, `api:/api/snapshot`, `api:/api/projects`, `api:/api/sessions`, `api:/api/sessions/resumable` | 루프백 또는 인증된 세션 | 인증 없는 `api:/api/snapshot`은 `401`, 인증된 호출은 등록된 프로젝트·세션 목록 반환 |
 
@@ -41,7 +41,7 @@
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
 | Web | `testid:new-session-project-name` | 프로젝트에서 새 대화 열기 | 상단 프로젝트 이름과 본문 이름을 대조한 뒤 이름을 눌러 해당 프로젝트로 돌아간다. 세션은 생성되지 않는다. |
-| Web | `testid:pm-d-guide` | 메시지가 없는 프로젝트 담당자 대화. 홈 ‘프로젝트 이어가기’에서 프로젝트를 고르거나 `/projects/$projectId`를 연다. | 안내 영역에서 선택한 프로젝트 이름을 확인한다. 입력창 위에 ‘글 다듬기’·‘할 일 정리하기’·‘현재 상태 정리하기’ 예시와 ‘보내기 전에 내용을 고칠 수 있어요.’ 안내가 보인다. GitHub가 연결되지 않은 프로젝트에는 이슈 예시가 없다. 화면을 열기만 해서는 전송하지 않는다. |
+| Web | `testid:pm-d-guide` | 메시지가 없는 프로젝트 담당자 대화. 프로젝트 목록에서 고르거나 `/projects/$projectId`를 연다. | 안내 영역에서 선택한 프로젝트 이름을 확인한다. 입력창 위에 ‘글 다듬기’·‘할 일 정리하기’·‘현재 상태 정리하기’ 예시와 ‘보내기 전에 내용을 고칠 수 있어요.’ 안내가 보인다. GitHub가 연결되지 않은 프로젝트에는 이슈 예시가 없다. 화면을 열기만 해서는 전송하지 않는다. |
 | Web | `testid:starter-issue-detail-close`, `testid:starter-issue-open-session`, `testid:starter-issue-draft-from-detail` | 연결된 대화가 있는 열린 이슈 | 상세를 열어 저장소와 번호를 확인하고 닫는다. 다시 열어 연결된 대화를 확인한다. 새 대화에서 상세를 다시 열고 질문을 초안에 넣는다. 어느 단계에서도 전송하지 않는다. |
 | Web | `testid:starter-issue-unlink`, `testid:starter-issue-blocked-unlink` | 첨부가 있는 새 대화의 이슈 질문 초안 | 연결을 직접 해제하거나 이슈가 닫혀 전송이 차단된 뒤 해제한다. 두 경우 모두 글과 첨부를 유지하고 자동으로 보내지 않는다. |
 | Web | `testid:pm-starter-undo-replace`, `testid:pm-starter-issue-unlink`, `testid:pm-starter-issue-blocked-unlink` | 프로젝트 담당자 대화에 글과 첨부가 있는 상태 | 이슈 질문으로 교체한 뒤 되돌려 원문과 첨부를 확인한다. 이슈를 다시 선택해 직접 연결을 해제하거나 전송 전 재검증에서 차단된 뒤 해제한다. 글과 첨부는 남는다. |
@@ -93,7 +93,7 @@
 | Web (봇 도우미) | `testid:bot-helpers-panel`, `testid:bot-helpers-mode`, `testid:bot-helpers-list`, `testid:bot-helpers-add`, `testid:bot-helpers-max`, `testid:bot-helpers-auto-note` | 봇 설정 패널의 도우미 칸(`bot-helpers-panel.tsx`) | `testid:bot-helpers-mode`에서 `자동`·`직접 고르기`·`끄기`를 고르면 바로 저장된다. `직접 고르기`는 `testid:bot-helpers-add`로 모델을 최대 3개 넣는다. `자동`은 `testid:bot-helpers-auto-note`에 나눌 수 있는 계정 수나 나누지 못하는 이유를 보여 준다. `testid:bot-helpers-max`로 동시에 쓸 개수를 고른다. 설정이 손상되면 `처음 값으로 되돌리기`만 보여 준다. |
 | Web (봇 코드 작업 맡기기) | `testid:bot-delegate-af-open`, `testid:bot-delegate-af-task`, `testid:bot-delegate-af-project`, `testid:bot-delegate-af-composition`, `testid:bot-delegate-af-submit` | 자율 3단계이고 멈추지 않은 1:1 봇의 설정 패널(`bot-delegate-af.tsx`) | `testid:bot-delegate-af-open`으로 창을 열고 `testid:bot-delegate-af-task`·`testid:bot-delegate-af-project`·`testid:bot-delegate-af-composition`을 고른다. 할 일이 비면 `testid:bot-delegate-af-submit`이 비활성이다. 보내면 서버가 맡김 결과나 승인 필요 상태를 돌려준다. |
 | Web (봇 공용 지식 폴더) | `testid:inspector-disclosure-knowledge`, `testid:bot-knowledge-confirm-ok` | 1:1 봇 설정 패널(`bot-knowledge-folders.tsx`) | `testid:inspector-disclosure-knowledge`를 펼쳐 폴더를 등록하거나 권한을 바꾼다. `testid:bot-knowledge-confirm-ok`를 누르기 전에는 서버를 바꾸지 않는다. 권한이 `접근 없음`인 폴더도 목록에 남아 권한을 줄 수 있다. |
-| Web (개인 메일 계정 연결) | `testid:imap-personal-link` | 연결된 IMAP 메일함이 있는 채널 설정(`email-social-cards.tsx`) | `testid:imap-personal-link`를 누르면 그 메일함을 개인 계정으로 연결한다. |
+| Web (개인 메일 계정 연결) | `testid:connections-channel-detail-panel`, `testid:imap-readonly-notice` | 연결 설정에서 동기화 가능한 IMAP 메일함을 선택한다. | 개인 메일에 연결을 누른다. 읽기 전용 안내를 확인하고 보내기 권한과 구분한다. |
 | Web (병렬 계획 수정) | `testid:swarm-batch-revise`, `testid:swarm-batch-revise-form`, `testid:swarm-batch-revise-save` | 승인 전인 병렬 계획 카드(`swarm-approval.tsx`) | `testid:swarm-batch-revise`로 `testid:swarm-batch-revise-form`을 열어 할 일·파일·확인 명령을 고친다. `testid:swarm-batch-revise-save`로 저장하면 새 계획 값으로만 승인된다. |
 
 ---
@@ -198,7 +198,7 @@
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
-| Web (설정 탐색·복귀) | `testid:settings-search-input`, `testid:settings-exit-btn`, `testid:settings-close-btn`, `testid:settings-mobile-back-btn` | `/settings` 또는 `/settings/$section` 진입 (`settings.tsx`) | 데스크톱 레일 `testid:settings-search-input`에 검색어를 입력해 섹션 제목·설명·키워드 기준으로 실시간 필터링한다. 좁거나 낮은 창에서는 `testid:settings-mobile-back-btn`으로 같은 설정 목록을 열고 다시 항목을 선택한다. `testid:settings-exit-btn`·`testid:settings-close-btn`은 직전 이력(이력이 없으면 `/` 홈)으로 돌아간다. |
+| Web (설정 탐색·복귀) | `testid:settings-search-input`, `testid:settings-exit-btn`, `testid:settings-mobile-back-btn` | `/settings` 또는 `/settings/$section` 진입 (`settings.tsx`) | 데스크톱 레일 `testid:settings-search-input`에 검색어를 입력해 섹션 제목·설명·키워드 기준으로 실시간 필터링한다. 좁거나 낮은 창에서는 `testid:settings-mobile-back-btn`으로 같은 설정 목록을 열고 다시 항목을 선택한다. `testid:settings-exit-btn`은 직전 이력(이력이 없으면 `/` 대화)으로 돌아간다. |
 | Web (사용량·예산) | `testid:settings-nav-usage` | 한국어 화면에서 `/settings/general` 열기 (`settings.tsx`) | 설정 검색에 ‘예산’을 입력하고 `testid:settings-nav-usage`를 선택한다. 주소가 `/settings/usage`로 바뀌고 사용량·예산 화면이 열린다. 계정에서 한도 정보를 제공하지 않으면 ‘한도 정보 미제공’을 표시하고 잔여 한도 막대를 그리지 않는다. |
 | Web (전역 자동 압축) | `testid:global-compaction-input`, `testid:global-compaction-apply`, `testid:global-compaction-clear` | 설정 일반 섹션(`compaction-settings.tsx`) | `testid:global-compaction-input`에 1–100% 정수를 입력하고 `testid:global-compaction-apply`로 전역 자동 압축 임계값을 저장한다(유효 범위 밖 입력 시 비활성). `testid:global-compaction-clear`를 클릭하면 전역 임계값을 `null`로 비워 프로바이더 기본 압축 정책에 위임한다(이미 미설정 상태에서는 비활성). |
 | Web (쉬는 대화 미리 압축) | `testid:idle-compaction-switch`, `testid:idle-compaction-min-input`, `testid:idle-compaction-min-apply` | 설정 일반 섹션(`compaction-settings.tsx`). 서버가 `idleCompactEnabled`를 줄 때만 보인다. | `testid:idle-compaction-switch`를 켜고 끄면 바로 저장한다. 켜면 `testid:idle-compaction-min-input`에 40–90% 정수를 입력하고 `testid:idle-compaction-min-apply`로 압축할 대화의 최소 사용량을 저장한다(범위 밖이면 비활성). |
@@ -295,9 +295,9 @@
 
 ---
 
-## 9. 홈 → 프로젝트 PM 직접 요청 (Home → Project PM Direct Request)
+## 9. 구버전 홈 요청 기록 · 신규 화면과 검수에서 제외
 
-사용자가 홈 화면에서 프로젝트를 선택하거나 `/pm`·`/project` 지시어를 입력해 해당 프로젝트 PM에게 직접 요청을 전달하고, 대상 이름이 모호하면 후보 선택 카드에서 확정하는 여정입니다.
+이 절은 이전 버전의 경로를 찾는 용도로만 둡니다. 홈과 홈 전용 전달 기능은 이번 시안과 구현, 인수 시험에서 제외합니다.
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
@@ -309,7 +309,7 @@
 
 ---
 
-### 9.1 홈에서 프로젝트 찾기와 전달 근거 확인
+### 9.1 구버전 홈 전달 기록 · 제외
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
@@ -337,7 +337,7 @@
 워크플로의 AI·검토·위임 단계(`bots.workflow_handoff_steps`, ADR-0035 §5.1 (L186))와 아래 `#2362`(PR `#2532`) 3종·`#2363`(PR `#2539`) 2종, 모두 5종은 서버 표지가 `available`로 전환된 조건부/사용 가능 표시이므로 아래 숨김 표에 넣지 않습니다. 현재 서버 표지 행(`server-rs/crates/af-desk-server/src/capability/bots.rs`, `server-rs/crates/af-desk-server/src/capability/channels.rs`, `server-rs/crates/af-desk-server/src/capability/sessions.rs`, `server-rs/crates/af-desk-server/src/capability/misc.rs`)의 상태는 모두 `available`입니다.
 
 - `testid:workflow-add-step-kind`의 `delegate_af` 선택지는 `isCapabilityAvailable`이 `bots.workflow_handoff_steps`를 사용 가능으로 판정할 때만 보입니다. 판정이 거짓이면 숨깁니다.
-- `ai`·`review` 선택지는 웹 화면에서 표지 상태와 무관하게 아직 숨깁니다(`UNSUPPORTED_STEP_KINDS`, `workflow-builder.tsx`).
+- 웹은 `ai`와 `review`를 표시하고 `delegate_af`만 서버 표지로 거릅니다(`app/apps/web/src/components/bots/workflow-builder.tsx:781`). Mac의 현행 제한은 아래와 같습니다.
 - 서버는 `server-rs/crates/af-desk-server/src/features/af_cli/delegation.rs`의 `workflow_step_executable`에서 `delegate_af`를 표지가 `available`일 때만 실행 가능으로, `ai`·`review`를 실행 가능(`true`)으로 판정합니다(`#2362`, PR `#2532`).
 - 승인은 완료가 아닙니다. 검증이 없는 `delegate_af` 성공 단계는 "승인 기록 · 코딩 검증 미확인"으로 표시합니다.
 - 워크플로 트리거·스킬 지정(`bots.workflow_triggers_skills`, ADR-0035 §5.1 (L187)): `testid:workflow-trigger-section`, `testid:workflow-skills-section` 및 카드 트리거 표시는 표지가 `available`일 때 노출됩니다(`workflow-builder.tsx`).
@@ -467,7 +467,7 @@
 | 작업판 카드 여기에 연결 | `testid:af-action-claim` | 출처가 카드 출처. 변경 잠금이나 처리 중이면 비활성 | "여기에 연결"을 누른다. "작업을 이 호스트에 연결했습니다." 토스트가 뜬다. |
 | 작업판 카드 워크트리 정리 | `testid:af-action-gc` | 실행 번호와 워크트리 경로 있음. 변경 잠금이나 처리 중이면 비활성 | "워크트리 정리"를 누른다. "워크트리 정리를 요청했습니다." 토스트가 뜬다. |
 | 프로젝트 더 보기·잠금 저장소 제어 | `testid:project-more-btn`, `testid:project-more-pin`, `testid:project-more-hold-pause`, `testid:project-more-hold-clear`, `testid:project-more-hold-cancel`, `testid:af-cancel-hold-confirm` | 프로젝트 머리줄 `더 보기` 버튼으로 시트(`project-more-sheet`)를 연다. 연결 끊김·읽기 전용이면 고정과 잠금 버튼이 비활성이다. 전체 잠김만 있으면 잠금 버튼 대신 안내 배지를 보인다. | "위에 고정/고정 해제"는 상단 고정 상태를 바꾼다. "자동 작업 잠금"과 "잠김 해제"는 확인 창 없이 저장소 잠금을 요청한다. "작업 끝내기 · 잠금"은 "저장소 작업 끝내기 · 잠금 확인" 창을 열고 "작업 끝내기 · 잠금 실행"에서 끝내기 방식 잠금을 요청한다. |
-| 프로젝트 홈 바로가기·격리 상세 | `testid:project-open-pm-chat`, `testid:project-new-chat-link`, `testid:project-scope-more-link` | `project-open-pm-chat`, `project-new-chat-link`는 프로젝트 작업 탭에서 보인다. `project-scope-more-link`는 일반 프로젝트의 작업·대화·설정 탭 머리줄에서 격리·복구 상태를 확인했거나 문제·확인 불가일 때(`scopeStatus !== "unchecked"`) 표시된다. | "담당 PM" 줄은 프로젝트 대화 탭으로 이동한다. "새 대화"는 새 작업 시작 화면으로 이동한다. "자세히"는 격리·복구 상세가 포함된 `더 보기` 시트를 연다. |
+| 프로젝트 대화 바로가기·격리 상세 | `testid:project-open-pm-chat`, `testid:project-new-chat-link`, `testid:project-scope-more-link` | `project-open-pm-chat`, `project-new-chat-link`는 프로젝트 작업 탭에서 보인다. `project-scope-more-link`는 일반 프로젝트의 작업·대화·설정 탭 머리줄에서 격리·복구 상태를 확인했거나 문제·확인 불가일 때(`scopeStatus !== "unchecked"`) 표시된다. | "담당 PM" 줄은 프로젝트 대화 탭으로 이동한다. "새 대화"는 새 작업 시작 화면으로 이동한다. "자세히"는 격리·복구 상세가 포함된 `더 보기` 시트를 연다. |
 | 프로젝트 머리 저장소 잠금 | `testid:af-hold-button-pause`, `testid:af-hold-button-clear` | 프로젝트 `더 보기` 섹션(`project-more-hold`)에서 표시한다. 전체 잠김만 있으면 버튼 없이 "전체 자동 작업 잠김" 배지. 저장소 잠김이 없으면 "자동 작업 잠금", 있으면 "잠김 해제" 표시. 처리 중이나 변경 잠금이면 비활성 | 버튼을 누른다. 확인 창 없이 이 저장소에만 잠금 요청이 나가고 결과 토스트가 뜬다. |
 | 프로젝트 머리 저장소 끝내기 잠금 | `testid:af-hold-button-cancel-trigger`, `testid:af-cancel-hold-confirm` | 프로젝트 `더 보기` 섹션(`project-more-hold`)에서 저장소 잠김이 없거나 멈춤 방식일 때 표시. 처리 중이나 변경 잠금이면 비활성 | "작업 끝내기 · 잠금"을 누르면 "저장소 작업 끝내기 · 잠금 확인" 창만 열린다. "작업 끝내기 · 잠금 실행"을 누르면 창이 닫히고 이 저장소에 끝내기 방식 잠금 요청이 나간다. |
 | 상태 표시줄 전체 멈춤 메뉴 | `testid:af-global-hold-pause`, `testid:af-global-hold-button-clear` | 멈춤 버튼으로 메뉴 열기. 실행과 전체 잠김이 모두 없으면 "Nothing running to stop"만 표시. 잠김이 없으면 AgentFlow 상태가 있을 때 "Pause new work only", 잠김이 있으면 "Resume all work" 표시. 처리 중일 때만 비활성, "Resume all work"는 AgentFlow 상태가 없어도 비활성 | 항목을 누른다. 메뉴가 닫히고 확인 창 없이 전체 잠금 요청이 나가며 결과 토스트가 뜬다. |
@@ -524,7 +524,7 @@
 | 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
 | --- | --- | --- | --- |
 | 연결 추가 | `testid:channels-open-wizard-btn` | 채널 화면. 넓은 화면의 외부 수신 탭에서는 탭 줄 오른쪽 | "연결 추가"를 누른다. Slack이 선택된 "외부 채널 연결 (1/3)" 마법사가 열린다. |
-| 채널 새로고침 | `testid:channels-refresh-btn` | 채널 화면 | "새로고침"을 누른다. 불러오는 동안 버튼이 비활성화되고 아이콘이 돈다. 실패하면 위쪽에 오류 띠가 보인다. |
+| 연결 새로고침 | `testid:connections-refresh-btn` | 설정의 연결 화면 | 새로고침을 눌러 연결 목록을 다시 확인한다. |
 | 텔레그램 메시지 받기 | `testid:telegram-receive-switch-*` | 채널 화면의 연결 관리 탭. 서버가 `autoReceive`를 보내는 폴링 방식 Telegram 연결 | "메시지 받기"를 끄면 "보내기만"과 "꺼져 있어요. 봇이 보내는 글만 올라가요."가 보인다. 켠 연결은 서버가 지금 받는다고 알리면 "받는 중", 아니라고 알리거나 연결이 오류·차단 상태면 "지금은 받지 않아요"가 보인다. 차단(`gate.blocked`) 중에는 스위치를 끌 수 없다. 서버가 알리지 않는 연결에는 상태 표시가 없다. 서버에 최근 오류가 있으면 "최근 오류"와 까닭이 보인다. 연결된 봇이 없으면 안내 문구가 보인다. 서버가 거절하면 까닭이 보이고 스위치는 그대로다. 연결이 둘 이상이면 연결 이름마다 한 줄이다. |
 | 마법사 1단계 비밀 칸 | `testid:wizard-slack-app-token`, `testid:wizard-slack-bot-token`, `testid:wizard-bot-token`, `testid:wizard-imap-password` | 마법사 1단계, 가짜 값 | 종류를 바꿔 본다. Slack은 토큰 두 칸, Telegram과 Discord는 Bot Token 칸, IMAP / SMTP는 앱 비밀번호 칸만 보이고 글자가 가려진다. |
 | 마법사 이름·계정 칸 | `testid:wizard-label-input`, `testid:wizard-account-label` | 마법사 종류 선택 | 1단계에는 표시 이름 칸이 늘 보이고, IMAP / SMTP는 이메일 주소 칸도 보인다. 브라우저 인증 종류는 두 칸이 고급 패널에 "(선택)" 항목으로 나온다. |
@@ -697,7 +697,7 @@
 | 봇 실시간 화면 | `testid:live-computer-toggle-btn` | 봇 화면 상태가 대기가 아니거나 실시간 프레임이 있을 때만 배너에 나온다. | "실시간 화면"을 누른다. 패널이 펼쳐지고 문구가 "실시간 화면 닫기"로 바뀐다. |
 | 봇 페이지 미리보기 닫기 | `testid:close-page-viewer-btn` | 미리보기 머리글의 "미리보기 닫기"와 불러오는 중·오류 안내의 "닫기"다. 만료 안내에는 없고 "다시 열기"만 있다. | 닫기 버튼을 누른다. 미리보기나 안내가 사라진다. |
 | 공유 산출물 | `testid:shared-artifact` | 에이전트가 대화로 공유한 알림이다. PNG, JPEG, GIF, WebP는 그림으로, 그 밖은 내려받기 카드로 나온다. | 그림 안의 썸네일을 누르거나 Enter, Space를 누른다. 이미지 뷰어가 열린다. 파일 카드를 누르면 그 파일 내려받기가 시작된다. |
-| 이미지 뷰어 | `testid:image-viewer`, `testid:attachment-retry-button` | 썸네일로 연 전체 화면 대화상자다. 한 장짜리 공유 산출물에는 넘기기 버튼이 없다. | 열리면 닫기 버튼에 포커스가 있다. 빈 배경, Escape, 닫기로 닫으면 썸네일로 포커스가 돌아온다. 여러 장이면 좌우 화살표 키와 버튼으로 넘긴다. |
+| 이미지 뷰어 | `testid:media-lightbox`, `testid:attachment-retry-button` | 썸네일로 연 전체 화면 대화상자다. 한 장짜리 공유 산출물에는 넘기기 버튼이 없다. | 열리면 닫기 버튼에 포커스가 있다. 빈 배경, Escape, 닫기로 닫으면 썸네일로 포커스가 돌아온다. 여러 장이면 좌우 화살표 키와 버튼으로 넘긴다. |
 | 세션 브라우저 캔버스 | `testid:browser-canvas` | 세션 브라우저를 열면 패널에 나온다. 로컬 테스트 페이지만 쓴다. | 첫 화면 전에는 "Waiting for the first frame…"이 보이고 입력을 보내지 않는다. 화면이 온 뒤 누르고 키 입력, 휠, 붙여넣기를 한다. 입력을 페이지로 보내고 오른쪽 클릭 메뉴는 뜨지 않는다. |
 | 설정 스킬 자동 넣기 | `testid:settings-skills-auto-load` | 설정 일반의 "스킬" 칸. 저장 중이면 비활성. 저장한 값이 없으면 켜짐 | "맞는 스킬 자동으로 넣기" 스위치를 누른다. 스위치 상태가 바뀌고 설정 변경을 요청한다. |
 | 위쪽 제목 프로젝트 바꾸기 | `testid:project-title-menu` | 프로젝트를 보는 화면의 위쪽 줄. 보관한 프로젝트는 지금 프로젝트일 때만 목록에 나온다 | 제목을 눌러 "프로젝트 바꾸기" 목록을 연다. 다른 프로젝트를 고르면 그 프로젝트로 이동한다. 새 대화 화면에서는 고른 프로젝트의 새 대화 화면으로 이동한다. 지금 프로젝트에는 체크 표시가 있다. |
@@ -799,7 +799,7 @@
 | 호스트 압박 알림 숨기기 (`host-resources.tsx`) | `testid:host-alert-more`, `testid:host-alert-mute-clear`, `testid:host-alert-mute-hour` | 호스트 자원 압박 알림이 표시 중이고 `HostAlertMuteActions`가 노출된다. | `testid:host-alert-more`로 숨김 선택지를 펼친 뒤 `testid:host-alert-mute-clear`(해제될 때까지) 또는 `testid:host-alert-mute-hour`(1시간)를 눌러 현재 기기에서 알림을 숨긴다. |
 | iOS 입력창 상단 호스트 상태 카드 (`HostResourcesViews.swift`, `#3733`) | 정적 리터럴 없음(동적 식별자 설명 참고) | 오프라인이 아니고 압박 알림 항목(`deckEntries()`)이 있거나 현재 프로젝트에 보여 줄 서버 항목이 있다. | 압박 알림이 있으면 host-resource-pressure-card, 없으면 host-server-deck-card(삼항식 `accessibilityIdentifier`)를 표시하며 누르면 `ios-id:host-resources-sheet`를 연다. |
 | iOS 호스트 상태 시트·서버 섹션 (`HostResourcesViews.swift`, `#3733`) | `ios-id:session-header-host`, `ios-id:host-resources-sheet`, `ios-id:host-identity-row`, `ios-id:host-resource-detail-note`, `ios-id:host-servers-section`, `ios-id:host-servers-empty`, `ios-id:host-servers-toggle`, `ios-id:host-servers-more` | `ios-id:host-resources-sheet`가 열려 있다. `ios-id:host-resource-detail-note`는 압박 알림이 있을 때, `ios-id:host-servers-empty`는 표시 서버가 0개일 때, `ios-id:host-servers-more`는 초기 개수를 넘을 때만 보인다. | 대화 화면 제목(`ios-id:session-header-host`)을 눌러 시트를 연다. 맨 위 `ios-id:host-identity-row`에 `로컬 · 이름` 또는 `원격 · 이름`이 보인다. `ios-id:host-servers-toggle`로 서버 목록을 펼치거나 접고 `ios-id:host-servers-more`로 나머지 포트별 서버 줄(동적 식별자 host-server-row-포트번호) 항목을 펼친다. |
-| iOS 대화 정보 시트 (`SessionHeaderViews.swift`) | `ios-id:session-info-button`, `ios-id:session-autonomy`, `ios-id:session-work-items-toggle` | iOS 프로젝트 대화 화면. 할 일은 저장소가 연결됐거나 연결이 만료됐을 때 보인다. | 대화 화면 오른쪽 위 `ios-id:session-info-button`을 누른다. 상태·모델과 실행 권한(`ios-id:session-autonomy`, 보기만 됨), 할 일(`ios-id:session-work-items-toggle`)이 시트에 보이고 대화 본문에는 없다. |
+| iOS 대화 정보 시트 (`ProjectSessionView.swift`) | `ios-id:session-info-pin-toggle`, `ios-id:session-autonomy`, `ios-id:session-work-items-toggle` | iOS 프로젝트 대화 화면. 할 일은 저장소가 연결됐거나 연결이 만료됐을 때 보인다. | 대화 화면 오른쪽 위 공용 버튼으로 전달한 `session-info-button`을 누른다. 상태·모델과 실행 권한(`ios-id:session-autonomy`, 보기만 됨), 할 일(`ios-id:session-work-items-toggle`)이 시트에 보이고 대화 본문에는 없다. |
 | Android 호스트 상태 시트 (`HostResourcesSheet.kt`) | `android-tag:host-resources-sheet`, `android-tag:host-execution-host`, `android-tag:host-servers-section` | 페어링된 Android 세션이 온라인이다. | 대화 탭 오른쪽 위 기기 버튼(`android-tag:home-status-pill`)이나 프로젝트 대화 머리줄의 "호스트 상태" 버튼을 누르면 시트가 열린다. 맨 위 `android-tag:host-execution-host`에 `로컬 · 이름` 또는 `원격 · 이름`이 보인다. 입력창에는 호스트 줄이 없다. |
 | Android 모델 선택 시트 (`ChatModelPickerSheet.kt`) | `android-tag:composer-model-picker`, `android-tag:model-picker-sheet`, `android-tag:model-picker-search`, `android-tag:model-picker-rail`, `android-tag:model-picker-tab-favorites`, `android-tag:model-picker-list`, `android-tag:model-picker-options`, `android-tag:model-picker-effort`, `android-tag:model-picker-permission`, `android-tag:model-picker-refresh-all` | 모델을 바꿀 수 있는 대화다. | `android-tag:composer-model-picker`를 누르면 시트가 열린다. 왼쪽 줄에서 별표나 제공자를 고르고 `android-tag:model-picker-search`로 찾는다. 별표는 서버의 `models.favorites`에 저장돼 웹과 같다. 아래 옵션에서 `android-tag:model-picker-effort`로 생각하는 정도를 바꾼다. `android-tag:model-picker-permission`은 실행 권한을 보여 주기만 한다. |
 
@@ -807,7 +807,7 @@
 
 | 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
 | --- | --- | --- | --- |
-| 사이드바 상태 필터 캡슐 (`status-filter.tsx`, `sidebar.tsx`) | `testid:sidebar-status-filter`, `testid:sidebar-filter-all`, `testid:sidebar-filter-running`, `testid:sidebar-filter-waiting`, `testid:sidebar-filter-unread`, `testid:sidebar-filter-reset` | 사이드바(PC 2×2, 모바일 서랍 1×4)가 열려 있다. | 각 캡슐을 누르면 진행 중·답 기다림·안 읽음 기준으로 목록만 거르고 모바일 서랍은 닫히지 않는다. 빈 결과에서는 `sidebar-filter-empty`와 `sidebar-filter-reset`("전체 보기")으로 전체 목록을 복구한다. |
+| 사이드바 상태 필터 (`status-filter.tsx`, `sidebar.tsx`) | `testid:sidebar-status-filter`, `testid:sidebar-filter-toggle`, `testid:sidebar-filter-reset` | 사이드바(PC 2×2, 모바일 서랍 1×4)가 열려 있다. | 공용 버튼에 전달하는 `sidebar-filter-all`, `sidebar-filter-running`, `sidebar-filter-waiting`, `sidebar-filter-unread`를 누르면 진행 중·답 기다림·안 읽음 기준으로 목록만 거르고 모바일 서랍은 닫히지 않는다. 빈 결과에서는 `sidebar-filter-empty`와 `sidebar-filter-reset`("전체 보기")으로 전체 목록을 복구한다. |
 | 입력창 대기 말 3버튼 (`queued-messages.tsx`) | `testid:queued-waiting-toggle`, `testid:queued-send-now-btn`, `testid:queued-after-turn-btn`, `testid:queued-cancel-btn` | 세션에 대기 중인 말이 1건 이상 있다. `queued-waiting-toggle`은 2건 이상일 때만 보인다. | `queued-send-now-btn`은 도는 턴을 멈추고 즉시 보낸다(`POST /api/sessions/:id/queue/:messageId/send-now`). `queued-after-turn-btn`은 기본 활성 토글이다. `queued-cancel-btn`은 대기열에서 지우고(`DELETE`) 입력창 초안을 복원한다. `queued-waiting-toggle`은 이전 대기 말을 접고 펼친다. |
 | 턴 요약 줄과 파일 묶음 (`timeline-row.tsx`) | `testid:turn-summary-row`, `testid:turn-bundle-file` | 도구 호출이나 파일 변경이 있는 완료된 턴이 대화에 표시된다. | `turn-summary-row`를 누르면 단계별 걸린 시간을 펼치고 접는다. `turn-bundle-file`은 일반 파일이면 파일 패널을 열고, 서버 `isExecutable` 또는 확장자 가드에 걸리는 실행 파일이면 안전 안내 알럿을 띄운다. |
 | 공유 아티팩트 실행 가드 (`shared-artifact-card.tsx`) | `testid:shared-artifact` | `shared_artifact` 알림이 대화에 있고 `isExecutable` 또는 실행 확장자로 판별된다. | 바로 내려받거나 실행하지 않고 안전 안내 알럿을 열어 `내용 보기`로 열기를 안내한다. |
@@ -894,11 +894,12 @@
 | 미러링 대화창 머리줄·메뉴 (`live-surface-mirror.tsx`) | `testid:live-surface-dialog`, `testid:live-surface-close`, `testid:live-surface-switcher`, `testid:live-surface-key-home`, `testid:live-surface-key-back`, `testid:live-surface-more`, `testid:live-surface-capture`, `testid:live-surface-text-toggle` | 미러링 대화창이 열려 있다. | `live-surface-key-home`, `live-surface-key-back`, `live-surface-text-toggle`은 서버 `actions` 플래그로 표시한다. `mobile:readonly`에서는 조작 단추를 숨긴다. |
 | 미러링 화면·텍스트 입력·제어권 (`live-surface-mirror.tsx`) | `testid:live-surface-canvas`, `testid:live-surface-sensitive-notice`, `testid:live-surface-disconnected-notice`, `testid:live-surface-reconnect`, `testid:live-surface-readonly-notice`, `testid:live-surface-device-locked-notice`, `testid:live-surface-error-notice`, `testid:live-surface-control-owner`, `testid:live-surface-last-frame-at`, `testid:live-surface-control-toggle`, `testid:live-surface-text-bar`, `testid:live-surface-text-input`, `testid:live-surface-text-send`, `testid:live-surface-text-status` | `api:/api/sessions` (`/api/sessions/:sid/live-surfaces`), `api:/api/live-surfaces` (`/api/live-surfaces/:id/ticket`), `/ws/live-surface` | 탭/드래그/스크롤은 `[0,1]` 정규화 좌표로 전송하고, IME 조합 중(`isComposing`) 텍스트는 차단한다. `sensitive_screen_redacted`·끊김·읽기 전용·잠금 상태에서는 잔여 프레임을 폐기하고 안내 문구를 보인다. |
 
-### 13.21 모바일 사용량 시트 (N 계정 · 속도 눈금)
+### 13.21 모바일 사용량 전체 화면 (N 계정 · 속도 눈금)
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 | --- | --- | --- | --- |
-| iOS (`NaraUsageSheetView`, `NaraUsageParts`) | `ios-id:nara-usage-sheet`, `ios-id:nara-usage-tabs`, `ios-id:nara-usage-tab-cost`, `ios-id:nara-usage-tab-tokens`, `ios-id:nara-usage-tab-limits`, `ios-id:nara-usage-filter-toggle`, `ios-id:nara-usage-filter-chips`, `ios-id:nara-usage-stale-banner`, `ios-id:nara-usage-refresh`, `ios-id:nara-usage-open-budget-settings`, `ios-id:nara-usage-close` | 페어링된 iOS 세션, 서랍 메뉴 `사용량` 또는 설정 `사용량` 선택 | 시트 중복 없이 단일 `NaraSheetCoordinator` 슬롯으로 바텀시트를 연다. 기본 탭은 `한도`이고, `windowMinutes`와 `resetsAt`이 모두 있을 때만 세로 눈금과 속도(`여유 있음`/`적정 속도`/`빠른 소진`)를 표시한다. 한 프로바이더에 계정이 2개 이상이면 첫 계정만 펼치고 추가 계정은 최저 `% 남음` 아코디언 줄로 접는다. 새로고침 실패·오래된 값은 `nara-usage-stale-banner`로 알린다. 하단 `nara-usage-open-budget-settings`(`한도와 경고 · 예산 관리`)를 누르면 시트를 닫은 뒤 예산·경고 설정 화면(`UsageView`)으로 이동한다. |
+| iOS (`NaraUsageSheetView`, `NaraUsageParts`) | `ios-id:nara-usage-sheet`, `ios-id:nara-usage-tabs`, `ios-id:nara-usage-tab-cost`, `ios-id:nara-usage-tab-tokens`, `ios-id:nara-usage-tab-limits`, `ios-id:nara-usage-filter-toggle`, `ios-id:nara-usage-filter-chips`, `ios-id:nara-usage-stale-banner`, `ios-id:nara-usage-refresh`, `ios-id:nara-usage-open-budget-settings`, `ios-id:nara-usage-back` | 페어링된 iOS 세션, 서랍 메뉴 `사용량` 또는 설정 `사용량` 선택 | `fullScreenCover`로 기본 탭을 덮는다. 뒤로 가면 원래 화면으로 돌아간다. 기본 탭은 `한도`이고, `windowMinutes`와 `resetsAt`이 모두 있을 때만 세로 눈금과 속도(`여유 있음`/`적정 속도`/`빠른 소진`)를 표시한다. 한 프로바이더에 계정이 2개 이상이면 첫 계정만 펼치고 추가 계정은 최저 `% 남음` 아코디언 줄로 접는다. 새로고침 실패·오래된 값은 `nara-usage-stale-banner`로 알린다. 하단 `nara-usage-open-budget-settings`(`한도와 경고 · 예산 관리`)를 누르면 사용량을 닫은 뒤 예산·경고 설정 화면(`UsageView`)으로 이동한다. |
+| Android | `android-tag:nara-usage-screen`, `android-tag:nara-usage-filters`, `android-tag:nara-usage-report-total`, `android-tag:nara-usage-refresh-row` | 연결 후 메뉴에서 사용량 선택 | 앱 셸이 `asFullScreen`을 켜서 기본 탭을 덮는다. 필터를 열어 토큰 합계와 갱신을 확인하고 뒤로 돌아간다. |
 
 ### 13.22 Mac GPUI 사용량 창 (`usage_overlay.rs`, `desk-ui-kit::nara::usage_overlay`)
 
@@ -914,3 +915,58 @@
 | --- | --- | --- | --- |
 | 공용 질문 도크 (`question_dock.rs`, `thread_pane.rs`) | `gpui-id:qdock-slot`, `gpui-id:qdock-composer-well-hit`, `gpui-id:qdock-closed-notice-slot` | AI 질문 도구(`/respond`) 또는 평면 A2UI Express(`version: "1.0"`) 질문 카드가 열린 상태 | 테두리·그림자 없는 `palette.lift` 면이 입력창보다 좌우 `20px` 좁게 붙고, 내부 입력 칸은 라이트 `palette.bg`·다크 `palette.sunk`다. 접어도 입력 칸과 `다음`/`보내기`·멈추기 버튼이 아래에 남는다. 숫자 단축키 `1`–`9`는 글자 입력 칸 밖에서만 동작한다. |
 | 3→2→1 반응형 접힘 (`responsive_fold.rs`, `overview_rail.rs`, `main.rs`) | `gpui-id:header-toggle-sidebar-btn`, `gpui-id:header-toggle-overview-btn`, `gpui-id:nara-narrow-sidebar-drawer` | `1180px` 이상 3단, `860..1179px` 2단, `860px` 미만(또는 높이 `480px` 미만) 1단 | 좁아지면 오른쪽 패널을 저장하고 자동 접음으로 전환하며, 좁은 화면의 왼쪽·오른쪽 드로어는 `<= 400px`·`deferred(... .occlude())`로 연다. 다시 `1180px` 이상(`높이 >= 480px`)으로 넓히면 저장된 오른쪽 패널을 자동 복원한다. |
+
+### 13.24 연결·작업·자료·대화 탐색 보완 (2026-12-29)
+
+이 표는 현재 소스에 있는 조작을 기록한다. 새 화면과 실제 앱의 차이는 [시안 점검표](../design/nara/SETTINGS-REVIEW.md)에서 확인한다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+| --- | --- | --- | --- |
+| 하위 작업 | `testid:agents-sheet-back`, `testid:agents-sheet-open-thread`, `testid:agents-sheet-stop`, `testid:subagent-wait-strip` | 작업 대기 중 | 대기 줄에서 하위 대화를 확인하고 열기, 중지, 돌아가기를 구분한다. |
+| 채널 표시 | `testid:channels-advanced-toggle`, `testid:channels-personal-toggle` | 채널 설정 | 개인 항목과 고급 항목을 각각 펼치거나 접는다. |
+| 채널 관리 | `testid:connections-channel-check-btn`, `testid:connections-channel-connect-btn`, `testid:connections-channel-disconnect-btn`, `testid:connections-channel-disconnect-confirm`, `testid:connections-channel-manage-btn`, `testid:connections-channel-reconnect-btn` | 연결 상세 | 연결 상태를 검사한다. 재연결과 해제를 구분하고 해제 전에 한 번 더 확인한다. |
+| MCP 연결 | `testid:connections-mcp-agent-config-toggle`, `testid:connections-mcp-custom-btn`, `testid:connections-mcp-disconnect-btn`, `testid:connections-mcp-disconnect-confirm`, `testid:connections-mcp-remote-btn`, `testid:connections-mcp-test-btn` | 도구 설정 | 원격이나 사용자 지정 방식으로 연결을 시험한다. 에이전트 설정을 펼치고 해제 확인을 검사한다. |
+| 도구 적용 범위 | `testid:connections-mcp-scope-all`, `testid:connections-mcp-scope-save-btn`, `testid:connections-mcp-scope-selected`, `testid:mcp-bot-scope-all`, `testid:mcp-bot-scope-selected` | 도구와 봇 등록 | 전체 또는 선택한 봇을 고르고 적용 범위를 저장한다. |
+| 연결 검색 | `testid:connections-refresh-btn`, `testid:connections-search-input` | 연결 목록 | 이름으로 찾고 목록을 갱신한다. |
+| 실행 정보 | `testid:exec-cancel-btn`, `testid:exec-view-source-btn` | 산출물 실행 | 출처를 보거나 실행을 취소한다. |
+| 외부 봇 연결 코드 | `testid:external-bot-cancel-pairing-btn`, `testid:external-bot-close-pairing-btn`, `testid:external-bot-copy-code-btn`, `testid:external-bot-mint-code-btn`, `testid:external-bot-open-pairing-btn` | 외부 봇 설정 | 창을 열어 코드를 발급하고 복사한다. 취소와 닫기를 확인한다. |
+| 외부 봇 등록 | `testid:external-bot-pair-code-input`, `testid:external-bot-pair-endpoint-input`, `testid:external-bot-pair-id-input`, `testid:external-bot-pair-name-input`, `testid:external-bot-pair-provider-select`, `testid:external-bot-pair-role-input`, `testid:external-bot-pair-submit-btn` | 연결 코드 발급 후 | 대상 주소와 식별자, 이름, 역할, 프로바이더, 코드를 입력하고 연결한다. |
+| 외부 봇 관리 | `testid:external-bot-disconnect-btn`, `testid:external-bot-disconnect-confirm`, `testid:external-bot-reconnect-btn`, `testid:external-bot-room-ids-input`, `testid:external-bot-target-id-input`, `testid:external-bots-retry-btn` | 등록한 봇 | 대상과 방을 확인한다. 재조회, 재연결, 해제 확인을 구분한다. |
+| 파일 보기 | `testid:file-viewer-download`, `testid:file-viewer-find-input`, `testid:file-viewer-mode-preview`, `testid:file-viewer-mode-source`, `testid:file-viewer-open-lightbox` | 자료 열기 | 미리보기와 원문을 전환한다. 찾기, 내려받기와 이미지 확대를 확인한다. |
+| 개요 흐름 | `testid:flow-detail-save`, `testid:overview-flow-details` | 개요에서 흐름 선택 | 세부 내용을 확인하고 변경한 내용을 저장한다. |
+| 자료 목록 | `testid:gallery-grid-tile`, `testid:gallery-list-row` | 산출물 있음 | 격자와 목록에서 같은 자료를 연다. |
+| 실행 컴퓨터 | `testid:host-switcher-current`, `testid:host-switcher-manage` | 컴퓨터 목록 | 현재 컴퓨터를 구분하고 관리 화면을 연다. |
+| 확인 필터 | `testid:inbox-mobile-filter-btn` | 좁은 창의 확인 목록 | 필터를 열고 표시할 항목을 고른다. |
+| 프로젝트 개선 | `testid:inspector-disclosure-project-improvement` | 프로젝트 설정 | 개선 항목의 세부 설정을 펼친다. |
+| 미디어 뷰어 | `testid:lightbox-close`, `testid:lightbox-download`, `testid:lightbox-next`, `testid:lightbox-prev`, `testid:lightbox-share`, `testid:lightbox-zoom-in`, `testid:lightbox-zoom-out`, `testid:lightbox-zoom-reset`, `testid:media-lightbox`, `testid:media-lightbox-stage` | 여러 이미지 | 이전과 다음, 확대, 축소, 원래 크기, 공유, 다운로드, 닫기를 확인한다. |
+| 실행 화면 전환 | `testid:live-surface-menu-back`, `testid:live-surface-power-off`, `testid:live-surface-recents`, `testid:live-surface-reload`, `testid:live-surface-rotate`, `testid:live-surface-switch-back`, `testid:live-surface-switch-trigger` | 기기 또는 브라우저 열림 | 대상을 바꾸고 돌아온다. 기기별로 회전, 최근 앱, 뒤로, 종료나 새로고침을 구분한다. |
+| 대화 검색 | `testid:mobile-search-back`, `testid:mobile-search-filter-btn`, `testid:search-filter-provider`, `testid:search-filter-status` | 검색 결과 | 프로바이더와 상태로 거른다. 좁은 창에서 필터를 열고 이전 화면으로 돌아간다. |
+| 작업 패널 | `testid:nara-dock-back` | 좁은 창 | 뒤로 가면 이전 화면으로 돌아간다. |
+| 코드 범위 | `testid:project-code-scope-input`, `testid:project-code-scope-save` | 프로젝트 설정 | 작업할 경로를 수정하고 저장한다. |
+| 프로젝트 추가 | `testid:projects-list-add-btn`, `testid:projects-list-empty-add`, `testid:sidebar-add-first-project` | 빈 상태 또는 목록 | 첫 프로젝트와 추가 프로젝트의 진입점을 확인한다. |
+| 사이드바 | `testid:sidebar-filter-toggle`, `testid:sidebar-notifications-btn`, `testid:sidebar-tools-btn` | 왼쪽 메뉴 | 필터를 여닫고 알림과 도구를 각각 연다. |
+| 대화 고정 | `testid:thread-pin-session` | 스레드 정보 | 대화를 고정하거나 고정을 해제한다. |
+| 대화 턴 바로가기 | `testid:turn-rail-back-btn`, `testid:turn-rail-bookmark-btn`, `testid:turn-rail-filter-bookmarked`, `testid:turn-rail-preview-card`, `testid:turn-rail-slider` | 긴 대화 | 슬라이더로 턴을 미리 보고 표시한 턴만 거른다. 원래 위치로 돌아온다. |
+| 좁은 창 턴 탐색 | `testid:turn-rail-mobile-backdrop`, `testid:turn-rail-mobile-close`, `testid:turn-rail-mobile-trigger` | 좁은 창의 긴 대화 | 탐색을 열고 닫기 또는 배경으로 복귀한다. |
+| Mac · 프로젝트 고정 및 흐름 | `gpui-id:project-detail-context-pin`, `gpui-id:overview-flow-detail-btn`, `gpui-id:overview-flow-more-btn` | 프로젝트 상세 또는 개요 | 대화 고정과 작업 흐름 상세를 확인한다. |
+| iOS · 개요 | `ios-id:overview-flow-detail-button`, `ios-id:overview-flow-view`, `ios-id:overview-artifact-preview-button` | 개요에 작업 흐름과 자료가 있음 | 흐름과 산출물 미리보기를 각각 연다. |
+| Android · 고정과 연결 | `android-tag:project-session-pin-toggle`, `android-tag:projects-pinned-section-header`, `android-tag:connections-detail-send-approval` | 프로젝트 대화 또는 연결 상세 | 대화 고정 목록과 연결별 전송 승인을 확인한다. |
+| Server API · 연결 | `api:/api/connections/capabilities` | 인증된 연결 요청 | 지원 정보와 화면에서 선택 가능한 기능을 대조한다. |
+
+### 13.25 스레드와 기기별 작업 대조 (2026-12-29)
+
+대화 목록과 스레드의 개별·전체 중지 동작은 검수에서 제외합니다. 봇과 일정은 해당 설정에서 관리합니다. 검사 도구와 배포용 참조 차이는 #4303·#4304에서 확인합니다. 이전 메일 카드의 `testid:imap-personal-link`는 정적 색인에만 남겼습니다. 현재 메일 연결은 §2 이후의 개인 메일 계정 연결 행에서 확인합니다. 나머지 식별자는 기존 진입점입니다. 화면 배치 변경과 제안은 승인 후 검증합니다. #4295–#4300은 검사 도구, 중계, 저장, QA 전송 계층의 작업입니다. [근거와 수락 조건](../design/nara/SETTINGS-REVIEW.md)을 따릅니다.
+
+| 표면 | 현재 진입점 또는 이슈 | 조건 | 확인할 내용 |
+|---|---|---|---|
+| Web · 스레드 | `testid:overview-flow-details`, `testid:flow-detail-save`, `testid:session-work-items-panel` | 작업이 있는 대화 | 실행 컴퓨터, 실행 서버, 진행, 결과, 할 일, 변경 파일, 이슈와 PR, 실행 화면을 연다. 흐름을 편집해 저장한다. |
+| Mac · 스레드 | `gpui-id:overview-flow-detail-btn`, `gpui-id:overview-running-servers`, `gpui-id:work-items-add-toggle` | 작업이 있는 대화 | 진행과 결과를 대화별로 확인한다. 할 일을 추가하고 변경 기록을 확인한다. 오른쪽 패널은 같은 버튼과 바깥 클릭으로 닫는다. |
+| iPhone · 스레드 | `ios-id:overview-flow-detail-button`, `ios-id:overview-artifacts-row`, `ios-id:overview-work-items-row`, `ios-id:overview-diff-row`, `ios-id:overview-github-row`, `ios-id:overview-live-surface-row`, `ios-id:session-work-items-history-button`, `ios-id:session-work-items-refresh-button` | 연결한 iPhone | 진행, 산출물, 할 일과 변경 기록, 파일, 검토, 실행 화면을 열고 원래 대화로 돌아간다. |
+| Android · 스레드 | `android-tag:overview-flow-detail`, `android-tag:overview-artifacts-row`, `android-tag:overview-work-items-row`, `android-tag:overview-diff-row`, `android-tag:overview-github-row`, `android-tag:overview-live-surface-row`, `android-tag:work_items_open_add_btn`, `android-tag:work_items_title_input`, `android-tag:work_items_history_btn` | 연결한 Android | 할 일 추가와 기록, 자료, 변경 파일, 검토, 실행 화면을 확인한다. 뒤로 가면 기존 대화와 초안을 유지한다. |
+| 대화 탐색 | #4275 · 시안 | 대화 선택 전후 | 상태 집계와 중지 동작을 목록에서 제거한다. 선택한 대화 상태만 스레드에 보인다. 빈 대화와 응답 대기를 구분한다. |
+| 연결 끊김 | #4276 · 시안 | 작성 중 서버 연결 유실 | 안내는 한 화면에 한 곳만 둔다. 초안을 보존하고 자동 전송하지 않는다. |
+| 배운 것 직접 추가 | #4290 · 제안 | 수집을 허용한 프로젝트 | 목록에서 추가하고 저장 결과를 확인한다. |
+| 기기별 배정 | #4291 · #4292 · 제안 | 원본 서버에 실행 기기 연결 | 승인 전 대상, 작업과 공유 범위를 확인한다. 업무별로 실행 가능한 기기만 고른다. |
+| 진행과 결과 회수 | #4291 · #4292 · 제안 | 승인한 작업 2건 | 기기별 진행을 확인한다. 한 기기의 응답이 늦어도 재실행하지 않는다. 부분 결과와 전체 완료를 구분한다. |
+| 기기 간 이어보기 | #4293 · #4294 · 제안 | 같은 원본 서버와 프로젝트 | 접근 가능한 기기와 권한이 필요한 기기를 나눈다. 다른 서버의 같은 이름 대화와 합치지 않는다. |
+| 외부 봇 등록과 대화 열기 | #4301 · #4302 · 제안 | 외부 봇 사용 허용 | 참여 코드를 확인하고 등록한다. 연결된 대화로 이동한다. 메시지 전송이나 도구 실행 권한은 별도다. |

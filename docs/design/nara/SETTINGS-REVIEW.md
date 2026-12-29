@@ -1,0 +1,315 @@
+# Nara 화면과 제품 코드 대조
+
+2026-12-29 · 제품 기준 `1aeb9e541a` · [설계 이슈 #4272](https://github.com/chonamdoo/agentflow-desk/issues/4272)
+
+[동작 시안](Nara-설정-비교.html)과 [기능별 점검표](Nara-피처맵.html)에서 검토할 수 있다. 제품 적용은 설계 승인 후에 진행한다. 홈 기능은 제외한다. [피처맵](../../qa/desk-feature-map.md)의 이전 식별자는 제품을 추적할 때만 쓴다.
+
+## 시안을 읽는 방법
+
+- 최신 화면 346종은 각각 다크와 라이트를 지원한다. 화면과 크기를 고를 수 있다. 계정, 로그인, 코드, 네트워크, 작업 결과는 예시다. 실제 계정 정보는 입력하지 않는다.
+- 피처맵 548행 중 509행에 관련 시안을 연결했다. 11행은 권한·기능에 따른 노출 제한, 10행은 서버 검증, 8행은 정책, 10행은 제외 대상이다. 같은 화면이 여러 행에 해당할 수 있다. 각 행에서 설명한 동작 전체가 구현됐다는 뜻은 아니다.
+- 기존 화면 589개와 예전 설계 기록 2,011행은 변경 이력을 확인할 때 쓴다. 이전 기록의 상태는 당시 기준이다. 이번 안과 다른 공통 메뉴 및 동작은 최신 안을 우선한다.
+- 설정의 기본안은 중앙 오버레이다. 전체 화면과 나란히 비교할 수 있다. 좁은 창은 목록과 상세로 나누고 복귀 위치를 유지한다.
+- iPhone과 Android는 대화, 확인, 프로젝트 탭을 사용한다. 제목 아래에 설명을 붙이지 않는다. 서랍에서 여는 상세는 전체 화면이다. 탭을 가리고 뒤로 가면 초안과 이전 위치를 복원한다. 안전 영역, 키보드, 44pt와 48dp의 터치 영역, 시스템 뒤로 가기는 플랫폼에 맞춘다. [Apple 디자인](https://developer.apple.com/kr/design/)과 [Android 접근성](https://developer.android.com/guide/topics/ui/accessibility/apps)을 참고한다.
+- 연결 전에는 기기 연결로 안내한다. 끊기면 현재 화면 한 곳에서만 상태와 재시도를 제공한다. 캐시와 초안은 허용된 범위에서 유지한다. 재접속으로 초안을 보내지 않는다.
+- 대화 목록은 상태 수와 별도 진행 목록을 두지 않는다. 선택한 대화의 상태와 결과는 스레드에서 본다. 데스크톱은 같은 버튼, 바깥 클릭, Esc로 닫는다. 상단 더보기와 스레드 닫기 버튼은 없다. 봇과 일정은 해당 설정에서 관리한다. 목록과 스레드에 전체·개별 중지 동작을 추가하지 않는다.
+
+## 코드 대조 결과
+
+| 영역 | 확인한 경로와 차이 | 다음 검증 |
+|---|---|---|
+| 스레드 | `app/apps/web/src/components/workbench/right-panel.tsx:368`, `experiments/desk-gpui/crates/desk-gpui/src/overview_rail.rs:1254`, `mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/AgentFlowAppShell.kt:980`, `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/OverviewPanelView.swift:473`에 개요가 있다. | 실행 컴퓨터, 실행 서버, 진행, 결과, 할 일, 변경 파일, 이슈·PR, 실행 화면을 대화별로 확인한다. 기존 기능을 재사용한다. |
+| 로그인 | 웹 `app/apps/web/src/components/settings/add-account-dialog.tsx:129`의 생성과 계정 로그인은 분리돼 있다. Mac `experiments/desk-gpui/crates/desk-gpui/src/remote_login_modal.rs:320`도 인증을 확인한다. | 별칭만으로 연결 상태가 되지 않는다. 대기, 실패, 취소, 만료, 중복과 계정별 로그아웃을 검증한다. |
+| 계정 | `server-rs/crates/af-desk-server/src/providers/codex.rs:315`, `server-rs/crates/af-desk-server/src/providers/claude.rs:1207`, `server-rs/crates/af-desk-server/src/agy_account.rs:27`, `server-rs/crates/af-desk-server/src/providers/grok.rs:96`의 지원 범위가 다르다. Codex와 달리 Claude는 계정별 한도 출처가 꺼져 있다. Antigravity 로그인과 계정 격리는 별개다. Grok의 실행 폴더 지정만으로 다중 로그인을 보장할 수 없다. | 앞으로 추가하는 프로바이더도 1개 이상 여러 계정을 지원한다. 프로바이더와 계정 ID로 인증, 실행 폴더, 한도, 토큰을 구분한다. 실측하지 못한 계정에는 미확인으로 표시한다. |
+| 사용량 | `experiments/desk-gpui/crates/desk-gpui/src/usage_overlay.rs:1025`, `app/apps/web/src/components/usage/daily-chart.tsx:62`, `mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components/NaraUsageSheet.kt:1195`, `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowFeatures/NaraUsageSheetView.swift:990`의 기존 표시 경로를 확인했다. | 한도·토큰·비용에서 프로바이더별과 계정별 조회를 제공한다. 미귀속 수치는 임의 분배하지 않는다. 공유 한도를 중복 합산하지 않는다. |
+| 같은 서버 이어보기 | `app/apps/web/src/lib/api/realtime-socket.ts:264`의 fromSeq와 `mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowAGUI/AgUiStreamClient.swift:197`의 Last-Event-ID로 이어 읽는 경로가 있다. | 같은 서버와 프로젝트, 같은 세션의 권한을 확인한다. 별도 서버로 이력을 복제하는 동작은 [미확인]이다. |
+| 클라우드와 여러 실행 기기 | `experiments/desk-gpui/crates/desk-gpui/src/host_onboarding_modal.rs:259`의 호스트 등록과 `server-rs/crates/af-desk-server/src/orchestration/pm_runtime.rs:2737`의 작업 시작을 대조했다. 중계·승인 계획·작업 임대 계약은 있다. 여러 기기에 배정해 결과를 모으는 운영 경로는 찾지 못했다. | 원래 대화가 있는 서버를 기준으로 작업별 기기를 선택한다. 승인한 코드와 검사 범위만 보낸다. 기기별 상태와 늦은 결과를 구분한다. 전체 완료는 원본의 `run.done`으로만 확정한다. |
+| 차단 조건 | `design/SPEC/CONTRACTS.md:2552`의 원격 기본 비활성, `server-rs/crates/af-desk-server/src/file_viewer.rs:2562`의 로컬 소유자 제한은 유지한다. | 기본 비활성과 접근 제한은 결함으로 집계하지 않았다. 승인된 정책 안에서만 연결한다. |
+
+## 검사 기록과 한계
+
+제품 소스 3,137개를 대상으로 진입점, 단일 참조, 미구현 표시, 호출 후보를 찾았다. 웹 976개, 공유 121개, Mac 271개, Android 404개, iOS 323개, 서버 475개, 그 밖의 Rust 567개다. 자동 생성, 시험, 예제 등은 이 집계에서 뺐다. 웹 진입점에서 정적·동적 import를 추적했다. 네트워크 호출 목록은 웹 453건, Mac 379건이다. Android 216개, iOS 196개는 소스의 URL 후보 수다. 정적 분석은 사용자 권한과 기기 상태가 필요한 실제 실행을 증명하지 못한다.
+
+| 검사 | 결과 |
+|---|---|
+| `node docs/design/nara/check.mjs` | 전체 통과. 은행 재연결과 개인 비서·메신저 진입을 복구했다. 기존 56개 시나리오를 화면 크기별로 재검증했다. |
+| 최신 시안 별도 렌더링 | 브라우저 4,203개 조합에서 빈 화면, 경계 이탈, 잘림과 겹침 감지 0건. 의도한 스크롤·말줄임은 제외했다. 5개 프로바이더 로그인 예시, 중복, 취소, 실패, 폴더 충돌과 일별 합계를 확인했다. |
+| 시안 상호작용 | Mac, 웹, iPhone, Android, 모바일 웹에서 할 일 추가, 작업 배정, 결과 회수, 응답 유실 뒤 확인, 접근 제한과 한 곳의 단절 안내를 확인했다. 실제 중계와 실기기 검증은 [미확인]이다. |
+| `af-feature-map-check --repo-root .` 및 `--self-test` | 웹 조작 980개 모두 참조. 웹 식별자 1,193개, Mac 154개, iOS 120개, Android 74개, API 41개. §10 실행 보고서 미첨부 경고가 있어 정책 8행의 실측은 [미확인]이다. |
+| `sh .agent-flow/checks/control-desk-sync.sh` | 별도 동기화 검사에 본문 21건, 배포용 요약 7건이 남았다. 21종 식별자는 Mac 소스에서 문자열을 찾았다. 요약에만 남은 예전 확인 버튼 1종은 두 검사 모두 실패했다. #4303·#4304로 분리했다. |
+| G1 호출 경로 | 시험 3개 통과, 1개 실패. GET /api/network 수집 차이를 #4295로 분리했다. |
+| G2 계약 · G4 기록 | 계약 41개 차이 0, 생성된 타입 7개 일치. G4 통과. 읽는 곳이 불분명한 DB 열 59개와 시험 전용으로 보이는 공개 함수 156개는 후보로만 남겼다. |
+| G3 설정 · G5 출시 감사 | 설정 키 31개 등록. 서버 시험 두 곳의 Grok 분기 누락으로 E0004가 발생했다. 오류 19건을 하나의 원인으로 묶었다. G3과 일반 모드 G5가 실패했다. #4296을 고친 뒤 모두 재실행한다. |
+
+서버 표지가 꺼진 병렬 검토 패널, Mac에서 의도적으로 제한한 AI·검토 단계, 다음 동작에서 사라지는 iOS 그룹 오류, 요약으로 제공하는 실행 진행 정보는 기능 손실이 확인되지 않아 별도 결함으로 등록하지 않았다. 이전 메일 카드와 현재 메일 연결 경로도 구분했다.
+
+## 승인 후 순서
+
+1. 변경할 화면과 상태를 이 문서, HTML 두 파일, 피처맵의 승인 커밋으로 고정한다. 승인 전에는 제품을 바꾸지 않는다.
+2. 아래 작업을 이슈별로 분리한다. 실제 빌드에서 같은 크기와 상태로 이미지를 찍는다. 시안, 제품, 차이, 근거 커밋을 행별로 기록한다. 숨김 정책과 서버 동작은 별도 시험으로 판정한다.
+3. 통과 뒤 이전 성능 개선의 열 가지 기준을 재측정한다. 180일 기록 보존, 계산 자원, 도구 속도, 런타임·네트워크, 기록 기반 재현, 불필요한 코드, 비용과 앱 성능, PR·이슈 정리, 시험 품질, CI 속도 순이다. 이전 측정값을 현재 결과로 간주하지 않는다.
+4. 회귀와 출시 검증을 통과한 빌드만 배포한다. Mac은 Developer ID 서명과 공증, 티켓 및 실행 검증 후 교체한다.
+
+## 후속 이슈와 수락 조건
+
+### [#4273](https://github.com/chonamdoo/agentflow-desk/issues/4273) Mac 설정을 중앙 오버레이로 통합하고 기기 연결 진입점 복구
+
+§6, §6.1, §13.23
+
+- 나·일하기·연결·기타와 검색을 유지한다. 목록과 상세는 창 폭에 따라 세 칸에서 한 칸까지 접는다.
+- 중복 홈·복귀를 제거하고 닫기와 Esc로 대화와 초점에 복귀한다. 휴대폰과 기기에서 QR을 열고 취소한다.
+
+### [#4274](https://github.com/chonamdoo/agentflow-desk/issues/4274) 웹 설정을 Mac과 일치시키고 좁은 창의 복귀 동작 보완
+
+§6.1, §13.10
+
+- 설정과 사용량에서 중복 헤더와 예산 바로가기를 없앤다. 큰 창에서는 오버레이, 작은 창에서는 목록과 상세 전환을 쓴다.
+- 주소·뒤로·검색·닫기와 초점 복귀를 검사한다.
+
+### [#4275](https://github.com/chonamdoo/agentflow-desk/issues/4275) 사이드바를 단순화하고 스레드에 기존 진행·결과·할 일·변경·이슈를 연결
+
+§1.3, §4, §13.6, §13.12
+
+- 확인을 독립 메뉴로 둔다. 사이드바에서 상태·건수 메뉴를 빼고 안 읽은 대화에만 점을 둔다. 봇과 프로젝트별 대화를 유지한다.
+- 진행 중·답 기다림·안 읽음은 검색에서 선택한다. 사이드바·대화 행에는 개별·전체 중지와 별도 작업 목록을 두지 않는다. 봇과 예약은 #4288에서 다룬다.
+- 선택한 대화의 상태를 우측 스레드 상단에 한 번만 표시한다. X 없이 버튼 재선택·바깥 클릭·Esc로 닫는다. 작업 패널과 구분한다.
+- 기존 개요의 진행 상세·결과·할 일(추가·기록·다시 열기)·변경 파일·이슈와 PR·실행 화면을 보존하고 모바일에서는 전체 화면으로 연결한다. 자료가 없거나 연결이 끊기면 값과 변경 권한을 구분한다.
+
+### [#4276](https://github.com/chonamdoo/agentflow-desk/issues/4276) Mac·웹·모바일의 연결 끊김과 자동 복구 안내를 화면당 한 곳으로 제한
+
+§1.3, §6.3, §13.21–22
+
+- 최상단 화면만 상태를 표시한다. 연결 전, 일시 단절, 재시도, 재인증, 갱신 실패를 구분한다.
+- Mac·웹의 설정·로그인·사용량과 모바일의 대화·확인·프로젝트·사용량에서 안내가 한 번만 보이는지 확인한다. 입력은 보존하고 복구 뒤 자동 전송하지 않는다.
+
+### [#4277](https://github.com/chonamdoo/agentflow-desk/issues/4277) 현재와 신규 프로바이더에 계정 1개 이상을 독립적으로 관리하는 공통 규칙 적용
+
+§6.3, §6.6, §13.18
+
+- 로그인 검증 뒤 고정 식별자로 등록하고 중복·취소·실패·만료를 처리한다. 별칭 변경은 인증과 사용량 귀속을 바꾸지 않는다.
+- 계정별 인증 저장소, 로그아웃, 실행, 사용량 근거를 분리한다. 기능 지원 여부는 설명자로 판단한다. 신규 어댑터도 같은 기준으로 검사한다.
+
+### [#4278](https://github.com/chonamdoo/agentflow-desk/issues/4278) Antigravity 계정 식별과 로그인 격리 및 계정별 사용량 검증
+
+§6.3, §13.18
+
+- 계정별 세션과 자격 증명 경로, 독립 로그아웃, 동시 사용 및 계정 식별 근거를 검증한다.
+- 실제 계정별 한도와 토큰이 없으면 미확인 또는 공유 한도로 표시한다. 검증 전에는 지원으로 표시하지 않는다.
+
+### [#4279](https://github.com/chonamdoo/agentflow-desk/issues/4279) Grok Build 다중 로그인과 계정별 사용량 귀속 검증
+
+§6.3, §13.18
+
+- 공식 로그인 방식과 계정별 저장 위치를 점검한다. 독립된 두 세션, 중복 등록 방지와 개별 해제를 확인한다.
+- 한도·일별 토큰 출처를 계정별로 검증하고 미지원 상태를 구분한다.
+
+### [#4280](https://github.com/chonamdoo/agentflow-desk/issues/4280) Codex·Claude 다중 계정 로그인과 선택·한도 복구를 끝까지 연결
+
+§6.6, §13.18
+
+- 공식 인증, 대기와 재확인, 취소, 재시도, 검증 후 이름 지정, 기본 계정 및 대화별 선택을 연결한다.
+- Claude 계정별 사용량 출처와 Codex 계정 선택을 검증한다. 한도 소진 시 검증된 대안만 표시하고 기존 대화와 초안을 유지한다.
+
+### [#4281](https://github.com/chonamdoo/agentflow-desk/issues/4281) 프로바이더별 실행 설정과 계정 폴더 충돌 검사 추가
+
+§6.3, §13.18
+
+- 실행 명령·설정 폴더·계정 폴더·인수·환경 변수를 분리한다. 경로 충돌과 예약 변수 덮어쓰기를 막는다.
+- 적용 대상 프로젝트와 실행 컴퓨터를 확인한다. 비밀 값은 시안·일반 설정·로그에 남기지 않는다.
+
+### [#4282](https://github.com/chonamdoo/agentflow-desk/issues/4282) 프로바이더 추가와 모델 목록·공통 설정을 실제 지원 정보에 맞게 연결
+
+§6.3, §13.9, §13.18
+
+- 카탈로그, 이름·색, 지원 인증 수단, 모델 검색·추가·숨김이 대화 선택기에 반영되는지 확인한다.
+- 사용량 출처, 짧은 글 생성기, 자동 업데이트, 상태 확인 간격 및 유휴 압축은 지원 확인 후 노출한다.
+
+### [#4283](https://github.com/chonamdoo/agentflow-desk/issues/4283) 계정·프로바이더별 일별 토큰 집계와 한도 출처 분리
+
+§1.3, §13.21–22
+
+- 컴퓨터와 계정 식별자를 보존한다. 입력·출력·캐시 중복 집계와 날짜 경계 오류를 막는다.
+- 실측 한도, 공유 한도, 정보 없음, 오래된 값과 0을 구분한다. 계정 수로 나누지 않는다.
+
+### [#4284](https://github.com/chonamdoo/agentflow-desk/issues/4284) Mac·웹 사용량 오버레이에 계정별·프로바이더별 조회 연결
+
+§1.3, §13.21–22
+
+- 좌측 하단 한 곳에서 열고 평소에는 명칭만 보인다. 임박·소진 때만 경고한다.
+- 한도·토큰·비용의 기준 전환과 날짜·컴퓨터 필터, 계정 상세, 새로고침 실패 및 복귀를 검사한다.
+
+### [#4285](https://github.com/chonamdoo/agentflow-desk/issues/4285) iPhone 기본 탭과 메뉴 전체 화면 및 사용량 상세 정리
+
+§1.3, §6, §13.21
+
+- 부제와 중복 연결 안내를 제거하고 첫 연결과 재연결을 구분한다. 기본 탭은 대화·확인·프로젝트만 둔다.
+- 사용량을 열면 탭이 가려지고 뒤로 가면 선택과 초안이 돌아온다. 일별·계정별 조회와 안전 영역, 글자 확대, 가로 모드를 확인한다.
+
+### [#4286](https://github.com/chonamdoo/agentflow-desk/issues/4286) Android 기본 탭과 메뉴 전체 화면 및 사용량 상세 정리
+
+§1.3, §6, §13.21
+
+- iPhone과 같은 탭 구성과 선택 모양을 사용한다. 시스템 뒤로, 제스처 영역, 회전과 폰트 배율을 검증한다.
+- 사용량 전체 화면, 한도와 토큰의 계정별 조회, 초기 연결과 단절 후 복구를 확인한다. 부제와 중복 안내를 제거한다.
+
+### [#4287](https://github.com/chonamdoo/agentflow-desk/issues/4287) 시안과 네 플랫폼 구현을 피처맵 기준으로 대조하고 회귀 증거 기록
+
+§1–13.25 · 홈 제외
+
+- 실제 구현 후 동일 크기로 캡처해 승인 이미지와 대조한다. 메뉴·오버레이·작은 창·키보드·밝은 테마·긴 텍스트를 포함한다.
+- 숨김 정책과 서버 동작의 별도 증거를 수집한다. 앱 반영 전후의 UI 차이와 미검증 항목을 남긴다. 승인 후에만 배포한다.
+- 기기별 작업 회수, 동일 서버 이어보기, 권한 철회와 중복 방지를 포함한다.
+
+### [#4288](https://github.com/chonamdoo/agentflow-desk/issues/4288) 봇 설정과 예약 상세에서만 대상별 일시정지·재개 제공
+
+§2.1, §6.1, §13.4
+
+- 목록은 상태만 표시하고 선택한 봇 상세에서 해당 봇의 새 요청만 관리한다. 작업과 기록에 미치는 영향을 분리한다.
+- 일정을 만든 곳에서 일정 하나를 쉬거나 다시 켠다. 이미 시작한 실행과 다른 봇·일정의 상태는 바뀌지 않는다. 권한·실패·복귀를 검증한다.
+- 사이드바·대화 행·진행 중 필터에는 중지 버튼이나 별도 중지 목록을 두지 않는다.
+
+### [#4289](https://github.com/chonamdoo/agentflow-desk/issues/4289) 개인정보·기기 권한·대화 검색 범위 및 진단 미리보기 정리
+
+§6, §13.9
+
+- 운영체제별 권한과 조회할 수 없는 상태를 구분한다. 실제 요청과 설정 열기는 지원한 기기에서만 제공한다.
+- 사용 통계, 진단 자료 미리보기, 기기별 대화 검색 범위를 분리한다. 사용자가 선택하기 전에는 보내지 않는다.
+
+### [#4290](https://github.com/chonamdoo/agentflow-desk/issues/4290) 프로젝트에서 배운 것 직접 추가를 Mac·웹에 연결
+
+§13.25
+
+docs/design/nara/screens.js:24 · server-rs/crates/af-desk-server/src/self_improvement/mod.rs:1123 · experiments/desk-gpui/crates/desk-protocol/src/client.rs:1179 에 추가 처리가 있다. Mac 제품 소스에서 추가 함수 호출을 찾지 못했다. app/apps/web/src/lib/api/self-improvement-api.ts:50 은 삭제를 처리한다.
+
+- 기존 시안 selfadd와 서버의 POST 처리를 유지한다. Mac은 desk-protocol의 추가 함수를 편집 화면에 연결하고 웹은 기존 목록·삭제 화면에 저장 경로를 연결한다.
+- 수집 비활성·읽기 전용·보관한 프로젝트에서는 저장을 막고 이유를 표시한다. 성공 후 목록을 다시 읽고 실패하면 입력을 유지한다. 자동 수집이나 제안 승인과 섞지 않는다.
+
+### [#4291](https://github.com/chonamdoo/agentflow-desk/issues/4291) 정본 서버에서 여러 실행 기기에 작업을 나누고 결과 회수
+
+§13.25 · ADR-0044 §2.5
+
+server-rs/crates/af-protocol/src/hybrid_worker.rs:402,523 및 server-rs/crates/af-qa-node/src/main.rs:642 에 계약과 실행기가 있다. af-desk-server 제품 소스에서 WorkerTaskLease와 OwnerApprovedPlan을 이용하는 배정 경로를 찾지 못했다. 기존 QA 단독 실행과 구분한다.
+
+- 프로젝트의 정본 호스트 한 곳에서 온라인·권한·도구·기기 역량을 확인한다. 승인된 범위 안에서 클라우드 웹 검사와 Mac 기기 검사를 별도 작업으로 배정한다.
+- 기존 승인 계획과 작업 임대 검증을 사용한다. 연결만으로 실행 권한을 부여하지 않는다. 같은 파일 충돌과 중복 배정을 막고 승인한 커밋·담당 장치·임대·증거를 연결한다.
+- 실행 전 임대가 만료되면 대기로 돌리고 실행 중 만료는 확인 필요로 둔다. 다른 기기 작업은 유지한다. 중복 결과와 늦은 응답을 거절하고 정본 run.done만 전체 완료로 사용한다.
+
+### [#4292](https://github.com/chonamdoo/agentflow-desk/issues/4292) 스레드에서 실행 기기 선택·병렬 배정·작업별 결과 확인
+
+§13.25 · ADR-0044 §2.5
+
+experiments/desk-gpui/crates/desk-gpui/src/backend.rs:3431, app/apps/web/src/components/workbench/right-panel.tsx:469, mobile/android/app/src/main/kotlin/com/agentflow/mobile/viewmodel/AppViewModels.kt:2614 에 현재 호스트 경로가 있다. 여러 작업 기기를 고르는 경로는 확인되지 않았다.
+
+- 스레드의 실행 컴퓨터에서 정본 서버와 작업 기기를 구분한다. 연결된 클라우드·Mac의 역할, 선택 가능 여부, 권한, 작업별 대상을 보여 준다.
+- 자동 추천과 수동 선택 후 승인할 작업·실행기·전송 범위를 보여 준다. 서버가 허용한 대상만 선택한다. 여러 기기의 진행·결과·확인 필요를 한 스레드에 표시한다.
+- 모바일은 기본 탭을 덮고 뒤로 가면 원래 대화로 복귀한다. 기기 하나가 잠들어도 다른 작업은 유지한다. 서버와 끊기면 배정·승인을 잠그고 안내는 한 번만 한다.
+
+### [#4293](https://github.com/chonamdoo/agentflow-desk/issues/4293) 같은 스레드를 다른 기기에서 이어보고 중복 전송과 서버 간 혼선 방지
+
+§13.25 · ADR-0044 §2.4
+
+mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowData/RepositoriesImpl.swift:2087 및 mobile/android/core/network/src/main/kotlin/com/agentflow/mobile/core/network/api/AgentFlowApiService.kt:396 에 세션별 메시지 경로가 있다. 별도 서버 간 자동 복제와 배정한 기기의 결과를 원본 스레드에서 이어 보는 동작은 확인되지 않았다.
+
+- 동일 정본의 권한 있는 다른 기기에서 기존 세션·메시지·할 일·분산 작업 결과를 이어본다. 호스트·프로젝트·세션을 함께 확인하고 이름 또는 세션 ID만으로 다른 서버 기록을 섞지 않는다.
+- 스레드를 열면 원본 서버와 마지막 반영 지점을 확인한다. 원본에 연결할 수 없을 때는 허용된 캐시만 읽는다. 초안을 자동 전송하지 않는다. 권한 철회 시 캐시 접근을 차단한다.
+- 재접속 때 빠진 이벤트를 반영한다. 중복 이벤트·응답 유실 뒤 재시도·호스트 전환·동일 ID 충돌을 두 기기와 별도 서버로 검증한다. 기존 서버 대화 조회와 실시간 갱신은 재사용한다.
+
+### [#4294](https://github.com/chonamdoo/agentflow-desk/issues/4294) 원격 연결 복구 어댑터를 실제 연결 수명 주기와 연동하고 사용 가능 조건 검증
+
+§13.25 · ADR-0044 §2.4
+
+app/apps/web/src/lib/remote/remote-continuity-adapter.ts:1832 는 웹 진입점 의존 경로 밖이다. Mac desk-protocol/src/remote_continuity.rs:1560, iOS RemoteContinuityAdapter.swift:2536, Android RemoteContinuityAdapter.kt:2061 의 선언과 공개 이외에 제품 진입 경로를 찾지 못했다. 설계 계약 §28의 의도된 노출 제한은 결함으로 처리하지 않는다.
+
+- 정본 계약의 비활성 기본값과 기존 연결 방식을 유지한다. 서버의 사용 가능 표지와 필수 검증이 갖춰지기 전에는 새 연결 항목을 노출하지 않는다.
+- 네 플랫폼의 연결 수명 주기에 기존 복구 어댑터를 통합한다. 연결 전환·권한 철회·백그라운드 복귀에서 읽기 재개와 변경 요청의 중복 방지를 분리해 검증한다.
+- 네트워크 변경과 중계 단절을 분리해 시험한다. 이전 연결의 늦은 응답으로 다른 서버의 대화나 초안이 덮이지 않게 한다. 자동 재전송과 임의의 권한 확대를 금지한다.
+
+### [#4295](https://github.com/chonamdoo/agentflow-desk/issues/4295) Mac의 실제 네트워크 요청을 G1 배선 검사에서 인식
+
+§13.25 · G1
+
+server-rs/crates/af-desk-server/tests/g1_wiring_gate.rs:1567 에서 missing gpui ("GET", "/api/network")로 3통과 1실패. experiments/desk-gpui/crates/desk-protocol/src/network.rs:739 와 experiments/desk-gpui/crates/desk-gpui/src/backend.rs:14759 에 요청과 호출자가 있다. UI 결함으로 판정하지 않는다.
+
+- 현재 요청 경로와 호출자를 유지한다. URL을 지역 변수에 담아 send_json으로 넘기는 경우의 수집 결과를 확인한다.
+- python3 tools/dev-check.py server -p af-desk-server --features test-support --test g1_wiring_gate 를 통과한다. 필수 경로 삭제·검사 완화 없이 실제 누락을 잡는지 대조한다.
+
+### [#4296](https://github.com/chonamdoo/agentflow-desk/issues/4296) Grok 추가 뒤 컴파일이 막힌 서버 통합 시험 두 곳 복구
+
+§13.25 · G3
+
+server-rs/crates/af-desk-server/tests/s8_bundle_3/mcp_filesystem_risk_tier_e2e.rs:327 및 server-rs/crates/af-desk-server/tests/skill_mcp_bridge_e2e.rs:1043 에서 error[E0004] SupportedProvider::Grok not covered. G3의 등록 키 수만으로 동작을 확정할 수 없다.
+
+- 테스트의 두 match에서 Grok의 실제 지원 경계를 반영한다. 유료 호출, 와일드카드 우회, 시험 제외 없이 통합 시험을 컴파일한다.
+- af-desk-tools settings-effect-gate --repo-root . --base origin/main --json 및 release-audit-gate로 실제 동작을 다시 확인한다.
+
+### [#4297](https://github.com/chonamdoo/agentflow-desk/issues/4297) 명시적으로 허용한 서버의 원격 중계 연결과 상태 공개 연결
+
+§13.25 · ADR-0044
+
+server-rs/crates/af-desk-server/src/server.rs:1308 에서 비활성 초기화. server-rs/crates/af-remote-relay/src/relay_server.rs:39 에 수신 경로가 있다. server-rs/crates/af-desk-server/src/routes_batch3/connections_capabilities.rs:73 에서 운영 중계 연결과 원격 실행 가능 표지를 확인하지 못했다. #4294와 연계한다.
+
+- 서버에서 허용된 중계로 나가는 연결과 배포 설정을 연결한다. 기본값은 꺼짐으로 두며 사용자 승인과 검증된 세션이 있어야 연결한다.
+- 기능 표지와 실행 가능 범위가 실제 연결 상태를 반영해야 한다. 중계 재시작·철회·지원하지 않는 호스트를 점검한다. 명시적으로 허용한 읽기 경로만 열고 요청 범위를 넓히지 않는다.
+
+### [#4298](https://github.com/chonamdoo/agentflow-desk/issues/4298) 기기 권한과 원격 작업 임대 상태를 재시작 후에도 검증
+
+§13.25 · ADR-0044
+
+server-rs/crates/af-protocol/src/hybrid_worker.rs:402 와 :523 에 승인 계획·임대 데이터가 있다. af-desk-db에서 해당 계약을 보존하는 운영 경로를 확인하지 못했다. #4291 및 #4293의 재시작 조건이다.
+
+- 정본 호스트에서 기기 권한·키 세대·복구 티켓의 소비 상태·승인 계획·임대 이력을 보존한다. 비밀키를 일반 DB에 넣지 않는다.
+- 서버 재시작·기기 철회·중복 응답·임대 만료를 검증한다. 작업 재실행이나 원래 대화에 중복 결과가 없어야 한다. 기존 저장 경계를 재사용한다.
+
+### [#4299](https://github.com/chonamdoo/agentflow-desk/issues/4299) 원격 QA 경로와 서버의 작업별 권한 검사 일치
+
+§13.25 · ADR-0044
+
+server-rs/crates/af-desk-server/src/encrypted_remote_ingress.rs:723 의 QA 경로 규칙과 server-rs/crates/af-desk-server/src/routes_batch2/automations_github_qa.rs:4256 의 작업별 경로가 다르다. 같은 파일 169행에서 호출자를 확인한다. 비활성 기본값은 유지한다.
+
+- QA 요청의 메서드와 경로를 서버의 실제 작업 생명주기와 대조한다. 필요 경로를 명시하고 검증된 실행 주체를 기존 권한 검사로 전달한다.
+- 허가된 작업만 획득·보고·자료 전송이 되는지 확인한다. 다른 작업·기기·범위는 거부한다. 포괄 허용이나 인증 생략을 금지한다.
+
+### [#4300](https://github.com/chonamdoo/agentflow-desk/issues/4300) QA 실행기에 실제 원격 전송과 복구 연결
+
+§13.25 · ADR-0044
+
+server-rs/crates/af-qa-node/src/transport.rs:250 의 EncryptedRemoteTransportStub은 명시적으로 거절한다. server-rs/crates/af-qa-node/src/main.rs:642 의 로컬 실행과 원격 배정은 별개다. #4291의 실제 QA 실행 경로에 필요하다.
+
+- 승인된 기기에서만 기존 작업 실행기의 전송 경로에 원격 어댑터를 연결한다. 기존 직접 연결을 보존한다.
+- 임대 획득·시작·상태 갱신·결과 보고·연결 복구를 두 실행 기기로 검증한다. 권한이 사라지면 새 요청을 거절한다. 원본 대화에 결과를 한 번만 반영한다.
+
+### [#4301](https://github.com/chonamdoo/agentflow-desk/issues/4301) 웹에서 연결한 외부 봇의 대화 열기 동작 연결
+
+§13.25
+
+app/apps/web/src/components/connections/external-bots-tab.tsx:948 은 onOpenRoom이 없으면 비활성화한다. app/apps/web/src/components/connections/connections-hub.tsx:2064 에 전달하는 함수가 app/apps/web/src/routes/settings.tsx:281 및 app/apps/web/src/routes/channels.tsx:19 에서 빠졌다.
+
+- 연결 설정의 외부 봇에서 접근 권한이 있는 대화로 이동한다. 연결된 대화가 여럿이면 대상을 고른다.
+- 대화 없음·접근 제한·서버 끊김 때는 열 수 없는 이유를 안내한다. 대화를 열어도 메시지를 보내지 않는다.
+
+### [#4302](https://github.com/chonamdoo/agentflow-desk/issues/4302) Mac에서 외부 봇의 참여 코드 입력과 등록 연결
+
+§13.25
+
+experiments/desk-gpui/crates/desk-protocol/src/connections.rs:310 의 pair_external_bot은 프로토콜 시험에 호출이 있다. experiments/desk-gpui/crates/desk-gpui/src/main.rs:28515 와 experiments/desk-gpui/crates/desk-gpui/src/connections_hub.rs:802 에서 발급·해제 외 등록 호출은 찾지 못했다.
+
+- 설정의 외부 봇 탭에서 이미 있는 참여 코드 발급과 코드로 등록하는 동작을 분리한다. 등록할 대상을 확인하고 기존 등록 함수를 호출한다.
+- 코드 만료와 중복 등록을 검증한다. 성공 후 목록을 갱신한다. 도구 권한은 자동으로 늘리지 않는다.
+
+### [#4303](https://github.com/chonamdoo/agentflow-desk/issues/4303) Mac 공용 부품의 식별자를 피처맵 두 검사에서 일관되게 수집
+
+§13.25 · 검사 도구
+
+기준 1aeb9e541a의 .agent-flow/checks/control-desk-sync.sh:199 에서 본문 21건 및 요약 중 6건을 인식하지 못했다. 원본에는 experiments/desk-gpui/crates/desk-gpui/src/overview_rail.rs:1276 및 experiments/desk-gpui/crates/desk-gpui/src/project_header_bar.rs:191 등 21종 문자열이 있고 Rust 검사에서는 통과한다. UI 기능 21건 누락으로 계산하지 않는다.
+
+- 실제 화면의 공용 부품 호출과 ID 전달을 따라 두 검사 결과를 대조한다. 단순 문자열만으로 등록하거나 기존 참조를 지우지 않는다.
+- sh .agent-flow/checks/control-desk-sync.sh 와 af-feature-map-check --repo-root . 를 실행한다. 실제 식별자 변경은 두 도구에서 검출되는지 확인한다.
+
+### [#4304](https://github.com/chonamdoo/agentflow-desk/issues/4304) 배포용 피처맵의 오래된 Mac 확인 버튼 참조 교체
+
+§13.25 · 배포 번들
+
+skills/desk/control-desk/1.0.5/references/desk-feature-map.md:16 에 header-confirm-bell-btn이 남았다. Rust와 동기화 검사가 모두 실패한다. experiments/desk-gpui/crates/desk-gpui/src/task_pane.rs:342 의 sidebar-nav-confirm과 현재 피처맵이 연결된다.
+
+- 현재 Mac의 확인 진입점에 맞게 다음 control-desk 번들 요약과 잠금 정보를 배포 절차에 따라 갱신한다. 과거 버전의 다이제스트는 보존한다.
+- 새 버전의 요약에 af-feature-map-check --repo-root . --feature-map <새 참조 경로>를 실행한다. 현재 앱에서 확인 목록으로 이동하는지 검증한다.
