@@ -11,6 +11,9 @@ data class RoomReplyPair(
     val executed: Boolean,
     val handedOff: Boolean,
     val replyMessageId: String?,
+    val outcome: String? = null,
+    val retryAfter: String? = null,
+    val resolvedAt: Long? = null,
 ) {
     fun label(name: String): String = buildList {
         add(name)
@@ -26,6 +29,10 @@ data class RoomReplyProgress(
     val chainId: String,
     val complete: Boolean,
     val pairs: List<RoomReplyPair>,
+    val settled: Boolean? = null,
+    val result: String? = null,
+    val answeredCount: Int? = null,
+    val skippedCount: Int? = null,
 ) {
     val label: String
         get() = (if (complete) "답장 완료 " else "답장 ") +

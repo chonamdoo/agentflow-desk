@@ -189,6 +189,11 @@ pub enum RoomTurnNext {
         brief: String,
         record_handoff: bool,
     },
+    Skipped {
+        outcome: String,
+        retry_after: Option<String>,
+        next_bot_id: Option<String>,
+    },
     Completed,
     AwaitingOwner {
         reason: String,
@@ -3048,8 +3053,14 @@ impl DeskDb {
                 };
 
                 let (msg, halted_reason, next_bot_id) = (|| -> Result<(Value, Option<String>, Option<String>), DbError> {
-                    if matches!(input.next, RoomTurnNext::NextBot { .. })
-                        && token_budget > 0
+                    if matches!(
+                        input.next,
+                        RoomTurnNext::NextBot { .. }
+                            | RoomTurnNext::Skipped {
+                                next_bot_id: Some(_),
+                                ..
+                            }
+                    ) && token_budget > 0
                         && tokens_used_after >= token_budget
                 {
                     let next_turn_seq = room.turn_seq + 1;
@@ -3224,7 +3235,73 @@ impl DeskDb {
                             Ok((msg, None, Some(to_bot.clone())))
                         }
                     }
-                    RoomTurnNext::Completed => {
+                    RoomTurnNext::Skipped {
+                        next_bot_id: Some(to_bot),
+                        ..
+                    } => {
+                        let next_standup_idx = room.standup_next_index + 1;
+                        let hop_num = u32::try_from(next_standup_idx).ok();
+                        let next_turn_seq = room.turn_seq + 1;
+                        let msg_meta = RoomMessageMeta {
+                            hop: hop_num,
+                            turn_seq: Some(next_turn_seq),
+                            handoff_to: None,
+                            handoff_summary: input.handoff_summary.clone(),
+                            in_room_handoff: false,
+                            provider: input.provider.clone(),
+                            model: input.model.clone(),
+                            status: Some(input.status.clone()),
+                            tool_events: input.tool_events.clone(),
+                            duration_ms: input.duration_ms,
+                            ..RoomMessageMeta::default()
+                        };
+                        let msg = insert_room_message_tx(
+                            tx,
+                            &input.room_id,
+                            Some(&chain_id),
+                            "bot",
+                            &input.bot_id,
+                            &input.content,
+                            now,
+                            &msg_meta,
+                        )?;
+                        let changed = tx.execute(
+                            "UPDATE p4_rooms
+                             SET state = 'TURN_ACTIVE',
+                                 turn_owner = ?1,
+                                 standup_next_index = ?2,
+                                 turn_seq = turn_seq + 1,
+                                 updated_at = ?3
+                             WHERE room_id = ?4 AND turn_seq = ?5",
+                            params![
+                                to_bot,
+                                next_standup_idx,
+                                now,
+                                room.room_id,
+                                room.turn_seq,
+                            ],
+                        )?;
+                        if changed != 1 {
+                            return Err(DbError::Conflict {
+                                code: "turn_seq_conflict",
+                                message: "Concurrent room update detected".to_string(),
+                            });
+                        }
+                        emit_room_message_event_tx(
+                            tx,
+                            &input.room_id,
+                            Some(&chain_id),
+                            "TURN_ACTIVE",
+                            next_turn_seq,
+                            &msg,
+                        )?;
+                        emit_room_updated_event_tx(tx, &input.room_id)?;
+                        Ok((msg, None, Some(to_bot.clone())))
+                    }
+                    RoomTurnNext::Skipped {
+                        next_bot_id: None, ..
+                    }
+                    | RoomTurnNext::Completed => {
                         let next_turn_seq = room.turn_seq + 1;
                         let (next_hops, next_standup_idx, msg_hop) = if room.mode == "standup" {
                             let idx = room.standup_next_index + 1;
@@ -6401,5 +6478,266 @@ mod tests {
             2
         );
         assert_eq!(detail_a["passCount"], 1);
+    }
+
+    #[test]
+    fn skipped_pair_cannot_be_overwritten_and_progress_validates_outcome_generation() {
+        let db = test_db();
+        let room = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-skip-guard",
+                "name": "Skip Guard",
+                "mode": "standup",
+                "memberBotIds": ["bot-a", "bot-b"],
+            }))
+            .expect("create room");
+        assert_eq!(room["roomId"], "room-skip-guard");
+        let sent = db
+            .send_p4_room_message(
+                "room-skip-guard",
+                &json!({
+                    "content": "check all",
+                    "replyTarget": { "mode": "all" },
+                }),
+            )
+            .expect("send");
+        let chain = sent["activeChainId"].as_str().expect("chain").to_string();
+        let origin = sent["messages"]
+            .as_array()
+            .and_then(|msgs| msgs.last())
+            .and_then(|m| m["messageId"].as_str())
+            .expect("origin")
+            .to_string();
+
+        let attempt_a = reply::ReplyAttempt::new(
+            "room-skip-guard",
+            &chain,
+            &origin,
+            "bot-a",
+            &["bot-a".to_string(), "bot-b".to_string()],
+        );
+        attempt_a.prepare(&db).expect("prepare a");
+        let skip_commit = RoomBotTurnCommit {
+            room_id: "room-skip-guard".to_string(),
+            expected_chain_id: Some(chain.clone()),
+            expected_turn_seq: None,
+            expected_turn_progress: None,
+            bot_id: "bot-a".to_string(),
+            content: "응답 불가 · 구독 비활성".to_string(),
+            provider: Some("codex".to_string()),
+            model: Some("codex-test-model".to_string()),
+            handoff_summary: None,
+            status: "skipped".to_string(),
+            tool_events: Vec::new(),
+            tokens_used: 0,
+            duration_ms: Some(10),
+            action_proposal: None,
+            next: RoomTurnNext::Skipped {
+                outcome: "skipped_subscription".to_string(),
+                retry_after: Some("2026-12-30T00:00:00Z".to_string()),
+                next_bot_id: Some("bot-b".to_string()),
+            },
+        };
+        db.commit_p4_room_bot_reply(&skip_commit, Some((&attempt_a, false)))
+            .expect("skip a");
+
+        let stale_a = reply::ReplyAttempt::new(
+            "room-skip-guard",
+            &chain,
+            &origin,
+            "bot-a",
+            &["bot-a".to_string(), "bot-b".to_string()],
+        );
+        stale_a.prepare(&db).expect("stale prepare");
+        stale_a.started(&db).expect("stale started");
+        let (stored_outcome, stored_reply, stored_gen_ok, stored_resolved): (
+            String,
+            Option<String>,
+            bool,
+            Option<i64>,
+        ) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT outcome, reply_message_id,
+                            outcome_generation IS NOT NULL AND outcome_generation IS assigned_generation,
+                            resolved_at
+                     FROM p4_room_reply_pairs
+                     WHERE room_id='room-skip-guard' AND chain_id=?1 AND origin_message_id=?2 AND recipient_id='bot-a'",
+                    params![chain, origin],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?)
+            })
+            .expect("read pair a");
+        assert_eq!(stored_outcome, "skipped_subscription");
+        assert_eq!(stored_reply, None);
+        assert!(stored_gen_ok);
+        assert!(stored_resolved.is_some());
+
+        let attempt_b = reply::ReplyAttempt::new(
+            "room-skip-guard",
+            &chain,
+            &origin,
+            "bot-b",
+            &["bot-a".to_string(), "bot-b".to_string()],
+        );
+        attempt_b.prepare(&db).expect("prepare b");
+        attempt_b.started(&db).expect("started b");
+        let answer_b = RoomBotTurnCommit {
+            room_id: "room-skip-guard".to_string(),
+            expected_chain_id: Some(chain.clone()),
+            expected_turn_seq: None,
+            expected_turn_progress: None,
+            bot_id: "bot-b".to_string(),
+            content: "healthy answer".to_string(),
+            provider: Some("claude".to_string()),
+            model: Some("claude-test-model".to_string()),
+            handoff_summary: None,
+            status: "done".to_string(),
+            tool_events: Vec::new(),
+            tokens_used: 0,
+            duration_ms: Some(15),
+            action_proposal: None,
+            next: RoomTurnNext::Completed,
+        };
+        db.commit_p4_room_bot_reply(&answer_b, Some((&attempt_b, true)))
+            .expect("answer b");
+
+        let prog = db
+            .room_reply_progress("room-skip-guard", &chain)
+            .expect("read prog")
+            .expect("visible");
+        let rp = &prog["replyProgress"];
+        assert_eq!(rp["complete"], false);
+        assert_eq!(rp["settled"], true);
+        assert_eq!(rp["result"], "partial");
+        assert_eq!(rp["answeredCount"], 1);
+        assert_eq!(rp["skippedCount"], 1);
+        let pair_a = rp["pairs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["recipientId"] == "bot-a")
+            .unwrap();
+        assert_eq!(pair_a["outcome"], "skipped_subscription");
+        assert_eq!(pair_a["retryAfter"], "2026-12-30T00:00:00Z");
+        assert!(pair_a["resolvedAt"].is_i64());
+
+        let saved_gen: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT outcome_generation FROM p4_room_reply_pairs
+                     WHERE room_id='room-skip-guard' AND recipient_id='bot-a'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("saved gen");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE p4_room_reply_pairs SET outcome_generation = NULL
+                 WHERE room_id='room-skip-guard' AND recipient_id='bot-a'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("null gen");
+        let missing = db
+            .room_reply_progress("room-skip-guard", &chain)
+            .expect("read")
+            .expect("visible");
+        assert!(missing.get("replyProgress").is_none(), "{missing}");
+
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE p4_room_reply_pairs SET outcome_generation = ?1, outcome = 'answered'
+                 WHERE room_id='room-skip-guard' AND recipient_id='bot-a'",
+                params![saved_gen],
+            )?;
+            Ok(())
+        })
+        .expect("corrupt answered");
+        let corrupt = db
+            .room_reply_progress("room-skip-guard", &chain)
+            .expect("read")
+            .expect("visible");
+        assert!(corrupt.get("replyProgress").is_none(), "{corrupt}");
+
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE p4_room_reply_pairs
+                 SET outcome = 'skipped_subscription', resolved_at = NULL
+                 WHERE room_id='room-skip-guard' AND recipient_id='bot-a'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("null skip resolved_at");
+        let missing_skip_ts = db
+            .room_reply_progress("room-skip-guard", &chain)
+            .expect("read")
+            .expect("visible");
+        assert!(
+            missing_skip_ts.get("replyProgress").is_none(),
+            "{missing_skip_ts}"
+        );
+
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE p4_room_reply_pairs SET resolved_at = -1
+                 WHERE room_id='room-skip-guard' AND recipient_id='bot-a'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("negative skip resolved_at");
+        let negative_skip_ts = db
+            .room_reply_progress("room-skip-guard", &chain)
+            .expect("read")
+            .expect("visible");
+        assert!(
+            negative_skip_ts.get("replyProgress").is_none(),
+            "{negative_skip_ts}"
+        );
+
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE p4_room_reply_pairs SET resolved_at = 100
+                 WHERE room_id='room-skip-guard' AND recipient_id='bot-a'",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE p4_room_reply_pairs SET resolved_at = NULL
+                 WHERE room_id='room-skip-guard' AND recipient_id='bot-b'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("legacy null answered resolved_at");
+        let legacy_answered = db
+            .room_reply_progress("room-skip-guard", &chain)
+            .expect("read")
+            .expect("visible");
+        assert!(
+            legacy_answered.get("replyProgress").is_some(),
+            "{legacy_answered}"
+        );
+
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE p4_room_reply_pairs SET resolved_at = -5
+                 WHERE room_id='room-skip-guard' AND recipient_id='bot-b'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("negative answered resolved_at");
+        let negative_answered_ts = db
+            .room_reply_progress("room-skip-guard", &chain)
+            .expect("read")
+            .expect("visible");
+        assert!(
+            negative_answered_ts.get("replyProgress").is_none(),
+            "{negative_answered_ts}"
+        );
     }
 }

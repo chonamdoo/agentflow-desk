@@ -923,6 +923,12 @@ pub struct RoomReplyPair {
     pub handed_off: bool,
     #[serde(deserialize_with = "Option::deserialize")]
     pub reply_message_id: Option<String>,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub retry_after: Option<String>,
+    #[serde(default)]
+    pub resolved_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -931,6 +937,14 @@ pub struct RoomReplyProgress {
     pub chain_id: String,
     pub complete: bool,
     pub pairs: Vec<RoomReplyPair>,
+    #[serde(default)]
+    pub settled: Option<bool>,
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(default)]
+    pub answered_count: Option<u64>,
+    #[serde(default)]
+    pub skipped_count: Option<u64>,
 }
 
 impl RoomReplyProgress {
@@ -2066,6 +2080,30 @@ mod tests {
         response["replyProgress"]["complete"] = json!(true);
         let full = parse(&response).unwrap();
         assert_eq!((full.confirmed(), full.complete), (4, true));
+        let mut degraded = json!({"chainId":"one","replyProgress":{
+            "chainId":"one","complete":false,"settled":true,"result":"partial",
+            "answeredCount":1,"skippedCount":1,
+            "pairs":[
+                {"originMessageId":"Q1","recipientId":"A","outcome":"answered","executed":true,"handedOff":false,"replyMessageId":"R1","resolvedAt":1700000000000_i64},
+                {"originMessageId":"Q1","recipientId":"B","outcome":"skipped_quota","executed":false,"handedOff":false,"replyMessageId":null,"retryAfter":"2026-12-30T00:00:00Z","resolvedAt":1700000000100_i64}
+            ]
+        }});
+        let parsed_degraded = parse(&degraded).unwrap();
+        assert_eq!(parsed_degraded.settled, Some(true));
+        assert_eq!(parsed_degraded.result.as_deref(), Some("partial"));
+        assert_eq!(parsed_degraded.answered_count, Some(1));
+        assert_eq!(parsed_degraded.skipped_count, Some(1));
+        assert_eq!(
+            parsed_degraded.pairs[1].outcome.as_deref(),
+            Some("skipped_quota")
+        );
+        assert_eq!(
+            parsed_degraded.pairs[1].retry_after.as_deref(),
+            Some("2026-12-30T00:00:00Z")
+        );
+        assert_eq!(parsed_degraded.pairs[1].resolved_at, Some(1700000000100));
+        degraded["replyProgress"]["extra"] = json!(1);
+        assert!(parse(&degraded).is_none());
     }
 
     #[test]

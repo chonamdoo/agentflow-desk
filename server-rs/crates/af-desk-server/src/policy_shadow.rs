@@ -3099,27 +3099,43 @@ pub fn is_requested_account_ready_on_db(
     requested_provider: &str,
     requested_account: Option<&str>,
 ) -> Result<bool, DbError> {
+    let norm_provider = normalize_provider_key(requested_provider);
     let Some(id) = requested_account.map(str::trim).filter(|s| !s.is_empty()) else {
+        if norm_provider.is_empty() {
+            return Ok(true);
+        }
+        if let Some(dir) = db.data_dir() {
+            return Ok(
+                crate::bot_account_gate::ensure_default_account_usable(dir, &norm_provider).is_ok(),
+            );
+        }
         return Ok(true);
     };
-    let norm_provider = normalize_provider_key(requested_provider);
     if norm_provider.is_empty() {
         return Ok(false);
     }
-    match db.get_provider_account(id) {
-        Ok(account) => {
+    match crate::bot_account_gate::load_account_with_probe(db, db.data_dir(), id) {
+        Ok(Some(account)) => {
             Ok(crate::bot_account_gate::usable_account(Some(&account), id, &norm_provider).is_ok())
         }
-        Err(DbError::NotFound { .. }) => {
+        Ok(None) => {
             let is_host_login_alias = id.eq_ignore_ascii_case("default")
                 || (crate::capability::Capability::for_direct_api_runtime(&norm_provider)
                     .is_none()
                     && (id.strip_prefix("default:") == Some(norm_provider.as_str())
                         || crate::providers::SupportedProvider::from_id(&norm_provider)
                             .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(id))));
+            if is_host_login_alias && let Some(dir) = db.data_dir() {
+                return Ok(crate::bot_account_gate::ensure_default_account_usable(
+                    dir,
+                    &norm_provider,
+                )
+                .is_ok());
+            }
             Ok(is_host_login_alias)
         }
-        Err(err) => Err(err),
+        Err(crate::bot_account_gate::AccountGateError::Blocked(_)) => Ok(false),
+        Err(crate::bot_account_gate::AccountGateError::Db(err)) => Err(err),
     }
 }
 

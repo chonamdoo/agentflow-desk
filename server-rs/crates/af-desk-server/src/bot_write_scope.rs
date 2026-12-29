@@ -6,7 +6,6 @@ use af_desk_db::{DbError, DeskDb};
 use af_protocol::policy::PolicyDenyReason;
 use serde_json::{Value, json};
 
-use crate::bot_account_gate::usable_account;
 use crate::bot_answer::{BotAnswer, answer_of_bot, describe_answer};
 use crate::bot_chat_runner::{
     BotTurnGate, binding_selection_conflict_error, ensure_direct_api_can_answer,
@@ -67,16 +66,25 @@ fn account_block(
     account_id: Option<&str>,
 ) -> Result<Option<Value>, DbError> {
     let Some(account_id) = account_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        if let Some(dir) = db.data_dir()
+            && let Err(err) = crate::bot_account_gate::ensure_default_account_usable(dir, provider)
+        {
+            return Ok(Some(json!({ "code": err.code, "message": err.message })));
+        }
         return Ok(None);
     };
-    let account = match db.get_provider_account(account_id) {
-        Ok(account) => Some(account),
-        Err(DbError::NotFound { .. }) => None,
-        Err(err) => return Err(err),
-    };
-    Ok(usable_account(account.as_ref(), account_id, provider)
-        .err()
-        .map(|err| json!({ "code": err.code, "message": err.message })))
+    match crate::bot_account_gate::load_usable_account_on_db(
+        db,
+        db.data_dir(),
+        account_id,
+        provider,
+    ) {
+        Ok(_) => Ok(None),
+        Err(crate::bot_account_gate::AccountGateError::Blocked(err)) => {
+            Ok(Some(json!({ "code": err.code, "message": err.message })))
+        }
+        Err(crate::bot_account_gate::AccountGateError::Db(err)) => Err(err),
+    }
 }
 
 fn find_answer_block(

@@ -33,6 +33,34 @@ pub fn persist_probe_entry(data_dir: &Path, account_id: &str, snapshot: &Account
     }
 }
 
+pub fn mark_probe_billing_inactive_if_not_stale(
+    data_dir: &Path,
+    account_id: &str,
+    started_gen: i64,
+    message: &str,
+) {
+    let probes = read_probes_map(data_dir);
+    let existing = probes.get(account_id);
+    let stale_probe = existing
+        .and_then(|snap| snap.auth_generation)
+        .is_some_and(|pg| started_gen < pg);
+    if !stale_probe {
+        let mut snap = existing.cloned().unwrap_or_default();
+        snap.auth_state = "error".to_string();
+        snap.verification_state = Some("unverified".to_string());
+        snap.failure_class = Some("billing_inactive".to_string());
+        snap.last_checked_at = af_desk_db::write::now_iso();
+        snap.error_message = Some(af_redact::redact_sensitive_text(message));
+        snap.auth_generation = Some(
+            existing
+                .and_then(|s| s.auth_generation)
+                .unwrap_or(started_gen)
+                .max(started_gen),
+        );
+        persist_probe_entry(data_dir, account_id, &snap);
+    }
+}
+
 pub fn normalize_account_provider_kind(raw: &str) -> &str {
     match SupportedProvider::from_id(raw) {
         Ok(provider) => provider.id(),
@@ -454,5 +482,28 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn mark_probe_billing_inactive_redacts_secrets_before_persisting() {
+        let dir = std::env::temp_dir().join(format!("af-probe-redact-{}", super::new_uuid()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let secret = "sk-ant-test-secret-value-9876543210";
+        let raw = format!("billing_inactive Authorization: Bearer {secret}");
+        super::mark_probe_billing_inactive_if_not_stale(&dir, "acc-redact", 1, &raw);
+        let probes = super::read_probes_map(&dir);
+        let stored = probes
+            .get("acc-redact")
+            .and_then(|snap| snap.error_message.as_deref())
+            .expect("stored error message");
+        assert!(
+            !stored.contains(secret),
+            "secret leaked into probe cache: {stored}"
+        );
+        assert!(stored.contains("billing_inactive"), "{stored}");
+        let disk =
+            std::fs::read_to_string(dir.join(super::PROBE_CACHE_FILE_NAME)).expect("read json");
+        assert!(!disk.contains(secret), "secret leaked on disk: {disk}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

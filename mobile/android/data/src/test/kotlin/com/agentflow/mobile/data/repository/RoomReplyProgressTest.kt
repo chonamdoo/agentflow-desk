@@ -41,6 +41,35 @@ class RoomReplyProgressTest {
         }
     }
 
+    @Test fun degradationFieldsDecodeAndRejectUnknownKeys() {
+        val raw = """{"replyProgress":{
+            "chainId":"c",
+            "complete":false,
+            "settled":true,
+            "result":"partial",
+            "answeredCount":1,
+            "skippedCount":1,
+            "pairs":[
+                {"originMessageId":"q1","recipientId":"a","outcome":"answered","executed":true,"handedOff":false,"replyMessageId":"r1","resolvedAt":1700000000000},
+                {"originMessageId":"q1","recipientId":"b","outcome":"skipped_quota","retryAfter":"2026-12-30T00:00:00Z","resolvedAt":1700000000100,"executed":false,"handedOff":false,"replyMessageId":null}
+            ]
+        }}"""
+        val progress = requireNotNull(Json.parseToJsonElement(raw).jsonObject.progressFor("c"))
+        assertEquals(true, progress.settled)
+        assertEquals("partial", progress.result)
+        assertEquals(1, progress.answeredCount)
+        assertEquals(1, progress.skippedCount)
+        assertEquals("answered", progress.pairs[0].outcome)
+        assertEquals(1700000000000L, progress.pairs[0].resolvedAt)
+        assertEquals("skipped_quota", progress.pairs[1].outcome)
+        assertEquals("2026-12-30T00:00:00Z", progress.pairs[1].retryAfter)
+        assertEquals(1700000000100L, progress.pairs[1].resolvedAt)
+        for (field in listOf("settled", "outcome")) {
+            val extra = raw.replaceFirst("\"$field\":", "\"unexpected\":true,\"$field\":")
+            assertNull(Json.parseToJsonElement(extra).jsonObject.progressFor("c"))
+        }
+    }
+
     @Test fun legacyCompletionCannotReplaceAnotherChain() {
         val frame = """{"type":"room.chain_completed","payload":{"roomId":"r","chainId":"old","turnSeq":1}}"""
         val event = DeskRealtimeEventParser.parseFrame(frame).single()
