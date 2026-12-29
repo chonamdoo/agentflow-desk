@@ -7152,7 +7152,7 @@ impl DeskApp {
             live_surface_panel,
             live_surface_width_px: LIVE_SURFACE_DEFAULT_WIDTH_PX,
             live_surface_resize_drag: None,
-            live_surface_resize_focus: cx.focus_handle(),
+            live_surface_resize_focus: cx.focus_handle().tab_stop(true),
             last_viewport_width: dim::legacy::D1440,
             last_viewport_height: dim::legacy::D800,
             display_lang: ui_components::nara::NaraDisplayLang::Ko,
@@ -24565,6 +24565,41 @@ impl DeskApp {
             )
     }
 
+    fn sidebar_auto_collapsed_for_live_surface(
+        &self,
+        viewport_width: f32,
+        viewport_height: f32,
+    ) -> bool {
+        use theme::nara_layout::sidebar_width_for_viewport;
+        use ui_components::nara::NaraDesktopTier;
+        if self.center_mode == CenterMode::Settings
+            || !self.show_sidebar
+            || NaraDesktopTier::from_viewport(viewport_width, viewport_height)
+                == NaraDesktopTier::Narrow
+            || self.active_right_panel() != ActiveRightPanel::LiveSurface
+        {
+            return false;
+        }
+        let base_sidebar = sidebar_width_for_viewport(viewport_width, viewport_height);
+        let overview_w = if overview_rail::overview_placement(
+            self.overview_open(viewport_width, viewport_height),
+            viewport_width,
+            viewport_height,
+        ) == overview_rail::OverviewPlacement::Side
+        {
+            theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+        } else {
+            theme::nara_layout::ZERO_PX
+        };
+        live_surface_effective_sidebar_width(
+            viewport_width,
+            base_sidebar,
+            overview_w,
+            self.live_surface_width_px,
+        ) == theme::nara_layout::ZERO_PX
+            && base_sidebar > theme::nara_layout::ZERO_PX
+    }
+
     fn workspace_rail_width_for_viewport(&self, viewport_width: f32, viewport_height: f32) -> f32 {
         use theme::nara_layout::sidebar_width_for_viewport;
         use ui_components::nara::NaraDesktopTier;
@@ -24581,17 +24616,21 @@ impl DeskApp {
             theme::nara_layout::ZERO_PX
         } else if self.show_sidebar {
             let base_sidebar = sidebar_width_for_viewport(viewport_width, viewport_height);
-            let live_open = self.active_right_panel() == ActiveRightPanel::LiveSurface;
-            let overview_side = overview_rail::overview_placement(
-                self.overview_open(viewport_width, viewport_height),
-                viewport_width,
-                viewport_height,
-            ) == overview_rail::OverviewPlacement::Side;
-            if live_open && overview_side {
+            if self.active_right_panel() == ActiveRightPanel::LiveSurface {
+                let overview_w = if overview_rail::overview_placement(
+                    self.overview_open(viewport_width, viewport_height),
+                    viewport_width,
+                    viewport_height,
+                ) == overview_rail::OverviewPlacement::Side
+                {
+                    theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+                } else {
+                    theme::nara_layout::ZERO_PX
+                };
                 live_surface_effective_sidebar_width(
                     viewport_width,
                     base_sidebar,
-                    theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX,
+                    overview_w,
                     self.live_surface_width_px,
                 )
             } else {
@@ -24608,13 +24647,13 @@ impl DeskApp {
 
     fn toggle_workspace_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let viewport = window.viewport_size();
+        let vw = f32::from(viewport.width);
+        let vh = f32::from(viewport.height);
         if self.center_mode == CenterMode::Settings && self.settings_single_column {
             self.settings_detail_open = !self.settings_detail_open;
             self.pending_settings_focus = true;
-        } else if ui_components::nara::NaraDesktopTier::from_viewport(
-            f32::from(viewport.width),
-            f32::from(viewport.height),
-        ) == ui_components::nara::NaraDesktopTier::Narrow
+        } else if ui_components::nara::NaraDesktopTier::from_viewport(vw, vh)
+            == ui_components::nara::NaraDesktopTier::Narrow
         {
             self.narrow_start_rail_expanded = !self.narrow_start_rail_expanded;
             self.nara_fold
@@ -24623,6 +24662,16 @@ impl DeskApp {
                 self.close_right_drawers(cx);
                 self.overview_override = Some((self.center_mode, false));
             }
+        } else if self.sidebar_auto_collapsed_for_live_surface(vw, vh) {
+            self.action_notice = Some((
+                self.display_lang
+                    .text(
+                        "실행 화면이 열려 있어 왼쪽 메뉴를 자동으로 접어 두었어요.",
+                        "The left menu is auto-folded to fit the open live screen.",
+                    )
+                    .to_owned(),
+                false,
+            ));
         } else {
             self.show_sidebar = !self.show_sidebar;
         }
@@ -29999,6 +30048,7 @@ impl DeskApp {
                         .w(px(space::S1_5U))
                         .cursor(gpui::CursorStyle::ResizeLeftRight)
                         .hover(|s| s.bg(rgba(palette.hov)))
+                        .focus(|s| s.bg(palette.active_border()))
                         .when(is_dragging, |s| s.bg(palette.active_border()))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -32167,11 +32217,14 @@ impl Render for DeskApp {
                         && this.settings_focus.contains_focused(window, cx)
                         && (this.show_settings_index()
                             || this.settings_pane.read(cx).active_field.is_none());
+                    let live_surface_resize_tab =
+                        this.active_right_panel() == ActiveRightPanel::LiveSurface;
                     if !settings
                         && !this.starter_surface_visible(cx)
                         && !this.thread_question_dock_visible()
                         && !this.inbox_detail_question_card_visible(cx)
                         && !this.subscription_focus.rail_focused(window)
+                        && !live_surface_resize_tab
                     {
                         return;
                     }

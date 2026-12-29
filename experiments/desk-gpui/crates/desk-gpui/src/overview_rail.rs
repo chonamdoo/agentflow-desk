@@ -652,12 +652,27 @@ impl DeskApp {
         )
     }
 
+    fn overview_toggle_blocked_by_narrow_mirror(
+        &self,
+        viewport_width: f32,
+        viewport_height: f32,
+    ) -> bool {
+        self.active_right_panel() == ActiveRightPanel::LiveSurface
+            && crate::ui_components::nara::NaraDesktopTier::from_viewport(
+                viewport_width,
+                viewport_height,
+            ) != crate::ui_components::nara::NaraDesktopTier::Wide
+    }
+
     pub(super) fn toggle_overview(
         &mut self,
         viewport_width: f32,
         viewport_height: f32,
         cx: &mut Context<Self>,
     ) {
+        if self.overview_toggle_blocked_by_narrow_mirror(viewport_width, viewport_height) {
+            return;
+        }
         let next = !self.overview_open(viewport_width, viewport_height);
         let live_surface_active = self.active_right_panel() == ActiveRightPanel::LiveSurface;
         if next && !live_surface_active {
@@ -830,6 +845,8 @@ impl DeskApp {
             }
         }
         let overview_open = self.overview_open(viewport_width, self.last_viewport_height);
+        let overview_toggle_blocked = self
+            .overview_toggle_blocked_by_narrow_mirror(viewport_width, self.last_viewport_height);
         div()
             .flex()
             .flex_shrink_0()
@@ -858,11 +875,18 @@ impl DeskApp {
                     UiCopyKey::ShellRightPanel.text(lang),
                     palette,
                 )
-                .when(overview_open, |button| button.bg(rgba(palette.sel)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let vh = f32::from(window.viewport_size().height);
-                    this.toggle_overview(viewport_width, vh, cx);
-                })),
+                .when(overview_toggle_blocked, |button| {
+                    button.opacity(crate::theme::opacity::DISABLED)
+                })
+                .when(overview_open && !overview_toggle_blocked, |button| {
+                    button.bg(rgba(palette.sel))
+                })
+                .when(!overview_toggle_blocked, |button| {
+                    button.on_click(cx.listener(move |this, _, window, cx| {
+                        let vh = f32::from(window.viewport_size().height);
+                        this.toggle_overview(viewport_width, vh, cx);
+                    }))
+                }),
             )
             .child(ChoiceMenu {
                 id: "header-more",

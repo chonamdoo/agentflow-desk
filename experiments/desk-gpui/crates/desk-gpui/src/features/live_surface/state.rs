@@ -647,6 +647,28 @@ impl LiveSurfaceViewState {
         input.validate().ok().map(|()| input)
     }
 
+    pub fn build_pointer_release_input(
+        &self,
+        start: LiveSurfaceNormalizedPoint,
+        end: LiveSurfaceNormalizedPoint,
+        min_distance: f64,
+        duration_ms: u32,
+        swipe_id: String,
+        tap_id: String,
+    ) -> Option<ControlInput> {
+        if !self.can_send_input() {
+            return None;
+        }
+        let dist = (end.x - start.x).hypot(end.y - start.y);
+        if dist > min_distance {
+            if self.actions.swipe {
+                return self.build_swipe_input(start, end, duration_ms, swipe_id);
+            }
+            return None;
+        }
+        self.build_tap_input(end, tap_id)
+    }
+
     pub fn build_scroll_input(
         &self,
         point: LiveSurfaceNormalizedPoint,
@@ -1464,5 +1486,27 @@ mod tests {
             )
             .is_none()
         );
+        assert!(
+            st.build_pointer_release_input(
+                LiveSurfaceNormalizedPoint { x: 0.2, y: 0.8 },
+                LiveSurfaceNormalizedPoint { x: 0.2, y: 0.2 },
+                0.04,
+                250,
+                "sw-drag".to_owned(),
+                "tap-drag".to_owned(),
+            )
+            .is_none()
+        );
+        let tap = st
+            .build_pointer_release_input(
+                LiveSurfaceNormalizedPoint { x: 0.5, y: 0.5 },
+                LiveSurfaceNormalizedPoint { x: 0.51, y: 0.51 },
+                0.04,
+                250,
+                "sw-short".to_owned(),
+                "tap-short".to_owned(),
+            )
+            .expect("short press sends tap");
+        assert!(matches!(tap.action, LiveSurfaceInputAction::Tap { .. }));
     }
 }

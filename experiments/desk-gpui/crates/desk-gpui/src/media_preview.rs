@@ -877,13 +877,13 @@ pub fn should_auto_collapse_sidebar_for_live_surface(
         || !overview_width.is_finite()
         || !mirror_preferred_width.is_finite()
         || sidebar_width <= 0.0
-        || overview_width <= 0.0
     {
         return false;
     }
+    let safe_overview = overview_width.max(0.0);
     let target_mirror =
         mirror_preferred_width.clamp(LIVE_SURFACE_MIN_WIDTH_PX, LIVE_SURFACE_MAX_WIDTH_PX);
-    viewport_width - sidebar_width - overview_width < MIN_CHAT_COLUMN_WIDTH_PX + target_mirror
+    viewport_width - sidebar_width - safe_overview < MIN_CHAT_COLUMN_WIDTH_PX + target_mirror
 }
 
 pub fn live_surface_effective_sidebar_width(
@@ -2448,6 +2448,13 @@ http://127.0.0.1:9999/ignored
         assert_eq!(
             live_surface_effective_sidebar_width(1180.0, SIDEBAR, 0.0, 440.0),
             SIDEBAR
+        );
+        assert!(should_auto_collapse_sidebar_for_live_surface(
+            1180.0, SIDEBAR, 0.0, 640.0
+        ));
+        assert_eq!(
+            live_surface_effective_sidebar_width(1180.0, SIDEBAR, 0.0, 640.0),
+            0.0
         );
     }
 }

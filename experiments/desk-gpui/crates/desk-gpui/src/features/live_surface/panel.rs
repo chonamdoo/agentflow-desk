@@ -936,23 +936,18 @@ impl LiveSurfacePanel {
         let Some(end) = self.map_event_point(pos, bounds) else {
             return;
         };
-        let dist = (end.x - start.x).hypot(end.y - start.y);
-        if dist > SWIPE_MIN_DISTANCE && self.state.actions.swipe {
-            let input_id = self.next_input_id("swipe");
-            if let Some(input) =
-                self.state
-                    .build_swipe_input(start, end, SWIPE_DURATION_MS, input_id)
-                && let Some(stream) = &self.stream
-            {
-                let _ = stream.send_input(input);
-            }
-        } else {
-            let input_id = self.next_input_id("tap");
-            if let Some(input) = self.state.build_tap_input(end, input_id)
-                && let Some(stream) = &self.stream
-            {
-                let _ = stream.send_input(input);
-            }
+        let swipe_id = self.next_input_id("swipe");
+        let tap_id = self.next_input_id("tap");
+        if let Some(input) = self.state.build_pointer_release_input(
+            start,
+            end,
+            SWIPE_MIN_DISTANCE,
+            SWIPE_DURATION_MS,
+            swipe_id,
+            tap_id,
+        ) && let Some(stream) = &self.stream
+        {
+            let _ = stream.send_input(input);
         }
         cx.notify();
     }
@@ -1630,7 +1625,7 @@ impl LiveSurfacePanel {
                     m.child(
                         menu_action_row(
                             "live-surface-delete",
-                            lang.text("기기 종료", "End device"),
+                            lang.text("실행 화면 종료", "End live screen"),
                             None,
                             true,
                             true,
@@ -1672,8 +1667,8 @@ impl LiveSurfacePanel {
                 .unwrap_or_else(|| lang.text("이 기기", "this device").to_owned());
             let prompt = lang_format!(
                 lang,
-                "{name} 기기를 종료할까요? 다른 기기와 대화는 유지돼요.",
-                "End {name}? Other devices and the conversation stay open."
+                "{name} 실행 화면을 종료할까요? 다른 기기와 대화는 유지돼요.",
+                "End {name} live screen? Other devices and the conversation stay open."
             );
             div()
                 .id("live-surface-delete-confirm-bar")
