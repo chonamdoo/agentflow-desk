@@ -110,6 +110,7 @@ async fn main() -> ExitCode {
         if let Some(projector) = &state.af_projector {
             projector.shutdown().await;
         }
+        state.remote_relay_egress.shutdown().await;
         state.ssh_attach.shutdown().await;
         state.tailscale_serve.shutdown().await;
         state.release_lock();
@@ -126,6 +127,7 @@ async fn main() -> ExitCode {
             if let Some(projector) = &state.af_projector {
                 projector.shutdown().await;
             }
+            state.remote_relay_egress.shutdown().await;
             state.ssh_attach.shutdown().await;
             state.tailscale_serve.shutdown().await;
             state.release_lock();

@@ -117,6 +117,7 @@ pub struct Batch3State {
     pub completion_checks: Arc<crate::completion_checks::CompletionCheckRuntime>,
     pub human_checks_enabled: AtomicBool,
     pub external_paired_bots: Arc<crate::external_paired_bot::ExternalPairedBotRuntime>,
+    pub remote_relay_status: crate::encrypted_remote_ingress::RemoteRelayStatusHandle,
     #[cfg(any(test, feature = "test-support"))]
     pub test_workflow_step_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WorkflowStepRunner>>>,
@@ -213,6 +214,8 @@ impl Batch3State {
             human_checks_enabled: AtomicBool::new(false),
             external_paired_bots: Arc::new(
                 crate::external_paired_bot::ExternalPairedBotRuntime::disabled(),
+            ),
+            remote_relay_status: crate::encrypted_remote_ingress::RemoteRelayStatusHandle::disabled(
             ),
             #[cfg(any(test, feature = "test-support"))]
             test_workflow_step_runner: Default::default(),

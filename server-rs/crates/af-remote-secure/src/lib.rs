@@ -7,6 +7,7 @@ pub mod error;
 pub mod handshake;
 pub mod identity;
 pub mod paired_bot;
+pub mod relay_auth;
 pub mod resume;
 pub mod transport;
 
@@ -50,6 +51,10 @@ pub use paired_bot::{
     IssuedPairingCode, PairedBotConfig, PairedBotError, PairedBotRecordSnapshot, PairedBotRegistry,
     PairedBotRegistrySnapshot, PairedBotSecret, PairedBotTokenPair, PairedBotTransport,
     StoredPairingCodeSnapshot, StoredTokenSnapshot,
+};
+pub use relay_auth::{
+    HostRelaySigningKey, RELAY_ED25519_PUBLIC_KEY_LEN, RELAY_ED25519_SEED_LEN,
+    RELAY_HOST_PROOF_DOMAIN, RELAY_MIN_SHARED_SECRET_BYTES, build_relay_host_proof_message,
 };
 pub use resume::{
     CursorState, HandoverCoordinator, MAX_CONSUMED_TICKETS, ResumptionTicketIssuer,
