@@ -283,6 +283,8 @@ pub struct ModelDiscoveryCache {
     home_override: Option<PathBuf>,
     path_override: Option<String>,
     live_discovery_disabled: AtomicBool,
+    #[cfg(test)]
+    ignore_env_disable: bool,
     revision: Arc<std::sync::atomic::AtomicU64>,
     on_updated: Mutex<Option<ProvidersUpdatedNotifier>>,
 }
@@ -323,15 +325,59 @@ impl ModelDiscoveryCache {
             home_override,
             path_override,
             live_discovery_disabled: AtomicBool::new(live_discovery_disabled),
+            #[cfg(test)]
+            ignore_env_disable: false,
             revision: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             on_updated: Mutex::new(None),
         }
     }
 
+    #[cfg(test)]
+    fn new_with_isolated_live_enabled(
+        data_dir: &Path,
+        home_override: PathBuf,
+        bin_dir: &Path,
+    ) -> Self {
+        let mut cache = Self::new_with_isolation(
+            Some(data_dir),
+            Some(home_override),
+            Some(bin_dir.display().to_string()),
+            false,
+        );
+        cache.ignore_env_disable = true;
+        cache
+    }
+
     /// Returns `true` when live model discovery has been disabled by environment or test isolation.
     pub fn is_live_discovery_disabled(&self) -> bool {
-        self.live_discovery_disabled.load(Ordering::Relaxed)
-            || std::env::var("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY").as_deref() == Ok("1")
+        if self.live_discovery_disabled.load(Ordering::Relaxed) {
+            return true;
+        }
+        #[cfg(test)]
+        if self.ignore_env_disable {
+            return false;
+        }
+        std::env::var("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY").as_deref() == Ok("1")
+    }
+
+    fn resolve_binary(
+        &self,
+        provider: SupportedProvider,
+        home_dir: Option<&Path>,
+        env_path: Option<&str>,
+    ) -> Option<PathBuf> {
+        #[cfg(test)]
+        if self.ignore_env_disable
+            && let Some(dir) = self.path_override.as_deref()
+        {
+            return crate::providers::drivers::resolve_binary_for_name(
+                provider.descriptor().binary_name,
+                None,
+                Some(dir),
+                &[],
+            );
+        }
+        resolve_discovery_binary(provider, home_dir, env_path)
     }
 
     pub fn isolated_probe_env(
@@ -524,7 +570,7 @@ impl ModelDiscoveryCache {
                 continue;
             }
             let Some(bin_path) =
-                resolve_discovery_binary(provider, Some(&home_dir), env_path.as_deref())
+                self.resolve_binary(provider, Some(&home_dir), env_path.as_deref())
             else {
                 hasher.update([0, 0xff]);
                 continue;
@@ -1070,7 +1116,7 @@ impl ModelDiscoveryCache {
     ) -> Vec<SubscriptionModel> {
         let provider_id = provider.id();
         let (home, path) = self.effective_env(data_dir);
-        let Some(binary) = resolve_discovery_binary(provider, Some(&home), path.as_deref()) else {
+        let Some(binary) = self.resolve_binary(provider, Some(&home), path.as_deref()) else {
             return Vec::new();
         };
         let Some(child_env) =
@@ -2447,11 +2493,8 @@ mod tests {
             "#!/bin/sh\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\ngemini-4-neon\\tGemini 4 Neon\\n'\n",
         );
 
-        let cache = ModelDiscoveryCache::new_with_env(
-            Some(&data_dir),
-            Some(home_dir),
-            Some(bin_dir.display().to_string()),
-        );
+        let cache =
+            ModelDiscoveryCache::new_with_isolated_live_enabled(&data_dir, home_dir, &bin_dir);
         let models = cache
             .subscription_models_force_refresh(&data_dir, &[], None)
             .await;
@@ -2783,11 +2826,8 @@ mod tests {
             r#"{"providers":{"disabled":["codex"]}}"#,
         )
         .unwrap();
-        let active_cache = Arc::new(ModelDiscoveryCache::new_with_isolation(
-            Some(&data_dir),
-            Some(home),
-            Some(bin_dir.display().to_string()),
-            false,
+        let active_cache = Arc::new(ModelDiscoveryCache::new_with_isolated_live_enabled(
+            &data_dir, home, &bin_dir,
         ));
         active_cache.trigger_host_quota_probe_if_needed(
             &db,
@@ -3115,12 +3155,8 @@ mod tests {
                 count_file.display()
             ),
         );
-        let cache = ModelDiscoveryCache::new_with_isolation(
-            Some(&data_dir),
-            Some(home_dir),
-            Some(bin_dir.display().to_string()),
-            false,
-        );
+        let cache =
+            ModelDiscoveryCache::new_with_isolated_live_enabled(&data_dir, home_dir, &bin_dir);
         let bin_path = bin_dir.join("codex");
         let fp = super::compute_fingerprint(&bin_path, None).expect("fp");
         let stale_entry = CachedProviderModels {
@@ -3281,12 +3317,8 @@ mod tests {
                 count_file.display()
             ),
         );
-        let cache = ModelDiscoveryCache::new_with_isolation(
-            Some(&data_dir),
-            Some(home_dir),
-            Some(bin_dir.display().to_string()),
-            false,
-        );
+        let cache =
+            ModelDiscoveryCache::new_with_isolated_live_enabled(&data_dir, home_dir, &bin_dir);
         let bin_path = bin_dir.join("codex");
         let fp = super::compute_fingerprint(&bin_path, None).expect("fp");
         cache.account_models.lock().expect("lock").insert(
@@ -3445,12 +3477,8 @@ mod tests {
         let claude_bin = bin_dir.join("claude");
         write_exec(&claude_bin, "#!/bin/sh\necho v1\n");
 
-        let cache = ModelDiscoveryCache::new_with_isolation(
-            Some(&data_dir),
-            Some(home.clone()),
-            Some(bin_dir.display().to_string()),
-            false,
-        );
+        let cache =
+            ModelDiscoveryCache::new_with_isolated_live_enabled(&data_dir, home.clone(), &bin_dir);
         let (d1, hit1) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
         assert!(!hit1);
         let (d2, hit2) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
