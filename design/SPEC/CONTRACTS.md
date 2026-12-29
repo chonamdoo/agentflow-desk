@@ -747,7 +747,12 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
   - **한 번만.** `id`는 대화, 턴, `name`으로 정한다. 서버를 다시 켜거나 끝 처리를 다시 해도 행이 늘지 않는다.
   - **실패하거나 멈춘 턴**이 만든 파일도 같은 규칙으로 등록한다.
   - **등록 실패**는 턴의 결과를 바꾸지 않는다.
-  - **읽기.** `GET /api/artifacts?sessionId=<id>&origin=turn`은 이 규칙으로 등록한 결과물만 새 것부터 준다. 다시 열어도 같은 목록이다. 앱은 직접 고르지 않는다. 내용과 정보는 기존 `GET /api/artifacts/:id`, `…/:id/meta`다.
+  - **읽기.** `GET /api/artifacts?sessionId=<id>&origin=turn`은 이 규칙으로 등록한 결과물만 새 것부터 준다. 다시 열어도 같은 목록이다. 앱은 직접 고르지 않는다. 목록 응답(`GET /api/artifacts`)은 `Cache-Control: no-store`다. 내용과 정보는 기존 `GET /api/artifacts/:id`, `…/:id/meta`다.
+  - **HTML 미리 보기 읽기.** `GET /api/artifacts/:id?view=html-preview&sessionId=<id>&itemId=<id>`는 `register_turn_results`가 `assistant_message`에 귀속한 `tres-<64 hex>` `file`·정규화 MIME `text/html` 결과만 읽기 전용 JSON `{ artifactId, sessionId, itemId, title, rawSource, htmlPreview }`로 돌려준다(`htmlPreview`는 `afdesk.html-preview/1` 정화 결과). 기존 원문 다운로드(`GET /api/artifacts/:id`, `view` 없음)는 바꾸지 않는다.
+    - `view`는 `html-preview`만 허용하며 `view`·`sessionId`·`itemId`는 중복·빈 값·앞뒤 공백·NUL을 거부한다.
+    - 기존 프로젝트 권한(`artifact_in_scope`), `sessionId`/`threadId`/`itemId`·실제 `assistant_message` 일치, 등록 크기·SHA-256 해시 일치, 실행 파일 차단, 기존 sandboxed/nofollow `read_pinned_file_bytes`, 크기 한도 `524,288`바이트(512 KiB), NUL 없는 strict UTF-8을 검증한다.
+    - 성공·오류 응답 모두 `Cache-Control: no-store`, `Content-Security-Policy: default-src 'none'; sandbox`, `X-Content-Type-Options: nosniff`를 붙이며 오류 응답에는 `rawSource`를 넣지 않는다.
+    - 오류 코드: `400`(`invalid_request`·`invalid_path`), `403`(`forbidden_file`), `404`(`artifact_not_found`), `409`(`artifact_integrity_mismatch`·`preview_changed`), `413`(`preview_too_large`), `422`(`invalid_utf8`).
   - **권한.** 지금 결과물 읽기 규칙 그대로다. `mobile:standard`와 `mobile:readonly`는 허용된 프로젝트의 것만 읽는다. 허용되지 않은 결과물은 목록에서 빠지고, 직접 부르면 `404 artifact_not_found`다. 휴대폰이 결과물을 만들거나 지우는 새 경로는 없다.
   - **사건.** 등록하면 기존 `artifact.created`를 보낸다. 프로젝트를 제한한 휴대폰에는 허용 프로젝트의 것만 보낸다.
   - **옛 자료.** 이전에 만든 파일과 이전 행은 그대로 둔다. `threadId`·`itemId`를 채워 넣지 않는다. 사람 첨부의 등록은 바꾸지 않는다.
