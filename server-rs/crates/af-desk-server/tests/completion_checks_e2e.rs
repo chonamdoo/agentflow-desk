@@ -1062,7 +1062,7 @@ async fn real_server_process_with_afdesk_b_off_env_closes_open_chains() {
 
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_af-desk-server"));
     let (mut server, port) = ServerProcess::start(
-        Command::new(&bin)
+        af_desk_server::git_env::command_std_without_git_env(&bin)
             .args([
                 "--port",
                 "0",

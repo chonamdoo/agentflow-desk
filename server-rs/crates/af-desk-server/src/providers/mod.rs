@@ -454,7 +454,7 @@ macro_rules! supported_providers {
                 }
             }
 
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             pub async fn probe_quota_isolated(
                 self,
                 data_dir: &Path,
@@ -2123,7 +2123,7 @@ pub trait QuotaProbe {
         account: Option<&Value>,
     ) -> impl Future<Output = Option<Vec<crate::cli_turn_types::CliRateLimitWindow>>> + Send;
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn probe_quota_isolated(
         &self,
         _data_dir: &Path,
