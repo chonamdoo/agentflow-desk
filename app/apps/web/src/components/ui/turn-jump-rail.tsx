@@ -232,6 +232,7 @@ export interface TurnJumpRailProps {
   readonly onJump: (item: TurnRailItem) => void;
   readonly announcement?: string;
   readonly className?: string;
+  readonly disableDesktopFallback?: boolean;
 }
 
 export function TurnJumpRail(props: TurnJumpRailProps) {
@@ -252,6 +253,7 @@ function TurnJumpRailInner({
   onJump,
   announcement: externalAnnouncement,
   className,
+  disableDesktopFallback = false,
 }: TurnJumpRailProps) {
   const { t } = useI18n();
   const helpId = useId();
@@ -535,6 +537,7 @@ function TurnJumpRailInner({
   }, [exploreGlobalIndex, exploreState, slots]);
 
   const desktopFallbackMobile =
+    !disableDesktopFallback &&
     !mobileViewport &&
     items.length >= 2 &&
     geometry.gap < MIN_RAIL_GAP &&

@@ -80,6 +80,7 @@ export function Transcript({
   hiddenDecisionBlockIds,
   hiddenDecisionBlocksByMessage,
   hideTurnRail = false,
+  disableDesktopFallback = false,
   className,
   contentClassName,
 }: {
@@ -102,6 +103,7 @@ export function Transcript({
   hiddenDecisionBlockIds?: ReadonlySet<string>;
   hiddenDecisionBlocksByMessage?: ReadonlyMap<string, ReadonlySet<string>>;
   hideTurnRail?: boolean;
+  disableDesktopFallback?: boolean;
   className?: string;
   contentClassName?: string;
 }) {
@@ -511,6 +513,7 @@ export function Transcript({
           loadingEarlier={Boolean(earlier?.loading)}
           scrollElement={scrollEl}
           contentElement={contentEl}
+          disableDesktopFallback={disableDesktopFallback}
           onJump={scrollToMessage}
           announcement={railAnnouncement}
         />

@@ -880,6 +880,33 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
       parent.remove();
     }
   });
+
+  it("keeps auxiliary panels hidden on desktop when disableDesktopFallback is set even with wide full-width content", () => {
+    setViewportMode({ width: 1100, coarse: false });
+    const items = makeRoomItems();
+    const box = makeMockBox(1100, 700);
+    vi.spyOn(box.content, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1100, 700));
+    const onJump = vi.fn();
+
+    render(
+      <TurnJumpRail
+        conversationKey="room:aux-panel"
+        items={items}
+        activeId={items[0]?.id ?? null}
+        jumpId={null}
+        scrollElement={box.scroller}
+        contentElement={box.content}
+        disableDesktopFallback
+        onJump={onJump}
+      />,
+    );
+
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
+    expect(screen.queryByTestId("turn-rail-mobile-trigger")).toBeNull();
+    expect(screen.queryByTestId("turn-rail-slider")).toBeNull();
+    fireEvent.keyDown(window, { key: "ArrowDown", altKey: true });
+    expect(onJump).not.toHaveBeenCalled();
+  });
 });
 
 describe("BotWorkspace group room TurnJumpRail integration", () => {
