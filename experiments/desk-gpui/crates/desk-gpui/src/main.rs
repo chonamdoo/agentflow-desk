@@ -5320,7 +5320,6 @@ impl DeskApp {
         let backend_for_bot_browser_caps = backend.clone();
         let backend_for_bot_browser_wall = backend.clone();
         let bot_delete_tx = backend.ui_tx.clone();
-        let backend_for_rt_toggle = backend.clone();
         let backend_for_rt_del = backend.clone();
         let backend_for_rt_dry = backend.clone();
         let backend_for_wf_dry = backend.clone();
@@ -5420,17 +5419,6 @@ impl DeskApp {
                             routine,
                             workflows: None,
                         });
-                    }),
-                    on_toggle_routine_paused: Arc::new(move |bot_id, routine_id, paused| {
-                        backend_for_rt_toggle.patch_bot_routine(
-                            bot_id,
-                            routine_id,
-                            desk_protocol::PatchBotRoutineRequest {
-                                paused: Some(paused),
-                                ..Default::default()
-                            },
-                            false,
-                        );
                     }),
                     on_delete_routine: Arc::new(move |bot_id, routine_id| {
                         backend_for_rt_del.delete_bot_routine(bot_id, routine_id, false);
@@ -18471,13 +18459,27 @@ impl DeskApp {
                     workflows.unwrap_or_else(|| self.bots_pane.read(cx).workflows_for_bot(&bot_id));
                 let host_mode = self.surface_state.host_mode.mode;
                 let estop_active = self.bots_pane.read(cx).estop_active();
-                let bot_options = self.bot_options.clone();
+                let (bot_options, mut workflows_by_bot) = {
+                    let bots_pane = self.bots_pane.read(cx);
+                    let mut opts = Vec::new();
+                    let mut wf_map = std::collections::BTreeMap::new();
+                    for bot in bots_pane.bots() {
+                        if bot.state.trim().eq_ignore_ascii_case("archived") {
+                            continue;
+                        }
+                        opts.push((bot.bot_id.clone(), display_bot_title(bot).to_string()));
+                        wf_map.insert(bot.bot_id.clone(), bots_pane.workflows_for_bot(&bot.bot_id));
+                    }
+                    (opts, wf_map)
+                };
+                workflows_by_bot.insert(bot_id.clone(), workflows.clone());
                 self.show_routine_modal = true;
                 self.pending_routine_focus = true;
                 self.pending_thread_focus = false;
                 self.pending_bot_focus = false;
                 self.routine_modal.update(cx, |modal, cx| {
                     modal.state.set_bot_options(bot_options);
+                    modal.state.set_workflows_by_bot(workflows_by_bot);
                     modal.state.reset_for_bot(
                         bot_id,
                         routine.as_ref(),

@@ -76,11 +76,125 @@ impl Screen<'_> {
         .await;
     }
 
-    fn routines(&self, base_url: &str) -> Vec<Value> {
-        let path = format!("/api/bots/{}/routines", self.bot_id);
+    fn routines_for(&self, base_url: &str, bot_id: &str) -> Vec<Value> {
+        let path = format!("/api/bots/{bot_id}/routines");
         let (status, body) = http_json(base_url, "GET", &path, Some(self.token), None);
         assert_eq!(status, 200, "{body}");
         body["routines"].as_array().expect("routines").clone()
+    }
+
+    fn routines(&self, base_url: &str) -> Vec<Value> {
+        self.routines_for(base_url, self.bot_id)
+    }
+
+    async fn open_schedule_detail(&self, cx: &mut AsyncApp, bot_id: &str, routine_id: &str) {
+        self.app
+            .read_with(cx, |app, _| {
+                app.backend
+                    .open_schedule_routine_for_edit(bot_id.to_string(), routine_id.to_string());
+            })
+            .expect("request routine detail");
+        wait_for(cx, "schedule detail form", WAIT, |cx| {
+            self.app
+                .read_with(cx, |app, cx| {
+                    app.show_routine_modal
+                        && app
+                            .routine_modal
+                            .read(cx)
+                            .state
+                            .editing_routine_id
+                            .as_deref()
+                            == Some(routine_id)
+                })
+                .unwrap_or(false)
+        })
+        .await;
+    }
+
+    pub(super) async fn verify_schedule_controls(
+        &self,
+        cx: &mut AsyncApp,
+        base_url: &str,
+        second_bot_id: &str,
+    ) {
+        let initial = self.routines(base_url);
+        assert_eq!(initial.len(), 1, "{initial:?}");
+        let routine_id = initial[0]["routineId"]
+            .as_str()
+            .expect("routineId")
+            .to_string();
+        assert_eq!(initial[0]["paused"], true, "{initial:?}");
+
+        self.open_new_schedule(cx).await;
+        self.app
+            .update(cx, |app, cx| {
+                app.routine_modal.update(cx, |modal, cx| {
+                    modal.state.select_bot(second_bot_id.to_string());
+                    modal
+                        .state
+                        .title_composer
+                        .replace_text_in_range(None, "보조 봇 점검");
+                    cx.notify();
+                });
+            })
+            .expect("switch target bot");
+        self.enter(cx, RoutineField::Title, None);
+        wait_for(cx, "second bot schedule saved", WAIT, |cx| {
+            self.app
+                .read_with(cx, |app, _| !app.show_routine_modal)
+                .unwrap_or(false)
+        })
+        .await;
+        let second = self.routines_for(base_url, second_bot_id);
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(second[0]["title"], "보조 봇 점검", "{second:?}");
+        assert_eq!(second[0]["paused"], true, "{second:?}");
+        assert_eq!(self.routines(base_url).len(), 1);
+
+        self.open_schedule_detail(cx, self.bot_id, &routine_id)
+            .await;
+        self.app
+            .update(cx, |app, cx| {
+                app.routine_modal.update(cx, |modal, cx| {
+                    modal.state.paused = false;
+                    cx.notify();
+                });
+            })
+            .expect("toggle detail resume");
+        self.enter(cx, RoutineField::Title, None);
+        wait_for(cx, "detail resume saved", WAIT, |cx| {
+            self.app
+                .read_with(cx, |app, _| !app.show_routine_modal)
+                .unwrap_or(false)
+        })
+        .await;
+        let resumed = self.routines(base_url);
+        assert_eq!(resumed[0]["paused"], false, "{resumed:?}");
+
+        self.open_schedule_detail(cx, self.bot_id, &routine_id)
+            .await;
+        self.app
+            .update(cx, |app, cx| {
+                app.routine_modal.update(cx, |modal, cx| {
+                    modal.state.paused = true;
+                    cx.notify();
+                });
+            })
+            .expect("toggle detail pause");
+        self.enter(cx, RoutineField::Title, None);
+        wait_for(cx, "detail pause saved", WAIT, |cx| {
+            self.app
+                .read_with(cx, |app, _| !app.show_routine_modal)
+                .unwrap_or(false)
+        })
+        .await;
+        let repaused = self.routines(base_url);
+        assert_eq!(repaused[0]["paused"], true, "{repaused:?}");
+        assert_eq!(
+            self.routines_for(base_url, second_bot_id)[0]["paused"],
+            true
+        );
+        eprintln!("SCHEDULE_CONTROLS_VERIFIED_ON_REAL_SERVER");
     }
 
     async fn open_new_schedule(&self, cx: &mut AsyncApp) {
@@ -289,6 +403,42 @@ impl Screen<'_> {
         let routines = self.routines(base_url);
         assert_eq!(routines.len(), 1, "{routines:?}");
         assert_ne!(routines[0]["title"], "view only PR");
+
+        let routine_id = routines[0]["routineId"]
+            .as_str()
+            .expect("routineId")
+            .to_string();
+        assert_eq!(routines[0]["paused"], true, "{routines:?}");
+        self.open_schedule_detail(cx, self.bot_id, &routine_id)
+            .await;
+        self.app
+            .update(cx, |app, cx| {
+                app.routine_modal.update(cx, |modal, cx| {
+                    modal.state.paused = false;
+                    cx.notify();
+                });
+            })
+            .expect("attempt view only resume");
+        self.enter(cx, RoutineField::Title, None);
+        wait_for(cx, "view only resume refused", WAIT, |cx| {
+            self.app
+                .read_with(cx, |app, cx| {
+                    app.show_routine_modal
+                        && app.routine_modal.read(cx).state.error_message.is_some()
+                })
+                .unwrap_or(false)
+        })
+        .await;
+        assert_eq!(
+            self.app
+                .read_with(cx, |app, cx| app.routine_modal.read(cx).state.paused)
+                .unwrap_or(true),
+            false
+        );
+        assert_eq!(self.routines(base_url)[0]["paused"], true);
+        self.open
+            .try_send(BackendMsg::CloseRoutineModal)
+            .expect("close detail modal");
         eprintln!("AUTO_CONTEXT_REFUSED_ON_VIEW_ONLY");
     }
 
@@ -297,6 +447,7 @@ impl Screen<'_> {
         assert_eq!(routines.len(), 1, "{routines:?}");
         assert_eq!(routines[0]["title"], title, "{routines:?}");
         assert_eq!(routines[0]["deepDrill"], true, "{routines:?}");
+        assert_eq!(routines[0]["paused"], true, "{routines:?}");
         assert!(title.contains("PR"), "{title}");
     }
 }

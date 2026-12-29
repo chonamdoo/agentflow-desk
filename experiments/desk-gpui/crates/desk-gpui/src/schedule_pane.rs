@@ -308,12 +308,11 @@ pub fn slice_day_overflow<T>(items: &[T], limit: usize) -> (&[T], usize) {
     }
 }
 
-/// Maps wire occurrence status strings to glyph, Korean label, and ADR-0008 status tone.
 pub fn resolve_effective_occurrence_status(paused: bool, raw_status: &str) -> &str {
     if paused
-        && !matches!(
+        && matches!(
             raw_status.trim().to_ascii_lowercase().as_str(),
-            "completed" | "done" | "succeeded" | "running" | "failed" | "error"
+            "upcoming" | "pending"
         )
     {
         "paused"
@@ -322,6 +321,21 @@ pub fn resolve_effective_occurrence_status(paused: bool, raw_status: &str) -> &s
     }
 }
 
+pub fn routine_status_spec(
+    paused: bool,
+    raw_state: &str,
+    lang: NaraDisplayLang,
+) -> (&'static str, &'static str, StatusTone) {
+    if paused || raw_state.trim().eq_ignore_ascii_case("paused") {
+        return ("⏸", lang.text("일시정지", "Paused"), StatusTone::Failed);
+    }
+    match raw_state.trim().to_ascii_lowercase().as_str() {
+        "enabled" | "active" => ("●", lang.text("활성", "Active"), StatusTone::Done),
+        _ => occurrence_status_spec(raw_state, lang),
+    }
+}
+
+/// Maps wire occurrence status strings to glyph, Korean label, and ADR-0008 status tone.
 pub fn occurrence_status_spec(
     status: &str,
     lang: NaraDisplayLang,
@@ -1967,10 +1981,8 @@ impl SchedulePane {
                     let bot_id = routine.bot_id.clone();
                     let routine_id = routine.routine_id.clone();
                     let is_paused = self.is_routine_paused(&routine.bot_id, &routine.routine_id);
-                    let (status_glyph, status_label, status_tone) = occurrence_status_spec(
-                        if is_paused { "paused" } else { &routine.state },
-                        lang,
-                    );
+                    let (status_glyph, status_label, status_tone) =
+                        routine_status_spec(is_paused, &routine.state, lang);
                     let del_armed = self.is_pending_delete(&routine.bot_id, &routine.routine_id);
                     let del_bot = routine.bot_id.clone();
                     let del_rt = routine.routine_id.clone();
@@ -2945,6 +2957,22 @@ mod tests {
             "paused"
         );
         assert_eq!(
+            resolve_effective_occurrence_status(true, "needs_you"),
+            "needs_you"
+        );
+        assert_eq!(
+            resolve_effective_occurrence_status(true, "missed"),
+            "missed"
+        );
+        assert_eq!(
+            resolve_effective_occurrence_status(true, "skipped"),
+            "skipped"
+        );
+        assert_eq!(
+            resolve_effective_occurrence_status(true, "cancelled"),
+            "cancelled"
+        );
+        assert_eq!(
             resolve_effective_occurrence_status(true, "running"),
             "running"
         );
@@ -2959,6 +2987,14 @@ mod tests {
         assert_eq!(
             resolve_effective_occurrence_status(false, "upcoming"),
             "upcoming"
+        );
+        assert_eq!(
+            routine_status_spec(false, "enabled", NaraDisplayLang::Ko).1,
+            "활성"
+        );
+        assert_eq!(
+            routine_status_spec(true, "enabled", NaraDisplayLang::Ko).1,
+            "일시정지"
         );
     }
 }

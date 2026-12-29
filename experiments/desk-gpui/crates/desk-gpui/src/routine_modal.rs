@@ -4,6 +4,7 @@ use crate::theme::dim;
 use crate::ui_components::{
     render_danger_notice, render_fixed_wrap_row_tight, render_padded_section_column,
 };
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -38,6 +39,8 @@ pub const PRESET_TIMEZONES: [&str; 5] = [
     "America/New_York",
     "Europe/London",
 ];
+
+const MAX_INTERVAL_MINUTES: u32 = 365 * 24 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SchedulePresetMode {
@@ -237,6 +240,7 @@ pub struct RoutineModalState {
     pub critical: bool,
     pub selected_workflow_id: Option<String>,
     pub available_workflows: Vec<WorkflowDefinitionRecord>,
+    pub workflows_by_bot: BTreeMap<String, Vec<WorkflowDefinitionRecord>>,
     pub host_mode: HostMode,
     pub estop_active: bool,
     pub submitting: bool,
@@ -273,6 +277,7 @@ impl Default for RoutineModalState {
             critical: false,
             selected_workflow_id: None,
             available_workflows: Vec::new(),
+            workflows_by_bot: BTreeMap::new(),
             host_mode: HostMode::Normal,
             estop_active: false,
             submitting: false,
@@ -293,6 +298,8 @@ impl RoutineModalState {
         estop_active: bool,
     ) {
         self.bot_id = bot_id;
+        self.workflows_by_bot
+            .insert(self.bot_id.clone(), workflows.clone());
         self.available_workflows = workflows;
         self.host_mode = host_mode;
         self.estop_active = estop_active;
@@ -317,10 +324,16 @@ impl RoutineModalState {
             }
             self.mode = SchedulePresetMode::from_wire(routine.schedule_mode.as_deref());
             let arg = match self.mode {
-                SchedulePresetMode::Interval => routine
-                    .interval_minutes
-                    .map(|m| m.to_string())
-                    .unwrap_or_else(|| "15".to_string()),
+                SchedulePresetMode::Interval => {
+                    let mins = routine.interval_minutes.unwrap_or(0);
+                    let hours = routine.interval_hours.unwrap_or(0);
+                    let total = mins.saturating_add(hours.saturating_mul(60));
+                    if total > 0 {
+                        total.min(MAX_INTERVAL_MINUTES).to_string()
+                    } else {
+                        "15".to_string()
+                    }
+                }
                 SchedulePresetMode::Custom => routine
                     .cron
                     .clone()
@@ -478,16 +491,34 @@ impl RoutineModalState {
         self.bot_options = options;
     }
 
+    pub fn set_workflows_by_bot(
+        &mut self,
+        workflows_by_bot: BTreeMap<String, Vec<WorkflowDefinitionRecord>>,
+    ) {
+        self.workflows_by_bot = workflows_by_bot;
+    }
+
     pub fn select_bot(&mut self, bot_id: String) {
         if self.editing_routine_id.is_some() || self.bot_id == bot_id {
             return;
         }
         self.bot_id = bot_id;
         self.selected_workflow_id = None;
-        self.available_workflows.clear();
+        self.available_workflows = self
+            .workflows_by_bot
+            .get(&self.bot_id)
+            .cloned()
+            .unwrap_or_default();
         if self.error_message.as_deref() == Some("선택된 봇이 없습니다.") {
             self.error_message = None;
         }
+    }
+
+    fn parsed_interval_minutes(&self) -> Option<u32> {
+        let arg = self.schedule_arg_composer.text().trim();
+        arg.parse::<u32>()
+            .ok()
+            .filter(|v| (1..=MAX_INTERVAL_MINUTES).contains(v))
     }
 
     fn resolved_bot_label(&self) -> String {
@@ -534,6 +565,19 @@ impl RoutineModalState {
             }
             _ => {}
         }
+        if self.mode == SchedulePresetMode::Interval {
+            let Some(mins) = self.parsed_interval_minutes() else {
+                return Err("간격(분)은 1~525600 사이 정수로 입력해 주세요.");
+            };
+            let Some(offset_minutes) = resolve_preview_tz_offset_minutes(self.timezone()) else {
+                return Err("알 수 없는 시간대라 다음 실행 미리보기를 계산할 수 없습니다.");
+            };
+            let runs = expand_next_interval_runs(mins, now_ms, offset_minutes, count);
+            if runs.is_empty() {
+                return Err("이 주기에 맞는 다음 실행 시각을 찾지 못했습니다.");
+            }
+            return Ok(runs);
+        }
         let Some(cron) = self.preview_cron() else {
             return Err("입력한 주기 형식이 올바르지 않아 미리보기를 계산할 수 없습니다.");
         };
@@ -551,7 +595,10 @@ impl RoutineModalState {
         let arg = self.schedule_arg_composer.text().trim();
         match self.mode {
             SchedulePresetMode::Interval => {
-                let mins = arg.parse::<u32>().ok().filter(|v| *v >= 1 && *v <= 59)?;
+                let mins = arg
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|v| *v >= 1 && *v <= 59 && 60 % *v == 0)?;
                 Some(format!("*/{mins} * * * *"))
             }
             SchedulePresetMode::Daily => {
@@ -625,7 +672,9 @@ impl RoutineModalState {
         if schedule_changed
             && !matches!(
                 self.mode,
-                SchedulePresetMode::FirstChat | SchedulePresetMode::Off
+                SchedulePresetMode::FirstChat
+                    | SchedulePresetMode::Off
+                    | SchedulePresetMode::Interval
             )
             && cron.is_none()
         {
@@ -635,7 +684,6 @@ impl RoutineModalState {
                 {
                     "기존 주간 일정에서 요일을 확인할 수 없어 시간을 바꿀 수 없습니다."
                 }
-                SchedulePresetMode::Interval => "간격(분)은 1~59 사이 정수로 입력해 주세요.",
                 SchedulePresetMode::Custom => "Cron 식은 공백으로 구분된 5개 필드로 입력해 주세요.",
                 SchedulePresetMode::Monthly => {
                     "월간 실행은 '일:HH:MM' 또는 'HH:MM' 형식으로 입력해 주세요."
@@ -645,7 +693,15 @@ impl RoutineModalState {
             .to_string());
         }
         let interval_minutes = if schedule_changed && self.mode == SchedulePresetMode::Interval {
-            arg.parse::<u32>().ok()
+            let Some(mins) = self.parsed_interval_minutes() else {
+                return Err("간격(분)은 1~525600 사이 정수로 입력해 주세요.".to_string());
+            };
+            Some(mins)
+        } else {
+            None
+        };
+        let interval_hours = if schedule_changed && self.mode == SchedulePresetMode::Interval {
+            Some(0)
         } else {
             None
         };
@@ -732,6 +788,7 @@ impl RoutineModalState {
                     days_of_week,
                     day_of_month,
                     interval_minutes,
+                    interval_hours,
                     timezone: (self.timezone_idx != edit.timezone_idx)
                         .then(|| self.timezone().to_string()),
                     paused: (self.paused != edit.paused).then_some(self.paused),
@@ -758,7 +815,7 @@ impl RoutineModalState {
                     days_of_week,
                     day_of_month,
                     interval_minutes,
-                    interval_hours: None,
+                    interval_hours,
                     timezone: Some(self.timezone().to_string()),
                     paused: Some(true),
                     missed_policy: Some(self.missed_policy.wire_value().to_string()),
@@ -800,10 +857,22 @@ fn is_dst_observed_zone(raw: &str) -> bool {
             | "america/denver"
             | "america/chicago"
             | "america/new_york"
+            | "america/toronto"
+            | "america/vancouver"
+            | "america/mexico_city"
             | "europe/london"
             | "europe/berlin"
             | "europe/paris"
+            | "europe/amsterdam"
+            | "europe/brussels"
+            | "europe/madrid"
+            | "europe/rome"
+            | "europe/stockholm"
+            | "europe/zurich"
+            | "europe/athens"
+            | "europe/helsinki"
             | "australia/sydney"
+            | "pacific/auckland"
     )
 }
 
@@ -815,13 +884,27 @@ fn resolve_preview_tz_offset_minutes(raw: &str) -> Option<i32> {
     let named = match trimmed.to_ascii_lowercase().as_str() {
         "asia/seoul" | "asia/tokyo" | "kst" | "jst" => Some(540),
         "utc" | "etc/utc" | "gmt" | "europe/london" => Some(0),
-        "america/los_angeles" | "pst" => Some(-480),
-        "america/denver" | "mst" => Some(-420),
-        "america/chicago" | "cst" => Some(-360),
-        "america/new_york" | "est" => Some(-300),
-        "europe/berlin" | "europe/paris" | "cet" => Some(60),
-        "asia/shanghai" | "asia/singapore" | "asia/hong_kong" => Some(480),
+        "america/los_angeles" | "america/vancouver" | "pst" => Some(-480),
+        "america/denver" | "america/phoenix" | "mst" => Some(-420),
+        "america/chicago" | "america/mexico_city" | "cst" => Some(-360),
+        "america/new_york" | "america/toronto" | "est" => Some(-300),
+        "america/sao_paulo" => Some(-180),
+        "europe/berlin" | "europe/paris" | "europe/amsterdam" | "europe/brussels"
+        | "europe/madrid" | "europe/rome" | "europe/stockholm" | "europe/zurich" | "cet" => {
+            Some(60)
+        }
+        "europe/athens" | "europe/helsinki" => Some(120),
+        "europe/moscow" => Some(180),
+        "asia/dubai" => Some(240),
+        "asia/karachi" => Some(300),
+        "asia/kolkata" | "asia/calcutta" | "ist" => Some(330),
+        "asia/dhaka" => Some(360),
+        "asia/bangkok" | "asia/jakarta" | "asia/ho_chi_minh" => Some(420),
+        "asia/shanghai" | "asia/singapore" | "asia/hong_kong" | "asia/taipei" | "asia/manila"
+        | "asia/kuala_lumpur" => Some(480),
         "australia/sydney" => Some(600),
+        "pacific/auckland" => Some(720),
+        "pacific/honolulu" => Some(-600),
         _ => None,
     };
     if named.is_some() {
@@ -936,6 +1019,49 @@ fn parse_preview_cron_field(
         }
     }
     out.iter().any(|&v| v)
+}
+
+fn expand_next_interval_runs(
+    interval_minutes: u32,
+    now_ms: i64,
+    tz_offset_minutes: i32,
+    limit: usize,
+) -> Vec<String> {
+    if interval_minutes == 0 || limit == 0 {
+        return Vec::new();
+    }
+    let start_ms = now_ms
+        .div_euclid(60_000)
+        .saturating_add(1)
+        .saturating_mul(60_000);
+    let step_ms = i64::from(interval_minutes).saturating_mul(60_000);
+    let offset_ms = i64::from(tz_offset_minutes).saturating_mul(60_000);
+    let shifted_start = start_ms.saturating_add(offset_ms);
+    let rem = shifted_start.rem_euclid(step_ms);
+    let first_shifted = if rem == 0 {
+        shifted_start
+    } else {
+        shifted_start.saturating_add(step_ms - rem)
+    };
+    let mut cur = first_shifted.saturating_sub(offset_ms);
+    let mut out = Vec::with_capacity(limit);
+    while out.len() < limit {
+        let (date, hour, minute) = local_date_time_from_utc_ms(cur, tz_offset_minutes);
+        out.push(format!(
+            "{:04}-{:02}-{:02} ({}) {:02}:{:02}",
+            date.year,
+            date.month,
+            date.day,
+            weekday_label(weekday_mon0(date), NaraDisplayLang::Ko),
+            hour,
+            minute
+        ));
+        match cur.checked_add(step_ms) {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    out
 }
 
 fn expand_next_cron_runs(
@@ -1727,6 +1853,11 @@ impl Render for RoutineModal {
         let cron_preview = self.state.preview_cron().unwrap_or_else(|| {
             if self.state.mode == SchedulePresetMode::FirstChat {
                 "첫 대화 시 1회 자동 실행 (Cron 없음)".to_string()
+            } else if self.state.mode == SchedulePresetMode::Interval {
+                self.state
+                    .parsed_interval_minutes()
+                    .map(|mins| format!("간격 실행 (매 {mins}분)"))
+                    .unwrap_or_else(|| "간격(분) 확인 필요".to_string())
             } else {
                 "비주기 (자동 Cron 없음)".to_string()
             }
@@ -2933,23 +3064,36 @@ mod tests {
     }
 
     #[test]
-    fn target_bot_switch_preserves_draft_and_clears_stale_workflow() {
+    fn target_bot_switch_preserves_draft_and_switches_workflows() {
         let mut state = RoutineModalState::default();
+        let wf_a = WorkflowDefinitionRecord {
+            workflow_id: "wf-a".to_string(),
+            bot_id: "bot-a".to_string(),
+            version: 1,
+            name: "A 흐름".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        let wf_b = WorkflowDefinitionRecord {
+            workflow_id: "wf-b".to_string(),
+            bot_id: "bot-b".to_string(),
+            version: 1,
+            name: "B 흐름".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
         state.set_bot_options(vec![
             ("bot-a".to_string(), "기획 봇".to_string()),
             ("bot-b".to_string(), "리뷰 봇".to_string()),
         ]);
+        state.set_workflows_by_bot(BTreeMap::from([
+            ("bot-a".to_string(), vec![wf_a.clone()]),
+            ("bot-b".to_string(), vec![wf_b]),
+        ]));
         state.reset_for_bot(
             "bot-a".to_string(),
             None,
-            vec![WorkflowDefinitionRecord {
-                workflow_id: "wf-a".to_string(),
-                bot_id: "bot-a".to_string(),
-                version: 1,
-                name: "A 흐름".to_string(),
-                enabled: true,
-                ..Default::default()
-            }],
+            vec![wf_a],
             HostMode::Normal,
             false,
         );
@@ -2968,12 +3112,130 @@ mod tests {
         assert_eq!(state.timezone_idx, 1);
         assert!(state.paused);
         assert!(state.selected_workflow_id.is_none());
-        assert!(state.available_workflows.is_empty());
+        assert_eq!(state.available_workflows.len(), 1);
+        assert_eq!(state.available_workflows[0].workflow_id, "wf-b");
         assert_eq!(state.error_message.as_deref(), Some("서버 오류"));
 
         state.editing_routine_id = Some("rt-1".to_string());
         state.select_bot("bot-a".to_string());
         assert_eq!(state.bot_id, "bot-b");
+    }
+
+    #[test]
+    fn interval_preview_and_edit_match_server_division_and_hour_fields() {
+        let now_ms = 1_798_502_400_000_i64;
+        let mut state = RoutineModalState {
+            bot_id: "bot-1".to_string(),
+            mode: SchedulePresetMode::Interval,
+            timezone_idx: 1,
+            ..Default::default()
+        };
+        state
+            .title_composer
+            .replace_text_in_range(None, "45분 점검");
+        state.schedule_arg_composer.clear();
+        state
+            .schedule_arg_composer
+            .replace_text_in_range(None, "45");
+        assert!(state.preview_cron().is_none());
+        assert_eq!(
+            state.preview_next_runs(now_ms, 3).expect("45m runs"),
+            vec![
+                "2026-12-29 (화) 00:45",
+                "2026-12-29 (화) 01:30",
+                "2026-12-29 (화) 02:15",
+            ]
+        );
+
+        let existing = BotRoutineSummary {
+            routine_id: "rt-hours".to_string(),
+            schedule_mode: Some("interval".to_string()),
+            interval_hours: Some(2),
+            title: Some("2시간 점검".to_string()),
+            timezone: Some("Asia/Kolkata".to_string()),
+            paused: Some(true),
+            ..Default::default()
+        };
+        state.reset_for_bot(
+            "bot-1".to_string(),
+            Some(&existing),
+            Vec::new(),
+            HostMode::Normal,
+            false,
+        );
+        assert_eq!(state.schedule_arg_composer.text(), "120");
+        assert_eq!(state.timezone(), "Asia/Kolkata");
+        assert_eq!(
+            state.preview_next_runs(now_ms, 3).expect("kolkata 120m"),
+            vec![
+                "2026-12-29 (화) 06:00",
+                "2026-12-29 (화) 08:00",
+                "2026-12-29 (화) 10:00",
+            ]
+        );
+
+        state.schedule_arg_composer.clear();
+        state
+            .schedule_arg_composer
+            .replace_text_in_range(None, "90");
+        let RoutineSavePayload::Patch { patch, .. } = state.build_payload().expect("90m patch")
+        else {
+            panic!("expected patch");
+        };
+        assert_eq!(patch.interval_minutes, Some(90));
+        assert_eq!(patch.interval_hours, Some(0));
+        assert!(patch.cron.is_none());
+        assert!(patch.paused.is_none());
+    }
+
+    #[test]
+    fn canonical_weekdays_and_numeric_cron_dow_preview_identically() {
+        let now_ms = 1_798_502_400_000_i64;
+        let routine_named = BotRoutineSummary {
+            routine_id: "rt-dow-named".to_string(),
+            schedule_mode: Some("weekly".to_string()),
+            time_of_day: Some("09:00".to_string()),
+            days_of_week: Some(vec!["mon".into(), "wed".into(), "fri".into()]),
+            timezone: Some("Asia/Bangkok".to_string()),
+            paused: Some(true),
+            ..Default::default()
+        };
+        let routine_cron = BotRoutineSummary {
+            routine_id: "rt-dow-num".to_string(),
+            schedule_mode: Some("weekly".to_string()),
+            time_of_day: Some("09:00".to_string()),
+            cron: Some("0 9 * * 1,3,5".to_string()),
+            timezone: Some("Asia/Bangkok".to_string()),
+            paused: Some(true),
+            ..Default::default()
+        };
+        let mut a = RoutineModalState::default();
+        a.reset_for_bot(
+            "bot".into(),
+            Some(&routine_named),
+            vec![],
+            HostMode::Normal,
+            false,
+        );
+        let mut b = RoutineModalState::default();
+        b.reset_for_bot(
+            "bot".into(),
+            Some(&routine_cron),
+            vec![],
+            HostMode::Normal,
+            false,
+        );
+        let runs_a = a.preview_next_runs(now_ms, 3).expect("named dow runs");
+        let runs_b = b.preview_next_runs(now_ms, 3).expect("numeric dow runs");
+        assert_eq!(runs_a, runs_b);
+        assert_eq!(
+            runs_a,
+            vec![
+                "2026-12-30 (수) 09:00",
+                "2027-01-01 (금) 09:00",
+                "2027-01-04 (월) 09:00",
+            ]
+        );
     }
 
     #[test]
