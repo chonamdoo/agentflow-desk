@@ -1,5 +1,5 @@
 use super::{CenterMode, DeskApp, ProjectTab, home_start_fresh_button_label};
-use crate::diff_pane::InspectorTab;
+use crate::diff_pane::{ChangedFileSummary, InspectorTab};
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::ActiveRightPanel;
 use crate::remote_access::host_place_label;
@@ -9,17 +9,144 @@ use crate::theme::{
     type_scale,
 };
 use crate::ui_components::choice_menu::{ChoiceMenu, Entry};
-use crate::ui_components::nara::{NaraDisplayLang, UiCopyKey, nara_rstack};
+use crate::ui_components::nara::{
+    NaraDisplayLang, NaraFlowStep, PartState, RunningServerActions, RunningServerItem, UiCopyKey,
+    nara_flow, nara_rstack, nara_running_servers_section_interactive, running_server_open_url,
+};
 use crate::ui_components::render_toolbar_icon_button;
+use crate::workbench_git_pane::WorkbenchSectionTab;
 use crate::workflow_progress::WorkflowDrawer;
+use desk_protocol::{
+    SessionArtifactRecord, SessionFlowResponse, SessionFlowStep, SessionGithubResponse,
+    SessionWorkItem,
+};
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, FontWeight, Hsla, IntoElement, Pixels, Stateful, Window,
-    div, prelude::*, px, rgb, rgba,
+    AnyElement, App, Bounds, ClipboardItem, Context, Div, FontWeight, Hsla, IntoElement, Pixels,
+    Stateful, Window, div, prelude::*, px, rgb, rgba,
 };
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub(super) type HostRowAnchor = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct OverviewSessionData {
+    pub(super) session_id: Option<String>,
+    pub(super) request_seq: u64,
+    pub(super) flow_steps: Vec<SessionFlowStep>,
+    pub(super) artifacts: Vec<SessionArtifactRecord>,
+    pub(super) github: Option<SessionGithubResponse>,
+    pub(super) diff_additions: u64,
+    pub(super) diff_deletions: u64,
+}
+
+impl OverviewSessionData {
+    pub(super) fn reset_for_session(&mut self, session_id: Option<String>) -> u64 {
+        self.request_seq = self.request_seq.wrapping_add(1);
+        self.session_id = session_id;
+        self.flow_steps.clear();
+        self.artifacts.clear();
+        self.github = None;
+        self.diff_additions = 0;
+        self.diff_deletions = 0;
+        self.request_seq
+    }
+
+    pub(super) fn set_diff_stats(&mut self, additions: u64, deletions: u64) {
+        self.diff_additions = additions;
+        self.diff_deletions = deletions;
+    }
+
+    pub(super) fn accept_fetched(
+        &mut self,
+        session_id: &str,
+        request_seq: u64,
+        flow: Option<SessionFlowResponse>,
+        artifacts: Option<Vec<SessionArtifactRecord>>,
+        github: Option<SessionGithubResponse>,
+    ) -> bool {
+        if self.session_id.as_deref() != Some(session_id) || self.request_seq != request_seq {
+            return false;
+        }
+        if let Some(flow) = flow {
+            self.flow_steps = flow.steps;
+        }
+        if let Some(artifacts) = artifacts {
+            self.artifacts = artifacts;
+        }
+        if let Some(github) = github {
+            self.github = Some(github);
+        }
+        true
+    }
+}
+
+pub(super) fn sum_changed_file_line_counts(files: &[ChangedFileSummary]) -> (u64, u64) {
+    files.iter().fold((0u64, 0u64), |(add, del), file| {
+        (
+            add.saturating_add(file.additions),
+            del.saturating_add(file.deletions),
+        )
+    })
+}
+
+pub(super) fn format_diff_overview_badge(
+    file_count: usize,
+    additions: u64,
+    deletions: u64,
+) -> String {
+    if additions > 0 || deletions > 0 {
+        format!("+{additions} \u{2212}{deletions}")
+    } else {
+        file_count.min(99).to_string()
+    }
+}
+
+pub(crate) fn summarize_work_items_progress(items: &[SessionWorkItem]) -> Option<(usize, usize)> {
+    if items.is_empty() {
+        return None;
+    }
+    let done = items
+        .iter()
+        .filter(|item| item.status == "verified_done")
+        .count();
+    Some((done, items.len()))
+}
+
+pub(super) fn format_work_items_progress_badge(done: usize, total: usize) -> String {
+    format!("{done}/{total}")
+}
+
+pub(super) fn map_flow_steps(steps: &[SessionFlowStep]) -> Vec<NaraFlowStep> {
+    if steps.len() < 2 {
+        return Vec::new();
+    }
+    steps
+        .iter()
+        .map(|step| {
+            let state = match step.status.trim().to_ascii_lowercase().as_str() {
+                "waiting" | "needs_input" | "blocked" => PartState::Waiting,
+                "failed" | "error" => PartState::Failed,
+                "done" | "completed" | "merged" => PartState::Done,
+                "running" | "in_progress" | "active" => PartState::Running,
+                _ => PartState::Empty,
+            };
+            NaraFlowStep {
+                label: step.label.clone(),
+                owner: step.owner.clone(),
+                state,
+            }
+        })
+        .collect()
+}
+
+pub(super) fn running_server_copied_notice(url: &str, lang: NaraDisplayLang) -> String {
+    match lang {
+        NaraDisplayLang::Ko => format!("서버 주소를 복사했어요: {url}"),
+        NaraDisplayLang::En => format!("Copied server URL: {url}"),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OverviewPlacement {
@@ -279,7 +406,9 @@ impl DeskApp {
                         UiCopyKey::SidebarUsage.text(lang),
                         palette,
                     )
-                    .when(self.usage_overlay.open, |button| button.bg(rgba(palette.sel)))
+                    .when(self.usage_overlay.open, |button| {
+                        button.bg(rgba(palette.sel))
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_usage_overlay(cx);
                     })),
@@ -359,6 +488,83 @@ impl DeskApp {
         host_place_label(self.is_cloud_target_selected(), computer)
     }
 
+    pub(super) fn refresh_overview_session_data(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let request_seq = self
+            .overview_session_data
+            .reset_for_session(Some(sid.to_string()));
+        let Some(client) = self.backend.current_desk_client() else {
+            return;
+        };
+        let session_id = sid.to_string();
+        let req_sid = session_id.clone();
+        let read = self.backend.runtime.spawn(async move {
+            let (flow, artifacts, github) = tokio::join!(
+                client.get_session_flow(&req_sid),
+                client.list_session_artifacts(&req_sid),
+                client.get_session_github(&req_sid),
+            );
+            (flow.ok().flatten(), artifacts.ok(), github.ok())
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((flow, artifacts, github)) = read.await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if app.overview_session_data.accept_fetched(
+                    &session_id,
+                    request_seq,
+                    flow,
+                    artifacts,
+                    github,
+                ) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_results_artifacts_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.right_panel.close_image_preview();
+        self.set_diff_drawer_open(true, cx);
+        self.diff_manual_override = Some(true);
+        self.hydrate_diff_if_needed(cx);
+        self.diff_pane
+            .update(cx, |pane, cx| pane.set_tab(InspectorTab::Files, cx));
+        self.diff_pane.read(cx).focus_handle.focus(window);
+        cx.notify();
+    }
+
+    fn open_github_workbench_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.right_panel.close_image_preview();
+        self.set_diff_drawer_open(true, cx);
+        self.diff_manual_override = Some(true);
+        self.hydrate_diff_if_needed(cx);
+        self.diff_pane.update(cx, |pane, cx| {
+            pane.set_tab(InspectorTab::Workbench, cx);
+            pane.workbench_git.update(cx, |wb, cx| {
+                wb.set_tab(WorkbenchSectionTab::GitAndGithub, cx)
+            });
+        });
+        self.diff_pane.read(cx).focus_handle.focus(window);
+        cx.notify();
+    }
+
+    fn open_running_server_url(&mut self, srv: &RunningServerItem, cx: &mut Context<Self>) {
+        if let Some(url) = running_server_open_url(srv) {
+            cx.open_url(&url);
+        }
+    }
+
+    fn copy_running_server_url(&mut self, srv: &RunningServerItem, cx: &mut Context<Self>) {
+        if let Some(url) = running_server_open_url(srv) {
+            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+            self.action_notice =
+                Some((running_server_copied_notice(&url, self.display_lang), false));
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_overview(
         &self,
         confirm_count: usize,
@@ -386,20 +592,32 @@ impl DeskApp {
                 &mut servers,
                 self.active_project().map(|p| p.id.as_str()),
             );
-            div()
-                .id("overview-running-servers-toggle")
-                .w_full()
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.running_servers_expanded = !this.running_servers_expanded;
-                    cx.notify();
-                }))
-                .child(crate::ui_components::nara::nara_running_servers_section(
+            let app_toggle = cx.entity().clone();
+            let app_open = cx.entity().clone();
+            let app_copy = cx.entity().clone();
+            let actions = RunningServerActions {
+                on_toggle: Some(Arc::new(move |_, cx| {
+                    app_toggle.update(cx, |this, cx| {
+                        this.running_servers_expanded = !this.running_servers_expanded;
+                        cx.notify();
+                    });
+                })),
+                on_open: Some(Arc::new(move |srv, _, cx| {
+                    app_open.update(cx, |this, cx| this.open_running_server_url(srv, cx));
+                })),
+                on_copy: Some(Arc::new(move |srv, _, cx| {
+                    app_copy.update(cx, |this, cx| this.copy_running_server_url(srv, cx));
+                })),
+            };
+            div().id("overview-running-servers").w_full().child(
+                nara_running_servers_section_interactive(
                     &servers,
                     self.running_servers_expanded,
+                    actions,
                     lang,
                     palette,
-                ))
+                ),
+            )
         } else if self.surface_state.host_resources.is_none() {
             div()
                 .id("overview-running-servers-loading")
@@ -430,23 +648,164 @@ impl DeskApp {
             .flex_col()
             .gap(px(space::S2U))
             .child(self.render_host_row(palette, cx))
-            .child(div().w_full().h(px(nara_layout::ONE_PX)).bg(rgba(palette.line)))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(nara_layout::ONE_PX))
+                    .bg(rgba(palette.line)),
+            )
             .child(running_servers_section)
-            .child(div().w_full().h(px(nara_layout::ONE_PX)).bg(rgba(palette.line)));
+            .child(
+                div()
+                    .w_full()
+                    .h(px(nara_layout::ONE_PX))
+                    .bg(rgba(palette.line)),
+            );
         let mut has_summary_rows = false;
-        if holds_conversation(self.center_mode) && self.diff_file_count > 0 {
+        let in_conversation = holds_conversation(self.center_mode);
+        let active_sid = self.active_session_id.as_deref();
+        let data_matches_session =
+            active_sid.is_some() && self.overview_session_data.session_id.as_deref() == active_sid;
+        if in_conversation && data_matches_session {
+            let flow_steps = map_flow_steps(&self.overview_session_data.flow_steps);
+            if flow_steps.len() >= 2 {
+                has_summary_rows = true;
+                content = content.child(
+                    div()
+                        .id("overview-flow-section")
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(space::S2U))
+                        .py(px(space::S1_5U))
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S1_5U))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(space::S2U))
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg3))
+                                        .child(lang.text("진행", "Progress")),
+                                )
+                                .child(
+                                    div()
+                                        .id("overview-flow-detail-btn")
+                                        .px(px(space::S1_5U))
+                                        .py(px(space::S0_5U))
+                                        .rounded(px(radius::SM))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(palette.hov)))
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
+                                        .text_color(rgb(palette.fg2))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.inspect_workflow(cx);
+                                        }))
+                                        .child(lang.text("자세히", "Details")),
+                                ),
+                        )
+                        .child(nara_flow(&flow_steps, palette)),
+                );
+            }
+            let artifact_count = self.overview_session_data.artifacts.len();
+            if artifact_count > 0 {
+                has_summary_rows = true;
+                content = content.child(
+                    render_primary_sidebar_row(
+                        "overview-artifacts-btn",
+                        IconName::File,
+                        lang.text("결과", "Results"),
+                        false,
+                        badge(artifact_count, StatusTone::Done),
+                        palette,
+                    )
+                    .tab_index(0)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_results_artifacts_pane(window, cx);
+                    })),
+                );
+            }
+        }
+        if in_conversation
+            && let Some(sid) = active_sid
+            && let Some((done, total)) = self
+                .thread_pane
+                .read(cx)
+                .work_items_summary_for_session(sid)
+        {
             has_summary_rows = true;
+            let tone = if done == total {
+                StatusTone::Done
+            } else {
+                StatusTone::Running
+            };
+            content = content.child(
+                render_primary_sidebar_row(
+                    "overview-work-items-btn",
+                    IconName::Check,
+                    lang.text("할 일", "Tasks"),
+                    false,
+                    Some((format_work_items_progress_badge(done, total), tone)),
+                    palette,
+                )
+                .tab_index(0)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.thread_pane
+                        .update(cx, |pane, cx| pane.open_work_items_panel(cx));
+                })),
+            );
+        }
+        if in_conversation && self.diff_file_count > 0 {
+            has_summary_rows = true;
+            let diff_badge = format_diff_overview_badge(
+                self.diff_file_count,
+                self.overview_session_data.diff_additions,
+                self.overview_session_data.diff_deletions,
+            );
             content = content.child(
                 render_primary_sidebar_row(
                     "overview-diff-btn",
                     IconName::Diff,
                     lang.text("Diff", "Diff"),
                     false,
-                    badge(self.diff_file_count, StatusTone::Running),
+                    Some((diff_badge, StatusTone::Running)),
                     palette,
                 )
                 .tab_index(0)
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_diff_pane(window, cx))),
+            );
+        }
+        if in_conversation
+            && data_matches_session
+            && let Some(github_count) = self
+                .overview_session_data
+                .github
+                .as_ref()
+                .map(SessionGithubResponse::linked_count)
+                .filter(|&count| count > 0)
+        {
+            has_summary_rows = true;
+            content = content.child(
+                render_primary_sidebar_row(
+                    "overview-github-btn",
+                    IconName::Link,
+                    lang.text("이슈 · PR", "Issues · PRs"),
+                    false,
+                    badge(github_count, StatusTone::Running),
+                    palette,
+                )
+                .tab_index(0)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_github_workbench_pane(window, cx);
+                })),
             );
         }
         if self.center_mode == CenterMode::Bots {
@@ -711,5 +1070,136 @@ mod tests {
         );
         assert!(!expanded.pip_collapsed);
         assert_eq!(expanded.pip_height, nara_layout::PIP_DEFAULT_HEIGHT_PX);
+    }
+
+    #[test]
+    fn overview_flow_mapping_hides_single_step_and_maps_states() {
+        let single = vec![SessionFlowStep {
+            label: "Plan".to_string(),
+            owner: "Planner".to_string(),
+            status: "running".to_string(),
+        }];
+        assert!(map_flow_steps(&single).is_empty());
+
+        let multi = vec![
+            SessionFlowStep {
+                label: "Plan".to_string(),
+                owner: "Planner".to_string(),
+                status: "done".to_string(),
+            },
+            SessionFlowStep {
+                label: "Build".to_string(),
+                owner: "Builder".to_string(),
+                status: "running".to_string(),
+            },
+            SessionFlowStep {
+                label: "Approve".to_string(),
+                owner: "You".to_string(),
+                status: "waiting".to_string(),
+            },
+            SessionFlowStep {
+                label: "Test".to_string(),
+                owner: "QA".to_string(),
+                status: "failed".to_string(),
+            },
+        ];
+        let mapped = map_flow_steps(&multi);
+        assert_eq!(mapped.len(), 4);
+        assert_eq!(mapped[0].state, PartState::Done);
+        assert_eq!(mapped[1].state, PartState::Running);
+        assert_eq!(mapped[2].state, PartState::Waiting);
+        assert_eq!(mapped[3].state, PartState::Failed);
+    }
+
+    #[test]
+    fn overview_diff_badge_formats_line_counts_and_falls_back_to_file_count() {
+        let files = vec![
+            ChangedFileSummary {
+                path: "a.rs".to_string(),
+                change: desk_protocol::DiffChange::Modify,
+                additions: 30,
+                deletions: 12,
+                stats_measured: true,
+            },
+            ChangedFileSummary {
+                path: "b.rs".to_string(),
+                change: desk_protocol::DiffChange::Add,
+                additions: 12,
+                deletions: 5,
+                stats_measured: true,
+            },
+        ];
+        let (add, del) = sum_changed_file_line_counts(&files);
+        assert_eq!((add, del), (42, 17));
+        assert_eq!(format_diff_overview_badge(2, add, del), "+42 \u{2212}17");
+        assert_eq!(format_diff_overview_badge(3, 0, 0), "3");
+    }
+
+    #[test]
+    fn overview_work_items_summary_counts_verified_done_over_total() {
+        let item = |id: &str, status: &str| SessionWorkItem {
+            id: id.to_string(),
+            session_id: "s1".to_string(),
+            project_id: None,
+            origin_turn_seq: 1,
+            title: id.to_string(),
+            verbatim_constraint: None,
+            status: status.to_string(),
+            evidence_ref: None,
+            done_report: None,
+            revision: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(summarize_work_items_progress(&[]), None);
+        let items = vec![
+            item("1", "verified_done"),
+            item("2", "verified_done"),
+            item("3", "verified_done"),
+            item("4", "in_progress"),
+        ];
+        assert_eq!(summarize_work_items_progress(&items), Some((3, 4)));
+        assert_eq!(format_work_items_progress_badge(3, 4), "3/4");
+    }
+
+    #[test]
+    fn overview_session_data_rejects_stale_session_and_sequence_updates() {
+        let mut data = OverviewSessionData::default();
+        let seq1 = data.reset_for_session(Some("s1".to_string()));
+        let seq2 = data.reset_for_session(Some("s2".to_string()));
+        assert!(!data.accept_fetched("s1", seq1, None, Some(vec![]), None));
+        assert!(!data.accept_fetched("s2", seq1, None, Some(vec![]), None));
+        assert!(data.accept_fetched(
+            "s2",
+            seq2,
+            Some(SessionFlowResponse {
+                steps: vec![SessionFlowStep {
+                    label: "Step 1".to_string(),
+                    owner: "A".to_string(),
+                    status: "done".to_string(),
+                }],
+            }),
+            Some(vec![SessionArtifactRecord {
+                id: "a1".to_string(),
+                name: "out.md".to_string(),
+                ..Default::default()
+            }]),
+            Some(SessionGithubResponse::default()),
+        ));
+        assert_eq!(data.flow_steps.len(), 1);
+        assert_eq!(data.artifacts.len(), 1);
+        assert!(data.github.is_some());
+    }
+
+    #[test]
+    fn running_server_copied_notice_formats_ko_and_en() {
+        assert_eq!(
+            running_server_copied_notice("http://127.0.0.1:3000", NaraDisplayLang::Ko),
+            "서버 주소를 복사했어요: http://127.0.0.1:3000"
+        );
+        assert_eq!(
+            running_server_copied_notice("http://127.0.0.1:3000", NaraDisplayLang::En),
+            "Copied server URL: http://127.0.0.1:3000"
+        );
     }
 }

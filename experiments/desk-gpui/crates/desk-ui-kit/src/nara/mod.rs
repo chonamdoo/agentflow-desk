@@ -14,9 +14,7 @@ use gpui::{
 };
 
 use crate::icons::brand_logo_with_ring;
-use crate::theme::{
-    ThemePalette, nara_layout, radius, space, transparent, type_scale, with_alpha,
-};
+use crate::theme::{ThemePalette, nara_layout, radius, space, transparent, type_scale, with_alpha};
 
 pub use bot_face::{
     NARA_LIMIT_SWITCH_REASON, NaraBotFaceShape, nara_bot_face, nara_bot_face_shaped,
@@ -25,9 +23,9 @@ pub use bot_face::{
 };
 pub use chat_parts::{
     NaraAskCard, NaraFlowStep, NaraInputBar, NaraMessage, NaraNote, NaraOutputTile, NaraRunLine,
-    nara_ask, nara_flow, nara_input, nara_msg, nara_note,
-    nara_note_with_actions, nara_note_with_detail_and_actions, nara_out, nara_out_with_slots,
-    nara_run, should_show_queued_after_turn,
+    nara_ask, nara_flow, nara_input, nara_msg, nara_note, nara_note_with_actions,
+    nara_note_with_detail_and_actions, nara_out, nara_out_with_slots, nara_run,
+    should_show_queued_after_turn,
 };
 pub use copy_labels::{
     NaraAutonomyLevel, NaraLimitResumeReason, NaraSentItem, NaraSentStatus, NaraStalledReason,
@@ -50,10 +48,11 @@ pub use question_dock::{
 };
 pub use responsive_fold::{NaraDesktopFoldState, NaraDesktopTier, NaraFoldTransition};
 pub use shell_parts::{
-    NaraDockPanel, NaraHead, NaraPipSpec, NaraSheet, NaraShellFrame, nara_dock,
-    nara_dock_with_header, nara_filter_capsule_grid, nara_head, nara_host_notice_bar,
+    NaraDockPanel, NaraHead, NaraPipSpec, NaraSheet, NaraShellFrame, RunningServerActions,
+    nara_dock, nara_dock_with_header, nara_filter_capsule_grid, nara_head, nara_host_notice_bar,
     nara_host_notice_box, nara_host_notice_box_with_snooze, nara_pip_frame, nara_rstack,
-    nara_rstack_with_pip, nara_running_servers_section, nara_sheet, nara_shell,
+    nara_rstack_with_pip, nara_running_servers_section, nara_running_servers_section_interactive,
+    nara_sheet, nara_shell, running_server_open_url, visible_running_server_count,
 };
 pub use ui_copy::{UiCopyKey, has_hangul, ui_copy};
 pub use usage_overlay::{
@@ -68,18 +67,17 @@ pub use usage_overlay::{
     format_tokens_display, format_usd_display, group_limit_accounts,
     is_internal_account_identifier, is_near_limit, map_unavailable_status_label,
     mask_usage_account_label, previous_calendar_week_dates, primary_usable_account_index,
-    render_usage_cost_bar, render_usage_daily_bars,
-    render_usage_lift_card, render_usage_limit_bar, render_usage_loading_skeleton,
-    render_usage_overlay_shell, render_usage_reset_badge, render_usage_stale_banner,
-    usage_range_dates,
+    render_usage_cost_bar, render_usage_daily_bars, render_usage_lift_card, render_usage_limit_bar,
+    render_usage_loading_skeleton, render_usage_overlay_shell, render_usage_reset_badge,
+    render_usage_stale_banner, usage_range_dates,
 };
 pub use work_parts::{
     NaraCalItem, NaraFormRow, NaraHistRow, NaraNumCard, NaraPickMenu, NaraRow, NaraRowLeading,
     NaraSentRow, NaraSiftCard, NaraStopControl, NaraViewFrame, nara_cal, nara_cal_with_slots,
     nara_form, nara_form_with_slot, nara_hist, nara_hist_with_actions, nara_num,
-    nara_num_with_body, nara_pick, nara_pick_with_slot, nara_row, nara_row_with_leading,
-    nara_sent, nara_sent_with_actions, nara_sift, nara_sift_with_actions, nara_stop,
-    nara_stop_inline, nara_view, nara_view_with_slots,
+    nara_num_with_body, nara_pick, nara_pick_with_slot, nara_row, nara_row_with_leading, nara_sent,
+    nara_sent_with_actions, nara_sift, nara_sift_with_actions, nara_stop, nara_stop_inline,
+    nara_view, nara_view_with_slots,
 };
 
 pub use crate::theme::nara_layout::{

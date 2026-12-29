@@ -3190,6 +3190,7 @@ pub struct DeskApp {
     show_target_switcher_menu: bool,
     overview_override: Option<(CenterMode, bool)>,
     running_servers_expanded: bool,
+    overview_session_data: overview_rail::OverviewSessionData,
     nara_fold: ui_components::nara::NaraDesktopFoldState<FoldableRightPanel>,
     saved_fold_image_preview: Option<crate::media_preview::ImagePreviewGallery>,
     saved_fold_workflow_drawer: Option<workflow_progress::WorkflowDrawer>,
@@ -6869,6 +6870,7 @@ impl DeskApp {
             show_target_switcher_menu: false,
             overview_override: None,
             running_servers_expanded: false,
+            overview_session_data: Default::default(),
             nara_fold: ui_components::nara::NaraDesktopFoldState::default(),
             saved_fold_image_preview: None,
             saved_fold_workflow_drawer: None,
@@ -9178,6 +9180,7 @@ impl DeskApp {
         *session_slot.lock().expect("sid") = None;
         self.clear_thread_questions();
         self.diff_file_count = 0;
+        self.overview_session_data.reset_for_session(None);
         self.diff_manual_override = None;
         self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
@@ -10496,6 +10499,7 @@ impl DeskApp {
         self.git_status_gen.fetch_add(1, Ordering::Relaxed);
         self.file_content_gen.fetch_add(1, Ordering::Relaxed);
         self.diff_file_count = 0;
+        self.overview_session_data.reset_for_session(None);
         self.diff_manual_override = None;
         self.clear_saved_fold_panels();
         self.nara_fold.on_thread_switch();
@@ -10573,6 +10577,7 @@ impl DeskApp {
         self.sync_status_bar_usage(true);
         self.sync_thread_side_chat_context(cx);
         self.refresh_thread_slash_commands(cx);
+        self.refresh_overview_session_data(sid, cx);
     }
 
     fn sync_thread_side_chat_context(&mut self, cx: &mut Context<Self>) {
@@ -12041,6 +12046,7 @@ impl DeskApp {
             } => {
                 self.workflow_records = Default::default();
                 self.workflow_drawer = Default::default();
+                self.overview_session_data.reset_for_session(None);
                 self.slash_commands_scope_key = None;
                 self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
                 self.thread_pane.update(cx, |pane, cx| {
@@ -16620,14 +16626,20 @@ impl DeskApp {
                 }
                 match result {
                     Ok(diff) => {
-                        let (changed_count, line_count) = self.diff_pane.update(cx, |pane, cx| {
-                            pane.apply_result(session_id.clone(), diff);
-                            let cc = pane.changed_files().len();
-                            let lc = pane.line_count;
-                            cx.notify();
-                            (cc, lc)
-                        });
+                        let (changed_count, total_add, total_del, line_count) =
+                            self.diff_pane.update(cx, |pane, cx| {
+                                pane.apply_result(session_id.clone(), diff);
+                                let changed = pane.changed_files();
+                                let cc = changed.len();
+                                let (add, del) =
+                                    overview_rail::sum_changed_file_line_counts(&changed);
+                                let lc = pane.line_count;
+                                cx.notify();
+                                (cc, add, del, lc)
+                            });
                         self.diff_file_count = changed_count;
+                        self.overview_session_data
+                            .set_diff_stats(total_add, total_del);
                         self.set_diff_drawer_open(
                             should_show_diff_after_load(
                                 self.bench_enabled,
@@ -16733,16 +16745,21 @@ impl DeskApp {
                 {
                     return;
                 }
-                let changed_count = self.diff_pane.update(cx, |pane, cx| {
-                    match result {
-                        Ok(status) => pane.apply_git_status(status),
-                        Err(err) => pane.git_status_error = Some(err),
-                    }
-                    let cc = pane.changed_files().len();
-                    cx.notify();
-                    cc
-                });
+                let (changed_count, total_add, total_del) =
+                    self.diff_pane.update(cx, |pane, cx| {
+                        match result {
+                            Ok(status) => pane.apply_git_status(status),
+                            Err(err) => pane.git_status_error = Some(err),
+                        }
+                        let changed = pane.changed_files();
+                        let cc = changed.len();
+                        let (add, del) = overview_rail::sum_changed_file_line_counts(&changed);
+                        cx.notify();
+                        (cc, add, del)
+                    });
                 self.diff_file_count = changed_count;
+                self.overview_session_data
+                    .set_diff_stats(total_add, total_del);
                 self.set_diff_drawer_open(
                     should_show_diff_after_load(
                         self.bench_enabled,
