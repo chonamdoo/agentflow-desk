@@ -468,7 +468,7 @@ fn is_tunnel_error_connection_closing(code: &str) -> bool {
         || is_non_revocation_auth_code(code)
         || matches!(
             code,
-            "stale_connection_generation" | "host_quarantined" | "host_adopting"
+            "stale_connection_generation" | "invalid_frame" | "host_quarantined" | "host_adopting"
         )
 }
 
@@ -476,21 +476,19 @@ fn map_tunnel_error_frame(code: String, message: String) -> ClientError {
     if is_revocation_code(&code) {
         return ClientError::Forbidden { code, message };
     }
-    if is_non_revocation_auth_code(&code) {
+    if is_non_revocation_auth_code(&code)
+        || matches!(
+            code.as_str(),
+            "stale_connection_generation" | "invalid_frame"
+        )
+    {
         return ClientError::Transport(format!(
             "encrypted-remote session reset ({code}): {message}"
         ));
     }
     match code.as_str() {
-        "stale_connection_generation" => ClientError::Forbidden { code, message },
-        "host_quarantined" | "host_adopting" => ClientError::HttpStatus {
+        "host_quarantined" | "host_adopting" | "host_boot_hold" => ClientError::HttpStatus {
             status: 503,
-            code,
-            message,
-            cancel_requested: false,
-        },
-        "host_boot_hold" => ClientError::HttpStatus {
-            status: 409,
             code,
             message,
             cancel_requested: false,
@@ -1639,6 +1637,7 @@ mod tests {
         LocalAuthSessionState, TrustedCoordinatorHostEntry, TrustedNodeEntry,
         TrustedOwnerDeviceEntry,
     };
+    use crate::journal::{JobJournal, JournalEntry, JournalState};
     use crate::probe::{DeviceProbe, DeviceProbeResult, HygieneReport, ProbedDevice};
     use crate::runner::{QaNodeRunner, RunOnceOutcome, RunOptions, RunnerError};
     use crate::transport::EncryptedRemoteTransportStub;
@@ -1857,7 +1856,15 @@ mod tests {
         is_af_run_done: bool,
     }
 
+    fn server_closes_route_on_error(code: &str) -> bool {
+        matches!(
+            code,
+            "device_revoked" | "session_closed" | "stale_connection_generation"
+        )
+    }
+
     struct MockErrorFrame {
+        target_suffix: Option<&'static str>,
         stream_id: Option<u32>,
         code: String,
         message: String,
@@ -2565,65 +2572,72 @@ mod tests {
                 }
                 let now_secs = st.clock_ms / 1_000;
                 if let Some(err_spec) = st.next_error_frame.take() {
-                    if is_tunnel_error_connection_closing(&err_spec.code) {
-                        st.device_ticket_expiry_ms.remove(&device_id);
-                    }
-                    let err_stream_id = err_spec.stream_id.unwrap_or(stream_id);
-                    let err_payload = serde_json::to_vec(&json!({
-                        "code": err_spec.code,
-                        "message": err_spec.message,
-                    }))
-                    .unwrap();
-                    let conn = st.active.get_mut(connection_id).expect("active conn");
-                    let mut frames = Vec::new();
-                    if err_spec.mid_stream {
-                        let header_bytes = serde_json::to_vec(&TunnelHttpResponseHeader {
-                            status: 200,
-                            headers: Vec::new(),
-                        })
+                    if err_spec
+                        .target_suffix
+                        .is_some_and(|suffix| !open.target.ends_with(suffix))
+                    {
+                        st.next_error_frame = Some(err_spec);
+                    } else {
+                        if server_closes_route_on_error(&err_spec.code) {
+                            st.device_ticket_expiry_ms.remove(&device_id);
+                        }
+                        let err_stream_id = err_spec.stream_id.unwrap_or(stream_id);
+                        let err_payload = serde_json::to_vec(&json!({
+                            "code": err_spec.code,
+                            "message": err_spec.message,
+                        }))
                         .unwrap();
+                        let conn = st.active.get_mut(connection_id).expect("active conn");
+                        let mut frames = Vec::new();
+                        if err_spec.mid_stream {
+                            let header_bytes = serde_json::to_vec(&TunnelHttpResponseHeader {
+                                status: 200,
+                                headers: Vec::new(),
+                            })
+                            .unwrap();
+                            frames.push(
+                                conn.transport
+                                    .encrypt_frame(
+                                        RemoteFrameKind::HttpResponse,
+                                        0,
+                                        stream_id,
+                                        &header_bytes,
+                                        now_secs,
+                                    )
+                                    .map_err(map_secure_error)?,
+                            );
+                        }
                         frames.push(
                             conn.transport
                                 .encrypt_frame(
-                                    RemoteFrameKind::HttpResponse,
-                                    0,
-                                    stream_id,
-                                    &header_bytes,
-                                    now_secs,
-                                )
-                                .map_err(map_secure_error)?,
-                        );
-                    }
-                    frames.push(
-                        conn.transport
-                            .encrypt_frame(
-                                RemoteFrameKind::Error,
-                                0,
-                                err_stream_id,
-                                &err_payload,
-                                now_secs,
-                            )
-                            .map_err(map_secure_error)?,
-                    );
-                    if err_spec.trailing_end {
-                        frames.push(
-                            conn.transport
-                                .encrypt_frame(
-                                    RemoteFrameKind::End,
+                                    RemoteFrameKind::Error,
                                     0,
                                     err_stream_id,
-                                    &[],
+                                    &err_payload,
                                     now_secs,
                                 )
                                 .map_err(map_secure_error)?,
                         );
+                        if err_spec.trailing_end {
+                            frames.push(
+                                conn.transport
+                                    .encrypt_frame(
+                                        RemoteFrameKind::End,
+                                        0,
+                                        err_stream_id,
+                                        &[],
+                                        now_secs,
+                                    )
+                                    .map_err(map_secure_error)?,
+                            );
+                        }
+                        if server_closes_route_on_error(&err_spec.code)
+                            && let Some(mut closed_conn) = st.active.remove(connection_id)
+                        {
+                            closed_conn.transport.close();
+                        }
+                        return Ok(frames);
                     }
-                    if is_tunnel_error_connection_closing(&err_spec.code)
-                        && let Some(mut closed_conn) = st.active.remove(connection_id)
-                    {
-                        closed_conn.transport.close();
-                    }
-                    return Ok(frames);
                 }
                 if st.fail_next_exchange_with_session_closed {
                     st.fail_next_exchange_with_session_closed = false;
@@ -4054,6 +4068,7 @@ mod tests {
 
     #[tokio::test]
     async fn encrypted_error_frame_handles_revocation_reset_and_stream_errors() {
+        let dir = TestDir::new("af-qa-err-frame");
         let coord = MockCoordinator::new("gcp-pm-seoul", 10_000);
         let id = coord
             .enroll_device(
@@ -4073,6 +4088,7 @@ mod tests {
         let gen_before = transport.active_connection_generation().await.unwrap();
 
         coord.state.lock().await.next_error_frame = Some(MockErrorFrame {
+            target_suffix: None,
             stream_id: None,
             code: "project_scope_denied".to_string(),
             message: "outside scope".to_string(),
@@ -4091,6 +4107,7 @@ mod tests {
         assert!(transport.health().await.is_ok());
 
         coord.state.lock().await.next_error_frame = Some(MockErrorFrame {
+            target_suffix: None,
             stream_id: Some(0),
             code: "payload_too_large".to_string(),
             message: "too big".to_string(),
@@ -4107,6 +4124,7 @@ mod tests {
         );
 
         coord.state.lock().await.next_error_frame = Some(MockErrorFrame {
+            target_suffix: None,
             stream_id: None,
             code: "response_encrypt_failed".to_string(),
             message: "chunk failed".to_string(),
@@ -4124,6 +4142,7 @@ mod tests {
         );
 
         coord.state.lock().await.next_error_frame = Some(MockErrorFrame {
+            target_suffix: None,
             stream_id: None,
             code: "payload_too_large".to_string(),
             message: "trailing".to_string(),
@@ -4138,6 +4157,7 @@ mod tests {
 
         let auth_before_reset = coord.state.lock().await.auth_count;
         coord.state.lock().await.next_error_frame = Some(MockErrorFrame {
+            target_suffix: None,
             stream_id: Some(0),
             code: "session_closed".to_string(),
             message: "closed".to_string(),
@@ -4149,27 +4169,51 @@ mod tests {
             Err(ClientError::Transport(ref msg)) if msg.contains("session_closed")
         ));
         assert!(!transport.is_revoked().await);
+        assert_eq!(transport.active_connection_generation().await, None);
         assert!(transport.health().await.is_ok());
         assert_eq!(coord.state.lock().await.auth_count, auth_before_reset + 1);
 
-        let gen_before_stale = transport.active_connection_generation().await.unwrap();
+        let auth_before_invalid = coord.state.lock().await.auth_count;
+        let gen_before_invalid = transport.active_connection_generation().await.unwrap();
         coord.state.lock().await.next_error_frame = Some(MockErrorFrame {
+            target_suffix: None,
             stream_id: None,
-            code: "stale_connection_generation".to_string(),
-            message: "stale".to_string(),
+            code: "invalid_frame".to_string(),
+            message: "malformed frame".to_string(),
             mid_stream: false,
             trailing_end: false,
         });
         assert!(matches!(
             transport.health().await,
-            Err(ClientError::Forbidden { ref code, .. }) if code == "stale_connection_generation"
+            Err(ClientError::Transport(ref msg)) if msg.contains("invalid_frame")
         ));
         assert!(!transport.is_revoked().await);
+        assert_eq!(transport.active_connection_generation().await, None);
         assert!(transport.health().await.is_ok());
-        assert!(transport.active_connection_generation().await.unwrap() > gen_before_stale);
+        assert_eq!(coord.state.lock().await.auth_count, auth_before_invalid + 1);
+        assert!(transport.active_connection_generation().await.unwrap() > gen_before_invalid);
+
+        let gen_before_boot_hold = transport.active_connection_generation().await.unwrap();
+        coord.state.lock().await.next_error_frame = Some(MockErrorFrame {
+            target_suffix: None,
+            stream_id: None,
+            code: "host_boot_hold".to_string(),
+            message: "boot hold".to_string(),
+            mid_stream: false,
+            trailing_end: false,
+        });
+        assert!(matches!(
+            transport.health().await,
+            Err(ClientError::HttpStatus { status: 503, ref code, .. }) if code == "host_boot_hold"
+        ));
+        assert_eq!(
+            transport.active_connection_generation().await,
+            Some(gen_before_boot_hold)
+        );
 
         let wrong_sid = 999;
         coord.state.lock().await.next_error_frame = Some(MockErrorFrame {
+            target_suffix: None,
             stream_id: Some(wrong_sid),
             code: "payload_too_large".to_string(),
             message: "wrong stream".to_string(),
@@ -4182,7 +4226,200 @@ mod tests {
         ));
         assert!(transport.health().await.is_ok());
 
+        let calls = Arc::new(AtomicUsize::new(0));
+        let opts = RunOptions::from_config_path(&dir.path().join("config.json"));
+        let runner = QaNodeRunner::with_coordinator_transport(
+            make_node_config("mac-qa-err-frame"),
+            "gcp-pm-seoul",
+            Arc::clone(&transport),
+            Arc::new(FakeProbe {
+                device_id: "emulator-err".to_string(),
+            }),
+            Arc::new(FakeExecutor {
+                calls: Arc::clone(&calls),
+                artifact_bytes: Vec::new(),
+                exec_delay: Duration::from_millis(10),
+            }),
+            opts,
+        )
+        .expect("runner");
+        let journal = JobJournal::new_strict(runner.journal_dir().to_path_buf());
+
+        let cancel_entry = JournalEntry::new_reserved(
+            "req-err-cancel".to_string(),
+            "android".to_string(),
+            1,
+            "dq-err-cancel-1".to_string(),
+            "lease-err-cancel".to_string(),
+        )
+        .with_cancel_acking("lease-err-cancel".to_string());
+        journal
+            .reserve_exclusive(&cancel_entry)
+            .expect("reserve cancel");
         coord.state.lock().await.next_error_frame = Some(MockErrorFrame {
+            target_suffix: Some("/cancel-ack"),
+            stream_id: None,
+            code: "host_boot_hold".to_string(),
+            message: "boot hold".to_string(),
+            mid_stream: false,
+            trailing_end: false,
+        });
+        assert_eq!(
+            runner
+                .recover_stale_journals()
+                .await
+                .expect("cancel boot hold"),
+            0
+        );
+        assert!(matches!(
+            journal.list_entries().unwrap()[0].state,
+            JournalState::CancelAcking { .. }
+        ));
+        assert_eq!(
+            runner
+                .recover_stale_journals()
+                .await
+                .expect("cancel retry ok"),
+            1
+        );
+        assert!(matches!(
+            &journal.list_entries().unwrap()[0].state,
+            JournalState::Completed { outcome, .. } if outcome == "cancelled"
+        ));
+
+        let report_body = ReportAttemptRequest {
+            lease_id: "lease-err-report".to_string(),
+            node_id: "mac-qa-err-frame".to_string(),
+            af_run: Some("run-err-report".to_string()),
+            verdict: QaVerdict::Pass.as_str().to_string(),
+            code: None,
+            reason_code: None,
+            built_commit_sha: None,
+            checkout_sha: None,
+            artifact_sha256: None,
+            installed_sha256: None,
+            app_qa_run_id: Some("dq-err-report-1".to_string()),
+            device_id: Some("emulator-err".to_string()),
+            device_name: Some("Emulator emulator-err".to_string()),
+            os_version: Some("14".to_string()),
+            devices: Vec::new(),
+            required_test_ids: Vec::new(),
+            tests: Vec::new(),
+            failed_step: None,
+            result_sha256: Some("a".repeat(64)),
+        };
+        let report_entry = JournalEntry::new_reserved(
+            "req-err-report".to_string(),
+            "android".to_string(),
+            1,
+            "dq-err-report-1".to_string(),
+            "lease-err-report".to_string(),
+        )
+        .with_reporting("lease-err-report".to_string(), report_body, "a".repeat(64));
+        journal
+            .reserve_exclusive(&report_entry)
+            .expect("reserve report");
+        for _ in 0..3 {
+            coord.state.lock().await.next_error_frame = Some(MockErrorFrame {
+                target_suffix: Some("/report"),
+                stream_id: None,
+                code: "host_boot_hold".to_string(),
+                message: "boot hold".to_string(),
+                mid_stream: false,
+                trailing_end: false,
+            });
+            assert_eq!(
+                runner
+                    .recover_stale_journals()
+                    .await
+                    .expect("report boot hold"),
+                0
+            );
+            let entries = journal.list_entries().unwrap();
+            let rep = entries
+                .iter()
+                .find(|e| e.request_id == "req-err-report")
+                .expect("report entry");
+            assert!(matches!(
+                rep.state,
+                JournalState::Reporting {
+                    client_error_retries: 0,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            runner
+                .recover_stale_journals()
+                .await
+                .expect("report retry ok"),
+            1
+        );
+        let entries = journal.list_entries().unwrap();
+        let rep = entries
+            .iter()
+            .find(|e| e.request_id == "req-err-report")
+            .expect("report entry");
+        assert!(matches!(
+            &rep.state,
+            JournalState::Completed { outcome, .. } if outcome == "reported"
+        ));
+        assert_eq!(coord.state.lock().await.reports.len(), 1);
+
+        coord
+            .state
+            .lock()
+            .await
+            .active_leases
+            .insert("lease-err-hb".to_string(), "mac-qa-err-frame".to_string());
+        let gated_entry = JournalEntry::new_reserved(
+            "req-err-hb".to_string(),
+            "android".to_string(),
+            1,
+            "dq-err-hb-1".to_string(),
+            "lease-err-hb".to_string(),
+        )
+        .with_gated("lease-err-hb".to_string(), None);
+        journal
+            .reserve_exclusive(&gated_entry)
+            .expect("reserve gated");
+        let auth_before_stale = coord.state.lock().await.auth_count;
+        let gen_before_stale = transport.active_connection_generation().await.unwrap();
+        coord.state.lock().await.next_error_frame = Some(MockErrorFrame {
+            target_suffix: Some("/heartbeat"),
+            stream_id: None,
+            code: "stale_connection_generation".to_string(),
+            message: "stale".to_string(),
+            mid_stream: false,
+            trailing_end: false,
+        });
+        assert_eq!(runner.recover_stale_journals().await.expect("hb stale"), 0);
+        assert!(!transport.is_revoked().await);
+        assert_eq!(transport.active_connection_generation().await, None);
+        let entries = journal.list_entries().unwrap();
+        let hb_entry = entries
+            .iter()
+            .find(|e| e.request_id == "req-err-hb")
+            .expect("hb entry");
+        assert!(matches!(hb_entry.state, JournalState::Gated { .. }));
+        assert_eq!(
+            runner.recover_stale_journals().await.expect("hb recovered"),
+            1
+        );
+        assert_eq!(coord.state.lock().await.auth_count, auth_before_stale + 1);
+        assert!(transport.active_connection_generation().await.unwrap() > gen_before_stale);
+        let entries = journal.list_entries().unwrap();
+        let hb_entry = entries
+            .iter()
+            .find(|e| e.request_id == "req-err-hb")
+            .expect("hb entry");
+        assert!(matches!(
+            &hb_entry.state,
+            JournalState::Completed { outcome, .. } if outcome == "reported"
+        ));
+
+        coord.state.lock().await.next_error_frame = Some(MockErrorFrame {
+            target_suffix: None,
             stream_id: None,
             code: "device_revoked".to_string(),
             message: "revoked".to_string(),
@@ -4198,9 +4435,11 @@ mod tests {
         let after_revoke = coord.state.lock().await.exchange_count;
         assert_eq!(after_revoke, before_revoke + 1);
         assert!(matches!(
-            transport.health().await,
-            Err(ClientError::Forbidden { ref code, .. }) if code == "device_revoked"
+            runner.run_once().await,
+            Err(RunnerError::Client(ClientError::Forbidden { ref code, .. }))
+                if code == "device_revoked"
         ));
         assert_eq!(coord.state.lock().await.exchange_count, after_revoke);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }
