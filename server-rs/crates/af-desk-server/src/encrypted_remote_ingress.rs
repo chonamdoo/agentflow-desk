@@ -35,8 +35,9 @@ use crate::routes_wave0::json_error_opts;
 
 pub use crate::recall_scope::RecallProjectScope as RemoteRecallProjectScope;
 pub use af_remote_secure::{
-    HostPin, HostRelaySigningKey, IdentityKeypair, IdentityPublicKey as RemoteIdentityPublicKey,
-    NoiseInitiator, NoiseStaticKeypair as RemoteNoiseStaticKeypair, RELAY_ED25519_SEED_LEN,
+    DeviceApprovalRegistry as RemoteDeviceApprovalRegistry, HostPin, HostRelaySigningKey,
+    IdentityKeypair, IdentityPublicKey as RemoteIdentityPublicKey, NoiseInitiator,
+    NoiseStaticKeypair as RemoteNoiseStaticKeypair, RELAY_ED25519_SEED_LEN,
     RekeyPolicy as RemoteRekeyPolicy, ResumptionTicketIssuer as RemoteResumptionTicketIssuer,
     ResumptionTicketKey as RemoteResumptionTicketKey, SecureTransport as RemoteSecureTransport,
     auth_signing_transcript as remote_auth_signing_transcript, build_relay_host_proof_message,
@@ -2394,6 +2395,13 @@ impl EncryptedRemoteSessionHub {
             .map_or(0, ActiveSessionEntry::open_stream_count)
     }
 
+    pub fn close_tunnel_stream(&mut self, connection_id: &str, stream_id: u32) -> bool {
+        let Some(entry) = self.sessions.get_mut(connection_id) else {
+            return false;
+        };
+        entry.close_stream(stream_id, None).is_ok()
+    }
+
     pub fn authorize_tunnel_http_open(
         &self,
         session: &VerifiedRemoteSession,
@@ -2650,6 +2658,12 @@ impl EncryptedRemoteSessionHub {
             }
             RemoteFrameKind::Cancel | RemoteFrameKind::End => {
                 entry.close_stream(stream_id, None)?;
+                Ok(ValidatedTunnelFrame::StreamControl {
+                    stream_id,
+                    kind: frame.header.kind,
+                })
+            }
+            RemoteFrameKind::Ping | RemoteFrameKind::GoAway => {
                 Ok(ValidatedTunnelFrame::StreamControl {
                     stream_id,
                     kind: frame.header.kind,

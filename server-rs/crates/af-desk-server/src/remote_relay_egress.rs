@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_protocol::{
@@ -15,14 +18,18 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use http::header::HeaderValue;
 use http::{HeaderMap, Method, Uri};
+use rustls::RootCertStore;
+use rustls_pki_types::ServerName;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 
 use crate::config::{HostMode, parse_env_bool_flag};
@@ -64,6 +71,51 @@ fn clear_string(s: &mut String) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+enum RelayIo {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for RelayIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RelayIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
 pub const ENABLE_REMOTE_RELAY_ENV_VAR: &str = "AFDESK_ENABLE_REMOTE_RELAY";
 pub const REMOTE_RELAY_URL_ENV_VAR: &str = "AFDESK_REMOTE_RELAY_URL";
 pub const REMOTE_RELAY_ALLOWED_HOSTS_ENV_VAR: &str = "AFDESK_REMOTE_RELAY_ALLOWED_HOSTS";
@@ -88,13 +140,16 @@ const ENVELOPE_ACTIVATE_ROUTE: u8 = 0x05;
 
 const MAX_PENDING_HTTP_BODY_BYTES: usize = 256 * 1024;
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_HTTP_DISPATCH: usize = 16;
+const OUTGOING_REPLY_QUEUE_DEPTH: usize = 64;
+const HTTP_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_MAX_ROUTES: usize = 64;
 const DEFAULT_RECONNECT_INITIAL: Duration = Duration::from_millis(200);
 const DEFAULT_RECONNECT_MAX: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 type RouteId = [u8; ROUTE_ID_LEN];
-type RelayWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type RelayWsStream = WebSocketStream<RelayIo>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteRelayAuthMode {
@@ -218,6 +273,22 @@ pub fn parse_allowed_hosts(raw: &str) -> BTreeSet<String> {
         .map(|part| part.trim().to_ascii_lowercase())
         .filter(|part| !part.is_empty())
         .collect()
+}
+
+fn is_streaming_http_path(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    trimmed.ends_with("/stream")
+}
+
+fn is_event_stream_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+        })
 }
 
 impl RemoteRelayEgressConfig {
@@ -348,12 +419,7 @@ impl RemoteRelayEgressConfig {
         if self.host_key_epoch == 0 {
             return Err(RemoteRelayConfigError::InvalidHostKeyEpoch);
         }
-        if self.kr_only
-            && self
-                .region
-                .as_deref()
-                .is_some_and(|region| region != SEOUL_REGION)
-        {
+        if self.kr_only && self.region.as_deref() != Some(SEOUL_REGION) {
             return Err(RemoteRelayConfigError::NonKoreaRegion);
         }
         if self.allowed_hosts.is_empty() {
@@ -569,6 +635,20 @@ fn decode_relay_envelope(raw: &[u8], max_payload: usize) -> Option<DecodedEnvelo
     })
 }
 
+fn build_tls_client_config(
+    custom_roots: Option<&RootCertStore>,
+) -> Result<rustls::ClientConfig, &'static str> {
+    let roots = match custom_roots {
+        Some(store) => store.clone(),
+        None => RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+    };
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| "tls_config_failed")
+        .map(|builder| builder.with_root_certificates(roots).with_no_client_auth())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RelayChallenge {
@@ -641,6 +721,25 @@ struct PendingHttpStream {
     body: Vec<u8>,
 }
 
+enum OutgoingPayload {
+    Response {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+    },
+    Error {
+        code: &'static str,
+        message: String,
+    },
+}
+
+struct OutgoingHttpReply {
+    route_id: RouteId,
+    connection_id: String,
+    stream_id: u32,
+    payload: OutgoingPayload,
+}
+
 enum RouteStage {
     Unauthenticated,
     AwaitingAuth {
@@ -664,6 +763,8 @@ struct EgressCredentials {
     cfg: RemoteRelayEgressConfig,
     signing_key: Arc<HostRelaySigningKey>,
     noise_key: Arc<NoiseStaticKeypair>,
+    custom_tls_roots: Option<Arc<RootCertStore>>,
+    dispatch_timeout: Duration,
 }
 
 struct InnerState {
@@ -755,6 +856,8 @@ impl RemoteRelayEgressManager {
                     cfg,
                     signing_key: Arc::new(signing_key),
                     noise_key: Arc::new(noise_key),
+                    custom_tls_roots: None,
+                    dispatch_timeout: HTTP_DISPATCH_TIMEOUT,
                 }),
                 stop_tx,
                 task: None,
@@ -769,12 +872,26 @@ impl RemoteRelayEgressManager {
         signing_key: HostRelaySigningKey,
         noise_key: Arc<NoiseStaticKeypair>,
     ) {
+        self.configure_for_test_with_tls(cfg, signing_key, noise_key, None, HTTP_DISPATCH_TIMEOUT);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn configure_for_test_with_tls(
+        &self,
+        cfg: RemoteRelayEgressConfig,
+        signing_key: HostRelaySigningKey,
+        noise_key: Arc<NoiseStaticKeypair>,
+        custom_tls_roots: Option<Arc<RootCertStore>>,
+        dispatch_timeout: Duration,
+    ) {
         let kr_only = cfg.kr_only;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.configured = Some(EgressCredentials {
             cfg,
             signing_key: Arc::new(signing_key),
             noise_key,
+            custom_tls_roots,
+            dispatch_timeout,
         });
         self.status.update(|s| {
             s.enabled = true;
@@ -816,26 +933,13 @@ impl RemoteRelayEgressManager {
                 });
                 return;
             }
-            let parsed = match creds.cfg.validate(host_mode, state.upstream.is_some()) {
-                Ok(url) => url,
-                Err(err) => {
-                    self.status.update(|s| {
-                        s.enabled = true;
-                        s.connected = false;
-                        s.state = RemoteRelayConnectionState::Rejected;
-                        s.supports_host_mode = true;
-                        s.last_error_code = Some(err.code().to_owned());
-                    });
-                    return;
-                }
-            };
-            if parsed.scheme() == "wss" {
+            if let Err(err) = creds.cfg.validate(host_mode, state.upstream.is_some()) {
                 self.status.update(|s| {
                     s.enabled = true;
                     s.connected = false;
                     s.state = RemoteRelayConnectionState::Rejected;
                     s.supports_host_mode = true;
-                    s.last_error_code = Some("wss_tls_not_wired".to_owned());
+                    s.last_error_code = Some(err.code().to_owned());
                 });
                 return;
             }
@@ -843,33 +947,59 @@ impl RemoteRelayEgressManager {
                 cfg: creds.cfg.clone(),
                 signing_key: Arc::clone(&creds.signing_key),
                 noise_key: Arc::clone(&creds.noise_key),
+                custom_tls_roots: creds.custom_tls_roots.clone(),
+                dispatch_timeout: creds.dispatch_timeout,
             };
             (cloned, inner.stop_tx.subscribe())
         };
 
-        if let Ok(mut hub) = state.encrypted_remote_hub.lock()
-            && !hub.is_enabled()
-        {
+        let hub_result: Result<(), &'static str> = (|| {
+            let mut hub = state
+                .encrypted_remote_hub
+                .lock()
+                .map_err(|_| "hub_lock_failed")?;
+            if hub.is_enabled() {
+                if hub.config().host_id != creds.cfg.host_id
+                    || hub.config().host_key_epoch != creds.cfg.host_key_epoch
+                {
+                    return Err("host_identity_mismatch");
+                }
+                return Ok(());
+            }
             let existing_devices = hub.registry().clone();
             let host_id = creds.cfg.host_id.clone();
             let host_key_epoch = creds.cfg.host_key_epoch;
-            if let Ok(ticket_key) = RemoteResumptionTicketKey::generate()
-                && let Ok(issuer) = RemoteResumptionTicketIssuer::new(
-                    host_id.clone(),
-                    ticket_key,
-                    af_protocol::REMOTE_RESUMPTION_TICKET_TTL_SECS,
-                )
+            let ticket_key =
+                RemoteResumptionTicketKey::generate().map_err(|_| "ticket_key_failed")?;
+            let issuer = RemoteResumptionTicketIssuer::new(
+                host_id.clone(),
+                ticket_key,
+                af_protocol::REMOTE_RESUMPTION_TICKET_TTL_SECS,
+            )
+            .map_err(|_| "ticket_issuer_failed")?;
+            let mut next = EncryptedRemoteSessionHub::new(
+                EncryptedRemoteConfig::opt_in_enabled(host_id, host_key_epoch),
+                existing_devices,
+                issuer,
+            );
+            if let Some(db) = state.db.as_deref()
+                && next.hydrate_from_durable_store(db, unix_now_ms()).is_err()
             {
-                let mut next = EncryptedRemoteSessionHub::new(
-                    EncryptedRemoteConfig::opt_in_enabled(host_id, host_key_epoch),
-                    existing_devices,
-                    issuer,
-                );
-                if let Some(db) = state.db.as_deref() {
-                    let _ = next.hydrate_from_durable_store(db, unix_now_ms());
-                }
-                *hub = next;
+                return Err("durable_store_hydration_failed");
             }
+            *hub = next;
+            Ok(())
+        })();
+
+        if let Err(code) = hub_result {
+            self.status.update(|s| {
+                s.enabled = true;
+                s.connected = false;
+                s.state = RemoteRelayConnectionState::Rejected;
+                s.supports_host_mode = true;
+                s.last_error_code = Some(code.to_owned());
+            });
+            return;
         }
 
         let state_clone = Arc::clone(state);
@@ -885,8 +1015,13 @@ impl RemoteRelayEgressManager {
             let _ = inner.stop_tx.send(true);
             inner.task.take()
         };
-        if let Some(handle) = task {
-            let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+        if let Some(mut handle) = task
+            && tokio::time::timeout(Duration::from_secs(3), &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
         }
         self.status.update(|s| {
             if s.enabled && s.state != RemoteRelayConnectionState::Rejected {
@@ -904,12 +1039,13 @@ fn is_permanent_relay_error(code: &str) -> bool {
         "unauthorized"
             | "invalid_host_proof"
             | "invalid_host_hello"
-            | "host_slot_occupied"
             | "unsupported_subprotocol"
             | "invalid_identifier"
             | "query_parameters_forbidden"
             | "absolute_uri_forbidden"
             | "binary_required"
+            | "tls_verification_failed"
+            | "tls_config_failed"
     )
 }
 
@@ -921,6 +1057,7 @@ async fn run_egress_loop(
 ) {
     let mut backoff = creds.cfg.reconnect_initial;
     let mut has_connected_once = false;
+    let mut force_replace = false;
 
     loop {
         if *stop_rx.borrow() {
@@ -941,15 +1078,15 @@ async fn run_egress_loop(
         status.update(|s| {
             s.connected = false;
             s.supports_host_mode = true;
-            s.state = if has_connected_once {
+            s.state = if has_connected_once || force_replace {
                 RemoteRelayConnectionState::Reconnecting
             } else {
                 RemoteRelayConnectionState::Connecting
             };
         });
 
-        match connect_and_serve_once(&state, &creds, &status, &mut stop_rx, has_connected_once)
-            .await
+        let replace_existing = has_connected_once || force_replace;
+        match connect_and_serve_once(&state, &creds, &status, &mut stop_rx, replace_existing).await
         {
             SessionOutcome::Stopped => break,
             SessionOutcome::BlockedHostMode(code) => {
@@ -977,7 +1114,10 @@ async fn run_egress_loop(
             } => {
                 if was_connected {
                     has_connected_once = true;
+                    force_replace = false;
                     backoff = creds.cfg.reconnect_initial;
+                } else if error_code == "host_slot_occupied" {
+                    force_replace = true;
                 }
                 status.update(|s| {
                     s.connected = false;
@@ -1034,6 +1174,98 @@ fn classify_auth_error(text: &str) -> String {
     "relay_auth_failed".to_owned()
 }
 
+async fn open_relay_ws(
+    creds: &EgressCredentials,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Result<(RelayWsStream, http::Response<Option<Vec<u8>>>), SessionOutcome> {
+    let parsed = Url::parse(&creds.cfg.url)
+        .map_err(|_| SessionOutcome::Rejected("invalid_relay_url".to_owned()))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| SessionOutcome::Rejected("invalid_relay_url".to_owned()))?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| SessionOutcome::Rejected("invalid_relay_url".to_owned()))?;
+    let host_clean = host.trim_start_matches('[').trim_end_matches(']');
+
+    let tcp_res = tokio::select! {
+        biased;
+        _ = wait_for_stop(stop_rx) => return Err(SessionOutcome::Stopped),
+        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect((host_clean, port))) => res,
+    };
+    let tcp = match tcp_res {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) | Err(_) => {
+            return Err(SessionOutcome::Disconnected {
+                was_connected: false,
+                error_code: "relay_unreachable".to_owned(),
+            });
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+
+    let io = if parsed.scheme() == "wss" {
+        let tls_cfg = build_tls_client_config(creds.custom_tls_roots.as_deref())
+            .map_err(|code| SessionOutcome::Rejected(code.to_owned()))?;
+        let server_name = ServerName::try_from(host_clean.to_owned())
+            .map_err(|_| SessionOutcome::Rejected("tls_verification_failed".to_owned()))?;
+        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let tls_res = tokio::select! {
+            biased;
+            _ = wait_for_stop(stop_rx) => return Err(SessionOutcome::Stopped),
+            res = tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp)) => res,
+        };
+        match tls_res {
+            Ok(Ok(tls_stream)) => RelayIo::Tls(Box::new(tls_stream)),
+            Ok(Err(_)) | Err(_) => {
+                return Err(SessionOutcome::Rejected(
+                    "tls_verification_failed".to_owned(),
+                ));
+            }
+        }
+    } else {
+        RelayIo::Plain(tcp)
+    };
+
+    let mut req = creds
+        .cfg
+        .url
+        .as_str()
+        .into_client_request()
+        .map_err(|_| SessionOutcome::Rejected("invalid_relay_url".to_owned()))?;
+    req.headers_mut().insert(
+        http::header::SEC_WEBSOCKET_PROTOCOL,
+        HeaderValue::from_static(REMOTE_PROTOCOL_NAME),
+    );
+
+    let ws_res = tokio::select! {
+        biased;
+        _ = wait_for_stop(stop_rx) => return Err(SessionOutcome::Stopped),
+        res = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            tokio_tungstenite::client_async_with_config(req, io, Some(build_relay_ws_config())),
+        ) => res,
+    };
+    match ws_res {
+        Ok(Ok(pair)) => Ok(pair),
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(http_resp))) => {
+            let code = http_resp.status().as_u16();
+            if code == 400 || code == 401 || code == 403 || code == 404 || code == 405 {
+                Err(SessionOutcome::Rejected(format!("relay_http_{code}")))
+            } else {
+                Err(SessionOutcome::Disconnected {
+                    was_connected: false,
+                    error_code: format!("relay_http_{code}"),
+                })
+            }
+        }
+        Ok(Err(_)) | Err(_) => Err(SessionOutcome::Disconnected {
+            was_connected: false,
+            error_code: "relay_unreachable".to_owned(),
+        }),
+    }
+}
+
 async fn connect_and_serve_once(
     state: &Arc<ServerState>,
     creds: &EgressCredentials,
@@ -1041,41 +1273,9 @@ async fn connect_and_serve_once(
     stop_rx: &mut watch::Receiver<bool>,
     replace_existing: bool,
 ) -> SessionOutcome {
-    let mut req = match creds.cfg.url.as_str().into_client_request() {
-        Ok(r) => r,
-        Err(_) => return SessionOutcome::Rejected("invalid_relay_url".to_owned()),
-    };
-    req.headers_mut().insert(
-        http::header::SEC_WEBSOCKET_PROTOCOL,
-        HeaderValue::from_static(REMOTE_PROTOCOL_NAME),
-    );
-
-    let connect_res = tokio::select! {
-        biased;
-        _ = wait_for_stop(stop_rx) => return SessionOutcome::Stopped,
-        res = tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            tokio_tungstenite::connect_async_with_config(req, Some(build_relay_ws_config()), false),
-        ) => res,
-    };
-    let (mut ws, resp) = match connect_res {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(http_resp))) => {
-            let code = http_resp.status().as_u16();
-            if code == 400 || code == 401 || code == 403 || code == 404 || code == 405 {
-                return SessionOutcome::Rejected(format!("relay_http_{code}"));
-            }
-            return SessionOutcome::Disconnected {
-                was_connected: false,
-                error_code: format!("relay_http_{code}"),
-            };
-        }
-        Ok(Err(_)) | Err(_) => {
-            return SessionOutcome::Disconnected {
-                was_connected: false,
-                error_code: "relay_unreachable".to_owned(),
-            };
-        }
+    let (mut ws, resp) = match open_relay_ws(creds, stop_rx).await {
+        Ok(pair) => pair,
+        Err(outcome) => return outcome,
     };
 
     let negotiated_proto = resp
@@ -1118,9 +1318,13 @@ async fn connect_and_serve_once(
     let mut routes: BTreeMap<RouteId, RouteEntry> = BTreeMap::new();
     let mut mode_check = tokio::time::interval(Duration::from_millis(200));
     mode_check.tick().await;
+    let (reply_tx, mut reply_rx) = mpsc::channel::<OutgoingHttpReply>(OUTGOING_REPLY_QUEUE_DEPTH);
+    let dispatch_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_DISPATCH));
+    let mut http_tasks = JoinSet::new();
 
     let outcome = loop {
-        sweep_cancelled_routes(state, &mut routes, &mut ws, max_payload).await;
+        while http_tasks.try_join_next().is_some() {}
+        sweep_cancelled_routes(state, &mut routes);
         refresh_active_sessions(state, status);
 
         tokio::select! {
@@ -1133,6 +1337,11 @@ async fn connect_and_serve_once(
                 if let Err(err) = check_host_mode_for_relay_registration(state.host_state.current_mode()) {
                     let _ = ws.close(None).await;
                     break SessionOutcome::BlockedHostMode(err.error_code());
+                }
+            }
+            reply = reply_rx.recv() => {
+                if let Some(reply) = reply {
+                    flush_outgoing_http_reply(state, &mut routes, &mut ws, reply, max_payload).await;
                 }
             }
             incoming = ws.next() => {
@@ -1160,15 +1369,17 @@ async fn connect_and_serve_once(
                                 error_code: "invalid_envelope".to_owned(),
                             };
                         };
-                        handle_relay_envelope(
+                        let mut loop_ctx = RouteLoopContext {
                             state,
                             creds,
-                            env,
-                            &mut routes,
-                            &mut ws,
+                            routes: &mut routes,
+                            ws: &mut ws,
                             max_payload,
-                        )
-                        .await;
+                            reply_tx: &reply_tx,
+                            dispatch_sem: &dispatch_sem,
+                            http_tasks: &mut http_tasks,
+                        };
+                        handle_relay_envelope(&mut loop_ctx, env).await;
                     }
                     Message::Ping(payload) => {
                         if ws.send(Message::Pong(payload)).await.is_err() {
@@ -1203,6 +1414,8 @@ async fn connect_and_serve_once(
         }
     };
 
+    http_tasks.abort_all();
+    while http_tasks.join_next().await.is_some() {}
     disconnect_all_routes(state, &mut routes);
     refresh_active_sessions(state, status);
     outcome
@@ -1311,15 +1524,29 @@ fn refresh_active_sessions(state: &Arc<ServerState>, status: &RemoteRelayStatusH
     });
 }
 
+fn close_tunnel_stream(state: &Arc<ServerState>, connection_id: &str, stream_id: u32) {
+    if let Ok(mut hub) = state.encrypted_remote_hub.lock() {
+        let _ = hub.close_tunnel_stream(connection_id, stream_id);
+    }
+}
+
+fn disconnect_active_session(
+    state: &Arc<ServerState>,
+    handle: &RemoteChannelHandle,
+    session: &VerifiedRemoteSession,
+) {
+    handle.close();
+    if let Ok(mut hub) = state.encrypted_remote_hub.lock() {
+        let _ = hub.disconnect_transport(session.connection_id());
+    }
+}
+
 fn disconnect_route(state: &Arc<ServerState>, entry: RouteEntry) {
     if let RouteStage::Authenticated {
         handle, session, ..
     } = entry.stage
     {
-        handle.close();
-        if let Ok(mut hub) = state.encrypted_remote_hub.lock() {
-            let _ = hub.disconnect_transport(session.connection_id());
-        }
+        disconnect_active_session(state, &handle, &session);
     }
 }
 
@@ -1330,12 +1557,7 @@ fn disconnect_all_routes(state: &Arc<ServerState>, routes: &mut BTreeMap<RouteId
     }
 }
 
-async fn sweep_cancelled_routes(
-    state: &Arc<ServerState>,
-    routes: &mut BTreeMap<RouteId, RouteEntry>,
-    ws: &mut RelayWsStream,
-    max_payload: usize,
-) {
+fn sweep_cancelled_routes(state: &Arc<ServerState>, routes: &mut BTreeMap<RouteId, RouteEntry>) {
     let mut dead = Vec::new();
     for (route_id, entry) in routes.iter() {
         if let RouteStage::Authenticated {
@@ -1356,17 +1578,6 @@ async fn sweep_cancelled_routes(
     }
     for route_id in dead {
         if let Some(entry) = routes.remove(&route_id) {
-            if let RouteStage::Authenticated { handle, .. } = &entry.stage
-                && let Ok(payload) = serde_json::to_vec(&TunnelErrorPayload {
-                    code: "device_revoked",
-                    message: "remote session revoked".to_owned(),
-                })
-                && let Ok(ct) =
-                    handle.encrypt_frame(RemoteFrameKind::GoAway, 0, 0, &payload, unix_now_secs())
-                && let Some(env) = encode_relay_envelope(ENVELOPE_DATA, route_id, &ct, max_payload)
-            {
-                let _ = ws.send(Message::Binary(env)).await;
-            }
             disconnect_route(state, entry);
         }
     }
@@ -1406,64 +1617,146 @@ async fn send_encrypted_error(
     }
 }
 
-async fn handle_relay_envelope(
+async fn flush_outgoing_http_reply(
     state: &Arc<ServerState>,
-    creds: &EgressCredentials,
-    env: DecodedEnvelope<'_>,
     routes: &mut BTreeMap<RouteId, RouteEntry>,
     ws: &mut RelayWsStream,
+    reply: OutgoingHttpReply,
     max_payload: usize,
 ) {
+    close_tunnel_stream(state, &reply.connection_id, reply.stream_id);
+    let Some(entry) = routes.get(&reply.route_id) else {
+        return;
+    };
+    let RouteStage::Authenticated {
+        handle,
+        session,
+        cancellation,
+        ..
+    } = &entry.stage
+    else {
+        return;
+    };
+    if session.connection_id() != reply.connection_id || cancellation.is_cancelled() {
+        return;
+    }
+    let trusted = state
+        .encrypted_remote_hub
+        .lock()
+        .is_ok_and(|hub| hub.verify_session_trust(session, unix_now_ms()).is_ok());
+    if !trusted {
+        return;
+    }
+    match reply.payload {
+        OutgoingPayload::Error { code, message } => {
+            send_encrypted_error(
+                ws,
+                reply.route_id,
+                handle,
+                reply.stream_id,
+                code,
+                message,
+                max_payload,
+            )
+            .await;
+        }
+        OutgoingPayload::Response {
+            status,
+            headers,
+            body,
+        } => {
+            let meta = TunnelHttpResponseMeta { status, headers };
+            let Ok(meta_bytes) = serde_json::to_vec(&meta) else {
+                return;
+            };
+            let Ok(ct) = handle.encrypt_frame(
+                RemoteFrameKind::HttpResponse,
+                0,
+                reply.stream_id,
+                &meta_bytes,
+                unix_now_secs(),
+            ) else {
+                return;
+            };
+            if !send_route_data(ws, reply.route_id, &ct, max_payload).await {
+                return;
+            }
+            for chunk in body.chunks(REMOTE_INNER_CHUNK_MAX_BYTES) {
+                let Ok(ct) = handle.encrypt_frame(
+                    RemoteFrameKind::HttpDataResponse,
+                    0,
+                    reply.stream_id,
+                    chunk,
+                    unix_now_secs(),
+                ) else {
+                    return;
+                };
+                if !send_route_data(ws, reply.route_id, &ct, max_payload).await {
+                    return;
+                }
+            }
+            if let Ok(ct) = handle.encrypt_frame(
+                RemoteFrameKind::End,
+                0,
+                reply.stream_id,
+                &[],
+                unix_now_secs(),
+            ) {
+                let _ = send_route_data(ws, reply.route_id, &ct, max_payload).await;
+            }
+        }
+    }
+}
+
+struct RouteLoopContext<'a> {
+    state: &'a Arc<ServerState>,
+    creds: &'a EgressCredentials,
+    routes: &'a mut BTreeMap<RouteId, RouteEntry>,
+    ws: &'a mut RelayWsStream,
+    max_payload: usize,
+    reply_tx: &'a mpsc::Sender<OutgoingHttpReply>,
+    dispatch_sem: &'a Arc<Semaphore>,
+    http_tasks: &'a mut JoinSet<()>,
+}
+
+async fn handle_relay_envelope(ctx: &mut RouteLoopContext<'_>, env: DecodedEnvelope<'_>) {
     match env.kind {
         ENVELOPE_CLIENT_ATTACHED => {
-            if routes.len() >= creds.cfg.max_routes {
+            if !ctx.routes.contains_key(&env.route_id)
+                && ctx.routes.len() >= ctx.creds.cfg.max_routes
+            {
                 return;
             }
             let requires_activation = serde_json::from_slice::<ClientAttachedPayload>(env.payload)
                 .map(|p| p.requires_activation)
                 .unwrap_or(false);
-            routes.insert(
+            if let Some(prev) = ctx.routes.insert(
                 env.route_id,
                 RouteEntry {
                     requires_activation,
                     stage: RouteStage::Unauthenticated,
                 },
-            );
+            ) {
+                disconnect_route(ctx.state, prev);
+            }
         }
         ENVELOPE_CLIENT_DETACHED => {
-            if let Some(entry) = routes.remove(&env.route_id) {
-                disconnect_route(state, entry);
+            if let Some(entry) = ctx.routes.remove(&env.route_id) {
+                disconnect_route(ctx.state, entry);
             }
         }
         ENVELOPE_DATA => {
-            handle_route_data(
-                state,
-                creds,
-                env.route_id,
-                env.payload,
-                routes,
-                ws,
-                max_payload,
-            )
-            .await;
+            handle_route_data(ctx, env.route_id, env.payload).await;
         }
         _ => {}
     }
 }
 
-async fn handle_route_data(
-    state: &Arc<ServerState>,
-    creds: &EgressCredentials,
-    route_id: RouteId,
-    payload: &[u8],
-    routes: &mut BTreeMap<RouteId, RouteEntry>,
-    ws: &mut RelayWsStream,
-    max_payload: usize,
-) {
-    let Some(entry) = routes.remove(&route_id) else {
+async fn handle_route_data(ctx: &mut RouteLoopContext<'_>, route_id: RouteId, payload: &[u8]) {
+    let Some(entry) = ctx.routes.remove(&route_id) else {
         return;
     };
-    let host_mode = state.host_state.current_mode();
+    let host_mode = ctx.state.host_state.current_mode();
     let requires_activation = entry.requires_activation;
 
     match entry.stage {
@@ -1480,12 +1773,12 @@ async fn handle_route_data(
             let connection_id = format!("conn-{}", encode_hex(&route_id));
             let now_secs = unix_now_secs();
             let (pending, next_gen) = {
-                let Ok(hub) = state.encrypted_remote_hub.lock() else {
+                let Ok(hub) = ctx.state.encrypted_remote_hub.lock() else {
                     return;
                 };
                 let Ok(pending) = hub.begin_handshake(
                     host_mode,
-                    &creds.noise_key,
+                    &ctx.creds.noise_key,
                     payload,
                     session_id,
                     connection_id.clone(),
@@ -1508,8 +1801,8 @@ async fn handle_route_data(
             let Ok(encoded) = serde_json::to_vec(&reply) else {
                 return;
             };
-            if send_route_data(ws, route_id, &encoded, max_payload).await {
-                routes.insert(
+            if send_route_data(ctx.ws, route_id, &encoded, ctx.max_payload).await {
+                ctx.routes.insert(
                     route_id,
                     RouteEntry {
                         requires_activation,
@@ -1524,18 +1817,23 @@ async fn handle_route_data(
         RouteStage::AwaitingAuth { pending, challenge } => {
             let now_ms = unix_now_ms();
             let auth_res = {
-                let Ok(mut hub) = state.encrypted_remote_hub.lock() else {
+                let Ok(mut hub) = ctx.state.encrypted_remote_hub.lock() else {
                     return;
                 };
+                let cfg_host_id = hub.config().host_id.clone();
+                let cfg_host_key_epoch = hub.config().host_key_epoch;
                 hub.finish_encrypted_auth_frame(host_mode, *pending, payload, &challenge, now_ms)
+                    .map(|res| (res, cfg_host_id, cfg_host_key_epoch))
             };
-            let Ok((handle, session, cancellation)) = auth_res else {
+            let Ok(((handle, session, cancellation), canonical_host_id, canonical_host_key_epoch)) =
+                auth_res
+            else {
                 return;
             };
             let auth_ok = RemoteAuthOkPayload {
                 protocol_version: REMOTE_PROTOCOL_VERSION,
-                host_id: creds.cfg.host_id.clone(),
-                host_key_epoch: session.host_key_epoch(),
+                host_id: canonical_host_id,
+                host_key_epoch: canonical_host_key_epoch,
                 device_id: session.device_id().to_owned(),
                 device_key_epoch: session.device_key_epoch(),
                 role: session.role(),
@@ -1547,26 +1845,32 @@ async fn handle_route_data(
                 resumption_ticket: None,
             };
             let Ok(encoded_ok) = auth_ok.encode() else {
-                handle.close();
+                disconnect_active_session(ctx.state, &handle, &session);
                 return;
             };
             let Ok(ct) =
                 handle.encrypt_frame(RemoteFrameKind::AuthOk, 0, 0, &encoded_ok, unix_now_secs())
             else {
-                handle.close();
+                disconnect_active_session(ctx.state, &handle, &session);
                 return;
             };
-            if !send_route_data(ws, route_id, &ct, max_payload).await {
-                handle.close();
+            if !send_route_data(ctx.ws, route_id, &ct, ctx.max_payload).await {
+                disconnect_active_session(ctx.state, &handle, &session);
                 return;
             }
-            if requires_activation
-                && let Some(env) =
-                    encode_relay_envelope(ENVELOPE_ACTIVATE_ROUTE, route_id, &[], max_payload)
-            {
-                let _ = ws.send(Message::Binary(env)).await;
+            if requires_activation {
+                let Some(env) =
+                    encode_relay_envelope(ENVELOPE_ACTIVATE_ROUTE, route_id, &[], ctx.max_payload)
+                else {
+                    disconnect_active_session(ctx.state, &handle, &session);
+                    return;
+                };
+                if ctx.ws.send(Message::Binary(env)).await.is_err() {
+                    disconnect_active_session(ctx.state, &handle, &session);
+                    return;
+                }
             }
-            routes.insert(
+            ctx.routes.insert(
                 route_id,
                 RouteEntry {
                     requires_activation: false,
@@ -1586,37 +1890,15 @@ async fn handle_route_data(
             mut pending_http,
         } => {
             if cancellation.is_cancelled() {
-                disconnect_route(
-                    state,
-                    RouteEntry {
-                        requires_activation: false,
-                        stage: RouteStage::Authenticated {
-                            handle,
-                            session,
-                            cancellation,
-                            pending_http,
-                        },
-                    },
-                );
+                disconnect_active_session(ctx.state, &handle, &session);
                 return;
             }
             let Ok(inner) = handle.decrypt_frame(payload) else {
-                disconnect_route(
-                    state,
-                    RouteEntry {
-                        requires_activation: false,
-                        stage: RouteStage::Authenticated {
-                            handle,
-                            session,
-                            cancellation,
-                            pending_http,
-                        },
-                    },
-                );
+                disconnect_active_session(ctx.state, &handle, &session);
                 return;
             };
             let validated = {
-                let Ok(mut hub) = state.encrypted_remote_hub.lock() else {
+                let Ok(mut hub) = ctx.state.encrypted_remote_hub.lock() else {
                     return;
                 };
                 hub.parse_and_validate_inner_frame(&session, host_mode, &inner, unix_now_ms())
@@ -1625,13 +1907,13 @@ async fn handle_route_data(
                 Ok(v) => v,
                 Err(err) => {
                     send_encrypted_error(
-                        ws,
+                        ctx.ws,
                         route_id,
                         &handle,
                         inner.header.stream_id,
                         err.error_code(),
                         err.message(),
-                        max_payload,
+                        ctx.max_payload,
                     )
                     .await;
                     if matches!(
@@ -1640,21 +1922,10 @@ async fn handle_route_data(
                             | RemoteIngressError::SessionClosed
                             | RemoteIngressError::StaleConnectionGeneration { .. }
                     ) {
-                        disconnect_route(
-                            state,
-                            RouteEntry {
-                                requires_activation: false,
-                                stage: RouteStage::Authenticated {
-                                    handle,
-                                    session,
-                                    cancellation,
-                                    pending_http,
-                                },
-                            },
-                        );
+                        disconnect_active_session(ctx.state, &handle, &session);
                         return;
                     }
-                    routes.insert(
+                    ctx.routes.insert(
                         route_id,
                         RouteEntry {
                             requires_activation: false,
@@ -1678,58 +1949,63 @@ async fn handle_route_data(
                     query,
                     sanitized_headers,
                 } => {
-                    let target = match &query {
-                        Some(q) => format!("{path}?{q}"),
-                        None => path,
-                    };
-                    let Ok(uri) = target.parse::<Uri>() else {
+                    if is_streaming_http_path(&path) {
+                        close_tunnel_stream(ctx.state, session.connection_id(), stream_id);
                         send_encrypted_error(
-                            ws,
+                            ctx.ws,
                             route_id,
                             &handle,
                             stream_id,
-                            "forbidden_remote_target",
-                            "invalid uri".to_owned(),
-                            max_payload,
+                            "streaming_not_supported_over_http",
+                            "streaming endpoints are not supported via HttpOpen".to_owned(),
+                            ctx.max_payload,
                         )
                         .await;
-                        routes.insert(
-                            route_id,
-                            RouteEntry {
-                                requires_activation: false,
-                                stage: RouteStage::Authenticated {
-                                    handle,
-                                    session,
-                                    cancellation,
-                                    pending_http,
-                                },
-                            },
-                        );
-                        return;
-                    };
-                    if matches!(method, Method::GET | Method::HEAD) {
-                        let ctx = HttpReplyContext {
-                            state,
-                            session: &session,
-                            handle: &handle,
-                            ws,
-                            route_id,
-                            stream_id,
-                            max_payload,
-                        };
-                        let _ =
-                            dispatch_and_reply(ctx, method, uri, sanitized_headers, Bytes::new())
-                                .await;
                     } else {
-                        pending_http.insert(
-                            stream_id,
-                            PendingHttpStream {
-                                method,
-                                uri,
-                                headers: sanitized_headers,
-                                body: Vec::new(),
-                            },
-                        );
+                        let target = match &query {
+                            Some(q) => format!("{path}?{q}"),
+                            None => path,
+                        };
+                        match target.parse::<Uri>() {
+                            Err(_) => {
+                                close_tunnel_stream(ctx.state, session.connection_id(), stream_id);
+                                send_encrypted_error(
+                                    ctx.ws,
+                                    route_id,
+                                    &handle,
+                                    stream_id,
+                                    "forbidden_remote_target",
+                                    "invalid uri".to_owned(),
+                                    ctx.max_payload,
+                                )
+                                .await;
+                            }
+                            Ok(uri) if matches!(method, Method::GET | Method::HEAD) => {
+                                spawn_http_dispatch(
+                                    ctx,
+                                    route_id,
+                                    stream_id,
+                                    &session,
+                                    &handle,
+                                    method,
+                                    uri,
+                                    sanitized_headers,
+                                    Bytes::new(),
+                                )
+                                .await;
+                            }
+                            Ok(uri) => {
+                                pending_http.insert(
+                                    stream_id,
+                                    PendingHttpStream {
+                                        method,
+                                        uri,
+                                        headers: sanitized_headers,
+                                        body: Vec::new(),
+                                    },
+                                );
+                            }
+                        }
                     }
                 }
                 ValidatedTunnelFrame::DataWrite {
@@ -1750,14 +2026,15 @@ async fn handle_route_data(
                     }
                     if overflow {
                         pending_http.remove(&stream_id);
+                        close_tunnel_stream(ctx.state, session.connection_id(), stream_id);
                         send_encrypted_error(
-                            ws,
+                            ctx.ws,
                             route_id,
                             &handle,
                             stream_id,
                             "payload_too_large",
                             "request body exceeds tunnel limit".to_owned(),
-                            max_payload,
+                            ctx.max_payload,
                         )
                         .await;
                     }
@@ -1767,17 +2044,12 @@ async fn handle_route_data(
                     kind: RemoteFrameKind::End,
                 } => {
                     if let Some(stream) = pending_http.remove(&stream_id) {
-                        let ctx = HttpReplyContext {
-                            state,
-                            session: &session,
-                            handle: &handle,
-                            ws,
+                        spawn_http_dispatch(
+                            ctx,
                             route_id,
                             stream_id,
-                            max_payload,
-                        };
-                        let _ = dispatch_and_reply(
-                            ctx,
+                            &session,
+                            &handle,
                             stream.method,
                             stream.uri,
                             stream.headers,
@@ -1803,37 +2075,27 @@ async fn handle_route_data(
                         &inner.payload,
                         unix_now_secs(),
                     ) {
-                        let _ = send_route_data(ws, route_id, &ct, max_payload).await;
+                        let _ = send_route_data(ctx.ws, route_id, &ct, ctx.max_payload).await;
                     }
                 }
                 ValidatedTunnelFrame::StreamControl {
                     kind: RemoteFrameKind::GoAway,
                     ..
                 } => {
-                    disconnect_route(
-                        state,
-                        RouteEntry {
-                            requires_activation: false,
-                            stage: RouteStage::Authenticated {
-                                handle,
-                                session,
-                                cancellation,
-                                pending_http,
-                            },
-                        },
-                    );
+                    disconnect_active_session(ctx.state, &handle, &session);
                     return;
                 }
                 ValidatedTunnelFrame::WsOpen { stream_id, .. }
                 | ValidatedTunnelFrame::SseOpen { stream_id, .. } => {
+                    close_tunnel_stream(ctx.state, session.connection_id(), stream_id);
                     send_encrypted_error(
-                        ws,
+                        ctx.ws,
                         route_id,
                         &handle,
                         stream_id,
                         "unsupported_stream_kind",
                         "stream kind not wired on relay egress".to_owned(),
-                        max_payload,
+                        ctx.max_payload,
                     )
                     .await;
                 }
@@ -1841,7 +2103,7 @@ async fn handle_route_data(
                 | ValidatedTunnelFrame::StreamControl { .. } => {}
             }
 
-            routes.insert(
+            ctx.routes.insert(
                 route_id,
                 RouteEntry {
                     requires_activation: false,
@@ -1857,14 +2119,114 @@ async fn handle_route_data(
     }
 }
 
-struct HttpReplyContext<'a> {
-    state: &'a Arc<ServerState>,
-    session: &'a VerifiedRemoteSession,
-    handle: &'a RemoteChannelHandle,
-    ws: &'a mut RelayWsStream,
+async fn spawn_http_dispatch(
+    ctx: &mut RouteLoopContext<'_>,
     route_id: RouteId,
     stream_id: u32,
-    max_payload: usize,
+    session: &VerifiedRemoteSession,
+    handle: &RemoteChannelHandle,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) {
+    let Ok(permit) = Arc::clone(ctx.dispatch_sem).try_acquire_owned() else {
+        close_tunnel_stream(ctx.state, session.connection_id(), stream_id);
+        send_encrypted_error(
+            ctx.ws,
+            route_id,
+            handle,
+            stream_id,
+            "dispatch_overloaded",
+            "too many concurrent tunnel requests".to_owned(),
+            ctx.max_payload,
+        )
+        .await;
+        return;
+    };
+
+    let state = Arc::clone(ctx.state);
+    let session_owned = session.clone();
+    let connection_id = session.connection_id().to_owned();
+    let reply_tx = ctx.reply_tx.clone();
+    let timeout = ctx.creds.dispatch_timeout;
+
+    ctx.http_tasks.spawn(async move {
+        let _permit = permit;
+        let payload = match tokio::time::timeout(
+            timeout,
+            execute_http_dispatch(state, session_owned, method, uri, headers, body),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => OutgoingPayload::Error {
+                code: "request_timeout",
+                message: "remote request timed out".to_owned(),
+            },
+        };
+        let _ = reply_tx
+            .send(OutgoingHttpReply {
+                route_id,
+                connection_id,
+                stream_id,
+                payload,
+            })
+            .await;
+    });
+}
+
+async fn execute_http_dispatch(
+    state: Arc<ServerState>,
+    session: VerifiedRemoteSession,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> OutgoingPayload {
+    let resp =
+        match dispatch_encrypted_remote_http_request(state, session, method, uri, headers, body)
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                return OutgoingPayload::Error {
+                    code: "internal_error",
+                    message: "remote dispatch failed".to_owned(),
+                };
+            }
+        };
+    if is_event_stream_content_type(resp.headers()) {
+        return OutgoingPayload::Error {
+            code: "streaming_not_supported_over_http",
+            message: "streaming response is not supported via HttpOpen".to_owned(),
+        };
+    }
+    let status = resp.status().as_u16();
+    let resp_headers: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|s| (k.as_str().to_owned(), s.to_owned()))
+        })
+        .collect();
+    let body = match collect_bounded_response_body(resp.into_body(), MAX_HTTP_RESPONSE_BYTES).await
+    {
+        Ok(b) => b,
+        Err(code) => {
+            return OutgoingPayload::Error {
+                code,
+                message: code.to_owned(),
+            };
+        }
+    };
+    OutgoingPayload::Response {
+        status,
+        headers: resp_headers,
+        body,
+    }
 }
 
 async fn collect_bounded_response_body<B>(mut body: B, limit: usize) -> Result<Bytes, &'static str>
@@ -1884,127 +2246,32 @@ where
     Ok(Bytes::from(out))
 }
 
-async fn dispatch_and_reply(
-    ctx: HttpReplyContext<'_>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> bool {
-    let resp = match dispatch_encrypted_remote_http_request(
-        Arc::clone(ctx.state),
-        ctx.session.clone(),
-        method,
-        uri,
-        headers,
-        body,
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(_) => {
-            send_encrypted_error(
-                ctx.ws,
-                ctx.route_id,
-                ctx.handle,
-                ctx.stream_id,
-                "internal_error",
-                "remote dispatch failed".to_owned(),
-                ctx.max_payload,
-            )
-            .await;
-            return false;
-        }
-    };
-    let status = resp.status().as_u16();
-    let resp_headers: Vec<(String, String)> = resp
-        .headers()
-        .iter()
-        .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|s| (k.as_str().to_owned(), s.to_owned()))
-        })
-        .collect();
-    let collected =
-        match collect_bounded_response_body(resp.into_body(), MAX_HTTP_RESPONSE_BYTES).await {
-            Ok(c) => c,
-            Err(code) => {
-                send_encrypted_error(
-                    ctx.ws,
-                    ctx.route_id,
-                    ctx.handle,
-                    ctx.stream_id,
-                    code,
-                    code.to_owned(),
-                    ctx.max_payload,
-                )
-                .await;
-                return false;
-            }
-        };
-    let meta = TunnelHttpResponseMeta {
-        status,
-        headers: resp_headers,
-    };
-    let Ok(meta_bytes) = serde_json::to_vec(&meta) else {
-        return false;
-    };
-    let Ok(ct) = ctx.handle.encrypt_frame(
-        RemoteFrameKind::HttpResponse,
-        0,
-        ctx.stream_id,
-        &meta_bytes,
-        unix_now_secs(),
-    ) else {
-        return false;
-    };
-    if !send_route_data(ctx.ws, ctx.route_id, &ct, ctx.max_payload).await {
-        return false;
-    }
-    for chunk in collected.chunks(REMOTE_INNER_CHUNK_MAX_BYTES) {
-        let Ok(ct) = ctx.handle.encrypt_frame(
-            RemoteFrameKind::HttpDataResponse,
-            0,
-            ctx.stream_id,
-            chunk,
-            unix_now_secs(),
-        ) else {
-            return false;
-        };
-        if !send_route_data(ctx.ws, ctx.route_id, &ct, ctx.max_payload).await {
-            return false;
-        }
-    }
-    let Ok(ct) =
-        ctx.handle
-            .encrypt_frame(RemoteFrameKind::End, 0, ctx.stream_id, &[], unix_now_secs())
-    else {
-        return false;
-    };
-    send_route_data(ctx.ws, ctx.route_id, &ct, ctx.max_payload).await
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::net::SocketAddr;
+    use std::process::Command;
 
-    use crate::encrypted_remote_ingress::{
-        HostPin, IdentityKeypair, NoiseInitiator, RemoteIdentityPublicKey, RemoteSecureTransport,
-        remote_auth_signing_transcript as auth_signing_transcript,
-    };
     use af_protocol::{
         ApprovedDeviceRecord, KeyProtectionLevel, REMOTE_P256_PUBKEY_LEN, REMOTE_P256_SIG_LEN,
         REMOTE_X25519_KEY_LEN, RedactedArray, RedactedBytes, RemoteAuthPayload, RemoteInnerFrame,
     };
+    use af_remote_relay::{
+        ClientTicket, RelayConfig, RelayServer, SecretBytes, client_ticket_message,
+    };
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     use tokio::net::TcpListener;
-    use tokio::sync::mpsc;
+    use tokio_rustls::TlsAcceptor;
 
     use super::*;
     use crate::config::Config;
-    use crate::encrypted_remote_ingress::REMOTE_SCOPE_MOBILE_READONLY;
+    use crate::encrypted_remote_ingress::{
+        HostPin, IdentityKeypair, NoiseInitiator, REMOTE_SCOPE_MOBILE_READONLY,
+        RemoteIdentityPublicKey, RemoteSecureTransport,
+        remote_auth_signing_transcript as auth_signing_transcript,
+    };
     use crate::routes_batch3::connections_capabilities::build_connections_capabilities_with_relay;
 
     fn make_temp_dir(label: &str) -> PathBuf {
@@ -2101,6 +2368,156 @@ mod tests {
         }
     }
 
+    fn generate_ca_and_leaf_cert(
+        dir: &Path,
+        san: &str,
+    ) -> (
+        CertificateDer<'static>,
+        Vec<CertificateDer<'static>>,
+        PrivateKeyDer<'static>,
+    ) {
+        let ca_key = dir.join("ca.key.pem");
+        let ca_cert = dir.join("ca.cert.pem");
+        let leaf_key = dir.join("leaf.key.pem");
+        let leaf_csr = dir.join("leaf.csr.pem");
+        let leaf_ext = dir.join("leaf.ext");
+        let leaf_cert = dir.join("leaf.cert.pem");
+
+        let s1 = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=Nara Test Root CA",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+                "-keyout",
+                ca_key.to_str().unwrap(),
+                "-out",
+                ca_cert.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("generate test CA");
+        assert!(s1.success(), "openssl CA failed");
+
+        let s2 = Command::new("openssl")
+            .args([
+                "req",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+                "-keyout",
+                leaf_key.to_str().unwrap(),
+                "-out",
+                leaf_csr.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("generate leaf CSR");
+        assert!(s2.success(), "openssl CSR failed");
+
+        fs::write(
+            &leaf_ext,
+            format!(
+                "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName={san}\n"
+            ),
+        )
+        .expect("write leaf ext");
+
+        let s3 = Command::new("openssl")
+            .args([
+                "x509",
+                "-req",
+                "-in",
+                leaf_csr.to_str().unwrap(),
+                "-CA",
+                ca_cert.to_str().unwrap(),
+                "-CAkey",
+                ca_key.to_str().unwrap(),
+                "-CAcreateserial",
+                "-days",
+                "1",
+                "-extfile",
+                leaf_ext.to_str().unwrap(),
+                "-out",
+                leaf_cert.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("sign leaf cert");
+        assert!(s3.success(), "openssl sign failed");
+
+        let ca_der = CertificateDer::from_pem_file(&ca_cert).expect("read ca cert");
+        let leaf_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&leaf_cert)
+            .expect("read leaf cert")
+            .map(|r| r.expect("parse leaf cert"))
+            .collect();
+        let key = PrivateKeyDer::from_pem_file(&leaf_key).expect("read leaf key");
+        (ca_der, leaf_certs, key)
+    }
+
+    enum ServerRelayIo {
+        Plain(TcpStream),
+        Tls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
+    }
+
+    impl AsyncRead for ServerRelayIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.get_mut() {
+                Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+                Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+            }
+        }
+    }
+
+    impl AsyncWrite for ServerRelayIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            match self.get_mut() {
+                Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+                Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match self.get_mut() {
+                Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+                Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match self.get_mut() {
+                Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+                Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+            }
+        }
+    }
+
     struct MockRelayHandle {
         addr: SocketAddr,
         to_host_tx: mpsc::UnboundedSender<Vec<u8>>,
@@ -2121,6 +2538,16 @@ mod tests {
         accept_host: bool,
         expected_host_id: String,
     ) -> MockRelayHandle {
+        spawn_mock_relay_with_mode(bind_addr, accept_host, false, None, expected_host_id).await
+    }
+
+    async fn spawn_mock_relay_with_mode(
+        bind_addr: SocketAddr,
+        accept_host: bool,
+        reject_first_slot_occupied: bool,
+        tls_acceptor: Option<TlsAcceptor>,
+        expected_host_id: String,
+    ) -> MockRelayHandle {
         let listener = TcpListener::bind(bind_addr).await.expect("bind mock relay");
         let addr = listener.local_addr().expect("local addr");
         let (to_host_tx, mut to_host_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -2128,103 +2555,140 @@ mod tests {
         let (stop_tx, mut stop_rx) = watch::channel(false);
 
         let task = tokio::spawn(async move {
-            let accepted = tokio::select! {
-                res = listener.accept() => res,
-                _ = stop_rx.changed() => return,
-            };
-            let Ok((stream, _)) = accepted else {
-                return;
-            };
-            let mut ws = tokio_tungstenite::accept_hdr_async(
-                stream,
-                |req: &http::Request<()>, mut resp: http::Response<()>| {
-                    assert_eq!(req.uri().path(), RELAY_HOST_WS_PATH);
-                    let proto = req
-                        .headers()
-                        .get(http::header::SEC_WEBSOCKET_PROTOCOL)
-                        .and_then(|v| v.to_str().ok());
-                    assert_eq!(proto, Some(REMOTE_PROTOCOL_NAME));
-                    resp.headers_mut().insert(
-                        http::header::SEC_WEBSOCKET_PROTOCOL,
-                        HeaderValue::from_static(REMOTE_PROTOCOL_NAME),
-                    );
-                    Ok(resp)
-                },
-            )
-            .await
-            .expect("accept ws");
-
-            let challenge = serde_json::json!({
-                "protocol": REMOTE_PROTOCOL_NAME,
-                "role": "host",
-                "nonce": "aabbccddeeff00112233445566778899",
-                "expiresAtUnixSecs": unix_now_secs() + 30,
-                "maxFrameBytes": REMOTE_OUTER_FRAME_MAX_BYTES,
-            });
-            ws.send(Message::Text(challenge.to_string().into()))
-                .await
-                .expect("send challenge");
-
-            let Some(Ok(Message::Text(hello_raw))) = ws.next().await else {
-                return;
-            };
-            let hello: serde_json::Value = serde_json::from_str(&hello_raw).expect("hello json");
-            assert_eq!(hello["hostId"].as_str(), Some(expected_host_id.as_str()));
-            assert!(!hello["signature"].as_str().unwrap_or("").is_empty());
-
-            if !accept_host {
-                let err = serde_json::json!({ "error": "unauthorized" });
-                let _ = ws.send(Message::Text(err.to_string().into())).await;
-                let _ = ws
-                    .send(Message::Close(Some(
-                        tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                            code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
-                            reason: "unauthorized".into(),
-                        },
-                    )))
-                    .await;
-                return;
-            }
-
-            let ok = serde_json::json!({
-                "status": "ok",
-                "maxFrameBytes": REMOTE_OUTER_FRAME_MAX_BYTES,
-                "maxClients": 32,
-                "idleTimeoutSecs": 60,
-            });
-            ws.send(Message::Text(ok.to_string().into()))
-                .await
-                .expect("send auth ok");
-
+            let mut slot_rejected_once = false;
             loop {
-                tokio::select! {
-                    _ = stop_rx.changed() => {
-                        let _ = ws.send(Message::Close(Some(
+                let accepted = tokio::select! {
+                    res = listener.accept() => res,
+                    _ = stop_rx.changed() => return,
+                };
+                let Ok((stream, _)) = accepted else {
+                    return;
+                };
+                let io = if let Some(ref acceptor) = tls_acceptor {
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        continue;
+                    };
+                    ServerRelayIo::Tls(Box::new(tls))
+                } else {
+                    ServerRelayIo::Plain(stream)
+                };
+                let mut ws = match tokio_tungstenite::accept_hdr_async(
+                    io,
+                    |req: &http::Request<()>, mut resp: http::Response<()>| {
+                        assert_eq!(req.uri().path(), RELAY_HOST_WS_PATH);
+                        let proto = req
+                            .headers()
+                            .get(http::header::SEC_WEBSOCKET_PROTOCOL)
+                            .and_then(|v| v.to_str().ok());
+                        assert_eq!(proto, Some(REMOTE_PROTOCOL_NAME));
+                        resp.headers_mut().insert(
+                            http::header::SEC_WEBSOCKET_PROTOCOL,
+                            HeaderValue::from_static(REMOTE_PROTOCOL_NAME),
+                        );
+                        Ok(resp)
+                    },
+                )
+                .await
+                {
+                    Ok(ws) => ws,
+                    Err(_) => continue,
+                };
+
+                let challenge = serde_json::json!({
+                    "protocol": REMOTE_PROTOCOL_NAME,
+                    "role": "host",
+                    "nonce": "aabbccddeeff00112233445566778899",
+                    "expiresAtUnixSecs": unix_now_secs() + 30,
+                    "maxFrameBytes": REMOTE_OUTER_FRAME_MAX_BYTES,
+                });
+                if ws
+                    .send(Message::Text(challenge.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+
+                let Some(Ok(Message::Text(hello_raw))) = ws.next().await else {
+                    continue;
+                };
+                let hello: serde_json::Value =
+                    serde_json::from_str(&hello_raw).expect("hello json");
+                assert_eq!(hello["hostId"].as_str(), Some(expected_host_id.as_str()));
+                assert!(!hello["signature"].as_str().unwrap_or("").is_empty());
+
+                if reject_first_slot_occupied && !slot_rejected_once {
+                    slot_rejected_once = true;
+                    let err = serde_json::json!({ "error": "host_slot_occupied" });
+                    let _ = ws.send(Message::Text(err.to_string().into())).await;
+                    let _ = ws
+                        .send(Message::Close(Some(
                             tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away,
-                                reason: "relay_draining".into(),
+                                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                                reason: "host_slot_occupied".into(),
                             },
-                        ))).await;
-                        break;
-                    }
-                    outgoing = to_host_rx.recv() => {
-                        let Some(bytes) = outgoing else { break; };
-                        if ws.send(Message::Binary(bytes.into())).await.is_err() {
-                            break;
+                        )))
+                        .await;
+                    continue;
+                }
+                if reject_first_slot_occupied && slot_rejected_once {
+                    assert_eq!(hello["replaceExisting"].as_bool(), Some(true));
+                }
+
+                if !accept_host {
+                    let err = serde_json::json!({ "error": "unauthorized" });
+                    let _ = ws.send(Message::Text(err.to_string().into())).await;
+                    let _ = ws
+                        .send(Message::Close(Some(
+                            tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                                reason: "unauthorized".into(),
+                            },
+                        )))
+                        .await;
+                    return;
+                }
+
+                let ok = serde_json::json!({
+                    "status": "ok",
+                    "maxFrameBytes": REMOTE_OUTER_FRAME_MAX_BYTES,
+                    "maxClients": 32,
+                    "idleTimeoutSecs": 60,
+                });
+                if ws.send(Message::Text(ok.to_string().into())).await.is_err() {
+                    continue;
+                }
+
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            let _ = ws.send(Message::Close(Some(
+                                tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                    code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away,
+                                    reason: "relay_draining".into(),
+                                },
+                            ))).await;
+                            return;
                         }
-                    }
-                    incoming = ws.next() => {
-                        match incoming {
-                            Some(Ok(Message::Binary(data))) => {
-                                if let Some(env) = decode_relay_envelope(&data, REMOTE_OUTER_FRAME_MAX_BYTES) {
-                                    let _ = from_host_tx.send((env.kind, env.route_id, env.payload.to_vec()));
+                        outgoing = to_host_rx.recv() => {
+                            let Some(bytes) = outgoing else { return; };
+                            if ws.send(Message::Binary(bytes.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        incoming = ws.next() => {
+                            match incoming {
+                                Some(Ok(Message::Binary(data))) => {
+                                    if let Some(env) = decode_relay_envelope(&data, REMOTE_OUTER_FRAME_MAX_BYTES) {
+                                        let _ = from_host_tx.send((env.kind, env.route_id, env.payload.to_vec()));
+                                    }
                                 }
+                                Some(Ok(Message::Ping(p))) => {
+                                    let _ = ws.send(Message::Pong(p)).await;
+                                }
+                                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                                _ => {}
                             }
-                            Some(Ok(Message::Ping(p))) => {
-                                let _ = ws.send(Message::Pong(p)).await;
-                            }
-                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                            _ => {}
                         }
                     }
                 }
@@ -2389,6 +2853,35 @@ mod tests {
             .unwrap();
     }
 
+    async fn send_http_and_read_frame(
+        relay: &mut MockRelayHandle,
+        client: &mut RemoteSecureTransport,
+        route_id: RouteId,
+        stream_id: u32,
+        json_open: &[u8],
+    ) -> RemoteInnerFrame {
+        let ct = client
+            .encrypt_frame(
+                RemoteFrameKind::HttpOpen,
+                0,
+                stream_id,
+                json_open,
+                unix_now_secs(),
+            )
+            .unwrap();
+        let env = encode_relay_envelope(ENVELOPE_DATA, route_id, &ct, REMOTE_OUTER_FRAME_MAX_BYTES)
+            .unwrap();
+        relay.to_host_tx.send(env.to_vec()).unwrap();
+        let (kind, rx_route, resp_ct) =
+            tokio::time::timeout(Duration::from_secs(3), relay.from_host_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(kind, ENVELOPE_DATA);
+        assert_eq!(rx_route, route_id);
+        client.decrypt_frame(&resp_ct).unwrap()
+    }
+
     #[test]
     fn default_config_is_disabled_and_validation_is_fail_closed() {
         let dir = make_temp_dir("cfg");
@@ -2409,6 +2902,13 @@ mod tests {
             "127.0.0.1:4430".to_owned(),
         );
         assert!(cfg.validate(HostMode::Normal, false).is_ok());
+
+        cfg.region = None;
+        assert!(matches!(
+            cfg.validate(HostMode::Normal, false),
+            Err(RemoteRelayConfigError::NonKoreaRegion)
+        ));
+        cfg.region = Some(SEOUL_REGION.to_owned());
 
         assert!(matches!(
             cfg.validate(HostMode::Quarantine, false),
@@ -2488,50 +2988,163 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wss_and_restricted_host_modes_fail_closed() {
-        let dir = make_temp_dir("fail-closed");
-        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let state = Arc::new(
-            ServerState::from_config_for_addr(isolated_config(&dir, HostMode::Normal), addr, None)
-                .await
-                .expect("server state"),
-        );
-
-        let default_caps = build_connections_capabilities_with_relay(
+    async fn wss_tls_verifies_certificates_and_rejects_untrusted_or_wrong_host() {
+        let dir = make_temp_dir("wss-tls");
+        let (ca_cert, certs, key) = generate_ca_and_leaf_cert(&dir, "IP:127.0.0.1");
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let relay = spawn_mock_relay_with_mode(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
             false,
-            Some(&state.remote_relay_egress.status()),
-        );
-        assert!(default_caps.remote_relay.is_none());
-        assert!(!state.encrypted_remote_hub.lock().unwrap().is_enabled());
+            Some(acceptor),
+            "host-seoul-test".to_owned(),
+        )
+        .await;
+        let addr = relay.addr;
 
-        let wss_cfg = make_relay_cfg(
-            &dir,
-            "wss://relay.example.com/v1/relay/host".to_owned(),
-            "relay.example.com".to_owned(),
+        let state_untrusted = Arc::new(
+            ServerState::from_config_for_addr(
+                isolated_config(&dir, HostMode::Normal),
+                "127.0.0.1:0".parse().unwrap(),
+                None,
+            )
+            .await
+            .expect("server state"),
         );
-        state.remote_relay_egress.configure_for_test(
-            wss_cfg,
+        let cfg_untrusted = make_relay_cfg(
+            &dir,
+            format!("wss://{addr}{RELAY_HOST_WS_PATH}"),
+            addr.to_string(),
+        );
+        state_untrusted.remote_relay_egress.configure_for_test(
+            cfg_untrusted,
             HostRelaySigningKey::ed25519_seed([0x42u8; 32]),
             Arc::new(NoiseStaticKeypair::generate().unwrap()),
         );
-        state.remote_relay_egress.start(&state);
-        let wss_snap = state.remote_relay_egress.status();
-        assert!(wss_snap.enabled);
-        assert!(!wss_snap.connected);
-        assert_eq!(wss_snap.state, RemoteRelayConnectionState::Rejected);
+        state_untrusted.remote_relay_egress.start(&state_untrusted);
+        let rejected = wait_for_state(
+            &state_untrusted.remote_relay_egress,
+            RemoteRelayConnectionState::Rejected,
+        )
+        .await;
+        assert!(!rejected.connected);
         assert_eq!(
-            wss_snap.last_error_code.as_deref(),
-            Some("wss_tls_not_wired")
+            rejected.last_error_code.as_deref(),
+            Some("tls_verification_failed")
         );
-        assert!(!state.encrypted_remote_hub.lock().unwrap().is_enabled());
-        state.remote_relay_egress.shutdown().await;
-        state.release_lock();
+        state_untrusted.remote_relay_egress.shutdown().await;
+        state_untrusted.release_lock();
 
+        let dir_ok = make_temp_dir("wss-tls-ok");
+        let mut custom_roots = RootCertStore::empty();
+        custom_roots.add(ca_cert).unwrap();
+        let state_ok = Arc::new(
+            ServerState::from_config_for_addr(
+                isolated_config(&dir_ok, HostMode::Normal),
+                "127.0.0.1:0".parse().unwrap(),
+                None,
+            )
+            .await
+            .expect("server state ok"),
+        );
+        let cfg_ok = make_relay_cfg(
+            &dir_ok,
+            format!("wss://{addr}{RELAY_HOST_WS_PATH}"),
+            addr.to_string(),
+        );
+        state_ok.remote_relay_egress.configure_for_test_with_tls(
+            cfg_ok,
+            HostRelaySigningKey::ed25519_seed([0x42u8; 32]),
+            Arc::new(NoiseStaticKeypair::generate().unwrap()),
+            Some(Arc::new(custom_roots)),
+            HTTP_DISPATCH_TIMEOUT,
+        );
+        state_ok.remote_relay_egress.start(&state_ok);
+        let connected = wait_for_state(
+            &state_ok.remote_relay_egress,
+            RemoteRelayConnectionState::Connected,
+        )
+        .await;
+        assert!(connected.connected);
+        state_ok.remote_relay_egress.shutdown().await;
+        state_ok.release_lock();
+
+        let dir_bad_host = make_temp_dir("wss-tls-san");
+        let (bad_ca_cert, bad_certs, bad_key) =
+            generate_ca_and_leaf_cert(&dir_bad_host, "DNS:wrong.example");
+        let bad_server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(bad_certs, bad_key)
+        .unwrap();
+        let bad_relay = spawn_mock_relay_with_mode(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            false,
+            Some(TlsAcceptor::from(Arc::new(bad_server_cfg))),
+            "host-seoul-test".to_owned(),
+        )
+        .await;
+        let mut bad_roots = RootCertStore::empty();
+        bad_roots.add(bad_ca_cert).unwrap();
+        let state_san = Arc::new(
+            ServerState::from_config_for_addr(
+                isolated_config(&dir_bad_host, HostMode::Normal),
+                "127.0.0.1:0".parse().unwrap(),
+                None,
+            )
+            .await
+            .expect("server state san"),
+        );
+        let cfg_san = make_relay_cfg(
+            &dir_bad_host,
+            format!("wss://{}{RELAY_HOST_WS_PATH}", bad_relay.addr),
+            bad_relay.addr.to_string(),
+        );
+        state_san.remote_relay_egress.configure_for_test_with_tls(
+            cfg_san,
+            HostRelaySigningKey::ed25519_seed([0x42u8; 32]),
+            Arc::new(NoiseStaticKeypair::generate().unwrap()),
+            Some(Arc::new(bad_roots)),
+            HTTP_DISPATCH_TIMEOUT,
+        );
+        state_san.remote_relay_egress.start(&state_san);
+        let san_rejected = wait_for_state(
+            &state_san.remote_relay_egress,
+            RemoteRelayConnectionState::Rejected,
+        )
+        .await;
+        assert_eq!(
+            san_rejected.last_error_code.as_deref(),
+            Some("tls_verification_failed")
+        );
+
+        state_san.remote_relay_egress.shutdown().await;
+        bad_relay.stop().await;
+        relay.stop().await;
+        state_san.release_lock();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_ok);
+        let _ = fs::remove_dir_all(&dir_bad_host);
+    }
+
+    #[tokio::test]
+    async fn restricted_host_modes_and_hydration_mismatch_fail_closed() {
         let dir_hold = make_temp_dir("boot-hold");
         let hold_state = Arc::new(
             ServerState::from_config_for_addr(
                 isolated_config(&dir_hold, HostMode::BootHold),
-                addr,
+                "127.0.0.1:0".parse().unwrap(),
                 None,
             )
             .await
@@ -2555,45 +3168,112 @@ mod tests {
         hold_state.remote_relay_egress.shutdown().await;
         hold_state.release_lock();
 
-        let _ = fs::remove_dir_all(&dir);
+        let dir_mismatch = make_temp_dir("hub-mismatch");
+        let mismatch_state = Arc::new(
+            ServerState::from_config_for_addr(
+                isolated_config(&dir_mismatch, HostMode::Normal),
+                "127.0.0.1:0".parse().unwrap(),
+                None,
+            )
+            .await
+            .expect("mismatch state"),
+        );
+        {
+            let mut hub = mismatch_state.encrypted_remote_hub.lock().unwrap();
+            let tk = RemoteResumptionTicketKey::generate().unwrap();
+            let issuer =
+                RemoteResumptionTicketIssuer::new("other-host".to_owned(), tk, 60).unwrap();
+            let reg = af_remote_secure_stub_registry("other-host", 2);
+            *hub = EncryptedRemoteSessionHub::new(
+                EncryptedRemoteConfig::opt_in_enabled("other-host", 2),
+                reg,
+                issuer,
+            );
+        }
+        let cfg_mismatch = make_relay_cfg(
+            &dir_mismatch,
+            "ws://127.0.0.1:4430/v1/relay/host".to_owned(),
+            "127.0.0.1:4430".to_owned(),
+        );
+        mismatch_state.remote_relay_egress.configure_for_test(
+            cfg_mismatch,
+            HostRelaySigningKey::ed25519_seed([0x42u8; 32]),
+            Arc::new(NoiseStaticKeypair::generate().unwrap()),
+        );
+        mismatch_state.remote_relay_egress.start(&mismatch_state);
+        let mm_snap = mismatch_state.remote_relay_egress.status();
+        assert_eq!(mm_snap.state, RemoteRelayConnectionState::Rejected);
+        assert_eq!(
+            mm_snap.last_error_code.as_deref(),
+            Some("host_identity_mismatch")
+        );
+        mismatch_state.remote_relay_egress.shutdown().await;
+        mismatch_state.release_lock();
+
+        let dir_hydrate = make_temp_dir("hub-hydrate-fail");
+        let hydrate_state = Arc::new(
+            ServerState::from_config_for_addr(
+                isolated_config(&dir_hydrate, HostMode::Normal),
+                "127.0.0.1:0".parse().unwrap(),
+                None,
+            )
+            .await
+            .expect("hydrate state"),
+        );
+        hydrate_state
+            .db
+            .as_deref()
+            .expect("db")
+            .ensure_remote_host_identity("host-seoul-test", 2, None, None, unix_now_ms())
+            .expect("seed epoch 2");
+        let cfg_hydrate = make_relay_cfg(
+            &dir_hydrate,
+            "ws://127.0.0.1:4430/v1/relay/host".to_owned(),
+            "127.0.0.1:4430".to_owned(),
+        );
+        hydrate_state.remote_relay_egress.configure_for_test(
+            cfg_hydrate,
+            HostRelaySigningKey::ed25519_seed([0x42u8; 32]),
+            Arc::new(NoiseStaticKeypair::generate().unwrap()),
+        );
+        hydrate_state.remote_relay_egress.start(&hydrate_state);
+        let hydrate_snap = hydrate_state.remote_relay_egress.status();
+        assert_eq!(hydrate_snap.state, RemoteRelayConnectionState::Rejected);
+        assert_eq!(
+            hydrate_snap.last_error_code.as_deref(),
+            Some("durable_store_hydration_failed")
+        );
+        assert!(
+            !hydrate_state
+                .encrypted_remote_hub
+                .lock()
+                .unwrap()
+                .is_enabled()
+        );
+        hydrate_state.remote_relay_egress.shutdown().await;
+        hydrate_state.release_lock();
+
         let _ = fs::remove_dir_all(&dir_hold);
+        let _ = fs::remove_dir_all(&dir_mismatch);
+        let _ = fs::remove_dir_all(&dir_hydrate);
     }
 
-    async fn send_http_and_read_frame(
-        relay: &mut MockRelayHandle,
-        client: &mut RemoteSecureTransport,
-        route_id: RouteId,
-        stream_id: u32,
-        json_open: &[u8],
-    ) -> RemoteInnerFrame {
-        let ct = client
-            .encrypt_frame(
-                RemoteFrameKind::HttpOpen,
-                0,
-                stream_id,
-                json_open,
-                unix_now_secs(),
-            )
-            .unwrap();
-        let env = encode_relay_envelope(ENVELOPE_DATA, route_id, &ct, REMOTE_OUTER_FRAME_MAX_BYTES)
-            .unwrap();
-        relay.to_host_tx.send(env.to_vec()).unwrap();
-        let (kind, rx_route, resp_ct) =
-            tokio::time::timeout(Duration::from_secs(3), relay.from_host_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-        assert_eq!(kind, ENVELOPE_DATA);
-        assert_eq!(rx_route, route_id);
-        client.decrypt_frame(&resp_ct).unwrap()
+    fn af_remote_secure_stub_registry(
+        host_id: &str,
+        host_key_epoch: u64,
+    ) -> crate::encrypted_remote_ingress::RemoteDeviceApprovalRegistry {
+        let hub = EncryptedRemoteSessionHub::disabled(host_id, host_key_epoch).unwrap();
+        hub.registry().clone()
     }
 
     #[tokio::test]
-    async fn isolated_relay_enforces_auth_read_limits_restart_and_revocation() {
+    async fn isolated_relay_enforces_auth_read_limits_streams_restart_and_revocation() {
         let dir = make_temp_dir("lifecycle");
-        let mut relay = spawn_mock_relay(
+        let mut relay = spawn_mock_relay_with_mode(
             "127.0.0.1:0".parse().unwrap(),
             true,
+            true,
+            None,
             "host-seoul-test".to_owned(),
         )
         .await;
@@ -2638,7 +3318,7 @@ mod tests {
         )
         .await;
         assert!(connected_snap.connected);
-        assert_eq!(connected_snap.active_sessions, 0);
+        assert!(connected_snap.reconnect_count >= 1);
         let caps = build_connections_capabilities_with_relay(false, Some(&connected_snap));
         let rr = caps.remote_relay.expect("remoteRelay");
         assert!(rr.enabled && rr.connected);
@@ -2681,35 +3361,53 @@ mod tests {
         )
         .await;
 
-        let health_frame = send_http_and_read_frame(
+        for stream_id in 1..=300u32 {
+            let health_frame = send_http_and_read_frame(
+                &mut relay,
+                &mut client,
+                route_id,
+                stream_id,
+                br#"{"method":"GET","target":"/api/health","headers":[]}"#,
+            )
+            .await;
+            assert_eq!(
+                health_frame.header.kind,
+                RemoteFrameKind::HttpResponse,
+                "failed on stream_id {stream_id}"
+            );
+            let meta: TunnelHttpResponseMeta =
+                serde_json::from_slice(&health_frame.payload).unwrap();
+            assert_eq!(meta.status, 200);
+            loop {
+                let (_, _, ct) =
+                    tokio::time::timeout(Duration::from_secs(3), relay.from_host_rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                if client.decrypt_frame(&ct).unwrap().header.kind == RemoteFrameKind::End {
+                    break;
+                }
+            }
+        }
+
+        let sse_err = send_http_and_read_frame(
             &mut relay,
             &mut client,
             route_id,
-            1,
-            br#"{"method":"GET","target":"/api/health","headers":[]}"#,
+            301,
+            br#"{"method":"GET","target":"/api/ag-ui/bots/b1/stream","headers":[]}"#,
         )
         .await;
-        assert_eq!(health_frame.header.kind, RemoteFrameKind::HttpResponse);
-        let meta: TunnelHttpResponseMeta = serde_json::from_slice(&health_frame.payload).unwrap();
-        assert_eq!(meta.status, 200);
-        let mut saw_end = false;
-        while !saw_end {
-            let (_, _, ct) =
-                tokio::time::timeout(Duration::from_secs(3), relay.from_host_rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-            let frame = client.decrypt_frame(&ct).unwrap();
-            if frame.header.kind == RemoteFrameKind::End {
-                saw_end = true;
-            }
-        }
+        assert_eq!(sse_err.header.kind, RemoteFrameKind::Error);
+        assert!(
+            String::from_utf8_lossy(&sse_err.payload).contains("streaming_not_supported_over_http")
+        );
 
         let write_frame = send_http_and_read_frame(
             &mut relay,
             &mut client,
             route_id,
-            2,
+            302,
             br#"{"method":"POST","target":"/api/sessions","headers":[]}"#,
         )
         .await;
@@ -2719,7 +3417,7 @@ mod tests {
             &mut relay,
             &mut client,
             route_id,
-            3,
+            303,
             br#"{"method":"GET","target":"/api/secrets","headers":[]}"#,
         )
         .await;
@@ -2729,59 +3427,84 @@ mod tests {
             &mut relay,
             &mut client,
             route_id,
-            4,
+            304,
             br#"{"method":"GET","target":"/api/health","headers":[["authorization","Bearer spoof"]]}"#,
         )
         .await;
         assert_eq!(header_frame.header.kind, RemoteFrameKind::Error);
 
-        let get_body_frame = send_http_and_read_frame(
-            &mut relay,
-            &mut client,
-            route_id,
-            5,
-            br#"{"method":"GET","target":"/api/health","headers":[]}"#,
-        )
-        .await;
-        assert_eq!(get_body_frame.header.kind, RemoteFrameKind::HttpResponse);
-        loop {
-            let (_, _, ct) =
-                tokio::time::timeout(Duration::from_secs(3), relay.from_host_rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-            if client.decrypt_frame(&ct).unwrap().header.kind == RemoteFrameKind::End {
-                break;
-            }
-        }
-        let body_ct = client
-            .encrypt_frame(RemoteFrameKind::HttpData, 0, 5, b"bad", unix_now_secs())
+        let ws_ct = client
+            .encrypt_frame(
+                RemoteFrameKind::WsOpen,
+                0,
+                305,
+                br#"{"path":"/ws","headers":[]}"#,
+                unix_now_secs(),
+            )
             .unwrap();
-        let body_env = encode_relay_envelope(
-            ENVELOPE_DATA,
-            route_id,
-            &body_ct,
-            REMOTE_OUTER_FRAME_MAX_BYTES,
-        )
-        .unwrap();
-        relay.to_host_tx.send(body_env.to_vec()).unwrap();
-        let (_, _, err_ct) =
+        relay
+            .to_host_tx
+            .send(
+                encode_relay_envelope(
+                    ENVELOPE_DATA,
+                    route_id,
+                    &ws_ct,
+                    REMOTE_OUTER_FRAME_MAX_BYTES,
+                )
+                .unwrap()
+                .to_vec(),
+            )
+            .unwrap();
+        let (_, _, ws_err_ct) =
             tokio::time::timeout(Duration::from_secs(3), relay.from_host_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
         assert_eq!(
-            client.decrypt_frame(&err_ct).unwrap().header.kind,
+            client.decrypt_frame(&ws_err_ct).unwrap().header.kind,
             RemoteFrameKind::Error
         );
 
-        let active_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while state.remote_relay_egress.status().active_sessions != 1
-            && tokio::time::Instant::now() < active_deadline
+        let ping_ct = client
+            .encrypt_frame(RemoteFrameKind::Ping, 0, 0, b"hi", unix_now_secs())
+            .unwrap();
+        relay
+            .to_host_tx
+            .send(
+                encode_relay_envelope(
+                    ENVELOPE_DATA,
+                    route_id,
+                    &ping_ct,
+                    REMOTE_OUTER_FRAME_MAX_BYTES,
+                )
+                .unwrap()
+                .to_vec(),
+            )
+            .unwrap();
+        let (_, _, pong_ct) =
+            tokio::time::timeout(Duration::from_secs(3), relay.from_host_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        let pong = client.decrypt_frame(&pong_ct).unwrap();
+        assert_eq!(pong.header.kind, RemoteFrameKind::Pong);
+        assert_eq!(pong.payload, b"hi");
+
+        let dup_attach = encode_relay_envelope(
+            ENVELOPE_CLIENT_ATTACHED,
+            route_id,
+            br#"{"sessionSlot":"dup","clientConnId":"u2"}"#,
+            REMOTE_OUTER_FRAME_MAX_BYTES,
+        )
+        .unwrap();
+        relay.to_host_tx.send(dup_attach.to_vec()).unwrap();
+        let zero_dup_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while state.remote_relay_egress.status().active_sessions != 0
+            && tokio::time::Instant::now() < zero_dup_deadline
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(state.remote_relay_egress.status().active_sessions, 1);
+        assert_eq!(state.remote_relay_egress.status().active_sessions, 0);
 
         relay.stop().await;
         let reconn_snap = wait_for_state(
@@ -2799,7 +3522,6 @@ mod tests {
         )
         .await;
         assert!(reconnected_snap.connected);
-        assert!(reconnected_snap.reconnect_count >= 1);
 
         let route_id_2 = [0x22u8; ROUTE_ID_LEN];
         let mut client2 = open_verified_tunnel(
@@ -2838,14 +3560,19 @@ mod tests {
                 unix_now_secs(),
             )
             .unwrap();
-        let revoked_env = encode_relay_envelope(
-            ENVELOPE_DATA,
-            route_id_2,
-            &revoked_ct,
-            REMOTE_OUTER_FRAME_MAX_BYTES,
-        )
-        .unwrap();
-        relay2.to_host_tx.send(revoked_env.to_vec()).unwrap();
+        relay2
+            .to_host_tx
+            .send(
+                encode_relay_envelope(
+                    ENVELOPE_DATA,
+                    route_id_2,
+                    &revoked_ct,
+                    REMOTE_OUTER_FRAME_MAX_BYTES,
+                )
+                .unwrap()
+                .to_vec(),
+            )
+            .unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(200), relay2.from_host_rx.recv())
                 .await
@@ -2857,6 +3584,219 @@ mod tests {
         assert_eq!(stopped.state, RemoteRelayConnectionState::Stopped);
         assert!(!stopped.connected);
         relay2.stop().await;
+        state.release_lock();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn real_relay_server_end_to_end_handshake_and_restart() {
+        let dir = make_temp_dir("real-relay");
+        let signing_key = HostRelaySigningKey::ed25519_seed([0x42u8; 32]);
+        let pubkey = signing_key.ed25519_public_key_bytes().unwrap();
+        let ticket_secret = [0x77u8; 32];
+        let mut allowlist = HashMap::new();
+        allowlist.insert("host-seoul-test".to_owned(), pubkey);
+        let mut relay_cfg =
+            RelayConfig::with_ed25519_allowlist("127.0.0.1:0".parse().unwrap(), allowlist);
+        relay_cfg.client_ticket_secret = Some(SecretBytes::new(ticket_secret.to_vec()));
+        let relay = RelayServer::start(relay_cfg)
+            .await
+            .expect("start real relay");
+        let relay_addr = relay.local_addr();
+
+        let state = Arc::new(
+            ServerState::from_config_for_addr(
+                isolated_config(&dir, HostMode::Normal),
+                "127.0.0.1:0".parse().unwrap(),
+                None,
+            )
+            .await
+            .expect("server state"),
+        );
+        let host_noise = Arc::new(NoiseStaticKeypair::generate().unwrap());
+        let host_identity = IdentityKeypair::generate().unwrap();
+        let device_noise = NoiseStaticKeypair::generate().unwrap();
+        let device_identity = IdentityKeypair::generate().unwrap();
+        let egress_cfg = make_relay_cfg(
+            &dir,
+            format!("ws://{relay_addr}{RELAY_HOST_WS_PATH}"),
+            relay_addr.to_string(),
+        );
+        state.remote_relay_egress.configure_for_test(
+            egress_cfg,
+            signing_key,
+            Arc::clone(&host_noise),
+        );
+        state.remote_relay_egress.start(&state);
+        seed_device(
+            &state,
+            "dev-real-1",
+            &device_noise,
+            &device_identity,
+            REMOTE_SCOPE_MOBILE_READONLY,
+            vec!["proj-a".to_owned()],
+        );
+        wait_for_state(
+            &state.remote_relay_egress,
+            RemoteRelayConnectionState::Connected,
+        )
+        .await;
+        assert_eq!(relay.metrics().snapshot().active_hosts, 1);
+
+        let mut req = format!("ws://{relay_addr}/v1/relay/client")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            http::header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(REMOTE_PROTOCOL_NAME),
+        );
+        let (mut client_ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let _challenge = client_ws.next().await.unwrap().unwrap();
+        let exp = unix_now_secs() + 30;
+        let tmsg = client_ticket_message("host-seoul-test", "slot-real", "jti-real-1", exp);
+        let mac = encode_hex(
+            &HostRelaySigningKey::hmac(ticket_secret.to_vec())
+                .unwrap()
+                .sign_host_proof(&tmsg)
+                .unwrap(),
+        );
+        let hello = serde_json::json!({
+            "hostId": "host-seoul-test",
+            "sessionSlot": "slot-real",
+            "clientConnId": "conn-real-1",
+            "ticket": ClientTicket {
+                host_id: "host-seoul-test".to_owned(),
+                session_slot: "slot-real".to_owned(),
+                jti: "jti-real-1".to_owned(),
+                expires_at_unix_secs: exp,
+                mac,
+            },
+        });
+        client_ws
+            .send(Message::Text(hello.to_string().into()))
+            .await
+            .unwrap();
+        let auth_ok_raw = client_ws
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let auth_ok: serde_json::Value = serde_json::from_str(&auth_ok_raw).unwrap();
+        assert_eq!(auth_ok["status"], "ok");
+
+        let host_pin = HostPin::new(
+            "host-seoul-test".to_owned(),
+            1,
+            RemoteIdentityPublicKey::from_bytes(host_identity.public_key().as_bytes()).unwrap(),
+            *host_noise.public_key(),
+        )
+        .unwrap();
+        let mut init = NoiseInitiator::new(&device_noise, host_pin).unwrap();
+        let msg1 = init.write_msg1().unwrap();
+        client_ws.send(Message::Binary(msg1.into())).await.unwrap();
+        let reply_bytes = tokio::time::timeout(Duration::from_secs(3), client_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data();
+        let reply: TunnelHandshakeReply = serde_json::from_slice(&reply_bytes).unwrap();
+        let now_ms = unix_now_ms();
+        let (mut unauth, hs_hash) = init
+            .read_msg2(
+                &read_hex_vec(&reply.msg2_hex),
+                read_hex_vec(&reply.session_id_hex).try_into().unwrap(),
+                1,
+                now_ms / 1_000,
+                RemoteRekeyPolicy::default(),
+            )
+            .unwrap();
+        let mut auth = RemoteAuthPayload {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: "host-seoul-test".to_owned(),
+            host_key_epoch: 1,
+            device_id: "dev-real-1".to_owned(),
+            device_key_epoch: 1,
+            noise_handshake_hash: RedactedArray(hs_hash),
+            connection_id: reply.connection_id,
+            session_generation: reply.next_session_generation,
+            challenge: RedactedArray(read_hex_vec(&reply.challenge_hex).try_into().unwrap()),
+            expires_at_ms: now_ms + 30_000,
+            signature: RedactedBytes(Vec::new()),
+        };
+        let transcript = auth_signing_transcript(&auth).unwrap();
+        auth.signature = RedactedBytes(device_identity.sign(&transcript).unwrap().to_vec());
+        let enc_auth = unauth
+            .encrypt_control_frame(
+                RemoteFrameKind::Auth,
+                &auth.encode().unwrap(),
+                now_ms / 1_000,
+            )
+            .unwrap();
+        client_ws
+            .send(Message::Binary(enc_auth.into()))
+            .await
+            .unwrap();
+        let ok_ct = tokio::time::timeout(Duration::from_secs(3), client_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data();
+        let (mut client, _) = unauth
+            .complete_initiator_auth_ok(&ok_ct, "host-seoul-test", 1, "dev-real-1", 1)
+            .unwrap();
+        let health_ct = client
+            .encrypt_frame(
+                RemoteFrameKind::HttpOpen,
+                0,
+                1,
+                br#"{"method":"GET","target":"/api/health","headers":[]}"#,
+                unix_now_secs(),
+            )
+            .unwrap();
+        client_ws
+            .send(Message::Binary(health_ct.into()))
+            .await
+            .unwrap();
+        let resp_ct = tokio::time::timeout(Duration::from_secs(3), client_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data();
+        let resp_frame = client.decrypt_frame(&resp_ct).unwrap();
+        assert_eq!(resp_frame.header.kind, RemoteFrameKind::HttpResponse);
+        let meta: TunnelHttpResponseMeta = serde_json::from_slice(&resp_frame.payload).unwrap();
+        assert_eq!(meta.status, 200);
+
+        let _ = client_ws.close(None).await;
+        relay.shutdown().await;
+        let reconn = wait_for_state(
+            &state.remote_relay_egress,
+            RemoteRelayConnectionState::Reconnecting,
+        )
+        .await;
+        assert!(reconn.reconnect_count >= 1);
+
+        let mut allowlist2 = HashMap::new();
+        allowlist2.insert("host-seoul-test".to_owned(), pubkey);
+        let mut relay_cfg2 = RelayConfig::with_ed25519_allowlist(relay_addr, allowlist2);
+        relay_cfg2.client_ticket_secret = Some(SecretBytes::new(ticket_secret.to_vec()));
+        let relay2 = RelayServer::start(relay_cfg2)
+            .await
+            .expect("restart real relay");
+        wait_for_state(
+            &state.remote_relay_egress,
+            RemoteRelayConnectionState::Connected,
+        )
+        .await;
+        assert_eq!(relay2.metrics().snapshot().active_hosts, 1);
+
+        state.remote_relay_egress.shutdown().await;
+        relay2.shutdown().await;
         state.release_lock();
         let _ = fs::remove_dir_all(&dir);
     }

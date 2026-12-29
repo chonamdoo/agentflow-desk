@@ -401,6 +401,7 @@ dependencies = [
  "af-protocol",
  "af-qa-node",
  "af-redact",
+ "af-remote-relay",
  "af-review-gate",
  "af-skill-bundle",
  "af-skills-mcp",
@@ -422,15 +423,19 @@ dependencies = [
  "mime_guess",
  "pty-process",
  "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "url",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]
