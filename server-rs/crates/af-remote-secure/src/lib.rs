@@ -30,8 +30,9 @@ pub use identity::{
     PairedDeviceRecord, auth_signing_transcript, resume_signing_transcript,
 };
 pub use paired_bot::{
-    IssuedPairingCode, PairedBotConfig, PairedBotError, PairedBotRegistry, PairedBotSecret,
-    PairedBotTokenPair, PairedBotTransport,
+    IssuedPairingCode, PairedBotConfig, PairedBotError, PairedBotRecordSnapshot, PairedBotRegistry,
+    PairedBotRegistrySnapshot, PairedBotSecret, PairedBotTokenPair, PairedBotTransport,
+    StoredPairingCodeSnapshot, StoredTokenSnapshot,
 };
 pub use resume::{
     CursorState, HandoverCoordinator, MAX_CONSUMED_TICKETS, ResumptionTicketIssuer,

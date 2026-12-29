@@ -1,0 +1,728 @@
+use af_desk_db_core::{DbError, with_write_tx};
+use rusqlite::{OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+
+use crate::migrate::DeskDb;
+
+pub const EXTERNAL_PAIRED_BOT_DEFAULT_PROVIDER_ID: &str = "external_paired";
+pub const EXTERNAL_PAIRED_BOT_STATUS_ACTIVE: &str = "active";
+pub const EXTERNAL_PAIRED_BOT_STATUS_REVOKED: &str = "revoked";
+pub const EXTERNAL_PAIRED_BOT_TOKEN_ACCESS: &str = "access";
+pub const EXTERNAL_PAIRED_BOT_TOKEN_REFRESH: &str = "refresh";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalPairedBotRow {
+    pub bot_id: String,
+    pub display_name: String,
+    pub role: String,
+    pub avatar: Option<String>,
+    pub color: Option<String>,
+    pub provider_id: String,
+    pub endpoint_url: Option<String>,
+    pub allowed_room_ids: Vec<String>,
+    pub pairing_epoch: u64,
+    pub status: String,
+    pub availability: String,
+    pub availability_reason: Option<String>,
+    pub retry_after_ms: Option<u64>,
+    pub revoked_at_ms: Option<u64>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalPairedBotCodeRow {
+    pub code_hash: String,
+    pub code_id: String,
+    pub grant_type: String,
+    pub target_bot_id: Option<String>,
+    pub code_challenge_s256: Option<String>,
+    pub allowed_room_ids: Vec<String>,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub attempts: u32,
+    pub consumed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalPairedBotTokenRow {
+    pub token_hash: String,
+    pub token_kind: String,
+    pub bot_id: String,
+    pub pairing_epoch: u64,
+    pub token_family_id: String,
+    pub expires_at_ms: u64,
+    pub consumed: bool,
+    pub revoked: bool,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalPairedBotSnapshot {
+    pub bots: Vec<ExternalPairedBotRow>,
+    pub codes: Vec<ExternalPairedBotCodeRow>,
+    pub tokens: Vec<ExternalPairedBotTokenRow>,
+}
+
+fn bad_input(code: &'static str, msg: impl Into<String>) -> DbError {
+    DbError::InvalidInput {
+        code,
+        message: msg.into(),
+    }
+}
+
+fn is_lower_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn to_i64(value: u64, field: &'static str) -> Result<i64, DbError> {
+    i64::try_from(value).map_err(|_| bad_input("invalid_integer", format!("{field} out of range")))
+}
+
+fn to_opt_i64(value: Option<u64>, field: &'static str) -> Result<Option<i64>, DbError> {
+    value.map(|v| to_i64(v, field)).transpose()
+}
+
+fn from_i64(value: i64, field: &'static str) -> Result<u64, DbError> {
+    u64::try_from(value).map_err(|_| bad_input("invalid_integer", format!("{field} negative")))
+}
+
+fn from_opt_i64(value: Option<i64>, field: &'static str) -> Result<Option<u64>, DbError> {
+    value.map(|v| from_i64(v, field)).transpose()
+}
+
+fn parse_rooms_json(raw: &str) -> Result<Vec<String>, DbError> {
+    serde_json::from_str::<Vec<String>>(raw).map_err(|_| {
+        bad_input(
+            "invalid_room_ids",
+            "allowed_room_ids_json must be a string array",
+        )
+    })
+}
+
+fn encode_rooms_json(rooms: &[String]) -> Result<String, DbError> {
+    serde_json::to_string(rooms)
+        .map_err(|_| bad_input("invalid_room_ids", "failed to encode allowed_room_ids"))
+}
+
+fn validate_status(status: &str) -> Result<(), DbError> {
+    match status {
+        EXTERNAL_PAIRED_BOT_STATUS_ACTIVE | EXTERNAL_PAIRED_BOT_STATUS_REVOKED => Ok(()),
+        _ => Err(bad_input(
+            "invalid_status",
+            "invalid external paired bot status",
+        )),
+    }
+}
+
+fn validate_availability(availability: &str) -> Result<(), DbError> {
+    match availability {
+        "ready" | "quota_cooldown" | "subscription_suspended" | "auth_expired" | "revoked" => {
+            Ok(())
+        }
+        _ => Err(bad_input(
+            "invalid_availability",
+            "invalid external paired bot availability",
+        )),
+    }
+}
+
+fn validate_grant_type(grant_type: &str) -> Result<(), DbError> {
+    match grant_type {
+        "urn:nara:bot-pairing" | "authorization_code" => Ok(()),
+        _ => Err(bad_input(
+            "invalid_grant_type",
+            "invalid external paired bot grant_type",
+        )),
+    }
+}
+
+fn validate_token_kind(token_kind: &str) -> Result<(), DbError> {
+    match token_kind {
+        EXTERNAL_PAIRED_BOT_TOKEN_ACCESS | EXTERNAL_PAIRED_BOT_TOKEN_REFRESH => Ok(()),
+        _ => Err(bad_input(
+            "invalid_token_kind",
+            "invalid external paired bot token_kind",
+        )),
+    }
+}
+
+fn validate_bot_row(row: &ExternalPairedBotRow) -> Result<(), DbError> {
+    if row.bot_id.trim().is_empty()
+        || row.display_name.trim().is_empty()
+        || row.role.trim().is_empty()
+    {
+        return Err(bad_input(
+            "invalid_bot_row",
+            "bot_id, display_name, and role are required",
+        ));
+    }
+    if row.provider_id.trim().is_empty() {
+        return Err(bad_input("invalid_provider_id", "provider_id is required"));
+    }
+    if row.pairing_epoch == 0 {
+        return Err(bad_input(
+            "invalid_pairing_epoch",
+            "pairing_epoch must be greater than zero",
+        ));
+    }
+    validate_status(&row.status)?;
+    validate_availability(&row.availability)?;
+    Ok(())
+}
+
+fn validate_code_row(row: &ExternalPairedBotCodeRow) -> Result<(), DbError> {
+    if !is_lower_sha256_hex(&row.code_hash) {
+        return Err(bad_input(
+            "invalid_code_hash",
+            "code_hash must be a lowercase 64-char sha256 hex digest",
+        ));
+    }
+    if row.code_id.trim().is_empty() {
+        return Err(bad_input("invalid_code_id", "code_id is required"));
+    }
+    validate_grant_type(&row.grant_type)?;
+    Ok(())
+}
+
+fn validate_token_row(row: &ExternalPairedBotTokenRow) -> Result<(), DbError> {
+    if !is_lower_sha256_hex(&row.token_hash) {
+        return Err(bad_input(
+            "invalid_token_hash",
+            "token_hash must be a lowercase 64-char sha256 hex digest",
+        ));
+    }
+    validate_token_kind(&row.token_kind)?;
+    if row.bot_id.trim().is_empty() || row.token_family_id.trim().is_empty() {
+        return Err(bad_input(
+            "invalid_token_row",
+            "bot_id and token_family_id are required",
+        ));
+    }
+    if row.pairing_epoch == 0 {
+        return Err(bad_input(
+            "invalid_pairing_epoch",
+            "pairing_epoch must be greater than zero",
+        ));
+    }
+    Ok(())
+}
+
+fn map_bot_row(row: &Row<'_>) -> Result<ExternalPairedBotRow, DbError> {
+    let rooms_raw: String = row.get(7)?;
+    let pairing_epoch = from_i64(row.get(8)?, "pairing_epoch")?;
+    let retry_after_ms = from_opt_i64(row.get(12)?, "retry_after_ms")?;
+    let revoked_at_ms = from_opt_i64(row.get(13)?, "revoked_at_ms")?;
+    let created_at_ms = from_i64(row.get(14)?, "created_at_ms")?;
+    let updated_at_ms = from_i64(row.get(15)?, "updated_at_ms")?;
+    Ok(ExternalPairedBotRow {
+        bot_id: row.get(0)?,
+        display_name: row.get(1)?,
+        role: row.get(2)?,
+        avatar: row.get(3)?,
+        color: row.get(4)?,
+        provider_id: row.get(5)?,
+        endpoint_url: row.get(6)?,
+        allowed_room_ids: parse_rooms_json(&rooms_raw)?,
+        pairing_epoch,
+        status: row.get(9)?,
+        availability: row.get(10)?,
+        availability_reason: row.get(11)?,
+        retry_after_ms,
+        revoked_at_ms,
+        created_at_ms,
+        updated_at_ms,
+    })
+}
+
+fn map_code_row(row: &Row<'_>) -> Result<ExternalPairedBotCodeRow, DbError> {
+    let rooms_raw: String = row.get(5)?;
+    let issued_at_ms = from_i64(row.get(6)?, "issued_at_ms")?;
+    let expires_at_ms = from_i64(row.get(7)?, "expires_at_ms")?;
+    let attempts_raw: i64 = row.get(8)?;
+    let attempts = u32::try_from(attempts_raw)
+        .map_err(|_| bad_input("invalid_integer", "attempts out of range"))?;
+    let consumed_raw: i64 = row.get(9)?;
+    Ok(ExternalPairedBotCodeRow {
+        code_hash: row.get(0)?,
+        code_id: row.get(1)?,
+        grant_type: row.get(2)?,
+        target_bot_id: row.get(3)?,
+        code_challenge_s256: row.get(4)?,
+        allowed_room_ids: parse_rooms_json(&rooms_raw)?,
+        issued_at_ms,
+        expires_at_ms,
+        attempts,
+        consumed: consumed_raw != 0,
+    })
+}
+
+fn map_token_row(row: &Row<'_>) -> Result<ExternalPairedBotTokenRow, DbError> {
+    let pairing_epoch = from_i64(row.get(3)?, "pairing_epoch")?;
+    let expires_at_ms = from_i64(row.get(5)?, "expires_at_ms")?;
+    let consumed_raw: i64 = row.get(6)?;
+    let revoked_raw: i64 = row.get(7)?;
+    let created_at_ms = from_i64(row.get(8)?, "created_at_ms")?;
+    Ok(ExternalPairedBotTokenRow {
+        token_hash: row.get(0)?,
+        token_kind: row.get(1)?,
+        bot_id: row.get(2)?,
+        pairing_epoch,
+        token_family_id: row.get(4)?,
+        expires_at_ms,
+        consumed: consumed_raw != 0,
+        revoked: revoked_raw != 0,
+        created_at_ms,
+    })
+}
+
+const SELECT_BOT_COLS: &str = "bot_id, display_name, role, avatar, color, provider_id, endpoint_url, allowed_room_ids_json, pairing_epoch, status, availability, availability_reason, retry_after_ms, revoked_at_ms, created_at_ms, updated_at_ms";
+const SELECT_CODE_COLS: &str = "code_hash, code_id, grant_type, target_bot_id, code_challenge_s256, allowed_room_ids_json, issued_at_ms, expires_at_ms, attempts, consumed";
+const SELECT_TOKEN_COLS: &str = "token_hash, token_kind, bot_id, pairing_epoch, token_family_id, expires_at_ms, consumed, revoked, created_at_ms";
+
+impl DeskDb {
+    pub fn list_external_paired_bots(&self) -> Result<Vec<ExternalPairedBotRow>, DbError> {
+        self.with_read_conn(|conn| {
+            let sql = format!(
+                "SELECT {SELECT_BOT_COLS} FROM external_paired_bots ORDER BY created_at_ms ASC, bot_id ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(map_bot_row(row)?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_external_paired_bot(
+        &self,
+        bot_id: &str,
+    ) -> Result<Option<ExternalPairedBotRow>, DbError> {
+        self.with_read_conn(|conn| {
+            let sql = format!(
+                "SELECT {SELECT_BOT_COLS} FROM external_paired_bots WHERE bot_id = ?1 LIMIT 1"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params![bot_id])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(map_bot_row(row)?)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn load_external_paired_bot_snapshot(&self) -> Result<ExternalPairedBotSnapshot, DbError> {
+        self.with_read_conn(|conn| {
+            let bot_sql = format!(
+                "SELECT {SELECT_BOT_COLS} FROM external_paired_bots ORDER BY created_at_ms ASC, bot_id ASC"
+            );
+            let mut bot_stmt = conn.prepare(&bot_sql)?;
+            let mut bot_rows = bot_stmt.query([])?;
+            let mut bots = Vec::new();
+            while let Some(row) = bot_rows.next()? {
+                bots.push(map_bot_row(row)?);
+            }
+
+            let code_sql = format!(
+                "SELECT {SELECT_CODE_COLS} FROM external_paired_bot_codes ORDER BY issued_at_ms ASC, code_id ASC"
+            );
+            let mut code_stmt = conn.prepare(&code_sql)?;
+            let mut code_rows = code_stmt.query([])?;
+            let mut codes = Vec::new();
+            while let Some(row) = code_rows.next()? {
+                codes.push(map_code_row(row)?);
+            }
+
+            let token_sql = format!(
+                "SELECT {SELECT_TOKEN_COLS} FROM external_paired_bot_tokens ORDER BY created_at_ms ASC, token_hash ASC"
+            );
+            let mut token_stmt = conn.prepare(&token_sql)?;
+            let mut token_rows = token_stmt.query([])?;
+            let mut tokens = Vec::new();
+            while let Some(row) = token_rows.next()? {
+                tokens.push(map_token_row(row)?);
+            }
+
+            Ok(ExternalPairedBotSnapshot {
+                bots,
+                codes,
+                tokens,
+            })
+        })
+    }
+
+    pub fn persist_external_paired_bot_snapshot(
+        &self,
+        snapshot: &ExternalPairedBotSnapshot,
+    ) -> Result<(), DbError> {
+        for bot in &snapshot.bots {
+            validate_bot_row(bot)?;
+        }
+        for code in &snapshot.codes {
+            validate_code_row(code)?;
+        }
+        for token in &snapshot.tokens {
+            validate_token_row(token)?;
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                for bot in &snapshot.bots {
+                    let rooms_json = encode_rooms_json(&bot.allowed_room_ids)?;
+                    tx.execute(
+                        "INSERT INTO external_paired_bots (
+                            bot_id, display_name, role, avatar, color, provider_id, endpoint_url,
+                            allowed_room_ids_json, pairing_epoch, status, availability,
+                            availability_reason, retry_after_ms, revoked_at_ms, created_at_ms, updated_at_ms
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                        ON CONFLICT(bot_id) DO UPDATE SET
+                            display_name = excluded.display_name,
+                            role = excluded.role,
+                            avatar = excluded.avatar,
+                            color = excluded.color,
+                            provider_id = excluded.provider_id,
+                            endpoint_url = COALESCE(excluded.endpoint_url, external_paired_bots.endpoint_url),
+                            allowed_room_ids_json = excluded.allowed_room_ids_json,
+                            pairing_epoch = excluded.pairing_epoch,
+                            status = excluded.status,
+                            availability = excluded.availability,
+                            availability_reason = excluded.availability_reason,
+                            retry_after_ms = excluded.retry_after_ms,
+                            revoked_at_ms = excluded.revoked_at_ms,
+                            updated_at_ms = excluded.updated_at_ms",
+                        params![
+                            bot.bot_id,
+                            bot.display_name,
+                            bot.role,
+                            bot.avatar,
+                            bot.color,
+                            bot.provider_id,
+                            bot.endpoint_url,
+                            rooms_json,
+                            to_i64(bot.pairing_epoch, "pairing_epoch")?,
+                            bot.status,
+                            bot.availability,
+                            bot.availability_reason,
+                            to_opt_i64(bot.retry_after_ms, "retry_after_ms")?,
+                            to_opt_i64(bot.revoked_at_ms, "revoked_at_ms")?,
+                            to_i64(bot.created_at_ms, "created_at_ms")?,
+                            to_i64(bot.updated_at_ms, "updated_at_ms")?,
+                        ],
+                    )?;
+                }
+
+                for code in &snapshot.codes {
+                    let rooms_json = encode_rooms_json(&code.allowed_room_ids)?;
+                    tx.execute(
+                        "INSERT INTO external_paired_bot_codes (
+                            code_hash, code_id, grant_type, target_bot_id, code_challenge_s256,
+                            allowed_room_ids_json, issued_at_ms, expires_at_ms, attempts, consumed
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                        ON CONFLICT(code_hash) DO UPDATE SET
+                            attempts = excluded.attempts,
+                            consumed = excluded.consumed",
+                        params![
+                            code.code_hash,
+                            code.code_id,
+                            code.grant_type,
+                            code.target_bot_id,
+                            code.code_challenge_s256,
+                            rooms_json,
+                            to_i64(code.issued_at_ms, "issued_at_ms")?,
+                            to_i64(code.expires_at_ms, "expires_at_ms")?,
+                            i64::from(code.attempts),
+                            i64::from(u8::from(code.consumed)),
+                        ],
+                    )?;
+                }
+
+                for token in &snapshot.tokens {
+                    tx.execute(
+                        "INSERT INTO external_paired_bot_tokens (
+                            token_hash, token_kind, bot_id, pairing_epoch, token_family_id,
+                            expires_at_ms, consumed, revoked, created_at_ms
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                        ON CONFLICT(token_hash) DO UPDATE SET
+                            consumed = excluded.consumed,
+                            revoked = excluded.revoked",
+                        params![
+                            token.token_hash,
+                            token.token_kind,
+                            token.bot_id,
+                            to_i64(token.pairing_epoch, "pairing_epoch")?,
+                            token.token_family_id,
+                            to_i64(token.expires_at_ms, "expires_at_ms")?,
+                            i64::from(u8::from(token.consumed)),
+                            i64::from(u8::from(token.revoked)),
+                            to_i64(token.created_at_ms, "created_at_ms")?,
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    pub fn revoke_external_paired_bot_row(
+        &self,
+        bot_id: &str,
+        next_epoch: u64,
+        revoked_at_ms: u64,
+    ) -> Result<bool, DbError> {
+        if next_epoch == 0 {
+            return Err(bad_input(
+                "invalid_pairing_epoch",
+                "pairing_epoch must be greater than zero",
+            ));
+        }
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM external_paired_bots WHERE bot_id = ?1 LIMIT 1",
+                        params![bot_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if exists.is_none() {
+                    return Ok(false);
+                }
+                let epoch_i64 = to_i64(next_epoch, "pairing_epoch")?;
+                let ts_i64 = to_i64(revoked_at_ms, "revoked_at_ms")?;
+                tx.execute(
+                    "UPDATE external_paired_bots
+                     SET pairing_epoch = ?1,
+                         status = ?2,
+                         availability = 'revoked',
+                         availability_reason = NULL,
+                         retry_after_ms = NULL,
+                         revoked_at_ms = ?3,
+                         updated_at_ms = ?3
+                     WHERE bot_id = ?4",
+                    params![
+                        epoch_i64,
+                        EXTERNAL_PAIRED_BOT_STATUS_REVOKED,
+                        ts_i64,
+                        bot_id
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE external_paired_bot_tokens SET revoked = 1 WHERE bot_id = ?1",
+                    params![bot_id],
+                )?;
+                Ok(true)
+            })
+        })
+    }
+
+    pub fn update_external_paired_bot_availability(
+        &self,
+        bot_id: &str,
+        availability: &str,
+        availability_reason: Option<&str>,
+        retry_after_ms: Option<u64>,
+        updated_at_ms: u64,
+    ) -> Result<bool, DbError> {
+        validate_availability(availability)?;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let status = if availability == "revoked" {
+                    EXTERNAL_PAIRED_BOT_STATUS_REVOKED
+                } else {
+                    EXTERNAL_PAIRED_BOT_STATUS_ACTIVE
+                };
+                let changed = tx.execute(
+                    "UPDATE external_paired_bots
+                     SET status = ?1,
+                         availability = ?2,
+                         availability_reason = ?3,
+                         retry_after_ms = ?4,
+                         revoked_at_ms = CASE WHEN ?2 = 'revoked' THEN ?5 ELSE revoked_at_ms END,
+                         updated_at_ms = ?5
+                     WHERE bot_id = ?6",
+                    params![
+                        status,
+                        availability,
+                        availability_reason,
+                        to_opt_i64(retry_after_ms, "retry_after_ms")?,
+                        to_i64(updated_at_ms, "updated_at_ms")?,
+                        bot_id,
+                    ],
+                )?;
+                if availability == "revoked" && changed > 0 {
+                    tx.execute(
+                        "UPDATE external_paired_bot_tokens SET revoked = 1 WHERE bot_id = ?1",
+                        params![bot_id],
+                    )?;
+                }
+                Ok(changed > 0)
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::migrations_dir;
+
+    fn sample_hash(byte: char) -> String {
+        std::iter::repeat_n(byte, 64).collect()
+    }
+
+    fn sample_snapshot() -> ExternalPairedBotSnapshot {
+        ExternalPairedBotSnapshot {
+            bots: vec![ExternalPairedBotRow {
+                bot_id: "muse-ai".to_owned(),
+                display_name: "Muse External".to_owned(),
+                role: "reviewer".to_owned(),
+                avatar: Some("muse".to_owned()),
+                color: Some("#3B82F6".to_owned()),
+                provider_id: EXTERNAL_PAIRED_BOT_DEFAULT_PROVIDER_ID.to_owned(),
+                endpoint_url: Some("https://external.example.invalid/bot".to_owned()),
+                allowed_room_ids: vec!["room-1".to_owned(), "room-2".to_owned()],
+                pairing_epoch: 1,
+                status: EXTERNAL_PAIRED_BOT_STATUS_ACTIVE.to_owned(),
+                availability: "ready".to_owned(),
+                availability_reason: None,
+                retry_after_ms: None,
+                revoked_at_ms: None,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            }],
+            codes: vec![ExternalPairedBotCodeRow {
+                code_hash: sample_hash('a'),
+                code_id: "code-1".to_owned(),
+                grant_type: "urn:nara:bot-pairing".to_owned(),
+                target_bot_id: None,
+                code_challenge_s256: None,
+                allowed_room_ids: vec!["room-1".to_owned()],
+                issued_at_ms: 900,
+                expires_at_ms: 86_400_900,
+                attempts: 1,
+                consumed: true,
+            }],
+            tokens: vec![
+                ExternalPairedBotTokenRow {
+                    token_hash: sample_hash('b'),
+                    token_kind: EXTERNAL_PAIRED_BOT_TOKEN_ACCESS.to_owned(),
+                    bot_id: "muse-ai".to_owned(),
+                    pairing_epoch: 1,
+                    token_family_id: "fam-1".to_owned(),
+                    expires_at_ms: 901_000,
+                    consumed: false,
+                    revoked: false,
+                    created_at_ms: 1_000,
+                },
+                ExternalPairedBotTokenRow {
+                    token_hash: sample_hash('c'),
+                    token_kind: EXTERNAL_PAIRED_BOT_TOKEN_REFRESH.to_owned(),
+                    bot_id: "muse-ai".to_owned(),
+                    pairing_epoch: 1,
+                    token_family_id: "fam-1".to_owned(),
+                    expires_at_ms: 604_801_000,
+                    consumed: false,
+                    revoked: false,
+                    created_at_ms: 1_000,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn external_paired_bot_roundtrip_and_revoke_preserves_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-ext-paired-bot-db-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let db_path = dir.join("desk.sqlite");
+        let migs = migrations_dir();
+
+        let db = DeskDb::open(&db_path, Some(&migs)).expect("open db");
+        let mut snap = sample_snapshot();
+        db.persist_external_paired_bot_snapshot(&snap)
+            .expect("persist snapshot");
+
+        let bots = db.list_external_paired_bots().expect("list bots");
+        assert_eq!(bots, snap.bots);
+        assert_eq!(
+            db.get_external_paired_bot("muse-ai").expect("get bot"),
+            Some(snap.bots[0].clone())
+        );
+
+        snap.bots[0].created_at_ms = 9_999;
+        snap.bots[0].updated_at_ms = 2_000;
+        snap.bots[0].endpoint_url = None;
+        snap.codes[0].code_id = "code-different".to_owned();
+        snap.codes[0].attempts = 3;
+        db.persist_external_paired_bot_snapshot(&snap)
+            .expect("update snapshot");
+
+        let reloaded_bot = db
+            .get_external_paired_bot("muse-ai")
+            .expect("get bot")
+            .expect("exists");
+        assert_eq!(reloaded_bot.created_at_ms, 1_000);
+        assert_eq!(reloaded_bot.updated_at_ms, 2_000);
+        assert_eq!(
+            reloaded_bot.endpoint_url.as_deref(),
+            Some("https://external.example.invalid/bot")
+        );
+
+        let updated = db
+            .update_external_paired_bot_availability(
+                "muse-ai",
+                "quota_cooldown",
+                Some("rate_limited"),
+                Some(5_000),
+                2_500,
+            )
+            .expect("update availability");
+        assert!(updated);
+
+        let revoked = db
+            .revoke_external_paired_bot_row("muse-ai", 2, 3_000)
+            .expect("revoke bot");
+        assert!(revoked);
+        db.close().expect("close db");
+
+        let reopened = DeskDb::open(&db_path, Some(&migs)).expect("reopen db");
+        let loaded = reopened
+            .load_external_paired_bot_snapshot()
+            .expect("load snapshot");
+        assert_eq!(loaded.bots.len(), 1);
+        assert_eq!(loaded.bots[0].status, EXTERNAL_PAIRED_BOT_STATUS_REVOKED);
+        assert_eq!(loaded.bots[0].availability, "revoked");
+        assert_eq!(loaded.bots[0].pairing_epoch, 2);
+        assert_eq!(loaded.bots[0].revoked_at_ms, Some(3_000));
+        assert_eq!(loaded.bots[0].retry_after_ms, None);
+        assert_eq!(loaded.codes[0].code_id, "code-1");
+        assert_eq!(loaded.codes[0].attempts, 3);
+        assert!(loaded.codes[0].consumed);
+        assert!(loaded.tokens.iter().all(|t| t.revoked));
+        reopened.close().expect("close reopened");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_paired_bot_rejects_plaintext_tokens_and_codes() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open mem db");
+        let mut bad_code = sample_snapshot();
+        bad_code.codes[0].code_hash = "pb_code_plaintext_secret".to_owned();
+        assert!(db.persist_external_paired_bot_snapshot(&bad_code).is_err());
+
+        let mut bad_token = sample_snapshot();
+        bad_token.tokens[0].token_hash = "pb_at_plaintext_secret".to_owned();
+        assert!(db.persist_external_paired_bot_snapshot(&bad_token).is_err());
+
+        assert!(db.list_external_paired_bots().expect("list").is_empty());
+    }
+}

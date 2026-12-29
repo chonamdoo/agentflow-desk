@@ -114,6 +114,7 @@ pub struct Batch3State {
     pub webhook_rate_limiter: Arc<crate::workflow_runtime::WebhookRateLimiter>,
     pub completion_checks: Arc<crate::completion_checks::CompletionCheckRuntime>,
     pub human_checks_enabled: AtomicBool,
+    pub external_paired_bots: Arc<crate::external_paired_bot::ExternalPairedBotRuntime>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_workflow_step_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WorkflowStepRunner>>>,
@@ -200,6 +201,9 @@ impl Batch3State {
             webhook_rate_limiter: Default::default(),
             completion_checks,
             human_checks_enabled: AtomicBool::new(false),
+            external_paired_bots: Arc::new(
+                crate::external_paired_bot::ExternalPairedBotRuntime::disabled(),
+            ),
             #[cfg(any(test, feature = "test-support"))]
             test_workflow_step_runner: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -1243,6 +1247,9 @@ pub async fn try_handle_batch3_with_headers(
         return Some(resp);
     }
     if let Some(resp) = skill_script_approvals::refuse_out_of_scope(method, trimmed, ctx).await {
+        return Some(resp);
+    }
+    if let Some(resp) = crate::external_paired_bot::try_handle(method, trimmed, ctx).await {
         return Some(resp);
     }
     if (trimmed == "/bots/knowledge-folders" || trimmed.starts_with("/bots/knowledge-folders/"))

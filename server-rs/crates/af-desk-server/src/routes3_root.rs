@@ -49,6 +49,7 @@ pub use af_desk_bots::direct_api;
 pub use af_desk_bots::disk_guard;
 pub use af_desk_bots::durable_json;
 pub use af_desk_bots::event_hub;
+pub mod external_paired_bot;
 pub use af_desk_bots::factory;
 pub use af_desk_bots::fair_limits;
 pub mod features {

@@ -46,6 +46,7 @@ pub use af_desk_routes::direct_api;
 pub use af_desk_routes::disk_guard;
 pub(crate) use af_desk_routes::durable_json;
 pub use af_desk_routes::event_hub;
+pub use af_desk_routes::external_paired_bot;
 pub use af_desk_routes::factory;
 pub use af_desk_routes::fair_limits;
 pub mod features;
