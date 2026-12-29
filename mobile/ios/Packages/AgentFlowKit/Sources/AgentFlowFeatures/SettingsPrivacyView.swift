@@ -148,6 +148,13 @@ public enum PrivacySettingsModel {
         return text
     }
 
+    public static func shouldRefreshPermissions(
+        permissionsExpanded: Bool,
+        previewOpen: Bool
+    ) -> Bool {
+        permissionsExpanded || previewOpen
+    }
+
     #if canImport(UserNotifications)
     public static func mapNotificationStatus(_ status: UNAuthorizationStatus) -> PrivacyPermissionState {
         switch status {
@@ -162,11 +169,13 @@ public enum PrivacySettingsModel {
 
 struct SettingsPrivacyView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     let connection: ConnectionStore
     let router: AppRouter
 
     @State private var previewOpen = false
     @State private var permissionsExpanded = false
+    @State private var permissionsLoading = false
     @State private var copyFeedback: String?
     @State private var notificationsState: PrivacyPermissionState = .unverifiable
     @State private var microphoneState: PrivacyPermissionState = .unverifiable
@@ -239,17 +248,25 @@ struct SettingsPrivacyView: View {
                             #endif
                         }
                         .buttonStyle(SurfaceSecondaryButtonStyle())
+                        .disabled(permissionsLoading)
                         .accessibilityIdentifier("privacy-diagnostics-copy-btn")
                     }
                 }
                 if previewOpen {
-                    Text(previewText)
-                        .font(AgentFlowFont.xxs.monospaced())
-                        .foregroundStyle(palette.fg2)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(AgentFlowSpace.u3)
-                        .agentFlowCard()
+                    if permissionsLoading {
+                        ProgressView("권한 상태를 확인하는 중")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(AgentFlowSpace.u3)
+                            .agentFlowCard()
+                    } else {
+                        Text(previewText)
+                            .font(AgentFlowFont.xxs.monospaced())
+                            .foregroundStyle(palette.fg2)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(AgentFlowSpace.u3)
+                            .agentFlowCard()
+                    }
                 }
                 if let copyFeedback {
                     Text(copyFeedback)
@@ -313,9 +330,14 @@ struct SettingsPrivacyView: View {
                     .foregroundStyle(palette.fg3)
             }
         }
-        .task(id: permissionsExpanded) {
-            if permissionsExpanded {
+        .task(id: PrivacySettingsModel.shouldRefreshPermissions(permissionsExpanded: permissionsExpanded, previewOpen: previewOpen)) {
+            if PrivacySettingsModel.shouldRefreshPermissions(permissionsExpanded: permissionsExpanded, previewOpen: previewOpen) {
                 await refreshReadOnlyPermissionStates()
+            }
+        }
+        .onChange(of: scenePhase) { _, nextPhase in
+            if nextPhase == .active && PrivacySettingsModel.shouldRefreshPermissions(permissionsExpanded: permissionsExpanded, previewOpen: previewOpen) {
+                Task { await refreshReadOnlyPermissionStates() }
             }
         }
     }
@@ -330,6 +352,8 @@ struct SettingsPrivacyView: View {
 
     @MainActor
     private func refreshReadOnlyPermissionStates() async {
+        permissionsLoading = true
+        defer { permissionsLoading = false }
         #if canImport(UserNotifications)
         if Bundle.main.bundleURL.pathExtension == "app" {
             let settings = await UNUserNotificationCenter.current().notificationSettings()

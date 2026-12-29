@@ -139,6 +139,7 @@ export function PrivacySettings() {
   const [permissionsExpanded, setPermissionsExpanded] = useState(false);
   const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
   const [requestingNoti, setRequestingNoti] = useState(false);
+  const [probingPermissions, setProbingPermissions] = useState(false);
 
   const [notificationState, setNotificationState] = useState<WebPermissionState>(() =>
     mapBrowserNotificationPermission(platform.notificationPermission()),
@@ -147,20 +148,41 @@ export function PrivacySettings() {
   const [cameraState, setCameraState] = useState<WebPermissionState>("unverifiable");
   const probeSeqRef = useRef(0);
 
-  const handleTogglePermissions = () => {
-    const nextOpen = !permissionsExpanded;
-    setPermissionsExpanded(nextOpen);
+  const refreshReadOnlyPermissions = () => {
+    setNotificationState(mapBrowserNotificationPermission(platform.notificationPermission()));
     probeSeqRef.current += 1;
-    if (!nextOpen) return;
     const seq = probeSeqRef.current;
+    setProbingPermissions(true);
     void Promise.all([
       probeBrowserMediaPermission("microphone"),
       probeBrowserMediaPermission("camera"),
-    ]).then(([mic, cam]) => {
-      if (probeSeqRef.current !== seq) return;
-      setMicState(mic);
-      setCameraState(cam);
-    });
+    ])
+      .then(([mic, cam]) => {
+        if (probeSeqRef.current !== seq) return;
+        setMicState(mic);
+        setCameraState(cam);
+      })
+      .finally(() => {
+        if (probeSeqRef.current !== seq) return;
+        setProbingPermissions(false);
+      });
+  };
+
+  const handleTogglePermissions = () => {
+    const nextOpen = !permissionsExpanded;
+    setPermissionsExpanded(nextOpen);
+    if (nextOpen) {
+      refreshReadOnlyPermissions();
+    }
+  };
+
+  const handleTogglePreview = () => {
+    const nextOpen = !previewOpen;
+    setCopyStatus("idle");
+    setPreviewOpen(nextOpen);
+    if (nextOpen) {
+      refreshReadOnlyPermissions();
+    }
   };
 
   const permissionEntries = useMemo<readonly WebPermissionEntry[]>(() => {
@@ -301,10 +323,7 @@ export function PrivacySettings() {
             size="sm"
             variant="outline"
             data-testid="privacy-diagnostics-preview-toggle"
-            onClick={() => {
-              setCopyStatus("idle");
-              setPreviewOpen((open) => !open);
-            }}
+            onClick={handleTogglePreview}
           >
             {previewOpen ? (isKo ? "닫기" : "Close") : isKo ? "미리보기" : "Preview"}
           </Button>
@@ -324,18 +343,25 @@ export function PrivacySettings() {
                 type="button"
                 size="sm"
                 variant="outline"
+                disabled={probingPermissions}
                 data-testid="privacy-diagnostics-copy-btn"
                 onClick={() => void handleCopyPreview()}
               >
                 {isKo ? "진단 내용 복사" : "Copy preview"}
               </Button>
             </div>
-            <pre
-              className="overflow-x-auto rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)] font-mono text-xs text-[var(--fg2)]"
-              data-testid="privacy-diagnostics-json"
-            >
-              {previewJson}
-            </pre>
+            {probingPermissions ? (
+              <p className="text-xs text-[var(--fg3)]" data-testid="privacy-diagnostics-loading">
+                {isKo ? "권한 상태를 확인하는 중…" : "Checking permission states…"}
+              </p>
+            ) : (
+              <pre
+                className="overflow-x-auto rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)] font-mono text-xs text-[var(--fg2)]"
+                data-testid="privacy-diagnostics-json"
+              >
+                {previewJson}
+              </pre>
+            )}
             {copyStatus === "copied" && (
               <p
                 className="text-xs text-[var(--done)]"

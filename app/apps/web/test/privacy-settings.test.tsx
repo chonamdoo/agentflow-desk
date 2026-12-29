@@ -21,33 +21,53 @@ describe("PrivacySettings", () => {
     expect(mapBrowserNotificationPermission("unsupported")).toBe("unsupported");
   });
 
-  it("keeps diagnostics preview closed until requested and copies only on explicit click", async () => {
+  it("keeps diagnostics preview closed until requested, probes permissions on preview, and copies only on explicit click", async () => {
     const writeClipboard = vi.spyOn(platform, "writeClipboard").mockResolvedValue(true);
     const reqPermission = vi.spyOn(platform, "requestNotificationPermission");
-    vi.spyOn(platform, "notificationPermission").mockReturnValue("default");
-
-    renderWithClient(<PrivacySettings />, createMockClient(), { withRouter: true });
-
-    const previewToggle = await screen.findByTestId("privacy-diagnostics-preview-toggle");
-    expect(screen.queryByTestId("privacy-diagnostics-preview")).toBeNull();
-    expect(screen.queryByRole("switch")).toBeNull();
-    expect(reqPermission).not.toHaveBeenCalled();
-
-    fireEvent.click(previewToggle);
-
-    const jsonNode = await screen.findByTestId("privacy-diagnostics-json");
-    const parsed = JSON.parse(jsonNode.textContent ?? "{}");
-    expect(parsed.redacted).toBe(true);
-    expect(parsed.autoSent).toBe(false);
-    expect(parsed.usageTelemetry).toBe("not_collected");
-    expect(parsed.searchScope.perDeviceIndexingToggleSupported).toBe(false);
-    expect(writeClipboard).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByTestId("privacy-diagnostics-copy-btn"));
-    await waitFor(() => {
-      expect(writeClipboard).toHaveBeenCalledTimes(1);
+    vi.spyOn(platform, "notificationPermission").mockReturnValue("granted");
+    const originalPermissions = navigator.permissions;
+    const queryMock = vi.fn(async ({ name }: { name: PermissionName }) => {
+      if (name === "microphone") return { state: "granted" } as PermissionStatus;
+      if (name === "camera") return { state: "denied" } as PermissionStatus;
+      return { state: "prompt" } as PermissionStatus;
     });
-    expect(screen.getByTestId("privacy-diagnostics-copy-status")).toBeTruthy();
+    Object.defineProperty(navigator, "permissions", {
+      configurable: true,
+      value: { query: queryMock },
+    });
+
+    try {
+      renderWithClient(<PrivacySettings />, createMockClient(), { withRouter: true });
+
+      const previewToggle = await screen.findByTestId("privacy-diagnostics-preview-toggle");
+      expect(screen.queryByTestId("privacy-diagnostics-preview")).toBeNull();
+      expect(screen.queryByRole("switch")).toBeNull();
+      expect(reqPermission).not.toHaveBeenCalled();
+
+      fireEvent.click(previewToggle);
+
+      const jsonNode = await screen.findByTestId("privacy-diagnostics-json");
+      const parsed = JSON.parse(jsonNode.textContent ?? "{}");
+      expect(parsed.redacted).toBe(true);
+      expect(parsed.autoSent).toBe(false);
+      expect(parsed.usageTelemetry).toBe("not_collected");
+      expect(parsed.permissions.notifications).toBe("granted");
+      expect(parsed.permissions.microphone).toBe("granted");
+      expect(parsed.permissions.camera).toBe("denied");
+      expect(parsed.searchScope.perDeviceIndexingToggleSupported).toBe(false);
+      expect(writeClipboard).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByTestId("privacy-diagnostics-copy-btn"));
+      await waitFor(() => {
+        expect(writeClipboard).toHaveBeenCalledTimes(1);
+      });
+      expect(screen.getByTestId("privacy-diagnostics-copy-status")).toBeTruthy();
+    } finally {
+      Object.defineProperty(navigator, "permissions", {
+        configurable: true,
+        value: originalPermissions,
+      });
+    }
   });
 
   it("distinguishes unverifiable and unsupported browser permissions without fake controls", async () => {

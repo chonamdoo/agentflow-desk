@@ -46,4 +46,11 @@ final class SettingsPrivacyTests: XCTestCase {
         XCTAssertTrue(DeskPreference.matches("개인정보").contains(.privacy))
         XCTAssertTrue(DeskPreference.matches("진단 미리보기").contains(.privacy))
     }
+
+    func testRefreshTriggerActivatesForPreviewOrPermissions() {
+        XCTAssertFalse(PrivacySettingsModel.shouldRefreshPermissions(permissionsExpanded: false, previewOpen: false))
+        XCTAssertTrue(PrivacySettingsModel.shouldRefreshPermissions(permissionsExpanded: true, previewOpen: false))
+        XCTAssertTrue(PrivacySettingsModel.shouldRefreshPermissions(permissionsExpanded: false, previewOpen: true))
+        XCTAssertTrue(PrivacySettingsModel.shouldRefreshPermissions(permissionsExpanded: true, previewOpen: true))
+    }
 }

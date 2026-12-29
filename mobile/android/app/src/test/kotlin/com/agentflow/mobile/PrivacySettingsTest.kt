@@ -54,4 +54,12 @@ class PrivacySettingsTest {
         assertEquals("mobile:readonly", searchScope["scope"]?.jsonPrimitive?.content)
         assertTrue(SettingsPage.PRIVACY.keywords.contains("개인정보"))
     }
+
+    @Test
+    fun refreshOnResumeTriggersWhenPermissionsOrPreviewIsOpen() {
+        assertFalse(PrivacySettingsModel.shouldRefreshOnResume(permissionsExpanded = false, previewOpen = false))
+        assertTrue(PrivacySettingsModel.shouldRefreshOnResume(permissionsExpanded = true, previewOpen = false))
+        assertTrue(PrivacySettingsModel.shouldRefreshOnResume(permissionsExpanded = false, previewOpen = true))
+        assertTrue(PrivacySettingsModel.shouldRefreshOnResume(permissionsExpanded = true, previewOpen = true))
+    }
 }

@@ -8653,7 +8653,7 @@ pub fn measure_settings_pane_layout_in_window(
             ),
             accessibility_granted: true,
             screen_recording_granted: false,
-            permissions_verified: true,
+            permissions_verified: Some(true),
             accessibility_state: PermissionProbeState::Granted,
             screen_recording_state: PermissionProbeState::Denied,
             session_locked: true,

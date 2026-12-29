@@ -17,7 +17,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -27,6 +29,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.nara.NaraForm
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
@@ -58,6 +63,9 @@ internal data class AndroidPrivacyPermissionRow(
 )
 
 internal object PrivacySettingsModel {
+    fun shouldRefreshOnResume(permissionsExpanded: Boolean, previewOpen: Boolean): Boolean =
+        permissionsExpanded || previewOpen
+
     fun buildPermissionRows(
         notificationsGranted: Boolean,
         microphoneGranted: Boolean,
@@ -190,12 +198,24 @@ private fun PrivacySettingsContent(
     onOpenUsage: () -> Unit,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val tokens = AgentFlowTokens.colors
     var previewOpen by rememberSaveable { mutableStateOf(false) }
     var permissionsExpanded by rememberSaveable { mutableStateOf(false) }
     var copyMessage by remember { mutableStateOf<String?>(null) }
+    var resumeTick by remember { mutableIntStateOf(0) }
 
-    val rows = remember(context, permissionsExpanded) {
+    DisposableEffect(lifecycleOwner, permissionsExpanded, previewOpen) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && PrivacySettingsModel.shouldRefreshOnResume(permissionsExpanded, previewOpen)) {
+                resumeTick += 1
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val rows = remember(context, permissionsExpanded, previewOpen, resumeTick) {
         PrivacySettingsModel.buildPermissionRows(
             notificationsGranted = context.hasNotificationPermission(),
             microphoneGranted = ContextCompat.checkSelfPermission(

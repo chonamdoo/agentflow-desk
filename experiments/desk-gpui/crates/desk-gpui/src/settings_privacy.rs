@@ -6,7 +6,6 @@ pub(crate) struct PrivacySettingsState {
     pub(crate) diagnostics_preview_open: bool,
     pub(crate) permissions_expanded: bool,
     pub(crate) copy_feedback: Option<(String, bool)>,
-    pub(crate) diagnostics_preview_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,15 +17,25 @@ pub(crate) struct DevicePermissionEntry {
     pub(crate) open_pane: Option<&'static str>,
 }
 
+pub(crate) fn is_remote_client_connection(
+    client_slot: Option<&Arc<Mutex<Option<DeskClient>>>>,
+) -> bool {
+    client_slot
+        .and_then(|slot| slot.lock().ok())
+        .and_then(|guard| guard.as_ref().map(|c| c.config().is_remote_attach()))
+        .unwrap_or(false)
+}
+
 pub(crate) fn build_device_permission_entries(
     status: Option<&ComputerStatusDto>,
     computer_control_available: bool,
+    is_remote: bool,
     lang: NaraDisplayLang,
 ) -> Vec<DevicePermissionEntry> {
     let is_macos = status
         .map(|s| s.platform.eq_ignore_ascii_case("macos"))
         .unwrap_or(IS_MACOS);
-    let can_open_host = computer_control_available && is_macos;
+    let can_open_host = computer_control_available && is_macos && !is_remote;
     let ax_state = status
         .map(ComputerStatusDto::effective_accessibility_state)
         .unwrap_or(PermissionProbeState::Unverifiable);
@@ -39,38 +48,43 @@ pub(crate) fn build_device_permission_entries(
         "Cannot be checked directly by the app. Check System Settings.",
     );
 
-    vec![
-        DevicePermissionEntry {
-            id: "accessibility",
-            label: lang.text("손쉬운 사용", "Accessibility"),
-            detail: if ax_state == PermissionProbeState::Unverifiable {
+    let host_detail =
+        |state: PermissionProbeState, normal_ko: &'static str, normal_en: &'static str| {
+            if state == PermissionProbeState::Unverifiable {
                 lang.text(
                     "헬퍼 응답이 없어 허용 여부를 확인할 수 없습니다.",
                     "Permission state cannot be verified without a helper probe.",
                 )
-            } else {
+            } else if is_remote {
                 lang.text(
-                    "마우스 클릭과 키보드 입력 제어에 필요합니다.",
-                    "Needed to control mouse clicks and keyboard input.",
+                    "연결된 Mac의 상태를 읽기 전용으로 표시합니다.",
+                    "Showing the connected Mac's permission state as read-only.",
                 )
-            },
+            } else {
+                lang.text(normal_ko, normal_en)
+            }
+        };
+
+    vec![
+        DevicePermissionEntry {
+            id: "accessibility",
+            label: lang.text("손쉬운 사용", "Accessibility"),
+            detail: host_detail(
+                ax_state,
+                "마우스 클릭과 키보드 입력 제어에 필요합니다.",
+                "Needed to control mouse clicks and keyboard input.",
+            ),
             state: ax_state,
             open_pane: can_open_host.then_some("accessibility"),
         },
         DevicePermissionEntry {
             id: "screen_recording",
             label: lang.text("화면 기록", "Screen Recording"),
-            detail: if sr_state == PermissionProbeState::Unverifiable {
-                lang.text(
-                    "헬퍼 응답이 없어 허용 여부를 확인할 수 없습니다.",
-                    "Permission state cannot be verified without a helper probe.",
-                )
-            } else {
-                lang.text(
-                    "열려 있는 앱과 화면 내용을 확인하는 데 필요합니다.",
-                    "Needed to see open apps and screen contents.",
-                )
-            },
+            detail: host_detail(
+                sr_state,
+                "열려 있는 앱과 화면 내용을 확인하는 데 필요합니다.",
+                "Needed to see open apps and screen contents.",
+            ),
             state: sr_state,
             open_pane: can_open_host.then_some("screen_recording"),
         },
@@ -138,6 +152,7 @@ pub(crate) fn build_redacted_diagnostics_preview(
     computer_status: Option<&ComputerStatusDto>,
     capabilities_loaded: bool,
     connected_device_count: usize,
+    is_remote: bool,
 ) -> String {
     let platform = computer_status
         .map(|s| s.platform.as_str())
@@ -150,7 +165,7 @@ pub(crate) fn build_redacted_diagnostics_preview(
         .map(ComputerStatusDto::effective_screen_recording_state)
         .unwrap_or(PermissionProbeState::Unverifiable);
     let permissions_verified = computer_status
-        .map(|s| s.helper_available && s.permissions_verified)
+        .map(ComputerStatusDto::effective_permissions_verified)
         .unwrap_or(false);
     let session_locked =
         computer_status.and_then(|s| permissions_verified.then_some(s.session_locked));
@@ -167,6 +182,7 @@ pub(crate) fn build_redacted_diagnostics_preview(
             "local_helper_path"
         ],
         "usageTelemetry": "not_collected",
+        "isRemote": is_remote,
         "serverVersion": if server_version.trim().is_empty() { Value::Null } else { json!(server_version.trim()) },
         "platform": platform,
         "capabilitiesLoaded": capabilities_loaded,
@@ -194,11 +210,13 @@ impl SettingsPane {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let lang = self.display_lang;
+        let is_remote = is_remote_client_connection(self.client_slot.as_ref());
         let computer_control_avail =
             self.is_capability_available(CapabilityId::BotsComputerControl);
         let entries = build_device_permission_entries(
             self.computer_status.as_ref(),
             computer_control_avail,
+            is_remote,
             lang,
         );
 
@@ -254,17 +272,9 @@ impl SettingsPane {
                     false,
                     palette,
                     |this, _, cx| {
-                        let next_open = !this.privacy_state.diagnostics_preview_open;
-                        this.privacy_state.diagnostics_preview_open = next_open;
+                        this.privacy_state.diagnostics_preview_open =
+                            !this.privacy_state.diagnostics_preview_open;
                         this.privacy_state.copy_feedback = None;
-                        this.privacy_state.diagnostics_preview_json = next_open.then(|| {
-                            build_redacted_diagnostics_preview(
-                                &this.server_version,
-                                this.computer_status.as_ref(),
-                                this.capabilities.is_some(),
-                                this.connected_devices.len(),
-                            )
-                        });
                         cx.notify();
                     },
                     cx,
@@ -273,18 +283,13 @@ impl SettingsPane {
 
         let mut privacy_card = privacy_card;
         if self.privacy_state.diagnostics_preview_open {
-            let preview_text = self
-                .privacy_state
-                .diagnostics_preview_json
-                .clone()
-                .unwrap_or_else(|| {
-                    build_redacted_diagnostics_preview(
-                        &self.server_version,
-                        self.computer_status.as_ref(),
-                        self.capabilities.is_some(),
-                        self.connected_devices.len(),
-                    )
-                });
+            let preview_text = build_redacted_diagnostics_preview(
+                &self.server_version,
+                self.computer_status.as_ref(),
+                self.capabilities.is_some(),
+                self.connected_devices.len(),
+                is_remote,
+            );
             let copy_payload = preview_text.clone();
             let preview_box = well_surface(palette)
                 .w_full()
@@ -366,24 +371,38 @@ impl SettingsPane {
 
         stack = stack.child(privacy_card);
 
+        let perms_row_title = if is_remote {
+            lang.text(
+                "연결된 Mac에서 사용하는 권한",
+                "Permissions on the connected Mac",
+            )
+        } else {
+            lang.text("이 Mac에서 사용하는 권한", "Permissions on this Mac")
+        };
+        let perms_row_help = if is_remote {
+            lang.text(
+                "원격 연결에서는 연결된 Mac의 권한 상태를 읽기 전용으로 표시합니다. 설정 열기는 로컬 Mac에서만 제공합니다.",
+                "Over a remote connection, permissions for the connected Mac are read-only. Open Settings is available only on the local Mac.",
+            )
+        } else {
+            lang.text(
+                "목록을 펼치면 권한별 확인 상태를 볼 수 있습니다. 자동으로 요청하지 않습니다.",
+                "Expand to inspect each permission state. Nothing is requested automatically.",
+            )
+        };
+
         let mut perms_card = Self::render_section_card(
             palette,
             lang.text("기기별 권한", "Device Permissions"),
             Some(lang.text(
-                "직접 확인할 수 있는 권한과 확인할 수 없는 상태를 구분합니다. 설정 열기는 지원되는 macOS 권한에서만 표시합니다.",
-                "Distinguishes verifiable permissions from unverifiable ones. Open Settings is shown only for supported macOS panes.",
+                "직접 확인할 수 있는 권한과 확인할 수 없는 상태를 구분합니다. 설정 열기는 지원되는 로컬 macOS 권한에서만 표시합니다.",
+                "Distinguishes verifiable permissions from unverifiable ones. Open Settings is shown only for supported local macOS panes.",
             )),
         )
         .child(Self::render_setting_row(
             palette,
-            lang.text("이 Mac에서 사용하는 권한", "Permissions on this Mac"),
-            Some(
-                lang.text(
-                    "목록을 펼치면 권한별 확인 상태를 볼 수 있습니다. 자동으로 요청하지 않습니다.",
-                    "Expand to inspect each permission state. Nothing is requested automatically.",
-                )
-                .to_string(),
-            ),
+            perms_row_title,
+            Some(perms_row_help.to_string()),
             Self::render_action_button(
                 "privacy-permissions-toggle",
                 if self.privacy_state.permissions_expanded {
@@ -401,6 +420,33 @@ impl SettingsPane {
                 cx,
             ),
         ));
+
+        if let Some((feedback, is_err)) = &self.computer_feedback {
+            let (fb_fg, fb_bg, fb_border) = if *is_err {
+                danger_pill_colors(palette)
+            } else {
+                (
+                    rgb(palette.done),
+                    palette.tint_bg(palette.done),
+                    palette.tint_border(palette.done),
+                )
+            };
+            perms_card = perms_card.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::MD))
+                    .bg(fb_bg)
+                    .border_1()
+                    .border_color(fb_border)
+                    .text_size(px(type_scale::legacy::T11_5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(fb_fg)
+                    .child(feedback.clone()),
+            );
+        }
 
         if self.privacy_state.permissions_expanded {
             for entry in entries {
@@ -506,12 +552,13 @@ mod tests {
             helper_available: false,
             accessibility_granted: false,
             screen_recording_granted: false,
-            permissions_verified: false,
+            permissions_verified: Some(false),
             accessibility_state: PermissionProbeState::Unverifiable,
             screen_recording_state: PermissionProbeState::Unverifiable,
             ..Default::default()
         };
-        let entries = build_device_permission_entries(Some(&missing), false, NaraDisplayLang::Ko);
+        let entries =
+            build_device_permission_entries(Some(&missing), false, false, NaraDisplayLang::Ko);
         let ax = entries.iter().find(|e| e.id == "accessibility").unwrap();
         assert_eq!(ax.state, PermissionProbeState::Unverifiable);
         assert!(ax.open_pane.is_none());
@@ -522,49 +569,88 @@ mod tests {
         let linux = ComputerStatusDto {
             platform: "linux".to_string(),
             helper_available: true,
-            permissions_verified: true,
+            permissions_verified: Some(true),
             accessibility_state: PermissionProbeState::Denied,
             screen_recording_state: PermissionProbeState::Granted,
             ..Default::default()
         };
         let linux_entries =
-            build_device_permission_entries(Some(&linux), true, NaraDisplayLang::En);
+            build_device_permission_entries(Some(&linux), true, false, NaraDisplayLang::En);
         let linux_ax = linux_entries
             .iter()
             .find(|e| e.id == "accessibility")
             .unwrap();
         assert_eq!(linux_ax.state, PermissionProbeState::Denied);
         assert!(linux_ax.open_pane.is_none());
-    }
 
-    #[test]
-    fn redacted_diagnostics_preview_excludes_sensitive_paths_and_never_autosends() {
-        let status = ComputerStatusDto {
+        let remote_mac = ComputerStatusDto {
             platform: "macos".to_string(),
             helper_available: true,
-            helper_path: Some("/Users/secret/path/helper".to_string()),
-            permissions_verified: true,
+            permissions_verified: Some(true),
             accessibility_state: PermissionProbeState::Granted,
             screen_recording_state: PermissionProbeState::Denied,
             ..Default::default()
         };
-        let json_str = build_redacted_diagnostics_preview("0.7.14", Some(&status), true, 2);
-        assert!(!json_str.contains("/Users/secret/path/helper"));
-        let parsed: Value = serde_json::from_str(&json_str).expect("valid json");
-        assert_eq!(parsed["redacted"], json!(true));
-        assert_eq!(parsed["autoSent"], json!(false));
-        assert_eq!(parsed["usageTelemetry"], json!("not_collected"));
+        let remote_entries =
+            build_device_permission_entries(Some(&remote_mac), true, true, NaraDisplayLang::Ko);
+        let remote_ax = remote_entries
+            .iter()
+            .find(|e| e.id == "accessibility")
+            .unwrap();
+        assert_eq!(remote_ax.state, PermissionProbeState::Granted);
+        assert!(remote_ax.open_pane.is_none());
+    }
+
+    #[test]
+    fn redacted_diagnostics_preview_excludes_sensitive_paths_and_reflects_updates() {
+        let initial = ComputerStatusDto {
+            platform: "macos".to_string(),
+            helper_available: true,
+            helper_path: Some("/Users/secret/path/helper".to_string()),
+            permissions_verified: Some(true),
+            accessibility_state: PermissionProbeState::Denied,
+            screen_recording_state: PermissionProbeState::Denied,
+            ..Default::default()
+        };
+        let before = build_redacted_diagnostics_preview("0.7.14", Some(&initial), true, 1, false);
+        assert!(!before.contains("/Users/secret/path/helper"));
+        let before_val: Value = serde_json::from_str(&before).expect("valid json");
+        assert_eq!(before_val["redacted"], json!(true));
+        assert_eq!(before_val["autoSent"], json!(false));
+        assert_eq!(before_val["usageTelemetry"], json!("not_collected"));
+        assert_eq!(before_val["isRemote"], json!(false));
         assert_eq!(
-            parsed["computerPermissions"]["accessibility"],
-            json!("granted")
-        );
-        assert_eq!(
-            parsed["computerPermissions"]["screenRecording"],
+            before_val["computerPermissions"]["accessibility"],
             json!("denied")
         );
         assert_eq!(
-            parsed["searchScope"]["perDeviceIndexingToggleSupported"],
+            before_val["searchScope"]["perDeviceIndexingToggleSupported"],
             json!(false)
         );
+
+        let updated = ComputerStatusDto {
+            accessibility_state: PermissionProbeState::Granted,
+            screen_recording_state: PermissionProbeState::Granted,
+            ..initial
+        };
+        let after = build_redacted_diagnostics_preview("0.7.15", Some(&updated), true, 3, true);
+        let after_val: Value = serde_json::from_str(&after).expect("valid json");
+        assert_eq!(after_val["isRemote"], json!(true));
+        assert_eq!(after_val["connectedDeviceCount"], json!(3));
+        assert_eq!(
+            after_val["computerPermissions"]["accessibility"],
+            json!("granted")
+        );
+    }
+
+    #[test]
+    fn settings_overlay_keywords_include_privacy_and_diagnostics() {
+        let keywords = crate::settings_overlay::settings_link_keywords(
+            crate::SettingsPage::Native(SettingsTab::General),
+        );
+        assert!(keywords.contains("개인정보"));
+        assert!(keywords.contains("기기 권한"));
+        assert!(keywords.contains("진단"));
+        assert!(keywords.contains("검색 범위"));
     }
 }

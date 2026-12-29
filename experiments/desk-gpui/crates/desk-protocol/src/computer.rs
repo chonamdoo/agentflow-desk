@@ -229,8 +229,8 @@ pub struct ComputerStatusDto {
     pub accessibility_granted: bool,
     #[serde(default)]
     pub screen_recording_granted: bool,
-    #[serde(default)]
-    pub permissions_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions_verified: Option<bool>,
     #[serde(default)]
     pub accessibility_state: PermissionProbeState,
     #[serde(default)]
@@ -259,19 +259,41 @@ impl ComputerStatusDto {
         self.helper_available && self.signing == Some(ComputerHelperSigning::Adhoc)
     }
 
+    pub fn effective_permissions_verified(&self) -> bool {
+        self.helper_available && self.permissions_verified == Some(true)
+    }
+
     pub fn effective_accessibility_state(&self) -> PermissionProbeState {
-        if !self.helper_available || !self.permissions_verified {
-            PermissionProbeState::Unverifiable
-        } else {
-            self.accessibility_state
+        if !self.helper_available {
+            return PermissionProbeState::Unverifiable;
+        }
+        match self.permissions_verified {
+            Some(true) => self.accessibility_state,
+            Some(false) => PermissionProbeState::Unverifiable,
+            None => {
+                if self.accessibility_granted {
+                    PermissionProbeState::Granted
+                } else {
+                    PermissionProbeState::Unverifiable
+                }
+            }
         }
     }
 
     pub fn effective_screen_recording_state(&self) -> PermissionProbeState {
-        if !self.helper_available || !self.permissions_verified {
-            PermissionProbeState::Unverifiable
-        } else {
-            self.screen_recording_state
+        if !self.helper_available {
+            return PermissionProbeState::Unverifiable;
+        }
+        match self.permissions_verified {
+            Some(true) => self.screen_recording_state,
+            Some(false) => PermissionProbeState::Unverifiable,
+            None => {
+                if self.screen_recording_granted {
+                    PermissionProbeState::Granted
+                } else {
+                    PermissionProbeState::Unverifiable
+                }
+            }
         }
     }
 }
@@ -892,6 +914,26 @@ mod tests {
         );
         assert_eq!(
             legacy.effective_screen_recording_state(),
+            PermissionProbeState::Unverifiable
+        );
+
+        let legacy_granted: ComputerStatusDto = serde_json::from_value(serde_json::json!({
+            "platform": "macos",
+            "helperAvailable": true,
+            "accessibilityGranted": true,
+            "screenRecordingGranted": false,
+            "sessionLocked": false,
+            "activeSessions": [],
+            "estopActive": false
+        }))
+        .unwrap();
+        assert_eq!(legacy_granted.permissions_verified, None);
+        assert_eq!(
+            legacy_granted.effective_accessibility_state(),
+            PermissionProbeState::Granted
+        );
+        assert_eq!(
+            legacy_granted.effective_screen_recording_state(),
             PermissionProbeState::Unverifiable
         );
 
