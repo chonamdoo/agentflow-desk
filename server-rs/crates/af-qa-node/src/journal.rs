@@ -193,6 +193,7 @@ impl JournalEntry {
 pub struct JobJournal {
     dir: PathBuf,
     coordinator_host_id: Option<String>,
+    strict_mode: bool,
 }
 
 impl JobJournal {
@@ -200,6 +201,15 @@ impl JobJournal {
         Self {
             dir,
             coordinator_host_id: None,
+            strict_mode: false,
+        }
+    }
+
+    pub fn new_strict(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            coordinator_host_id: None,
+            strict_mode: true,
         }
     }
 
@@ -211,6 +221,7 @@ impl JobJournal {
         Ok(Self {
             dir,
             coordinator_host_id: Some(coordinator_host_id.to_string()),
+            strict_mode: true,
         })
     }
 
@@ -240,7 +251,8 @@ impl JobJournal {
 
     pub fn reserve_exclusive(&self, entry: &JournalEntry) -> Result<PathBuf, JournalError> {
         let path = self.entry_path(&entry.request_id, &entry.platform, entry.attempt)?;
-        ensure_private_journal_dir(&self.dir)?;
+        ensure_private_journal_dir(&self.dir, self.strict_mode)?;
+        verify_existing_file_if_present(&path, self.strict_mode)?;
 
         let payload =
             serde_json::to_vec_pretty(entry).map_err(|err| JournalError::Parse(err.to_string()))?;
@@ -271,7 +283,8 @@ impl JobJournal {
 
     pub fn update_atomic(&self, entry: &JournalEntry) -> Result<(), JournalError> {
         let path = self.entry_path(&entry.request_id, &entry.platform, entry.attempt)?;
-        ensure_private_journal_dir(&self.dir)?;
+        ensure_private_journal_dir(&self.dir, self.strict_mode)?;
+        verify_existing_file_if_present(&path, self.strict_mode)?;
         let tmp_path = self.dir.join(format!(".tmp-journal-{}", Uuid::new_v4()));
         let payload =
             serde_json::to_vec_pretty(entry).map_err(|err| JournalError::Parse(err.to_string()))?;
@@ -306,6 +319,16 @@ impl JobJournal {
     }
 
     pub fn list_entries(&self) -> Result<Vec<JournalEntry>, JournalError> {
+        let strict_mode = self.strict_mode;
+        if strict_mode
+            && let Some(parent) = self.dir.parent()
+            && !verify_existing_dir(parent, true)?
+        {
+            return Ok(Vec::new());
+        }
+        if !verify_existing_dir(&self.dir, strict_mode)? {
+            return Ok(Vec::new());
+        }
         let read_dir = match fs::read_dir(&self.dir) {
             Ok(rd) => rd,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -318,8 +341,10 @@ impl JobJournal {
             if name.starts_with('.') || !name.ends_with(".json") {
                 continue;
             }
+            let entry_path = item.path();
+            verify_existing_file(&entry_path, strict_mode)?;
             let raw =
-                fs::read_to_string(item.path()).map_err(|err| JournalError::Io(err.to_string()))?;
+                fs::read_to_string(&entry_path).map_err(|err| JournalError::Io(err.to_string()))?;
             let parsed: JournalEntry =
                 serde_json::from_str(&raw).map_err(|err| JournalError::Parse(err.to_string()))?;
             entries.push(parsed);
@@ -331,7 +356,7 @@ impl JobJournal {
     }
 }
 
-fn coordinator_journal_dir_name(coordinator_host_id: &str) -> String {
+pub(crate) fn coordinator_journal_dir_name(coordinator_host_id: &str) -> String {
     let digest = af_redact::sha256_hex(coordinator_host_id.as_bytes());
     let suffix = &digest[..16];
     format!("{}-{suffix}", coordinator_host_id.to_ascii_lowercase())
@@ -345,20 +370,18 @@ pub fn coordinator_journal_dir(
         .map_err(|_| JournalError::InvalidSegment(coordinator_host_id.to_string()))?;
     let coordinators_root = base_dir.join("coordinators");
     let dir_name = coordinator_journal_dir_name(coordinator_host_id);
-    match fs::read_dir(&coordinators_root) {
-        Ok(read_dir) => {
-            for item in read_dir {
-                let item = item.map_err(|err| JournalError::Io(err.to_string()))?;
-                let existing = item.file_name().to_string_lossy().into_owned();
-                if existing != dir_name && existing.eq_ignore_ascii_case(&dir_name) {
-                    return Err(JournalError::InvalidSegment(
-                        coordinator_host_id.to_string(),
-                    ));
-                }
+    if verify_existing_dir(&coordinators_root, true)? {
+        let read_dir =
+            fs::read_dir(&coordinators_root).map_err(|err| JournalError::Io(err.to_string()))?;
+        for item in read_dir {
+            let item = item.map_err(|err| JournalError::Io(err.to_string()))?;
+            let existing = item.file_name().to_string_lossy().into_owned();
+            if existing != dir_name && existing.eq_ignore_ascii_case(&dir_name) {
+                return Err(JournalError::InvalidSegment(
+                    coordinator_host_id.to_string(),
+                ));
             }
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(JournalError::Io(err.to_string())),
     }
     let resolved = coordinators_root.join(&dir_name);
     if resolved.parent() != Some(coordinators_root.as_path())
@@ -368,20 +391,138 @@ pub fn coordinator_journal_dir(
             coordinator_host_id.to_string(),
         ));
     }
+    let _ = verify_existing_dir(&resolved, true)?;
     Ok(resolved)
 }
 
-fn ensure_private_journal_dir(dir: &Path) -> Result<(), JournalError> {
-    let dir_existed = dir.exists();
-    let parent_existed = dir.parent().is_some_and(Path::exists);
-    fs::create_dir_all(dir).map_err(|err| JournalError::Io(err.to_string()))?;
+fn verify_existing_dir(dir: &Path, strict_mode: bool) -> Result<bool, JournalError> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(JournalError::Io(err.to_string())),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(JournalError::Io(format!(
+            "unsafe journal dir path: {}",
+            dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    if strict_mode {
+        let mode = meta.permissions().mode() & 0o7777;
+        if mode & 0o077 != 0 {
+            return Err(JournalError::Io(format!(
+                "insecure journal dir permissions {mode:#o}: {}",
+                dir.display()
+            )));
+        }
+    }
+    let _ = strict_mode;
+    Ok(true)
+}
+
+fn verify_existing_file_if_present(path: &Path, strict_mode: bool) -> Result<(), JournalError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(JournalError::Io(format!(
+                    "unsafe journal entry path: {}",
+                    path.display()
+                )));
+            }
+            #[cfg(unix)]
+            if strict_mode {
+                let mode = meta.permissions().mode() & 0o7777;
+                if mode & 0o077 != 0 {
+                    return Err(JournalError::Io(format!(
+                        "insecure journal entry permissions {mode:#o}: {}",
+                        path.display()
+                    )));
+                }
+            }
+            let _ = strict_mode;
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(JournalError::Io(err.to_string())),
+    }
+}
+
+fn verify_existing_file(path: &Path, strict_mode: bool) -> Result<(), JournalError> {
+    let meta = fs::symlink_metadata(path).map_err(|err| JournalError::Io(err.to_string()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(JournalError::Io(format!(
+            "unsafe journal entry path: {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if strict_mode {
+        let mode = meta.permissions().mode() & 0o7777;
+        if mode & 0o077 != 0 {
+            return Err(JournalError::Io(format!(
+                "insecure journal entry permissions {mode:#o}: {}",
+                path.display()
+            )));
+        }
+    }
+    let _ = strict_mode;
+    Ok(())
+}
+
+fn ensure_private_journal_dir(dir: &Path, strict_mode: bool) -> Result<(), JournalError> {
+    let parent_existed = if strict_mode && let Some(parent) = dir.parent() {
+        verify_existing_dir(parent, true)?
+    } else {
+        true
+    };
+    let dir_existed = verify_existing_dir(dir, strict_mode)?;
+    if !dir_existed {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
+            .map_err(|err| JournalError::Io(err.to_string()))?;
+    }
     #[cfg(unix)]
     {
-        if !parent_existed && let Some(parent) = dir.parent() {
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        if strict_mode
+            && !parent_existed
+            && let Some(parent) = dir.parent()
+        {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                .map_err(|err| JournalError::Io(err.to_string()))?;
+            let mode = fs::symlink_metadata(parent)
+                .map_err(|err| JournalError::Io(err.to_string()))?
+                .permissions()
+                .mode()
+                & 0o7777;
+            if mode != 0o700 {
+                return Err(JournalError::Io(format!(
+                    "insecure journal dir permissions {mode:#o}: {}",
+                    parent.display()
+                )));
+            }
         }
         if !dir_existed {
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|err| JournalError::Io(err.to_string()))?;
+            let mode = fs::symlink_metadata(dir)
+                .map_err(|err| JournalError::Io(err.to_string()))?
+                .permissions()
+                .mode()
+                & 0o7777;
+            if mode != 0o700 {
+                return Err(JournalError::Io(format!(
+                    "insecure journal dir permissions {mode:#o}: {}",
+                    dir.display()
+                )));
+            }
         }
     }
     Ok(())
@@ -423,6 +564,10 @@ mod tests {
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("af-qa-journal-test-{tag}-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         dir
     }
 
@@ -540,6 +685,92 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&bad_base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_rejects_symlinks_and_group_world_accessible_dirs() {
+        let base = temp_dir("perms");
+        let coordinators = base.join("coordinators");
+        fs::create_dir_all(&coordinators).unwrap();
+        fs::set_permissions(&coordinators, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            JobJournal::for_coordinator(&base, "pm-host-a"),
+            Err(JournalError::Io(_))
+        ));
+
+        fs::set_permissions(&coordinators, fs::Permissions::from_mode(0o700)).unwrap();
+        let journal = JobJournal::for_coordinator(&base, "pm-host-a").unwrap();
+        let entry = JournalEntry::new_reserved(
+            "req-perm".to_string(),
+            "ios".to_string(),
+            1,
+            "dq-perm".to_string(),
+            "lease-perm".to_string(),
+        );
+        let entry_path = journal.reserve_exclusive(&entry).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&coordinators)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(journal.dir())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+
+        fs::set_permissions(journal.dir(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(journal.list_entries(), Err(JournalError::Io(_))));
+        assert!(matches!(
+            journal.update_atomic(&entry),
+            Err(JournalError::Io(_))
+        ));
+
+        fs::set_permissions(journal.dir(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&entry_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(journal.list_entries(), Err(JournalError::Io(_))));
+        assert!(matches!(
+            journal.update_atomic(&entry),
+            Err(JournalError::Io(_))
+        ));
+        let strict = JobJournal::new_strict(journal.dir().to_path_buf());
+        assert!(matches!(strict.list_entries(), Err(JournalError::Io(_))));
+        assert!(matches!(
+            strict.update_atomic(&entry),
+            Err(JournalError::Io(_))
+        ));
+
+        let sym_base = temp_dir("sym");
+        let real_target = temp_dir("sym-target");
+        std::os::unix::fs::symlink(&real_target, sym_base.join("coordinators")).unwrap();
+        assert!(matches!(
+            JobJournal::for_coordinator(&sym_base, "pm-host-a"),
+            Err(JournalError::Io(_))
+        ));
+
+        let sym_entry_base = temp_dir("sym-entry");
+        let sym_journal = JobJournal::for_coordinator(&sym_entry_base, "pm-host-a").unwrap();
+        ensure_private_journal_dir(sym_journal.dir(), true).unwrap();
+        let target_file = sym_entry_base.join("outside.json");
+        fs::write(&target_file, b"{}").unwrap();
+        let bad_entry = sym_journal.entry_path("req-sym", "ios", 1).unwrap();
+        std::os::unix::fs::symlink(&target_file, &bad_entry).unwrap();
+        assert!(matches!(
+            sym_journal.list_entries(),
+            Err(JournalError::Io(_))
+        ));
+
+        let _ = fs::remove_dir_all(&sym_entry_base);
+        let _ = fs::remove_dir_all(&real_target);
+        let _ = fs::remove_dir_all(&sym_base);
         let _ = fs::remove_dir_all(&base);
     }
 }

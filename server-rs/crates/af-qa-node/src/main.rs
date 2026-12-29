@@ -8,6 +8,11 @@ use std::time::Duration;
 use af_qa_node::client::ClientError;
 use af_qa_node::config::{default_config_path, load_config, sanitize_secret_text};
 use af_qa_node::executor::AppQaCliExecutor;
+use af_qa_node::hybrid_runtime::{
+    HybridExecInput, HybridNodeRuntime, HybridTrustStore, enroll_trust_store_locked,
+    inspect_hybrid_state_dir, revoke_trust_store_auth_session_locked,
+    rotate_trust_store_auth_session_locked,
+};
 use af_qa_node::probe::SystemDeviceProbe;
 use af_qa_node::runner::{
     DEFAULT_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS, DEFAULT_POLL_MS, PairParams, QaNodeRunner,
@@ -19,6 +24,10 @@ Usage:
   qa-node pair --url <desk-url> --code <pair-code> --node-id <id> [--config <path>] [--device-name <name>] [--project-id <id>]... [--platform <android|ios>]... [--json]
   qa-node status [--config <path>] [--json]
   qa-node run [--config <path>] [--once] [--poll-ms <ms>] [--heartbeat-ms <ms>] [--lease-ttl-ms <ms>] [--app-qa-bin <path>] [--journal-dir <path>] [--json]
+  qa-node hybrid-status [--state-dir <path>] [--json]
+  qa-node hybrid-enroll --state-dir <path> --trust-store <path> [--json]
+  qa-node hybrid-session --state-dir <path> (--rotate <session-id> | --revoke) [--node-id <id>] [--json]
+  qa-node hybrid-exec --state-dir <path> --request <path> [--json]
 ";
 
 #[tokio::main]
@@ -41,6 +50,10 @@ async fn dispatch(args: &[String]) -> u8 {
         "pair" => cmd_pair(&args[1..]).await,
         "status" => cmd_status(&args[1..]).await,
         "run" => cmd_run(&args[1..]).await,
+        "hybrid-status" => cmd_hybrid_status(&args[1..]),
+        "hybrid-enroll" => cmd_hybrid_enroll(&args[1..]),
+        "hybrid-session" => cmd_hybrid_session(&args[1..]),
+        "hybrid-exec" => cmd_hybrid_exec(&args[1..]),
         other => {
             eprintln!("unknown subcommand: {other}\n{USAGE}");
             2
@@ -394,6 +407,328 @@ async fn cmd_run(args: &[String]) -> u8 {
             }
         }
     }
+}
+
+fn default_hybrid_state_dir() -> PathBuf {
+    default_config_path()
+        .parent()
+        .map(|p| p.join("hybrid"))
+        .unwrap_or_else(|| PathBuf::from("hybrid"))
+}
+
+fn cmd_hybrid_status(args: &[String]) -> u8 {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing value for --state-dir");
+                    return 2;
+                };
+                state_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return 0;
+            }
+            unknown => {
+                eprintln!("unknown flag for hybrid-status: {unknown}");
+                return 2;
+            }
+        }
+    }
+    let dir = state_dir.unwrap_or_else(default_hybrid_state_dir);
+    let report = match inspect_hybrid_state_dir(&dir) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("hybrid-status failed: {err}");
+            return 1;
+        }
+    };
+    if json_out {
+        if let Ok(line) = serde_json::to_string_pretty(&report) {
+            println!("{line}");
+        }
+    } else {
+        println!(
+            "hybrid: state_dir={} state_present={} power={:?} connection_generation={} committed_evidence_bytes={} active_leases={} coordinators={} journals={} fixed_executors={}",
+            report.state_dir,
+            report.state_present,
+            report.power_state,
+            report.connection_generation,
+            report.committed_evidence_bytes,
+            report.active_lease_ids.len(),
+            report.coordinator_dirs,
+            report.journal_total,
+            report.fixed_executors.join(",")
+        );
+    }
+    0
+}
+
+fn cmd_hybrid_enroll(args: &[String]) -> u8 {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut trust_store_path: Option<PathBuf> = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing value for --state-dir");
+                    return 2;
+                };
+                state_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--trust-store" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing value for --trust-store");
+                    return 2;
+                };
+                trust_store_path = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return 0;
+            }
+            unknown => {
+                eprintln!("unknown flag for hybrid-enroll: {unknown}");
+                return 2;
+            }
+        }
+    }
+    let (Some(state_dir), Some(trust_store_path)) = (state_dir, trust_store_path) else {
+        eprintln!("hybrid-enroll requires --state-dir and --trust-store\n{USAGE}");
+        return 2;
+    };
+    let raw = match std::fs::read_to_string(&trust_store_path) {
+        Ok(content) => content,
+        Err(err) => {
+            eprintln!("failed to read trust store: {err}");
+            return 1;
+        }
+    };
+    let store: HybridTrustStore = match serde_json::from_str(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("failed to parse trust store: {err}");
+            return 2;
+        }
+    };
+    let enrolled_path = match enroll_trust_store_locked(&state_dir, &store) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("hybrid-enroll failed: {err}");
+            return 1;
+        }
+    };
+    if json_out {
+        let payload = serde_json::json!({
+            "stateDir": state_dir.display().to_string(),
+            "trustStorePath": enrolled_path.display().to_string(),
+            "localNodeId": store.local_node_id,
+            "approvedNodeCount": store.approved_nodes.len(),
+        });
+        if let Ok(line) = serde_json::to_string_pretty(&payload) {
+            println!("{line}");
+        }
+    } else {
+        println!(
+            "hybrid-enroll: state_dir={} local_node={} approved_nodes={}",
+            state_dir.display(),
+            store.local_node_id,
+            store.approved_nodes.len()
+        );
+    }
+    0
+}
+
+fn cmd_hybrid_session(args: &[String]) -> u8 {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut rotate_session_id: Option<String> = None;
+    let mut revoke = false;
+    let mut node_id: Option<String> = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing value for --state-dir");
+                    return 2;
+                };
+                state_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--rotate" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing value for --rotate");
+                    return 2;
+                };
+                rotate_session_id = Some(v.clone());
+                i += 2;
+            }
+            "--revoke" => {
+                revoke = true;
+                i += 1;
+            }
+            "--node-id" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing value for --node-id");
+                    return 2;
+                };
+                node_id = Some(v.clone());
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return 0;
+            }
+            unknown => {
+                eprintln!("unknown flag for hybrid-session: {unknown}");
+                return 2;
+            }
+        }
+    }
+    let Some(state_dir) = state_dir else {
+        eprintln!("hybrid-session requires --state-dir\n{USAGE}");
+        return 2;
+    };
+    if rotate_session_id.is_some() == revoke {
+        eprintln!("hybrid-session requires exactly one of --rotate or --revoke\n{USAGE}");
+        return 2;
+    }
+    let session = match rotate_session_id {
+        Some(new_id) => rotate_trust_store_auth_session_locked(&state_dir, new_id, node_id),
+        None => revoke_trust_store_auth_session_locked(&state_dir),
+    };
+    let session = match session {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("hybrid-session failed: {err}");
+            return 1;
+        }
+    };
+    if json_out {
+        if let Ok(line) = serde_json::to_string_pretty(&session) {
+            println!("{line}");
+        }
+    } else {
+        println!(
+            "hybrid-session: auth_session={} node={} active={}",
+            session.auth_session_id, session.node_id, session.active
+        );
+    }
+    0
+}
+
+fn cmd_hybrid_exec(args: &[String]) -> u8 {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut request_path: Option<PathBuf> = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing value for --state-dir");
+                    return 2;
+                };
+                state_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--request" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing value for --request");
+                    return 2;
+                };
+                request_path = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return 0;
+            }
+            unknown => {
+                eprintln!("unknown flag for hybrid-exec: {unknown}");
+                return 2;
+            }
+        }
+    }
+    let (Some(state_dir), Some(request_path)) = (state_dir, request_path) else {
+        eprintln!("hybrid-exec requires --state-dir and --request\n{USAGE}");
+        return 2;
+    };
+    let raw = match std::fs::read_to_string(&request_path) {
+        Ok(content) => content,
+        Err(err) => {
+            eprintln!("failed to read hybrid request: {err}");
+            return 1;
+        }
+    };
+    let input: HybridExecInput = match serde_json::from_str(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("failed to parse hybrid request: {err}");
+            return 2;
+        }
+    };
+    let (result, committed_bytes) =
+        match HybridNodeRuntime::execute_locked_in_state_dir(&state_dir, input) {
+            Ok(out) => out,
+            Err(err) => {
+                eprintln!("hybrid-exec failed: {err}");
+                return 1;
+            }
+        };
+    if json_out {
+        let payload = serde_json::json!({
+            "leaseId": result.report.lease_id,
+            "nodeId": result.assignment.node_id,
+            "executor": result.report.executor.as_str(),
+            "verdict": result.report.verdict.as_str(),
+            "isAfRunDone": result.report.is_af_run_done,
+            "journalPath": result.journal_path.display().to_string(),
+            "verifiedEvidenceCount": result.verified_evidence.len(),
+            "committedEvidenceBytes": committed_bytes,
+        });
+        if let Ok(line) = serde_json::to_string_pretty(&payload) {
+            println!("{line}");
+        }
+    } else {
+        println!(
+            "hybrid-exec: lease={} node={} executor={} verdict={} is_af_run_done={} verified_evidence={} committed_evidence_bytes={}",
+            result.report.lease_id,
+            result.assignment.node_id,
+            result.report.executor.as_str(),
+            result.report.verdict.as_str(),
+            result.report.is_af_run_done,
+            result.verified_evidence.len(),
+            committed_bytes
+        );
+    }
+    0
 }
 
 fn runner_error_exit_code(err: &RunnerError) -> u8 {

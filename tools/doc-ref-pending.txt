@@ -308,8 +308,6 @@ design/SPEC/M0.md af:af-cli/src/managed.rs:850
 design/SPEC/M0.md af:af-cli/src/review.rs:1037
 design/SPEC/M0.md af:af-core/src/graph.rs:1725
 design/SPEC/M0.md control.rs:481
-design/SPEC/M0.md journal.rs:696
-design/SPEC/M0.md journal.rs:702
 design/SPEC/M0.md lifecycle.rs:1351
 design/SPEC/M0.md lifecycle.rs:2467
 design/SPEC/M0.md lifecycle.rs:2689
