@@ -30,7 +30,7 @@ pub const SKILL_MCP_SERVER_NAME: &str = "af_skills";
 
 pub const SKILL_MCP_TOOLS: [&str; 2] = ["skills_list", "skills_get"];
 
-pub const SKILL_MCP_INDEX_RULE: &str = "Attached skills (pinned on-demand MCP catalog for `<<<skill-mcp …>>>` entries; mandatory skills remain inline below). Use standard MCP `tools/call` with `skills_get` and `{\"id\":\"<skill-id>\"}` (use native `skills/get` + `resources/read` only if the session negotiated the `io.modelcontextprotocol/skills` extension) only when the task matches a `<<<skill-mcp …>>>` skill's description.\n";
+pub const SKILL_MCP_INDEX_RULE: &str = "Attached skills (pinned on-demand MCP catalog for `<<<skill-mcp …>>>` entries; mandatory skills remain inline below). Use standard MCP `tools/call` with `skills_get` and `{\"id\":\"<skill-id>\"}` (use native `skills/get` + `resources/read` only if the session negotiated the SEP-2640 skills extension) only when the task matches a `<<<skill-mcp …>>>` skill's description.\n";
 
 pub const SKILL_MCP_DESCRIPTION_MAX_BYTES: usize = 512;
 
