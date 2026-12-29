@@ -3,10 +3,13 @@ import {
   Capabilities,
   CapabilityId,
   capabilityState,
+  evaluateManualWorkerSelection,
+  FixedMacExecutor,
   hasActiveApprovedExecutor,
   isCloudWebWorkerRole,
   isExecutorAllowedForRole,
   isMacDeviceWorkerRole,
+  REQUIRED_CAPABILITIES_BY_EXECUTOR,
   type RemoteApprovedPlan,
   type RemoteWorkerSummary,
   RemoteWorkLeasesResponse,
@@ -152,25 +155,29 @@ describe("remote-work contract", () => {
     ).toThrow();
   });
 
-  it("separates cloud web workers from Mac device workers and enforces role executors", () => {
+  it("never allows any FixedMacExecutor on cloud_sandbox and enforces role executors", () => {
     expect(isCloudWebWorkerRole("cloud_sandbox")).toBe(true);
     expect(isMacDeviceWorkerRole("cloud_sandbox")).toBe(false);
+    for (const executor of FixedMacExecutor.options) {
+      expect(isExecutorAllowedForRole("cloud_sandbox", executor)).toBe(false);
+      expect(REQUIRED_CAPABILITIES_BY_EXECUTOR[executor].length).toBeGreaterThan(0);
+    }
     expect(isMacDeviceWorkerRole("mac_qa_node")).toBe(true);
     expect(isMacDeviceWorkerRole("mac_worker")).toBe(true);
     expect(isMacDeviceWorkerRole("mac_surface")).toBe(true);
-    expect(isExecutorAllowedForRole("cloud_sandbox", "ios.simulator.qa")).toBe(false);
     expect(isExecutorAllowedForRole("mac_qa_node", "ios.simulator.qa")).toBe(true);
     expect(isExecutorAllowedForRole("mac_qa_node", "macos.gpui.build")).toBe(false);
     expect(isExecutorAllowedForRole("mac_worker", "macos.gpui.build")).toBe(true);
     expect(isExecutorAllowedForRole("mac_worker", "ios.simulator.qa")).toBe(false);
   });
 
-  it("never falls back across lanes or onto offline workers during recommendation", () => {
+  it("enforces required executor capabilities, expiry, plan coverage, and no fallback", () => {
     expect(
       recommendRemoteWorker({
         lane: "cloud_web",
         workers: [cloudWorker, macQaWorker],
         requiredCapabilities: ["web_e2e"],
+        nowMs: 10_000,
       }),
     ).toEqual({ recommended: null, reason: "no_executor_contract" });
 
@@ -180,8 +187,32 @@ describe("remote-work contract", () => {
         workers: [{ ...macQaWorker, online: false }, cloudWorker],
         requiredCapabilities: [],
         requiredExecutor: "ios.simulator.qa",
+        nowMs: 10_000,
+        executorCoveredByPlan: true,
       }),
     ).toEqual({ recommended: null, reason: "no_online_worker" });
+
+    expect(
+      recommendRemoteWorker({
+        lane: "mac_device",
+        workers: [macQaWorker],
+        requiredCapabilities: [],
+        requiredExecutor: "ios.simulator.qa",
+        nowMs: 70_000,
+        executorCoveredByPlan: true,
+      }),
+    ).toEqual({ recommended: null, reason: "worker_expired" });
+
+    expect(
+      recommendRemoteWorker({
+        lane: "mac_device",
+        workers: [{ ...macQaWorker, capabilities: ["macos", "xcode"] }],
+        requiredCapabilities: [],
+        requiredExecutor: "ios.simulator.qa",
+        nowMs: 10_000,
+        executorCoveredByPlan: true,
+      }),
+    ).toEqual({ recommended: null, reason: "capability_mismatch" });
 
     expect(
       recommendRemoteWorker({
@@ -189,17 +220,65 @@ describe("remote-work contract", () => {
         workers: [macBuildWorker, macQaWorker],
         requiredCapabilities: [],
         requiredExecutor: "ios.simulator.qa",
+        nowMs: 10_000,
+        executorCoveredByPlan: false,
       }),
-    ).toEqual({ recommended: macQaWorker, reason: "matched" });
+    ).toEqual({ recommended: null, reason: "plan_not_approved" });
 
     expect(
       recommendRemoteWorker({
         lane: "mac_device",
-        workers: [macBuildWorker],
+        workers: [macBuildWorker, macQaWorker],
         requiredCapabilities: [],
         requiredExecutor: "ios.simulator.qa",
+        nowMs: 10_000,
+        executorCoveredByPlan: true,
       }),
-    ).toEqual({ recommended: null, reason: "executor_not_allowed" });
+    ).toEqual({ recommended: macQaWorker, reason: "matched" });
+
+    expect(
+      evaluateManualWorkerSelection({
+        lane: "mac_device",
+        worker: macQaWorker,
+        requiredCapabilities: [],
+        requiredExecutor: "ios.simulator.qa",
+        nowMs: 70_000,
+        executorCoveredByPlan: true,
+      }),
+    ).toEqual({ eligible: false, reason: "worker_expired" });
+
+    expect(
+      evaluateManualWorkerSelection({
+        lane: "mac_device",
+        worker: macQaWorker,
+        requiredCapabilities: [],
+        requiredExecutor: "ios.simulator.qa",
+        nowMs: 10_000,
+        executorCoveredByPlan: false,
+      }),
+    ).toEqual({ eligible: false, reason: "plan_not_approved" });
+
+    expect(
+      evaluateManualWorkerSelection({
+        lane: "mac_device",
+        worker: { ...macQaWorker, capabilities: ["macos"] },
+        requiredCapabilities: [],
+        requiredExecutor: "ios.simulator.qa",
+        nowMs: 10_000,
+        executorCoveredByPlan: true,
+      }),
+    ).toEqual({ eligible: false, reason: "capability_mismatch" });
+
+    expect(
+      evaluateManualWorkerSelection({
+        lane: "mac_device",
+        worker: macQaWorker,
+        requiredCapabilities: [],
+        requiredExecutor: "ios.simulator.qa",
+        nowMs: 10_000,
+        executorCoveredByPlan: true,
+      }),
+    ).toEqual({ eligible: true, reason: "matched" });
   });
 
   it("checks active unrevoked non-expired approval plans for executors", () => {

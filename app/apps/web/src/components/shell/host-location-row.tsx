@@ -6,6 +6,7 @@ import { useState } from "react";
 import { ExecutionComputerPanel } from "@/components/shell/execution-computer-panel";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useClient } from "@/lib/api";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProjectActions } from "@/lib/project-actions";
@@ -55,6 +56,7 @@ export function HostLocationRow({
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const remoteEncryptedAvailable = isCapabilityAvailable(useCapabilities(), "remote.encrypted");
   const currentProject = useProject(projectId);
   const { setExecutionBackend } = useProjectActions();
   const viewOnly = useConnectionStore((s) => s.viewOnly);
@@ -230,18 +232,20 @@ export function HostLocationRow({
               </span>
             </button>
           ))}
-          <button
-            type="button"
-            data-testid="host-switcher-remote-work-open"
-            onClick={() => {
-              setOpen(false);
-              setDetailsOpen(true);
-            }}
-            className="nara-focus-inset mt-[var(--s1u)] flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] border-t border-[var(--line)] px-[var(--s2u)] pt-[var(--s2u)] pb-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
-          >
-            <span className="min-w-0 flex-1 truncate">{t("executionComputer.openDetails")}</span>
-            <ChevronRight className="size-3.5 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
-          </button>
+          {remoteEncryptedAvailable && (
+            <button
+              type="button"
+              data-testid="host-switcher-remote-work-open"
+              onClick={() => {
+                setOpen(false);
+                setDetailsOpen(true);
+              }}
+              className="nara-focus-inset mt-[var(--s1u)] flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] border-t border-[var(--line)] px-[var(--s2u)] pt-[var(--s2u)] pb-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+            >
+              <span className="min-w-0 flex-1 truncate">{t("executionComputer.openDetails")}</span>
+              <ChevronRight className="size-3.5 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
+            </button>
+          )}
           <button
             type="button"
             data-testid="host-switcher-manage"
@@ -249,19 +253,25 @@ export function HostLocationRow({
               setOpen(false);
               void navigate({ to: "/channels" });
             }}
-            className="nara-focus-inset flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+            className={cn(
+              "nara-focus-inset flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
+              !remoteEncryptedAvailable &&
+                "mt-[var(--s1u)] border-t border-[var(--line)] pt-[var(--s2u)]",
+            )}
           >
             <span className="min-w-0 flex-1 truncate">{t("hostLocation.manageChannels")}</span>
             <ChevronRight className="size-3.5 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
           </button>
         </PopoverContent>
       </Popover>
-      <ExecutionComputerPanel
-        open={detailsOpen}
-        onClose={() => setDetailsOpen(false)}
-        projectId={projectId}
-        sessionId={sessionId}
-      />
+      {(remoteEncryptedAvailable || detailsOpen) && (
+        <ExecutionComputerPanel
+          open={detailsOpen}
+          onClose={() => setDetailsOpen(false)}
+          projectId={projectId}
+          sessionId={sessionId}
+        />
+      )}
     </>
   );
 }

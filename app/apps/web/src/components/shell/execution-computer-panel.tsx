@@ -1,13 +1,16 @@
 import {
+  CLOUD_WEB_REQUIRED_CAPABILITIES,
+  evaluateManualWorkerSelection,
   FixedMacExecutor,
   hasActiveApprovedExecutor,
-  isExecutorAllowedForRole,
+  isWorkerFresh,
   isWorkerInLane,
   type RemoteApprovedPlan,
   type RemoteWorkerSummary,
   type RemoteWorkLane,
   type RemoteWorkLease,
   recommendRemoteWorker,
+  type WorkerEligibilityReason,
   type WorkerNodeRole,
 } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -21,13 +24,8 @@ import { Card, CardContent, CardHeader, CardTitle, Well } from "@/components/ui/
 import { useClient } from "@/lib/api";
 import {
   classifyRemoteWorkUnavailableError,
-  getRemoteWorkStatus,
-  listRemoteWorkLeases,
-  listRemoteWorkPlans,
   type RemoteWorkUnavailableKind,
   remoteWorkKeys,
-  stopRemoteWorkLease,
-  sweepRemoteWorkLeases,
 } from "@/lib/api/remote-work-api";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
@@ -61,15 +59,27 @@ const LEASE_STATE_META: Readonly<
   cancelled: { tone: "idle", key: "executionComputer.leaseState.cancelled" },
 };
 
-const RECOMMEND_REASON_KEYS: Readonly<
-  Record<ReturnType<typeof recommendRemoteWorker>["reason"], MessageKey>
-> = {
+const RECOMMEND_REASON_KEYS: Readonly<Record<WorkerEligibilityReason, MessageKey>> = {
   matched: "executionComputer.recommend.matched",
   no_executor_contract: "executionComputer.recommend.noExecutorContract",
   no_workers_in_lane: "executionComputer.recommend.noWorkersInLane",
   no_online_worker: "executionComputer.recommend.noOnlineWorker",
+  worker_expired: "executionComputer.recommend.workerExpired",
   capability_mismatch: "executionComputer.recommend.capabilityMismatch",
   executor_not_allowed: "executionComputer.recommend.executorNotAllowed",
+  plan_not_approved: "executionComputer.recommend.planNotApproved",
+};
+
+const MANUAL_REASON_KEYS: Readonly<Record<WorkerEligibilityReason | "no_selection", MessageKey>> = {
+  no_selection: "executionComputer.manualNone",
+  no_executor_contract: "executionComputer.recommend.noExecutorContract",
+  no_workers_in_lane: "executionComputer.recommend.noWorkersInLane",
+  no_online_worker: "executionComputer.manualOffline",
+  worker_expired: "executionComputer.manualExpired",
+  capability_mismatch: "executionComputer.manualMissingCapabilities",
+  executor_not_allowed: "executionComputer.manualDisallowed",
+  plan_not_approved: "executionComputer.manualPlanNotApproved",
+  matched: "executionComputer.manualReady",
 };
 
 function unavailableKey(
@@ -88,6 +98,8 @@ function unavailableKey(
       return "executionComputer.unavailable.forbidden";
     case "network_error":
       return "executionComputer.unavailable.network";
+    case "request_error":
+      return "executionComputer.unavailable.requestError";
   }
 }
 
@@ -103,19 +115,33 @@ function shortHex(value: string): string {
   return value.length > 12 ? `${value.slice(0, 12)}…` : value;
 }
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function WorkerCard({
   worker,
+  nowMs,
   selected,
   selectable,
   onSelect,
   t,
 }: {
   worker: RemoteWorkerSummary;
+  nowMs: number;
   selected: boolean;
   selectable: boolean;
   onSelect: () => void;
   t: (key: MessageKey, params?: Record<string, string | number>) => string;
 }) {
+  const expired = worker.online && !isWorkerFresh(worker, nowMs);
+  const statusTone: DsStatusTone = !worker.online ? "failed" : expired ? "refusal" : "done";
+  const statusKey: MessageKey = !worker.online
+    ? "executionComputer.offline"
+    : expired
+      ? "executionComputer.workerExpiredBadge"
+      : "executionComputer.online";
+
   return (
     <button
       type="button"
@@ -136,9 +162,7 @@ function WorkerCard({
         </span>
         <div className="flex items-center gap-[var(--s1u)]">
           <Badge tone="idle">{t(ROLE_KEYS[worker.role])}</Badge>
-          <Badge tone={worker.online ? "done" : "failed"}>
-            {t(worker.online ? "executionComputer.online" : "executionComputer.offline")}
-          </Badge>
+          <Badge tone={statusTone}>{t(statusKey)}</Badge>
         </div>
       </div>
       <div className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
@@ -177,6 +201,7 @@ export function ExecutionComputerPanel({
 }) {
   const { t } = useI18n();
   const client = useClient();
+  const remoteWorkApi = client.remoteWork;
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const capabilities = useCapabilities();
@@ -202,16 +227,22 @@ export function ExecutionComputerPanel({
 
   const remoteCapAvailable = isCapabilityAvailable(capabilities, "remote.encrypted");
   const isLocalOwnerLoopback = authQuery.data?.mode === "loopback";
-  const canQueryRemoteWork = open && remoteCapAvailable && isLocalOwnerLoopback && !offline;
+  const canQueryRemoteWork =
+    open && remoteCapAvailable && isLocalOwnerLoopback && !offline && Boolean(remoteWorkApi);
 
   const statusQuery = useQuery({
     queryKey: remoteWorkKeys.status(),
-    queryFn: ({ signal }) => getRemoteWorkStatus(signal),
+    queryFn: ({ signal }) => {
+      if (!remoteWorkApi) {
+        throw new Error("remote_work_api_unavailable");
+      }
+      return remoteWorkApi.getStatus(signal);
+    },
     enabled: canQueryRemoteWork,
     retry: false,
   });
 
-  const statusUnavailable = statusQuery.error
+  const statusUnavailable = statusQuery.isError
     ? classifyRemoteWorkUnavailableError(statusQuery.error)
     : null;
   const serverEnabled = statusQuery.data?.enabled === true;
@@ -219,7 +250,12 @@ export function ExecutionComputerPanel({
 
   const plansQuery = useQuery({
     queryKey: remoteWorkKeys.plans(),
-    queryFn: ({ signal }) => listRemoteWorkPlans(signal),
+    queryFn: ({ signal }) => {
+      if (!remoteWorkApi) {
+        throw new Error("remote_work_api_unavailable");
+      }
+      return remoteWorkApi.listPlans(signal);
+    },
     enabled: canQueryDetails,
     retry: false,
   });
@@ -234,15 +270,25 @@ export function ExecutionComputerPanel({
 
   const leasesQuery = useQuery({
     queryKey: remoteWorkKeys.leases(leaseFilter),
-    queryFn: ({ signal }) => listRemoteWorkLeases(leaseFilter, signal),
+    queryFn: ({ signal }) => {
+      if (!remoteWorkApi) {
+        throw new Error("remote_work_api_unavailable");
+      }
+      return remoteWorkApi.listLeases(leaseFilter, signal);
+    },
     enabled: canQueryDetails,
     retry: false,
   });
 
-  const canOperateOwner = canQueryDetails && !viewOnly && !offline;
+  const canOperateOwner = canQueryDetails && !viewOnly && !offline && Boolean(remoteWorkApi);
 
   const stopMutation = useMutation({
-    mutationFn: (leaseId: string) => stopRemoteWorkLease(leaseId),
+    mutationFn: (leaseId: string) => {
+      if (!remoteWorkApi) {
+        throw new Error("remote_work_api_unavailable");
+      }
+      return remoteWorkApi.stopLease(leaseId);
+    },
     onSuccess: (res) => {
       setActionNotice({
         tone: "idle",
@@ -253,15 +299,18 @@ export function ExecutionComputerPanel({
     onError: (err) => {
       setActionNotice({
         tone: "failed",
-        text: t("executionComputer.actionFailed", {
-          message: err instanceof Error ? err.message : String(err),
-        }),
+        text: t("executionComputer.actionFailed", { message: errorText(err) }),
       });
     },
   });
 
   const sweepMutation = useMutation({
-    mutationFn: () => sweepRemoteWorkLeases(),
+    mutationFn: () => {
+      if (!remoteWorkApi) {
+        throw new Error("remote_work_api_unavailable");
+      }
+      return remoteWorkApi.sweepExpiredLeases();
+    },
     onSuccess: (res) => {
       setActionNotice({
         tone: "idle",
@@ -276,13 +325,12 @@ export function ExecutionComputerPanel({
     onError: (err) => {
       setActionNotice({
         tone: "failed",
-        text: t("executionComputer.actionFailed", {
-          message: err instanceof Error ? err.message : String(err),
-        }),
+        text: t("executionComputer.actionFailed", { message: errorText(err) }),
       });
     },
   });
 
+  const nowMs = Date.now();
   const workers = statusQuery.data?.workers ?? [];
   const cloudWorkers = workers.filter((w) => isWorkerInLane(w, "cloud_web"));
   const macWorkers = workers.filter((w) => isWorkerInLane(w, "mac_device"));
@@ -292,31 +340,41 @@ export function ExecutionComputerPanel({
     (plan) => !projectId || plan.projectId === projectId,
   );
   const leases = leasesQuery.data?.leases ?? [];
-  const executorCoveredByPlan = hasActiveApprovedExecutor(
-    projectPlans,
-    selectedExecutor,
-    Date.now(),
-  );
+  const executorCoveredByPlan = hasActiveApprovedExecutor(projectPlans, selectedExecutor, nowMs);
 
   const recommendation = recommendRemoteWorker({
     lane,
     workers,
-    requiredCapabilities: lane === "cloud_web" ? ["web_e2e"] : [],
+    requiredCapabilities: lane === "cloud_web" ? CLOUD_WEB_REQUIRED_CAPABILITIES : [],
     requiredExecutor: lane === "mac_device" ? selectedExecutor : null,
+    nowMs,
+    executorCoveredByPlan: lane === "mac_device" ? executorCoveredByPlan : undefined,
   });
 
   const manualWorker = activeLaneWorkers.find((worker) => worker.nodeId === manualNodeId) ?? null;
+  const manualEvaluation = evaluateManualWorkerSelection({
+    lane,
+    worker: manualWorker,
+    requiredCapabilities: lane === "cloud_web" ? CLOUD_WEB_REQUIRED_CAPABILITIES : [],
+    requiredExecutor: lane === "mac_device" ? selectedExecutor : null,
+    nowMs,
+    executorCoveredByPlan: lane === "mac_device" ? executorCoveredByPlan : undefined,
+  });
 
   const unavailableReason: "capability" | "non_loopback" | RemoteWorkUnavailableKind | null =
     !remoteCapAvailable
       ? "capability"
-      : authQuery.data && !isLocalOwnerLoopback
-        ? "non_loopback"
-        : statusUnavailable
-          ? statusUnavailable
-          : statusQuery.data && !statusQuery.data.enabled
-            ? "disabled"
-            : null;
+      : !remoteWorkApi
+        ? "not_mounted"
+        : authQuery.isError
+          ? "network_error"
+          : authQuery.data && !isLocalOwnerLoopback
+            ? "non_loopback"
+            : statusUnavailable
+              ? statusUnavailable
+              : statusQuery.data && !statusQuery.data.enabled
+                ? "disabled"
+                : null;
 
   const handleLaneChange = (nextLane: RemoteWorkLane) => {
     setLane(nextLane);
@@ -324,7 +382,10 @@ export function ExecutionComputerPanel({
   };
 
   const handleRefresh = () => {
-    void statusQuery.refetch();
+    void authQuery.refetch();
+    if (canQueryRemoteWork) {
+      void statusQuery.refetch();
+    }
     if (canQueryDetails) {
       void plansQuery.refetch();
       void leasesQuery.refetch();
@@ -383,7 +444,7 @@ export function ExecutionComputerPanel({
                   variant="ghost"
                   size="sm"
                   data-testid="execution-computer-refresh"
-                  disabled={!canQueryRemoteWork || statusQuery.isFetching}
+                  disabled={!open || offline || statusQuery.isFetching}
                   onClick={handleRefresh}
                 >
                   <RefreshCw className="size-3.5" aria-hidden="true" />
@@ -455,6 +516,7 @@ export function ExecutionComputerPanel({
                   <WorkerCard
                     key={worker.nodeId}
                     worker={worker}
+                    nowMs={nowMs}
                     selected={lane === "cloud_web" && manualNodeId === worker.nodeId}
                     selectable={lane === "cloud_web" && selectionMode === "manual"}
                     onSelect={() => setManualNodeId(worker.nodeId)}
@@ -504,6 +566,7 @@ export function ExecutionComputerPanel({
                   <WorkerCard
                     key={worker.nodeId}
                     worker={worker}
+                    nowMs={nowMs}
                     selected={lane === "mac_device" && manualNodeId === worker.nodeId}
                     selectable={lane === "mac_device" && selectionMode === "manual"}
                     onSelect={() => setManualNodeId(worker.nodeId)}
@@ -583,16 +646,7 @@ export function ExecutionComputerPanel({
                 data-testid="execution-computer-manual-status"
                 className="text-[length:var(--t-2xs)] text-[var(--fg2)]"
               >
-                {!manualWorker
-                  ? t("executionComputer.manualNone")
-                  : !manualWorker.online
-                    ? t("executionComputer.manualOffline")
-                    : lane === "cloud_web"
-                      ? t("executionComputer.recommend.noExecutorContract")
-                      : !isExecutorAllowedForRole(manualWorker.role, selectedExecutor) ||
-                          !manualWorker.allowedExecutors.includes(selectedExecutor)
-                        ? t("executionComputer.manualDisallowed")
-                        : t("executionComputer.manualReady")}
+                {t(MANUAL_REASON_KEYS[manualEvaluation.reason])}
               </p>
             )}
             {lane === "mac_device" && (
@@ -632,7 +686,24 @@ export function ExecutionComputerPanel({
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-[var(--s2u)] p-[var(--s3u)] pt-0">
-            {projectPlans.length === 0 ? (
+            {plansQuery.isError ? (
+              <Well tone="failed" data-testid="execution-computer-plans-error">
+                <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
+                  <span className="text-[length:var(--t-2xs)] text-[var(--fg)]">
+                    {`${t("executionComputer.plansLoadError")} (${errorText(plansQuery.error)})`}
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="secondary"
+                    data-testid="execution-computer-plans-retry"
+                    onClick={() => void plansQuery.refetch()}
+                  >
+                    {t("executionComputer.retry")}
+                  </Button>
+                </div>
+              </Well>
+            ) : projectPlans.length === 0 ? (
               <p className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
                 {t("executionComputer.noPlans")}
               </p>
@@ -680,23 +751,48 @@ export function ExecutionComputerPanel({
           data-testid="execution-computer-leases"
           className="border border-[var(--line)] bg-[var(--s1)]"
         >
-          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-[var(--s2u)] p-[var(--s3u)] pb-[var(--s2u)]">
-            <CardTitle className="text-[length:var(--t-ui)] font-semibold">
-              {t("executionComputer.leasesTitle")}
-            </CardTitle>
-            <Button
-              type="button"
-              size="xs"
-              variant="secondary"
-              data-testid="execution-computer-sweep-btn"
-              disabled={!canOperateOwner || sweepMutation.isPending}
-              onClick={() => sweepMutation.mutate()}
+          <CardHeader className="flex flex-col gap-[var(--s1u)] p-[var(--s3u)] pb-[var(--s2u)]">
+            <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
+              <CardTitle className="text-[length:var(--t-ui)] font-semibold">
+                {t("executionComputer.leasesTitle")}
+              </CardTitle>
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                data-testid="execution-computer-sweep-btn"
+                disabled={!canOperateOwner || sweepMutation.isPending}
+                onClick={() => sweepMutation.mutate()}
+              >
+                {t("executionComputer.sweepExpired")}
+              </Button>
+            </div>
+            <p
+              data-testid="execution-computer-sweep-scope"
+              className="text-[length:var(--t-2xs)] text-[var(--fg3)]"
             >
-              {t("executionComputer.sweepExpired")}
-            </Button>
+              {t("executionComputer.sweepHostScopeNote")}
+            </p>
           </CardHeader>
           <CardContent className="flex flex-col gap-[var(--s2u)] p-[var(--s3u)] pt-0">
-            {leases.length === 0 ? (
+            {leasesQuery.isError ? (
+              <Well tone="failed" data-testid="execution-computer-leases-error">
+                <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
+                  <span className="text-[length:var(--t-2xs)] text-[var(--fg)]">
+                    {`${t("executionComputer.leasesLoadError")} (${errorText(leasesQuery.error)})`}
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="secondary"
+                    data-testid="execution-computer-leases-retry"
+                    onClick={() => void leasesQuery.refetch()}
+                  >
+                    {t("executionComputer.retry")}
+                  </Button>
+                </div>
+              </Well>
+            ) : leases.length === 0 ? (
               <p className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
                 {t("executionComputer.noLeases")}
               </p>

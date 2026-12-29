@@ -1,26 +1,34 @@
-import type { Capabilities, Snapshot } from "@codeden/contracts";
+import type {
+  Capabilities,
+  RemoteWorkLeasesResponse,
+  RemoteWorkPlansResponse,
+  RemoteWorkStatusResponse,
+  Snapshot,
+} from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ExecutionComputerPanel } from "@/components/shell/execution-computer-panel";
 import { HostLocationRow } from "@/components/shell/host-location-row";
 import type { CodeDenClient } from "@/lib/api";
+import { ApiRequestError, createFetcher } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
+import { httpRemoteWorkApi, type RemoteWorkApi } from "@/lib/api/remote-work-api";
 import { useComposerStore } from "@/stores/composer";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
-
-function makeClient(opts: { mode?: string; capabilities?: Capabilities }): CodeDenClient {
+function makeClient(opts: {
+  mode?: string;
+  capabilities?: Capabilities;
+  authError?: Error;
+  remoteWork?: RemoteWorkApi;
+}): CodeDenClient {
   const base = createMockClient();
   return {
     ...base,
+    remoteWork: opts.remoteWork ?? base.remoteWork,
     getSnapshot: async (): Promise<Snapshot> => ({
       ...(await base.getSnapshot()),
       capabilities: opts.capabilities ?? {
@@ -30,10 +38,13 @@ function makeClient(opts: { mode?: string; capabilities?: Capabilities }): CodeD
     }),
     diagnostics: {
       ...base.diagnostics,
-      getRealtimeAuthContext: async () => ({
-        mode: opts.mode ?? "loopback",
-        remote: (opts.mode ?? "loopback") !== "loopback",
-      }),
+      getRealtimeAuthContext: async () => {
+        if (opts.authError) throw opts.authError;
+        return {
+          mode: opts.mode ?? "loopback",
+          remote: (opts.mode ?? "loopback") !== "loopback",
+        };
+      },
     },
   };
 }
@@ -45,7 +56,7 @@ const enabledCaps: Capabilities = {
   },
 };
 
-const statusPayload = {
+const statusPayload: RemoteWorkStatusResponse = {
   enabled: true,
   hostId: "host-canonical-1",
   hostKeyEpoch: 3,
@@ -75,6 +86,18 @@ const statusPayload = {
       expiresAtMs: 99_999_999_999_999,
     },
     {
+      nodeId: "mac-qa-expired",
+      role: "mac_qa_node",
+      hostKeyEpoch: 3,
+      deviceKeyEpoch: 1,
+      permissionEpoch: 1,
+      capabilities: ["macos", "xcode", "ios_simulator"],
+      allowedExecutors: ["ios.simulator.qa"],
+      online: true,
+      lastHeartbeatMs: 1_000,
+      expiresAtMs: 1_500,
+    },
+    {
       nodeId: "mac-qa-offline",
       role: "mac_qa_node",
       hostKeyEpoch: 3,
@@ -91,7 +114,7 @@ const statusPayload = {
   isAfRunDone: false,
 };
 
-const plansPayload = {
+const plansPayload: RemoteWorkPlansResponse = {
   isAfRunDone: false,
   plans: [
     {
@@ -115,7 +138,7 @@ const plansPayload = {
   ],
 };
 
-const leasesPayload = {
+const leasesPayload: RemoteWorkLeasesResponse = {
   hostId: "host-canonical-1",
   isAfRunDone: false,
   leases: [
@@ -239,10 +262,7 @@ afterEach(() => {
 });
 
 describe("ExecutionComputerPanel", () => {
-  it("stays disabled by default when remote.encrypted capability is missing", async () => {
-    const fetchSpy = vi.fn(async () => jsonResponse({}, 404));
-    vi.stubGlobal("fetch", fetchSpy);
-
+  it("hides the entry point when remote.encrypted capability is unavailable", async () => {
     renderWithClient(
       <HostLocationRow projectId="proj-1" sessionId="sess-1" />,
       makeClient({ mode: "loopback", capabilities: { schema: 1, items: {} } }),
@@ -250,79 +270,103 @@ describe("ExecutionComputerPanel", () => {
     );
 
     fireEvent.click(await screen.findByTestId("host-location-row"));
-    fireEvent.click(await screen.findByTestId("host-switcher-remote-work-open"));
-
-    const panel = await screen.findByTestId("execution-computer-panel");
-    expect(within(panel).getByText("기본 비활성")).toBeTruthy();
-    expect(
-      within(panel).getByTestId("execution-computer-unavailable-reason").textContent,
-    ).toContain("remote.encrypted");
-    expect(
-      (within(panel).getByTestId("execution-computer-dispatch-btn") as HTMLButtonElement).disabled,
-    ).toBe(true);
-    expect(
-      (within(panel).getByTestId("execution-computer-sweep-btn") as HTMLButtonElement).disabled,
-    ).toBe(true);
-    expect(fetchSpy).not.toHaveBeenCalled();
+    const popover = await screen.findByTestId("host-switcher-popover");
+    expect(within(popover).queryByTestId("host-switcher-remote-work-open")).toBeNull();
+    expect(within(popover).getByTestId("host-switcher-manage")).toBeTruthy();
   });
 
-  it("shows unavailable state when server returns 503 encrypted_remote_disabled", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        jsonResponse({ error: { code: "encrypted_remote_disabled", message: "Disabled" } }, 503),
-      ),
-    );
+  it("shows entry point when remote.encrypted is available and opens the panel", async () => {
+    const getStatus = vi.fn(async () => {
+      throw new ApiRequestError(503, "encrypted_remote_disabled", "Disabled");
+    });
+    const remoteWork: RemoteWorkApi = {
+      getStatus,
+      listPlans: vi.fn(async () => plansPayload),
+      listLeases: vi.fn(async () => leasesPayload),
+      stopLease: vi.fn(),
+      sweepExpiredLeases: vi.fn(),
+    };
 
     renderWithClient(
-      <ExecutionComputerPanel
-        open
-        onClose={() => undefined}
-        projectId="proj-1"
-        sessionId="sess-1"
-      />,
-      makeClient({ mode: "loopback", capabilities: enabledCaps }),
+      <HostLocationRow projectId="proj-1" sessionId="sess-1" />,
+      makeClient({ mode: "loopback", capabilities: enabledCaps, remoteWork }),
       { withRouter: true },
     );
+
+    fireEvent.click(await screen.findByTestId("host-location-row"));
+    fireEvent.click(await screen.findByTestId("host-switcher-remote-work-open"));
 
     await waitFor(() => {
       expect(screen.getByTestId("execution-computer-unavailable-reason").textContent).toContain(
         "encrypted_remote_disabled",
       );
     });
+    expect(getStatus).toHaveBeenCalledTimes(1);
     expect((screen.getByTestId("execution-computer-sweep-btn") as HTMLButtonElement).disabled).toBe(
       true,
     );
   });
 
-  it("separates cloud web and Mac device lanes, blocks run.done overclaim, and wires stop/sweep", async () => {
-    const calledUrls: string[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        calledUrls.push(`${init?.method ?? "GET"} ${url}`);
-        if (url.endsWith("/api/remote-work/status")) return jsonResponse(statusPayload);
-        if (url.endsWith("/api/remote-work/plans")) return jsonResponse(plansPayload);
-        if (url.includes("/api/remote-work/leases/lease-running-1/stop")) {
-          return jsonResponse({
-            isAfRunDone: false,
-            lease: { ...leasesPayload.leases[2], stopRequested: true },
-          });
-        }
-        if (url.endsWith("/api/remote-work/leases/sweep")) {
-          return jsonResponse({
-            hostId: "host-canonical-1",
-            requeued: 1,
-            cancelled: 0,
-            markedUnknown: 0,
-            isAfRunDone: false,
-          });
-        }
-        if (url.includes("/api/remote-work/leases")) return jsonResponse(leasesPayload);
-        return jsonResponse({}, 404);
+  it("shows network_error when auth context fails and request_error on 500 status failure", async () => {
+    renderWithClient(
+      <ExecutionComputerPanel
+        open
+        onClose={() => undefined}
+        projectId="proj-1"
+        sessionId="sess-1"
+      />,
+      makeClient({
+        mode: "loopback",
+        capabilities: enabledCaps,
+        authError: new Error("auth down"),
       }),
+      { withRouter: true },
     );
+    await waitFor(() => {
+      expect(screen.getByTestId("execution-computer-unavailable-reason").textContent).toContain(
+        "불러오지 못했어요",
+      );
+    });
+
+    const failingApi: RemoteWorkApi = {
+      getStatus: vi.fn(async () => {
+        throw new ApiRequestError(500, "http_error", "boom");
+      }),
+      listPlans: vi.fn(async () => plansPayload),
+      listLeases: vi.fn(async () => leasesPayload),
+      stopLease: vi.fn(),
+      sweepExpiredLeases: vi.fn(),
+    };
+    renderWithClient(
+      <ExecutionComputerPanel
+        open
+        onClose={() => undefined}
+        projectId="proj-1"
+        sessionId="sess-1"
+      />,
+      makeClient({ mode: "loopback", capabilities: enabledCaps, remoteWork: failingApi }),
+      { withRouter: true },
+    );
+    await waitFor(() => {
+      const reasons = screen.getAllByTestId("execution-computer-unavailable-reason");
+      expect(reasons.some((node) => node.textContent?.includes("올바르지 않아요"))).toBe(true);
+    });
+  });
+
+  it("shows explicit error and retry for plans/leases failures instead of empty state", async () => {
+    const listPlans = vi.fn(async () => {
+      throw new ApiRequestError(500, "http_error", "plans boom");
+    });
+    const listLeases = vi.fn(async () => {
+      throw new ApiRequestError(500, "http_error", "leases boom");
+    });
+    const remoteWork: RemoteWorkApi = {
+      getStatus: vi.fn(async () => statusPayload),
+      listPlans,
+      listLeases,
+      stopLease: vi.fn(),
+      sweepExpiredLeases: vi.fn(),
+    };
 
     renderWithClient(
       <ExecutionComputerPanel
@@ -331,7 +375,55 @@ describe("ExecutionComputerPanel", () => {
         projectId="proj-1"
         sessionId="sess-1"
       />,
-      makeClient({ mode: "loopback", capabilities: enabledCaps }),
+      makeClient({ mode: "loopback", capabilities: enabledCaps, remoteWork }),
+      { withRouter: true },
+    );
+
+    const plansErr = await screen.findByTestId("execution-computer-plans-error");
+    const leasesErr = await screen.findByTestId("execution-computer-leases-error");
+    expect(plansErr.textContent).toContain("plans boom");
+    expect(leasesErr.textContent).toContain("leases boom");
+    expect(screen.queryByText("이 프로젝트에 승인된 계획이 없어요.")).toBeNull();
+    expect(screen.queryByText("이 범위에 기록된 임대가 없어요.")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("execution-computer-plans-retry"));
+    fireEvent.click(screen.getByTestId("execution-computer-leases-retry"));
+    await waitFor(() => {
+      expect(listPlans).toHaveBeenCalledTimes(2);
+      expect(listLeases).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it("separates lanes, enforces expiry and plan coverage, blocks run.done overclaim, and wires stop/sweep", async () => {
+    const runningLease = leasesPayload.leases[2];
+    if (!runningLease) throw new Error("missing running lease fixture");
+    const stopLease = vi.fn(async () => ({
+      isAfRunDone: false as const,
+      lease: { ...runningLease, stopRequested: true },
+    }));
+    const sweepExpiredLeases = vi.fn(async () => ({
+      hostId: "host-canonical-1",
+      requeued: 1,
+      cancelled: 0,
+      markedUnknown: 0,
+      isAfRunDone: false as const,
+    }));
+    const remoteWork: RemoteWorkApi = {
+      getStatus: vi.fn(async () => statusPayload),
+      listPlans: vi.fn(async () => plansPayload),
+      listLeases: vi.fn(async () => leasesPayload),
+      stopLease,
+      sweepExpiredLeases,
+    };
+
+    renderWithClient(
+      <ExecutionComputerPanel
+        open
+        onClose={() => undefined}
+        projectId="proj-1"
+        sessionId="sess-1"
+      />,
+      makeClient({ mode: "loopback", capabilities: enabledCaps, remoteWork }),
       { withRouter: true },
     );
 
@@ -341,7 +433,11 @@ describe("ExecutionComputerPanel", () => {
     expect(within(cloudLane).queryByTestId("execution-computer-worker-mac-qa-online")).toBeNull();
     expect(within(macLane).getByTestId("execution-computer-worker-mac-qa-online")).toBeTruthy();
     expect(within(macLane).queryByTestId("execution-computer-worker-cloud-web-1")).toBeNull();
+    expect(
+      within(macLane).getByTestId("execution-computer-worker-mac-qa-expired").textContent,
+    ).toContain("만료됨");
 
+    expect(await screen.findByTestId("execution-computer-plan-plan-ios-1")).toBeTruthy();
     expect(screen.getByTestId("execution-computer-recommendation").textContent).toContain(
       "mac-qa-online",
     );
@@ -353,13 +449,18 @@ describe("ExecutionComputerPanel", () => {
 
     fireEvent.click(screen.getByTestId("execution-computer-select-lane-mac-device"));
     fireEvent.click(screen.getByTestId("execution-computer-mode-manual"));
+    fireEvent.click(screen.getByTestId("execution-computer-worker-mac-qa-expired"));
+    expect(screen.getByTestId("execution-computer-manual-status").textContent).toContain("만료");
+
     fireEvent.click(screen.getByTestId("execution-computer-worker-mac-qa-offline"));
     expect(screen.getByTestId("execution-computer-manual-status").textContent).toContain(
       "오프라인",
     );
 
     expect(screen.getByTestId("execution-computer-plan-plan-ios-1")).toBeTruthy();
-
+    expect(screen.getByTestId("execution-computer-sweep-scope").textContent).toContain(
+      "호스트 전체",
+    );
     expect(
       screen.getByTestId("execution-computer-lease-note-lease-reported-pass").textContent,
     ).toContain("run.done 아님");
@@ -372,14 +473,12 @@ describe("ExecutionComputerPanel", () => {
 
     fireEvent.click(screen.getByTestId("execution-computer-stop-lease-running-1"));
     await waitFor(() => {
-      expect(
-        calledUrls.some((u) => u.includes("POST") && u.includes("/lease-running-1/stop")),
-      ).toBe(true);
+      expect(stopLease).toHaveBeenCalledWith("lease-running-1");
     });
 
     fireEvent.click(screen.getByTestId("execution-computer-sweep-btn"));
     await waitFor(() => {
-      expect(calledUrls.some((u) => u.includes("POST") && u.includes("/leases/sweep"))).toBe(true);
+      expect(sweepExpiredLeases).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -412,5 +511,43 @@ describe("ExecutionComputerPanel", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "대화로 돌아가기" }));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(useComposerStore.getState().drafts[draftSessionId]?.text).toBe("keep my draft");
+  });
+
+  it("routes remote-work API calls through createFetcher with connection id and auth-epoch guard", async () => {
+    const onAuthLoss = vi.fn();
+    let seenConnectionId: string | null = null;
+    let resolveDelayed401!: (res: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        seenConnectionId = headers.get("x-af-connection-id");
+        return new Promise<Response>((resolve) => {
+          resolveDelayed401 = resolve;
+        });
+      }),
+    );
+
+    act(() => {
+      useConnectionStore.setState({ auth: "ok" });
+    });
+    const http = createFetcher("http://127.0.0.1:4318", {
+      getConnectionId: () => "conn-test-1",
+      onAuthLoss,
+    });
+    const api = httpRemoteWorkApi(http);
+    const pending = api.getStatus();
+    useComposerDraftAuthEpoch.setState((epoch) => epoch + 1);
+    resolveDelayed401(
+      new Response(JSON.stringify({ error: { code: "unauthorized", message: "stale" } }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    await expect(pending).rejects.toMatchObject({ status: 401 });
+    expect(seenConnectionId).toBe("conn-test-1");
+    expect(useConnectionStore.getState().auth).toBe("ok");
+    expect(onAuthLoss).not.toHaveBeenCalled();
   });
 });

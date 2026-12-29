@@ -421,6 +421,8 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "executionComputer.unavailable.forbidden":
     "서버가 요청을 거절했어요. 정본 호스트 소유자 권한이 필요해요.",
   "executionComputer.unavailable.network": "서버에서 원격 작업 상태를 불러오지 못했어요.",
+  "executionComputer.unavailable.requestError":
+    "원격 작업 상태 요청이 실패했거나 응답 형식이 올바르지 않아요.",
   "executionComputer.laneCloudWeb": "승인된 전용 클라우드 웹 검사",
   "executionComputer.laneCloudWebNote":
     "Mac 기기 검사와 분리돼요. 현재 cloud_sandbox 고정 실행기 계약은 없어요.",
@@ -438,20 +440,29 @@ export const koShell: Record<keyof typeof enShell, string> = {
     "이 구분에 등록된 기기가 없어요. 자동 대체는 금지돼요.",
   "executionComputer.recommend.noOnlineWorker":
     "온라인 기기가 없어요. 다른 기기로 자동 대체하지 않아요.",
+  "executionComputer.recommend.workerExpired":
+    "온라인 기기 등록이 만료됐어요. 자동 대체하지 않아요.",
   "executionComputer.recommend.capabilityMismatch":
     "필요한 능력을 갖춘 온라인 기기가 없어요. 자동 대체는 금지돼요.",
   "executionComputer.recommend.executorNotAllowed":
     "선택한 실행기를 허용하는 온라인 기기가 없어요. 자동 대체는 금지돼요.",
+  "executionComputer.recommend.planNotApproved":
+    "선택한 실행기를 포함하는 활성 승인 계획이 없어요. 자동 대체는 금지돼요.",
   "executionComputer.manualNone": "기기를 직접 선택하세요",
   "executionComputer.manualOffline": "오프라인 기기는 실행할 수 없어요. 자동 대체하지 않아요.",
+  "executionComputer.manualExpired": "선택한 기기 등록이 만료됐어요. 자동 대체하지 않아요.",
+  "executionComputer.manualMissingCapabilities": "선택한 기기에 이 실행기에 필요한 능력이 없어요.",
   "executionComputer.manualDisallowed": "이 기기의 역할 또는 허용 목록에 선택한 실행기가 없어요.",
-  "executionComputer.manualReady": "선택한 기기가 온라인이며 선택한 실행기를 허용해요.",
+  "executionComputer.manualPlanNotApproved": "선택한 실행기를 포함하는 활성 승인 계획이 없어요.",
+  "executionComputer.manualReady":
+    "선택한 기기가 온라인·미만료이며 필요한 능력과 활성 승인 계획을 충족해요.",
   "executionComputer.dispatchDisabled": "검사 배정 (비활성)",
   "executionComputer.dispatchContractNote":
     "OwnerApprovedPlan 서명은 외부 승인 기기 키가 필요하며, 웹 UI에는 임대 발급 API가 연결되지 않았어요.",
   "executionComputer.noDevices": "이 구분에 등록된 기기가 없어요.",
   "executionComputer.online": "온라인",
   "executionComputer.offline": "오프라인",
+  "executionComputer.workerExpiredBadge": "만료됨",
   "executionComputer.role.mac_worker": "Mac 빌드 작업자",
   "executionComputer.role.mac_qa_node": "Mac QA 노드",
   "executionComputer.role.mac_surface": "Mac 화면 공급자",
@@ -461,6 +472,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "executionComputer.workerNoExecutors": "허용 실행기 없음",
   "executionComputer.approvalScopeTitle": "승인 범위",
   "executionComputer.noPlans": "이 프로젝트에 승인된 계획이 없어요.",
+  "executionComputer.plansLoadError": "승인된 계획 목록을 불러오지 못했어요.",
   "executionComputer.planStatus.active": "활성",
   "executionComputer.planStatus.revoked": "철회됨",
   "executionComputer.planStatus.expired": "만료됨",
@@ -469,7 +481,11 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "executionComputer.planOwner": "승인 기기 {deviceId} (세대 {epoch})",
   "executionComputer.leasesTitle": "기기별 상태 및 결과 · 확인 필요",
   "executionComputer.noLeases": "이 범위에 기록된 임대가 없어요.",
+  "executionComputer.leasesLoadError": "임대 상태와 결과를 불러오지 못했어요.",
+  "executionComputer.retry": "다시 시도",
   "executionComputer.sweepExpired": "만료 임대 정리",
+  "executionComputer.sweepHostScopeNote":
+    "정리는 이 프로젝트만이 아니라 정본 호스트 전체의 만료 임대에 적용돼요.",
   "executionComputer.stopLease": "중지 요청",
   "executionComputer.stopRequested": "중지 요청됨",
   "executionComputer.leaseState.queued": "대기",

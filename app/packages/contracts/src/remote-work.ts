@@ -177,6 +177,8 @@ export const CLOUD_WEB_CAPABILITY_TAGS: readonly WorkerCapabilityTag[] = [
   "web_e2e",
 ];
 
+export const CLOUD_WEB_REQUIRED_CAPABILITIES: readonly WorkerCapabilityTag[] = ["linux", "web_e2e"];
+
 export const MAC_DEVICE_CAPABILITY_TAGS: readonly WorkerCapabilityTag[] = [
   "macos",
   "xcode",
@@ -184,6 +186,17 @@ export const MAC_DEVICE_CAPABILITY_TAGS: readonly WorkerCapabilityTag[] = [
   "android_emulator",
   "gpui",
 ];
+
+export const REQUIRED_CAPABILITIES_BY_EXECUTOR: Readonly<
+  Record<FixedMacExecutor, readonly WorkerCapabilityTag[]>
+> = {
+  "macos.gpui.build": ["macos", "gpui"],
+  "macos.gpui.test": ["macos", "gpui"],
+  "ios.simulator.build": ["macos", "xcode", "ios_simulator"],
+  "ios.simulator.qa": ["macos", "xcode", "ios_simulator"],
+  "android.emulator.build": ["macos", "android_emulator"],
+  "android.emulator.qa": ["macos", "android_emulator"],
+};
 
 const QA_EXECUTORS = new Set<FixedMacExecutor>(["ios.simulator.qa", "android.emulator.qa"]);
 const BUILD_OR_TEST_EXECUTORS = new Set<FixedMacExecutor>([
@@ -207,6 +220,13 @@ export function isWorkerInLane(worker: Pick<RemoteWorkerSummary, "role">, lane: 
     : isMacDeviceWorkerRole(worker.role);
 }
 
+export function isWorkerFresh(
+  worker: Pick<RemoteWorkerSummary, "online" | "expiresAtMs">,
+  nowMs: number,
+): boolean {
+  return worker.online && worker.expiresAtMs > nowMs;
+}
+
 export function isExecutorAllowedForRole(
   role: WorkerNodeRole,
   executor: FixedMacExecutor,
@@ -214,6 +234,19 @@ export function isExecutorAllowedForRole(
   if (role === "mac_qa_node") return QA_EXECUTORS.has(executor);
   if (role === "mac_worker") return BUILD_OR_TEST_EXECUTORS.has(executor);
   return false;
+}
+
+export function getRequiredCapabilitiesForExecutor(
+  executor: FixedMacExecutor | null | undefined,
+  extra: readonly WorkerCapabilityTag[] = [],
+): readonly WorkerCapabilityTag[] {
+  const merged = new Set<WorkerCapabilityTag>(extra);
+  if (executor) {
+    for (const cap of REQUIRED_CAPABILITIES_BY_EXECUTOR[executor]) {
+      merged.add(cap);
+    }
+  }
+  return Array.from(merged);
 }
 
 export function hasActiveApprovedExecutor(
@@ -230,22 +263,71 @@ export function hasActiveApprovedExecutor(
   );
 }
 
+export type WorkerEligibilityReason =
+  | "matched"
+  | "no_executor_contract"
+  | "no_workers_in_lane"
+  | "no_online_worker"
+  | "worker_expired"
+  | "capability_mismatch"
+  | "executor_not_allowed"
+  | "plan_not_approved";
+
 export interface WorkerRecommendationInput {
   readonly lane: RemoteWorkLane;
   readonly workers: readonly RemoteWorkerSummary[];
   readonly requiredCapabilities: readonly WorkerCapabilityTag[];
   readonly requiredExecutor?: FixedMacExecutor | null;
+  readonly nowMs: number;
+  readonly executorCoveredByPlan?: boolean;
 }
 
 export interface WorkerRecommendationResult {
   readonly recommended: RemoteWorkerSummary | null;
-  readonly reason:
-    | "matched"
-    | "no_executor_contract"
-    | "no_workers_in_lane"
-    | "no_online_worker"
-    | "capability_mismatch"
-    | "executor_not_allowed";
+  readonly reason: WorkerEligibilityReason;
+}
+
+export function evaluateManualWorkerSelection(input: {
+  readonly lane: RemoteWorkLane;
+  readonly worker: RemoteWorkerSummary | null;
+  readonly requiredCapabilities: readonly WorkerCapabilityTag[];
+  readonly requiredExecutor?: FixedMacExecutor | null;
+  readonly nowMs: number;
+  readonly executorCoveredByPlan?: boolean;
+}): { readonly eligible: boolean; readonly reason: WorkerEligibilityReason | "no_selection" } {
+  if (!input.worker) {
+    return { eligible: false, reason: "no_selection" };
+  }
+  if (input.lane === "cloud_web") {
+    return { eligible: false, reason: "no_executor_contract" };
+  }
+  if (!isWorkerInLane(input.worker, input.lane)) {
+    return { eligible: false, reason: "no_workers_in_lane" };
+  }
+  if (!input.worker.online) {
+    return { eligible: false, reason: "no_online_worker" };
+  }
+  if (input.worker.expiresAtMs <= input.nowMs) {
+    return { eligible: false, reason: "worker_expired" };
+  }
+  const requiredCaps = getRequiredCapabilitiesForExecutor(
+    input.requiredExecutor,
+    input.requiredCapabilities,
+  );
+  if (!requiredCaps.every((cap) => input.worker?.capabilities.includes(cap))) {
+    return { eligible: false, reason: "capability_mismatch" };
+  }
+  if (
+    input.requiredExecutor &&
+    (!isExecutorAllowedForRole(input.worker.role, input.requiredExecutor) ||
+      !input.worker.allowedExecutors.includes(input.requiredExecutor))
+  ) {
+    return { eligible: false, reason: "executor_not_allowed" };
+  }
+  if (input.requiredExecutor && input.executorCoveredByPlan === false) {
+    return { eligible: false, reason: "plan_not_approved" };
+  }
+  return { eligible: true, reason: "matched" };
 }
 
 export function recommendRemoteWorker(
@@ -262,8 +344,16 @@ export function recommendRemoteWorker(
   if (onlineWorkers.length === 0) {
     return { recommended: null, reason: "no_online_worker" };
   }
-  const capMatched = onlineWorkers.filter((worker) =>
-    input.requiredCapabilities.every((cap) => worker.capabilities.includes(cap)),
+  const freshWorkers = onlineWorkers.filter((worker) => worker.expiresAtMs > input.nowMs);
+  if (freshWorkers.length === 0) {
+    return { recommended: null, reason: "worker_expired" };
+  }
+  const requiredCaps = getRequiredCapabilitiesForExecutor(
+    input.requiredExecutor,
+    input.requiredCapabilities,
+  );
+  const capMatched = freshWorkers.filter((worker) =>
+    requiredCaps.every((cap) => worker.capabilities.includes(cap)),
   );
   if (capMatched.length === 0) {
     return { recommended: null, reason: "capability_mismatch" };
@@ -278,6 +368,9 @@ export function recommendRemoteWorker(
     : capMatched;
   if (eligible.length === 0) {
     return { recommended: null, reason: "executor_not_allowed" };
+  }
+  if (executor && input.executorCoveredByPlan === false) {
+    return { recommended: null, reason: "plan_not_approved" };
   }
   const sorted = [...eligible].sort((a, b) => a.nodeId.localeCompare(b.nodeId));
   return { recommended: sorted[0] ?? null, reason: "matched" };

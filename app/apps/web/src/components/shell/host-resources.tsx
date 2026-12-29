@@ -1,3 +1,4 @@
+import { useNavigate } from "@tanstack/react-router";
 import { AlertTriangle, ChevronDown, Copy, Folder, Globe, Monitor, Sparkles } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -10,6 +11,7 @@ import type {
   HostServerSource,
 } from "@/generated/contracts";
 import { useClient } from "@/lib/api";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import {
   formatHostPressureAlert,
   formatHostServerAddress,
@@ -355,7 +357,9 @@ export function HostResourcesBar({
   hasWorkbench: boolean;
 }) {
   const { t } = useI18n();
+  const navigate = useNavigate();
   const viewport = useViewport();
+  const remoteEncryptedAvailable = isCapabilityAvailable(useCapabilities(), "remote.encrypted");
   const viewportWidth = useWindowWidth();
   const offline = useClientDisconnected();
   const hostResources = useShownHostResources();
@@ -429,7 +433,11 @@ export function HostResourcesBar({
             sessionId={sessionId ?? undefined}
             onSelect={() => {
               setSheetOpen(false);
-              setExecutionComputerOpen(true);
+              if (remoteEncryptedAvailable) {
+                setExecutionComputerOpen(true);
+                return;
+              }
+              void navigate({ to: "/channels" });
             }}
           />
           {pressureKind && <HostResourceNote resources={hostResources} variant="sheet" />}
@@ -442,12 +450,14 @@ export function HostResourcesBar({
           />
         </div>
       </NaraSheet>
-      <ExecutionComputerPanel
-        open={executionComputerOpen}
-        onClose={() => setExecutionComputerOpen(false)}
-        projectId={currentProjectId}
-        sessionId={sessionId ?? undefined}
-      />
+      {(remoteEncryptedAvailable || executionComputerOpen) && (
+        <ExecutionComputerPanel
+          open={executionComputerOpen}
+          onClose={() => setExecutionComputerOpen(false)}
+          projectId={currentProjectId}
+          sessionId={sessionId ?? undefined}
+        />
+      )}
     </>
   );
 }

@@ -417,6 +417,8 @@ export const enShell = {
   "executionComputer.unavailable.forbidden":
     "The server rejected this request. Host owner authority is required.",
   "executionComputer.unavailable.network": "Could not load remote work status from the server.",
+  "executionComputer.unavailable.requestError":
+    "Remote work status request failed or returned an invalid payload.",
   "executionComputer.laneCloudWeb": "Approved dedicated cloud web check",
   "executionComputer.laneCloudWebNote":
     "Separated from Mac device checks. cloud_sandbox currently has no fixed executor contract.",
@@ -434,21 +436,33 @@ export const enShell = {
     "No registered devices in this lane. No fallback is allowed.",
   "executionComputer.recommend.noOnlineWorker":
     "No online device in this lane. No automatic substitution.",
+  "executionComputer.recommend.workerExpired":
+    "Online device registration has expired. No automatic substitution.",
   "executionComputer.recommend.capabilityMismatch":
     "No online device matches the required capabilities. No automatic substitution.",
   "executionComputer.recommend.executorNotAllowed":
     "No online device is allowed to run this executor. No automatic substitution.",
+  "executionComputer.recommend.planNotApproved":
+    "No active approved plan covers this executor. No automatic substitution.",
   "executionComputer.manualNone": "Select a device manually",
   "executionComputer.manualOffline": "Offline device cannot run. No automatic substitution.",
+  "executionComputer.manualExpired":
+    "Selected device registration has expired. No automatic substitution.",
+  "executionComputer.manualMissingCapabilities":
+    "Selected device lacks the capabilities required for this executor.",
   "executionComputer.manualDisallowed":
     "This device role or allowlist does not permit the selected executor.",
-  "executionComputer.manualReady": "Selected device matches the executor and is online.",
+  "executionComputer.manualPlanNotApproved":
+    "No active approved plan covers the selected executor.",
+  "executionComputer.manualReady":
+    "Selected device is online, fresh, capable, and covered by an active plan.",
   "executionComputer.dispatchDisabled": "Dispatch check (disabled)",
   "executionComputer.dispatchContractNote":
     "Signing OwnerApprovedPlan requires an external owner device key and PM host WorkerTaskLease issuance API.",
   "executionComputer.noDevices": "No registered devices in this lane.",
   "executionComputer.online": "Online",
   "executionComputer.offline": "Offline",
+  "executionComputer.workerExpiredBadge": "Expired",
   "executionComputer.role.mac_worker": "Mac build worker",
   "executionComputer.role.mac_qa_node": "Mac QA node",
   "executionComputer.role.mac_surface": "Mac surface provider",
@@ -458,6 +472,7 @@ export const enShell = {
   "executionComputer.workerNoExecutors": "No allowed executors",
   "executionComputer.approvalScopeTitle": "Approval scope",
   "executionComputer.noPlans": "No approved plans for this project.",
+  "executionComputer.plansLoadError": "Could not load approved plans.",
   "executionComputer.planStatus.active": "Active",
   "executionComputer.planStatus.revoked": "Revoked",
   "executionComputer.planStatus.expired": "Expired",
@@ -466,7 +481,11 @@ export const enShell = {
   "executionComputer.planOwner": "Owner device {deviceId} (epoch {epoch})",
   "executionComputer.leasesTitle": "Per-device status & results",
   "executionComputer.noLeases": "No active or recorded leases for this scope.",
+  "executionComputer.leasesLoadError": "Could not load lease status and results.",
+  "executionComputer.retry": "Retry",
   "executionComputer.sweepExpired": "Sweep expired leases",
+  "executionComputer.sweepHostScopeNote":
+    "Sweeping applies to all expired leases on the canonical host, not only this project.",
   "executionComputer.stopLease": "Request stop",
   "executionComputer.stopRequested": "Stop requested",
   "executionComputer.leaseState.queued": "Queued",
