@@ -373,6 +373,14 @@ fun SettingsScreen(
                 }
             }
         }
+        if (current == SettingsPage.PRIVACY) {
+            privacySettingsSection(
+                connected = host != null,
+                scopeRawValue = host?.scope,
+                serverVersion = serverVersion,
+                onOpenUsage = onOpenUsage,
+            )
+        }
         if (current == SettingsPage.ACCESS) {
             item {
                 SettingsRow("권한 범위", subtitle = host?.scope?.let { PrimaryUiLabels.mobileScopeLabelKo(it) }, onClick = onOpenScope)

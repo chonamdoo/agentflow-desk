@@ -138,6 +138,21 @@ pub struct ActiveComputerSessionDto {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionProbeState {
+    Granted,
+    Denied,
+    #[default]
+    Unverifiable,
+}
+
+impl PermissionProbeState {
+    pub const fn from_probe(granted: bool) -> Self {
+        if granted { Self::Granted } else { Self::Denied }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerStatusResponse {
@@ -146,6 +161,12 @@ pub struct ComputerStatusResponse {
     pub helper_path: Option<String>,
     pub accessibility_granted: bool,
     pub screen_recording_granted: bool,
+    #[serde(default)]
+    pub permissions_verified: bool,
+    #[serde(default)]
+    pub accessibility_state: PermissionProbeState,
+    #[serde(default)]
+    pub screen_recording_state: PermissionProbeState,
     pub session_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<HelperSigning>,

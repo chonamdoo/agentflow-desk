@@ -121,6 +121,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.nav.utility": "유틸리티 모델",
   "settings.nav.memory": "기억",
   "settings.nav.notifications": "알림 · 음성",
+  "settings.nav.privacy": "개인정보와 기기 권한",
+  "settings.desc.privacy": "권한 상태, 진단 자료 미리보기, 대화 검색 범위와 사용 통계",
   "settings.nav.network": "네트워크 접근",
   "settings.nav.updates": "기기 · 업데이트",
   "settings.nav.shortcuts": "단축키",
