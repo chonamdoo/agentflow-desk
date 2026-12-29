@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.SessionCheckpoint
 import com.agentflow.mobile.core.model.SessionDerivedContext
+import com.agentflow.mobile.core.model.SessionGithubLinks
 import com.agentflow.mobile.core.model.SessionPromoteOutcome
 import com.agentflow.mobile.core.model.SessionPromoteRequest
 import com.agentflow.mobile.core.model.SessionRestoreOutcome
@@ -237,4 +238,6 @@ interface Workspace {
         Result.failure(UnsupportedOperationException("메모 승격을 지원하지 않습니다."))
     suspend fun refreshProviderModels(host: HostProfile, providerId: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("모델 목록 새로 받기를 지원하지 않습니다."))
+    suspend fun sessionGithub(host: HostProfile, sessionId: String): Result<SessionGithubLinks> =
+        Result.success(SessionGithubLinks())
 }

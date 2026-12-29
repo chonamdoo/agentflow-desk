@@ -5,6 +5,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.SessionCheckpoint
 import com.agentflow.mobile.core.model.SessionDerivedContext
+import com.agentflow.mobile.core.model.SessionGithubLinks
 import com.agentflow.mobile.core.model.SessionPromoteGate
 import com.agentflow.mobile.core.model.SessionPromoteOutcome
 import com.agentflow.mobile.core.model.SessionPromoteRequest
@@ -18,6 +19,7 @@ import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.ChannelPairingsMapper
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.data.mapper.SessionDerivedActionMapper
+import com.agentflow.mobile.data.mapper.SessionOverviewMapper
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.InstalledTool
@@ -122,6 +124,19 @@ class WorkspaceRepository @Inject constructor(
             held = messages.count { it.state == "held" },
         )
     }
+
+    override suspend fun sessionGithub(host: HostProfile, sessionId: String): Result<SessionGithubLinks> =
+        request(host) { binding ->
+            val id = sessionId.trim()
+            if (id.isEmpty() || id == "." || id == "..") return@request SessionGithubLinks()
+            val response = api.sessionGithub(binding, id)
+            when {
+                response.isSuccessful -> SessionOverviewMapper.mapGithub(response.body())
+                response.code() == 404 -> SessionGithubLinks()
+                response.code() == 401 -> throw UnauthorizedSessionException()
+                else -> throw java.io.IOException("이슈·PR 정보를 불러오지 못했어요 (HTTP ${response.code()}).")
+            }
+        }
 
     override suspend fun sessionDerivedContext(host: HostProfile): Result<SessionDerivedContext> = request(host) { binding ->
         SessionDerivedActionMapper.mapContext(api.snapshot(binding).value())

@@ -1,6 +1,8 @@
 package com.agentflow.mobile.core.network.api
 
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
+import com.agentflow.mobile.core.network.dto.ArtifactResponseDto
+import com.agentflow.mobile.core.network.dto.SessionFlowResponseDto
 import com.agentflow.mobile.core.network.dto.AfOperationRequestDto
 import com.agentflow.mobile.core.network.dto.AfOperationResponseDto
 import com.agentflow.mobile.core.network.dto.AuthStatusDto
@@ -138,6 +140,7 @@ import retrofit2.http.PATCH
 import retrofit2.http.POST
 import retrofit2.http.Path
 import retrofit2.http.Query
+import retrofit2.http.Streaming
 import retrofit2.http.Url
 
 interface UnauthenticatedAgentFlowApiService {
@@ -323,7 +326,28 @@ interface AgentFlowApiService {
     suspend fun getSessionDiff(
         @Path("id") sessionId: String,
         @Body request: DiffRequestDto,
+        @Tag host: HostBinding? = null,
     ): Response<DiffResultDto>
+
+    @GET("/api/sessions/{id}/flow")
+    suspend fun getSessionFlow(
+        @Tag host: HostBinding,
+        @Path("id") sessionId: String,
+    ): Response<SessionFlowResponseDto>
+
+    @GET("/api/artifacts")
+    suspend fun getTurnArtifacts(
+        @Tag host: HostBinding,
+        @Query("sessionId") sessionId: String,
+        @Query("origin") origin: String = "turn",
+    ): Response<List<ArtifactResponseDto>>
+
+    @Streaming
+    @GET("/api/artifacts/{id}")
+    suspend fun getArtifactContent(
+        @Tag host: HostBinding,
+        @Path("id") artifactId: String,
+    ): Response<ResponseBody>
 
     @GET("/api/harness-progress/{runId}")
     suspend fun getHarnessProgress(

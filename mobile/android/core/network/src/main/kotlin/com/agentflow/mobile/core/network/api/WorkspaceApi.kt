@@ -1,6 +1,7 @@
 package com.agentflow.mobile.core.network.api
 
 import com.agentflow.mobile.core.network.dto.DeskSettingsDto
+import com.agentflow.mobile.core.network.dto.SessionGithubResponseDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import com.agentflow.mobile.core.network.dto.ProjectDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountEnvelopeDto
@@ -158,6 +159,9 @@ data class SessionPromoteResponseDto(
 interface WorkspaceApi {
     @GET("/api/sessions/{id}")
     suspend fun session(@Tag host: HostBinding, @Path("id") id: String): Response<SessionDetailResponseDto>
+
+    @GET("/api/sessions/{id}/github")
+    suspend fun sessionGithub(@Tag host: HostBinding, @Path("id") id: String): Response<SessionGithubResponseDto>
 
     @GET("/api/af/compositions")
     suspend fun compositions(@Tag host: HostBinding, @Query("project") project: String): Response<JsonObject>

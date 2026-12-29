@@ -923,6 +923,7 @@ class HostFeatureRepositoriesTest {
             override suspend fun getSessionDiff(
                 sessionId: String,
                 request: DiffRequestDto,
+                host: HostBinding?,
             ): Response<DiffResultDto> =
                 Response.error(
                     409,
