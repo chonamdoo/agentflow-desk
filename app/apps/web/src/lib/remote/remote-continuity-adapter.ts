@@ -12,6 +12,11 @@ export const REMOTE_REKEY_AFTER_MS = 1_800_000;
 export const REMOTE_REKEY_AFTER_BYTES = 1_073_741_824;
 const REMOTE_REKEY_AFTER_MESSAGES = 1_048_576;
 export const REMOTE_MAX_CONSUMED_TICKETS = 1_024;
+export const REMOTE_MAX_ACTIVE_TICKETS = 256;
+
+const P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn;
+const P256_A = P256_P - 3n;
+const P256_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn;
 
 const HOST_ROTATE_DOMAIN = "nara-remote-host-rotate-v1\0";
 const HOST_ROTATE_ROLE_OLD = "old\0";
@@ -23,8 +28,9 @@ const REMOTE_ID_RE = /^[A-Za-z0-9._:-]+$/;
 const CONTROL_CHAR_RE = /[\r\n\0]/;
 
 export type RemoteWorkerKind = "dedicated_worker";
-export type RemotePermissionScope = "mobile:readonly";
+export type RemotePermissionScope = "mobile:readonly" | "mobile:standard" | "desktop:attach";
 export type RemoteRouteKind = "relay" | "p2p" | "lan_direct";
+const VALID_ROUTE_KINDS = new Set<RemoteRouteKind>(["relay", "p2p", "lan_direct"]);
 export type RemoteDisconnectReason = "transport_lost" | "device_revoked" | "user_abort";
 export type RemoteHostKeyRotationRole = "old" | "new";
 export type RemoteOperationKind =
@@ -39,6 +45,19 @@ export type RemoteOperationKind =
   | "enroll_device"
   | "revoke_device"
   | "unknown";
+const VALID_OPERATIONS = new Set<RemoteOperationKind>([
+  "read",
+  "send_message",
+  "start_agent",
+  "approve",
+  "git_commit",
+  "git_push",
+  "abort",
+  "update_settings",
+  "enroll_device",
+  "revoke_device",
+  "unknown",
+]);
 
 export type RemoteDeviceTrustState = "active" | "revoked";
 export type RemoteUserTaskState = "idle" | "running" | "abort_requested";
@@ -49,6 +68,7 @@ export type RemoteContinuityErrorCode =
   | "adapter_disabled"
   | "unsupported_worker_kind"
   | "web_scope_floor_violation"
+  | "permission_denied"
   | "subtle_crypto_unavailable"
   | "extractable_key_rejected"
   | "invalid_key_algorithm"
@@ -97,6 +117,7 @@ export interface RemoteContinuityAdapterConfig {
   rekeyAfterMessages: number;
   resumeTicketTtlMs: number;
   maxConsumedTicketHistory: number;
+  maxActiveTickets: number;
   initialHighWaterNowMs: number;
 }
 
@@ -112,6 +133,7 @@ export const DEFAULT_REMOTE_ADAPTER_CONFIG: Readonly<RemoteContinuityAdapterConf
     rekeyAfterMessages: REMOTE_REKEY_AFTER_MESSAGES,
     resumeTicketTtlMs: REMOTE_RESUME_TICKET_TTL_MS,
     maxConsumedTicketHistory: REMOTE_MAX_CONSUMED_TICKETS,
+    maxActiveTickets: REMOTE_MAX_ACTIVE_TICKETS,
     initialHighWaterNowMs: 0,
   },
 );
@@ -168,6 +190,7 @@ export interface CandidateRoute {
   generation: number;
   verifiedHostKeyMatchesPin: boolean;
   candidateAuthenticated: boolean;
+  resetsRekeyWindow: boolean;
   openedAtMs: number;
 }
 
@@ -177,6 +200,7 @@ export interface CandidateRouteInput {
   generation: number;
   verifiedHostKeyMatchesPin: boolean;
   candidateAuthenticated: boolean;
+  resetsRekeyWindow?: boolean;
   nowMs: number;
 }
 
@@ -186,6 +210,7 @@ export interface RouteControllerOptions {
   rekeyAfterBytes?: number;
   rekeyAfterMessages?: number;
   initialHighWaterNowMs?: number;
+  clock?: MonotonicClock;
 }
 
 export interface ResumeTicket {
@@ -225,7 +250,9 @@ export interface ConsumeResumeTicketInput {
 export interface ResumeTicketStoreOptions {
   defaultTtlMs?: number;
   maxConsumedHistory?: number;
+  maxActiveTickets?: number;
   initialHighWaterNowMs?: number;
+  clock?: MonotonicClock;
 }
 
 export type ParsedSseCursor =
@@ -298,6 +325,7 @@ export type RemoteWorkerBridgeRequest =
       routeKind: RemoteRouteKind;
       generation: number;
       nowMs: number;
+      authenticated: boolean;
     })
   | (RemoteWorkerBridgeRequestBase & {
       kind: "open_candidate";
@@ -330,6 +358,14 @@ export type RemoteWorkerBridgeRequest =
   | (RemoteWorkerBridgeRequestBase & {
       kind: "apply_cursor";
       update: CursorUpdateInput;
+    })
+  | (RemoteWorkerBridgeRequestBase & {
+      kind: "set_permission_epoch";
+      permissionEpoch: number;
+    })
+  | (RemoteWorkerBridgeRequestBase & {
+      kind: "complete_permission_recheck";
+      verifiedEpoch: number;
     })
   | (RemoteWorkerBridgeRequestBase & {
       kind: "disconnect";
@@ -416,12 +452,100 @@ function validateRemoteIdentifier(value: string, field: string): void {
   }
 }
 
+function assertStrictBoolean(
+  value: unknown,
+  code: RemoteContinuityErrorCode,
+  field: string,
+): boolean {
+  if (typeof value !== "boolean") {
+    throw new RemoteContinuityError(code, `${field} must be a boolean`);
+  }
+  return value;
+}
+
+function assertSafeSum(a: number, b: number, field: string): number {
+  const sum = a + b;
+  if (!Number.isSafeInteger(sum) || sum < 0) {
+    throw new RemoteContinuityError("rekey_required", `${field} exceeds safe integer range`);
+  }
+  return sum;
+}
+
+function assertRouteKind(kind: unknown): asserts kind is RemoteRouteKind {
+  if (typeof kind !== "string" || !VALID_ROUTE_KINDS.has(kind as RemoteRouteKind)) {
+    throw new RemoteContinuityError("invalid_state_transition", "Invalid route kind");
+  }
+}
+
+class MonotonicClock {
+  private highWaterNowMs: number;
+
+  constructor(initialHighWaterNowMs = 0) {
+    this.highWaterNowMs = assertSafeNonNegativeInt(
+      initialHighWaterNowMs,
+      "clock_rollback_detected",
+      "initialHighWaterNowMs",
+    );
+  }
+
+  getHighWaterNowMs(): number {
+    return this.highWaterNowMs;
+  }
+
+  advance(nowMs: number): number {
+    const validNow = assertSafeNonNegativeInt(nowMs, "clock_rollback_detected", "nowMs");
+    if (validNow < this.highWaterNowMs) {
+      throw new RemoteContinuityError("clock_rollback_detected");
+    }
+    this.highWaterNowMs = validNow;
+    return validNow;
+  }
+
+  restore(persistedMs: number): void {
+    const validMs = assertSafeNonNegativeInt(
+      persistedMs,
+      "clock_rollback_detected",
+      "persistedMs",
+    );
+    if (validMs > this.highWaterNowMs) {
+      this.highWaterNowMs = validMs;
+    }
+  }
+}
+
+function bytesToBigIntBe(bytes: Uint8Array, start: number, end: number): bigint {
+  let result = 0n;
+  for (let i = start; i < end; i += 1) {
+    result = (result << 8n) | BigInt(bytes[i] ?? 0);
+  }
+  return result;
+}
+
+function isOnP256Curve(bytes: Uint8Array): boolean {
+  const x = bytesToBigIntBe(bytes, 1, 33);
+  const y = bytesToBigIntBe(bytes, 33, 65);
+  if (x < 0n || x >= P256_P || y < 0n || y >= P256_P) {
+    return false;
+  }
+  if (x === 0n && y === 0n) {
+    return false;
+  }
+  const lhs = (y * y) % P256_P;
+  const x2 = (x * x) % P256_P;
+  const x3 = (x2 * x) % P256_P;
+  const rhs = (x3 + ((P256_A * x) % P256_P) + P256_B) % P256_P;
+  return lhs === rhs;
+}
+
 function validateCanonicalP256PublicKey(bytes: Uint8Array, field: string): Uint8Array<ArrayBuffer> {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength !== REMOTE_P256_PUBKEY_LEN) {
     throw new RemoteContinuityError("invalid_key_format", `${field} must be 65 bytes`);
   }
   if (bytes[0] !== 0x04) {
     throw new RemoteContinuityError("invalid_key_format", `${field} must use 0x04 SEC1 prefix`);
+  }
+  if (!isOnP256Curve(bytes)) {
+    throw new RemoteContinuityError("invalid_key_format", `${field} is not a valid P-256 curve point`);
   }
   return toArrayBufferBytes(bytes);
 }
@@ -463,12 +587,21 @@ export function assertDedicatedWorkerKind(
 
 function assertWebScopeFloor(
   permissionScope: unknown,
-  canApproveEnrollments: boolean,
+  canApproveEnrollments: unknown,
 ): asserts permissionScope is RemotePermissionScope {
-  if (permissionScope !== DEFAULT_WEB_PERMISSION_SCOPE || canApproveEnrollments) {
+  const canEnroll = assertStrictBoolean(
+    canApproveEnrollments,
+    "web_scope_floor_violation",
+    "canApproveEnrollments",
+  );
+  const validScope =
+    permissionScope === "mobile:readonly" ||
+    permissionScope === "mobile:standard" ||
+    permissionScope === "desktop:attach";
+  if (!validScope || canEnroll === true) {
     throw new RemoteContinuityError(
       "web_scope_floor_violation",
-      "Web independent deployment must stay at mobile:readonly without enrollment authority",
+      "Web independent deployment forbids owner scope and enrollment authority",
     );
   }
 }
@@ -671,12 +804,42 @@ function cloneHostPin(pin: HostKeyPin): HostKeyPin {
 export class HostKeyPinStore {
   private readonly pins = new Map<string, HostKeyPin>();
   private readonly subtleOverride?: SubtleCrypto | null;
+  private readonly isEnabledFn?: () => boolean;
+  private readonly onRotationCommitted?: (pin: HostKeyPin) => void;
+  private revoked = false;
 
-  constructor(subtleOverride?: SubtleCrypto | null) {
+  constructor(
+    subtleOverride?: SubtleCrypto | null,
+    hooks?: {
+      isEnabled?: () => boolean;
+      onRotationCommitted?: (pin: HostKeyPin) => void;
+    },
+  ) {
     this.subtleOverride = subtleOverride;
+    this.isEnabledFn = hooks?.isEnabled;
+    this.onRotationCommitted = hooks?.onRotationCommitted;
+  }
+
+  private assertNotRevoked(): void {
+    if (this.revoked) {
+      throw new RemoteContinuityError("device_revoked");
+    }
+  }
+
+  private assertUsable(): void {
+    this.assertNotRevoked();
+    if (this.isEnabledFn && !this.isEnabledFn()) {
+      throw new RemoteContinuityError("adapter_disabled");
+    }
+  }
+
+  revokeAndClear(): void {
+    this.revoked = true;
+    this.pins.clear();
   }
 
   pinInitial(pin: HostKeyPin): void {
+    this.assertNotRevoked();
     validateRemoteIdentifier(pin.hostId, "hostId");
     const epoch = assertSafeNonNegativeInt(pin.hostKeyEpoch, "invalid_epoch", "hostKeyEpoch");
     const identityPubkey = validateCanonicalP256PublicKey(pin.identityPubkey, "identityPubkey");
@@ -703,6 +866,7 @@ export class HostKeyPinStore {
   }
 
   get(hostId: string): HostKeyPin | undefined {
+    this.assertNotRevoked();
     const existing = this.pins.get(hostId);
     return existing ? cloneHostPin(existing) : undefined;
   }
@@ -713,6 +877,8 @@ export class HostKeyPinStore {
     identityPubkey: Uint8Array,
     noisePubkey: Uint8Array,
   ): void {
+    this.assertNotRevoked();
+    validateRemoteIdentifier(hostId, "hostId");
     const pin = this.pins.get(hostId);
     if (!pin) {
       throw new RemoteContinuityError("host_key_mismatch", "No host key pin registered");
@@ -735,82 +901,140 @@ export class HostKeyPinStore {
   }
 
   async applyRotation(cert: HostKeyRotationCertificate): Promise<HostKeyPin> {
+    this.assertUsable();
+    if (!cert || typeof cert !== "object") {
+      throw new RemoteContinuityError("host_key_rotation_invalid", "Invalid rotation certificate");
+    }
+    const protocolVersion = cert.protocolVersion;
+    const hostId = cert.hostId;
+    const rawPrevEpoch = cert.prevHostKeyEpoch;
+    const rawNewEpoch = cert.newHostKeyEpoch;
+    const rawIssuedAtMs = cert.issuedAtMs;
+    const rawNewIdentity = cert.newHostIdentityPubkey;
+    const rawNewNoise = cert.newHostNoisePubkey;
+    const rawOldSig = cert.oldKeySignature;
+    const rawNewSig = cert.newKeySignature;
+
+    validateRemoteIdentifier(hostId, "hostId");
     const subtle = resolveSubtleCrypto(this.subtleOverride);
-    const pin = this.pins.get(cert.hostId);
+    const pin = this.pins.get(hostId);
     if (!pin) {
       throw new RemoteContinuityError("host_key_mismatch", "No host key pin registered");
     }
+    const expectedEpoch = pin.hostKeyEpoch;
+    const expectedIdentity = toArrayBufferBytes(pin.identityPubkey);
+    const expectedNoise = toArrayBufferBytes(pin.noisePubkey);
+
     const prevEpoch = assertSafeNonNegativeInt(
-      cert.prevHostKeyEpoch,
+      rawPrevEpoch,
       "host_key_rotation_invalid",
       "prevHostKeyEpoch",
     );
     const newEpoch = assertSafeNonNegativeInt(
-      cert.newHostKeyEpoch,
+      rawNewEpoch,
       "host_key_rotation_invalid",
       "newHostKeyEpoch",
     );
-    if (prevEpoch < pin.hostKeyEpoch || newEpoch <= pin.hostKeyEpoch) {
+    if (prevEpoch < expectedEpoch || newEpoch <= expectedEpoch) {
       throw new RemoteContinuityError("host_epoch_downgrade");
     }
-    if (prevEpoch !== pin.hostKeyEpoch) {
+    if (prevEpoch !== expectedEpoch) {
       throw new RemoteContinuityError("host_key_rotation_invalid", "prev_epoch_mismatch");
     }
-    if (pin.hostKeyEpoch + 1 !== newEpoch) {
+    if (expectedEpoch + 1 !== newEpoch) {
       throw new RemoteContinuityError("host_key_rotation_invalid", "non_monotonic_epoch");
     }
-    if (cert.protocolVersion !== REMOTE_PROTOCOL_VERSION) {
+    if (protocolVersion !== REMOTE_PROTOCOL_VERSION) {
       throw new RemoteContinuityError("host_key_rotation_invalid", "invalid_protocol_version");
     }
-    validateRemoteIdentifier(cert.hostId, "hostId");
+    const issuedAtMs = assertSafeNonNegativeInt(
+      rawIssuedAtMs,
+      "host_key_rotation_invalid",
+      "issuedAtMs",
+    );
     const newIdentityBytes = validateCanonicalP256PublicKey(
-      cert.newHostIdentityPubkey,
+      rawNewIdentity,
       "newHostIdentityPubkey",
     );
-    const newNoiseBytes = validateCanonicalX25519PublicKey(
-      cert.newHostNoisePubkey,
-      "newHostNoisePubkey",
-    );
-    const oldSig = validateP256Signature(cert.oldKeySignature, "oldKeySignature");
-    const newSig = validateP256Signature(cert.newKeySignature, "newKeySignature");
+    const newNoiseBytes = validateCanonicalX25519PublicKey(rawNewNoise, "newHostNoisePubkey");
+    const oldSig = validateP256Signature(rawOldSig, "oldKeySignature");
+    const newSig = validateP256Signature(rawNewSig, "newKeySignature");
 
-    if (constantTimeEqual(newIdentityBytes, pin.identityPubkey)) {
+    if (constantTimeEqual(newIdentityBytes, expectedIdentity)) {
       throw new RemoteContinuityError("host_key_rotation_invalid", "unchanged_identity_key");
     }
 
-    const oldTranscript = encodeHostKeyRotationTranscript(cert, pin.identityPubkey, "old");
-    const newTranscript = encodeHostKeyRotationTranscript(cert, pin.identityPubkey, "new");
+    const certSnapshot: HostKeyRotationCertificate = {
+      protocolVersion,
+      hostId,
+      prevHostKeyEpoch: prevEpoch,
+      newHostKeyEpoch: newEpoch,
+      newHostIdentityPubkey: newIdentityBytes,
+      newHostNoisePubkey: newNoiseBytes,
+      issuedAtMs,
+      oldKeySignature: oldSig,
+      newKeySignature: newSig,
+    };
 
-    const oldKey = await importCanonicalP256PublicKey(pin.identityPubkey, subtle);
-    const newKey = await importCanonicalP256PublicKey(newIdentityBytes, subtle);
+    const oldTranscript = encodeHostKeyRotationTranscript(certSnapshot, expectedIdentity, "old");
+    const newTranscript = encodeHostKeyRotationTranscript(certSnapshot, expectedIdentity, "new");
 
-    const oldValid = await subtle.verify(
-      { name: "ECDSA", hash: "SHA-256" },
-      oldKey,
-      oldSig,
-      oldTranscript,
-    );
-    if (!oldValid) {
-      throw new RemoteContinuityError("host_key_rotation_invalid", "old_signature_invalid");
+    let oldValid: unknown;
+    let newValid: unknown;
+    try {
+      const oldKey = await importCanonicalP256PublicKey(expectedIdentity, subtle);
+      const newKey = await importCanonicalP256PublicKey(newIdentityBytes, subtle);
+      oldValid = await subtle.verify(
+        { name: "ECDSA", hash: "SHA-256" },
+        oldKey,
+        oldSig,
+        oldTranscript,
+      );
+      newValid = await subtle.verify(
+        { name: "ECDSA", hash: "SHA-256" },
+        newKey,
+        newSig,
+        newTranscript,
+      );
+    } catch (error) {
+      if (error instanceof RemoteContinuityError) {
+        throw error;
+      }
+      throw new RemoteContinuityError(
+        "host_key_rotation_invalid",
+        "Host key rotation verification failed",
+      );
     }
 
-    const newValid = await subtle.verify(
-      { name: "ECDSA", hash: "SHA-256" },
-      newKey,
-      newSig,
-      newTranscript,
-    );
-    if (!newValid) {
+    if (oldValid !== true) {
+      throw new RemoteContinuityError("host_key_rotation_invalid", "old_signature_invalid");
+    }
+    if (newValid !== true) {
       throw new RemoteContinuityError("host_key_rotation_invalid", "new_signature_invalid");
     }
 
+    this.assertUsable();
+    const currentPin = this.pins.get(hostId);
+    if (
+      !currentPin ||
+      currentPin.hostKeyEpoch !== expectedEpoch ||
+      !constantTimeEqual(currentPin.identityPubkey, expectedIdentity) ||
+      !constantTimeEqual(currentPin.noisePubkey, expectedNoise)
+    ) {
+      throw new RemoteContinuityError(
+        "host_key_rotation_invalid",
+        "Host key pin changed during rotation",
+      );
+    }
+
     const nextPin: HostKeyPin = {
-      hostId: cert.hostId,
+      hostId,
       hostKeyEpoch: newEpoch,
       identityPubkey: newIdentityBytes,
       noisePubkey: newNoiseBytes,
     };
-    this.pins.set(cert.hostId, nextPin);
+    this.pins.set(hostId, nextPin);
+    this.onRotationCommitted?.(cloneHostPin(nextPin));
     return cloneHostPin(nextPin);
   }
 }
@@ -820,7 +1044,7 @@ export class MakeBeforeBreakRouteController {
   private readonly rekeyAfterMs: number;
   private readonly rekeyAfterBytes: number;
   private readonly rekeyAfterMessages: number;
-  private highWaterNowMs: number;
+  private readonly clock: MonotonicClock;
   private highestGeneration = -1;
   private activeRoute: ActiveRoute | null = null;
   private candidateRoute: CandidateRoute | null = null;
@@ -828,11 +1052,18 @@ export class MakeBeforeBreakRouteController {
   private revoked = false;
 
   constructor(options: RouteControllerOptions = {}) {
-    this.lanDwellMs = assertSafePositiveInt(
+    const lanDwellMs = assertSafePositiveInt(
       options.lanDwellMs ?? REMOTE_LAN_DWELL_MS,
       "invalid_state_transition",
       "lanDwellMs",
     );
+    if (lanDwellMs < REMOTE_LAN_DWELL_MS) {
+      throw new RemoteContinuityError(
+        "invalid_state_transition",
+        `lanDwellMs must be at least ${REMOTE_LAN_DWELL_MS}`,
+      );
+    }
+    this.lanDwellMs = lanDwellMs;
     this.rekeyAfterMs = assertSafePositiveInt(
       options.rekeyAfterMs ?? REMOTE_REKEY_AFTER_MS,
       "invalid_state_transition",
@@ -848,11 +1079,7 @@ export class MakeBeforeBreakRouteController {
       "invalid_state_transition",
       "rekeyAfterMessages",
     );
-    this.highWaterNowMs = assertSafeNonNegativeInt(
-      options.initialHighWaterNowMs ?? 0,
-      "clock_rollback_detected",
-      "initialHighWaterNowMs",
-    );
+    this.clock = options.clock ?? new MonotonicClock(options.initialHighWaterNowMs ?? 0);
   }
 
   private assertNotRevoked(): void {
@@ -862,12 +1089,17 @@ export class MakeBeforeBreakRouteController {
   }
 
   private advanceClock(nowMs: number): number {
-    const validNow = assertSafeNonNegativeInt(nowMs, "clock_rollback_detected", "nowMs");
-    if (validNow < this.highWaterNowMs) {
-      throw new RemoteContinuityError("clock_rollback_detected");
-    }
-    this.highWaterNowMs = validNow;
-    return validNow;
+    return this.clock.advance(nowMs);
+  }
+
+  private isRouteRekeyExceeded(active: ActiveRoute, nowMs: number): boolean {
+    return (
+      nowMs - active.lastRekeyAtMs >= this.rekeyAfterMs ||
+      active.bytesSent >= this.rekeyAfterBytes ||
+      active.bytesReceived >= this.rekeyAfterBytes ||
+      active.messagesSent >= this.rekeyAfterMessages ||
+      active.messagesReceived >= this.rekeyAfterMessages
+    );
   }
 
   getActiveRoute(): ActiveRoute | null {
@@ -887,7 +1119,7 @@ export class MakeBeforeBreakRouteController {
   }
 
   getHighWaterNowMs(): number {
-    return this.highWaterNowMs;
+    return this.clock.getHighWaterNowMs();
   }
 
   activateInitialRoute(
@@ -895,14 +1127,30 @@ export class MakeBeforeBreakRouteController {
     kind: RemoteRouteKind,
     generation: number,
     nowMs: number,
+    authenticated = false,
   ): ActiveRoute {
     this.assertNotRevoked();
-    const validNow = this.advanceClock(nowMs);
+    if (this.activeRoute !== null || this.highestGeneration >= 0) {
+      throw new RemoteContinuityError(
+        "invalid_state_transition",
+        "Initial route already activated; use openCandidate and promoteCandidate",
+      );
+    }
+    const isAuthenticated = assertStrictBoolean(
+      authenticated,
+      "candidate_unauthenticated",
+      "authenticated",
+    );
+    if (isAuthenticated !== true) {
+      throw new RemoteContinuityError("candidate_unauthenticated");
+    }
+    assertRouteKind(kind);
     validateRemoteIdentifier(routeId, "routeId");
     const validGen = assertSafeNonNegativeInt(generation, "stale_generation", "generation");
     if (validGen <= this.highestGeneration) {
       throw new RemoteContinuityError("stale_generation");
     }
+    const validNow = this.advanceClock(nowMs);
     this.highestGeneration = validGen;
     this.activeRoute = {
       routeId,
@@ -922,29 +1170,47 @@ export class MakeBeforeBreakRouteController {
 
   openCandidate(input: CandidateRouteInput): CandidateRoute {
     this.assertNotRevoked();
-    const validNow = this.advanceClock(input.nowMs);
+    assertRouteKind(input.kind);
     validateRemoteIdentifier(input.routeId, "routeId");
     const validGen = assertSafeNonNegativeInt(input.generation, "stale_generation", "generation");
+    const verifiedHostKeyMatchesPin = assertStrictBoolean(
+      input.verifiedHostKeyMatchesPin,
+      "host_key_mismatch",
+      "verifiedHostKeyMatchesPin",
+    );
+    const candidateAuthenticated = assertStrictBoolean(
+      input.candidateAuthenticated,
+      "candidate_unauthenticated",
+      "candidateAuthenticated",
+    );
+    const resetsRekeyWindow =
+      input.resetsRekeyWindow === undefined
+        ? false
+        : assertStrictBoolean(
+            input.resetsRekeyWindow,
+            "invalid_state_transition",
+            "resetsRekeyWindow",
+          );
     if (validGen <= this.highestGeneration) {
       throw new RemoteContinuityError("stale_generation");
     }
+    const validNow = this.advanceClock(input.nowMs);
     this.candidateRoute = {
       routeId: input.routeId,
       kind: input.kind,
       generation: validGen,
-      verifiedHostKeyMatchesPin: input.verifiedHostKeyMatchesPin,
-      candidateAuthenticated: input.candidateAuthenticated,
+      verifiedHostKeyMatchesPin,
+      candidateAuthenticated,
+      resetsRekeyWindow,
       openedAtMs: validNow,
     };
     if (
       input.kind === "lan_direct" &&
-      input.verifiedHostKeyMatchesPin &&
-      input.candidateAuthenticated
+      verifiedHostKeyMatchesPin === true &&
+      candidateAuthenticated === true
     ) {
-      if (this.lanStableSinceMs === null) {
-        this.lanStableSinceMs = validNow;
-      }
-    } else if (input.kind === "lan_direct") {
+      this.lanStableSinceMs = validNow;
+    } else {
       this.lanStableSinceMs = null;
     }
     return { ...this.candidateRoute };
@@ -960,8 +1226,8 @@ export class MakeBeforeBreakRouteController {
     const validNow = this.advanceClock(nowMs);
     if (
       this.candidateRoute?.kind !== "lan_direct" ||
-      !this.candidateRoute.verifiedHostKeyMatchesPin ||
-      !this.candidateRoute.candidateAuthenticated
+      this.candidateRoute.verifiedHostKeyMatchesPin !== true ||
+      this.candidateRoute.candidateAuthenticated !== true
     ) {
       this.lanStableSinceMs = null;
       return 0;
@@ -979,10 +1245,10 @@ export class MakeBeforeBreakRouteController {
     if (!candidate || candidate.routeId !== candidateId) {
       throw new RemoteContinuityError("invalid_state_transition", "Candidate route not found");
     }
-    if (!candidate.verifiedHostKeyMatchesPin) {
+    if (candidate.verifiedHostKeyMatchesPin !== true) {
       throw new RemoteContinuityError("host_key_mismatch", "Candidate host key mismatch");
     }
-    if (!candidate.candidateAuthenticated) {
+    if (candidate.candidateAuthenticated !== true) {
       throw new RemoteContinuityError("candidate_unauthenticated");
     }
     if (this.activeRoute && candidate.generation <= this.activeRoute.generation) {
@@ -999,17 +1265,22 @@ export class MakeBeforeBreakRouteController {
         throw new RemoteContinuityError("lan_dwell_incomplete");
       }
     }
+    const previous = this.activeRoute;
+    const resetsRekeyWindow = candidate.resetsRekeyWindow === true;
+    if (previous !== null && !resetsRekeyWindow && this.isRouteRekeyExceeded(previous, validNow)) {
+      throw new RemoteContinuityError("rekey_required");
+    }
     this.highestGeneration = candidate.generation;
     this.activeRoute = {
       routeId: candidate.routeId,
       kind: candidate.kind,
       generation: candidate.generation,
       establishedAtMs: validNow,
-      lastRekeyAtMs: validNow,
-      bytesSent: 0,
-      bytesReceived: 0,
-      messagesSent: 0,
-      messagesReceived: 0,
+      lastRekeyAtMs: previous !== null && !resetsRekeyWindow ? previous.lastRekeyAtMs : validNow,
+      bytesSent: previous !== null && !resetsRekeyWindow ? previous.bytesSent : 0,
+      bytesReceived: previous !== null && !resetsRekeyWindow ? previous.bytesReceived : 0,
+      messagesSent: previous !== null && !resetsRekeyWindow ? previous.messagesSent : 0,
+      messagesReceived: previous !== null && !resetsRekeyWindow ? previous.messagesReceived : 0,
     };
     this.candidateRoute = null;
     this.lanStableSinceMs = null;
@@ -1031,35 +1302,52 @@ export class MakeBeforeBreakRouteController {
     if (!active) {
       return false;
     }
-    return (
-      validNow - active.lastRekeyAtMs >= this.rekeyAfterMs ||
-      active.bytesSent >= this.rekeyAfterBytes ||
-      active.bytesReceived >= this.rekeyAfterBytes ||
-      active.messagesSent >= this.rekeyAfterMessages ||
-      active.messagesReceived >= this.rekeyAfterMessages
-    );
+    return this.isRouteRekeyExceeded(active, validNow);
   }
 
   recordTraffic(direction: "tx" | "rx", bytes: number, nowMs: number): void {
     this.assertNotRevoked();
-    this.advanceClock(nowMs);
     const active = this.activeRoute;
     if (!active) {
       throw new RemoteContinuityError("stale_generation", "No active route");
     }
     const validBytes = assertSafeNonNegativeInt(bytes, "invalid_state_transition", "bytes");
+    this.advanceClock(nowMs);
     if (direction === "tx") {
-      active.bytesSent += validBytes;
-      active.messagesSent += 1;
+      const nextBytes = assertSafeSum(active.bytesSent, validBytes, "bytesSent");
+      const nextMessages = assertSafeSum(active.messagesSent, 1, "messagesSent");
+      active.bytesSent = nextBytes;
+      active.messagesSent = nextMessages;
     } else {
-      active.bytesReceived += validBytes;
-      active.messagesReceived += 1;
+      const nextBytes = assertSafeSum(active.bytesReceived, validBytes, "bytesReceived");
+      const nextMessages = assertSafeSum(active.messagesReceived, 1, "messagesReceived");
+      active.bytesReceived = nextBytes;
+      active.messagesReceived = nextMessages;
     }
   }
 
-  assertWriteAllowed(generation: number, nowMs: number): void {
+  assertWriteAllowed(generation: number, nowMs: number, payloadBytes = 0): void {
     this.assertWriteGeneration(generation);
+    const validPayload = assertSafeNonNegativeInt(
+      payloadBytes,
+      "invalid_state_transition",
+      "payloadBytes",
+    );
     if (this.isRekeyRequired(nowMs)) {
+      throw new RemoteContinuityError("rekey_required");
+    }
+    const active = this.activeRoute;
+    if (!active) {
+      throw new RemoteContinuityError("stale_generation", "No active route");
+    }
+    const nextBytes = active.bytesSent + validPayload;
+    const nextMessages = active.messagesSent + 1;
+    if (
+      !Number.isSafeInteger(nextBytes) ||
+      !Number.isSafeInteger(nextMessages) ||
+      nextBytes > this.rekeyAfterBytes ||
+      nextMessages > this.rekeyAfterMessages
+    ) {
       throw new RemoteContinuityError("rekey_required");
     }
   }
@@ -1099,10 +1387,11 @@ export class MakeBeforeBreakRouteController {
 export class ResumeTicketStore {
   private readonly defaultTtlMs: number;
   private readonly maxConsumedHistory: number;
+  private readonly maxActiveTickets: number;
   private readonly activeTickets = new Map<string, ResumeTicket>();
   private readonly consumedSet = new Set<string>();
   private readonly consumedOrder: string[] = [];
-  private highWaterNowMs: number;
+  private readonly clock: MonotonicClock;
   private revoked = false;
 
   constructor(options: ResumeTicketStoreOptions = {}) {
@@ -1120,11 +1409,12 @@ export class ResumeTicketStore {
       "ticket_invalid",
       "maxConsumedHistory",
     );
-    this.highWaterNowMs = assertSafeNonNegativeInt(
-      options.initialHighWaterNowMs ?? 0,
-      "clock_rollback_detected",
-      "initialHighWaterNowMs",
+    this.maxActiveTickets = assertSafePositiveInt(
+      options.maxActiveTickets ?? REMOTE_MAX_ACTIVE_TICKETS,
+      "ticket_invalid",
+      "maxActiveTickets",
     );
+    this.clock = options.clock ?? new MonotonicClock(options.initialHighWaterNowMs ?? 0);
   }
 
   private assertNotRevoked(): void {
@@ -1134,12 +1424,7 @@ export class ResumeTicketStore {
   }
 
   private advanceClock(nowMs: number): number {
-    const validNow = assertSafeNonNegativeInt(nowMs, "clock_rollback_detected", "nowMs");
-    if (validNow < this.highWaterNowMs) {
-      throw new RemoteContinuityError("clock_rollback_detected");
-    }
-    this.highWaterNowMs = validNow;
-    return validNow;
+    return this.clock.advance(nowMs);
   }
 
   private recordConsumed(ticketId: string): void {
@@ -1165,14 +1450,11 @@ export class ResumeTicketStore {
   }
 
   exportHighWaterNowMs(): number {
-    return this.highWaterNowMs;
+    return this.clock.getHighWaterNowMs();
   }
 
   restoreHighWaterNowMs(persistedMs: number): void {
-    const validMs = assertSafeNonNegativeInt(persistedMs, "clock_rollback_detected", "persistedMs");
-    if (validMs > this.highWaterNowMs) {
-      this.highWaterNowMs = validMs;
-    }
+    this.clock.restore(persistedMs);
   }
 
   getActiveCount(): number {
@@ -1181,6 +1463,10 @@ export class ResumeTicketStore {
 
   getConsumedHistoryCount(): number {
     return this.consumedOrder.length;
+  }
+
+  revokeActiveTickets(): void {
+    this.activeTickets.clear();
   }
 
   issue(input: IssueResumeTicketInput): ResumeTicket {
@@ -1216,6 +1502,9 @@ export class ResumeTicketStore {
     if (this.consumedSet.has(input.ticketId) || this.activeTickets.has(input.ticketId)) {
       throw new RemoteContinuityError("ticket_replayed");
     }
+    if (this.activeTickets.size >= this.maxActiveTickets) {
+      throw new RemoteContinuityError("ticket_invalid", "Active resume ticket limit exceeded");
+    }
     const expiresAtMs = validNow + ttlMs;
     if (!Number.isSafeInteger(expiresAtMs)) {
       throw new RemoteContinuityError("ticket_invalid", "Ticket expiry overflows safe integer");
@@ -1236,11 +1525,21 @@ export class ResumeTicketStore {
 
   consume(input: ConsumeResumeTicketInput): ResumeTicket {
     this.assertNotRevoked();
+    const carriesZeroRttWrite = assertStrictBoolean(
+      input.carriesZeroRttWrite,
+      "ticket_zero_rtt_forbidden",
+      "carriesZeroRttWrite",
+    );
+    const newNoiseHandshakeCompleted = assertStrictBoolean(
+      input.newNoiseHandshakeCompleted,
+      "ticket_handshake_incomplete",
+      "newNoiseHandshakeCompleted",
+    );
     const validNow = this.advanceClock(input.nowMs);
-    if (input.carriesZeroRttWrite) {
+    if (carriesZeroRttWrite === true) {
       throw new RemoteContinuityError("ticket_zero_rtt_forbidden");
     }
-    if (!input.newNoiseHandshakeCompleted) {
+    if (newNoiseHandshakeCompleted !== true) {
       throw new RemoteContinuityError("ticket_handshake_incomplete");
     }
     validateRemoteIdentifier(input.ticketId, "ticketId");
@@ -1328,14 +1627,16 @@ export class RemoteCursorStore {
   private lastGlobalSeq: number | null = null;
   private lastRunSeq: number | null = null;
   private lastWsSeq: number | null = null;
+  private readonly onPermissionEpochChanged?: () => void;
   private revoked = false;
 
-  constructor(initialPermissionEpoch = 0) {
+  constructor(initialPermissionEpoch = 0, hooks?: { onPermissionEpochChanged?: () => void }) {
     this.currentPermissionEpoch = assertSafeNonNegativeInt(
       initialPermissionEpoch,
       "invalid_epoch",
       "initialPermissionEpoch",
     );
+    this.onPermissionEpochChanged = hooks?.onPermissionEpochChanged;
   }
 
   private assertNotRevoked(): void {
@@ -1364,6 +1665,7 @@ export class RemoteCursorStore {
     if (validEpoch > this.currentPermissionEpoch) {
       this.currentPermissionEpoch = validEpoch;
       this.requiresPermissionRecheck = true;
+      this.onPermissionEpochChanged?.();
     }
   }
 
@@ -1389,7 +1691,8 @@ export class RemoteCursorStore {
     if (eventEpoch !== this.currentPermissionEpoch) {
       throw new RemoteContinuityError("cursor_permission_epoch_mismatch");
     }
-    if (!input.uiApplied) {
+    const uiApplied = assertStrictBoolean(input.uiApplied, "invalid_state_transition", "uiApplied");
+    if (uiApplied !== true) {
       throw new RemoteContinuityError(
         "invalid_state_transition",
         "Stream position may only advance after UI state is applied",
@@ -1471,7 +1774,6 @@ export class RemoteCursorStore {
     this.lastGlobalSeq = null;
     this.lastRunSeq = null;
     this.lastWsSeq = null;
-    this.requiresPermissionRecheck = false;
   }
 
   revokeAndClear(): void {
@@ -1488,11 +1790,13 @@ export function canAutoRetry(request: RemoteRetryRequest): boolean {
     if (typeof request.clientMessageId !== "string") {
       return false;
     }
+    if (request.clientMessageId.length > REMOTE_MAX_CLIENT_MESSAGE_ID_LEN) {
+      return false;
+    }
     if (CONTROL_CHAR_RE.test(request.clientMessageId)) {
       return false;
     }
-    const trimmed = request.clientMessageId.trim();
-    return trimmed.length > 0 && trimmed.length <= REMOTE_MAX_CLIENT_MESSAGE_ID_LEN;
+    return request.clientMessageId.trim().length > 0;
   }
   return false;
 }
@@ -1506,6 +1810,7 @@ export class RemoteContinuityAdapter {
   private readonly permissionScope: RemotePermissionScope;
   private readonly workerKind: RemoteWorkerKind;
   private readonly subtleOverride?: SubtleCrypto | null;
+  private readonly clock: MonotonicClock;
   private readonly lifetimes: RemoteLifetimes = {
     deviceTrust: "active",
     userTask: "idle",
@@ -1513,6 +1818,9 @@ export class RemoteContinuityAdapter {
     physicalSocket: "disconnected",
   };
   private deviceIdentityKey: CryptoKey | null = null;
+  private boundHostId: string | null = null;
+  private boundDeviceId: string | null = null;
+  private boundDeviceKeyEpoch: number | null = null;
   private revoked = false;
 
   readonly hostKeyPinStore: HostKeyPinStore;
@@ -1522,7 +1830,13 @@ export class RemoteContinuityAdapter {
 
   constructor(
     config: Partial<RemoteContinuityAdapterConfig> = {},
-    options: { subtle?: SubtleCrypto | null; initialPermissionEpoch?: number } = {},
+    options: {
+      subtle?: SubtleCrypto | null;
+      initialPermissionEpoch?: number;
+      hostId?: string;
+      deviceId?: string;
+      deviceKeyEpoch?: number;
+    } = {},
   ) {
     const merged: RemoteContinuityAdapterConfig = {
       ...DEFAULT_REMOTE_ADAPTER_CONFIG,
@@ -1530,24 +1844,51 @@ export class RemoteContinuityAdapter {
     };
     assertDedicatedWorkerKind(merged.workerKind);
     assertWebScopeFloor(merged.permissionScope, merged.canApproveEnrollments);
-    this.enabled = merged.enabled;
+    const enabled = assertStrictBoolean(merged.enabled, "invalid_state_transition", "enabled");
+    if (options.hostId !== undefined) {
+      validateRemoteIdentifier(options.hostId, "hostId");
+      this.boundHostId = options.hostId;
+    }
+    if (options.deviceId !== undefined) {
+      validateRemoteIdentifier(options.deviceId, "deviceId");
+      this.boundDeviceId = options.deviceId;
+    }
+    if (options.deviceKeyEpoch !== undefined) {
+      this.boundDeviceKeyEpoch = assertSafeNonNegativeInt(
+        options.deviceKeyEpoch,
+        "invalid_epoch",
+        "deviceKeyEpoch",
+      );
+    }
+    this.enabled = enabled;
     this.permissionScope = merged.permissionScope;
     this.workerKind = merged.workerKind;
     this.subtleOverride = options.subtle;
-    this.hostKeyPinStore = new HostKeyPinStore(options.subtle);
+    this.clock = new MonotonicClock(merged.initialHighWaterNowMs);
+    this.ticketStore = new ResumeTicketStore({
+      defaultTtlMs: merged.resumeTicketTtlMs,
+      maxConsumedHistory: merged.maxConsumedTicketHistory,
+      maxActiveTickets: merged.maxActiveTickets,
+      clock: this.clock,
+    });
+    this.hostKeyPinStore = new HostKeyPinStore(options.subtle, {
+      isEnabled: () => this.enabled,
+      onRotationCommitted: () => {
+        this.ticketStore.revokeActiveTickets();
+      },
+    });
     this.routeController = new MakeBeforeBreakRouteController({
       lanDwellMs: merged.lanDwellMs,
       rekeyAfterMs: merged.rekeyAfterMs,
       rekeyAfterBytes: merged.rekeyAfterBytes,
       rekeyAfterMessages: merged.rekeyAfterMessages,
-      initialHighWaterNowMs: merged.initialHighWaterNowMs,
+      clock: this.clock,
     });
-    this.ticketStore = new ResumeTicketStore({
-      defaultTtlMs: merged.resumeTicketTtlMs,
-      maxConsumedHistory: merged.maxConsumedTicketHistory,
-      initialHighWaterNowMs: merged.initialHighWaterNowMs,
+    this.cursorStore = new RemoteCursorStore(options.initialPermissionEpoch ?? 0, {
+      onPermissionEpochChanged: () => {
+        this.ticketStore.revokeActiveTickets();
+      },
     });
-    this.cursorStore = new RemoteCursorStore(options.initialPermissionEpoch ?? 0);
   }
 
   private assertUsable(): void {
@@ -1607,13 +1948,52 @@ export class RemoteContinuityAdapter {
     this.lifetimes.userTask = "running";
   }
 
+  bindDevice(deviceId: string, deviceKeyEpoch: number): void {
+    this.assertUsable();
+    validateRemoteIdentifier(deviceId, "deviceId");
+    const validEpoch = assertSafeNonNegativeInt(deviceKeyEpoch, "invalid_epoch", "deviceKeyEpoch");
+    if (this.boundDeviceId !== null && this.boundDeviceId !== deviceId) {
+      throw new RemoteContinuityError(
+        "invalid_state_transition",
+        "Adapter is already bound to a different device",
+      );
+    }
+    if (this.boundDeviceKeyEpoch !== null && validEpoch < this.boundDeviceKeyEpoch) {
+      throw new RemoteContinuityError("invalid_epoch", "Device key epoch cannot decrease");
+    }
+    if (this.boundDeviceKeyEpoch !== null && validEpoch > this.boundDeviceKeyEpoch) {
+      this.ticketStore.revokeActiveTickets();
+    }
+    this.boundDeviceId = deviceId;
+    this.boundDeviceKeyEpoch = validEpoch;
+  }
+
   pinHost(pin: HostKeyPin): void {
     this.assertUsable();
+    if (this.boundHostId !== null && pin && typeof pin === "object" && pin.hostId !== this.boundHostId) {
+      throw new RemoteContinuityError(
+        "host_key_mismatch",
+        "Adapter is already bound to a different host",
+      );
+    }
     this.hostKeyPinStore.pinInitial(pin);
+    if (this.boundHostId === null) {
+      this.boundHostId = pin.hostId;
+    }
   }
 
   async rotateHostKey(cert: HostKeyRotationCertificate): Promise<HostKeyPin> {
     this.assertUsable();
+    if (!cert || typeof cert !== "object") {
+      throw new RemoteContinuityError("host_key_rotation_invalid", "Invalid rotation certificate");
+    }
+    validateRemoteIdentifier(cert.hostId, "hostId");
+    if (this.boundHostId !== null && cert.hostId !== this.boundHostId) {
+      throw new RemoteContinuityError(
+        "host_key_mismatch",
+        "Host key rotation hostId does not match bound host",
+      );
+    }
     return this.hostKeyPinStore.applyRotation(cert);
   }
 
@@ -1622,9 +2002,19 @@ export class RemoteContinuityAdapter {
     kind: RemoteRouteKind,
     generation: number,
     nowMs: number,
+    authenticated = false,
   ): ActiveRoute {
     this.assertUsable();
-    const active = this.routeController.activateInitialRoute(routeId, kind, generation, nowMs);
+    if (this.boundHostId === null || this.hostKeyPinStore.get(this.boundHostId) === undefined) {
+      throw new RemoteContinuityError("host_key_mismatch", "No host key pin registered");
+    }
+    const active = this.routeController.activateInitialRoute(
+      routeId,
+      kind,
+      generation,
+      nowMs,
+      authenticated,
+    );
     this.lifetimes.logicalSession = "active";
     this.lifetimes.physicalSocket = "connected";
     return active;
@@ -1659,7 +2049,30 @@ export class RemoteContinuityAdapter {
     clientMessageId?: string | null,
   ): { accepted: true; canRetry: boolean } {
     this.assertUsable();
-    this.routeController.assertWriteAllowed(generation, nowMs);
+    if (typeof operation !== "string" || !VALID_OPERATIONS.has(operation) || operation === "unknown") {
+      throw new RemoteContinuityError("permission_denied", "Unknown operation denied");
+    }
+    if (operation === "enroll_device") {
+      throw new RemoteContinuityError(
+        "permission_denied",
+        "Web cannot approve device enrollments",
+      );
+    }
+    if (operation !== "read") {
+      if (this.permissionScope === "mobile:readonly") {
+        throw new RemoteContinuityError(
+          "permission_denied",
+          "Read-only Web scope denies write operations",
+        );
+      }
+      if (operation !== "send_message") {
+        throw new RemoteContinuityError(
+          "permission_denied",
+          "Operation is not permitted for this Web scope",
+        );
+      }
+    }
+    this.routeController.assertWriteAllowed(generation, nowMs, payloadBytes);
     this.routeController.recordTraffic("tx", payloadBytes, nowMs);
     return {
       accepted: true,
@@ -1667,13 +2080,127 @@ export class RemoteContinuityAdapter {
     };
   }
 
+  setPermissionEpoch(nextEpoch: number): void {
+    this.assertUsable();
+    this.cursorStore.setPermissionEpoch(nextEpoch);
+  }
+
+  completePermissionRecheck(verifiedEpoch: number): void {
+    this.assertUsable();
+    this.cursorStore.completePermissionRecheck(verifiedEpoch);
+  }
+
   issueResumeTicket(input: IssueResumeTicketInput): ResumeTicket {
     this.assertUsable();
+    if (!input || typeof input !== "object") {
+      throw new RemoteContinuityError("ticket_invalid");
+    }
+    validateRemoteIdentifier(input.hostId, "hostId");
+    validateRemoteIdentifier(input.deviceId, "deviceId");
+    const hostKeyEpoch = assertSafeNonNegativeInt(
+      input.hostKeyEpoch,
+      "ticket_invalid",
+      "hostKeyEpoch",
+    );
+    const deviceKeyEpoch = assertSafeNonNegativeInt(
+      input.deviceKeyEpoch,
+      "ticket_invalid",
+      "deviceKeyEpoch",
+    );
+    const permissionEpoch = assertSafeNonNegativeInt(
+      input.permissionEpoch,
+      "ticket_invalid",
+      "permissionEpoch",
+    );
+    if (this.boundHostId !== null) {
+      if (input.hostId !== this.boundHostId) {
+        throw new RemoteContinuityError("ticket_permission_mismatch");
+      }
+      const pin = this.hostKeyPinStore.get(input.hostId);
+      if (!pin || pin.hostKeyEpoch !== hostKeyEpoch) {
+        throw new RemoteContinuityError("ticket_permission_mismatch");
+      }
+    }
+    if (this.boundDeviceId !== null && input.deviceId !== this.boundDeviceId) {
+      throw new RemoteContinuityError("ticket_permission_mismatch");
+    }
+    if (this.boundDeviceKeyEpoch !== null && deviceKeyEpoch !== this.boundDeviceKeyEpoch) {
+      throw new RemoteContinuityError("ticket_permission_mismatch");
+    }
+    const cursorSnapshot = this.cursorStore.snapshot();
+    if (cursorSnapshot.requiresPermissionRecheck) {
+      throw new RemoteContinuityError("cursor_permission_recheck_required");
+    }
+    if (cursorSnapshot.currentPermissionEpoch !== permissionEpoch) {
+      throw new RemoteContinuityError("ticket_permission_mismatch");
+    }
     return this.ticketStore.issue(input);
   }
 
   consumeResumeTicket(input: ConsumeResumeTicketInput): ResumeTicket {
     this.assertUsable();
+    if (!input || typeof input !== "object") {
+      throw new RemoteContinuityError("ticket_invalid");
+    }
+    const carriesZeroRttWrite = assertStrictBoolean(
+      input.carriesZeroRttWrite,
+      "ticket_zero_rtt_forbidden",
+      "carriesZeroRttWrite",
+    );
+    const newNoiseHandshakeCompleted = assertStrictBoolean(
+      input.newNoiseHandshakeCompleted,
+      "ticket_handshake_incomplete",
+      "newNoiseHandshakeCompleted",
+    );
+    if (carriesZeroRttWrite === true) {
+      throw new RemoteContinuityError("ticket_zero_rtt_forbidden");
+    }
+    if (newNoiseHandshakeCompleted !== true) {
+      throw new RemoteContinuityError("ticket_handshake_incomplete");
+    }
+    validateRemoteIdentifier(input.ticketId, "ticketId");
+    validateRemoteIdentifier(input.hostId, "hostId");
+    validateRemoteIdentifier(input.deviceId, "deviceId");
+    const hostKeyEpoch = assertSafeNonNegativeInt(
+      input.hostKeyEpoch,
+      "ticket_invalid",
+      "hostKeyEpoch",
+    );
+    const deviceKeyEpoch = assertSafeNonNegativeInt(
+      input.deviceKeyEpoch,
+      "ticket_invalid",
+      "deviceKeyEpoch",
+    );
+    const permissionEpoch = assertSafeNonNegativeInt(
+      input.permissionEpoch,
+      "ticket_invalid",
+      "permissionEpoch",
+    );
+    if (this.boundHostId === null || input.hostId !== this.boundHostId) {
+      throw new RemoteContinuityError("ticket_permission_mismatch");
+    }
+    const pin = this.hostKeyPinStore.get(input.hostId);
+    if (!pin) {
+      throw new RemoteContinuityError("host_key_mismatch", "No host key pin registered");
+    }
+    if (pin.hostKeyEpoch !== hostKeyEpoch) {
+      throw new RemoteContinuityError("ticket_permission_mismatch");
+    }
+    const cursorSnapshot = this.cursorStore.snapshot();
+    if (cursorSnapshot.requiresPermissionRecheck) {
+      throw new RemoteContinuityError("cursor_permission_recheck_required");
+    }
+    if (cursorSnapshot.currentPermissionEpoch !== permissionEpoch) {
+      throw new RemoteContinuityError("ticket_permission_mismatch");
+    }
+    if (
+      this.boundDeviceId === null ||
+      this.boundDeviceKeyEpoch === null ||
+      input.deviceId !== this.boundDeviceId ||
+      deviceKeyEpoch !== this.boundDeviceKeyEpoch
+    ) {
+      throw new RemoteContinuityError("ticket_permission_mismatch");
+    }
     const ticket = this.ticketStore.consume(input);
     this.lifetimes.logicalSession = "active";
     return ticket;
@@ -1684,13 +2211,17 @@ export class RemoteContinuityAdapter {
     return this.cursorStore.applyEvent(input);
   }
 
-  disconnect(reason: RemoteDisconnectReason, _nowMs: number): RemoteDisconnectResult {
+  disconnect(reason: RemoteDisconnectReason, nowMs: number): RemoteDisconnectResult {
     if (reason === "device_revoked") {
       this.revoked = true;
       this.deviceIdentityKey = null;
+      this.boundHostId = null;
+      this.boundDeviceId = null;
+      this.boundDeviceKeyEpoch = null;
       this.lifetimes.deviceTrust = "revoked";
       this.lifetimes.logicalSession = "terminated";
       this.lifetimes.physicalSocket = "disconnected";
+      this.hostKeyPinStore.revokeAndClear();
       this.routeController.revokeAndClear();
       this.ticketStore.revokeAndClear();
       this.cursorStore.revokeAndClear();
@@ -1707,6 +2238,16 @@ export class RemoteContinuityAdapter {
       throw new RemoteContinuityError("device_revoked");
     }
 
+    if (reason !== "transport_lost" && reason !== "user_abort") {
+      throw new RemoteContinuityError("invalid_state_transition", "Unknown disconnect reason");
+    }
+
+    if (!this.enabled) {
+      throw new RemoteContinuityError("adapter_disabled");
+    }
+
+    this.clock.advance(nowMs);
+
     if (reason === "transport_lost") {
       this.routeController.clearPhysicalRoutes();
       this.lifetimes.physicalSocket = "disconnected";
@@ -1722,18 +2263,14 @@ export class RemoteContinuityAdapter {
       };
     }
 
-    if (reason === "user_abort") {
-      this.lifetimes.userTask = "abort_requested";
-      return {
-        reason,
-        callAbort: true,
-        callHoldDisconnect: false,
-        wipedState: false,
-        lifetimes: { ...this.lifetimes },
-      };
-    }
-
-    throw new RemoteContinuityError("invalid_state_transition", "Unknown disconnect reason");
+    this.lifetimes.userTask = "abort_requested";
+    return {
+      reason,
+      callAbort: true,
+      callHoldDisconnect: false,
+      wipedState: false,
+      lifetimes: { ...this.lifetimes },
+    };
   }
 
   snapshot(): RemoteAdapterSnapshot {
@@ -1747,10 +2284,7 @@ export class RemoteContinuityAdapter {
       candidateRoute: this.routeController.getCandidateRoute(),
       lanStableSinceMs: this.routeController.getLanStableSinceMs(),
       highestGeneration: this.routeController.getHighestGeneration(),
-      highWaterNowMs: Math.max(
-        this.routeController.getHighWaterNowMs(),
-        this.ticketStore.exportHighWaterNowMs(),
-      ),
+      highWaterNowMs: this.clock.getHighWaterNowMs(),
       cursor: this.cursorStore.snapshot(),
       activeTicketCount: this.ticketStore.getActiveCount(),
     };
@@ -1761,13 +2295,111 @@ export function validateWorkerBridgeRequest(raw: unknown): RemoteWorkerBridgeReq
   if (!raw || typeof raw !== "object") {
     throw new RemoteContinuityError("invalid_state_transition", "Worker request must be an object");
   }
-  const candidate = raw as { requestId?: unknown; workerKind?: unknown; kind?: unknown };
+  const candidate = raw as Record<string, unknown>;
   assertDedicatedWorkerKind(candidate.workerKind);
   if (typeof candidate.requestId !== "string" || candidate.requestId.length === 0) {
     throw new RemoteContinuityError("invalid_identifier", "Invalid requestId");
   }
   if (typeof candidate.kind !== "string" || candidate.kind.length === 0) {
     throw new RemoteContinuityError("invalid_state_transition", "Invalid request kind");
+  }
+  switch (candidate.kind) {
+    case "pin_host":
+      if (!candidate.pin || typeof candidate.pin !== "object") {
+        throw new RemoteContinuityError("invalid_state_transition", "pin must be an object");
+      }
+      break;
+    case "rotate_host_key":
+      if (!candidate.certificate || typeof candidate.certificate !== "object") {
+        throw new RemoteContinuityError(
+          "host_key_rotation_invalid",
+          "certificate must be an object",
+        );
+      }
+      break;
+    case "activate_route":
+      assertStrictBoolean(
+        candidate.authenticated,
+        "candidate_unauthenticated",
+        "authenticated",
+      );
+      break;
+    case "open_candidate": {
+      if (!candidate.candidate || typeof candidate.candidate !== "object") {
+        throw new RemoteContinuityError("invalid_state_transition", "candidate must be an object");
+      }
+      const c = candidate.candidate as Record<string, unknown>;
+      assertStrictBoolean(
+        c.verifiedHostKeyMatchesPin,
+        "host_key_mismatch",
+        "verifiedHostKeyMatchesPin",
+      );
+      assertStrictBoolean(
+        c.candidateAuthenticated,
+        "candidate_unauthenticated",
+        "candidateAuthenticated",
+      );
+      if (c.resetsRekeyWindow !== undefined) {
+        assertStrictBoolean(
+          c.resetsRekeyWindow,
+          "invalid_state_transition",
+          "resetsRekeyWindow",
+        );
+      }
+      break;
+    }
+    case "issue_resume_ticket":
+      if (!candidate.ticket || typeof candidate.ticket !== "object") {
+        throw new RemoteContinuityError("ticket_invalid", "ticket must be an object");
+      }
+      break;
+    case "consume_resume_ticket": {
+      if (!candidate.ticket || typeof candidate.ticket !== "object") {
+        throw new RemoteContinuityError("ticket_invalid", "ticket must be an object");
+      }
+      const t = candidate.ticket as Record<string, unknown>;
+      assertStrictBoolean(
+        t.carriesZeroRttWrite,
+        "ticket_zero_rtt_forbidden",
+        "carriesZeroRttWrite",
+      );
+      assertStrictBoolean(
+        t.newNoiseHandshakeCompleted,
+        "ticket_handshake_incomplete",
+        "newNoiseHandshakeCompleted",
+      );
+      break;
+    }
+    case "apply_cursor": {
+      if (!candidate.update || typeof candidate.update !== "object") {
+        throw new RemoteContinuityError("cursor_invalid", "update must be an object");
+      }
+      const u = candidate.update as Record<string, unknown>;
+      assertStrictBoolean(u.uiApplied, "invalid_state_transition", "uiApplied");
+      break;
+    }
+    case "set_permission_epoch":
+      assertSafeNonNegativeInt(
+        candidate.permissionEpoch as number,
+        "invalid_epoch",
+        "permissionEpoch",
+      );
+      break;
+    case "complete_permission_recheck":
+      assertSafeNonNegativeInt(
+        candidate.verifiedEpoch as number,
+        "invalid_epoch",
+        "verifiedEpoch",
+      );
+      break;
+    case "promote_candidate":
+    case "reset_lan_dwell":
+    case "write_frame":
+    case "disconnect":
+    case "snapshot":
+      break;
+    default:
+      throw new RemoteContinuityError("invalid_state_transition", "Unknown bridge kind");
   }
   return raw as RemoteWorkerBridgeRequest;
 }
@@ -1791,7 +2423,13 @@ export function createInProcessWorkerBridge(
             payload = await adapter.rotateHostKey(req.certificate);
             break;
           case "activate_route":
-            payload = adapter.activateRoute(req.routeId, req.routeKind, req.generation, req.nowMs);
+            payload = adapter.activateRoute(
+              req.routeId,
+              req.routeKind,
+              req.generation,
+              req.nowMs,
+              req.authenticated,
+            );
             break;
           case "open_candidate":
             payload = adapter.openCandidate(req.candidate);
@@ -1820,6 +2458,14 @@ export function createInProcessWorkerBridge(
             break;
           case "apply_cursor":
             payload = adapter.applyCursor(req.update);
+            break;
+          case "set_permission_epoch":
+            adapter.setPermissionEpoch(req.permissionEpoch);
+            payload = { permissionEpoch: req.permissionEpoch };
+            break;
+          case "complete_permission_recheck":
+            adapter.completePermissionRecheck(req.verifiedEpoch);
+            payload = { verifiedEpoch: req.verifiedEpoch };
             break;
           case "disconnect":
             payload = adapter.disconnect(req.reason, req.nowMs);

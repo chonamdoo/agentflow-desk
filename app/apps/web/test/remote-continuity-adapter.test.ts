@@ -15,6 +15,7 @@ import {
   MakeBeforeBreakRouteController,
   parseSseLastEventId,
   REMOTE_LAN_DWELL_MS,
+  REMOTE_MAX_ACTIVE_TICKETS,
   REMOTE_MAX_CONSUMED_TICKETS,
   REMOTE_P256_PUBKEY_LEN,
   REMOTE_PROTOCOL_VERSION,
@@ -61,10 +62,27 @@ function encodeU64Be(value: number): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-async function generateHostKeyPair(): Promise<{
+async function pinDefaultHost(
+  adapter: RemoteContinuityAdapter,
+  hostId = "host-1",
+  hostKeyEpoch = 1,
+): Promise<HostKeyPairResult> {
+  const host = await generateHostKeyPair();
+  adapter.pinHost({
+    hostId,
+    hostKeyEpoch,
+    identityPubkey: host.rawPubkey,
+    noisePubkey: makeNoiseKey(0x11),
+  });
+  return host;
+}
+
+type HostKeyPairResult = {
   pair: CryptoKeyPair;
   rawPubkey: Uint8Array<ArrayBuffer>;
-}> {
+};
+
+async function generateHostKeyPair(): Promise<HostKeyPairResult> {
   const pair = await generateNonExtractableDeviceIdentityKeyPair();
   const rawPubkey = await exportCanonicalP256PublicKey(pair.publicKey);
   return { pair, rawPubkey };
@@ -138,7 +156,7 @@ describe("remote-continuity-adapter defaults and Web security floor", () => {
     expect(adapter.isRevoked()).toBe(false);
     expect(adapter.getPermissionScope()).toBe("mobile:readonly");
     expect(adapter.getWorkerKind()).toBe("dedicated_worker");
-    expectErrorCode(() => adapter.activateRoute("r1", "relay", 1, 1000), "adapter_disabled");
+    expectErrorCode(() => adapter.activateRoute("r1", "relay", 1, 1000, true), "adapter_disabled");
   });
 
   it("rejects service_worker and elevated Web scopes at construction and bridge boundary", () => {
@@ -413,10 +431,11 @@ describe("HostKeyPinStore and af-remote-secure rotation transcript", () => {
 });
 
 describe("four-lifetime separation and adapter-wide revocation", () => {
-  it("keeps transport_lost separate from device_revoked and user_abort", () => {
+  it("keeps transport_lost separate from device_revoked and user_abort", async () => {
     const adapter = new RemoteContinuityAdapter({ enabled: true });
+    await pinDefaultHost(adapter, "host-1", 1);
     adapter.markTaskRunning();
-    adapter.activateRoute("relay-1", "relay", 1, 1000);
+    adapter.activateRoute("relay-1", "relay", 1, 1000, true);
     adapter.issueResumeTicket({
       ticketId: "t-1",
       hostId: "host-1",
@@ -452,9 +471,10 @@ describe("four-lifetime separation and adapter-wide revocation", () => {
     expect(aborted.lifetimes.deviceTrust).toBe("active");
   });
 
-  it("wipes cursors, tickets, and routes on revocation and denies subsequent operations", () => {
+  it("wipes cursors, tickets, and routes on revocation and denies subsequent operations", async () => {
     const adapter = new RemoteContinuityAdapter({ enabled: true });
-    adapter.activateRoute("relay-1", "relay", 1, 1000);
+    await pinDefaultHost(adapter, "host-1", 1);
+    adapter.activateRoute("relay-1", "relay", 1, 1000, true);
     adapter.openCandidate({
       routeId: "lan-2",
       kind: "lan_direct",
@@ -522,7 +542,7 @@ describe("four-lifetime separation and adapter-wide revocation", () => {
 describe("MakeBeforeBreakRouteController", () => {
   it("enforces pin match, auth, LAN 2s dwell reset, exact generation fencing, rekey, and clock rollback", () => {
     const controller = new MakeBeforeBreakRouteController();
-    controller.activateInitialRoute("relay-1", "relay", 1, 1_000);
+    controller.activateInitialRoute("relay-1", "relay", 1, 1_000, true);
     controller.assertWriteGeneration(1);
     expectErrorCode(() => controller.assertWriteGeneration(0), "stale_generation");
     expectErrorCode(() => controller.assertWriteGeneration(2), "stale_generation");
@@ -889,7 +909,11 @@ describe("retry policy and worker bridge contract", () => {
   });
 
   it("routes requests over the dedicated worker bridge contract and returns typed errors", async () => {
-    const adapter = new RemoteContinuityAdapter({ enabled: true });
+    const adapter = new RemoteContinuityAdapter({
+      enabled: true,
+      permissionScope: "mobile:standard",
+    });
+    await pinDefaultHost(adapter, "host-1", 1);
     const bridge = createInProcessWorkerBridge(adapter);
 
     const badKind = await bridge.postRequest({
@@ -910,6 +934,7 @@ describe("retry policy and worker bridge contract", () => {
       routeKind: "relay",
       generation: 1,
       nowMs: 1_000,
+      authenticated: true,
     });
     expect(activated.ok).toBe(true);
 
@@ -941,5 +966,658 @@ describe("retry policy and worker bridge contract", () => {
     if (!staleWrite.ok) {
       expect(staleWrite.code).toBe("stale_generation");
     }
+  });
+});
+
+describe("ADR-0044 R2 review regressions", () => {
+  it("rejects off-curve P-256 points synchronously at pinInitial and rotation", async () => {
+    const store = new HostKeyPinStore();
+    const valid = await generateHostKeyPair();
+    const noise = makeNoiseKey(0x33);
+
+    const offCurve = new Uint8Array(valid.rawPubkey);
+    offCurve[64] = (offCurve[64] ?? 0) ^ 0x01;
+    expectErrorCode(
+      () =>
+        store.pinInitial({
+          hostId: "host-offcurve",
+          hostKeyEpoch: 1,
+          identityPubkey: offCurve,
+          noisePubkey: noise,
+        }),
+      "invalid_key_format",
+    );
+
+    const infinity = new Uint8Array(REMOTE_P256_PUBKEY_LEN);
+    infinity[0] = 0x04;
+    expectErrorCode(
+      () =>
+        store.pinInitial({
+          hostId: "host-inf",
+          hostKeyEpoch: 1,
+          identityPubkey: infinity,
+          noisePubkey: noise,
+        }),
+      "invalid_key_format",
+    );
+
+    store.pinInitial({
+      hostId: "host-rot",
+      hostKeyEpoch: 1,
+      identityPubkey: valid.rawPubkey,
+      noisePubkey: noise,
+    });
+    await expectAsyncErrorCode(
+      () =>
+        store.applyRotation({
+          protocolVersion: REMOTE_PROTOCOL_VERSION,
+          hostId: "host-rot",
+          prevHostKeyEpoch: 1,
+          newHostKeyEpoch: 2,
+          newHostIdentityPubkey: offCurve,
+          newHostNoisePubkey: makeNoiseKey(0x44),
+          issuedAtMs: 1000,
+          oldKeySignature: new Uint8Array(64),
+          newKeySignature: new Uint8Array(64),
+        }),
+      "invalid_key_format",
+    );
+  });
+
+  it("validates hostId before lookup, wraps SubtleCrypto errors, snapshots cert, and guards async rotation TOCTOU", async () => {
+    const host1 = await generateHostKeyPair();
+    const host2 = await generateHostKeyPair();
+    const host3 = await generateHostKeyPair();
+    const noise1 = makeNoiseKey(0x11);
+    const noise2 = makeNoiseKey(0x22);
+
+    const badIdStore = new HostKeyPinStore();
+    await expectAsyncErrorCode(
+      () =>
+        badIdStore.applyRotation({
+          protocolVersion: REMOTE_PROTOCOL_VERSION,
+          hostId: "bad host!\n",
+          prevHostKeyEpoch: 1,
+          newHostKeyEpoch: 2,
+          newHostIdentityPubkey: host2.rawPubkey,
+          newHostNoisePubkey: noise2,
+          issuedAtMs: 1000,
+          oldKeySignature: new Uint8Array(64),
+          newKeySignature: new Uint8Array(64),
+        }),
+      "invalid_identifier",
+    );
+
+    const throwingSubtle = {
+      generateKey: crypto.subtle.generateKey.bind(crypto.subtle),
+      exportKey: crypto.subtle.exportKey.bind(crypto.subtle),
+      sign: crypto.subtle.sign.bind(crypto.subtle),
+      importKey: async () => {
+        throw new Error("raw DOMException detail");
+      },
+      verify: crypto.subtle.verify.bind(crypto.subtle),
+    } as unknown as SubtleCrypto;
+    const errStore = new HostKeyPinStore(throwingSubtle);
+    errStore.pinInitial({
+      hostId: "host-err",
+      hostKeyEpoch: 1,
+      identityPubkey: host1.rawPubkey,
+      noisePubkey: noise1,
+    });
+    const errCert = await makeSignedRotationCert({
+      hostId: "host-err",
+      prevHostKeyEpoch: 1,
+      newHostKeyEpoch: 2,
+      oldPair: host1.pair,
+      oldRawPubkey: host1.rawPubkey,
+      newPair: host2.pair,
+      newRawPubkey: host2.rawPubkey,
+      newNoisePubkey: noise2,
+      issuedAtMs: 1000,
+    });
+    await expectAsyncErrorCode(() => errStore.applyRotation(errCert), "host_key_rotation_invalid");
+
+    let releaseVerify!: () => void;
+    let verifyStarted!: () => void;
+    const verifyGate = new Promise<void>((resolve) => {
+      releaseVerify = resolve;
+    });
+    const verifyEntered = new Promise<void>((resolve) => {
+      verifyStarted = resolve;
+    });
+    const gatedSubtle = {
+      generateKey: crypto.subtle.generateKey.bind(crypto.subtle),
+      exportKey: crypto.subtle.exportKey.bind(crypto.subtle),
+      sign: crypto.subtle.sign.bind(crypto.subtle),
+      importKey: crypto.subtle.importKey.bind(crypto.subtle),
+      verify: async (
+        algorithm: AlgorithmIdentifier | RsaPssParams | EcdsaParams,
+        key: CryptoKey,
+        signature: BufferSource,
+        data: BufferSource,
+      ) => {
+        verifyStarted();
+        await verifyGate;
+        return crypto.subtle.verify(algorithm, key, signature, data);
+      },
+    } as unknown as SubtleCrypto;
+
+    const adapter = new RemoteContinuityAdapter(
+      { enabled: true },
+      { subtle: gatedSubtle, hostId: "host-toctou", deviceId: "dev-1", deviceKeyEpoch: 1 },
+    );
+    adapter.pinHost({
+      hostId: "host-toctou",
+      hostKeyEpoch: 1,
+      identityPubkey: host1.rawPubkey,
+      noisePubkey: noise1,
+    });
+    const cert = await makeSignedRotationCert({
+      hostId: "host-toctou",
+      prevHostKeyEpoch: 1,
+      newHostKeyEpoch: 2,
+      oldPair: host1.pair,
+      oldRawPubkey: host1.rawPubkey,
+      newPair: host2.pair,
+      newRawPubkey: host2.rawPubkey,
+      newNoisePubkey: noise2,
+      issuedAtMs: 2000,
+    });
+    const mutableCert: HostKeyRotationCertificate = {
+      ...cert,
+      newHostIdentityPubkey: new Uint8Array(cert.newHostIdentityPubkey),
+    };
+    const pending = adapter.rotateHostKey(mutableCert);
+    await verifyEntered;
+    mutableCert.newHostIdentityPubkey.set(host3.rawPubkey);
+    adapter.disable();
+    releaseVerify();
+    await expectAsyncErrorCode(() => pending, "adapter_disabled");
+    adapter.enable();
+    expect(adapter.hostKeyPinStore.get("host-toctou")?.hostKeyEpoch).toBe(1);
+
+    const revAdapter = new RemoteContinuityAdapter(
+      { enabled: true },
+      { hostId: "host-rot-ticket", deviceId: "dev-1", deviceKeyEpoch: 1 },
+    );
+    revAdapter.pinHost({
+      hostId: "host-rot-ticket",
+      hostKeyEpoch: 1,
+      identityPubkey: host1.rawPubkey,
+      noisePubkey: noise1,
+    });
+    revAdapter.issueResumeTicket({
+      ticketId: "t-before-rot",
+      hostId: "host-rot-ticket",
+      hostKeyEpoch: 1,
+      deviceId: "dev-1",
+      deviceKeyEpoch: 1,
+      permissionEpoch: 0,
+      nowMs: 1000,
+    });
+    expect(revAdapter.ticketStore.getActiveCount()).toBe(1);
+    const rotCert = await makeSignedRotationCert({
+      hostId: "host-rot-ticket",
+      prevHostKeyEpoch: 1,
+      newHostKeyEpoch: 2,
+      oldPair: host1.pair,
+      oldRawPubkey: host1.rawPubkey,
+      newPair: host2.pair,
+      newRawPubkey: host2.rawPubkey,
+      newNoisePubkey: noise2,
+      issuedAtMs: 2000,
+    });
+    await revAdapter.rotateHostKey(rotCert);
+    expect(revAdapter.ticketStore.getActiveCount()).toBe(0);
+  });
+
+  it("prevents repeated activateRoute bypass and requires pin and authentication", async () => {
+    const adapter = new RemoteContinuityAdapter({ enabled: true });
+    expectErrorCode(
+      () => adapter.activateRoute("relay-1", "relay", 1, 1000, true),
+      "host_key_mismatch",
+    );
+    await pinDefaultHost(adapter, "host-1", 1);
+    expectErrorCode(
+      () => adapter.activateRoute("relay-1", "relay", 1, 1000, false),
+      "candidate_unauthenticated",
+    );
+    adapter.activateRoute("relay-1", "relay", 1, 1000, true);
+    expectErrorCode(
+      () => adapter.activateRoute("lan-2", "lan_direct", 2, 1100, true),
+      "invalid_state_transition",
+    );
+    adapter.disconnect("transport_lost", 1200);
+    expectErrorCode(
+      () => adapter.activateRoute("lan-3", "lan_direct", 3, 1300, true),
+      "invalid_state_transition",
+    );
+  });
+
+  it("enforces mobile:readonly write denials, web enrollment ban, and disabled disconnect fail-closed", async () => {
+    const roAdapter = new RemoteContinuityAdapter({ enabled: true });
+    await pinDefaultHost(roAdapter, "host-1", 1);
+    roAdapter.activateRoute("relay-1", "relay", 1, 1000, true);
+    expect(roAdapter.writeFrame(1, "read", 16, 1010)).toEqual({ accepted: true, canRetry: true });
+    for (const op of [
+      "send_message",
+      "approve",
+      "enroll_device",
+      "git_push",
+      "start_agent",
+      "git_commit",
+      "abort",
+      "update_settings",
+      "revoke_device",
+      "unknown",
+    ] as const) {
+      expectErrorCode(() => roAdapter.writeFrame(1, op, 16, 1020, "cid-1"), "permission_denied");
+    }
+
+    const stdAdapter = new RemoteContinuityAdapter({
+      enabled: true,
+      permissionScope: "mobile:standard",
+    });
+    await pinDefaultHost(stdAdapter, "host-1", 1);
+    stdAdapter.activateRoute("relay-1", "relay", 1, 1000, true);
+    expect(stdAdapter.writeFrame(1, "send_message", 32, 1010, "cid-2")).toEqual({
+      accepted: true,
+      canRetry: true,
+    });
+    expectErrorCode(
+      () => stdAdapter.writeFrame(1, "enroll_device", 32, 1020),
+      "permission_denied",
+    );
+
+    const attachAdapter = new RemoteContinuityAdapter({
+      enabled: true,
+      permissionScope: "desktop:attach",
+    });
+    await pinDefaultHost(attachAdapter, "host-1", 1);
+    attachAdapter.activateRoute("relay-1", "relay", 1, 1000, true);
+    expect(attachAdapter.writeFrame(1, "send_message", 32, 1010, "cid-3")).toEqual({
+      accepted: true,
+      canRetry: true,
+    });
+    expectErrorCode(
+      () => attachAdapter.writeFrame(1, "enroll_device", 32, 1020),
+      "permission_denied",
+    );
+
+    const disabledAdapter = new RemoteContinuityAdapter({ enabled: false });
+    expectErrorCode(
+      () => disabledAdapter.disconnect("user_abort", 500),
+      "adapter_disabled",
+    );
+    expectErrorCode(
+      () => disabledAdapter.disconnect("transport_lost", 500),
+      "adapter_disabled",
+    );
+    expect(disabledAdapter.snapshot().lifetimes.userTask).toBe("idle");
+    const revoked = disabledAdapter.disconnect("device_revoked", 500);
+    expect(revoked.wipedState).toBe(true);
+    expect(disabledAdapter.isRevoked()).toBe(true);
+  });
+
+  it("binds consumeResumeTicket to authoritative adapter state, shares one clock, exposes permission epoch bridge ops, and guards hostKeyPinStore", async () => {
+    const adapter = new RemoteContinuityAdapter(
+      { enabled: true },
+      { hostId: "host-1", deviceId: "dev-1", deviceKeyEpoch: 1, initialPermissionEpoch: 1 },
+    );
+    await pinDefaultHost(adapter, "host-1", 1);
+    adapter.activateRoute("relay-1", "relay", 1, 1000, true);
+    const bridge = createInProcessWorkerBridge(adapter);
+
+    adapter.disconnect("transport_lost", 2000);
+    expect(adapter.snapshot().highWaterNowMs).toBe(2000);
+    expectErrorCode(() => adapter.routeController.isRekeyRequired(1999), "clock_rollback_detected");
+    expectErrorCode(
+      () =>
+        adapter.issueResumeTicket({
+          ticketId: "t-old-clock",
+          hostId: "host-1",
+          hostKeyEpoch: 1,
+          deviceId: "dev-1",
+          deviceKeyEpoch: 1,
+          permissionEpoch: 1,
+          nowMs: 1999,
+        }),
+      "clock_rollback_detected",
+    );
+
+    adapter.issueResumeTicket({
+      ticketId: "t-auth",
+      hostId: "host-1",
+      hostKeyEpoch: 1,
+      deviceId: "dev-1",
+      deviceKeyEpoch: 1,
+      permissionEpoch: 1,
+      nowMs: 2500,
+    });
+    const epochRes = await bridge.postRequest({
+      requestId: "req-epoch",
+      workerKind: "dedicated_worker",
+      kind: "set_permission_epoch",
+      permissionEpoch: 2,
+    });
+    expect(epochRes.ok).toBe(true);
+    expect(adapter.ticketStore.getActiveCount()).toBe(0);
+    expectErrorCode(
+      () =>
+        adapter.consumeResumeTicket({
+          ticketId: "t-auth",
+          hostId: "host-1",
+          hostKeyEpoch: 1,
+          deviceId: "dev-1",
+          deviceKeyEpoch: 1,
+          permissionEpoch: 1,
+          newNoiseHandshakeCompleted: true,
+          carriesZeroRttWrite: false,
+          nowMs: 2600,
+        }),
+      "cursor_permission_recheck_required",
+    );
+
+    const recheckRes = await bridge.postRequest({
+      requestId: "req-recheck",
+      workerKind: "dedicated_worker",
+      kind: "complete_permission_recheck",
+      verifiedEpoch: 2,
+    });
+    expect(recheckRes.ok).toBe(true);
+
+    adapter.issueResumeTicket({
+      ticketId: "t-ok",
+      hostId: "host-1",
+      hostKeyEpoch: 1,
+      deviceId: "dev-1",
+      deviceKeyEpoch: 1,
+      permissionEpoch: 2,
+      nowMs: 2700,
+    });
+    adapter.bindDevice("dev-1", 2);
+    expect(adapter.ticketStore.getActiveCount()).toBe(0);
+
+    adapter.issueResumeTicket({
+      ticketId: "t-ok-2",
+      hostId: "host-1",
+      hostKeyEpoch: 1,
+      deviceId: "dev-1",
+      deviceKeyEpoch: 2,
+      permissionEpoch: 2,
+      nowMs: 2800,
+    });
+    const consumed = adapter.consumeResumeTicket({
+      ticketId: "t-ok-2",
+      hostId: "host-1",
+      hostKeyEpoch: 1,
+      deviceId: "dev-1",
+      deviceKeyEpoch: 2,
+      permissionEpoch: 2,
+      newNoiseHandshakeCompleted: true,
+      carriesZeroRttWrite: false,
+      nowMs: 2900,
+    });
+    expect(consumed.ticketId).toBe("t-ok-2");
+
+    adapter.disconnect("device_revoked", 3000);
+    expectErrorCode(() => adapter.hostKeyPinStore.get("host-1"), "device_revoked");
+    const extraHost = await generateHostKeyPair();
+    expectErrorCode(
+      () =>
+        adapter.hostKeyPinStore.pinInitial({
+          hostId: "host-2",
+          hostKeyEpoch: 1,
+          identityPubkey: extraHost.rawPubkey,
+          noisePubkey: makeNoiseKey(0x55),
+        }),
+      "device_revoked",
+    );
+  });
+
+  it("enforces lanDwellMs minimum 2000ms and resets dwell per candidate", () => {
+    expectErrorCode(
+      () => new MakeBeforeBreakRouteController({ lanDwellMs: REMOTE_LAN_DWELL_MS - 1 }),
+      "invalid_state_transition",
+    );
+    expectErrorCode(
+      () => new RemoteContinuityAdapter({ enabled: true, lanDwellMs: 500 }),
+      "invalid_state_transition",
+    );
+
+    const controller = new MakeBeforeBreakRouteController();
+    controller.activateInitialRoute("relay-1", "relay", 1, 1000, true);
+    controller.openCandidate({
+      routeId: "lan-a",
+      kind: "lan_direct",
+      generation: 2,
+      verifiedHostKeyMatchesPin: true,
+      candidateAuthenticated: true,
+      nowMs: 1000,
+    });
+    expect(controller.getLanStableSinceMs()).toBe(1000);
+    controller.openCandidate({
+      routeId: "lan-b",
+      kind: "lan_direct",
+      generation: 3,
+      verifiedHostKeyMatchesPin: true,
+      candidateAuthenticated: true,
+      nowMs: 2500,
+    });
+    expect(controller.getLanStableSinceMs()).toBe(2500);
+    expectErrorCode(
+      () => controller.promoteCandidate("lan-b", 2500 + REMOTE_LAN_DWELL_MS - 1),
+      "lan_dwell_incomplete",
+    );
+    controller.openCandidate({
+      routeId: "p2p-c",
+      kind: "p2p",
+      generation: 4,
+      verifiedHostKeyMatchesPin: true,
+      candidateAuthenticated: true,
+      nowMs: 4500,
+    });
+    expect(controller.getLanStableSinceMs()).toBeNull();
+  });
+
+  it("preserves rekey window across candidate promotion unless resetsRekeyWindow is true", () => {
+    const controller = new MakeBeforeBreakRouteController({ rekeyAfterBytes: 100, rekeyAfterMs: 5000 });
+    controller.activateInitialRoute("relay-1", "relay", 1, 1000, true);
+    controller.recordTraffic("tx", 60, 1100);
+    controller.openCandidate({
+      routeId: "p2p-2",
+      kind: "p2p",
+      generation: 2,
+      verifiedHostKeyMatchesPin: true,
+      candidateAuthenticated: true,
+      nowMs: 1200,
+    });
+    const promoted = controller.promoteCandidate("p2p-2", 1300);
+    expect(promoted.lastRekeyAtMs).toBe(1000);
+    expect(promoted.bytesSent).toBe(60);
+    expect(promoted.messagesSent).toBe(1);
+
+    controller.recordTraffic("tx", 40, 1400);
+    controller.openCandidate({
+      routeId: "p2p-3",
+      kind: "p2p",
+      generation: 3,
+      verifiedHostKeyMatchesPin: true,
+      candidateAuthenticated: true,
+      nowMs: 1500,
+    });
+    expectErrorCode(() => controller.promoteCandidate("p2p-3", 1600), "rekey_required");
+
+    controller.openCandidate({
+      routeId: "p2p-4",
+      kind: "p2p",
+      generation: 4,
+      verifiedHostKeyMatchesPin: true,
+      candidateAuthenticated: true,
+      resetsRekeyWindow: true,
+      nowMs: 1700,
+    });
+    const resetPromoted = controller.promoteCandidate("p2p-4", 1800);
+    expect(resetPromoted.lastRekeyAtMs).toBe(1800);
+    expect(resetPromoted.bytesSent).toBe(0);
+    expect(resetPromoted.messagesSent).toBe(0);
+  });
+
+  it("enforces safe-integer sums and prospective 1 GiB / 2^20 limits before accepting writes", async () => {
+    const controller = new MakeBeforeBreakRouteController();
+    controller.activateInitialRoute("relay-1", "relay", 1, 1000, true);
+    controller.recordTraffic("tx", 10, 1010);
+    expectErrorCode(
+      () => controller.recordTraffic("tx", Number.MAX_SAFE_INTEGER, 1020),
+      "rekey_required",
+    );
+    expect(controller.getActiveRoute()?.bytesSent).toBe(10);
+
+    const byteAdapter = new RemoteContinuityAdapter({ enabled: true });
+    await pinDefaultHost(byteAdapter, "host-1", 1);
+    byteAdapter.activateRoute("relay-1", "relay", 1, 1000, true);
+    byteAdapter.routeController.recordTraffic("tx", REMOTE_REKEY_AFTER_BYTES - 10, 1010);
+    expectErrorCode(() => byteAdapter.writeFrame(1, "read", 11, 1020), "rekey_required");
+    expect(byteAdapter.routeController.getActiveRoute()?.bytesSent).toBe(
+      REMOTE_REKEY_AFTER_BYTES - 10,
+    );
+
+    const msgAdapter = new RemoteContinuityAdapter({ enabled: true, rekeyAfterMessages: 2 });
+    await pinDefaultHost(msgAdapter, "host-1", 1);
+    msgAdapter.activateRoute("relay-1", "relay", 1, 1000, true);
+    expect(msgAdapter.writeFrame(1, "read", 1, 1010).accepted).toBe(true);
+    expect(msgAdapter.writeFrame(1, "read", 1, 1020).accepted).toBe(true);
+    expectErrorCode(() => msgAdapter.writeFrame(1, "read", 1, 1030), "rekey_required");
+  });
+
+  it("enforces strict runtime boolean validation and preserves requiresPermissionRecheck on clearAll", () => {
+    expectErrorCode(
+      () =>
+        new RemoteContinuityAdapter({
+          enabled: "true" as unknown as boolean,
+        }),
+      "invalid_state_transition",
+    );
+    expectErrorCode(
+      () =>
+        new RemoteContinuityAdapter({
+          enabled: true,
+          canApproveEnrollments: "false" as unknown as boolean,
+        }),
+      "web_scope_floor_violation",
+    );
+    expectErrorCode(
+      () =>
+        validateWorkerBridgeRequest({
+          requestId: "r-bool",
+          workerKind: "dedicated_worker",
+          kind: "consume_resume_ticket",
+          ticket: {
+            ticketId: "t1",
+            hostId: "h1",
+            hostKeyEpoch: 1,
+            deviceId: "d1",
+            deviceKeyEpoch: 1,
+            permissionEpoch: 0,
+            newNoiseHandshakeCompleted: "true",
+            carriesZeroRttWrite: "false",
+            nowMs: 1000,
+          },
+        }),
+      "ticket_zero_rtt_forbidden",
+    );
+    const controller = new MakeBeforeBreakRouteController();
+    controller.activateInitialRoute("relay-1", "relay", 1, 1000, true);
+    expectErrorCode(
+      () =>
+        controller.openCandidate({
+          routeId: "p2p-2",
+          kind: "p2p",
+          generation: 2,
+          verifiedHostKeyMatchesPin: "true" as unknown as boolean,
+          candidateAuthenticated: true,
+          nowMs: 1100,
+        }),
+      "host_key_mismatch",
+    );
+    expectErrorCode(
+      () =>
+        controller.openCandidate({
+          routeId: "p2p-2",
+          kind: "p2p",
+          generation: 2,
+          verifiedHostKeyMatchesPin: true,
+          candidateAuthenticated: true,
+          resetsRekeyWindow: "false" as unknown as boolean,
+          nowMs: 1100,
+        }),
+      "invalid_state_transition",
+    );
+
+    const cursorStore = new RemoteCursorStore(1);
+    cursorStore.setPermissionEpoch(2);
+    expect(cursorStore.snapshot().requiresPermissionRecheck).toBe(true);
+    cursorStore.clearAll();
+    expect(cursorStore.snapshot().requiresPermissionRecheck).toBe(true);
+    expectErrorCode(
+      () =>
+        cursorStore.applyEvent({
+          eventPermissionEpoch: 2,
+          uiApplied: true,
+          lastEventId: "g:1",
+        }),
+      "cursor_permission_recheck_required",
+    );
+  });
+
+  it("caps activeTickets after pruning and checks raw clientMessageId length", () => {
+    expect(REMOTE_MAX_ACTIVE_TICKETS).toBe(256);
+    const store = new ResumeTicketStore({ maxActiveTickets: 2 });
+    store.issue({
+      ticketId: "a1",
+      hostId: "h1",
+      hostKeyEpoch: 1,
+      deviceId: "d1",
+      deviceKeyEpoch: 1,
+      permissionEpoch: 0,
+      nowMs: 1000,
+    });
+    store.issue({
+      ticketId: "a2",
+      hostId: "h1",
+      hostKeyEpoch: 1,
+      deviceId: "d1",
+      deviceKeyEpoch: 1,
+      permissionEpoch: 0,
+      nowMs: 1001,
+    });
+    expectErrorCode(
+      () =>
+        store.issue({
+          ticketId: "a3",
+          hostId: "h1",
+          hostKeyEpoch: 1,
+          deviceId: "d1",
+          deviceKeyEpoch: 1,
+          permissionEpoch: 0,
+          nowMs: 1002,
+        }),
+      "ticket_invalid",
+    );
+    store.issue({
+      ticketId: "a4",
+      hostId: "h1",
+      hostKeyEpoch: 1,
+      deviceId: "d1",
+      deviceKeyEpoch: 1,
+      permissionEpoch: 0,
+      nowMs: 1000 + REMOTE_RESUME_TICKET_TTL_MS,
+    });
+    expect(store.getActiveCount()).toBe(2);
+
+    const paddedId = ` ${"x".repeat(256)}`;
+    expect(paddedId.trim().length).toBe(256);
+    expect(paddedId.length).toBe(257);
+    expect(canAutoRetry({ operation: "send_message", clientMessageId: paddedId })).toBe(false);
   });
 });
