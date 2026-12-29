@@ -1702,7 +1702,7 @@ pub async fn discover_agy_models_for_isolated_path(
         extra: BTreeMap::new(),
         remove: Vec::new(),
         subscription_only: false,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         clear_env: false,
     };
     discover_agy_models_with_options(bin_path, &child_env, extra_env, options).await
