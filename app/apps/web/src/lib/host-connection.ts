@@ -58,12 +58,18 @@ export async function probeHostHealth(
     authEpoch: getComposerDraftAuthEpoch(),
     connectionPeriod: store.connectionPeriod,
     hostInstanceId: store.hostInstanceId,
+    accountScope: store.accountScope,
+    origin: store.draftScope?.origin ?? null,
   };
   const isSameEpochAndPeriod = () => {
     const conn = useConnectionStore.getState();
     return (
       getComposerDraftAuthEpoch() === guard.authEpoch &&
       conn.connectionPeriod === guard.connectionPeriod &&
+      conn.accountScope === guard.accountScope &&
+      (guard.origin === null ||
+        conn.draftScope === null ||
+        conn.draftScope.origin === guard.origin) &&
       conn.auth !== "unauthorized"
     );
   };
@@ -71,13 +77,11 @@ export async function probeHostHealth(
   try {
     const health: HealthResponse = await withTimeout(client.getHealth(), timeoutMs);
     const current = useConnectionStore.getState();
-    if (
-      !isSameEpochAndPeriod() ||
-      current.hostOriginExpired ||
-      (health.instanceId !== undefined &&
-        current.hostInstanceId !== null &&
-        current.hostInstanceId !== health.instanceId)
-    ) {
+    const hostMatches =
+      current.hostInstanceId === null ||
+      current.hostInstanceId === guard.hostInstanceId ||
+      (health.instanceId !== undefined && current.hostInstanceId === health.instanceId);
+    if (!isSameEpochAndPeriod() || current.hostOriginExpired || !hostMatches) {
       return false;
     }
     current.markHealthy(now(), health);

@@ -611,16 +611,117 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
       expect(useConnectionStore.getState().disconnected).toBe(false);
       expect(useConnectionStore.getState().hostInstanceId).toBe("host-2");
 
-      useConnectionStore.setState({ disconnected: true, hostInstanceId: "host-2" });
-      const mismatchedProbe = probeHostHealth(
+      useConnectionStore.setState({
+        disconnected: true,
+        hostOriginExpired: false,
+        hostInstanceId: "boot-1",
+        accountScope: "acct-1",
+        draftScope: {
+          origin: "http://127.0.0.1:4318",
+          hostEnvironmentId: "env-1",
+          accountScope: "acct-1",
+          deviceId: null,
+        },
+      });
+      useComposerStore.getState().setText("sess-restart", "재시작 초안");
+      const sameOriginRestartProbe = probeHostHealth(
         {
           ...baseClient,
-          getHealth: vi.fn(async () => ({ ...baseHealth, instanceId: "host-1" })),
+          getHealth: vi.fn(async () => ({
+            ...baseHealth,
+            instanceId: "boot-2",
+            hostMode: "normal" as const,
+          })),
         },
         view.queryClient,
       );
-      await expect(mismatchedProbe).resolves.toBe(false);
+      await expect(sameOriginRestartProbe).resolves.toBe(true);
+      expect(useConnectionStore.getState().disconnected).toBe(false);
+      expect(useConnectionStore.getState().hostInstanceId).toBe("boot-2");
+      expect(useComposerStore.getState().drafts["sess-restart"]?.text).toBe("재시작 초안");
+
+      let resolveStaleHealth!: (h: typeof baseHealth) => void;
+      useConnectionStore.setState({ disconnected: true, hostInstanceId: "boot-1" });
+      const staleInstanceProbe = probeHostHealth(
+        {
+          ...baseClient,
+          getHealth: vi.fn(
+            () =>
+              new Promise<typeof baseHealth>((resolve) => {
+                resolveStaleHealth = resolve;
+              }),
+          ),
+        },
+        view.queryClient,
+      );
+      useConnectionStore.setState({ hostInstanceId: "boot-2" });
+      resolveStaleHealth({ ...baseHealth, instanceId: "boot-1", hostMode: "normal" });
+      await expect(staleInstanceProbe).resolves.toBe(false);
       expect(useConnectionStore.getState().disconnected).toBe(true);
+      expect(useConnectionStore.getState().hostInstanceId).toBe("boot-2");
+
+      let resolveOtherOriginHealth!: (h: typeof baseHealth) => void;
+      useConnectionStore.setState({
+        disconnected: true,
+        hostInstanceId: "boot-2",
+        accountScope: "acct-1",
+        draftScope: {
+          origin: "http://127.0.0.1:4318",
+          hostEnvironmentId: "env-1",
+          accountScope: "acct-1",
+          deviceId: null,
+        },
+      });
+      const switchedOriginProbe = probeHostHealth(
+        {
+          ...baseClient,
+          getHealth: vi.fn(
+            () =>
+              new Promise<typeof baseHealth>((resolve) => {
+                resolveOtherOriginHealth = resolve;
+              }),
+          ),
+        },
+        view.queryClient,
+      );
+      useConnectionStore.setState({
+        draftScope: {
+          origin: "http://other.localhost:4318",
+          hostEnvironmentId: "env-2",
+          accountScope: "acct-1",
+          deviceId: null,
+        },
+      });
+      resolveOtherOriginHealth({ ...baseHealth, instanceId: "boot-3", hostMode: "normal" });
+      await expect(switchedOriginProbe).resolves.toBe(false);
+      expect(useConnectionStore.getState().disconnected).toBe(true);
+      expect(useConnectionStore.getState().hostInstanceId).toBe("boot-2");
+
+      let resolveOtherAccountHealth!: (h: typeof baseHealth) => void;
+      useConnectionStore.setState({
+        disconnected: true,
+        hostInstanceId: "boot-2",
+        accountScope: "acct-1",
+        draftScope: null,
+      });
+      const switchedAccountProbe = probeHostHealth(
+        {
+          ...baseClient,
+          getHealth: vi.fn(
+            () =>
+              new Promise<typeof baseHealth>((resolve) => {
+                resolveOtherAccountHealth = resolve;
+              }),
+          ),
+        },
+        view.queryClient,
+      );
+      useConnectionStore.setState({ accountScope: "acct-2" });
+      resolveOtherAccountHealth({ ...baseHealth, instanceId: "boot-3", hostMode: "normal" });
+      await expect(switchedAccountProbe).resolves.toBe(false);
+      expect(useConnectionStore.getState().disconnected).toBe(true);
+      expect(useConnectionStore.getState().hostInstanceId).toBe("boot-2");
+      purgePersistedComposerDrafts();
 
       const guard = captureConnectionResponseGuard();
       expect(isConnectionResponseGuardCurrent(guard)).toBe(true);
