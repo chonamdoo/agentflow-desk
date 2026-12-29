@@ -3,6 +3,7 @@ package com.agentflow.mobile.ui.screens
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -78,6 +79,41 @@ internal object SchedulePreview {
         "Europe/London",
     )
 
+    private val namedTimezoneOffsetsMinutes = mapOf(
+        "kst" to 540,
+        "jst" to 540,
+        "pst" to -480,
+        "mst" to -420,
+        "cst" to -360,
+        "est" to -300,
+        "cet" to 60,
+    )
+
+    private val offsetRegex = Regex("""^([+-])(\d{1,2})(?::?(\d{2}))?$""")
+
+    fun resolveZoneId(timezone: String?): ZoneId? {
+        val trimmed = timezone?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase(Locale.ROOT)
+        namedTimezoneOffsetsMinutes[lower]?.let { mins ->
+            return ZoneOffset.ofTotalSeconds(mins * 60)
+        }
+        val stripped = when {
+            lower.startsWith("utc") -> trimmed.substring(3)
+            lower.startsWith("gmt") -> trimmed.substring(3)
+            else -> trimmed
+        }.trim()
+        offsetRegex.matchEntire(stripped)?.let { match ->
+            val sign = if (match.groupValues[1] == "-") -1 else 1
+            val hours = match.groupValues[2].toIntOrNull() ?: return null
+            val minutes = match.groupValues[3].takeIf { it.isNotEmpty() }?.toIntOrNull() ?: 0
+            if (hours > 14 || minutes > 59) return null
+            val totalMinutes = (sign * (hours * 60 + minutes)).coerceIn(-720, 840)
+            return runCatching { ZoneOffset.ofTotalSeconds(totalMinutes * 60) }.getOrNull()
+        }
+        return runCatching { ZoneId.of(trimmed) }.getOrNull()
+    }
+
     fun availableTimezones(initialTimezone: String?, defaultTimezone: String?): List<String> =
         buildList {
             initialTimezone?.trim()?.takeIf { it.isNotEmpty() && isValidTimezone(it) }?.let(::add)
@@ -86,10 +122,67 @@ internal object SchedulePreview {
             addAll(commonTimezones)
         }.distinct()
 
-    fun isValidTimezone(timezone: String): Boolean {
-        val trimmed = timezone.trim()
-        if (trimmed.isEmpty()) return false
-        return runCatching { ZoneId.of(trimmed) }.isSuccess
+    fun isValidTimezone(timezone: String): Boolean = resolveZoneId(timezone) != null
+
+    fun parseCronFixedTime(cron: String?): String? {
+        val fields = cron?.trim()?.split(Regex("\\s+"))?.filter { it.isNotEmpty() } ?: return null
+        if (fields.size != 5) return null
+        val minute = fields[0].toIntOrNull()?.takeIf { it in 0..59 } ?: return null
+        val hour = fields[1].toIntOrNull()?.takeIf { it in 0..23 } ?: return null
+        return String.format(Locale.ROOT, "%02d:%02d", hour, minute)
+    }
+
+    fun parseCronFixedDayOfMonth(cron: String?): Int? {
+        val fields = cron?.trim()?.split(Regex("\\s+"))?.filter { it.isNotEmpty() } ?: return null
+        if (fields.size != 5) return null
+        return fields[2].toIntOrNull()?.takeIf { it in 1..31 }
+    }
+
+    fun resolveTimeOfDay(timeOfDay: String?, cron: String?): String =
+        timeOfDay?.trim()?.takeIf(::isValidTimeOfDay)
+            ?: parseCronFixedTime(cron)
+            ?: "09:00"
+
+    fun resolveDayOfMonth(dayOfMonth: Int?, cron: String?): Int =
+        dayOfMonth?.takeIf { it in 1..31 }
+            ?: parseCronFixedDayOfMonth(cron)
+            ?: 1
+
+    fun resolveEffectiveCron(
+        mode: String?,
+        timeOfDay: String?,
+        daysOfWeek: List<Int>?,
+        dayOfMonth: Int?,
+        cron: String?,
+    ): String? {
+        val explicitCron = cron?.trim()?.takeIf { it.isNotEmpty() }
+        val modeKey = mode?.trim().orEmpty()
+        return when (modeKey) {
+            "off", "first_chat", "interval" -> null
+            "custom" -> explicitCron
+            "daily", "weekdays" ->
+                buildCronFromPreset(modeKey, resolveTimeOfDay(timeOfDay, explicitCron), daysOfWeek, dayOfMonth)
+            "weekly" -> {
+                val normalizedDays = daysOfWeek
+                    ?.filter { it in 0..7 }
+                    ?.map { if (it == 7) 0 else it }
+                    ?.distinct()
+                    ?.sorted()
+                    .orEmpty()
+                if (normalizedDays.isEmpty()) {
+                    explicitCron
+                        ?: buildCronFromPreset("weekdays", resolveTimeOfDay(timeOfDay, null), null, null)
+                } else {
+                    buildCronFromPreset("weekly", resolveTimeOfDay(timeOfDay, explicitCron), normalizedDays, null)
+                }
+            }
+            "monthly" -> {
+                val resolvedDom = resolveDayOfMonth(dayOfMonth, explicitCron)
+                buildCronFromPreset("monthly", resolveTimeOfDay(timeOfDay, explicitCron), null, resolvedDom)
+            }
+            "" -> explicitCron
+            else -> null
+        }
     }
 
     fun isValidTimeOfDay(raw: String): Boolean = timeRegex.matches(raw.trim())
@@ -166,7 +259,7 @@ internal object SchedulePreview {
     ): List<Long> {
         if (count <= 0) return emptyList()
         val parsed = parseCron(expression) ?: return emptyList()
-        val zone = runCatching { ZoneId.of(timezone.trim()) }.getOrNull() ?: return emptyList()
+        val zone = resolveZoneId(timezone) ?: return emptyList()
         val results = ArrayList<Long>(count)
         var cursor = Instant.ofEpochMilli(afterMs)
             .atZone(zone)
@@ -207,7 +300,7 @@ internal object SchedulePreview {
     }
 
     fun formatNextRuns(occurrences: List<Long>, timezone: String): String {
-        val zone = runCatching { ZoneId.of(timezone.trim()) }.getOrNull() ?: ZoneId.systemDefault()
+        val zone = resolveZoneId(timezone) ?: ZoneId.systemDefault()
         return occurrences.joinToString(" · ") { epochMs ->
             nextRunFormatter.format(Instant.ofEpochMilli(epochMs).atZone(zone))
         }

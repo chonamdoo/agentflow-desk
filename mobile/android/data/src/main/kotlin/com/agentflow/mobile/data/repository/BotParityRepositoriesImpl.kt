@@ -425,8 +425,8 @@ class BotOperationsRepositoryImpl @Inject constructor(
                 daysOfWeek = if (spec.includeSchedule) spec.daysOfWeek?.takeIf { it.isNotEmpty() } else null,
                 dayOfMonth = if (spec.includeSchedule) spec.dayOfMonth else null,
                 cron = if (spec.includeSchedule) spec.cron?.takeIf { it.isNotBlank() } else null,
-                timezone = spec.timezone.ifBlank { "Asia/Seoul" },
-                deepDrill = spec.deepDrill,
+                timezone = if (spec.includeTimezone) spec.timezone.trim().takeIf { it.isNotEmpty() } else null,
+                deepDrill = if (spec.includeDeepDrill) spec.deepDrill else null,
             ),
         )
         if (response.code() == 401) throw UnauthorizedSessionException()
@@ -445,8 +445,8 @@ class BotOperationsRepositoryImpl @Inject constructor(
             scheduleMode = if (spec.includeSchedule) spec.scheduleMode else null,
             timeOfDay = if (spec.includeSchedule) spec.timeOfDay else null,
             cron = if (spec.includeSchedule) spec.cron else null,
-            timezone = spec.timezone,
-            deepDrill = spec.deepDrill,
+            timezone = if (spec.includeTimezone) spec.timezone.trim().takeIf { it.isNotEmpty() } else null,
+            deepDrill = if (spec.includeDeepDrill) spec.deepDrill else false,
             paused = body.paused,
             state = body.state.ifBlank { if (body.paused) "paused" else "enabled" },
         )

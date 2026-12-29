@@ -353,6 +353,8 @@ data class RoutineWriteSpec(
     val paused: Boolean = false,
     val includePaused: Boolean = true,
     val includeSchedule: Boolean = true,
+    val includeTimezone: Boolean = true,
+    val includeDeepDrill: Boolean = true,
 )
 
 @Serializable

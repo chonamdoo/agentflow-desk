@@ -569,6 +569,8 @@ class BotParityMappersAndReposTest {
                 paused = false,
                 includePaused = false,
                 includeSchedule = false,
+                includeTimezone = false,
+                includeDeepDrill = false,
             ),
         ).getOrThrow()
         assertEquals(null, capturedPatch?.paused)
@@ -577,6 +579,8 @@ class BotParityMappersAndReposTest {
         assertEquals(null, capturedPatch?.daysOfWeek)
         assertEquals(null, capturedPatch?.dayOfMonth)
         assertEquals(null, capturedPatch?.cron)
+        assertEquals(null, capturedPatch?.timezone)
+        assertEquals(null, capturedPatch?.deepDrill)
     }
 
     @Test

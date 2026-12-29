@@ -102,6 +102,211 @@ class SchedulePreviewAndScreenTest {
         assertEquals(3, monthAlias.size)
         val leapDay = SchedulePreview.nextOccurrences("0 9 29 FEB *", "UTC", 3, fixedNowMs)
         assertEquals(3, leapDay.size)
+
+        assertEquals(java.time.ZoneOffset.ofHours(9), SchedulePreview.resolveZoneId("KST"))
+        assertEquals(java.time.ZoneOffset.ofHours(-8), SchedulePreview.resolveZoneId("PST"))
+        assertEquals(java.time.ZoneOffset.ofHours(1), SchedulePreview.resolveZoneId("CET"))
+        assertEquals(java.time.ZoneOffset.ofHoursMinutes(5, 30), SchedulePreview.resolveZoneId("UTC+05:30"))
+        assertNull(SchedulePreview.resolveZoneId(""))
+
+        assertEquals(
+            "0 14 * * *",
+            SchedulePreview.resolveEffectiveCron("daily", "14:00", null, null, "0 9 * * *"),
+        )
+        assertEquals(
+            "30 8 * * *",
+            SchedulePreview.resolveEffectiveCron("daily", null, null, null, "30 8 * * *"),
+        )
+        assertEquals(
+            "30 8 15 * *",
+            SchedulePreview.resolveEffectiveCron("monthly", null, null, null, "30 8 15 * *"),
+        )
+        assertEquals(
+            "15 10 * * 2,4",
+            SchedulePreview.resolveEffectiveCron("weekly", null, emptyList(), null, "15 10 * * 2,4"),
+        )
+        assertNull(SchedulePreview.resolveEffectiveCron("interval", "09:00", null, null, "0 9 * * *"))
+        assertNull(SchedulePreview.resolveEffectiveCron("off", "09:00", null, null, "0 9 * * *"))
+        assertNull(SchedulePreview.resolveEffectiveCron("first_chat", "09:00", null, null, "0 9 * * *"))
+        assertEquals(
+            "0 9 * * *",
+            SchedulePreview.resolveEffectiveCron("custom", null, null, null, "0 9 * * *"),
+        )
+    }
+
+    @Test
+    fun monthlyFromCronTitleOnlyEditPreservesScheduleTimezoneDeepDrillPausedAndBot() {
+        val monthly = BotRoutineSummary(
+            routineId = "rt-m15",
+            botId = "bot-a",
+            botName = "요약 봇",
+            title = "월간 리포트",
+            promptMd = "월간 정리",
+            scheduleMode = "monthly",
+            timeOfDay = null,
+            dayOfMonth = null,
+            cron = "30 8 15 * *",
+            timezone = "KST",
+            deepDrill = true,
+            paused = true,
+            state = "paused",
+        )
+        val updated = mutableListOf<Pair<String, RoutineWriteSpec>>()
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                SchedulesScreen(
+                    state = SchedulesUiState(timezone = "UTC", routines = persistentListOf(monthly)),
+                    bots = persistentListOf(botA),
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    nowMs = fixedNowMs,
+                    onRefresh = {},
+                    onQuickInputChange = {},
+                    onSelectQuickBot = {},
+                    onSetQuickDeepDrill = {},
+                    onParseQuickInput = {},
+                    onSubmitQuickCreate = {},
+                    onCreateRoutine = { _, _, _ -> },
+                    onUpdateRoutine = { botId, _, spec, done ->
+                        updated += botId to spec
+                        done()
+                    },
+                    onToggleRoutinePaused = { _, _, _ -> },
+                    onDeleteRoutine = { _, _ -> },
+                    onRunRoutineNow = { _, _ -> },
+                    onOpenBot = {},
+                    onBack = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("월간 리포트").performClick()
+        settleSheet()
+        composeRule.onNodeWithTag("routine-detail-next-runs").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("08:30", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("1월 15일 08:30", substring = true).assertIsDisplayed()
+
+        composeRule.onNodeWithTag("routine-detail-edit").performScrollTo().performClick()
+        settleSheet()
+        composeRule.onNodeWithTag("routine-day-of-month-input").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("15").assertIsDisplayed()
+        composeRule.onNodeWithText("08:30").assertIsDisplayed()
+        composeRule.onNodeWithTag("routine-title-input").performScrollTo().performTextClearance()
+        composeRule.onNodeWithTag("routine-title-input").performTextInput("월간 리포트 제목 수정")
+        composeRule.onNodeWithTag("routine-editor-save").performScrollTo().performClick()
+        settleSheet()
+
+        assertEquals(1, updated.size)
+        val (savedBotId, spec) = updated.first()
+        assertEquals("bot-a", savedBotId)
+        assertEquals("월간 리포트 제목 수정", spec.title)
+        assertEquals(false, spec.includeSchedule)
+        assertEquals(false, spec.includeTimezone)
+        assertEquals(false, spec.includeDeepDrill)
+        assertEquals(false, spec.includePaused)
+        assertEquals("KST", spec.timezone)
+    }
+
+    @Test
+    fun detailUsesPresetPriorityAndIgnoresStaleCronAndUnknownModePreservesFields() {
+        val staleInterval = BotRoutineSummary(
+            routineId = "rt-stale-int",
+            botId = "bot-a",
+            botName = "요약 봇",
+            title = "45분 간격",
+            scheduleMode = "interval",
+            cron = "0 9 * * *",
+            timezone = "UTC",
+            paused = false,
+            state = "enabled",
+        )
+        val staleDaily = BotRoutineSummary(
+            routineId = "rt-stale-daily",
+            botId = "bot-a",
+            botName = "요약 봇",
+            title = "웹 수정 매일",
+            scheduleMode = "daily",
+            timeOfDay = "14:00",
+            cron = "0 9 * * *",
+            timezone = "UTC",
+            paused = false,
+            state = "enabled",
+        )
+        val unknownMode = BotRoutineSummary(
+            routineId = "rt-unknown",
+            botId = "bot-a",
+            botName = "요약 봇",
+            title = "모드 없는 간격",
+            scheduleMode = null,
+            cron = null,
+            timezone = null,
+            paused = false,
+            state = "enabled",
+        )
+        val updated = mutableListOf<RoutineWriteSpec>()
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                SchedulesScreen(
+                    state = SchedulesUiState(
+                        timezone = "UTC",
+                        routines = persistentListOf(staleInterval, staleDaily, unknownMode),
+                    ),
+                    bots = persistentListOf(botA),
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    nowMs = fixedNowMs,
+                    onRefresh = {},
+                    onQuickInputChange = {},
+                    onSelectQuickBot = {},
+                    onSetQuickDeepDrill = {},
+                    onParseQuickInput = {},
+                    onSubmitQuickCreate = {},
+                    onCreateRoutine = { _, _, _ -> },
+                    onUpdateRoutine = { _, _, spec, done ->
+                        updated += spec
+                        done()
+                    },
+                    onToggleRoutinePaused = { _, _, _ -> },
+                    onDeleteRoutine = { _, _ -> },
+                    onRunRoutineNow = { _, _ -> },
+                    onOpenBot = {},
+                    onBack = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("45분 간격").performClick()
+        settleSheet()
+        composeRule.onNodeWithText("반복 간격 일정입니다.", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("09:00", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithText("닫기").performClick()
+        settleSheet()
+
+        composeRule.onNodeWithText("웹 수정 매일").performClick()
+        settleSheet()
+        composeRule.onNodeWithText("14:00", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("Cron: 0 9 * * *", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithText("닫기").performClick()
+        settleSheet()
+
+        composeRule.onNodeWithText("모드 없는 간격").performClick()
+        settleSheet()
+        composeRule.onNodeWithTag("routine-detail-edit").performScrollTo().performClick()
+        settleSheet()
+        composeRule.onNodeWithTag("routine-preserve-schedule-notice").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("routine-title-input").performScrollTo().performTextClearance()
+        composeRule.onNodeWithTag("routine-title-input").performTextInput("모드 없는 간격 수정")
+        composeRule.onNodeWithTag("routine-editor-save").performScrollTo().performClick()
+        settleSheet()
+
+        assertEquals(1, updated.size)
+        val spec = updated.first()
+        assertEquals(false, spec.includeSchedule)
+        assertEquals(false, spec.includeTimezone)
+        assertEquals(false, spec.includeDeepDrill)
+        assertEquals(false, spec.includePaused)
     }
 
     @Test
