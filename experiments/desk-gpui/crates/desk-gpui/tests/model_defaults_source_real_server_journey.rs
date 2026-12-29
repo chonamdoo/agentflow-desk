@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    AfStartRunOutcome, DeskClient, DeskConfig, DeskError, HostMode, ProjectSettingsPatch,
-    SessionContextUsageSummary, SetupCheck, SetupCheckState, SetupStatusResponse,
+    AfStartRunOutcome, CapabilityId, DeskClient, DeskConfig, DeskError, HostMode,
+    ProjectSettingsPatch, SessionContextUsageSummary, SetupCheck, SetupCheckState,
+    SetupStatusResponse, is_capability_available,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Entity, Keystroke, WindowBounds,
@@ -85,6 +86,10 @@ fn write_synthetic_clis(
         r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
   printf 'af 2.6.0\n'
+  exit 0
+fi
+if [ "$1" = "capabilities" ] && [ "$2" = "--json" ]; then
+  printf '{{"schema":1,"version":"2.6.0","capabilities":{{"stage_models":{{"supported":true,"syntax":"model_role_prefix"}}}}}}\n'
   exit 0
 fi
 if [ "$1" = "state-root" ]; then
@@ -1827,6 +1832,49 @@ pub fn run() {
                     })
                     .expect("assert ThreadPane unsupported and discovery-failed guards");
 
+                rt_flow.block_on(async {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        let snap = client_flow
+                            .get_snapshot()
+                            .await
+                            .expect("snapshot while waiting for af.stage_models");
+                        if is_capability_available(
+                            snap.capabilities.as_ref(),
+                            CapabilityId::AfStageModels,
+                        ) {
+                            break;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for af.stage_models capability: {:?}",
+                            snap.capabilities
+                        );
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+                backend_flow.refresh_snapshot();
+                wait_for_ui_diag(
+                    cx,
+                    "app capabilities include af.stage_models",
+                    |cx| {
+                        app_entity
+                            .read_with(cx, |app, _| {
+                                is_capability_available(
+                                    app.capabilities.as_ref(),
+                                    CapabilityId::AfStageModels,
+                                )
+                            })
+                            .unwrap_or(false)
+                    },
+                    |cx| {
+                        app_entity
+                            .read_with(cx, |app, _| format!("{:?}", app.capabilities))
+                            .unwrap_or_else(|_| "app_entity unavailable".to_string())
+                    },
+                )
+                .await;
+
                 let _ = ui_tx_flow.try_send(BackendMsg::OpenAfStartModal {
                     project_id: "proj-alpha".to_string(),
                 });
@@ -2389,7 +2437,19 @@ pub fn run() {
                         );
                     }
                     Err(DeskError::HttpStatus {
-                        status: 400 | 409 | 422,
+                        status: 409,
+                        message,
+                    }) => {
+                        let body: Value =
+                            serde_json::from_str(&message).expect("parse 409 error json");
+                        assert_eq!(
+                            body["error"]["code"].as_str(),
+                            Some("model_not_allowed"),
+                            "expected model_not_allowed for unsupported explicit model '{bad_model}', got: {message}"
+                        );
+                    }
+                    Err(DeskError::HttpStatus {
+                        status: 400 | 422,
                         message,
                     }) => {
                         assert!(
