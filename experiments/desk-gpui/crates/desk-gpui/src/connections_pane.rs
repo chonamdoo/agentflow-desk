@@ -6,9 +6,9 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
-    ConnectorGateState, ConnectorTransportMode, DeskClient, ExternalConnectorKind,
-    ExternalConnectorState, ExternalConnectorStatus, HostMode, McpConnectorSummary,
-    UnifiedConnectorsResponse,
+    ConnectionsCapabilitiesResponse, ConnectorGateState, ConnectorTransportMode, DeskClient,
+    ExternalConnectorKind, ExternalConnectorState, ExternalConnectorStatus, HostMode,
+    McpConnectorSummary, UnifiedConnectorsResponse,
 };
 use gpui::{
     Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
@@ -79,6 +79,7 @@ pub struct ConnectionsPane {
     _ops_observer: gpui::Subscription,
     pub connectors: Vec<ExternalConnectorStatus>,
     pub mcp_connectors: Vec<McpConnectorSummary>,
+    pub connections_capabilities: Option<ConnectionsCapabilitiesResponse>,
     pub gate: ConnectorGateState,
     pub host_mode: HostMode,
     pub estop_active: bool,
@@ -224,6 +225,7 @@ impl ConnectionsPane {
             _ops_observer,
             connectors: Vec::new(),
             mcp_connectors: Vec::new(),
+            connections_capabilities: None,
             gate: ConnectorGateState::default(),
             host_mode: HostMode::Normal,
             estop_active: false,
@@ -262,6 +264,20 @@ impl ConnectionsPane {
         self.ops_view.update(cx, |ops, cx| {
             ops.set_capabilities(capabilities, cx);
         });
+    }
+
+    pub fn set_connections_capabilities(
+        &mut self,
+        capabilities: Option<ConnectionsCapabilitiesResponse>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connections_capabilities != capabilities {
+            self.connections_capabilities = capabilities.clone();
+            self.ops_view.update(cx, |ops, cx| {
+                ops.set_connections_capabilities(capabilities, cx);
+            });
+            cx.notify();
+        }
     }
 
     pub fn set_backend_context(
@@ -540,11 +556,15 @@ impl ConnectionsPane {
                                     .child(status_pill(palette, "●", state_label, state_tone)),
                             )
                             .when_some(
-                                crate::connections_hub::connector_capability_label(item),
+                                crate::connections_hub::connector_capability_label_with_capabilities(
+                                    item,
+                                    self.connections_capabilities.as_ref(),
+                                ),
                                 |col, cap| {
                                     let show_approval_lock = kind == ExternalConnectorKind::Gmail
-                                        && crate::connections_hub::gmail_scopes_allow_send(
-                                            &item.scopes,
+                                        && crate::connections_hub::connector_supports_outbound_send_with_capabilities(
+                                            item,
+                                            self.connections_capabilities.as_ref(),
                                         );
                                     col.child(
                                         div()
@@ -906,7 +926,7 @@ impl Render for ConnectionsPane {
                             div()
                                 .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg3))
-                                .child("메신저·이메일·소셜 계정을 아웃바운드 전용 연결로 안전하게 관리합니다. 외부 발송은 항상 소유자 미리보기 승인 후에만 실행됩니다."),
+                                .child("메신저·이메일·소셜 계정을 서버가 허용한 권한 범위 안에서 관리합니다. 외부 발송·게시는 항상 소유자 미리보기 승인 후에만 실행됩니다."),
                         ),
                 )
                 .child(self.probe_children(
@@ -1124,7 +1144,7 @@ impl Render for ConnectionsPane {
             .child(self.render_section(
                 (
                     "이메일 · 소셜",
-                    "Gmail (권한별 읽기·초안·승인 후 답장 발송) · IMAP (읽기 전용 · SMTP 발송 미지원) · X · Threads (승인 후 게시) · LinkedIn",
+                    "Gmail (수신·초안·승인 후 발송) · IMAP (읽기 전용 · SMTP 발송 미지원) · Threads (수신 · 승인 후 게시) · X · LinkedIn (메시지 수신 미지원 · 승인 후 게시)",
                 ),
                 &email_social_items,
                 ExternalConnectorKind::Gmail,

@@ -3329,6 +3329,7 @@ pub struct DeskApp {
     settings_page: SettingsPage,
     connections_hub_tab: connections_hub::ConnectionsHubTab,
     connections_hub_tab_focus: [FocusHandle; 3],
+    external_bots_hub: connections_hub::ExternalBotsHubState,
     settings_single_column: bool,
     settings_detail_open: bool,
     review_outcomes: review_outcomes::ReviewOutcomes,
@@ -4258,8 +4259,7 @@ impl DeskApp {
                         }
                         RemoteAttachAttemptEvent::Failed(failure) => {
                             app.previous_problems.reset_connection();
-                            app.surface_state
-                                .on_transport_closed(failure.reason.clone());
+                            app.handle_transport_closed(failure.reason.clone(), cx);
                             app.clear_approvals_and_queue_on_disconnect(cx);
                             app.factory_stop
                                 .update(cx, |control, cx| control.bind(None, cx));
@@ -5821,6 +5821,7 @@ impl DeskApp {
         });
 
         let backend_conn_refresh = backend.clone();
+        let conn_caps_refresh_tx = backend.ui_tx.clone();
         let backend_conn_test = backend.clone();
         let backend_conn_sync = backend.clone();
         let backend_conn_delete = backend.clone();
@@ -5834,6 +5835,8 @@ impl DeskApp {
                 ConnectionsPaneCallbacks {
                     on_refresh: Arc::new(move || {
                         backend_conn_refresh.refresh_connectors();
+                        let _ = conn_caps_refresh_tx
+                            .try_send(BackendMsg::RefreshConnectionsCapabilities);
                     }),
                     on_open_wizard: Arc::new(move |kind| {
                         let _ = conn_wizard_tx.try_send(BackendMsg::OpenConnectWizard(kind));
@@ -6135,14 +6138,18 @@ impl DeskApp {
             backend.load_hidden_problems(path, epoch);
         }
 
+        let initial_disconnect_reason =
+            if initial_server_error.is_some() || initial_remote_attach_progress.is_some() {
+                Some(
+                    initial_server_error
+                        .clone()
+                        .unwrap_or_else(|| "원격 서버에 붙지 못했습니다".to_string()),
+                )
+            } else {
+                None
+            };
         let mut surface_state = SurfaceState::default();
-        if initial_server_error.is_some() || initial_remote_attach_progress.is_some() {
-            surface_state.on_transport_closed(
-                initial_server_error
-                    .clone()
-                    .unwrap_or_else(|| "원격 서버에 붙지 못했습니다".to_string()),
-            );
-        } else {
+        if initial_disconnect_reason.is_none() {
             surface_state.on_heartbeat_ok(clock_now());
         }
         if let Some(mode) = initial_host_mode {
@@ -7012,6 +7019,7 @@ impl DeskApp {
             settings_page: SettingsPage::Native(SettingsTab::General),
             connections_hub_tab: connections_hub::ConnectionsHubTab::Mcp,
             connections_hub_tab_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+            external_bots_hub: connections_hub::ExternalBotsHubState::default(),
             settings_single_column: false,
             settings_detail_open: false,
             review_outcomes: Default::default(),
@@ -7169,6 +7177,10 @@ impl DeskApp {
             project_detail_context_menu_focus: cx.focus_handle(),
             is_standalone_server: initial_is_standalone,
         };
+
+        if let Some(reason) = initial_disconnect_reason {
+            app.handle_transport_closed(reason, cx);
+        }
 
         if let Some(sid) = initial_session_id.clone()
             && initial_server_error.is_none()
@@ -10415,10 +10427,56 @@ impl DeskApp {
         )
     }
 
-    fn ensure_connections_hydrated(&mut self, force: bool) {
+    fn handle_transport_closed(&mut self, reason: impl Into<String>, cx: &mut Context<Self>) {
+        self.surface_state.on_transport_closed(reason);
+        self.reset_external_bots_on_disconnect(cx);
+    }
+
+    fn reset_external_bots_on_disconnect(&mut self, cx: &mut Context<Self>) {
+        self.hydration.connections_hydrated = false;
+        self.external_bots_hub.reset();
+        self.connections_pane.update(cx, |pane, cx| {
+            pane.set_connections_capabilities(None, cx);
+        });
+    }
+
+    fn begin_connections_capabilities_refresh(&mut self, cx: &mut Context<Self>) {
+        let caps_seq = self.external_bots_hub.begin_capabilities_load();
+        self.connections_pane.update(cx, |pane, cx| {
+            pane.set_connections_capabilities(None, cx);
+        });
+        self.backend.refresh_connections_capabilities(caps_seq);
+    }
+
+    fn ensure_connections_hydrated(&mut self, force: bool, cx: &mut Context<Self>) {
         if force || !self.hydration.connections_hydrated {
             self.hydration.connections_hydrated = true;
             self.backend.refresh_connectors();
+            self.begin_connections_capabilities_refresh(cx);
+            if force
+                || matches!(
+                    self.external_bots_hub.bots_state,
+                    connections_hub::ExternalBotsLoadState::Idle
+                )
+            {
+                self.external_bots_hub.bots_state = connections_hub::ExternalBotsLoadState::Loading;
+            }
+            let bots_seq = self.external_bots_hub.next_external_bots_req_seq();
+            self.backend.refresh_external_paired_bots(bots_seq);
+        }
+    }
+
+    fn ensure_external_bots_hydrated(&mut self, force: bool, cx: &mut Context<Self>) {
+        if force
+            || matches!(
+                self.external_bots_hub.bots_state,
+                connections_hub::ExternalBotsLoadState::Idle
+            )
+        {
+            self.external_bots_hub.bots_state = connections_hub::ExternalBotsLoadState::Loading;
+            self.begin_connections_capabilities_refresh(cx);
+            let bots_seq = self.external_bots_hub.next_external_bots_req_seq();
+            self.backend.refresh_external_paired_bots(bots_seq);
         }
     }
 
@@ -11242,7 +11300,7 @@ impl DeskApp {
         });
         if page == SettingsPage::Connections {
             self.ensure_mcp_marketplace_hydrated(true);
-            self.ensure_connections_hydrated(true);
+            self.ensure_connections_hydrated(true, cx);
         }
         if page == SettingsPage::Native(SettingsTab::Models) {
             self.backend.refresh_provider_accounts();
@@ -11673,7 +11731,7 @@ impl DeskApp {
                 });
             }
             CenterMode::Connections => {
-                self.backend.refresh_connectors();
+                self.ensure_connections_hydrated(true, cx);
                 self.ensure_mcp_marketplace_hydrated(true);
                 self.connections_pane.update(cx, |pane, cx| {
                     pane.reload_ops(cx);
@@ -11703,7 +11761,7 @@ impl DeskApp {
             CenterMode::Settings => {
                 self.backend.refresh_settings_document();
                 if self.is_connections_surface_active() {
-                    self.backend.refresh_connectors();
+                    self.ensure_connections_hydrated(true, cx);
                     self.ensure_mcp_marketplace_hydrated(true);
                     self.connections_pane.update(cx, |pane, cx| {
                         pane.reload_ops(cx);
@@ -11999,6 +12057,7 @@ impl DeskApp {
             self.setup_state.reset_for_new_connection();
             self.hydration.connections_hydrated = false;
             self.hydration.mcp_marketplace_hydrated = false;
+            self.reset_external_bots_on_disconnect(cx);
             self.provider_accounts_state = ProviderAccountsViewState {
                 display_lang: self.display_lang,
                 ..Default::default()
@@ -12207,7 +12266,7 @@ impl DeskApp {
                     self.center_mode,
                     self.show_connect_wizard,
                 ) {
-                    self.ensure_connections_hydrated(true);
+                    self.ensure_connections_hydrated(true, cx);
                 } else {
                     self.hydration.connections_hydrated = false;
                 }
@@ -12313,7 +12372,7 @@ impl DeskApp {
                 self.previous_problems.reset_connection();
                 self.server_error = Some(err.clone());
                 self.sync_first_run_af_notice();
-                self.surface_state.on_transport_closed(err);
+                self.handle_transport_closed(err, cx);
                 self.connect_wizard_modal.update(cx, |modal, cx| {
                     modal.reset_for_reconnect(modal.is_remote, cx);
                 });
@@ -12354,7 +12413,7 @@ impl DeskApp {
                 }
                 self.previous_problems.reset_connection();
                 self.stop_remote_login(cx);
-                self.surface_state.on_transport_closed(reason.clone());
+                self.handle_transport_closed(reason.clone(), cx);
                 self.connect_wizard_modal.update(cx, |modal, cx| {
                     modal.reset_for_reconnect(modal.is_remote, cx);
                 });
@@ -12412,7 +12471,7 @@ impl DeskApp {
                 self.previous_problems.reset_connection();
                 self.forget_carried_draft();
                 self.stop_remote_login(cx);
-                self.surface_state.on_transport_closed(reason.clone());
+                self.handle_transport_closed(reason.clone(), cx);
                 self.connect_wizard_modal.update(cx, |modal, cx| {
                     modal.reset_for_reconnect(modal.is_remote, cx);
                 });
@@ -12516,6 +12575,7 @@ impl DeskApp {
                     self.automations_pane
                         .update(cx, |pane, cx| pane.set_context(None, None, None, cx));
                     self.close_mcp_install_modal_and_clear_secrets(cx);
+                    self.reset_external_bots_on_disconnect(cx);
                 }
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = is_connected;
@@ -12618,7 +12678,7 @@ impl DeskApp {
                                         });
                                     }
                                     CenterMode::Connections => {
-                                        self.backend.refresh_connectors();
+                                        self.ensure_connections_hydrated(true, cx);
                                         self.ensure_mcp_marketplace_hydrated(true);
                                         self.connections_pane.update(cx, |pane, cx| {
                                             pane.reload_ops(cx);
@@ -12627,7 +12687,7 @@ impl DeskApp {
                                     CenterMode::Settings => {
                                         self.backend.refresh_settings_document();
                                         if self.is_connections_surface_active() {
-                                            self.backend.refresh_connectors();
+                                            self.ensure_connections_hydrated(true, cx);
                                             self.ensure_mcp_marketplace_hydrated(true);
                                             self.connections_pane.update(cx, |pane, cx| {
                                                 pane.reload_ops(cx);
@@ -12693,8 +12753,9 @@ impl DeskApp {
                         self.reset_live_surface_for_transition(None, cx);
                         self.ensured_orchestrator = false;
                         self.active_session_usage_sync.clear();
-                        self.surface_state.on_transport_closed(
+                        self.handle_transport_closed(
                             crate::banners::format_disconnect_reason_ko("realtime disconnected"),
+                            cx,
                         );
                         self.home_project_request_state.dismiss();
                         self.pending_target_suggestion = None;
@@ -13206,6 +13267,11 @@ impl DeskApp {
             }
             BackendMsg::ConnectorsChanged => {
                 self.backend.refresh_connectors();
+                if self.is_connections_surface_active() {
+                    self.begin_connections_capabilities_refresh(cx);
+                    let bots_seq = self.external_bots_hub.next_external_bots_req_seq();
+                    self.backend.refresh_external_paired_bots(bots_seq);
+                }
                 if self.center_mode == CenterMode::Bots
                     && let Some(bot_id) = self.active_bot_id.clone()
                 {
@@ -14081,7 +14147,7 @@ impl DeskApp {
             }
             BackendMsg::OpenConnectWizard(kind) => {
                 let target_kind = kind.unwrap_or(ExternalConnectorKind::Slack);
-                self.ensure_connections_hydrated(false);
+                self.ensure_connections_hydrated(false, cx);
                 let is_remote = self.connection_mode.is_remote();
                 let gate_blocked = !self.surface_state.can_start_work()
                     || self.bots_estop
@@ -14134,6 +14200,56 @@ impl DeskApp {
                     });
                 }
             },
+            BackendMsg::RefreshConnectionsCapabilities => {
+                self.begin_connections_capabilities_refresh(cx);
+                cx.notify();
+            }
+            BackendMsg::ConnectionsCapabilitiesLoaded { seq, result } => {
+                if !self
+                    .external_bots_hub
+                    .apply_capabilities_result_with_seq(seq, result)
+                {
+                    return;
+                }
+                let caps = self.external_bots_hub.capabilities.clone();
+                self.connections_pane.update(cx, |pane, cx| {
+                    pane.set_connections_capabilities(caps, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::ExternalPairedBotsLoaded { seq, result } => {
+                if self
+                    .external_bots_hub
+                    .apply_bots_result_with_seq(seq, result)
+                {
+                    cx.notify();
+                }
+            }
+            BackendMsg::ExternalBotPairingCodeIssued { seq, result } => {
+                if self
+                    .external_bots_hub
+                    .apply_issued_code_with_seq(seq, result)
+                {
+                    cx.notify();
+                }
+            }
+            BackendMsg::ExternalBotRevoked {
+                seq,
+                bot_id,
+                result,
+            } => {
+                let should_refresh = result.is_ok();
+                if self
+                    .external_bots_hub
+                    .apply_revoked_bot_with_seq(seq, &bot_id, result)
+                {
+                    if should_refresh {
+                        let bots_seq = self.external_bots_hub.next_external_bots_req_seq();
+                        self.backend.refresh_external_paired_bots(bots_seq);
+                    }
+                    cx.notify();
+                }
+            }
             BackendMsg::ConnectorUpserted {
                 request_gen,
                 result,
@@ -14362,6 +14478,7 @@ impl DeskApp {
                 self.mobile_pairing_view.update(cx, |view, cx| {
                     view.on_connection_generation_changed(cx);
                 });
+                self.reset_external_bots_on_disconnect(cx);
                 self.add_project_modal
                     .update(cx, |m, cx| m.invalidate_in_flight(cx));
                 self.thread_pane
@@ -16904,7 +17021,7 @@ impl DeskApp {
                     self.hydration.bots_dirty = false;
                     self.backend.refresh_bots();
                 }
-                self.ensure_connections_hydrated(false);
+                self.ensure_connections_hydrated(false, cx);
                 self.ensure_qa_hydrated(None, None);
                 self.backend.load_bot_scope(bot_id);
                 self.backend.refresh_computer_status();
@@ -16923,7 +17040,7 @@ impl DeskApp {
                     self.hydration.bots_dirty = false;
                     self.backend.refresh_bots();
                 }
-                self.ensure_connections_hydrated(false);
+                self.ensure_connections_hydrated(false, cx);
                 self.ensure_qa_hydrated(None, None);
                 self.read_room(room_id, cx);
                 self.sync_sidebar_selection(cx);
@@ -16956,6 +17073,10 @@ impl DeskApp {
                         .iter()
                         .map(room_summary_to_sidebar_item)
                         .collect();
+                    let available_room_ids: Vec<String> =
+                        sidebar_rooms.iter().map(|r| r.room_id.clone()).collect();
+                    self.external_bots_hub
+                        .sync_selected_rooms(&available_room_ids);
                     self.task_pane.update(cx, |pane, cx| {
                         pane.rooms = sidebar_rooms;
                         cx.notify();
@@ -23589,7 +23710,7 @@ impl DeskApp {
             }
             CenterMode::Connections => {
                 self.ensure_mcp_marketplace_hydrated(true);
-                self.ensure_connections_hydrated(true);
+                self.ensure_connections_hydrated(true, cx);
                 self.connections_pane.read(cx).focus_handle.focus(window);
             }
             CenterMode::Schedule => {
@@ -23664,7 +23785,7 @@ impl DeskApp {
             CenterMode::Settings => {
                 if self.is_connections_surface_active() {
                     self.ensure_mcp_marketplace_hydrated(true);
-                    self.ensure_connections_hydrated(true);
+                    self.ensure_connections_hydrated(true, cx);
                 }
             }
             CenterMode::Setup => {
@@ -23763,7 +23884,7 @@ impl DeskApp {
             .update(cx, |pane, cx| pane.focus_composer(window, cx));
         self.hydration.bots_dirty = false;
         self.backend.refresh_bots();
-        self.ensure_connections_hydrated(false);
+        self.ensure_connections_hydrated(false, cx);
         self.ensure_qa_hydrated(None, None);
         self.sync_status_bar_usage(false);
         cx.notify();
@@ -28339,9 +28460,11 @@ impl DeskApp {
                             this.ensure_mcp_marketplace_hydrated(false);
                         }
                         connections_hub::ConnectionsHubTab::Channels => {
-                            this.ensure_connections_hydrated(false);
+                            this.ensure_connections_hydrated(false, cx);
                         }
-                        connections_hub::ConnectionsHubTab::ExternalBots => {}
+                        connections_hub::ConnectionsHubTab::ExternalBots => {
+                            this.ensure_external_bots_hydrated(false, cx);
+                        }
                     }
                     cx.notify();
                 });
@@ -28351,37 +28474,168 @@ impl DeskApp {
             theme::workspace_content::settings(wide_content),
             div().flex().flex_col().child(tab_header),
         );
-        let content = match active_tab {
-            connections_hub::ConnectionsHubTab::Mcp => {
-                render_fill_column().child(render_block_scroll_viewport(
-                    "settings-body-scroll",
-                    &self.settings_scroll,
-                    ui_components::render_workspace_content(
-                        theme::workspace_content::settings(wide_content),
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(self.mcp_marketplace_pane.clone()),
-                    ),
-                ))
-            }
-            connections_hub::ConnectionsHubTab::Channels => {
-                render_fill_clip().child(self.connections_pane.clone())
-            }
-            connections_hub::ConnectionsHubTab::ExternalBots => {
-                render_fill_column().child(render_block_scroll_viewport(
-                    "settings-body-scroll",
-                    &self.settings_scroll,
-                    ui_components::render_workspace_content(
-                        theme::workspace_content::settings(wide_content),
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(connections_hub::render_external_bots_tab(palette)),
-                    ),
-                ))
-            }
-        };
+        let content =
+            match active_tab {
+                connections_hub::ConnectionsHubTab::Mcp => {
+                    render_fill_column().child(render_block_scroll_viewport(
+                        "settings-body-scroll",
+                        &self.settings_scroll,
+                        ui_components::render_workspace_content(
+                            theme::workspace_content::settings(wide_content),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(self.mcp_marketplace_pane.clone()),
+                        ),
+                    ))
+                }
+                connections_hub::ConnectionsHubTab::Channels => {
+                    render_fill_clip().child(self.connections_pane.clone())
+                }
+                connections_hub::ConnectionsHubTab::ExternalBots => {
+                    let gate_blocked = !self.surface_state.can_start_work()
+                        || self.bots_estop
+                        || self.latest_gate.blocked;
+                    let available_rooms: Vec<(String, String)> = self
+                        .task_pane
+                        .read(cx)
+                        .rooms
+                        .iter()
+                        .map(|r| (r.room_id.clone(), r.name.clone()))
+                        .collect();
+                    let now_ms = now_epoch_ms();
+                    let weak_refresh = cx.weak_entity();
+                    let weak_toggle_room = cx.weak_entity();
+                    let weak_issue = cx.weak_entity();
+                    let weak_copy = cx.weak_entity();
+                    let weak_dismiss = cx.weak_entity();
+                    let weak_request_revoke = cx.weak_entity();
+                    let weak_confirm_revoke = cx.weak_entity();
+                    let weak_cancel_revoke = cx.weak_entity();
+                    let callbacks = connections_hub::ExternalBotsTabCallbacks {
+                        on_refresh: std::rc::Rc::new(move |_, cx| {
+                            let _ = weak_refresh.update(cx, |this, cx| {
+                                this.ensure_external_bots_hydrated(true, cx);
+                                cx.notify();
+                            });
+                        }),
+                        on_toggle_room: std::rc::Rc::new(move |room_id, _, cx| {
+                            let _ = weak_toggle_room.update(cx, |this, cx| {
+                                this.external_bots_hub.toggle_selected_room(&room_id);
+                                cx.notify();
+                            });
+                        }),
+                        on_issue_code: std::rc::Rc::new(move |_, cx| {
+                            let _ = weak_issue.update(cx, |this, cx| {
+                                let blocked = !this.surface_state.can_start_work()
+                                    || this.bots_estop
+                                    || this.latest_gate.blocked;
+                                let current_room_ids: Vec<String> = this
+                                    .task_pane
+                                    .read(cx)
+                                    .rooms
+                                    .iter()
+                                    .map(|r| r.room_id.clone())
+                                    .collect();
+                                this.external_bots_hub
+                                    .sync_selected_rooms(&current_room_ids);
+                                let allowed_room_ids = this
+                                    .external_bots_hub
+                                    .selected_rooms_for_issue(&current_room_ids);
+                                if allowed_room_ids.is_empty()
+                                    || !this.external_bots_hub.can_issue_pairing_code(blocked)
+                                {
+                                    return;
+                                }
+                                let seq = this.external_bots_hub.begin_pairing_code_issue();
+                                this.backend
+                                    .issue_external_bot_pairing_code(seq, allowed_room_ids);
+                                cx.notify();
+                            });
+                        }),
+                        on_copy_code: std::rc::Rc::new(move |code, _, cx| {
+                            let _ = weak_copy.update(cx, |this, cx| {
+                                let expired =
+                                    this.external_bots_hub.issued_code.as_ref().is_none_or(
+                                        |issued| {
+                                            connections_hub::is_issued_code_expired(
+                                                issued,
+                                                now_epoch_ms(),
+                                            )
+                                        },
+                                    );
+                                if expired {
+                                    cx.notify();
+                                    return;
+                                }
+                                cx.write_to_clipboard(ClipboardItem::new_string(code));
+                                this.external_bots_hub.code_copied = true;
+                                this.external_bots_hub.action_notice =
+                                    Some("참여 키를 클립보드에 복사했습니다.".to_string());
+                                this.external_bots_hub.action_error = None;
+                                cx.notify();
+                            });
+                        }),
+                        on_dismiss_code: std::rc::Rc::new(move |_, cx| {
+                            let _ = weak_dismiss.update(cx, |this, cx| {
+                                this.external_bots_hub.issued_code = None;
+                                this.external_bots_hub.code_copied = false;
+                                cx.notify();
+                            });
+                        }),
+                        on_request_revoke: std::rc::Rc::new(move |bot_id, _, cx| {
+                            let _ = weak_request_revoke.update(cx, |this, cx| {
+                                let blocked = !this.surface_state.can_start_work()
+                                    || this.bots_estop
+                                    || this.latest_gate.blocked;
+                                if this
+                                    .external_bots_hub
+                                    .request_revoke_confirm(&bot_id, blocked)
+                                {
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                        on_confirm_revoke: std::rc::Rc::new(move |bot_id, _, cx| {
+                            let _ = weak_confirm_revoke.update(cx, |this, cx| {
+                                let blocked = !this.surface_state.can_start_work()
+                                    || this.bots_estop
+                                    || this.latest_gate.blocked;
+                                if let Some(revoke_seq) = this
+                                    .external_bots_hub
+                                    .begin_confirmed_revoke(&bot_id, blocked)
+                                {
+                                    this.backend.revoke_external_paired_bot(revoke_seq, bot_id);
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                        on_cancel_revoke: std::rc::Rc::new(move |_, cx| {
+                            let _ = weak_cancel_revoke.update(cx, |this, cx| {
+                                this.external_bots_hub.cancel_revoke_confirm();
+                                cx.notify();
+                            });
+                        }),
+                    };
+                    render_fill_column().child(render_block_scroll_viewport(
+                        "settings-body-scroll",
+                        &self.settings_scroll,
+                        ui_components::render_workspace_content(
+                            theme::workspace_content::settings(wide_content),
+                            div().flex().flex_col().child(
+                                connections_hub::render_external_bots_tab(
+                                    &self.external_bots_hub,
+                                    &available_rooms,
+                                    now_ms,
+                                    gate_blocked,
+                                    palette,
+                                    callbacks,
+                                ),
+                            ),
+                        ),
+                    ))
+                }
+            };
         div()
             .flex_1()
             .min_w_0()

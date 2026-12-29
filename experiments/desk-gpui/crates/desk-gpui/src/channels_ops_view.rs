@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{
     BiometricChallengeResponse, Capabilities, CapabilityId, CapabilityState, ChannelActionTicket,
-    ChannelIngressResponse, ChannelPairingRecord, ConfirmChannelPairingBody, ConnectorGateState,
-    ConnectorTransportMode, CreateChannelTicketRequest, DeskClient, DeskConfig,
-    ExternalConnectorKind, ExternalConnectorState, ExternalConnectorStatus,
-    InboundEmailPreviewRequest, InboundEmailPreviewResponse, InboundTestRequest,
-    InboundTestResponse, OutboundSendPreviewInput, OutboundSendRequestBody,
-    OutboundSendRequestResponse, RequestChannelPairingBody, UnifiedConnectorsResponse,
-    personal_error_label_ko, personal_error_reason,
+    ChannelIngressResponse, ChannelPairingRecord, ConfirmChannelPairingBody,
+    ConnectionsCapabilitiesResponse, ConnectorGateState, ConnectorTransportMode,
+    CreateChannelTicketRequest, DeskClient, DeskConfig, ExternalConnectorKind,
+    ExternalConnectorState, ExternalConnectorStatus, InboundEmailPreviewRequest,
+    InboundEmailPreviewResponse, InboundTestRequest, InboundTestResponse, OutboundSendPreviewInput,
+    OutboundSendRequestBody, OutboundSendRequestResponse, RequestChannelPairingBody,
+    UnifiedConnectorsResponse, personal_error_label_ko, personal_error_reason,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -341,6 +341,13 @@ pub fn is_send_request_connector(connector: &ExternalConnectorStatus) -> bool {
     crate::connections_hub::connector_supports_outbound_send(connector)
 }
 
+pub fn is_send_request_connector_with_capabilities(
+    connector: &ExternalConnectorStatus,
+    caps: Option<&ConnectionsCapabilitiesResponse>,
+) -> bool {
+    crate::connections_hub::connector_supports_outbound_send_with_capabilities(connector, caps)
+}
+
 fn is_current_generation_and_config(
     current_gen: u64,
     expected_gen: u64,
@@ -652,6 +659,7 @@ pub struct ChannelsOpsView {
     send_req_body: ComposerBuffer,
     send_req_result: Option<OutboundSendRequestResponse>,
     send_req_error: Option<String>,
+    connections_capabilities: Option<ConnectionsCapabilitiesResponse>,
     on_connectors_changed: Option<std::rc::Rc<dyn Fn(UnifiedConnectorsResponse, &mut App)>>,
     on_personal_linked: Option<std::rc::Rc<dyn Fn(&mut App)>>,
 }
@@ -739,6 +747,7 @@ impl ChannelsOpsView {
             send_req_body: ComposerBuffer::new(),
             send_req_result: None,
             send_req_error: None,
+            connections_capabilities: None,
             on_connectors_changed: None,
             on_personal_linked: None,
         }
@@ -753,10 +762,12 @@ impl ChannelsOpsView {
         self.connectors = connectors;
         self.connector_gate = gate;
         if self.send_req_connector_id.text().trim().is_empty()
-            && let Some(first) = self
-                .connectors
-                .iter()
-                .find(|c| is_send_request_connector(c))
+            && let Some(first) = self.connectors.iter().find(|c| {
+                is_send_request_connector_with_capabilities(
+                    c,
+                    self.connections_capabilities.as_ref(),
+                )
+            })
         {
             self.send_req_connector_id
                 .replace_text_in_range(None, &first.id);
@@ -1052,6 +1063,15 @@ impl ChannelsOpsView {
             cx.notify();
             return;
         };
+        if !is_send_request_connector_with_capabilities(
+            &connector,
+            self.connections_capabilities.as_ref(),
+        ) {
+            self.send_req_error =
+                Some("이 연결은 현재 서버 정책상 외부 발송을 지원하지 않습니다.".to_string());
+            cx.notify();
+            return;
+        }
         let req = match build_outbound_send_request(OutboundSendFormInput {
             connector: &connector,
             bot_id: self.send_req_bot_id.text(),
@@ -1130,6 +1150,17 @@ impl ChannelsOpsView {
         }
     }
 
+    pub fn set_connections_capabilities(
+        &mut self,
+        capabilities: Option<ConnectionsCapabilitiesResponse>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connections_capabilities != capabilities {
+            self.connections_capabilities = capabilities;
+            cx.notify();
+        }
+    }
+
     fn is_capability_available(&self, id: CapabilityId) -> bool {
         let Some(caps) = self.capabilities.as_ref() else {
             return false;
@@ -1174,6 +1205,7 @@ impl ChannelsOpsView {
         self.email_preview_result = None;
         self.inbound_test_result = None;
         self.connectors.clear();
+        self.connections_capabilities = None;
         self.connector_gate = ConnectorGateState {
             blocked: self.runtime_gate_blocked,
             ..ConnectorGateState::default()
@@ -3061,7 +3093,12 @@ impl ChannelsOpsView {
         let sendable_connectors: Vec<&ExternalConnectorStatus> = self
             .connectors
             .iter()
-            .filter(|c| is_send_request_connector(c))
+            .filter(|c| {
+                is_send_request_connector_with_capabilities(
+                    c,
+                    self.connections_capabilities.as_ref(),
+                )
+            })
             .collect();
         let selected_allows_multi = self
             .connectors

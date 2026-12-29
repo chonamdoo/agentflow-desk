@@ -22,23 +22,25 @@ use desk_protocol::{
     BotImportPreviewResponse, BotIntegrationRecord, BotLinkPreviewRequest, BotMessagesPage,
     BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary,
     BotSkillItem, BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, BotToneFile,
-    CommitRoomCardRequest, ComputerStatusDto, ConnectionState, CreateBotRequest,
-    CreateBotRoutineRequest, CreateBotWorkflowRequest, CreateProviderAccountRequest,
-    CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig, DeskError, DeskState,
-    DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind, ExternalConnectorStatus,
-    FactorySettings, GenUiBlock, GitHubConnectionResponse, HostMode, HostResumeResponse,
-    HostStatusResponse, ImageEnginesResponse, ImageTestResponse, ImportBotSkillZipRequest,
-    ImportBundleFile, InstallIntentPreview, Item, ItemStatus, KillSwitchResponse, McpCatalogEntry,
-    McpCustomInstallRequest, McpCustomPreviewTestRequest, McpMarketplaceCatalogResponse,
-    McpMarketplaceInstallRequest, McpMarketplaceInstallView, McpMarketplacePreviewRequest,
-    McpMarketplacePreviewResponse, McpMarketplacePreviewTestRequest, McpMarketplaceToggleRequest,
-    McpOAuthSaveTokenRequest, McpPreviewServer, McpServerTestResult, MobilePairResponse,
-    MobileScope, NetworkPutRequest, NetworkSettingsResponse, NetworkStatus, OAuthCompleteRequest,
-    OAuthStartRequest, OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest,
-    PatchBotWorkflowRequest, ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker,
-    ProjectSettingsPatch, ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse,
-    QaPlatform, QaRequest, QueuedMessageRecord, RateLimitsResponse, RealtimeClient, RealtimeHandle,
-    RealtimeNotice, RefreshProviderModelsResponse, RestoreFilesRequest, RestoreFilesResponse,
+    CommitRoomCardRequest, ComputerStatusDto, ConnectionState, ConnectionsCapabilitiesResponse,
+    CreateBotRequest, CreateBotRoutineRequest, CreateBotWorkflowRequest,
+    CreateProviderAccountRequest, CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig,
+    DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind,
+    ExternalConnectorStatus, ExternalPairedBotView, FactorySettings, GenUiBlock,
+    GitHubConnectionResponse, HostMode, HostResumeResponse, HostStatusResponse,
+    ImageEnginesResponse, ImageTestResponse, ImportBotSkillZipRequest, ImportBundleFile,
+    InstallIntentPreview, IssueExternalBotPairingCodeRequest, IssuedExternalBotPairingCodeResponse,
+    Item, ItemStatus, KillSwitchResponse, McpCatalogEntry, McpCustomInstallRequest,
+    McpCustomPreviewTestRequest, McpMarketplaceCatalogResponse, McpMarketplaceInstallRequest,
+    McpMarketplaceInstallView, McpMarketplacePreviewRequest, McpMarketplacePreviewResponse,
+    McpMarketplacePreviewTestRequest, McpMarketplaceToggleRequest, McpOAuthSaveTokenRequest,
+    McpPreviewServer, McpServerTestResult, MobilePairResponse, MobileScope, NetworkPutRequest,
+    NetworkSettingsResponse, NetworkStatus, OAuthCompleteRequest, OAuthStartRequest,
+    OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest, PatchBotWorkflowRequest,
+    ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker, ProjectSettingsPatch,
+    ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse, QaPlatform, QaRequest,
+    QueuedMessageRecord, RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice,
+    RefreshProviderModelsResponse, RestoreFilesRequest, RestoreFilesResponse,
     ResumableSessionEntry, ResumeRecoveryResponse, RoomCardCommitResult, RoomDetail, RoomMemberRef,
     RoomMessage, RoomMessagesPage, RoomProgressEvent, RoomSummary, RuntimeResponse,
     ScheduleCalendarResponse, SecretsListResponse, SelfImprovementProjectState,
@@ -565,7 +567,25 @@ pub enum BackendMsg {
     },
     OpenConnectWizard(Option<ExternalConnectorKind>),
     CloseConnectWizard,
+    RefreshConnectionsCapabilities,
     ConnectorsLoaded(Result<UnifiedConnectorsResponse, String>),
+    ConnectionsCapabilitiesLoaded {
+        seq: u64,
+        result: Result<ConnectionsCapabilitiesResponse, String>,
+    },
+    ExternalPairedBotsLoaded {
+        seq: u64,
+        result: Result<Vec<ExternalPairedBotView>, crate::connections_hub::ExternalBotsLoadError>,
+    },
+    ExternalBotPairingCodeIssued {
+        seq: u64,
+        result: Result<IssuedExternalBotPairingCodeResponse, String>,
+    },
+    ExternalBotRevoked {
+        seq: u64,
+        bot_id: String,
+        result: Result<ExternalPairedBotView, String>,
+    },
     ConnectorUpserted {
         request_gen: u64,
         result: Result<ExternalConnectorStatus, String>,
@@ -1796,6 +1816,10 @@ impl BackendMsg {
                 | Self::BotBrowserWallResolved { .. }
                 | Self::BotBrowserWallResolveFailed { .. }
                 | Self::ConnectorsLoaded(_)
+                | Self::ConnectionsCapabilitiesLoaded { .. }
+                | Self::ExternalPairedBotsLoaded { .. }
+                | Self::ExternalBotPairingCodeIssued { .. }
+                | Self::ExternalBotRevoked { .. }
                 | Self::ConnectorUpserted { .. }
                 | Self::ConnectorOAuthStarted { .. }
                 | Self::ConnectorActionDone(_)
@@ -11002,6 +11026,85 @@ impl BackendController {
         });
     }
 
+    pub fn refresh_connections_capabilities(&self, seq: u64) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ConnectionsCapabilitiesLoaded {
+                seq,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let _ = fetch_and_emit_connections_capabilities(&client, seq, &tx).await;
+        });
+    }
+
+    pub fn refresh_external_paired_bots(&self, seq: u64) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ExternalPairedBotsLoaded {
+                seq,
+                result: Err(crate::connections_hub::ExternalBotsLoadError::Failed(
+                    "Nara 서버에 연결되지 않았습니다.".to_string(),
+                )),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let _ = fetch_and_emit_external_paired_bots(&client, seq, &tx).await;
+        });
+    }
+
+    pub fn issue_external_bot_pairing_code(&self, seq: u64, allowed_room_ids: Vec<String>) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ExternalBotPairingCodeIssued {
+                seq,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let req = IssueExternalBotPairingCodeRequest {
+                allowed_room_ids,
+                ..Default::default()
+            };
+            let result = client
+                .issue_external_bot_pairing_code(&req)
+                .await
+                .map_err(|e| format_refusal_or_fallback(&e, "참여 키를 발급하지 못했습니다"));
+            let _ = tx
+                .send(BackendMsg::ExternalBotPairingCodeIssued { seq, result })
+                .await;
+        });
+    }
+
+    pub fn revoke_external_paired_bot(&self, seq: u64, bot_id: String) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ExternalBotRevoked {
+                seq,
+                bot_id,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .revoke_external_paired_bot(&bot_id)
+                .await
+                .map_err(|e| format_refusal_or_fallback(&e, "외부 봇 연결을 끊지 못했습니다"));
+            let _ = tx
+                .send(BackendMsg::ExternalBotRevoked {
+                    seq,
+                    bot_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
     pub fn upsert_and_test_connector(&self, request_gen: u64, req: UpsertConnectorRequest) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
@@ -14680,6 +14783,50 @@ async fn fetch_and_emit_connectors(
         .await
         .map_err(|e| format_refusal_or_fallback(&e, "연결 목록을 불러오지 못했습니다"));
     let _ = tx.send(BackendMsg::ConnectorsLoaded(res.clone())).await;
+    res.map(|_| ())
+}
+
+async fn fetch_and_emit_connections_capabilities(
+    client: &DeskClient,
+    seq: u64,
+    tx: &ScopedTx,
+) -> std::result::Result<(), String> {
+    let res = client
+        .get_connections_capabilities()
+        .await
+        .map_err(|e| format_refusal_or_fallback(&e, "연결 기능 정보를 불러오지 못했습니다"));
+    let _ = tx
+        .send(BackendMsg::ConnectionsCapabilitiesLoaded {
+            seq,
+            result: res.clone(),
+        })
+        .await;
+    res.map(|_| ())
+}
+
+async fn fetch_and_emit_external_paired_bots(
+    client: &DeskClient,
+    seq: u64,
+    tx: &ScopedTx,
+) -> std::result::Result<(), crate::connections_hub::ExternalBotsLoadError> {
+    let res = client.list_external_paired_bots().await.map_err(|err| {
+        match err.api_error_code().as_deref() {
+            Some("feature_disabled") => crate::connections_hub::ExternalBotsLoadError::Disabled,
+            Some("local_confirmation_required") => {
+                crate::connections_hub::ExternalBotsLoadError::LocalOnly
+            }
+            _ => crate::connections_hub::ExternalBotsLoadError::Failed(format_refusal_or_fallback(
+                &err,
+                "외부 봇 목록을 불러오지 못했습니다",
+            )),
+        }
+    });
+    let _ = tx
+        .send(BackendMsg::ExternalPairedBotsLoaded {
+            seq,
+            result: res.clone(),
+        })
+        .await;
     res.map(|_| ())
 }
 
