@@ -671,6 +671,34 @@ pub fn run() {
                     assert_eq!(app.nara_fold.tier(), NaraDesktopTier::Wide);
                     assert!(app.overview_open(1440.0, 900.0));
                     assert_eq!(app.nara_fold.saved_right_panel(), None);
+
+                    app.live_surface_width_px = 620.0;
+                    app.live_surface_panel.update(cx, |panel, _| {
+                        panel.state.dismissed = false;
+                    });
+                    app.right_panel.open_live_surface();
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    assert_eq!(app.active_right_panel(), ActiveRightPanel::LiveSurface);
+                    app.sync_nara_fold(960.0, 720.0, cx);
+                    assert!(!app.right_panel.live_surface_open);
+                    assert_eq!(
+                        app.nara_fold.saved_right_panel(),
+                        Some(FoldableRightPanel::LiveSurface)
+                    );
+                    assert_eq!(app.live_surface_width_px, 620.0);
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    assert!(app.right_panel.live_surface_open);
+                    assert_eq!(app.live_surface_width_px, 620.0);
+
+                    app.sync_nara_fold(960.0, 720.0, cx);
+                    app.live_surface_panel.update(cx, |panel, _| {
+                        panel.state.dismiss();
+                    });
+                    app.sync_nara_fold(1440.0, 900.0, cx);
+                    assert!(!app.right_panel.live_surface_open);
+                    app.live_surface_panel.update(cx, |panel, _| {
+                        panel.state.dismissed = false;
+                    });
                 })
                 .expect("verify 3->2->1 fold restore");
 

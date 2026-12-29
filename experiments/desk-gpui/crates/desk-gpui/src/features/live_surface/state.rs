@@ -51,6 +51,7 @@ pub struct LiveSurfaceViewState {
     pub text_notice: Option<String>,
     pub dropped_frames: u32,
     pub rotated_surface_ids: std::collections::HashSet<String>,
+    pub confirm_delete_surface_id: Option<String>,
 }
 
 impl Default for LiveSurfaceViewState {
@@ -80,6 +81,7 @@ impl Default for LiveSurfaceViewState {
             text_notice: None,
             dropped_frames: 0,
             rotated_surface_ids: std::collections::HashSet::new(),
+            confirm_delete_surface_id: None,
         }
     }
 }
@@ -171,6 +173,40 @@ impl LiveSurfaceViewState {
             )
     }
 
+    pub fn is_offline_or_disconnected(&self) -> bool {
+        !self.connected
+            || matches!(
+                self.state,
+                LiveSurfaceState::Reconnecting | LiveSurfaceState::Ended | LiveSurfaceState::Error
+            )
+    }
+
+    pub fn can_power_off_active(&self) -> bool {
+        self.active_surface_id.is_some()
+            && self.has_live_surface_capability()
+            && self.has_remote_control_capability()
+            && self.can_control
+    }
+
+    pub fn request_delete_confirmation(&mut self) -> bool {
+        if !self.can_power_off_active() {
+            self.confirm_delete_surface_id = None;
+            return false;
+        }
+        self.confirm_delete_surface_id = self.active_surface_id.clone();
+        self.confirm_delete_surface_id.is_some()
+    }
+
+    pub fn cancel_delete_confirmation(&mut self) -> bool {
+        self.confirm_delete_surface_id.take().is_some()
+    }
+
+    pub fn confirm_delete_matches_active(&self) -> bool {
+        self.can_power_off_active()
+            && self.confirm_delete_surface_id.is_some()
+            && self.confirm_delete_surface_id == self.active_surface_id
+    }
+
     pub fn apply_capabilities_filter(&mut self) -> bool {
         let caps = self.capabilities.as_ref();
         self.surfaces
@@ -180,6 +216,7 @@ impl LiveSurfaceViewState {
             .as_deref()
             .is_some_and(|id| !self.surfaces.iter().any(|s| s.surface_id == id));
         if active_missing {
+            self.confirm_delete_surface_id = None;
             self.active_surface_id = self.surfaces.first().map(|s| s.surface_id.clone());
             if self.active_surface_id.is_some() {
                 self.seed_from_active_summary();
@@ -188,6 +225,9 @@ impl LiveSurfaceViewState {
                 self.reset_stream_fields();
             }
             return true;
+        }
+        if !self.can_power_off_active() {
+            self.confirm_delete_surface_id = None;
         }
         false
     }
@@ -257,6 +297,9 @@ impl LiveSurfaceViewState {
             self.can_control = summary.can_control;
             self.holds_local_control_lease = keep_lease;
             self.reason_code = summary.reason_code;
+            if !self.can_power_off_active() {
+                self.confirm_delete_surface_id = None;
+            }
         }
     }
 
@@ -272,6 +315,9 @@ impl LiveSurfaceViewState {
             self.can_control = summary.can_control;
             self.actions = summary.actions;
             self.reason_code = summary.reason_code;
+            if !self.can_power_off_active() {
+                self.confirm_delete_surface_id = None;
+            }
         }
     }
 
@@ -290,6 +336,7 @@ impl LiveSurfaceViewState {
         self.reason_code = None;
         self.text_notice = None;
         self.dropped_frames = 0;
+        self.confirm_delete_surface_id = None;
     }
 
     pub fn select_surface(&mut self, surface_id: &str) -> bool {
@@ -320,6 +367,7 @@ impl LiveSurfaceViewState {
     }
 
     pub fn collapse_to_pip(&mut self) {
+        self.confirm_delete_surface_id = None;
         if self.active_surface_id.is_some() && self.has_live_surface_capability() {
             self.mode = LiveSurfacePanelMode::Pip;
         } else {
@@ -332,11 +380,16 @@ impl LiveSurfaceViewState {
         self.mode = LiveSurfacePanelMode::Hidden;
         self.holds_local_control_lease = false;
         self.pending_claim_request = false;
+        self.text_notice = None;
+        self.confirm_delete_surface_id = None;
         self.dropped_frames = 0;
     }
 
     pub fn remove_surface(&mut self, surface_id: &str) -> bool {
         let was_active = self.active_surface_id.as_deref() == Some(surface_id);
+        if self.confirm_delete_surface_id.as_deref() == Some(surface_id) {
+            self.confirm_delete_surface_id = None;
+        }
         self.surfaces.retain(|s| s.surface_id != surface_id);
         if was_active {
             self.active_surface_id = self.surfaces.first().map(|s| s.surface_id.clone());
@@ -397,12 +450,14 @@ impl LiveSurfaceViewState {
                 self.reason_code = next_reason;
                 if self.is_blocked_display() || ev.state == LiveSurfaceState::Ended {
                     self.dropped_frames = 0;
+                    self.text_notice = None;
                     effect.discard_frame = true;
                 }
                 if ev.state == LiveSurfaceState::Ended {
                     self.connected = false;
                     self.holds_local_control_lease = false;
                     self.pending_claim_request = false;
+                    self.confirm_delete_surface_id = None;
                     effect.disconnect = true;
                     effect.surface_ended = true;
                 }
@@ -423,6 +478,9 @@ impl LiveSurfaceViewState {
                 self.control_owner_label = ev.control_owner_label;
                 self.can_control = ev.can_control;
                 self.holds_local_control_lease = granted;
+                if !self.can_power_off_active() {
+                    self.confirm_delete_surface_id = None;
+                }
             }
             LiveSurfaceServerMessage::Geometry(ev) => {
                 self.generation = ev.generation;
@@ -462,6 +520,8 @@ impl LiveSurfaceViewState {
                     self.connected = false;
                     self.can_control = false;
                     self.holds_local_control_lease = false;
+                    self.confirm_delete_surface_id = None;
+                    self.text_notice = None;
                     self.state = LiveSurfaceState::Ended;
                     self.error_message = Some(
                         lang.text(
@@ -474,10 +534,14 @@ impl LiveSurfaceViewState {
                     effect.disconnect = true;
                 } else if is_blocked_reason_code(Some(&ev.code)) {
                     self.reason_code = Some(ev.code);
+                    self.holds_local_control_lease = false;
+                    self.text_notice = None;
                     self.error_message =
                         Some(blocked_reason_message(self.reason_code.as_deref(), lang).to_owned());
                     effect.discard_frame = true;
                 } else {
+                    self.holds_local_control_lease = false;
+                    self.text_notice = None;
                     self.error_message = Some(
                         lang.text(
                             "실행 화면 오류가 발생했어요. 다시 연결해 주세요.",
@@ -494,6 +558,8 @@ impl LiveSurfaceViewState {
                 self.generation = ev.generation;
                 self.holds_local_control_lease = false;
                 self.pending_claim_request = false;
+                self.confirm_delete_surface_id = None;
+                self.text_notice = None;
                 self.reason_code = ev.reason_code;
                 self.dropped_frames = 0;
                 effect.discard_frame = true;
@@ -1210,6 +1276,97 @@ mod tests {
         st.capabilities = Some(caps_with(&[CAP_LIVE_SURFACE, CAP_LIVE_CHROME]));
         assert!(!st.can_render_frame());
         assert!(st.apply_capabilities_filter());
+        assert_eq!(st.active_surface_id.as_deref(), Some("c1"));
+        assert_eq!(st.surfaces.len(), 1);
+    }
+
+    #[test]
+    fn power_off_confirmation_requires_permission_and_clears_on_switch_or_dismiss() {
+        let mut st = LiveSurfaceViewState {
+            capabilities: Some(all_live_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        st.reset_for_session(Some("sess-1".to_owned()), 1);
+        st.apply_surface_list(
+            "sess-1",
+            1,
+            LiveSurfaceListResponse {
+                surfaces: vec![
+                    sample_summary(
+                        "a1",
+                        "sess-1",
+                        LiveSurfaceKind::Android,
+                        LiveSurfaceState::Live,
+                    ),
+                    sample_summary("i1", "sess-1", LiveSurfaceKind::Ios, LiveSurfaceState::Live),
+                ],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        st.connected = true;
+
+        assert!(st.can_power_off_active());
+        assert!(st.request_delete_confirmation());
+        assert!(st.confirm_delete_matches_active());
+
+        assert!(st.select_surface("i1"));
+        assert!(!st.confirm_delete_matches_active());
+        assert!(st.confirm_delete_surface_id.is_none());
+
+        assert!(st.request_delete_confirmation());
+        st.collapse_to_pip();
+        assert!(st.confirm_delete_surface_id.is_none());
+        assert!(!st.dismissed);
+
+        st.expand_to_right_panel();
+        assert!(st.request_delete_confirmation());
+        st.dismiss();
+        assert!(st.dismissed);
+        assert!(st.confirm_delete_surface_id.is_none());
+        assert_eq!(st.mode, LiveSurfacePanelMode::Hidden);
+        assert_eq!(st.surfaces.len(), 2);
+
+        st.can_control = false;
+        assert!(!st.can_power_off_active());
+        assert!(!st.request_delete_confirmation());
+    }
+
+    #[test]
+    fn offline_state_and_remove_surface_preserve_other_devices() {
+        let mut st = LiveSurfaceViewState {
+            capabilities: Some(all_live_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        st.reset_for_session(Some("sess-1".to_owned()), 1);
+        st.apply_surface_list(
+            "sess-1",
+            1,
+            LiveSurfaceListResponse {
+                surfaces: vec![
+                    sample_summary(
+                        "a1",
+                        "sess-1",
+                        LiveSurfaceKind::Android,
+                        LiveSurfaceState::Live,
+                    ),
+                    sample_summary(
+                        "c1",
+                        "sess-1",
+                        LiveSurfaceKind::Chrome,
+                        LiveSurfaceState::Live,
+                    ),
+                ],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        assert!(st.is_offline_or_disconnected());
+        st.connected = true;
+        st.state = LiveSurfaceState::Live;
+        assert!(!st.is_offline_or_disconnected());
+        st.state = LiveSurfaceState::Reconnecting;
+        assert!(st.is_offline_or_disconnected());
+
+        assert!(st.remove_surface("a1"));
         assert_eq!(st.active_surface_id.as_deref(), Some("c1"));
         assert_eq!(st.surfaces.len(), 1);
     }

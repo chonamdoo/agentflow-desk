@@ -31,6 +31,10 @@ pub const INLINE_THUMB_STAGE_HEIGHT_PX: f32 = dim::legacy::D124;
 pub const IMAGE_PREVIEW_PANE_WIDTH_PX: f32 = 440.0;
 pub const MIN_CHAT_COLUMN_WIDTH_PX: f32 = 320.0;
 pub const MIN_RIGHT_DRAWER_SIDE_WIDTH_PX: f32 = 260.0;
+pub const LIVE_SURFACE_DEFAULT_WIDTH_PX: f32 = IMAGE_PREVIEW_PANE_WIDTH_PX;
+pub const LIVE_SURFACE_MIN_WIDTH_PX: f32 = MIN_RIGHT_DRAWER_SIDE_WIDTH_PX;
+pub const LIVE_SURFACE_MAX_WIDTH_PX: f32 = dim::legacy::D760;
+pub const LIVE_SURFACE_RESIZE_STEP_PX: f32 = space::S6U;
 pub const COMPACT_RIGHT_DRAWER_HEIGHT_RATIO: f32 = 0.38;
 
 const FAILED_ENTRY_TTL: Duration = Duration::from_secs(5);
@@ -860,6 +864,64 @@ pub enum RightDrawerLayout {
 
 pub fn available_workspace_width(viewport_width: f32, sidebar_width: f32) -> f32 {
     (viewport_width - sidebar_width).max(0.0)
+}
+
+pub fn max_side_right_drawer_width(available_width: f32, max_width: f32) -> f32 {
+    if !available_width.is_finite() {
+        return max_width;
+    }
+    let by_chat = (available_width - MIN_CHAT_COLUMN_WIDTH_PX).max(0.0);
+    max_width.min(by_chat)
+}
+
+pub fn clamp_right_drawer_width(
+    available_width: f32,
+    preferred_width: f32,
+    min_width: f32,
+    max_width: f32,
+) -> f32 {
+    let base = if preferred_width.is_finite() {
+        preferred_width
+    } else {
+        min_width
+    };
+    let effective_max = max_side_right_drawer_width(available_width, max_width);
+    if effective_max < min_width {
+        return effective_max;
+    }
+    base.clamp(min_width, effective_max)
+}
+
+pub fn step_right_drawer_width(
+    current_width: f32,
+    delta_px: f32,
+    available_width: f32,
+    min_width: f32,
+    max_width: f32,
+) -> f32 {
+    let base = if current_width.is_finite() {
+        current_width
+    } else {
+        min_width
+    };
+    let step = if delta_px.is_finite() { delta_px } else { 0.0 };
+    clamp_right_drawer_width(available_width, base + step, min_width, max_width)
+}
+
+pub fn resolve_resizable_right_drawer_layout(
+    available_width: f32,
+    preferred_width: f32,
+    min_width: f32,
+    max_width: f32,
+) -> RightDrawerLayout {
+    let clamped = clamp_right_drawer_width(available_width, preferred_width, min_width, max_width);
+    if clamped < min_width {
+        RightDrawerLayout::Stacked {
+            height_ratio: COMPACT_RIGHT_DRAWER_HEIGHT_RATIO,
+        }
+    } else {
+        RightDrawerLayout::Side { width_px: clamped }
+    }
 }
 
 pub fn resolve_right_drawer_layout(
@@ -2212,5 +2274,93 @@ http://127.0.0.1:9999/ignored
                 height_ratio: COMPACT_RIGHT_DRAWER_HEIGHT_RATIO,
             }
         );
+    }
+
+    #[test]
+    fn resizable_live_surface_drawer_clamps_steps_and_recovers_after_narrow_viewport() {
+        let wide_avail = available_workspace_width(1440.0, 248.0);
+        let preferred = 620.0;
+
+        assert_eq!(
+            resolve_resizable_right_drawer_layout(
+                wide_avail,
+                preferred,
+                LIVE_SURFACE_MIN_WIDTH_PX,
+                LIVE_SURFACE_MAX_WIDTH_PX,
+            ),
+            RightDrawerLayout::Side { width_px: 620.0 }
+        );
+        assert_eq!(
+            resolve_resizable_right_drawer_layout(
+                wide_avail,
+                120.0,
+                LIVE_SURFACE_MIN_WIDTH_PX,
+                LIVE_SURFACE_MAX_WIDTH_PX,
+            ),
+            RightDrawerLayout::Side {
+                width_px: LIVE_SURFACE_MIN_WIDTH_PX,
+            }
+        );
+        assert_eq!(
+            resolve_resizable_right_drawer_layout(
+                wide_avail,
+                1200.0,
+                LIVE_SURFACE_MIN_WIDTH_PX,
+                LIVE_SURFACE_MAX_WIDTH_PX,
+            ),
+            RightDrawerLayout::Side {
+                width_px: LIVE_SURFACE_MAX_WIDTH_PX,
+            }
+        );
+        assert_eq!(
+            resolve_resizable_right_drawer_layout(
+                wide_avail,
+                f32::NAN,
+                LIVE_SURFACE_MIN_WIDTH_PX,
+                LIVE_SURFACE_MAX_WIDTH_PX,
+            ),
+            RightDrawerLayout::Side {
+                width_px: LIVE_SURFACE_MIN_WIDTH_PX,
+            }
+        );
+
+        let tight_avail = available_workspace_width(820.0, 248.0);
+        assert_eq!(
+            resolve_resizable_right_drawer_layout(
+                tight_avail,
+                preferred,
+                LIVE_SURFACE_MIN_WIDTH_PX,
+                LIVE_SURFACE_MAX_WIDTH_PX,
+            ),
+            RightDrawerLayout::Stacked {
+                height_ratio: COMPACT_RIGHT_DRAWER_HEIGHT_RATIO,
+            }
+        );
+        assert_eq!(
+            resolve_resizable_right_drawer_layout(
+                wide_avail,
+                preferred,
+                LIVE_SURFACE_MIN_WIDTH_PX,
+                LIVE_SURFACE_MAX_WIDTH_PX,
+            ),
+            RightDrawerLayout::Side { width_px: 620.0 }
+        );
+
+        let widened = step_right_drawer_width(
+            620.0,
+            LIVE_SURFACE_RESIZE_STEP_PX,
+            wide_avail,
+            LIVE_SURFACE_MIN_WIDTH_PX,
+            LIVE_SURFACE_MAX_WIDTH_PX,
+        );
+        assert_eq!(widened, 620.0 + LIVE_SURFACE_RESIZE_STEP_PX);
+        let narrowed = step_right_drawer_width(
+            LIVE_SURFACE_MIN_WIDTH_PX,
+            -LIVE_SURFACE_RESIZE_STEP_PX,
+            wide_avail,
+            LIVE_SURFACE_MIN_WIDTH_PX,
+            LIVE_SURFACE_MAX_WIDTH_PX,
+        );
+        assert_eq!(narrowed, LIVE_SURFACE_MIN_WIDTH_PX);
     }
 }
