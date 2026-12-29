@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  LiveSurfaceMirrorDialog,
+  LiveSurfaceMirrorPanel,
   LiveSurfaceSessionBody,
 } from "@/components/live-surface/live-surface-mirror";
 import { AgentsSheet, LiveActivityPill } from "@/components/nara";
@@ -423,7 +423,7 @@ describe("AgentsSheet", () => {
   });
 });
 
-describe("LiveSurfaceMirrorDialog minimal bar and options popover", () => {
+describe("LiveSurfaceMirrorPanel minimal bar and options popover", () => {
   it("clips inner shell, dismisses popover without leaking pointer events, handles Escape per opener, restores mobile back key, clears pending text on reconnect, and recovers from power-off error", async () => {
     const android = makeSurface({ controlOwner: "user" });
     const ios = makeSurface({
@@ -443,8 +443,8 @@ describe("LiveSurfaceMirrorDialog minimal bar and options popover", () => {
     const onSelectSurface = vi.fn();
 
     renderWithClient(
-      <LiveSurfaceMirrorDialog
-        open
+      <LiveSurfaceMirrorPanel
+        mode="docked"
         surfaces={[android, ios]}
         activeSurface={android}
         snapshot={makeLiveSnapshot(android, {
@@ -467,16 +467,15 @@ describe("LiveSurfaceMirrorDialog minimal bar and options popover", () => {
       createMockClient(),
     );
 
-    const dialog = screen.getByTestId("live-surface-dialog");
-    const shell = screen.getByTestId("live-surface-shell");
-    expect(shell.className).toContain("overflow-hidden");
-    expect(shell.className).toContain("rounded-[var(--r-xl)]");
+    const panel = screen.getByTestId("live-surface-panel");
+    expect(panel.getAttribute("data-mode")).toBe("docked");
+    expect(screen.getByTestId("live-surface-shell")).toBeTruthy();
     expect(screen.getByTestId("live-surface-mirror-bar")).toBeTruthy();
     expect(screen.getByTestId("live-surface-device-name").textContent).toBe("Pixel 10");
 
     fireEvent.click(screen.getByTestId("live-surface-switcher"));
     expect(screen.getByTestId("live-surface-options-menu").getAttribute("data-mode")).toBe("switch");
-    fireEvent.keyDown(dialog, { key: "Escape" });
+    fireEvent.keyDown(panel, { key: "Escape" });
     expect(screen.queryByTestId("live-surface-options-menu")).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
 
@@ -485,9 +484,9 @@ describe("LiveSurfaceMirrorDialog minimal bar and options popover", () => {
     expect(menu.getAttribute("data-mode")).toBe("more");
     expect(screen.getByTestId("live-surface-reload")).toBeTruthy();
     expect(screen.getByTestId("live-surface-menu-back")).toBeTruthy();
-    expect((screen.getByTestId("live-surface-recents") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByTestId("live-surface-recents")).toBeNull();
     expect(screen.getByTestId("live-surface-rotate")).toBeTruthy();
-    expect(screen.getByTestId("live-surface-power-off").textContent).toContain("기기 종료");
+    expect(screen.getByTestId("live-surface-power-off").textContent).toContain("실행 화면 종료");
     expect(screen.getByTestId("live-surface-switch-trigger")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("live-surface-menu-back"));
@@ -497,7 +496,7 @@ describe("LiveSurfaceMirrorDialog minimal bar and options popover", () => {
     fireEvent.click(screen.getByTestId("live-surface-more"));
     fireEvent.click(screen.getByTestId("live-surface-switch-trigger"));
     expect(screen.getByTestId("live-surface-options-menu").getAttribute("data-mode")).toBe("switch");
-    fireEvent.keyDown(dialog, { key: "Escape" });
+    fireEvent.keyDown(panel, { key: "Escape" });
     expect(screen.getByTestId("live-surface-options-menu").getAttribute("data-mode")).toBe("more");
     expect(onClose).not.toHaveBeenCalled();
 
@@ -560,6 +559,15 @@ describe("LiveSurfaceMirrorDialog minimal bar and options popover", () => {
 
     fireEvent.click(screen.getByTestId("live-surface-more"));
     fireEvent.click(screen.getByTestId("live-surface-power-off"));
+    expect(screen.getByTestId("live-surface-power-off-confirm")).toBeTruthy();
+    expect(onPowerOff).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("live-surface-power-off-cancel"));
+    expect(screen.queryByTestId("live-surface-power-off-confirm")).toBeNull();
+    expect(onPowerOff).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("live-surface-more"));
+    fireEvent.click(screen.getByTestId("live-surface-power-off"));
+    fireEvent.click(screen.getByTestId("live-surface-power-off-confirm-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("live-surface-error-notice").textContent).toContain("종료 요청 실패");
     });
@@ -569,6 +577,7 @@ describe("LiveSurfaceMirrorDialog minimal bar and options popover", () => {
       false,
     );
     fireEvent.click(screen.getByTestId("live-surface-power-off"));
+    fireEvent.click(screen.getByTestId("live-surface-power-off-confirm-btn"));
     await waitFor(() => {
       expect(onPowerOff).toHaveBeenCalledTimes(2);
     });
@@ -622,21 +631,22 @@ describe("LiveSurfaceMirrorDialog minimal bar and options popover", () => {
     );
 
     fireEvent.click(screen.getByTestId("live-surface-chip"));
-    expect(screen.getByTestId("live-surface-dialog")).toBeTruthy();
+    expect(screen.getByTestId("live-surface-panel")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("live-surface-more"));
     fireEvent.click(screen.getByTestId("live-surface-power-off"));
+    fireEvent.click(screen.getByTestId("live-surface-power-off-confirm-btn"));
     expect(onPowerOffSurface).toHaveBeenCalledWith("surf-a");
 
     fireEvent.click(screen.getByTestId("live-surface-close"));
-    expect(screen.queryByTestId("live-surface-dialog")).toBeNull();
+    expect(screen.queryByTestId("live-surface-panel")).toBeNull();
 
     await act(async () => {
       resolveDelete?.();
       await Promise.resolve();
     });
 
-    expect(screen.queryByTestId("live-surface-dialog")).toBeNull();
+    expect(screen.queryByTestId("live-surface-panel")).toBeNull();
   });
 
   it("ignores stale power-off resolution after switching A -> B -> A and closes instead of reopening gone devices", async () => {
@@ -698,6 +708,7 @@ describe("LiveSurfaceMirrorDialog minimal bar and options popover", () => {
     fireEvent.click(screen.getByTestId("live-surface-chip"));
     fireEvent.click(screen.getByTestId("live-surface-more"));
     fireEvent.click(screen.getByTestId("live-surface-power-off"));
+    fireEvent.click(screen.getByTestId("live-surface-power-off-confirm-btn"));
     expect(onPowerOffSurface).toHaveBeenCalledWith("surf-a");
 
     fireEvent.click(screen.getByTestId("live-surface-more"));
@@ -739,6 +750,7 @@ describe("LiveSurfaceMirrorDialog minimal bar and options popover", () => {
     );
     fireEvent.click(screen.getByTestId("live-surface-more"));
     fireEvent.click(screen.getByTestId("live-surface-power-off"));
+    fireEvent.click(screen.getByTestId("live-surface-power-off-confirm-btn"));
     view.rerender(
       <LiveSurfaceSessionBody
         surfaces={[surfaceA]}
@@ -753,6 +765,6 @@ describe("LiveSurfaceMirrorDialog minimal bar and options popover", () => {
       resolveDelete2?.();
       await Promise.resolve();
     });
-    expect(screen.queryByTestId("live-surface-dialog")).toBeNull();
+    expect(screen.queryByTestId("live-surface-panel")).toBeNull();
   });
 });

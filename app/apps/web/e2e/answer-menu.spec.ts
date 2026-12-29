@@ -211,6 +211,7 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     for (const title of titles) {
       await expect(page.getByRole("main").getByText(title).first()).toBeVisible();
     }
+    await page.getByTestId("sidebar-tools-btn").click();
     await page.getByRole("button", { name: "최근 대화", exact: true }).first().click();
     await expect(
       page
@@ -219,6 +220,9 @@ test("an answer can be quoted or asked about on the side while the chat stays as
         .first(),
     ).toBeVisible();
     await page.keyboard.press("Escape");
+    if ((await page.getByTestId("sidebar-tools-btn").getAttribute("aria-expanded")) === "true") {
+      await page.keyboard.press("Escape");
+    }
     await page.getByRole("main").getByRole("button", { name: /^검색/ }).click();
     await expect(page.getByRole("option", { name: titles[0] }).first()).toBeVisible();
     await page.keyboard.press("Escape");
@@ -283,7 +287,7 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     const closedNote = page.getByText("물어본 내용은 이 대화의 기록에 남아요.");
     await past.first().click();
     await expect(side).toBeVisible();
-    await page.getByRole("button", { name: "패널 닫기" }).click();
+    await page.getByRole("button", { name: "오른쪽 패널 토글" }).click();
     await expect(side).toHaveCount(0);
     await expect(closedNote).toBeVisible();
     await page.getByRole("button", { name: "다시 열기", exact: true }).click();
@@ -332,7 +336,7 @@ test("an answer can be quoted or asked about on the side while the chat stays as
       await stayedBeside(path, turns);
       await expect(side.getByText("남은 일은?").first()).toBeVisible();
       await page.screenshot({ path: info.outputPath(`beside-${path.split("/").length}.png`) });
-      await page.getByRole("button", { name: "패널 닫기" }).click();
+      await page.getByRole("button", { name: /^(패널 닫기|오른쪽 패널 토글)$/ }).click();
       await expect(side).toHaveCount(0);
       await expect(closedNote).toHaveCount(1);
       await page.getByRole("button", { name: "다시 열기", exact: true }).click();

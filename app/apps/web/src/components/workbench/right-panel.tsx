@@ -463,7 +463,7 @@ export function SessionRightStack({
   const showHostSection = showOverview && !offline && (pressureKind !== null || hostServersLoaded);
   const activePip = pip && pip.sessionId === sessionId ? pip : null;
   const showStack = showOverview || Boolean(activePip);
-  if (!showStack && !liveSurfaces.dialog) return null;
+  if (!showStack) return null;
 
   const hostHeaderContent = (
     <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
@@ -521,7 +521,6 @@ export function SessionRightStack({
           onOpenChange={setFlowDialogOpen}
         />
       )}
-      {liveSurfaces.dialog}
     </>
   );
 }
@@ -553,6 +552,7 @@ export function RightPanel({
   wide,
   fill = false,
   mobileFullScreen = false,
+  allowCloseButton = false,
   canPinPip = false,
   allowSessionTabs = false,
   onToggleWide,
@@ -562,6 +562,7 @@ export function RightPanel({
   wide?: boolean;
   fill?: boolean;
   mobileFullScreen?: boolean;
+  allowCloseButton?: boolean;
   canPinPip?: boolean;
   allowSessionTabs?: boolean;
   onToggleWide?: () => void;
@@ -708,7 +709,9 @@ export function RightPanel({
       fill={fill}
       mobileFullScreen={mobileFullScreen}
       onToggleWide={onToggleWide}
-      onClose={() => togglePanel(false, sessionId)}
+      onClose={
+        mobileFullScreen || allowCloseButton ? () => togglePanel(false, sessionId) : undefined
+      }
       closeLabel={
         mobileFullScreen ? t("search.back") : locale === "ko" ? "패널 닫기" : "Close panel"
       }
