@@ -7,8 +7,11 @@ import {
   ModelPicker,
   type ModelPickerProps,
 } from "@/components/composer/model-picker/model-picker";
+import { CustomModelSettings } from "@/components/settings/custom-models";
+import { ModelVisibilitySettings } from "@/components/settings/model-visibility";
 import { createMockClient } from "@/lib/api/mock";
 import { providers } from "@/lib/api/mock/fixtures/world";
+import { providerAccountsKey } from "@/lib/api/provider-accounts-api";
 import { snapshotKey } from "@/lib/queries";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -558,5 +561,164 @@ describe("ModelPicker provider connect shortcuts", () => {
     expect(onPick).toHaveBeenLastCalledWith(
       expect.objectContaining({ model: "speed-only-1", serviceTier: null }),
     );
+  });
+
+  it("connects custom model add, search, and hide controls to ModelPicker", async () => {
+    const base = createMockClient();
+    const snapshot = await base.getSnapshot();
+    const alpha = providers.find((p) => p.id === "claude") as ProviderInfo;
+    const client = {
+      ...base,
+      getSnapshot: async () => ({
+        ...snapshot,
+        settings: { ...snapshot.settings, models: { favorites: [], hidden: {}, custom: {} } },
+        runner: { ...snapshot.runner, providers: [alpha] },
+      }),
+      updateSettings: async (patch: Parameters<typeof base.updateSettings>[0]) => {
+        const nextHidden: Record<string, string[]> = { ...snapshot.settings.models.hidden };
+        for (const [key, value] of Object.entries(patch.models?.hidden ?? {})) {
+          if (value !== undefined) nextHidden[key] = value;
+        }
+        const nextCustom = { ...snapshot.settings.models.custom };
+        for (const [key, value] of Object.entries(patch.models?.custom ?? {})) {
+          if (value !== undefined) nextCustom[key] = value;
+        }
+        return {
+          ...snapshot.settings,
+          models: {
+            favorites: patch.models?.favorites ?? [],
+            hidden: nextHidden,
+            custom: nextCustom,
+          },
+        };
+      },
+    };
+    const { queryClient } = renderWithClient(
+      <>
+        <CustomModelSettings />
+        <ModelVisibilitySettings />
+        <Harness initial={{ provider: alpha.id, accountId: "acc-2", model: null, effort: null }} />
+      </>,
+      client,
+      { withRouter: true },
+    );
+    await waitFor(() => expect(screen.getByTestId(`custom-models-${alpha.id}`)).toBeTruthy());
+    act(() => {
+      queryClient.setQueryData(providerAccountsKey, {
+        accounts: [],
+        hostKind: "local_mac",
+        isBOff: false,
+        loginSessionSupported: true,
+      });
+    });
+
+    fireEvent.change(screen.getByLabelText(`${alpha.displayName} custom model id`), {
+      target: { value: "m-custom" },
+    });
+    fireEvent.change(screen.getByLabelText(`${alpha.displayName} custom model label`), {
+      target: { value: "Custom Model X" },
+    });
+    fireEvent.click(
+      within(screen.getByTestId(`custom-models-${alpha.id}`)).getByRole("button", { name: "Add" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId(`model-visibility-${alpha.id}`).textContent).toContain(
+        "Custom Model X",
+      ),
+    );
+
+    fireEvent.change(screen.getByTestId("model-visibility-search"), {
+      target: { value: "custom model x" },
+    });
+    const vis = screen.getByTestId(`model-visibility-${alpha.id}`);
+    fireEvent.click(within(vis).getByRole("button", { name: "Show Custom Model X in the picker" }));
+
+    fireEvent.click(screen.getByRole("button", { name: /^Provider and model/ }));
+    const picker = await screen.findByTestId("model-picker");
+    expect(within(picker).queryByText("Custom Model X")).toBeNull();
+    fireEvent.click(within(picker).getByRole("option", { name: /Show 1 hidden model/ }));
+    expect(within(picker).getByText("Custom Model X")).toBeTruthy();
+  });
+
+  it("switches provider cleanly instead of pairing another provider account after rail tab switch", async () => {
+    const base = createMockClient();
+    const now = "2026-12-29T00:00:00.000Z";
+    const mkAccount = (id: string, providerKind: string, label: string, priority: number) => ({
+      account: {
+        id,
+        providerKind,
+        label,
+        defaultDisplayNumber: priority,
+        displayAlias: label,
+        authGeneration: 1,
+        authMode: "subscription_cli" as const,
+        profileIsolation: "isolated_dir" as const,
+        profileDir: null,
+        vaultSecretRef: null,
+        endpointUrl: null,
+        enabled: true,
+        priority,
+        defaultModel: null,
+        defaultEffort: null,
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: null,
+      },
+      status: {
+        accountId: id,
+        authState: "ready" as const,
+        verificationState: "verified" as const,
+        isolationStatus: "isolated_verified" as const,
+        identitySource: "official_cli" as const,
+        identitySubject: id,
+        identityOrg: null,
+        authGeneration: 1,
+        failureClass: null,
+        recheckBackoff: null,
+        usage: null,
+        accountEmail: null,
+        loginExpiresAt: null,
+        quotaSnapshot: {
+          windows: [],
+          worstRemainingPercent: 80,
+          status: "ok" as const,
+          resetsAt: null,
+        },
+        cooldownUntil: null,
+        lastCheckedAt: now,
+        hostCompatibility: "local_and_cloud" as const,
+        errorMessage: null,
+      },
+    });
+    const accounts = [
+      mkAccount("claude-1", "claude", "Claude One", 1),
+      mkAccount("codex-1", "codex", "Codex One", 1),
+      mkAccount("codex-2", "codex", "Codex Two", 2),
+    ];
+    const { trigger, onPick } = await setup(
+      {
+        initial: { provider: "claude", model: "sonnet", effort: null, accountId: "claude-1" },
+        accounts,
+      },
+      base,
+    );
+    const picker = await openPicker(trigger);
+    expect(trigger.textContent).toContain("Claude One");
+    fireEvent.click(within(picker).getByRole("button", { name: /^Codex/ }));
+
+    const accountSelect = within(picker).getByLabelText(
+      "프로바이더 계정 선택",
+    ) as HTMLSelectElement;
+    expect(accountSelect.value).toBe("");
+    expect(within(accountSelect).queryByText("Claude One")).toBeNull();
+    expect(trigger.textContent).toContain("Claude One");
+
+    fireEvent.change(accountSelect, { target: { value: "codex-2" } });
+    expect(onPick).toHaveBeenCalledWith({
+      provider: "codex",
+      accountId: "codex-2",
+      model: null,
+      effort: null,
+    });
   });
 });

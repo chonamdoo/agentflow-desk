@@ -284,6 +284,14 @@ export const SnapshotProviderCapabilities = z.looseObject({
   readOnly: z.boolean().optional(),
   mcpSse: z.boolean().optional(),
   skillSwitches: z.boolean().optional(),
+  officialLogin: z.boolean().optional(),
+  identityVerification: z.boolean().optional(),
+  isolatedMultiProfile: z.boolean().optional(),
+  individualLogout: z.boolean().optional(),
+  concurrentMultiAccount: z.boolean().optional(),
+  perAccountUsageSource: z.boolean().optional(),
+  latestVersionCheck: z.boolean().optional(),
+  optInAutoUpdate: z.boolean().optional(),
 });
 export type SnapshotProviderCapabilities = z.infer<typeof SnapshotProviderCapabilities>;
 

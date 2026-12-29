@@ -417,24 +417,6 @@ impl DeskClient {
         }
     }
 
-    pub async fn approve_lsp_install(
-        &self,
-        approval_id: &str,
-        intent_hash: &str,
-    ) -> Result<InstallExecutionResult, DeskError> {
-        if self.config().is_remote_attach() {
-            return Err(DeskError::InvalidConfig("local project required".into()));
-        }
-        let url = self.config().http_url("api/lsp/install/approve")?;
-        let req = InstallApprovalRequest {
-            approval_id: approval_id.to_owned(),
-            intent_hash: intent_hash.to_owned(),
-            origin: ApprovalOrigin::Owner,
-        };
-        self.post_url_json_with_timeout(url, &req, LSP_INSTALL_REQUEST_TIMEOUT)
-            .await
-    }
-
     pub async fn query_lsp(&self, request: ReadQuery<'_>) -> Result<ReadResult, DeskError> {
         #[derive(Serialize)]
         struct Body<'a> {

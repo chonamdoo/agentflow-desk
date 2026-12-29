@@ -7,6 +7,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { createAppRouter } from "@/router";
+import { useLayoutStore } from "@/stores/layout";
 import "./focused-deeplink-setup";
 
 const hunk = "@@ -1,1 +1,1 @@\n-const total = 0;\n+const total = 1;\n";
@@ -51,6 +52,7 @@ it("헤더 없는 패치가 있어도 대화가 열린다", async () => {
       ],
     }),
   };
+  useLayoutStore.getState().openRightTab("diff");
   render(
     <ClientProvider client={client}>
       <QueryClientProvider

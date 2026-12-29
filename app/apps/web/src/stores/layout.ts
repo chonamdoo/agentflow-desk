@@ -226,11 +226,7 @@ export const useLayoutStore = create<LayoutState>()(
         });
         return shouldCloseNav;
       },
-      autoOpenRightForSession: (sessionId) =>
-        set((s) => {
-          if (s.dismissedRightForSession[sessionId] || s.rightOpen) return s;
-          return { rightOpen: true };
-        }),
+      autoOpenRightForSession: (_sessionId) => set((s) => s),
       openRightTab: (tab) =>
         set({ rightTab: tab, rightOpen: true, rightSheetOpen: true, savedRightPanel: null }),
       openFileInPanel: (sessionId, path) =>

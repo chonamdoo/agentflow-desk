@@ -451,15 +451,26 @@ class BotParityViewModel private constructor(
                     }
                 }.onFailure { err ->
                     if (isCurrentBinding(expectedBinding, host, botId)) {
-                        val gone = (err as? ParityFailureException)?.isGone == true
+                        val failure = err as? ParityFailureException
+                        val closePage = failure?.isGone == true ||
+                            failure?.httpStatus == 401 ||
+                            failure?.httpStatus == 403
+                        val errorText = when (failure?.httpStatus) {
+                            401 -> "인증이 만료되어 미리보기를 닫았습니다. 다시 연결해 주세요."
+                            403 -> "접근 권한이 없어 미리보기를 닫았습니다."
+                            else -> err.message
+                        }
+                        if (closePage && _state.value.selectedPageBundle?.page?.pageId == pageId) {
+                            pageWatch.stop()
+                        }
                         _state.update {
                             it.copy(
-                                selectedPageBundle = if (gone && it.selectedPageBundle?.page?.pageId == pageId) {
+                                selectedPageBundle = if (closePage && it.selectedPageBundle?.page?.pageId == pageId) {
                                     null
                                 } else {
                                     it.selectedPageBundle
                                 },
-                                pagesError = err.message,
+                                pagesError = errorText,
                             )
                         }
                     }

@@ -459,6 +459,20 @@ export function Transcript({
 
   return (
     <div className={cn("relative flex min-h-0 flex-1 flex-col", className)}>
+      {!hideTurnRail && (
+        <TurnJumpRail
+          conversationKey={threadKey}
+          items={railItems}
+          activeId={activeTurnId}
+          jumpId={jumpTurnId}
+          hasMoreBefore={Boolean(earlier?.hasMore)}
+          loadingEarlier={Boolean(earlier?.loading)}
+          scrollElement={scrollEl}
+          contentElement={contentEl}
+          onJump={scrollToMessage}
+          announcement={railAnnouncement}
+        />
+      )}
       <div
         ref={attachScroller}
         data-testid="transcript-scroll"
@@ -560,20 +574,6 @@ export function Transcript({
           {footer}
         </div>
       </div>
-      {!hideTurnRail && (
-        <TurnJumpRail
-          conversationKey={threadKey}
-          items={railItems}
-          activeId={activeTurnId}
-          jumpId={jumpTurnId}
-          hasMoreBefore={Boolean(earlier?.hasMore)}
-          loadingEarlier={Boolean(earlier?.loading)}
-          scrollElement={scrollEl}
-          contentElement={contentEl}
-          onJump={scrollToMessage}
-          announcement={railAnnouncement}
-        />
-      )}
       {!onAwayFromEndChange && (
         <ScrollToEndPill
           visible={awayFromEnd && !hideScrollToEnd}
