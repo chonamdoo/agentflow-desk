@@ -12,6 +12,7 @@ pub mod bots_document_drafts;
 pub mod bots_platform;
 pub mod channels_connectors;
 pub mod channels_ops;
+pub mod connections_capabilities;
 pub mod connectors_runtime;
 pub mod derived_sessions;
 pub mod live_surface;
@@ -1292,6 +1293,9 @@ pub async fn try_handle_batch3_with_headers(
         || trimmed.starts_with("/rooms/")
     {
         return bots_platform::handle(method, trimmed, ctx).await;
+    }
+    if trimmed == "/connections/capabilities" {
+        return Some(connections_capabilities::handle(method, ctx).await);
     }
     if trimmed.starts_with("/channels")
         || trimmed == "/webhooks"

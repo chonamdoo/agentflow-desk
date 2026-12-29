@@ -2119,6 +2119,21 @@ fn telegram_updates_url(
     Ok(format!("{base}/bot{token}/getUpdates?{query}"))
 }
 
+pub(crate) fn supports_sync(kind: &str) -> bool {
+    matches!(
+        kind,
+        "gmail"
+            | "slack"
+            | "telegram"
+            | "discord"
+            | "x"
+            | "threads"
+            | "linkedin"
+            | "whatsapp"
+            | "imap_smtp"
+    )
+}
+
 fn build_sync_spec(
     rec: &ConnectorRuntimeRecord,
     secrets: &Map<String, Value>,
