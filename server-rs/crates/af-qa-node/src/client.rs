@@ -160,7 +160,7 @@ pub struct RegisterNodeRequest {
     pub simulators: Vec<ProbedDevice>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterNodeResponse {
     #[serde(default)]
@@ -209,7 +209,7 @@ pub struct ClaimedJob {
     pub required_test_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LeaseActionResponse {
     #[serde(default)]

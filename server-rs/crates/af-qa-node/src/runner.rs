@@ -21,6 +21,7 @@ use crate::executor::{
 };
 use crate::journal::{JobJournal, JournalEntry, JournalError, JournalState};
 use crate::probe::{DeviceProbe, DeviceProbeResult, HygieneFinding, HygieneReport};
+use crate::transport::{HttpTailscaleTransport, QaNodeTransport, TransportKind};
 
 pub const DEFAULT_POLL_MS: u64 = 2_000;
 pub const DEFAULT_HEARTBEAT_MS: u64 = 5_000;
@@ -298,7 +299,7 @@ pub async fn run_status(
 
 pub struct QaNodeRunner {
     config: NodeConfig,
-    client: QaNodeClient,
+    transport: Arc<dyn QaNodeTransport>,
     probe: Arc<dyn DeviceProbe>,
     executor: Arc<dyn QaExecutor>,
     journal: JobJournal,
@@ -313,15 +314,53 @@ impl QaNodeRunner {
         options: RunOptions,
     ) -> Result<Self, RunnerError> {
         let client = QaNodeClient::new(&config.url, Some(config.bearer_token.clone()))?;
+        let transport: Arc<dyn QaNodeTransport> = Arc::new(HttpTailscaleTransport::new(client));
+        Self::with_transport(config, transport, probe, executor, options)
+    }
+
+    pub fn with_transport(
+        config: NodeConfig,
+        transport: Arc<dyn QaNodeTransport>,
+        probe: Arc<dyn DeviceProbe>,
+        executor: Arc<dyn QaExecutor>,
+        options: RunOptions,
+    ) -> Result<Self, RunnerError> {
         let journal = JobJournal::new(options.journal_dir.clone());
         Ok(Self {
             config,
-            client,
+            transport,
             probe,
             executor,
             journal,
             options,
         })
+    }
+
+    pub fn with_coordinator_transport(
+        config: NodeConfig,
+        coordinator_host_id: &str,
+        transport: Arc<dyn QaNodeTransport>,
+        probe: Arc<dyn DeviceProbe>,
+        executor: Arc<dyn QaExecutor>,
+        options: RunOptions,
+    ) -> Result<Self, RunnerError> {
+        let journal = JobJournal::for_coordinator(&options.journal_dir, coordinator_host_id)?;
+        Ok(Self {
+            config,
+            transport,
+            probe,
+            executor,
+            journal,
+            options,
+        })
+    }
+
+    pub fn transport_kind(&self) -> TransportKind {
+        self.transport.kind()
+    }
+
+    pub fn journal_dir(&self) -> &Path {
+        self.journal.dir()
     }
 
     pub async fn recover_stale_journals(&self) -> Result<usize, RunnerError> {
@@ -336,7 +375,7 @@ impl QaNodeRunner {
             match entry.state.clone() {
                 JournalState::Reserved { lease_id } => {
                     let _ = self
-                        .client
+                        .transport
                         .release(
                             &entry.request_id,
                             &entry.platform,
@@ -472,7 +511,7 @@ impl QaNodeRunner {
         client_error_retries: u32,
     ) -> Result<ReportDelivery, RunnerError> {
         let (delivery, outcome) = match self
-            .client
+            .transport
             .report(&entry.request_id, &entry.platform, entry.attempt, body)
             .await
         {
@@ -517,7 +556,7 @@ impl QaNodeRunner {
         let acking = entry.with_cancel_acking(lease_id.to_string());
         self.journal.update_atomic(&acking)?;
         let ack = self
-            .client
+            .transport
             .cancel_ack(
                 &entry.request_id,
                 &entry.platform,
@@ -560,7 +599,7 @@ impl QaNodeRunner {
             project_ids: self.config.project_ids.clone(),
             simulators: probe_result.all_devices(),
         };
-        let _ = self.client.register(&reg_req).await?;
+        let _ = self.transport.register(&reg_req).await?;
 
         if effective_platforms.is_empty() {
             return Ok(RunOnceOutcome::Idle);
@@ -572,7 +611,7 @@ impl QaNodeRunner {
             project_ids: self.config.project_ids.clone(),
             lease_ttl_ms: self.options.lease_ttl_ms,
         };
-        let Some(job) = self.client.claim(&claim_req).await? else {
+        let Some(job) = self.transport.claim(&claim_req).await? else {
             return Ok(RunOnceOutcome::Idle);
         };
 
@@ -624,7 +663,7 @@ impl QaNodeRunner {
         let mut last_err = None;
         for attempt_idx in 0..STARTED_RETRY_ATTEMPTS {
             match self
-                .client
+                .transport
                 .started(
                     job,
                     &self.config.node_id,
@@ -655,10 +694,9 @@ impl QaNodeRunner {
         lease_id: &str,
         attempt_timeout: Duration,
     ) -> GateCheck {
-        let gate_client = self.client.clone().with_timeout(attempt_timeout);
         match tokio::time::timeout(
             attempt_timeout,
-            gate_client.heartbeat(
+            self.transport.heartbeat(
                 request_id,
                 platform,
                 attempt,
@@ -743,7 +781,7 @@ impl QaNodeRunner {
             Ok(_) => {}
             Err(JournalError::AlreadyReserved) => {
                 let _ = self
-                    .client
+                    .transport
                     .release(
                         &job.request_id,
                         &job.platform,
@@ -760,7 +798,7 @@ impl QaNodeRunner {
             }
             Err(err) => {
                 let _ = self
-                    .client
+                    .transport
                     .release(
                         &job.request_id,
                         &job.platform,
@@ -883,7 +921,7 @@ impl QaNodeRunner {
                     break output;
                 }
                 _ = hb_interval.tick() => {
-                    match self.client.heartbeat(
+                    match self.transport.heartbeat(
                         &job.request_id,
                         &job.platform,
                         job.attempt,
@@ -920,7 +958,7 @@ impl QaNodeRunner {
         let mut uploaded_count = 0usize;
         for artifact in &exec_output.artifacts {
             match self
-                .client
+                .transport
                 .upload_artifact(
                     &job.request_id,
                     &job.platform,
@@ -966,7 +1004,7 @@ impl QaNodeRunner {
                     );
                     self.journal.update_atomic(&reporting_entry)?;
                     let reported_blocked = match self
-                        .client
+                        .transport
                         .report(&job.request_id, &job.platform, job.attempt, &blocked_report)
                         .await
                     {
@@ -1046,7 +1084,7 @@ impl QaNodeRunner {
         self.journal.update_atomic(&reporting_entry)?;
 
         match self
-            .client
+            .transport
             .report(&job.request_id, &job.platform, job.attempt, &report_req)
             .await
         {
