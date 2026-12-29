@@ -3510,6 +3510,7 @@ pub struct DeskApp {
     server_error: Option<String>,
     pending_pin_states: HashMap<String, PendingPinState>,
     pin_mutation_seq: u64,
+    project_task_base_orders: HashMap<String, HashMap<String, usize>>,
     project_detail_context_menu: Option<(String, bool, gpui::Point<gpui::Pixels>)>,
     project_detail_context_menu_focus: FocusHandle,
     is_standalone_server: bool,
@@ -7263,6 +7264,7 @@ impl DeskApp {
             server_error: initial_server_error.clone(),
             pending_pin_states: HashMap::new(),
             pin_mutation_seq: 0,
+            project_task_base_orders: HashMap::new(),
             project_detail_context_menu: None,
             project_detail_context_menu_focus: cx.focus_handle(),
             is_standalone_server: initial_is_standalone,
@@ -12209,6 +12211,7 @@ impl DeskApp {
             self.pending_archiving_session_ids.clear();
             self.pending_archiving_session_snapshots.clear();
             self.pending_pin_states.clear();
+            self.project_task_base_orders.clear();
             self.project_detail_context_menu = None;
             self.previous_problems.reset_connection();
             self.reset_home_draft_controls();
@@ -22145,6 +22148,8 @@ impl DeskApp {
         let mut project_options = Vec::new();
         let mut provider_ids = Vec::new();
         let mut project_overviews = Vec::new();
+        let mut next_project_task_base_orders: HashMap<String, HashMap<String, usize>> =
+            HashMap::new();
 
         let mut sessions_meta = HashMap::new();
         let mut side_chat_sessions: HashSet<String> = HashSet::new();
@@ -22466,6 +22471,8 @@ impl DeskApp {
                 });
 
                 let mut tasks = Vec::new();
+                let mut base_orders: HashMap<String, usize> = HashMap::new();
+                let mut next_base_order = 0usize;
                 let mut working_count = 0usize;
                 let mut merge_ready_count = 0usize;
 
@@ -22498,6 +22505,8 @@ impl DeskApp {
                                 .find(|s| s.id == sid)
                                 .and_then(|s| self.effective_session_pinned_at(active_conn, s))
                         });
+                        base_orders.insert(card.key.clone(), next_base_order);
+                        next_base_order += 1;
                         tasks.push(ProjectTaskItem {
                             id: card.key.clone(),
                             session_id: linked_sid,
@@ -22535,6 +22544,8 @@ impl DeskApp {
                         } else if st == "READY_TO_MERGE" {
                             merge_ready_count += 1;
                         }
+                        base_orders.insert(run.run.clone(), next_base_order);
+                        next_base_order += 1;
                         tasks.push(ProjectTaskItem {
                             id: run.run.clone(),
                             session_id: None,
@@ -22569,6 +22580,17 @@ impl DeskApp {
                             )
                     })
                     .collect();
+                let mut unpinned_order: Vec<&desk_protocol::Session> = proj_sessions.clone();
+                unpinned_order.sort_by(|a, b| {
+                    b.updated_at
+                        .cmp(&a.updated_at)
+                        .then_with(|| b.created_at.cmp(&a.created_at))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                for s in unpinned_order {
+                    base_orders.insert(s.id.clone(), next_base_order);
+                    next_base_order += 1;
+                }
                 proj_sessions.sort_by(|a, b| {
                     let a_pinned = self.effective_session_pinned_at(active_conn, a);
                     let b_pinned = self.effective_session_pinned_at(active_conn, b);
@@ -22631,6 +22653,7 @@ impl DeskApp {
                     })
                     .count();
 
+                next_project_task_base_orders.insert(p.id.clone(), base_orders);
                 project_overviews.push(ProjectOverview {
                     id: p.id.clone(),
                     name: p.name.clone(),
@@ -22644,6 +22667,7 @@ impl DeskApp {
                     tasks,
                 });
             }
+            self.project_task_base_orders = next_project_task_base_orders;
             self.project_target_epochs = active_projects
                 .iter()
                 .filter(|p| !p.created_at.trim().is_empty())
@@ -25309,31 +25333,18 @@ impl DeskApp {
             pane.sync_sessions(next, active);
             cx.notify();
         });
-        let session_timestamps: HashMap<String, (String, String)> = self
-            .backend
-            .shared_realtime_slot()
-            .lock()
-            .ok()
-            .and_then(|guard| {
-                let handle = guard.as_ref()?;
-                let state = handle.state();
-                let borrowed = state.borrow();
-                let snap = borrowed.snapshot.as_ref()?;
-                Some(
-                    snap.sessions
-                        .iter()
-                        .map(|s| (s.id.clone(), (s.updated_at.clone(), s.created_at.clone())))
-                        .collect(),
-                )
-            })
-            .unwrap_or_default();
         for project in &mut self.projects {
             for task in &mut project.tasks {
                 if task.session_id.as_deref() == Some(session_id) {
                     task.pinned_at = pinned_at.clone();
                 }
             }
-            sort_project_tasks_by_pin(&mut project.tasks, &session_timestamps);
+            let empty = HashMap::new();
+            let base_orders = self
+                .project_task_base_orders
+                .get(&project.id)
+                .unwrap_or(&empty);
+            sort_project_tasks_by_pin(&mut project.tasks, base_orders);
         }
         self.sync_sidebar_projects(cx);
     }
@@ -35692,37 +35703,22 @@ fn apply_slot_collapse_if_unowned(
 
 fn sort_project_tasks_by_pin(
     tasks: &mut [ProjectTaskItem],
-    session_timestamps: &HashMap<String, (String, String)>,
+    base_orders: &HashMap<String, usize>,
 ) {
     tasks.sort_by(|a, b| {
-        let pin_ord = task_pane::compare_pinned_at_desc_id_asc(
+        task_pane::compare_pinned_at_desc_id_asc(
             a.pinned_at.as_deref(),
             a.session_id.as_deref().unwrap_or(&a.id),
             b.pinned_at.as_deref(),
             b.session_id.as_deref().unwrap_or(&b.id),
-        );
-        if pin_ord != std::cmp::Ordering::Equal {
-            return pin_ord;
-        }
-        match (a.is_card_state, b.is_card_state) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            (false, false) => {
-                let a_ts = a
-                    .session_id
-                    .as_deref()
-                    .and_then(|sid| session_timestamps.get(sid));
-                let b_ts = b
-                    .session_id
-                    .as_deref()
-                    .and_then(|sid| session_timestamps.get(sid));
-                match (a_ts, b_ts) {
-                    (Some((au, ac)), Some((bu, bc))) => bu.cmp(au).then_with(|| bc.cmp(ac)),
-                    _ => std::cmp::Ordering::Equal,
-                }
-            }
-            (true, true) => std::cmp::Ordering::Equal,
-        }
+        )
+        .then_with(|| (!a.is_card_state).cmp(&(!b.is_card_state)))
+        .then_with(|| {
+            let a_ord = base_orders.get(&a.id).copied().unwrap_or(usize::MAX);
+            let b_ord = base_orders.get(&b.id).copied().unwrap_or(usize::MAX);
+            a_ord.cmp(&b_ord)
+        })
+        .then_with(|| a.id.cmp(&b.id))
     });
 }
 
@@ -43126,38 +43122,44 @@ mod tests {
             af_request_id: None,
             pinned_at: pinned_at.map(str::to_string),
         };
-        let timestamps = HashMap::from([
-            (
-                "s-newer".to_string(),
-                (
-                    "2026-12-29T12:00:00Z".to_string(),
-                    "2026-12-29T10:00:00Z".to_string(),
-                ),
-            ),
-            (
-                "s-older".to_string(),
-                (
-                    "2026-12-29T11:00:00Z".to_string(),
-                    "2026-12-29T09:00:00Z".to_string(),
-                ),
-            ),
+        let base_orders = HashMap::from([
+            ("z-card-a".to_string(), 0),
+            ("a-card-b".to_string(), 1),
+            ("z-newer".to_string(), 2),
+            ("a-older".to_string(), 3),
         ]);
         let mut tasks = vec![
-            make("card-1", true, None),
-            make("s-newer", false, None),
-            make("s-older", false, None),
+            make("z-card-a", true, None),
+            make("a-card-b", true, None),
+            make("z-newer", false, None),
+            make("a-older", false, None),
         ];
-        tasks[2].pinned_at = Some("2026-12-29T13:00:00Z".to_string());
-        sort_project_tasks_by_pin(&mut tasks, &timestamps);
+        tasks[1].pinned_at = Some("2026-12-29T14:00:00Z".to_string());
+        tasks[3].pinned_at = Some("2026-12-29T13:00:00Z".to_string());
+        sort_project_tasks_by_pin(&mut tasks, &base_orders);
         assert_eq!(
             tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
-            vec!["s-older", "card-1", "s-newer"]
+            vec!["a-card-b", "a-older", "z-card-a", "z-newer"]
         );
         tasks[0].pinned_at = None;
-        sort_project_tasks_by_pin(&mut tasks, &timestamps);
+        tasks[1].pinned_at = None;
+        sort_project_tasks_by_pin(&mut tasks, &base_orders);
         assert_eq!(
             tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
-            vec!["card-1", "s-newer", "s-older"]
+            vec!["z-card-a", "a-card-b", "z-newer", "a-older"]
+        );
+
+        let partial_orders =
+            HashMap::from([("z-newer".to_string(), 0), ("a-older".to_string(), 1)]);
+        let mut mixed = vec![
+            make("a-older", false, None),
+            make("m-missing", false, None),
+            make("z-newer", false, None),
+        ];
+        sort_project_tasks_by_pin(&mut mixed, &partial_orders);
+        assert_eq!(
+            mixed.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["z-newer", "a-older", "m-missing"]
         );
     }
 }
