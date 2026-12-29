@@ -550,7 +550,7 @@ impl RustFnVisitor {
                 }
                 let raw_bases = self.resolve_paths(&mc.receiver);
                 if raw_bases.is_empty() {
-                    return joined_args;
+                    return Vec::new();
                 }
                 let mut out = Vec::with_capacity(raw_bases.len() * joined_args.len());
                 for base in &raw_bases {
@@ -734,11 +734,23 @@ impl RustFnVisitor {
         {
             return self.resolve_paths(arg);
         }
-        if let Expr::Path(ep) = ec.func.as_ref()
-            && path_to_string(&ep.path).ends_with("Url::parse")
-            && let Some(arg) = ec.args.first()
-        {
-            return self.resolve_paths(arg);
+        if let Expr::Path(ep) = ec.func.as_ref() {
+            let fn_path = path_to_string(&ep.path);
+            if fn_path.ends_with("Url::parse")
+                && let Some(arg) = ec.args.first()
+            {
+                return self.resolve_paths(arg);
+            }
+            if matches!(
+                ep.path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .as_deref(),
+                Some("parse_loopback_http_url" | "parse_strict_ipv4_loopback_port_url")
+            ) {
+                return vec!["http://127.0.0.1/".to_string()];
+            }
         }
         Vec::new()
     }
@@ -1262,13 +1274,16 @@ fn parse_rust_method_name(text: &str) -> Option<&'static str> {
     }
 }
 
+fn is_local_relative_api_path(raw: &str) -> bool {
+    raw == "api" || raw == "/api" || raw.starts_with("api/") || raw.starts_with("/api/")
+}
+
 fn normalize_rust_local_api_path(raw: &str) -> Option<String> {
     let clean = raw.trim().split(['?', '#']).next().unwrap_or("").trim();
     if clean.is_empty() {
         return None;
     }
-    if clean == "api" || clean == "/api" || clean.starts_with("api/") || clean.starts_with("/api/")
-    {
+    if is_local_relative_api_path(clean) {
         return normalize_api_path(clean);
     }
     if let Some(path) = strip_loopback_http_origin(clean)
@@ -1316,20 +1331,27 @@ fn join_url_strings(base: &str, rel: &str) -> String {
         if let Some(origin) = url_origin_prefix(base_clean) {
             return format!("{origin}{rel_trimmed}");
         }
+        if is_local_relative_api_path(base_clean) {
+            return rel_trimmed.to_string();
+        }
         return format!("{}{rel_trimmed}", base_clean.trim_end_matches('/'));
     }
     if base_clean.ends_with('/') {
         return format!("{base_clean}{rel_trimmed}");
     }
-    let Some(origin) = url_origin_prefix(base_clean) else {
-        return format!("{base_clean}/{rel_trimmed}");
-    };
-    if base_clean.len() == origin.len() {
-        return format!("{base_clean}/{rel_trimmed}");
+    if let Some(origin) = url_origin_prefix(base_clean) {
+        if base_clean.len() == origin.len() {
+            return format!("{base_clean}/{rel_trimmed}");
+        }
+        let path = &base_clean[origin.len()..];
+        let prefix_len = path.rfind('/').map_or(0, |idx| idx + 1);
+        return format!("{origin}{}{rel_trimmed}", &path[..prefix_len]);
     }
-    let path = &base_clean[origin.len()..];
-    let prefix_len = path.rfind('/').map_or(0, |idx| idx + 1);
-    format!("{origin}{}{rel_trimmed}", &path[..prefix_len])
+    if is_local_relative_api_path(base_clean) {
+        let prefix_len = base_clean.rfind('/').map_or(0, |idx| idx + 1);
+        return format!("{}{rel_trimmed}", &base_clean[..prefix_len]);
+    }
+    format!("{base_clean}/{rel_trimmed}")
 }
 
 fn strip_loopback_http_origin(raw: &str) -> Option<&str> {

@@ -129,6 +129,7 @@ impl DeskClient {
         let _ = self.authorized_stream_request(Method::GET, self.config.http_url("api/bots/b1/computer/stream")?);
         let h_url = self.config.http_url("api/health")?;
         let _ = get_unauthenticated_json(&self.http, h_url, "127.0.0.1").await;
+        let base = parse_loopback_http_url(base_url)?;
         let ex_url = base.join("api/auth/device/exchange")?;
         let _ = self.http.post(ex_url).send().await;
         Ok(())
@@ -218,7 +219,7 @@ impl DeskClient {
 fn rust_extractor_tracks_personal_parity_and_timeout_helpers_and_rejects_external_urls() {
     let rust_src = r#"
 impl DeskClient {
-    pub async fn extra_helpers(&self, bot_id: &str, direct: bool, dynamic_tail: &str, origin: &str) -> Result<(), DeskError> {
+    pub async fn extra_helpers(&self, bot_id: &str, direct: bool, dynamic_tail: &str, origin: &str, base_param: &Url) -> Result<(), DeskError> {
         let _ = self.personal_send_json(Method::GET, "api/personal-connections/management", Option::<&()>::None).await;
         let perm_path = if direct {
             "api/personal-connections/chat-permission"
@@ -284,6 +285,22 @@ impl DeskClient {
         let _ = self.post_url_json_with_timeout(ext_dyn_port, &req, timeout).await;
         let bad_port = Url::parse("http://127.0.0.1:notaport/api/bad-port")?;
         let _ = self.post_url_json_with_timeout(bad_port, &req, timeout).await;
+        let dyn_var_base = Url::parse(origin)?;
+        let dyn_var_joined = dyn_var_base.join("/api/dyn-var")?;
+        let _ = self.post_url_json_with_timeout(dyn_var_joined, &req, timeout).await;
+        let param_joined = base_param.join("api/param-base")?;
+        let _ = self.post_url_json_with_timeout(param_joined, &req, timeout).await;
+        let lb_base = parse_loopback_http_url(origin)?;
+        let lb_joined = lb_base.join("api/lb-parsed")?;
+        let _ = self.post_url_json_with_timeout(lb_joined, &req, timeout).await;
+        let strict_base = parse_strict_ipv4_loopback_port_url(origin)?;
+        let strict_joined = strict_base.join("api/lb-strict")?;
+        let _ = self.post_url_json_with_timeout(strict_joined, &req, timeout).await;
+        let rel_base = self.config().http_url("api/v1")?;
+        let rel_root_joined = rel_base.join("/api/rel-root-join")?;
+        let _ = self.post_url_json_with_timeout(rel_root_joined, &req, timeout).await;
+        let rel_seg_joined = rel_base.join("v2")?;
+        let _ = self.post_url_json_with_timeout(rel_seg_joined, &req, timeout).await;
         Ok(())
     }
 }
@@ -314,6 +331,10 @@ impl DeskClient {
         ("POST", "/api/local-joined"),
         ("POST", "/api/local-dyn-port"),
         ("POST", "/api/local-dyn-port-v6"),
+        ("POST", "/api/lb-parsed"),
+        ("POST", "/api/lb-strict"),
+        ("POST", "/api/rel-root-join"),
+        ("POST", "/api/v2"),
     ] {
         assert!(
             pairs.contains(&expected),
@@ -338,6 +359,8 @@ impl DeskClient {
         "/api/dyn-root-joined",
         "/api/ext-dyn-port",
         "/api/bad-port",
+        "/api/dyn-var",
+        "/api/param-base",
     ] {
         assert!(
             !pairs.iter().any(|(_, p)| *p == forbidden),
@@ -388,8 +411,8 @@ impl DeskClient {
     );
 
     let lsp_mutated = lsp_src.replacen(
-        "\"api/lsp/install/approve\"",
-        "\"api/lsp/install/approve-mutated\"",
+        "\"api/lsp/install/action\"",
+        "\"api/lsp/install/action-mutated\"",
         1,
     );
     assert_ne!(lsp_mutated, lsp_src);
@@ -397,12 +420,20 @@ impl DeskClient {
     assert!(
         lsp_mut_calls
             .iter()
-            .any(|c| c.method == "POST" && c.path == "/api/lsp/install/approve-mutated")
+            .any(|c| c.method == "POST" && c.path == "/api/lsp/install/action-mutated")
     );
     assert!(
         !lsp_mut_calls
             .iter()
-            .any(|c| c.method == "POST" && c.path == "/api/lsp/install/approve")
+            .any(|c| c.method == "POST" && c.path == "/api/lsp/install/action")
+    );
+    let lsp_timeout_only = lsp_src.replacen("self.post_url_json(url, request).await", "Ok(())", 1);
+    assert_ne!(lsp_timeout_only, lsp_src);
+    let lsp_timeout_calls = extract_rust_calls(&lsp_timeout_only, lsp_path).expect("parse");
+    assert!(
+        lsp_timeout_calls
+            .iter()
+            .any(|c| c.method == "POST" && c.path == "/api/lsp/install/action")
     );
 
     let repo_calls = collect_rust_repo_calls(&root).expect("collect rust repo calls");
@@ -447,7 +478,6 @@ impl DeskClient {
             "/api/bots/{param}/result-checklists/{param}/items/{param}",
         ),
         ("POST", "/api/lsp/install/action"),
-        ("POST", "/api/lsp/install/approve"),
     ] {
         assert!(
             repo_pairs.contains(&expected),
