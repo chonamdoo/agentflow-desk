@@ -369,7 +369,7 @@ function validate(ids, handlers, session, concurrency) {
     check(text(command) && record(tools) && Object.keys(tools).length>0 && Object.values(tools).every(text) &&
       Array.isArray(list) && list.length>0 && list.every(record) && validExec,'invalid_handler:'+id)
   }
-  check(session===null || (only(session,sessionFields) && ['claude','codex','agy'].includes(session.provider) &&
+  check(session===null || (only(session,sessionFields) && ['claude','codex','agy','grok'].includes(session.provider) &&
     (session.runId===undefined || text(session.runId) && /^[\w.:-]{1,200}$/.test(session.runId)) &&
     (session.turn===undefined || session.turn===null || only(session.turn,turnFields)) &&
     [undefined,null,'green','blocked','request-changes'].includes(session.reported)),'invalid_session')

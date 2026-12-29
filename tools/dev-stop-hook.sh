@@ -55,7 +55,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$HELP_FLAG" -eq 1 ]; then
-  echo "Usage: sh tools/dev-stop-hook.sh <claude|codex|agy> [--repo-root <path>] [--strict]"
+  echo "Usage: sh tools/dev-stop-hook.sh <claude|codex|agy|grok> [--repo-root <path>] [--strict]"
   exit 0
 fi
 
@@ -64,6 +64,7 @@ adapter_for() {
     claude) printf '%s' claude ;;
     codex) printf '%s' codex ;;
     agy) printf '%s' agy ;;
+    grok) printf '%s' none ;;
     *) printf '%s' none ;;
   esac
 }

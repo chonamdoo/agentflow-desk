@@ -38,7 +38,12 @@ async fn a_fourth_provider_goes_from_registration_to_its_first_answer() {
     assert_eq!(sent["enabled"], true);
     assert_eq!(
         install.allowlist_ids(),
-        ["claude", NEW.id(), SupportedProvider::SyntheticLocal.id()]
+        [
+            "claude",
+            "grok",
+            NEW.id(),
+            SupportedProvider::SyntheticLocal.id()
+        ]
     );
 
     let answer = install

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { claimRun, loadedQa, nonempty, ranCheck, runCli, verifiedRelease } from "./qa-behavior.mjs";
 
-const providers = ["claude", "codex", "agy"];
+const providers = ["claude", "codex", "agy", "grok"];
 const procedureReference = "references/behavior-verification.md";
 
 export function procedureParts(version) {

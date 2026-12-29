@@ -1686,7 +1686,6 @@ pub fn display_account_only_provider_name(kind: &str) -> Option<&'static str> {
         "ollama" => Some("Ollama"),
         "lmstudio" => Some("LM Studio"),
         "openai_compat" => Some("OpenAI 호환"),
-        "grok" => Some("Grok"),
         _ => None,
     }
 }

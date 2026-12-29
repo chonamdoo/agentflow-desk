@@ -2019,7 +2019,7 @@ export function request(args, env, project) {
   const rest = args.slice(action === 'verify' ? 0 : 1)
   const gated = action === 'complete' || action === 'merge'
   const provider = gated ? rest.shift() : undefined
-  check(gated ? ['claude', 'codex', 'agy'].includes(provider) && rest.length === 2 : rest.length <= 2, 'invalid_arguments')
+  check(gated ? ['claude', 'codex', 'agy', 'grok'].includes(provider) && rest.length === 2 : rest.length <= 2, 'invalid_arguments')
   const decimal = /^[1-9]\d*$/
   const name = /^[A-Za-z0-9_.:-]{1,256}$/
   const [pr = '', task = 'pr-' + pr] = rest

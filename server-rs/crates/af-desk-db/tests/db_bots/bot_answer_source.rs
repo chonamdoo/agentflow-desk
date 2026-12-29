@@ -15,9 +15,8 @@ use af_protocol::providers::ProviderId;
 use rusqlite::params;
 use serde_json::{Value, json};
 
-const UNREGISTERED: [(&str, Option<&str>, Option<&str>); 7] = [
+const UNREGISTERED: [(&str, Option<&str>, Option<&str>); 6] = [
     ("gemini", None, None),
-    ("grok", None, None),
     ("ollama", None, None),
     ("lmstudio", None, None),
     ("acp", None, None),
@@ -237,10 +236,15 @@ fn a_binding_with_two_problems_is_refused_for_the_one_to_fix_first() {
     }))
     .expect("create account");
     for (binding_id, harness, account_id, code) in [
-        ("no-chat-and-only-a-key", "grok", None, BINDING_HAS_NO_CHAT),
+        (
+            "no-chat-and-only-a-key",
+            "gemini",
+            None,
+            BINDING_HAS_NO_CHAT,
+        ),
         (
             "no-chat-and-other-owner",
-            "grok",
+            "gemini",
             Some("acc-codex"),
             BINDING_HAS_NO_CHAT,
         ),
@@ -274,7 +278,7 @@ fn a_binding_with_two_problems_is_refused_for_the_one_to_fix_first() {
 #[test]
 fn reactivating_a_bot_is_refused_while_its_binding_cannot_answer() {
     let db = open_db();
-    let binding_id = save_unregistered_binding(&db, "grok");
+    let binding_id = save_unregistered_binding(&db, "gemini");
     attach(&db, "b-asleep", Some(&binding_id), None);
     db.archive_bot("b-asleep").expect("archive");
     let archived = stored_rows(&db);
@@ -345,11 +349,11 @@ fn a_shared_binding_cannot_become_one_that_leaves_a_bot_without_an_answer() {
     save_binding(&db, "bind-shared", "codex", "gpt-6.2");
     create_bot(&db, "b-shared", json!({"bindingId": "bind-shared"})).expect("create bot");
     let before = stored_rows(&db);
-    let grok = json!({"harness": "grok", "model": "grok-3", "authMode": "none"});
+    let unregistered = json!({"harness": "gemini", "model": "gemini-2.5-pro", "authMode": "none"});
     for mode in [BindingWriteMode::Preview, BindingWriteMode::Save] {
         refusal(
             BINDING_HAS_NO_CHAT,
-            db.write_provider_binding("bind-shared", &grok, None, mode),
+            db.write_provider_binding("bind-shared", &unregistered, None, mode),
         );
     }
     assert_eq!(stored_rows(&db), before);

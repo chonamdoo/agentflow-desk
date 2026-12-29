@@ -400,7 +400,7 @@ function commandProbes(context) {
   check(slot>0 && args[slot]==='claude','invalid_example')
   return contractProbes(context,{file:commandFiles[0],test:executionTest,kind:'provider_validation',
     valid:'codex',invalid:['invalid','','Claude','--provider'],isolation:'none',pure:true,
-    corrupt:text=>text.replace(/^  check\(\['claude','codex','agy'\]\.includes\(values\.provider\)/m,"  check(true"),
+    corrupt:text=>text.replace(/^  check\(\['claude','codex','agy','grok'\]\.includes\(values\.provider\)/m,"  check(true"),
     observe:async (path,value)=>{
       const parse=path===here ? parseRequest : (await load(path)).parseRequest
       try { return parse(args.with(slot,value)).provider===value }
@@ -418,7 +418,7 @@ function managedProbes(context) {
   }
   return contractProbes(context,{file:managedFiles[0],test:managedFiles.filter(file=>file.endsWith('.test.mjs')),
     kind:'managed_provider',valid:'codex',invalid:['invalid','','Claude','--provider'],isolation:'none',pure:true,
-    corrupt:text=>text.replace('(claude|codex|agy):','(claude|codex|agy|invalid):'),
+    corrupt:text=>text.replace('(claude|codex|agy|grok):','(claude|codex|agy|grok|invalid):'),
     observe:async (path,value)=>{
       const {parseRequest:parse}=await loadManaged(path)
       try {
@@ -637,7 +637,7 @@ export function parseRequest([action, ...rest]) {
   }
   check(flags.every(flag => Object.hasOwn(values,flag.slice(2))),'invalid_arguments')
   check(commit.test(values.base) && commit.test(values.head),'invalid_commit')
-  check(['claude','codex','agy'].includes(values.provider),'invalid_provider')
+  check(['claude','codex','agy','grok'].includes(values.provider),'invalid_provider')
   check(taskId.test(values.task),'invalid_task')
   check(values.evidence.startsWith('/'),'invalid_evidence_folder')
   if (values.concurrency!==undefined) {

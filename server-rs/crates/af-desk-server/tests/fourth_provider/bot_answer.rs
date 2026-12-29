@@ -448,8 +448,8 @@ async fn a_binding_nobody_can_answer_with_is_refused_with_its_reason() {
         port,
         StatusCode::OK,
         Method::PUT,
-        "/api/bots/provider-bindings/bind-grok",
-        json!({"harness": "grok", "model": "grok-3", "authMode": "none"}),
+        "/api/bots/provider-bindings/bind-ollama",
+        json!({"harness": "ollama", "model": "llama-3", "authMode": "none"}),
     )
     .await;
     let created = create_bot(port, json!({})).await;
@@ -463,12 +463,12 @@ async fn a_binding_nobody_can_answer_with_is_refused_with_its_reason() {
             StatusCode::CONFLICT,
             method,
             &path,
-            json!({"bindingId": "bind-grok", "expectedBindingGeneration": 1}),
+            json!({"bindingId": "bind-ollama", "expectedBindingGeneration": 1}),
         )
         .await;
         assert_eq!(refused["error"]["code"], "binding_has_no_chat", "{refused}");
         let message = refused["error"]["message"].as_str().expect("message");
-        assert!(message.contains("grok"), "{message}");
+        assert!(message.contains("ollama"), "{message}");
         assert_eq!(stored_bot(port).await, created, "{path} saved something");
     }
 

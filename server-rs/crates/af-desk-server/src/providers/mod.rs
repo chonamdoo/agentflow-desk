@@ -15,6 +15,7 @@ mod codex_login_dirs;
 pub mod contract;
 pub mod drivers;
 pub mod feature_flags;
+pub mod grok;
 pub mod improvement_scope;
 pub mod live_progress;
 pub mod login_dirs;
@@ -51,6 +52,7 @@ use crate::setup_status::{SetupCheck, SetupProbeEnv};
 use self::agy::AgyAdapter;
 use self::claude::ClaudeAdapter;
 pub use self::codex::CodexAdapter;
+use self::grok::GrokAdapter;
 pub use self::live_progress::StructuredProgressSupport;
 #[cfg(feature = "synthetic-provider")]
 use self::synthetic::{SyntheticAdapter, SyntheticLocalAdapter};
@@ -442,6 +444,7 @@ supported_providers! {
     Claude => ClaudeAdapter,
     Codex => CodexAdapter,
     Agy => AgyAdapter,
+    Grok => GrokAdapter,
     #[cfg(feature = "synthetic-provider")]
     Synthetic => SyntheticAdapter,
     #[cfg(feature = "synthetic-provider")]
@@ -3962,7 +3965,9 @@ pub(crate) mod tests {
                         current_sha256,
                     });
                     let want = match (provider, has_resume) {
-                        (SupportedProvider::Claude, _) | (_, false) => CarriedByInstructions,
+                        (SupportedProvider::Claude | SupportedProvider::Grok, _) | (_, false) => {
+                            CarriedByInstructions
+                        }
                         (SupportedProvider::Codex | SupportedProvider::Agy, true) => {
                             resumed_without_compaction_report[index]
                         }
@@ -4916,7 +4921,7 @@ pub(crate) mod tests {
                                 "{label} {args}"
                             );
                         }
-                        SupportedProvider::Agy => unreachable!(),
+                        SupportedProvider::Agy | SupportedProvider::Grok => unreachable!(),
                     }
                 }
             }
@@ -5349,7 +5354,7 @@ pub(crate) mod tests {
                 .filter(|p| p.provider_id().registration().requires_review_opt_in)
                 .map(SupportedProvider::id)
                 .collect::<Vec<_>>(),
-            vec!["agy"]
+            vec!["agy", "grok"]
         );
         assert_eq!(
             SupportedProvider::Agy.format_headless_worker_args(&mut Vec::new(), None, &[]),

@@ -244,6 +244,7 @@ fn all_policies() -> [TurnPermissionPolicy; 5] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExpectedInstructionDelivery {
     FlagAppendSystemPromptEveryTurn,
+    FlagSystemPromptEveryTurn,
     FirstTurnPromptOnly,
     FirstTurnPromptWithFallback,
 }
@@ -251,6 +252,7 @@ enum ExpectedInstructionDelivery {
 fn expected_instruction_delivery(provider: SupportedProvider) -> ExpectedInstructionDelivery {
     match provider {
         SupportedProvider::Claude => ExpectedInstructionDelivery::FlagAppendSystemPromptEveryTurn,
+        SupportedProvider::Grok => ExpectedInstructionDelivery::FlagSystemPromptEveryTurn,
         SupportedProvider::Codex => ExpectedInstructionDelivery::FirstTurnPromptOnly,
         SupportedProvider::Agy => ExpectedInstructionDelivery::FirstTurnPromptWithFallback,
         #[cfg(feature = "synthetic-provider")]
@@ -277,6 +279,18 @@ fn assert_instructions_delivered(
             assert!(
                 spec.args[flag_idx + 1].contains(needle),
                 "claude --append-system-prompt must contain {needle}"
+            );
+        }
+        ExpectedInstructionDelivery::FlagSystemPromptEveryTurn => {
+            let spec = transport.spawn_spec();
+            let flag_idx = spec
+                .args
+                .iter()
+                .position(|a| a == "--system-prompt")
+                .expect("grok must pass --system-prompt");
+            assert!(
+                spec.args[flag_idx + 1].contains(needle),
+                "grok --system-prompt must contain {needle}"
             );
         }
         ExpectedInstructionDelivery::FirstTurnPromptOnly => {
@@ -702,6 +716,74 @@ fn assert_provider_permission_flags(
                 }
             };
             assert_eq!(has_sandbox, expect_sandbox);
+        }
+        SupportedProvider::Grok => {
+            let expected_sandbox = if cfg!(target_os = "macos") {
+                "disabled"
+            } else {
+                "enabled"
+            };
+            assert!(
+                spec.args
+                    .windows(2)
+                    .any(|w| w == ["--sandbox", expected_sandbox]),
+                "grok {profile:?} {policy:?} args={:?}",
+                spec.args
+            );
+            let expected_mode = match policy {
+                TurnPermissionPolicy::ReadOnly => "plan",
+                TurnPermissionPolicy::UnattendedReject => "dontAsk",
+                TurnPermissionPolicy::Supervised => "default",
+                TurnPermissionPolicy::WorkspaceAutoEdit
+                | TurnPermissionPolicy::BotWorkspaceWrite => "acceptEdits",
+                TurnPermissionPolicy::FullBypass => "bypassPermissions",
+            };
+            assert!(
+                spec.args
+                    .windows(2)
+                    .any(|w| w == ["--permission-mode", expected_mode]),
+                "grok {profile:?} {policy:?} args={:?}",
+                spec.args
+            );
+            let expected_tools = if profile == ToolProfile::NoTools
+                || policy == TurnPermissionPolicy::UnattendedReject
+            {
+                Some("")
+            } else if profile == ToolProfile::ReadOnlyExplorer
+                || policy == TurnPermissionPolicy::ReadOnly
+            {
+                Some("read_file,grep,list_dir")
+            } else {
+                None
+            };
+            if let Some(tools) = expected_tools {
+                assert!(
+                    spec.args.windows(2).any(|w| w == ["--tools", tools]),
+                    "grok {profile:?} {policy:?} args={:?}",
+                    spec.args
+                );
+                assert!(
+                    spec.args.windows(2).any(|w| {
+                        w == [
+                            "--disallowed-tools",
+                            "CallMcpTool,GetMcpTools,FetchMcpResource,ListMcpResources",
+                        ]
+                    }),
+                    "grok {profile:?} {policy:?} args={:?}",
+                    spec.args
+                );
+                assert!(
+                    spec.args.windows(2).any(|w| w == ["--deny", "MCPTool"]),
+                    "grok {profile:?} {policy:?} args={:?}",
+                    spec.args
+                );
+            } else {
+                assert!(
+                    !spec.args.windows(2).any(|w| w == ["--deny", "MCPTool"]),
+                    "grok {profile:?} {policy:?} args={:?}",
+                    spec.args
+                );
+            }
         }
         #[cfg(feature = "synthetic-provider")]
         SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
@@ -1153,6 +1235,14 @@ fn unattended_non_full_never_prompts() {
                         "unattended interaction must reject or cancel immediately: {int_res}"
                     );
                 }
+                SupportedProvider::Grok => {
+                    assert!(
+                        spec.args
+                            .windows(2)
+                            .any(|w| w == ["--permission-mode", "dontAsk"]),
+                        "unattended grok must include --permission-mode dontAsk"
+                    );
+                }
                 #[cfg(feature = "synthetic-provider")]
                 SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
                     assert!(spec.args.iter().any(|a| a == "--no-tools"));
@@ -1403,6 +1493,7 @@ async fn cancel_and_terminal_paths_release_active_turn_slot() {
                 && matches!(
                     provider.descriptor().login_dir_rule,
                     af_desk_server::providers::login_dirs::LoginDirRule::NoFileTools
+                        | af_desk_server::providers::login_dirs::LoginDirRule::ArgvWithWrapper(_)
                 ) {
                 "cli_exit_nonzero"
             } else {
@@ -1600,6 +1691,7 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
             SupportedProvider::Claude | SupportedProvider::Codex => {
                 (BotRouting::ResponseTags, BotRouting::DeskMcpTools)
             }
+            SupportedProvider::Grok => (BotRouting::ResponseTags, BotRouting::ResponseTags),
             #[cfg(feature = "synthetic-provider")]
             SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
                 (BotRouting::ResponseTags, BotRouting::ResponseTags)
@@ -1872,6 +1964,12 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
                     }
                     TurnTransport::OneShotCli { .. } => panic!("AGY must produce AcpSession"),
                 },
+                SupportedProvider::Grok => {
+                    let args = &transport.spawn_spec().args;
+                    assert!(!args.iter().any(|a| {
+                        a == "--mcp-config" || a.contains("mcp_servers.afdesk_work_items")
+                    }));
+                }
                 #[cfg(feature = "synthetic-provider")]
                 SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
                     let args = &transport.spawn_spec().args;
@@ -1937,6 +2035,15 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
                 }
                 TurnTransport::OneShotCli { .. } => panic!("AGY must produce AcpSession"),
             },
+            SupportedProvider::Grok => {
+                assert!(
+                    ro_transport
+                        .spawn_spec()
+                        .args
+                        .windows(2)
+                        .any(|w| w == ["--permission-mode", "plan"])
+                );
+            }
             #[cfg(feature = "synthetic-provider")]
             SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
                 assert!(

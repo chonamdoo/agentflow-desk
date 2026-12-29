@@ -17,14 +17,14 @@ if [ "${1:-}" = "--preflight" ]; then
   MODE=preflight
   shift
 fi
-[ "$#" -eq 1 ] || fail "usage: complete.sh [--preflight] <claude|codex|agy>"
+[ "$#" -eq 1 ] || fail "usage: complete.sh [--preflight] <claude|codex|agy|grok>"
 PROVIDER=$1
 PR=${AF_VERIFY_PR:-}
 TASK=${AF_VERIFY_TASK:-}
 PROJECT=${AF_VERIFY_PROJECT:-}
 
 case "$PROVIDER" in
-  claude|codex|agy) ;;
+  claude|codex|agy|grok) ;;
   *) fail "unsupported provider: $PROVIDER" ;;
 esac
 case "$PR" in

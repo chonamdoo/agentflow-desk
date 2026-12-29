@@ -23,6 +23,7 @@ pub type DenyArgs = fn(&mut Vec<String>, &LoginDenyRun<'_>) -> bool;
 #[derive(Debug, Clone, Copy)]
 pub enum LoginDirRule {
     Argv(DenyArgs),
+    ArgvWithWrapper(DenyArgs),
     AcpSettings,
     NoFileTools,
 }
@@ -31,6 +32,10 @@ impl LoginDirRule {
     pub fn closes(self, args: &mut Vec<String>, run: &LoginDenyRun<'_>) -> bool {
         match self {
             Self::Argv(deny) => deny(args, run),
+            Self::ArgvWithWrapper(deny) => {
+                deny(args, run);
+                false
+            }
             Self::AcpSettings => true,
             Self::NoFileTools => false,
         }
@@ -730,6 +735,18 @@ done
                             .any(|arg| arg.contains(&*root.to_string_lossy()))
                     })
             }
+            LoginDirRule::ArgvWithWrapper(deny) => {
+                let mut args = args.to_vec();
+                deny(&mut args, run)
+                    && run.dirs.closed().iter().all(|dir| {
+                        let dir_str = dir.to_string_lossy();
+                        args.iter().any(|arg| arg.contains(&*dir_str))
+                    })
+                    && run.dirs.own().iter().all(|own| {
+                        let own_str = own.to_string_lossy();
+                        !args.iter().any(|arg| arg.contains(&*own_str))
+                    })
+            }
         }
     }
 
@@ -783,12 +800,17 @@ done
                         };
                         let is_acp = matches!(turn, TurnTransport::AcpSession { .. });
                         assert!(closes_by_itself(rule, is_acp, &spec.args, &run), "{label}");
-                        if !matches!(rule, LoginDirRule::NoFileTools) {
+                        if !matches!(
+                            rule,
+                            LoginDirRule::NoFileTools | LoginDirRule::ArgvWithWrapper(_)
+                        ) {
                             assert_eq!(stage.spawned(spec).0, stage.cli.binary, "{label}");
                         }
                         for (unconnected, is_acp) in [
                             (LoginDirRule::Argv(|_, _| false), is_acp),
                             (LoginDirRule::Argv(|_, _| true), is_acp),
+                            (LoginDirRule::ArgvWithWrapper(|_, _| false), is_acp),
+                            (LoginDirRule::ArgvWithWrapper(|_, _| true), is_acp),
                             (LoginDirRule::AcpSettings, false),
                         ] {
                             assert!(
@@ -910,7 +932,7 @@ done
             let closed_by_the_system_only = cfg!(target_os = "macos")
                 && matches!(
                     provider.descriptor().login_dir_rule,
-                    LoginDirRule::NoFileTools
+                    LoginDirRule::NoFileTools | LoginDirRule::ArgvWithWrapper(_)
                 );
             for (policy, isolation) in [
                 (TurnPermissionPolicy::Supervised, IsolationScope::Session),
@@ -935,6 +957,16 @@ done
                         Path::new(SANDBOX_EXEC_BIN),
                         "{label}"
                     );
+                    if matches!(
+                        provider.descriptor().login_dir_rule,
+                        LoginDirRule::ArgvWithWrapper(_)
+                    ) {
+                        assert!(
+                            !spec.args.windows(2).any(|w| w == ["--sandbox", "enabled"]),
+                            "{label}: {:?}",
+                            spec.args
+                        );
+                    }
                     let output = stage
                         .cli
                         .command_from_spec(&spec)
@@ -942,7 +974,19 @@ done
                         .await
                         .expect("run daily");
                     let error = String::from_utf8_lossy(&output.stderr);
-                    assert_eq!(String::from_utf8_lossy(&output.stdout), "", "{label}");
+                    let expected_stdout = if matches!(
+                        provider.descriptor().login_dir_rule,
+                        LoginDirRule::ArgvWithWrapper(_)
+                    ) {
+                        "fake\n"
+                    } else {
+                        ""
+                    };
+                    assert_eq!(
+                        String::from_utf8_lossy(&output.stdout),
+                        expected_stdout,
+                        "{label}"
+                    );
                     assert!(
                         error.contains("Operation not permitted"),
                         "{label}: {error}"
