@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use af_desk_db::outbound_send_outcomes::{DeliveryState, FailedOutboundSend};
 use af_desk_db::{ClaimOutboundSendInput, DeskDb, EXTERNAL_CONNECTOR_KINDS};
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::external_paired_bot::PairedBotConfig;
 use af_desk_server::routes_batch3::channels_ops::hmac_sha256_lower_hex;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::vault::{
@@ -4481,6 +4482,34 @@ async fn connections_capabilities_endpoint_enforces_auth_and_exposes_real_matrix
                 { "id": "pickle", "status": "planned" }
             ])
         );
+    }
+
+    rig.srv
+        .set_test_external_paired_bots_config(PairedBotConfig {
+            enabled: true,
+            ..PairedBotConfig::default()
+        })
+        .expect("enable paired bots");
+
+    for token in [
+        TOKEN,
+        standard.as_str(),
+        project_scoped.as_str(),
+        readonly.as_str(),
+        project_readonly.as_str(),
+    ] {
+        let (st, cache_ctrl, body) = http_as(
+            port,
+            token,
+            Method::GET,
+            "/api/connections/capabilities",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(cache_ctrl.as_deref(), Some("no-store"));
+        assert_eq!(body["externalBots"]["pairingSupported"], true);
+        assert_eq!(body["externalBots"]["optInDefaultOff"], true);
     }
 
     rig.stop().await;

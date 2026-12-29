@@ -162,7 +162,9 @@ fn build_channel_capability(id: &'static str, imap_smtp_supported: bool) -> Chan
     }
 }
 
-pub fn build_connections_capabilities() -> ConnectionsCapabilitiesResponse {
+pub fn build_connections_capabilities(
+    external_pairing_supported: bool,
+) -> ConnectionsCapabilitiesResponse {
     let imap_smtp_supported = imap_presets_support_smtp();
     let channels = CHANNEL_IDS
         .iter()
@@ -176,7 +178,7 @@ pub fn build_connections_capabilities() -> ConnectionsCapabilitiesResponse {
             desktop_only_install: true,
         },
         external_bots: ExternalBotsCapabilities {
-            pairing_supported: false,
+            pairing_supported: external_pairing_supported,
             opt_in_default_off: true,
             fixed_security_locks: &EXTERNAL_BOT_FIXED_LOCKS,
             one_click_revoke: true,
@@ -205,7 +207,7 @@ pub async fn handle(method: &Method, ctx: &Batch3Context<'_>) -> Response<Full<B
             .insert(ALLOW, HeaderValue::from_static("GET"));
         return resp;
     }
-    let payload = build_connections_capabilities();
+    let payload = build_connections_capabilities(ctx.state.external_paired_bots().is_enabled());
     with_no_store(json_response_opts(
         StatusCode::OK,
         &payload,
@@ -255,7 +257,7 @@ mod tests {
 
     #[test]
     fn capabilities_match_real_server_connector_contracts() {
-        let resp = build_connections_capabilities();
+        let resp = build_connections_capabilities(false);
         let ids: BTreeSet<&str> = resp.channels.iter().map(|c| c.id).collect();
         assert_eq!(ids.len(), CHANNEL_IDS.len());
         assert_eq!(resp.channels.len(), CHANNEL_IDS.len());
@@ -335,7 +337,7 @@ mod tests {
 
     #[test]
     fn mcp_and_external_bot_defaults_are_fail_closed() {
-        let resp = build_connections_capabilities();
+        let resp = build_connections_capabilities(false);
         assert_eq!(
             resp.mcp.scope_modes,
             &["all_allowed_bots", "selected_bots_only"]
@@ -365,8 +367,19 @@ mod tests {
     }
 
     #[test]
+    fn external_bots_pairing_supported_reflects_enabled_state() {
+        let disabled = build_connections_capabilities(false);
+        assert!(!disabled.external_bots.pairing_supported);
+        assert!(disabled.external_bots.opt_in_default_off);
+
+        let enabled = build_connections_capabilities(true);
+        assert!(enabled.external_bots.pairing_supported);
+        assert!(enabled.external_bots.opt_in_default_off);
+    }
+
+    #[test]
     fn capabilities_json_uses_camel_case_and_no_secret_keys() {
-        let raw = serde_json::to_value(build_connections_capabilities()).expect("serialize");
+        let raw = serde_json::to_value(build_connections_capabilities(false)).expect("serialize");
         let text = raw.to_string().to_ascii_lowercase();
         for forbidden in ["token", "secret", "password", "credential", "apikey"] {
             assert!(!text.contains(forbidden), "unexpected key {forbidden}");
