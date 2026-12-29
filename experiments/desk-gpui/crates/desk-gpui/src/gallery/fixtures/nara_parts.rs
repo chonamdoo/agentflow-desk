@@ -37,7 +37,7 @@ pub const PARTS_ENTRIES: &[GalleryEntry] = gallery_entries!(NaraParts, PARTS_SOU
 pub const SHELL_ENTRIES: &[GalleryEntry] = gallery_entries!(NaraShell, PARTS_SOURCES;
     "typical", Typical, shell_typical, || sv(&["Nara", "전체", "진행 중", "답 기다림", "안 읽음"]), None;
     "empty", Empty, shell_empty, || sv(&["Nara", "첫 일을 맡겨 보세요"]), None;
-    "dense", Dense, shell_dense, || sv(&["실행 중인 서버", "Pixel 10", "더 보기 (1)"]), None;
+    "dense", Dense, shell_dense, || sv(&["실행 중인 서버", "Pixel 10", "더 보기"]), None;
     "long-text", LongText, shell_long_text, || sv(&[LONG_LABEL]), None;
     "blocked", Blocked, shell_blocked, || sv(&["서버와 연결이 끊어졌습니다"]), None;
     "busy", Busy, shell_busy, || sv(&["작업실이 바빠요"]), None;

@@ -18,7 +18,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AgentConfig, SOURCES;
     "long-text", LongText, long_text, || sv(&["메모리 · 파일", LONG_ERROR_MSG]), None;
     "mcp-add", Typical, mcp_add, || sv(&["MCP 서버 추가 / 수정", "Claude", "Codex", "User"]), None;
     "mcp-needs-project", Blocked, mcp_needs_project, || sv(&["Project (.mcp.json)", "이 범위를 쓰려면 위에서 프로젝트를 골라 주세요."]), None;
-    "unsaved-file", Typical, unsaved_file, || sv(&["CLAUDE.md", "수정됨"]), None;
+    "unsaved-file", Typical, unsaved_file, || sv(&["CLAUDE.md · 글로벌", "수정됨"]), None;
 );
 
 fn sample_file(root: &str, path: &str, provider: &str) -> AgentConfigFileDescriptor {
@@ -129,14 +129,6 @@ fn mcp_needs_project(fx: &mut FixtureCx) -> GalleryView {
 
 fn unsaved_file(fx: &mut FixtureCx) -> GalleryView {
     pane_view(fx, |p, cx| {
-        let file = |path: &str| AgentConfigFileContent {
-            root: "claude".into(),
-            path: path.into(),
-            exists: true,
-            content: "# Project Rules".into(),
-            sha256: "abc123".into(),
-            ..Default::default()
-        };
         let files = vec![
             sample_file("claude", "CLAUDE.md", "claude"),
             AgentConfigFileDescriptor {
@@ -144,20 +136,22 @@ fn unsaved_file(fx: &mut FixtureCx) -> GalleryView {
                 ..sample_file("claude", "rules/coding.md", "claude")
             },
         ];
-        for path in ["CLAUDE.md", "rules/coding.md"] {
-            p.set_snapshot_data(
-                AgentConfigSnapshotData {
-                    files: files.clone(),
-                    loaded_file: Some(file(path)),
+        p.set_snapshot_data(
+            AgentConfigSnapshotData {
+                files,
+                loaded_file: Some(AgentConfigFileContent {
+                    root: "claude".into(),
+                    path: "CLAUDE.md".into(),
+                    exists: true,
+                    content: "# Project Rules".into(),
+                    sha256: "abc123".into(),
                     ..Default::default()
-                },
-                cx,
-            );
-            if path == "CLAUDE.md" {
-                p.file_draft.replace_text_in_range(None, "저장하지 않은 글");
-                p.close_file();
-            }
-        }
+                }),
+                ..Default::default()
+            },
+            cx,
+        );
+        p.file_draft.replace_text_in_range(None, "저장하지 않은 글");
     })
 }
 

@@ -1946,14 +1946,14 @@ fun AgentFlowAppShell(
                                 SessionCompactAction(
                                     enabled = canMutateSession && projectSessionState.session != null,
                                     blockedReason = sessionActionBlockedReason,
-                                    isCompacting = sessionParityState.isCompacting,
-                                    noticeMessage = sessionParityState.noticeMessage,
-                                    errorMessage = sessionParityState.compactError,
+                                    isCompacting = projectSessionState.compaction.phase == com.agentflow.mobile.viewmodel.SessionCompactionPhase.BUSY,
+                                    noticeMessage = null,
+                                    errorMessage = null,
                                     showNotices = false,
                                     onCompact = {
-                                        sessionParityViewModel.compactSession {
-                                            projectSessionViewModel.refresh()
-                                        }
+                                        projectSessionViewModel.requestManualCompact(
+                                            writable = canMutateSession,
+                                        )
                                     },
                                 )
                             },
@@ -1961,9 +1961,16 @@ fun AgentFlowAppShell(
                                 SessionCompactNotices(
                                     enabled = canMutateSession && projectSessionState.session != null,
                                     blockedReason = sessionActionBlockedReason,
-                                    noticeMessage = sessionParityState.noticeMessage,
-                                    errorMessage = sessionParityState.compactError,
+                                    noticeMessage = null,
+                                    errorMessage = null,
                                 )
+                            },
+                            onRetryCompact = {
+                                if (canMutateSession && !sessionOffline && projectSessionState.session != null) {
+                                    projectSessionViewModel.retryCompaction(
+                                        writable = canMutateSession,
+                                    )
+                                }
                             },
                             swarmPlanSlot = if (
                                 pmSessionProjectId != null &&

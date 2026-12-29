@@ -522,5 +522,46 @@ final class BotPageRevocationTests: XCTestCase {
         let arrivedInstant = requestedInstant.advanced(by: .seconds(20))
         XCTAssertLessThanOrEqual(deadline!.remaining(at: arrivedAt, instant: arrivedInstant), .zero)
     }
+
+    func testHtmlPreviewDecodesValidSchemaAndRejectsUnknownSchema() throws {
+        let validJson = """
+        {
+          "page": {
+            "pageId": "pg-html",
+            "botId": "b1",
+            "title": "search.html",
+            "sourceKind": "html_subset",
+            "currentVersion": 1,
+            "visibility": "private"
+          },
+          "bundle": {
+            "pageId": "pg-html",
+            "title": "search.html",
+            "sourceKind": "html_subset",
+            "content": "<section><h2>속도</h2><script>alert(1)</script></section>"
+          },
+          "htmlPreview": {
+            "schema": "afdesk.html-preview/1",
+            "supported": true,
+            "strippedCount": 1,
+            "truncated": true,
+            "nodes": [
+              { "kind": "heading", "level": 2, "text": "속도" },
+              { "kind": "table", "headers": ["항목", "값"], "rows": [["중앙값", "86 ms"]] }
+            ]
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(BotPageBundleResponse.self, from: Data(validJson.utf8))
+        XCTAssertEqual(decoded.bundle.rawContent, "<section><h2>속도</h2><script>alert(1)</script></section>")
+        XCTAssertEqual(decoded.htmlPreview?.supported, true)
+        XCTAssertEqual(decoded.htmlPreview?.strippedCount, 1)
+        XCTAssertEqual(decoded.htmlPreview?.truncated, true)
+        XCTAssertEqual(decoded.htmlPreview?.nodes.count, 2)
+
+        let wrongSchemaJson = validJson.replacingOccurrences(of: "afdesk.html-preview/1", with: "afdesk.inline-report/1")
+        let rejected = try JSONDecoder().decode(BotPageBundleResponse.self, from: Data(wrongSchemaJson.utf8))
+        XCTAssertNil(rejected.htmlPreview)
+    }
 }
 #endif

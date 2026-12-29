@@ -65,6 +65,16 @@ pub enum AgyIsolationStatus {
     Unverified,
 }
 
+impl AgyIsolationStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HostShared => "host_shared",
+            Self::Unsupported => "unsupported",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgyVerificationState {
@@ -72,6 +82,17 @@ pub enum AgyVerificationState {
     Unverified,
     NeedsLogin,
     Verified,
+}
+
+impl AgyVerificationState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::Unverified => "unverified",
+            Self::NeedsLogin => "needs_login",
+            Self::Verified => "verified",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

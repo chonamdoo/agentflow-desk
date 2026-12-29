@@ -6,14 +6,22 @@ export function ScrollToEndPill({
   visible,
   onSelect,
   testId,
+  hasNewResponse = false,
   className,
 }: {
   visible: boolean;
   onSelect: () => void;
   testId: string;
+  hasNewResponse?: boolean;
   className?: string;
 }) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const isKo = lang === "ko";
+  const label = hasNewResponse
+    ? isKo
+      ? `새 응답 · ${t("transcript.latest")}`
+      : `New reply · ${t("transcript.latest")}`
+    : t("transcript.latest");
   return (
     <div
       className={cn(
@@ -25,6 +33,7 @@ export function ScrollToEndPill({
       <button
         type="button"
         data-testid={testId}
+        data-has-new={hasNewResponse ? "true" : undefined}
         disabled={!visible}
         tabIndex={visible ? 0 : -1}
         onClick={onSelect}
@@ -34,7 +43,7 @@ export function ScrollToEndPill({
         )}
       >
         <ArrowDown className="size-4 text-[var(--fg3)]" aria-hidden="true" />
-        {t("transcript.latest")}
+        {label}
       </button>
     </div>
   );

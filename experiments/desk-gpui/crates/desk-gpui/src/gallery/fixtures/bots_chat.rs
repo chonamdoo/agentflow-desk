@@ -17,6 +17,7 @@ use crate::bots_pane::{
 use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
 };
+use crate::room_name_edit::RoomNameEdit;
 use crate::theme::{ThemeMode, ThemePalette, space};
 use crate::ui_components::{stopped_run_cancel_label, stopped_run_notice};
 
@@ -27,6 +28,9 @@ const SOURCES: &[&str] = &[
     "bot_genui_skills_view.rs",
     "dictation.rs",
 ];
+const PROFILE_SOURCES: &[&str] = &["bots_pane.rs", "bot_profile.rs"];
+const DECISION_SOURCES: &[&str] = &["ui_components/decision.rs"];
+const ROOM_RENAME_SOURCES: &[&str] = &["bots_pane.rs", "room_name_edit.rs"];
 const BOT_ID: &str = "bot-demo";
 const CONVERSATION_ID: &str = "conv-demo";
 
@@ -162,6 +166,39 @@ pub const ENTRIES: &[GalleryEntry] = &[
             ])
         }),
         min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "profile-edit",
+        class: StateClass::Typical,
+        build: profile_edit,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: PROFILE_SOURCES,
+        expect: Some(|| super::sv(&["id:decision-card", "봇 프로필 편집", "기본 아바타"])),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "decision-confirm",
+        class: StateClass::Blocked,
+        build: decision_confirm,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: DECISION_SOURCES,
+        expect: Some(|| super::sv(&["id:decision-card", "이 봇 멈추기", "멈추기"])),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "room-rename",
+        class: StateClass::Typical,
+        build: room_rename,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: ROOM_RENAME_SOURCES,
+        expect: Some(|| super::sv(&["그룹 이름"])),
+        min_nodes: Some(10),
     },
 ];
 
@@ -319,6 +356,151 @@ fn permissions_tab_with(
         pane
     });
     let preview = fx.app.new(|_| WriteScopeCardPreview { pane, bot, theme });
+    Box::new(move || preview.clone().into_any_element())
+}
+
+struct BotProfilePreview {
+    pane: Entity<BotsPane>,
+    bot: BotListItemView,
+    opened: bool,
+}
+
+impl Render for BotProfilePreview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.opened {
+            self.opened = true;
+            let bot = self.bot.clone();
+            self.pane.update(cx, |pane, cx| {
+                pane.edit_profile(&bot, window, cx);
+            });
+        }
+        div().size_full().child(self.pane.clone())
+    }
+}
+
+fn profile_edit(fx: &mut FixtureCx) -> GalleryView {
+    let theme = fx.theme;
+    let bot = demo_bot();
+    let bot_for_pane = bot.clone();
+    let pane = fx.app.new(|cx| {
+        let mut pane = BotsPane::new(cx, noop_callbacks());
+        pane.set_theme(theme, cx);
+        pane.set_bots(vec![bot_for_pane], Some(BOT_ID.to_string()), cx);
+        pane.select_bot_external(BOT_ID.to_string(), cx);
+        pane
+    });
+    let preview = fx.app.new(|_| BotProfilePreview {
+        pane,
+        bot,
+        opened: false,
+    });
+    Box::new(move || preview.clone().into_any_element())
+}
+
+struct DecisionConfirmPreview {
+    pane: Entity<BotsPane>,
+    focus: crate::ui_components::decision::DecisionFocus,
+    theme: ThemeMode,
+}
+
+impl DecisionConfirmPreview {
+    fn finish(&mut self, _confirm: bool, _window: &mut Window, _cx: &mut Context<Self>) {}
+}
+
+impl Render for DecisionConfirmPreview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme);
+        let body = div()
+            .p(px(space::S5U))
+            .text_color(rgb(palette.fg2))
+            .child("지금 실행 중인 작업을 멈춥니다.");
+        let decision = crate::ui_components::decision::Decision {
+            title: "이 봇 멈추기",
+            submit: "멈추기",
+            enabled: true,
+        };
+        div()
+            .relative()
+            .size_full()
+            .child(self.pane.clone())
+            .child(decision.render(body, &self.focus, palette, Self::finish, window, cx))
+    }
+}
+
+fn decision_confirm(fx: &mut FixtureCx) -> GalleryView {
+    let theme = fx.theme;
+    let bot = demo_bot();
+    let pane = fx.app.new(|cx| {
+        let mut pane = BotsPane::new(cx, noop_callbacks());
+        pane.set_theme(theme, cx);
+        pane.set_bots(vec![bot], Some(BOT_ID.to_string()), cx);
+        pane.select_bot_external(BOT_ID.to_string(), cx);
+        pane
+    });
+    let preview = fx.app.new(|cx| DecisionConfirmPreview {
+        pane,
+        focus: crate::ui_components::decision::DecisionFocus::new(cx, 0),
+        theme,
+    });
+    Box::new(move || preview.clone().into_any_element())
+}
+
+struct RoomNameEditPreview {
+    pane: Entity<BotsPane>,
+    edit: Option<RoomNameEdit>,
+    theme: ThemeMode,
+}
+
+impl Render for RoomNameEditPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ThemePalette::for_mode(self.theme);
+        let theme = self.theme;
+        let row = self.pane.update(cx, |_, cx| {
+            let edit = self.edit.get_or_insert_with(|| {
+                let room: desk_protocol::RoomSummary = serde_json::from_value(serde_json::json!({
+                    "roomId": "room-demo",
+                    "name": "릴리즈 점검 방",
+                    "mode": "pipeline",
+                    "state": "idle",
+                    "coordinatorBotId": BOT_ID,
+                    "turnOwner": null,
+                    "turnSeq": 1,
+                    "hopCount": 0,
+                    "maxHops": 4,
+                    "standupNextIndex": 0,
+                    "policyEpoch": 1,
+                    "taint": 0,
+                    "starterPrompt": null,
+                    "members": [{ "botId": BOT_ID, "role": "coordinator" }],
+                    "messages": [],
+                    "createdAt": "2026-12-01T00:00:00Z",
+                    "updatedAt": "2026-12-01T00:00:00Z"
+                }))
+                .expect("gallery room summary");
+                RoomNameEdit::open(&room, theme, cx)
+            });
+            edit.row(palette, cx)
+        });
+        div()
+            .size_full()
+            .bg(rgb(palette.s1))
+            .p(px(space::S4U))
+            .child(div().w_full().max_w(px(560.0)).child(row))
+    }
+}
+
+fn room_rename(fx: &mut FixtureCx) -> GalleryView {
+    let theme = fx.theme;
+    let pane = fx.app.new(|cx| {
+        let mut pane = BotsPane::new(cx, noop_callbacks());
+        pane.set_theme(theme, cx);
+        pane
+    });
+    let preview = fx.app.new(|_| RoomNameEditPreview {
+        pane,
+        edit: None,
+        theme,
+    });
     Box::new(move || preview.clone().into_any_element())
 }
 

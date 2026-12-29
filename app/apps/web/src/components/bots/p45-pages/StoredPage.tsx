@@ -1,9 +1,10 @@
 import type { PageBlock } from "@codeden/contracts/bots";
 import { AlertCircle, CheckCircle2, Info, TriangleAlert } from "lucide-react";
-import { createElement, type ReactNode, useMemo } from "react";
+import { useMemo } from "react";
 import { cn } from "@/lib/utils";
 import { AF_SURFACE_WELL, toneSurfaceStyle } from "../bot-design-tokens";
 import type { ProjectedSnapshotRow } from "./BotPagesViewer";
+import { HtmlResultCard } from "./HtmlResultCard";
 import type { PagePreview } from "./page-preview";
 import { SnapshotTable } from "./SnapshotTable";
 import { StoredChart } from "./StoredChart";
@@ -14,68 +15,6 @@ const CALLOUT_ICONS = {
   danger: AlertCircle,
   success: CheckCircle2,
 } as const;
-
-const ALLOWED_TAGS: Record<string, true> = {
-  article: true,
-  section: true,
-  header: true,
-  footer: true,
-  main: true,
-  aside: true,
-  div: true,
-  span: true,
-  p: true,
-  br: true,
-  hr: true,
-  h1: true,
-  h2: true,
-  h3: true,
-  h4: true,
-  h5: true,
-  h6: true,
-  strong: true,
-  em: true,
-  b: true,
-  i: true,
-  small: true,
-  blockquote: true,
-  code: true,
-  pre: true,
-  ul: true,
-  ol: true,
-  li: true,
-  dl: true,
-  dt: true,
-  dd: true,
-  table: true,
-  caption: true,
-  thead: true,
-  tbody: true,
-  tfoot: true,
-  tr: true,
-  th: true,
-  td: true,
-};
-
-function inertContent(html: string): ReactNode | null {
-  const template = document.createElement("template");
-  template.innerHTML = html;
-  let hasText = false;
-  function project(node: Node, index: number): ReactNode {
-    if (node.nodeType === Node.TEXT_NODE) {
-      if (node.textContent?.trim()) hasText = true;
-      return node.textContent;
-    }
-    if (node.nodeType !== Node.ELEMENT_NODE) return null;
-    const tag = (node as Element).localName;
-    if (tag === "a") return Array.from(node.childNodes, project);
-    if (!Object.hasOwn(ALLOWED_TAGS, tag)) return null;
-    if (tag === "br" || tag === "hr") return createElement(tag, { key: index });
-    return createElement(tag, { key: index }, Array.from(node.childNodes, project));
-  }
-  const nodes = Array.from(template.content.childNodes, project);
-  return hasText ? nodes : null;
-}
 
 function siblingKeys() {
   const counts = new Map<string, number>();
@@ -164,19 +103,25 @@ export function StoredPage({
   rows: ProjectedSnapshotRow[];
 }) {
   const blockKey = siblingKeys();
+  const isHtmlSubset = page.sourceKind === "html_subset";
   const content = useMemo(
-    () =>
-      page.sourceKind === "html_subset" && page.content
-        ? inertContent(page.content)
-        : page.content?.trim() || null,
-    [page.content, page.sourceKind],
+    () => (isHtmlSubset ? null : page.content?.trim() || null),
+    [isHtmlSubset, page.content],
   );
   return (
     <div
       className="@container min-w-0 space-y-3 text-sm [overflow-wrap:anywhere]"
       data-testid="stored-page-content"
     >
-      {content}
+      {isHtmlSubset ? (
+        <HtmlResultCard
+          title={page.title}
+          rawSource={page.content ?? ""}
+          htmlPreview={page.htmlPreview}
+        />
+      ) : (
+        content
+      )}
       {page.blocks.length > 0 && (
         <div className="grid min-w-0 grid-cols-1 items-start gap-3 @2xl:grid-cols-2">
           {page.blocks.map((block) => (
@@ -197,7 +142,7 @@ export function StoredPage({
           ))}
         </div>
       )}
-      {!content && !page.blocks.length && !page.dataSnapshot.columns.length && (
+      {!isHtmlSubset && !content && !page.blocks.length && !page.dataSnapshot.columns.length && (
         <p>아직 표시할 내용이 없습니다.</p>
       )}
     </div>

@@ -14,10 +14,10 @@ const SOURCES: &[&str] = &["completion_check.rs", "thread_pane.rs"];
 const SESSION_ID: &str = "session-completion-check";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(CompletionCheck, SOURCES;
-    "typical", Typical, typical, || sv(&["검사 통과", "자동 반환 0/3회"]), None;
-    "failed", Blocked, failed, || sv(&["검사 실패", "cargo test --locked", "exit 101", "12,345 tok"]), None;
-    "not-run", Empty, not_run, || sv(&["실행하지 못함", "명령 승인이 필요해요", "웹 프로젝트 설정"]), None;
-    "active", Busy, active, || sv(&["검사 실행 중", "자동 반환 1/3회"]), None;
+    "typical", Typical, typical, || sv(&["검사 통과", "자동 반환 0/3회 · 자동 턴 0회"]), None;
+    "failed", Blocked, failed, || sv(&["검사 실패", "cargo test --locked", "exit 101", "이 대화의 자동 턴 전체 사용량: 12,345 tok"]), None;
+    "not-run", Empty, not_run, || sv(&["실행하지 못함", "명령 승인이 필요해요", "명령 승인은 웹 프로젝트 설정에서만 할 수 있어요."]), None;
+    "active", Busy, active, || sv(&["검사 실행 중", "자동 반환 1/3회 · 자동 턴 1회"]), None;
 );
 
 fn pane(fx: &mut FixtureCx, raw: Value, usage: Option<SessionCheckUsageSummary>) -> GalleryView {
@@ -27,8 +27,8 @@ fn pane(fx: &mut FixtureCx, raw: Value, usage: Option<SessionCheckUsageSummary>)
         let mut pane = ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
         pane.theme_mode = theme;
         pane.completion_checks_available = true;
-        pane.session_completion_check_usage = usage;
         pane.begin_session_load(SESSION_ID);
+        pane.session_completion_check_usage = usage;
         pane.set_items(
             SESSION_ID.into(),
             vec![ThreadItemView {

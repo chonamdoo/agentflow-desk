@@ -5,9 +5,14 @@ import { createExpiryStore } from "./expiry-monitor";
 import type { ExpiryDeadline } from "./page-preview";
 
 type Target = { readonly botId: string; readonly pageId: string };
-type Selection = Target & { readonly scope: string; readonly blocked?: "expired" | "gone" };
+type Selection = Target & {
+  readonly scope: string;
+  readonly blocked?: "expired" | "gone" | "unauthorized" | "forbidden";
+};
 
 class PageGoneError extends Error {}
+class PageUnauthorizedError extends Error {}
+class PageForbiddenError extends Error {}
 
 function useExpired(deadline: ExpiryDeadline | null): boolean {
   const store = useMemo(() => createExpiryStore(deadline), [deadline]);
@@ -36,6 +41,12 @@ export function usePagePreview(scope: string) {
         const result = await fetchBotPageBundle(active.botId, active.pageId, signal);
         if (!result.ok) {
           if (result.gone) throw new PageGoneError(result.error);
+          if (result.status === 401) {
+            throw new PageUnauthorizedError(result.error);
+          }
+          if (result.status === 403) {
+            throw new PageForbiddenError(result.error);
+          }
           throw new Error(result.error);
         }
         return result.bundle;
@@ -77,6 +88,10 @@ export function usePagePreview(scope: string) {
   const expired = useExpired(visibleBundle?.displayDeadline ?? null);
   if (active && expired) select({ ...active, blocked: "expired" });
   if (active && error instanceof PageGoneError) select({ ...active, blocked: "gone" });
+  if (active && error instanceof PageUnauthorizedError) {
+    select({ ...active, blocked: "unauthorized" });
+  }
+  if (active && error instanceof PageForbiddenError) select({ ...active, blocked: "forbidden" });
 
   return {
     bundle: expired ? null : visibleBundle,

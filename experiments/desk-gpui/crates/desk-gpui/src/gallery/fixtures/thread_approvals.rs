@@ -8,12 +8,12 @@ use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::thread_pane::ThreadPane;
 use crate::thread_pane::session_tool_approvals::{ToolApprovalFailure, ToolApprovalGate};
 
-const SOURCES: &[&str] = &["thread_pane.rs", "session_tool_approvals.rs"];
+const SOURCES: &[&str] = &["thread_pane.rs"];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ThreadApprovals, SOURCES;
-    "waiting", Typical, waiting, || sv(&["승인 필요", "local_tool · 위험도 높음", "거절", "승인"]), None;
-    "only-reject", Blocked, only_reject, || sv(&["승인 필요", "전체 정지 중이에요. 정지를 풀기 전에는 승인할 수 없어요."]), None;
-    "offline", Blocked, offline, || sv(&["승인 필요", "연결이 끊겼어요. 다시 연결되면 현재 승인 상태를 확인해요."]), None;
+    "waiting", Typical, waiting, || sv(&["승인 필요 · local_tool · 위험도 높음", "거절", "승인"]), None;
+    "only-reject", Blocked, only_reject, || sv(&["승인 필요 · local_tool · 위험도 높음", "전체 정지 중이에요. 정지를 풀기 전에는 승인할 수 없어요."]), None;
+    "offline", Blocked, offline, || sv(&["승인 필요 · local_tool · 위험도 높음", "연결이 끊겼어요. 다시 연결되면 현재 승인 상태를 확인해요."]), None;
     "load-failed", Blocked, load_failed, || sv(&["승인 요청을 불러오지 못했어요. 잠시 뒤 다시 확인해요."]), None;
     "expired", Typical, expired, expired_line, None;
 );
