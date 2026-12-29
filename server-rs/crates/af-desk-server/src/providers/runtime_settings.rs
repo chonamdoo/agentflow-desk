@@ -83,10 +83,6 @@ const SECRET_VALUE_PREFIXES_LOWER: &[&str] = &[
     "xoxp-",
 ];
 
-const CLOUD_VM_DISALLOWED_BINARIES: &[&str] = &[
-    "bash", "dash", "env", "fish", "node", "perl", "python", "python3", "ruby", "sh", "sudo", "zsh",
-];
-
 const FORBIDDEN_COMMAND_CHARS: &[char] = &[';', '|', '&', '`', '$', '<', '>'];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,6 +323,8 @@ pub struct RuntimeValidationContext<'a> {
     pub data_dir: &'a Path,
     pub home_dir: &'a Path,
     pub host_kind: &'a str,
+    pub inherited_config_dir: Option<&'a str>,
+    pub all_config_dirs: &'a [String],
     pub accounts: &'a [AccountDirSnapshot],
     pub account_dir_overrides: &'a BTreeMap<String, String>,
     pub other_provider_config_dirs: &'a BTreeMap<String, String>,
@@ -553,6 +551,7 @@ fn has_symlink_under(base: &Path, path: &Path) -> bool {
 
 fn validate_command(
     command: &str,
+    provider: SupportedProvider,
     host_kind: &str,
     data_dir: &Path,
 ) -> Result<(), RuntimeValidationIssue> {
@@ -576,6 +575,7 @@ fn validate_command(
             "실행 명령은 공백 없는 파일 이름 또는 절대 경로여야 합니다.",
         ));
     }
+    let allowed_binary = provider.descriptor().binary_name;
     if command.contains('/') {
         let path = Path::new(command);
         if !path.is_absolute() || has_disallowed_path_components(command) || command == "/" {
@@ -585,11 +585,6 @@ fn validate_command(
                 "실행 명령 경로는 '..', '.' 없는 절대 경로여야 합니다.",
             ));
         }
-        let base_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
         if host_kind == "cloud_vm" {
             let data_key = comparable_dir_key(data_dir);
             let cmd_key = comparable_dir_key(path);
@@ -600,11 +595,47 @@ fn validate_command(
                     "클라우드 실행 환경의 실행 명령 절대 경로는 서버 데이터 폴더 아래여야 합니다.",
                 ));
             }
-            if CLOUD_VM_DISALLOWED_BINARIES.contains(&base_name.as_str()) {
+            if has_symlink_under(data_dir, path) {
+                return Err(RuntimeValidationIssue::new(
+                    "command",
+                    "command_symlink",
+                    "클라우드 실행 환경의 실행 명령 경로에 심볼릭 링크를 사용할 수 없습니다.",
+                ));
+            }
+            if path.exists() {
+                let Ok(canon_data) = fs::canonicalize(data_dir) else {
+                    return Err(RuntimeValidationIssue::new(
+                        "command",
+                        "command_outside_data_dir",
+                        "클라우드 실행 환경의 데이터 폴더 실제 위치를 확인할 수 없습니다.",
+                    ));
+                };
+                let Ok(canon_cmd) = fs::canonicalize(path) else {
+                    return Err(RuntimeValidationIssue::new(
+                        "command",
+                        "command_outside_data_dir",
+                        "클라우드 실행 환경의 실행 명령 실제 위치를 확인할 수 없습니다.",
+                    ));
+                };
+                if canon_cmd == canon_data || !canon_cmd.starts_with(&canon_data) {
+                    return Err(RuntimeValidationIssue::new(
+                        "command",
+                        "command_outside_data_dir",
+                        "클라우드 실행 환경의 실행 명령이 서버 데이터 폴더 밖을 가리킵니다.",
+                    ));
+                }
+            }
+            let base_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if base_name != allowed_binary {
                 return Err(RuntimeValidationIssue::new(
                     "command",
                     "invalid_command",
-                    "클라우드 실행 환경에서 셸·인터프리터 명령은 지정할 수 없습니다.",
+                    format!(
+                        "클라우드 실행 환경에서는 기본 실행 파일 이름({allowed_binary})만 지정할 수 있습니다."
+                    ),
                 ));
             }
         }
@@ -616,13 +647,13 @@ fn validate_command(
                 "올바른 실행 파일 이름을 입력하세요.",
             ));
         }
-        if host_kind == "cloud_vm"
-            && CLOUD_VM_DISALLOWED_BINARIES.contains(&command.to_ascii_lowercase().as_str())
-        {
+        if host_kind == "cloud_vm" && command != allowed_binary {
             return Err(RuntimeValidationIssue::new(
                 "command",
                 "invalid_command",
-                "클라우드 실행 환경에서 셸·인터프리터 명령은 지정할 수 없습니다.",
+                format!(
+                    "클라우드 실행 환경에서는 기본 실행 파일 이름({allowed_binary})만 지정할 수 있습니다."
+                ),
             ));
         }
     }
@@ -1109,7 +1140,7 @@ pub fn validate_runtime_config(
     let mut issues = Vec::new();
 
     if let Some(ref command) = normalized.command
-        && let Err(issue) = validate_command(command, ctx.host_kind, ctx.data_dir)
+        && let Err(issue) = validate_command(command, ctx.provider, ctx.host_kind, ctx.data_dir)
     {
         issues.push(issue);
     }
@@ -1123,10 +1154,14 @@ pub fn validate_runtime_config(
             }
         },
         None => ctx
-            .provider
-            .descriptor()
-            .config_root
-            .map(|spec| ctx.home_dir.join(spec.dir)),
+            .inherited_config_dir
+            .map(|raw| normalize_comparable_dir(raw, ctx.data_dir, ctx.home_dir, false))
+            .or_else(|| {
+                ctx.provider
+                    .descriptor()
+                    .config_root
+                    .map(|spec| ctx.home_dir.join(spec.dir))
+            }),
     };
 
     issues.extend(validate_args(&normalized.args, ctx.provider));
@@ -1239,6 +1274,12 @@ pub fn validate_runtime_config(
     let mut check_config_dirs: Vec<PathBuf> = Vec::new();
     if let Some(ref cfg_path) = effective_config_dir {
         check_config_dirs.push(cfg_path.clone());
+    }
+    for raw in ctx.all_config_dirs {
+        let dir = normalize_comparable_dir(raw, ctx.data_dir, ctx.home_dir, false);
+        if !check_config_dirs.contains(&dir) {
+            check_config_dirs.push(dir);
+        }
     }
     for desc in registered_descriptors() {
         if desc.id == ctx.provider.id() {
@@ -1380,19 +1421,50 @@ pub fn load_runtime_settings_file(data_dir: &Path) -> RuntimeSettingsFile {
     })
 }
 
-pub fn modify_runtime_settings_file<R, F>(
+pub fn restore_runtime_settings_bytes(
+    data_dir: &Path,
+    previous: Option<&[u8]>,
+) -> Result<(), String> {
+    let _guard = store_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = runtime_settings_path(data_dir);
+    match previous {
+        Some(bytes) => write_private_atomic(&path, bytes),
+        None => match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.to_string()),
+        },
+    }
+}
+
+pub fn modify_runtime_settings_file_with_backup<R, F>(
     data_dir: &Path,
     host_kind: &str,
     host_id: &str,
     modify: F,
-) -> Result<R, String>
+) -> Result<(Option<Vec<u8>>, R), String>
 where
     F: FnOnce(&mut RuntimeSettingsFile) -> Result<(bool, R), String>,
 {
     let _guard = store_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut file = load_runtime_settings_file_strict(data_dir)?;
+    let path = runtime_settings_path(data_dir);
+    let previous = match fs::read(&path) {
+        Ok(b) => Some(b),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("Failed to read runtime settings: {err}")),
+    };
+    let mut file = match previous.as_deref() {
+        Some(bytes) => serde_json::from_slice(bytes)
+            .map_err(|err| format!("Runtime settings file is corrupted: {err}"))?,
+        None => RuntimeSettingsFile {
+            schema_version: 1,
+            ..RuntimeSettingsFile::default()
+        },
+    };
     let (dirty, output) = modify(&mut file)?;
     if dirty {
         file.schema_version = 1;
@@ -1405,8 +1477,22 @@ where
             !map.is_empty()
         });
         let encoded = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
-        write_private_atomic(&runtime_settings_path(data_dir), &encoded)?;
+        write_private_atomic(&path, &encoded)?;
     }
+    Ok((previous, output))
+}
+
+pub fn modify_runtime_settings_file<R, F>(
+    data_dir: &Path,
+    host_kind: &str,
+    host_id: &str,
+    modify: F,
+) -> Result<R, String>
+where
+    F: FnOnce(&mut RuntimeSettingsFile) -> Result<(bool, R), String>,
+{
+    let (_, output) =
+        modify_runtime_settings_file_with_backup(data_dir, host_kind, host_id, modify)?;
     Ok(output)
 }
 
@@ -1415,13 +1501,57 @@ pub fn save_runtime_settings_file(
     file: &mut RuntimeSettingsFile,
     host_kind: &str,
 ) -> Result<(), String> {
-    let host_id = current_host_id_in(data_dir);
+    let host_id = current_host_id_in(data_dir)?;
     let snapshot = file.clone();
     modify_runtime_settings_file(data_dir, host_kind, &host_id, |target| {
         *target = snapshot;
         Ok((true, ()))
     })?;
     Ok(())
+}
+
+pub fn config_dirs_excluding_slot(
+    file: &RuntimeSettingsFile,
+    provider_id: &str,
+    project_id: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (pid, cfg) in &file.global {
+        if project_id.is_none() && pid == provider_id {
+            continue;
+        }
+        if let Some(ref dir) = cfg.config_dir
+            && !dir.trim().is_empty()
+        {
+            out.push(dir.trim().to_string());
+        }
+    }
+    for (proj_id, proj_map) in &file.projects {
+        for (pid, cfg) in proj_map {
+            if project_id == Some(proj_id.as_str()) && pid == provider_id {
+                continue;
+            }
+            if let Some(ref dir) = cfg.config_dir
+                && !dir.trim().is_empty()
+            {
+                out.push(dir.trim().to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn apply_config_dir_to_env(env: &mut BTreeMap<String, String>, rt: &ResolvedRuntimeLaunch) {
+    if rt.config_dir_supported
+        && !rt.profile_dir_env.is_empty()
+        && !env.contains_key(rt.profile_dir_env)
+        && let Some(ref config_dir) = rt.config_dir
+    {
+        env.insert(
+            rt.profile_dir_env.to_string(),
+            config_dir.display().to_string(),
+        );
+    }
 }
 
 pub fn effective_runtime_config_for(
@@ -1462,13 +1592,11 @@ pub fn other_provider_config_dirs(
     out
 }
 
-pub fn configured_config_dirs(data_dir: &Path, home_dir: &Path) -> Vec<PathBuf> {
+pub fn configured_config_dirs(data_dir: &Path, home_dir: &Path) -> Result<Vec<PathBuf>, String> {
     if !runtime_settings_path(data_dir).is_file() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(file) = load_runtime_settings_file_strict(data_dir) else {
-        return Vec::new();
-    };
+    let file = load_runtime_settings_file_strict(data_dir)?;
     let mut out = Vec::new();
     let mut push_cfg = |cfg: &ProviderRuntimeConfig| {
         if let Some(ref raw) = cfg.config_dir {
@@ -1494,7 +1622,7 @@ pub fn configured_config_dirs(data_dir: &Path, home_dir: &Path) -> Vec<PathBuf> 
             push_cfg(cfg);
         }
     }
-    out
+    Ok(out)
 }
 
 pub fn resolve_runtime_launch(
@@ -1502,62 +1630,78 @@ pub fn resolve_runtime_launch(
     home_dir: &Path,
     provider: SupportedProvider,
     project_id: Option<&str>,
-) -> Option<ResolvedRuntimeLaunch> {
+) -> Result<Option<ResolvedRuntimeLaunch>, String> {
     let path = runtime_settings_path(data_dir);
     if !path.is_file() {
-        return None;
+        return Ok(None);
     }
-    let file = load_runtime_settings_file_strict(data_dir).ok()?;
+    let file = load_runtime_settings_file_strict(data_dir)?;
     let host_kind = current_runtime_host_kind();
-    let host_id = current_host_id_in(data_dir);
+    let host_id = current_host_id_in(data_dir)?;
     if file
         .host_kind
         .as_deref()
         .is_some_and(|saved| saved != host_kind)
     {
-        return None;
+        return Err("Runtime settings hostKind does not match this server.".to_string());
     }
     if file
         .host_id
         .as_deref()
         .is_some_and(|saved| saved != host_id)
     {
-        return None;
+        return Err("Runtime settings hostId does not match this server.".to_string());
     }
     let cfg = effective_runtime_config_for(&file, provider.id(), project_id);
     if cfg.is_empty() {
-        return None;
+        return Ok(None);
     }
     let caps = capabilities_for_provider(provider);
     let reserved = reserved_env_vars_for_provider(provider);
-    let command = cfg
-        .command
-        .filter(|cmd| caps.command_supported && validate_command(cmd, host_kind, data_dir).is_ok());
-    let config_dir = cfg.config_dir.and_then(|raw| {
-        if !caps.config_dir_supported
-            || has_disallowed_path_components(&raw)
-            || (!raw.starts_with('/') && !raw.starts_with("~/"))
-            || raw == "/"
-            || raw == "~/"
-        {
-            return None;
-        }
-        let expanded = expand_user_path(&raw, home_dir);
-        if host_kind == "cloud_vm" {
-            let data_key = comparable_dir_key(data_dir);
-            let cfg_key = comparable_dir_key(&expanded);
-            if cfg_key == data_key || !path_equals_or_under_folded(&cfg_key, &data_key) {
-                return None;
+    let command = match cfg.command {
+        Some(cmd) => {
+            if !caps.command_supported {
+                return Err(
+                    "Runtime command override is not supported for this provider.".to_string(),
+                );
             }
+            if let Err(issue) = validate_command(&cmd, provider, host_kind, data_dir) {
+                return Err(format!("{}: {}", issue.code, issue.message));
+            }
+            Some(cmd)
         }
-        (!has_symlink_under(home_dir, &expanded)).then_some(expanded)
-    });
-    let args: Vec<String> = if caps.args_supported && validate_args(&cfg.args, provider).is_empty()
-    {
-        cfg.args
-    } else {
-        Vec::new()
+        None => None,
     };
+    let config_dir = match cfg.config_dir {
+        Some(raw) => {
+            if !caps.config_dir_supported
+                || has_disallowed_path_components(&raw)
+                || (!raw.starts_with('/') && !raw.starts_with("~/"))
+                || raw == "/"
+                || raw == "~/"
+            {
+                return Err("Saved runtime configDir is invalid.".to_string());
+            }
+            let expanded = expand_user_path(&raw, home_dir);
+            if host_kind == "cloud_vm" {
+                let data_key = comparable_dir_key(data_dir);
+                let cfg_key = comparable_dir_key(&expanded);
+                if cfg_key == data_key || !path_equals_or_under_folded(&cfg_key, &data_key) {
+                    return Err("Saved runtime configDir escapes cloud_vm data_dir.".to_string());
+                }
+            }
+            if has_symlink_under(home_dir, &expanded) {
+                return Err("Saved runtime configDir contains a symlink.".to_string());
+            }
+            Some(expanded)
+        }
+        None => None,
+    };
+    if !cfg.args.is_empty()
+        && (!caps.args_supported || !validate_args(&cfg.args, provider).is_empty())
+    {
+        return Err("Saved runtime args violate provider allowlist.".to_string());
+    }
     let env: BTreeMap<String, String> = cfg
         .env
         .into_iter()
@@ -1572,18 +1716,18 @@ pub fn resolve_runtime_launch(
                 && !v.contains('\r')
         })
         .collect();
-    if command.is_none() && config_dir.is_none() && args.is_empty() && env.is_empty() {
-        return None;
+    if command.is_none() && config_dir.is_none() && cfg.args.is_empty() && env.is_empty() {
+        return Ok(None);
     }
-    Some(ResolvedRuntimeLaunch {
+    Ok(Some(ResolvedRuntimeLaunch {
         command,
         config_dir,
         profile_dir_env: provider.descriptor().account_env.profile_dir.env_var_name(),
-        args,
+        args: cfg.args,
         env,
         args_supported: caps.args_supported,
         config_dir_supported: caps.config_dir_supported,
-    })
+    }))
 }
 
 pub fn insert_runtime_args(args: &mut Vec<String>, extra: &[String]) {
@@ -1667,32 +1811,31 @@ pub fn current_runtime_host_kind() -> &'static str {
     }
 }
 
-pub fn current_host_id_in(data_dir: &Path) -> String {
+pub fn current_host_id_in(data_dir: &Path) -> Result<String, String> {
     if let Ok(raw) = std::env::var("AFDESK_HOST_ID") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    if let Ok(raw) = std::env::var("HOSTNAME") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
+            return Ok(trimmed.to_string());
         }
     }
     let _guard = host_id_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = data_dir.join(RUNTIME_HOST_ID_FILE_NAME);
-    if let Ok(existing) = fs::read_to_string(&path) {
-        let trimmed = existing.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
+    match fs::read_to_string(&path) {
+        Ok(existing) => {
+            let trimmed = existing.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
         }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("Failed to read runtime host id: {err}")),
     }
     let generated = format!("host-{}", new_uuid());
-    let _ = write_private_atomic(&path, generated.as_bytes());
-    generated
+    write_private_atomic(&path, generated.as_bytes())
+        .map_err(|err| format!("Failed to persist runtime host id: {err}"))?;
+    Ok(generated)
 }
 
 #[cfg(test)]
@@ -1743,6 +1886,8 @@ mod tests {
             data_dir: &tmp,
             home_dir: &home,
             host_kind: "local_mac",
+            inherited_config_dir: None,
+            all_config_dirs: &[],
             accounts: &[],
             account_dir_overrides: &overrides,
             other_provider_config_dirs: &other_cfg,
@@ -1808,6 +1953,8 @@ mod tests {
             data_dir: &tmp,
             home_dir: &home,
             host_kind: "local_mac",
+            inherited_config_dir: None,
+            all_config_dirs: &[],
             accounts: &accounts,
             account_dir_overrides: &overrides,
             other_provider_config_dirs: &other_cfg,
@@ -1869,9 +2016,76 @@ mod tests {
             )
             .is_empty()
         );
-        assert!(validate_command("/bin/sh", "cloud_vm", Path::new("/data")).is_err());
-        assert!(validate_command("sh", "cloud_vm", Path::new("/data")).is_err());
-        assert!(validate_command("/data/bin/codex", "cloud_vm", Path::new("/data")).is_ok());
+        assert_eq!(
+            validate_command(
+                "/bin/sh",
+                SupportedProvider::Codex,
+                "cloud_vm",
+                Path::new("/data")
+            )
+            .unwrap_err()
+            .code,
+            "command_outside_data_dir"
+        );
+        assert!(
+            validate_command(
+                "python3.12",
+                SupportedProvider::Codex,
+                "cloud_vm",
+                Path::new("/data")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_command(
+                "curl",
+                SupportedProvider::Codex,
+                "cloud_vm",
+                Path::new("/data")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_command(
+                "codex",
+                SupportedProvider::Codex,
+                "cloud_vm",
+                Path::new("/data")
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_command(
+                "/data/bin/codex",
+                SupportedProvider::Codex,
+                "cloud_vm",
+                Path::new("/data")
+            )
+            .is_ok()
+        );
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir().join(format!("af-rt-sym-{}", uuid::Uuid::new_v4()));
+            let data = tmp.join("data");
+            let bin_dir = data.join("bin");
+            fs::create_dir_all(&bin_dir).unwrap();
+            let outside = tmp.join("outside-bin");
+            fs::write(&outside, b"#!/bin/sh\n").unwrap();
+            let link = bin_dir.join("codex");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert_eq!(
+                validate_command(
+                    link.to_str().unwrap(),
+                    SupportedProvider::Codex,
+                    "cloud_vm",
+                    &data
+                )
+                .unwrap_err()
+                .code,
+                "command_symlink"
+            );
+            let _ = fs::remove_dir_all(&tmp);
+        }
     }
 
     #[test]
@@ -1908,6 +2122,7 @@ mod tests {
         save_runtime_settings_file(&tmp, &mut file, current_runtime_host_kind()).unwrap();
 
         let resolved = resolve_runtime_launch(&tmp, &home, SupportedProvider::Codex, Some("p-1"))
+            .unwrap()
             .expect("resolved runtime launch");
         assert_eq!(resolved.env.get("B").map(String::as_str), Some("2"));
         assert_eq!(resolved.env.get("C").map(String::as_str), Some("3"));
@@ -1920,13 +2135,43 @@ mod tests {
         assert!(!redacted.env.contains_key("API_KEY"));
         assert!(!redacted.env.contains_key("HOME"));
 
-        fs::write(runtime_settings_path(&tmp), b"{not valid json").unwrap();
-        let err = modify_runtime_settings_file(
-            &tmp,
-            current_runtime_host_kind(),
-            &current_host_id_in(&tmp),
-            |_| Ok((true, ())),
+        let inherited = format!("{}/codex-global", tmp.display());
+        let acc = vec![mk_account(
+            "codex-a",
+            "codex",
+            "A",
+            Some("profiles/codex-a"),
+        )];
+        let mut ov = BTreeMap::new();
+        ov.insert("codex-a".to_string(), "codex-global".to_string());
+        let proj_issues = validate_runtime_config(
+            &ProviderRuntimeConfig::default(),
+            &RuntimeValidationContext {
+                provider: SupportedProvider::Codex,
+                data_dir: &tmp,
+                home_dir: &home,
+                host_kind: "local_mac",
+                inherited_config_dir: Some(&inherited),
+                all_config_dirs: std::slice::from_ref(&inherited),
+                accounts: &acc,
+                account_dir_overrides: &ov,
+                other_provider_config_dirs: &BTreeMap::new(),
+            },
         );
+        assert!(
+            proj_issues
+                .iter()
+                .any(|i| i.code == "config_account_dir_conflict")
+        );
+
+        fs::write(runtime_settings_path(&tmp), b"{not valid json").unwrap();
+        assert!(
+            resolve_runtime_launch(&tmp, &home, SupportedProvider::Codex, Some("p-1")).is_err()
+        );
+        let host_id = current_host_id_in(&tmp).unwrap();
+        let err = modify_runtime_settings_file(&tmp, current_runtime_host_kind(), &host_id, |_| {
+            Ok((true, ()))
+        });
         assert!(err.is_err());
 
         let _ = fs::remove_dir_all(&tmp);

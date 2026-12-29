@@ -363,11 +363,11 @@ impl ProviderCli {
                 .is_some();
         if !has_test_override {
             let home_dir = resolve_user_home_dir(data_dir);
-            if let Some(cmd_override) = super::runtime_settings::resolve_runtime_launch(
+            let runtime = super::runtime_settings::resolve_runtime_launch(
                 data_dir, &home_dir, provider, project_id,
             )
-            .and_then(|rt| rt.command)
-            {
+            .map_err(|err| CliTurnError::new("runtime_settings_invalid", err))?;
+            if let Some(cmd_override) = runtime.and_then(|rt| rt.command) {
                 return Self::resolve_named(state, desc.id, &cmd_override, data_dir, cwd);
             }
         }

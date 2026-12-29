@@ -94,12 +94,17 @@ impl LoginDirs {
         }
         let home_dir = crate::agy_account::resolve_user_home_dir(data_dir);
         let mut custom_config_dirs = Vec::new();
-        for cfg_dir in
-            crate::providers::runtime_settings::configured_config_dirs(data_dir, &home_dir)
-        {
-            let root = resolved(&cfg_dir);
-            if !account_roots.contains(&root) && !custom_config_dirs.contains(&root) {
-                custom_config_dirs.push(root);
+        match crate::providers::runtime_settings::configured_config_dirs(data_dir, &home_dir) {
+            Ok(dirs) => {
+                for cfg_dir in dirs {
+                    let root = resolved(&cfg_dir);
+                    if !account_roots.contains(&root) && !custom_config_dirs.contains(&root) {
+                        custom_config_dirs.push(root);
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("warning: failed to load configured runtime config_dirs: {err}");
             }
         }
         Self {
@@ -307,12 +312,17 @@ impl LoginGuard {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| crate::agy_account::resolve_user_home_dir(data_dir));
-        for cfg_dir in
-            crate::providers::runtime_settings::configured_config_dirs(data_dir, &runtime_home)
-        {
-            let dir = normalize_slash_path(&cfg_dir.to_string_lossy());
-            if !resolved_dirs.contains(&dir) {
-                resolved_dirs.push(dir);
+        match crate::providers::runtime_settings::configured_config_dirs(data_dir, &runtime_home) {
+            Ok(dirs) => {
+                for cfg_dir in dirs {
+                    let dir = normalize_slash_path(&cfg_dir.to_string_lossy());
+                    if !resolved_dirs.contains(&dir) {
+                        resolved_dirs.push(dir);
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("warning: failed to load configured runtime config_dirs: {err}");
             }
         }
         let base_home_keys: Vec<String> = base_home_dirs

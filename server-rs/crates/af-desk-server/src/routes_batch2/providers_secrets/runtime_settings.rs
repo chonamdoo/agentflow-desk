@@ -13,11 +13,13 @@ use crate::providers::SupportedProvider;
 use crate::providers::runtime_settings::{
     ProviderRuntimeConfig, RESERVED_ENV_PREFIXES, RuntimeSettingsFile, RuntimeValidationContext,
     RuntimeValidationIssue, account_belongs_to_provider, args_note_for_provider,
-    capabilities_for_provider, config_dir_note_for_provider, current_host_id_in,
-    current_runtime_host_kind, default_config_dir_display, default_profile_dir_for_account,
-    effective_runtime_config_for, load_runtime_settings_file_strict, modify_runtime_settings_file,
-    normalize_host_kind, other_provider_config_dirs, redact_config_for_api,
-    reserved_env_vars_for_provider, snapshot_accounts_from_values, validate_runtime_config,
+    capabilities_for_provider, config_dir_note_for_provider, config_dirs_excluding_slot,
+    current_host_id_in, current_runtime_host_kind, default_config_dir_display,
+    default_profile_dir_for_account, effective_runtime_config_for,
+    load_runtime_settings_file_strict, modify_runtime_settings_file,
+    modify_runtime_settings_file_with_backup, normalize_host_kind, other_provider_config_dirs,
+    redact_config_for_api, reserved_env_vars_for_provider, restore_runtime_settings_bytes,
+    snapshot_accounts_from_values, validate_runtime_config,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, Batch2State, parse_json_body};
@@ -70,13 +72,25 @@ struct HostInfoDto {
     supports_local_paths: bool,
 }
 
-fn current_host_info(data_dir: &Path) -> HostInfoDto {
+fn current_host_info(
+    data_dir: &Path,
+    ctx: &Batch2Context<'_>,
+) -> Result<HostInfoDto, Response<Full<Bytes>>> {
     let host_kind = current_runtime_host_kind();
-    HostInfoDto {
+    let host_id = current_host_id_in(data_dir).map_err(|err| {
+        json_error_opts(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "host_id_error",
+            &err,
+            ctx.csp_host,
+            ctx.skip_csp,
+        )
+    })?;
+    Ok(HostInfoDto {
         host_kind,
-        host_id: current_host_id_in(data_dir),
+        host_id,
         supports_local_paths: host_kind != "cloud_vm",
-    }
+    })
 }
 
 pub(super) fn account_has_running_turn(state: &Batch2State, account_id: &str) -> bool {
@@ -161,7 +175,7 @@ pub(super) fn validate_optional_host_fields(
     req_host_id: Option<&str>,
     ctx: &Batch2Context<'_>,
 ) -> Result<(), Response<Full<Bytes>>> {
-    let host = current_host_info(ctx.data_dir);
+    let host = current_host_info(ctx.data_dir, ctx)?;
     validate_optional_host_code(req_host_kind, req_host_id, &host).map_err(|(status, code, msg)| {
         json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp)
     })
@@ -269,7 +283,10 @@ async fn handle_get(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Err(resp) => return resp,
     };
     let project_id = project.as_ref().map(|(id, _)| id.as_str());
-    let host = current_host_info(ctx.data_dir);
+    let host = match current_host_info(ctx.data_dir, ctx) {
+        Ok(h) => h,
+        Err(resp) => return resp,
+    };
     let file = match load_runtime_settings_file_strict(ctx.data_dir) {
         Ok(f) => f,
         Err(err) => {
@@ -361,7 +378,10 @@ async fn handle_validate(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let host = current_host_info(ctx.data_dir);
+    let host = match current_host_info(ctx.data_dir, ctx) {
+        Ok(h) => h,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = validate_required_host(
         body.host_kind.as_deref(),
         body.host_id.as_deref(),
@@ -393,6 +413,10 @@ async fn handle_validate(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     };
     let accounts = snapshot_accounts_from_values(&accounts_raw);
     let other_cfg = other_provider_config_dirs(&file, provider, project_id);
+    let inherited_cfg = project_id
+        .and_then(|_| file.global.get(provider.id()))
+        .and_then(|cfg| cfg.config_dir.as_deref());
+    let all_cfg = config_dirs_excluding_slot(&file, provider.id(), project_id);
     let home_dir = resolve_user_home_dir(ctx.data_dir);
     let candidate = body.to_config();
     let issues = validate_runtime_config(
@@ -402,6 +426,8 @@ async fn handle_validate(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
             data_dir: ctx.data_dir,
             home_dir: &home_dir,
             host_kind: host.host_kind,
+            inherited_config_dir: inherited_cfg,
+            all_config_dirs: &all_cfg,
             accounts: &accounts,
             account_dir_overrides: &body.account_dirs,
             other_provider_config_dirs: &other_cfg,
@@ -434,7 +460,10 @@ async fn handle_put(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let host = current_host_info(ctx.data_dir);
+    let host = match current_host_info(ctx.data_dir, ctx) {
+        Ok(h) => h,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = validate_required_host(
         body.host_kind.as_deref(),
         body.host_id.as_deref(),
@@ -453,56 +482,14 @@ async fn handle_put(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Err(err) => return db_error_response(err, &b1),
     };
     let accounts = snapshot_accounts_from_values(&accounts_raw);
-    let file_snapshot = match load_runtime_settings_file_strict(ctx.data_dir) {
-        Ok(f) => f,
-        Err(err) => {
-            return json_error_opts(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "read_failed",
-                &err,
-                ctx.csp_host,
-                ctx.skip_csp,
-            );
-        }
-    };
-    let other_cfg = other_provider_config_dirs(&file_snapshot, provider, project_id);
-    let home_dir = resolve_user_home_dir(ctx.data_dir);
-    let candidate = body.to_config();
-    let issues = validate_runtime_config(
-        &candidate,
-        &RuntimeValidationContext {
-            provider,
-            data_dir: ctx.data_dir,
-            home_dir: &home_dir,
-            host_kind: host.host_kind,
-            accounts: &accounts,
-            account_dir_overrides: &body.account_dirs,
-            other_provider_config_dirs: &other_cfg,
-        },
-    );
-    if !issues.is_empty() {
-        let status = issue_http_status(&issues);
-        let first = &issues[0];
-        return json_response_opts(
-            status,
-            &json!({
-                "error": {
-                    "code": first.code,
-                    "message": first.message,
-                },
-                "issues": issues,
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
-    }
-
     let mut account_updates: Vec<(String, String)> = Vec::new();
-    let mut rollback_updates: Vec<(String, String)> = Vec::new();
     for (acc_id, raw_dir) in &body.account_dirs {
         let Some(acc) = accounts.iter().find(|a| &a.id == acc_id) else {
             continue;
         };
+        if !account_belongs_to_provider(acc, provider) || acc.profile_isolation != "isolated_dir" {
+            continue;
+        }
         let trimmed = raw_dir.trim();
         let next_dir = if trimmed.is_empty() {
             default_profile_dir_for_account(acc_id)
@@ -526,28 +513,41 @@ async fn handle_put(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
             );
         }
         account_updates.push((acc_id.clone(), next_dir));
-        rollback_updates.push((acc_id.clone(), prev_dir));
     }
 
-    let changed_accounts = if !account_updates.is_empty() {
-        let updates = account_updates.clone();
-        match run_db(ctx.db, move |db| {
-            db.update_provider_account_profile_dirs_atomic(&updates)
-        })
-        .await
-        {
-            Ok(changed) => changed,
-            Err(err) => return db_error_response(err, &b1),
-        }
-    } else {
-        Vec::new()
-    };
-
+    let home_dir = resolve_user_home_dir(ctx.data_dir);
+    let candidate = body.to_config();
     let pid_owned = project_id.map(ToString::to_string);
     let provider_id_owned = provider.id().to_string();
     let candidate_for_write = candidate.clone();
-    let write_res =
-        modify_runtime_settings_file(ctx.data_dir, host.host_kind, &host.host_id, |file| {
+    let write_res = modify_runtime_settings_file_with_backup(
+        ctx.data_dir,
+        host.host_kind,
+        &host.host_id,
+        |file| {
+            let other_cfg = other_provider_config_dirs(file, provider, pid_owned.as_deref());
+            let inherited_cfg = pid_owned
+                .as_deref()
+                .and_then(|_| file.global.get(provider.id()))
+                .and_then(|cfg| cfg.config_dir.as_deref());
+            let all_cfg = config_dirs_excluding_slot(file, provider.id(), pid_owned.as_deref());
+            let issues = validate_runtime_config(
+                &candidate_for_write,
+                &RuntimeValidationContext {
+                    provider,
+                    data_dir: ctx.data_dir,
+                    home_dir: &home_dir,
+                    host_kind: host.host_kind,
+                    inherited_config_dir: inherited_cfg,
+                    all_config_dirs: &all_cfg,
+                    accounts: &accounts,
+                    account_dir_overrides: &body.account_dirs,
+                    other_provider_config_dirs: &other_cfg,
+                },
+            );
+            if !issues.is_empty() {
+                return Ok((false, Err(issues)));
+            }
             if let Some(pid) = pid_owned.as_deref() {
                 if candidate_for_write.is_empty() {
                     if let Some(map) = file.projects.get_mut(pid) {
@@ -567,18 +567,29 @@ async fn handle_put(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
             } else {
                 file.global.insert(provider_id_owned, candidate_for_write);
             }
-            Ok((true, file.clone()))
-        });
+            Ok((true, Ok(file.clone())))
+        },
+    );
 
-    let updated_file = match write_res {
-        Ok(file) => file,
+    let (previous_bytes, updated_file) = match write_res {
+        Ok((previous, Ok(file))) => (previous, file),
+        Ok((_, Err(issues))) => {
+            let status = issue_http_status(&issues);
+            let first = &issues[0];
+            return json_response_opts(
+                status,
+                &json!({
+                    "error": {
+                        "code": first.code,
+                        "message": first.message,
+                    },
+                    "issues": issues,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
         Err(err) => {
-            if !changed_accounts.is_empty() {
-                let _ = run_db(ctx.db, move |db| {
-                    db.update_provider_account_profile_dirs_atomic(&rollback_updates)
-                })
-                .await;
-            }
             return json_error_opts(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "write_failed",
@@ -587,6 +598,36 @@ async fn handle_put(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
                 ctx.skip_csp,
             );
         }
+    };
+
+    let changed_accounts = if !account_updates.is_empty() {
+        let updates = account_updates.clone();
+        match run_db(ctx.db, move |db| {
+            db.update_provider_account_profile_dirs_atomic(&updates)
+        })
+        .await
+        {
+            Ok(changed) => changed,
+            Err(err) => {
+                if let Err(restore_err) =
+                    restore_runtime_settings_bytes(ctx.data_dir, previous_bytes.as_deref())
+                {
+                    eprintln!(
+                        "error: failed to restore runtime settings after account dir update failure: {restore_err}"
+                    );
+                    return json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "rollback_failed",
+                        "Runtime settings rollback failed after account directory update error.",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    );
+                }
+                return db_error_response(err, &b1);
+            }
+        }
+    } else {
+        Vec::new()
     };
 
     for (acc_id, pkind, new_gen) in &changed_accounts {
@@ -640,7 +681,10 @@ async fn handle_delete(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let host = current_host_info(ctx.data_dir);
+    let host = match current_host_info(ctx.data_dir, ctx) {
+        Ok(h) => h,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = validate_required_host(
         query.get("hostKind").map(String::as_str),
         query.get("hostId").map(String::as_str),
@@ -813,7 +857,16 @@ mod tests {
         let ingress = IngressMode::Local;
         let owner = "desktop_owner:local-human";
         let mobile = "mobile:standard:dev-1";
-        let host = current_host_info(&tmp);
+        let host_kind = current_runtime_host_kind();
+        let host_id = current_host_id_in(&tmp).unwrap();
+        let host_id_persisted = std::fs::read_to_string(tmp.join("runtime-host-id")).unwrap();
+        assert_eq!(host_id_persisted.trim(), host_id);
+        assert_eq!(current_host_id_in(&tmp).unwrap(), host_id);
+        let host = HostInfoDto {
+            host_kind,
+            host_id,
+            supports_local_paths: host_kind != "cloud_vm",
+        };
 
         let make_ctx =
             |actor: &'static str, raw_query: Option<&'static str>, body: &'static [u8]| {
@@ -1029,12 +1082,19 @@ mod tests {
                 SupportedProvider::Codex,
                 None,
             )
+            .unwrap()
             .unwrap();
+            let mut pre_launch_env = BTreeMap::new();
+            crate::providers::runtime_settings::apply_config_dir_to_env(&mut pre_launch_env, &rt);
+            assert_eq!(
+                pre_launch_env.get("CODEX_HOME").map(String::as_str),
+                Some(custom_cfg.display().to_string().as_str())
+            );
             let transport = crate::providers::TurnTransport::OneShotCli {
                 spawn: crate::providers::ProcessSpec {
                     args: vec!["--".to_string(), "prompt".to_string()],
                     input: None,
-                    env: BTreeMap::new(),
+                    env: pre_launch_env,
                     env_remove: Vec::new(),
                     login_guard: crate::providers::login_dirs::LoginDirGuard::Unguarded,
                     settings_at: None,
@@ -1053,6 +1113,50 @@ mod tests {
             assert!(captured.contains(&custom_cfg.display().to_string()));
             assert!(captured.contains("active"));
             assert!(captured.contains("--color never -- prompt"));
+
+            db.create_project(&json!({
+                "id": "proj-rt-1",
+                "name": "RT Project",
+                "path": tmp.display().to_string(),
+            }))
+            .unwrap();
+            let inherited_conflict_body = Box::leak(
+                serde_json::to_vec(&json!({
+                    "providerId": "codex",
+                    "projectId": "proj-rt-1",
+                    "hostKind": host.host_kind,
+                    "hostId": host.host_id,
+                    "accountDirs": {
+                        "codex-a": custom_cfg.display().to_string()
+                    }
+                }))
+                .unwrap()
+                .into_boxed_slice(),
+            );
+            let conflict_resp = providers_secrets::handle(
+                &Method::PUT,
+                "/providers/runtime-settings",
+                &make_ctx(owner, None, inherited_conflict_body),
+            )
+            .await
+            .unwrap();
+            assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+            let conflict_json = body_json(conflict_resp).await;
+            assert_eq!(
+                conflict_json["error"]["code"].as_str(),
+                Some("config_account_dir_conflict")
+            );
+
+            std::fs::write(runtime_settings_path(&tmp), b"{corrupted").unwrap();
+            assert!(
+                resolve_runtime_launch(
+                    &tmp,
+                    &resolve_user_home_dir(&tmp),
+                    SupportedProvider::Codex,
+                    None,
+                )
+                .is_err()
+            );
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
