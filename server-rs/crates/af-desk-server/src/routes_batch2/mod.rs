@@ -378,7 +378,9 @@ pub async fn try_handle_batch2(
             && matches!(
                 ctx.ingress_mode,
                 crate::auth::IngressMode::EncryptedRemote { .. }
-            ))
+            )
+            && serde_json::from_slice::<serde_json::Value>(ctx.body)
+                .is_ok_and(|body| body.get("online").is_some()))
     {
         return crate::remote_work::handle(method, trimmed, ctx).await;
     }

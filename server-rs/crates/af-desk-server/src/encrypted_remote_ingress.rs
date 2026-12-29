@@ -758,6 +758,19 @@ fn is_qa_node_route(method: &Method, parts: &[&str]) -> bool {
     let is_read = *method == Method::GET || *method == Method::HEAD;
     match parts {
         ["", "api", "health"] => is_read,
+        ["", "api", "qa-node", "capabilities"] => *method == Method::POST,
+        ["", "api", "qa-node", "status" | "leases"] => *method == Method::GET,
+        ["", "api", "qa-node", "leases", id] => {
+            *method == Method::GET && is_safe_single_segment(id)
+        }
+        [
+            "",
+            "api",
+            "qa-node",
+            "leases",
+            id,
+            "ack" | "evidence" | "result" | "complete" | "fail",
+        ] => *method == Method::POST && is_safe_single_segment(id),
         [
             "",
             "api",
@@ -6514,6 +6527,15 @@ mod tests {
         for (method, path) in [
             (Method::GET, "/api/health"),
             (Method::HEAD, "/api/health"),
+            (Method::POST, "/api/qa-node/capabilities"),
+            (Method::GET, "/api/qa-node/status"),
+            (Method::GET, "/api/qa-node/leases"),
+            (Method::GET, "/api/qa-node/leases/lease-1"),
+            (Method::POST, "/api/qa-node/leases/lease-1/ack"),
+            (Method::POST, "/api/qa-node/leases/lease-1/evidence"),
+            (Method::POST, "/api/qa-node/leases/lease-1/result"),
+            (Method::POST, "/api/qa-node/leases/lease-1/complete"),
+            (Method::POST, "/api/qa-node/leases/lease-1/fail"),
             (Method::POST, "/api/qa-node/register"),
             (Method::POST, "/api/qa-node/heartbeat"),
             (Method::POST, "/api/qa-node/claim"),
@@ -6558,17 +6580,19 @@ mod tests {
         }
 
         for (method, path) in [
-            (Method::GET, "/api/qa-node/status"),
             (Method::POST, "/api/qa-node/status"),
             (Method::GET, "/api/qa-node/capabilities"),
-            (Method::POST, "/api/qa-node/capabilities"),
             (Method::GET, "/api/qa-node/register"),
             (Method::GET, "/api/qa-node/heartbeat"),
             (Method::GET, "/api/qa-node/claim"),
             (Method::GET, "/api/qa-node/jobs"),
             (Method::POST, "/api/qa-node/jobs"),
-            (Method::GET, "/api/qa-node/leases"),
             (Method::POST, "/api/qa-node/leases"),
+            (Method::POST, "/api/qa-node/leases/lease-1"),
+            (Method::GET, "/api/qa-node/leases/lease-1/result"),
+            (Method::PUT, "/api/qa-node/leases/lease-1/evidence"),
+            (Method::POST, "/api/qa-node/leases/../ack"),
+            (Method::POST, "/api/qa-node/leases/lease-1/other"),
             (Method::GET, "/api/qa-node/requests"),
             (Method::POST, "/api/qa-node/requests"),
             (Method::GET, "/api/qa-node/jobs/req-1"),
