@@ -517,14 +517,27 @@ describe("NaraQuestionDock interaction", () => {
     fireEvent.compositionStart(input);
     fireEvent.keyDown(input, { key: "Enter" });
     expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 1 / 3");
-    fireEvent.compositionEnd(input);
-    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+
+    fireEvent.click(screen.getByTestId("question-dock-submit"));
+    expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 2 / 3");
+    act(() => {
+      fireEvent.keyDown(window, { key: "1" });
+    });
+    expect(screen.getByTestId("question-dock-option-0").getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByTestId("question-dock-prev"));
+
+    const restoredInput = screen.getByTestId("question-dock-input") as HTMLTextAreaElement;
+    fireEvent.compositionStart(restoredInput);
+    fireEvent.click(screen.getByTestId("question-dock-toggle"));
+    fireEvent.click(screen.getByTestId("question-dock-toggle"));
+    const expandedInput = screen.getByTestId("question-dock-input") as HTMLTextAreaElement;
+    fireEvent.keyDown(expandedInput, { key: "Enter", shiftKey: true });
     expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 1 / 3");
 
-    fireEvent.change(input, { target: { value: "" } });
+    fireEvent.change(expandedInput, { target: { value: "" } });
     expect(screen.getByTestId("question-dock-option-0").getAttribute("aria-checked")).toBe("true");
-    fireEvent.change(input, { target: { value: `한글줄1\n${longSpaceless}` } });
-    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(expandedInput, { target: { value: `한글줄1\n${longSpaceless}` } });
+    fireEvent.keyDown(expandedInput, { key: "Enter" });
     expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 2 / 3");
     expect(onSubmit).not.toHaveBeenCalled();
 

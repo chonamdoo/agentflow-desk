@@ -278,7 +278,22 @@ export function NaraQuestionDock({
   const bindTextareaRef = useCallback(
     (node: HTMLTextAreaElement | null) => {
       textareaRef.current = node;
+      if (!node) {
+        setComposing(false);
+        return;
+      }
       syncTextareaHeight(node);
+      if (
+        typeof CSS !== "undefined" &&
+        typeof CSS.supports === "function" &&
+        CSS.supports("field-sizing", "content")
+      ) {
+        return;
+      }
+      if (typeof ResizeObserver === "undefined") return;
+      const observer = new ResizeObserver(() => syncTextareaHeight(node));
+      observer.observe(node);
+      return () => observer.disconnect();
     },
     [syncTextareaHeight],
   );
@@ -307,6 +322,7 @@ export function NaraQuestionDock({
     (nextStep: number) => {
       const clamped = Math.min(Math.max(nextStep, 0), Math.max(payload.questions.length - 1, 0));
       setStepIndex(clamped);
+      setComposing(false);
       setSingleSelectNotice(null);
       optionRefs.current = [];
       if (bodyRef.current) {
@@ -318,6 +334,7 @@ export function NaraQuestionDock({
   );
 
   const toggleCollapsed = useCallback(() => {
+    setComposing(false);
     setSingleSelectNotice(null);
     setCollapsed((prev) => {
       const next = !prev;

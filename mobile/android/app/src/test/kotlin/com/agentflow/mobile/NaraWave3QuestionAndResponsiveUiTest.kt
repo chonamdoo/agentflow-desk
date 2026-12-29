@@ -398,6 +398,50 @@ class NaraWave3QuestionAndResponsiveUiTest {
     }
 
     @Test
+    fun tightLandscape130dpKeepsInputAndSubmitSideBySideWithoutCrushing() {
+        val source = A2UiExpressQuestionParser.parseFlatJson(
+            Json.parseToJsonElement(
+                """
+                {
+                  "version":"1.0","root":"root",
+                  "components":[
+                    {"id":"root","component":"Card","child":"c1"},
+                    {"id":"c1","component":"Column","children":["q","send"]},
+                    {"id":"q","component":"ChoicePicker","label":"선택하세요","options":[
+                      {"id":"a","label":"항목 A"},{"id":"b","label":"항목 B"}
+                    ],"value":{"@path":"/q"}},
+                    {"id":"send","component":"Button","label":"보내기","action":{"event":{"name":"choice.submit","context":{}}}}
+                  ],"dataModel":{"q":""}
+                }
+                """.trimIndent(),
+            ).jsonObject,
+            sourceKey = "ime-130",
+            blockId = "ime-130",
+        )!!
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                var dockState by remember { mutableStateOf(NaraQuestionDockState(source)) }
+                Box(Modifier.size(width = 640.dp, height = 130.dp)) {
+                    NaraQuestionDock(
+                        state = dockState,
+                        onStateChange = { dockState = it },
+                        onSubmit = {},
+                        availableHeight = 130.dp,
+                    )
+                }
+            }
+        }
+        val composerBounds = compose.onNodeWithTag("nara-question-composer-ime-130").getUnclippedBoundsInRoot()
+        val submitBounds = compose.onNodeWithTag("nara-question-submit-ime-130").getUnclippedBoundsInRoot()
+        assertTrue(composerBounds.bottom <= 130.dp)
+        assertTrue(submitBounds.bottom <= 130.dp)
+        assertTrue(submitBounds.height >= 40.dp)
+        assertTrue(composerBounds.right <= submitBounds.left)
+        compose.onNodeWithTag("nara-question-submit-ime-130").assertIsDisplayed()
+        compose.onNodeWithTag("nara-question-text-ime-130-q").assertIsDisplayed()
+    }
+
+    @Test
     fun offlineOwnerEditsExpressCardWhileOfflineReadOnlyLocksEditingAndHidesSubmittedInline() {
         val block = GenUiGateResult.Allowed(
             id = "dup-id",

@@ -871,6 +871,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
     let card_focus_for_prev = props.card_focus_handle.cloned();
     let card_focus_for_collapse = props.card_focus_handle.cloned();
     let card_focus_for_opts = props.card_focus_handle.cloned();
+    let card_focus_for_submit = props.card_focus_handle.cloned();
     let input_focus_for_well = props.input_focus_handle.cloned();
 
     let submit_label = question_dock_submit_label(current_index, total);
@@ -899,8 +900,11 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
         }))
         .when(can_send, |el| {
             el.cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
+                    if !is_last_step && let Some(fh) = &card_focus_for_submit {
+                        fh.focus(window);
+                    }
                     on_submit();
                 })
         })
