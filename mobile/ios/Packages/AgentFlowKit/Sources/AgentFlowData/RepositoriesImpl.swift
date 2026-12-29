@@ -899,6 +899,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 스케줄을 만들 수 없습니다.")
         }
         let encodedBot = try encodedSegment(botId, field: "botId")
+        let createPaused = spec.paused ?? true
         let response: CreateRoutineResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/bots/\(encodedBot)/routines",
@@ -912,7 +913,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 cron: spec.cron,
                 timezone: spec.timezone,
                 deepDrill: spec.deepDrill,
-                paused: spec.paused
+                paused: createPaused
             ),
             bearerToken: token
         )
@@ -924,8 +925,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             botId: response.botId ?? botId,
             title: spec.title,
             promptMd: spec.promptMd,
-            state: spec.paused ? "paused" : "enabled",
-            watchDisabled: spec.paused,
+            state: createPaused ? "paused" : "enabled",
+            watchDisabled: createPaused,
             cron: spec.cron,
             timeOfDay: spec.timeOfDay,
             timezone: spec.timezone,
@@ -948,26 +949,29 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 paused: spec.paused,
                 title: spec.title,
                 promptMd: spec.promptMd,
-                scheduleMode: spec.scheduleMode,
-                timeOfDay: spec.timeOfDay,
-                daysOfWeek: spec.daysOfWeek,
-                dayOfMonth: spec.dayOfMonth,
-                cron: spec.cron,
-                timezone: spec.timezone,
-                deepDrill: spec.deepDrill
+                scheduleMode: spec.omitScheduleFields ? nil : spec.scheduleMode,
+                timeOfDay: spec.omitScheduleFields ? nil : spec.timeOfDay,
+                daysOfWeek: spec.omitScheduleFields ? nil : spec.daysOfWeek,
+                dayOfMonth: spec.omitScheduleFields ? nil : spec.dayOfMonth,
+                cron: spec.omitScheduleFields ? nil : spec.cron,
+                timezone: spec.omitTimezone ? nil : spec.timezone,
+                deepDrill: spec.omitDeepDrill ? nil : spec.deepDrill
             ),
             bearerToken: token
         )
         if let routine = response.routine {
             return DtoMapper.mapRoutine(routine, fallbackBotId: botId)
         }
+        let resolvedPaused = response.paused
+            ?? spec.paused
+            ?? (response.state?.lowercased() == "paused")
         return BotRoutineSummary(
             routineId: response.routineId ?? routineId,
             botId: botId,
             title: spec.title,
             promptMd: spec.promptMd,
-            state: response.state ?? (spec.paused ? "paused" : "enabled"),
-            watchDisabled: response.paused ?? spec.paused,
+            state: response.state ?? (resolvedPaused ? "paused" : "enabled"),
+            watchDisabled: resolvedPaused,
             cron: spec.cron,
             timeOfDay: spec.timeOfDay,
             timezone: spec.timezone,
