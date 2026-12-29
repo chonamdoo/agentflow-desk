@@ -18765,6 +18765,8 @@ impl DeskApp {
                 self.pending_routine_focus = true;
                 self.pending_thread_focus = false;
                 self.pending_bot_focus = false;
+                self.pending_settings_focus = false;
+                self.pending_settings_search_focus = false;
                 self.routine_modal.update(cx, |modal, cx| {
                     modal.state.set_bot_options(bot_options);
                     modal.state.set_workflows_by_bot(workflows_by_bot);
@@ -22859,8 +22861,10 @@ impl DeskApp {
                 cx.notify();
             });
             self.bots_pane.update(cx, |p, cx| {
-                p.model_favorites = snap_favorites.clone();
-                cx.notify();
+                if p.model_favorites != snap_favorites {
+                    p.model_favorites = snap_favorites.clone();
+                    cx.notify();
+                }
             });
             self.new_session_modal.update(cx, |m, cx| {
                 m.owner_autonomy_cap = snap_cap;

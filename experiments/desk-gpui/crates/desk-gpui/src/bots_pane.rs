@@ -3713,8 +3713,10 @@ impl BotsPane {
     }
 
     pub fn set_english(&mut self, english: bool, cx: &mut Context<Self>) {
-        self.english = english;
-        cx.notify();
+        if self.english != english {
+            self.english = english;
+            cx.notify();
+        }
     }
 
     pub fn set_mention_candidates(
@@ -7371,6 +7373,7 @@ impl BotsPane {
         projects: Vec<crate::bot_delegate_af::DelegateAfProjectOption>,
         cx: &mut Context<Self>,
     ) {
+        let projects_changed = self.delegate_af.projects != projects;
         let bot_project_id = match self.delegate_af.target_key.as_ref() {
             Some(crate::bot_delegate_af::DelegateAfTargetKey::Bot(bid)) => self
                 .bots
@@ -7380,14 +7383,18 @@ impl BotsPane {
             _ => None,
         };
         let can_load = self.on_load_delegate_compositions.is_some();
-        if let Some((pid, req_gen)) =
-            self.delegate_af
-                .sync_projects(projects, bot_project_id, can_load)
+        let next_load = self
+            .delegate_af
+            .sync_projects(projects, bot_project_id, can_load);
+        let load_started = next_load.is_some();
+        if let Some((pid, req_gen)) = next_load
             && let Some(on_load) = self.on_load_delegate_compositions.clone()
         {
             on_load(self.delegate_af.connection_gen, req_gen, pid);
         }
-        cx.notify();
+        if projects_changed || load_started {
+            cx.notify();
+        }
     }
 
     pub fn sync_delegate_af_connection(&mut self, generation: u64, cx: &mut Context<Self>) {
