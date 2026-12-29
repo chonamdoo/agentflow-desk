@@ -567,6 +567,8 @@ pub struct InboxPane {
     pub connection: InboxConnection,
     scroll_handle: ScrollHandle,
     pub(crate) detail_scroll_handle: ScrollHandle,
+    #[cfg(feature = "gallery")]
+    pub(crate) settle_detail_slide: bool,
     on_decide: ApproveHandler,
     on_dismiss: DismissHandler,
     on_jump_session: JumpSessionHandler,
@@ -620,6 +622,8 @@ impl InboxPane {
             connection: InboxConnection::default(),
             scroll_handle: ScrollHandle::new(),
             detail_scroll_handle: ScrollHandle::new(),
+            #[cfg(feature = "gallery")]
+            settle_detail_slide: false,
             on_decide,
             on_dismiss,
             on_jump_session,
@@ -2235,6 +2239,15 @@ fn render_inbox_detail(
                 )),
         );
 
+    #[cfg(feature = "gallery")]
+    let detail_slide_easing: fn(f32) -> f32 = if pane.settle_detail_slide {
+        |_| 1.0
+    } else {
+        motion::spring_ease_out
+    };
+    #[cfg(not(feature = "gallery"))]
+    let detail_slide_easing = motion::spring_ease_out;
+
     div()
         .h_full()
         .min_h_0()
@@ -2258,7 +2271,7 @@ fn render_inbox_detail(
         ))
         .with_animation(
             "inbox-detail-slide",
-            Animation::new(motion::DUR_3).with_easing(motion::spring_ease_out),
+            Animation::new(motion::DUR_3).with_easing(detail_slide_easing),
             move |this, delta| {
                 this.w(px(detail_width
                     * (motion::legacy::RATIO0_76
