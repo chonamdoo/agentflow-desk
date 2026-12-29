@@ -39,6 +39,7 @@ export function isConnectionResponseGuardCurrent(guard: ConnectionResponseGuard)
   const conn = useConnectionStore.getState();
   return (
     conn.auth !== "unauthorized" &&
+    !conn.hostOriginExpired &&
     conn.hostInstanceId === guard.hostInstanceId &&
     conn.accountScope === guard.accountScope &&
     getComposerDraftAuthEpoch() === guard.authEpoch

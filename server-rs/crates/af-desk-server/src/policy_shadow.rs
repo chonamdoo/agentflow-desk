@@ -4502,15 +4502,76 @@ mod tests {
 
     #[test]
     fn provider_home_env_vars_match_provider_descriptors() {
-        assert_eq!(
-            registered_provider_home_env_vars(),
-            [
-                ("CLAUDE_CONFIG_DIR", true),
-                ("CODEX_HOME", true),
-                ("AGY_HOME", false),
-                ("SYNTHETIC_HOME", false),
-            ]
+        let env_vars = registered_provider_home_env_vars();
+        let actual: std::collections::BTreeMap<&str, bool> = env_vars.iter().copied().collect();
+        assert_eq!(actual.len(), env_vars.len(), "{env_vars:?}");
+        let expected = std::collections::BTreeMap::from([
+            ("AGY_HOME", false),
+            ("CLAUDE_CONFIG_DIR", true),
+            ("CODEX_HOME", true),
+            ("GROK_HOME", true),
+            ("SYNTHETIC_HOME", false),
+        ]);
+        assert_eq!(actual, expected, "{env_vars:?}");
+
+        let home = "/af-grok-home";
+        let data_dir = Path::new("/af-grok-data");
+        let ext_grok = "/af-grok-ext";
+        let store_profile = "/af-synthetic-profile";
+        let guard = LoginGuard::for_home_and_env(
+            data_dir,
+            Some(home),
+            &[
+                (ext_grok, actual["GROK_HOME"]),
+                (store_profile, actual["SYNTHETIC_HOME"]),
+            ],
         );
+        assert!(
+            guard
+                .login_store_name_over(Path::new("/af-grok-home/.grok/auth.json"))
+                .is_none()
+        );
+        assert!(
+            guard
+                .login_store_name_over(Path::new("/af-grok-ext/auth.json"))
+                .is_none()
+        );
+        assert!(
+            guard
+                .login_store_name_over(Path::new("/af-synthetic-profile/token"))
+                .is_some()
+        );
+        assert!(
+            guard
+                .login_store_name_over(Path::new("/af-grok-home/.agy/token"))
+                .is_some()
+        );
+
+        let protected_dirs = guard.into_dirs();
+        assert!(af_protocol::policy::is_protected_write_target(
+            "/af-grok-ext/auth.json",
+            &protected_dirs
+        ));
+        assert!(!af_protocol::policy::is_protected_write_target(
+            "/af-grok-ext-notes/auth.json",
+            &protected_dirs
+        ));
+
+        let acc_a = data_dir.join("profiles/grok-a");
+        let acc_b = data_dir.join("profiles/grok-b");
+        let turn_a = crate::providers::login_dirs::LoginDirs::for_turn(
+            data_dir,
+            &std::collections::BTreeMap::from([(
+                "GROK_HOME".to_string(),
+                acc_a.to_string_lossy().into_owned(),
+            )]),
+        );
+        assert_eq!(turn_a.own(), std::slice::from_ref(&acc_a));
+        assert!(!turn_a.blocks(&acc_a.join("auth.json")));
+        assert!(turn_a.blocks(&data_dir.join("profiles/grok-a-notes/auth.json")));
+        assert!(turn_a.blocks(&acc_b.join("auth.json")));
+        assert!(turn_a.blocks(&data_dir.join("profiles/claude-a/.credentials.json")));
+        assert!(!turn_a.blocks(&data_dir.join("profiles-notes/readme.md")));
     }
 
     #[test]

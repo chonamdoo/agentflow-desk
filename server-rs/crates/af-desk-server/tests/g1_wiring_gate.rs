@@ -1734,6 +1734,12 @@ fn classify_probe_result_detects_all_failure_modes_and_guarded_pass() {
             reason: CapabilityUnavailableReason::NotBuilt,
         },
     );
+    items.insert(
+        "remote.encrypted".to_string(),
+        CapabilityState::Unavailable {
+            reason: CapabilityUnavailableReason::Disabled,
+        },
+    );
     let snapshot = Capabilities {
         schema: CAPABILITIES_SCHEMA,
         items,
@@ -1876,6 +1882,69 @@ fn classify_probe_result_detects_all_failure_modes_and_guarded_pass() {
             ),
             &snapshot,
             &|_, cid| cid == "qa.ios_simulator_input"
+        ),
+        None
+    );
+
+    let remote_call = ClientHttpCall {
+        client: "web".to_string(),
+        method: "GET".to_string(),
+        path: "/api/remote-work/status".to_string(),
+        source_file: "remote-work-api.ts".to_string(),
+        line: 1,
+    };
+    assert_eq!(
+        classify_probe_result(
+            &remote_call,
+            &make_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Ok(serde_json::json!({
+                    "error": {
+                        "code": "encrypted_remote_disabled",
+                        "message": "Encrypted remote ingress is disabled."
+                    }
+                }))
+            ),
+            &snapshot,
+            &|_, _| true
+        ),
+        Some("untracked_status_503".to_string())
+    );
+    assert_eq!(
+        classify_probe_result(
+            &remote_call,
+            &make_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Ok(serde_json::json!({
+                    "error": {
+                        "code": "capability_unavailable",
+                        "message": "Encrypted remote ingress is disabled.",
+                        "capability": "remote.encrypted",
+                        "reason": "disabled"
+                    }
+                }))
+            ),
+            &snapshot,
+            &|_, _| false
+        ),
+        Some("unguarded_capability:remote.encrypted".to_string())
+    );
+    assert_eq!(
+        classify_probe_result(
+            &remote_call,
+            &make_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Ok(serde_json::json!({
+                    "error": {
+                        "code": "capability_unavailable",
+                        "message": "Encrypted remote ingress is disabled.",
+                        "capability": "remote.encrypted",
+                        "reason": "disabled"
+                    }
+                }))
+            ),
+            &snapshot,
+            &|_, cid| cid == "remote.encrypted"
         ),
         None
     );

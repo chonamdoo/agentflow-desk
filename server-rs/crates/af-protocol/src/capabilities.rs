@@ -127,6 +127,7 @@ define_capability_ids!(
     LiveIos => "live.ios",
     LiveChrome => "live.chrome",
     LiveRemoteControl => "live.remote_control",
+    RemoteEncrypted => "remote.encrypted",
 );
 
 impl CapabilityId {

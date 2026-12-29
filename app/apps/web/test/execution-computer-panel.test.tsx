@@ -289,7 +289,10 @@ describe("ExecutionComputerPanel", () => {
 
   it("shows entry point when remote.encrypted is available and opens the panel", async () => {
     const getStatus = vi.fn(async () => {
-      throw new ApiRequestError(503, "encrypted_remote_disabled", "Disabled");
+      throw new ApiRequestError(503, "capability_unavailable", "Disabled", {
+        capability: "remote.encrypted",
+        capabilityReason: "disabled",
+      });
     });
     const remoteWork: RemoteWorkApi = {
       getStatus,
@@ -310,7 +313,7 @@ describe("ExecutionComputerPanel", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("execution-computer-unavailable-reason").textContent).toContain(
-        "encrypted_remote_disabled",
+        "capability_unavailable",
       );
     });
     expect(getStatus).toHaveBeenCalledTimes(1);
@@ -567,6 +570,27 @@ describe("ExecutionComputerPanel", () => {
     expect(classifyRemoteWorkUnavailableError(new ApiRequestError(401, "unauthorized", "no"))).toBe(
       "unauthorized",
     );
+    expect(
+      classifyRemoteWorkUnavailableError(
+        new ApiRequestError(503, "capability_unavailable", "disabled", {
+          capability: "remote.encrypted",
+          capabilityReason: "disabled",
+        }),
+      ),
+    ).toBe("disabled");
+    expect(
+      classifyRemoteWorkUnavailableError(
+        new ApiRequestError(503, "capability_unavailable", "disabled", {
+          capability: "other.feature",
+          capabilityReason: "disabled",
+        }),
+      ),
+    ).toBe("request_error");
+    expect(
+      classifyRemoteWorkUnavailableError(
+        new ApiRequestError(503, "encrypted_remote_disabled", "disabled"),
+      ),
+    ).toBe("disabled");
     expect(remoteWorkKeys.status("host-a")).not.toEqual(remoteWorkKeys.status("host-b"));
     expect(remoteWorkKeys.leases("host-a", { projectId: "p1", sessionId: "s1" })).not.toEqual(
       remoteWorkKeys.leases("host-b", { projectId: "p1", sessionId: "s1" }),
@@ -708,7 +732,7 @@ describe("ExecutionComputerPanel", () => {
     });
     await waitFor(() => {
       expect(screen.getByTestId("execution-computer-unavailable-reason").textContent).toContain(
-        "encrypted_remote_disabled",
+        "capability_unavailable",
       );
       expect(screen.queryByTestId("execution-computer-worker-mac-qa-online")).toBeNull();
       expect(screen.queryByTestId("execution-computer-action-notice")).toBeNull();

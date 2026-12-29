@@ -667,6 +667,7 @@ pub enum BackendMsg {
     SessionOverviewChanged {
         session_id: Option<String>,
     },
+    LoadSessionHtmlPreview(crate::session_html_view::SessionHtmlPreviewRequest),
     SessionTurnProgress {
         session_id: String,
         turn_id: String,
@@ -1859,6 +1860,7 @@ impl BackendMsg {
                 | Self::SessionQueueChanged { .. }
                 | Self::SessionTranscriptChanged(_)
                 | Self::SessionOverviewChanged { .. }
+                | Self::LoadSessionHtmlPreview(_)
                 | Self::BotsActionResult(_)
                 | Self::BotPromptResult(_)
                 | Self::BotSendReadOnly

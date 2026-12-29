@@ -53,6 +53,7 @@ function normalizeServerMessage(raw: unknown): unknown {
 export interface RealtimeSocketOptions {
   readonly onAuthRevoked?: (reason: string) => void;
   readonly checkRevoked?: () => Promise<boolean>;
+  readonly isStopped?: () => boolean;
   readonly resolveUrl?: (signal: AbortSignal) => Promise<string>;
   readonly createSocket?: (url: string) => WebSocket;
   readonly random?: () => number;
@@ -119,6 +120,10 @@ export class RealtimeSocket {
     this.connectionId = null;
   }
 
+  stop(): void {
+    this.disconnect();
+  }
+
   private getContinuity(): RemoteContinuityLifecycle | undefined {
     return this.options.getContinuityLifecycle
       ? this.options.getContinuityLifecycle()
@@ -137,6 +142,10 @@ export class RealtimeSocket {
   }
 
   private connect(): void {
+    if (this.options.isStopped?.()) {
+      this.disconnect();
+      return;
+    }
     this.timer = undefined;
     this.timerForHidden = false;
     this.connectionId = null;
@@ -210,12 +219,20 @@ export class RealtimeSocket {
       }
       this.getContinuity()?.onRelayDisconnected();
       if (!this.subscription) return;
+      if (this.options.isStopped?.()) {
+        this.disconnect();
+        return;
+      }
       if (!opened) void this.stopIfRevoked();
       this.scheduleReconnect();
     };
   }
 
   private async stopIfRevoked(): Promise<void> {
+    if (this.options.isStopped?.()) {
+      this.disconnect();
+      return;
+    }
     if (this.checkingRevoked || !this.options.checkRevoked) return;
     this.checkingRevoked = true;
     try {
@@ -334,6 +351,10 @@ export class RealtimeSocket {
   }
 
   private scheduleReconnect(): void {
+    if (this.options.isStopped?.()) {
+      this.disconnect();
+      return;
+    }
     if (this.timer) clearTimeout(this.timer);
     const hidden = isDocumentHidden();
     const minCap = hidden ? HIDDEN_RECONNECT_MIN_DELAY_MS : 1;
@@ -349,6 +370,10 @@ export class RealtimeSocket {
   }
 
   private reconnectNow(): void {
+    if (this.options.isStopped?.()) {
+      this.disconnect();
+      return;
+    }
     if (!this.subscription || this.ws || this.resolveAbort || !this.timer) return;
     clearTimeout(this.timer);
     this.timer = undefined;
@@ -360,6 +385,10 @@ export class RealtimeSocket {
   private ensureListeners(): void {
     if (!this.onlineCleanup && typeof window !== "undefined") {
       const onOnline = () => {
+        if (this.options.isStopped?.()) {
+          this.disconnect();
+          return;
+        }
         this.getContinuity()?.onNetworkChanged("online");
         this.reconnectNow();
       };
@@ -383,6 +412,10 @@ export class RealtimeSocket {
       const onVisibility = () => {
         if (!this.subscription) return;
         if (!isDocumentHidden()) {
+          if (this.options.isStopped?.()) {
+            this.disconnect();
+            return;
+          }
           this.delay = RECONNECT_BASE_DELAY_MS;
           const returnOutcome = this.getContinuity()?.onBackgroundReturn();
           if (returnOutcome?.reason === "revoked") {

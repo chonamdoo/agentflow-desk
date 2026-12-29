@@ -160,9 +160,11 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   const compareWith = useSession(scope.kind === "compare" ? scope.sessionId : undefined);
   const [split, setSplit] = useState(false);
   const [wrap, setWrap] = useState(true);
+  const hostOriginExpired = useConnectionStore((s) => s.hostOriginExpired);
   const { data, isLoading, isFetching, error, refetch } = useQuery({
     queryKey: decisionKeys.diff(sessionId, scope),
     queryFn: () => client.getDiff(sessionId, scope),
+    enabled: !hostOriginExpired,
     staleTime: SESSION_DIFF_CACHE.staleTime,
     gcTime: SESSION_DIFF_CACHE.gcTime,
     retry: false,
