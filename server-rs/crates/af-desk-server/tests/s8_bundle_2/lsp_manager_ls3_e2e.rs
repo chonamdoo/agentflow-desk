@@ -616,7 +616,7 @@ mod feature_status_and_policy_tests {
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::process::{Child, Command};
+    use tokio::process::Child;
     use tokio::sync::oneshot;
 
     const TOKEN: &str = "feature-status-e2e-token-0123456789abcdef";
@@ -722,7 +722,7 @@ mod feature_status_and_policy_tests {
                 .expect("write settings.json");
             }
             let migrations_dir = af_desk_db::test_support::migrations_dir();
-            let mut cmd = Command::new(server_bin());
+            let mut cmd = af_desk_server::git_env::command_tokio_without_git_env(server_bin());
             cmd.arg("--port")
                 .arg("0")
                 .arg("--attach-port")

@@ -254,10 +254,8 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let af_attach_digest = af_view.as_deref().map(|view| view.snapshot_state_digest());
             let can_use_rev_cache = !matches!(af_attach_digest, Some(None));
             let af_attach_digest_str = af_attach_digest.flatten();
-            let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let machine_state_root =
+                af_desk_routes::af_exec::read_effective_af_state_root(&data_dir);
             let reval_ctx = current_revalidate_ctx();
             let rev_key = if can_use_rev_cache && let Some(rc) = reval_ctx.as_ref() {
                 let rev_inputs = SnapshotRevInputs {
@@ -602,10 +600,8 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
             let data_dir = ctx.data_dir.to_path_buf();
             let af_view = ctx.af_attach.clone();
-            let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let machine_state_root =
+                af_desk_routes::af_exec::read_effective_af_state_root(&data_dir);
             if scope.is_restricted() {
                 let res = run_db(ctx.db, move |db| {
                     let projection = ProjectionReader::for_data_dir(&data_dir);
@@ -737,16 +733,15 @@ mod tests {
         std::fs::set_permissions(&claude_bin, perms).expect("chmod");
 
         let cache = Arc::new(
-            crate::model_discovery::ModelDiscoveryCache::new_with_isolation(
-                Some(&data_dir),
-                Some(home),
-                Some(bin_dir.display().to_string()),
-                false,
+            crate::model_discovery::ModelDiscoveryCache::new_with_isolated_live_enabled(
+                &data_dir, home, &bin_dir,
             ),
         );
         let (_, first_hit) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
         assert!(!first_hit);
         assert!(!log_path.exists());
+        let (_, warm_hit) = cache.cli_fingerprint_digest_with_hit(&data_dir, &[]);
+        assert!(warm_hit);
 
         let matched = fast_304_cli_matches(Some(&cache), &data_dir, &[], "stale-expected-fp");
         assert!(!matched);

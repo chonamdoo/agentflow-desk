@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::VecDeque,
     fs,
     io::{BufRead, BufReader},
     os::unix::fs::PermissionsExt,
@@ -226,23 +227,58 @@ async fn http_call(port: u16, method: Method, path: &str, body: Option<Value>) -
     resp_parts(tx.send_request(req).await.expect("resp")).await
 }
 
-async fn wait_ws(ws: &mut WsConn, wanted: &str) -> Value {
+async fn next_ws(ws: &mut WsConn, pending: &mut VecDeque<Value>, wanted: &str) -> Value {
     tokio::time::timeout(TIMEOUT, async {
-        while let Some(Ok(msg)) = ws.next().await {
+        loop {
+            if let Some(ev) = pending.pop_front() {
+                if ev["type"] == wanted {
+                    return ev;
+                }
+                continue;
+            }
+            let Some(Ok(msg)) = ws.next().await else {
+                panic!("ws closed before {wanted}");
+            };
             if let Ok(txt) = msg.into_text()
                 && let Ok(v) = serde_json::from_str::<Value>(&txt)
-                && let Some(ev) = v
-                    .get("event")
-                    .filter(|e| e["type"] == wanted)
-                    .or_else(|| v["events"].as_array()?.iter().find(|e| e["type"] == wanted))
             {
-                return ev.clone();
+                if let Some(ev) = v.get("event") {
+                    pending.push_back(ev.clone());
+                } else if let Some(evs) = v["events"].as_array() {
+                    pending.extend(evs.iter().cloned());
+                }
             }
         }
-        panic!("ws closed before {wanted}");
     })
     .await
     .expect("ws timeout")
+}
+
+fn check_genui_ws(
+    ev: &Value,
+    bot_id: &str,
+    block_id: &str,
+    kind: &str,
+    title: Option<&str>,
+    subtitle: Option<&str>,
+    outcome: Option<(&str, &str)>,
+) {
+    let p = &ev["payload"];
+    assert_eq!(p["botId"].as_str(), Some(bot_id), "{ev}");
+    assert_eq!(p["blockId"].as_str(), Some(block_id), "{ev}");
+    let c = &p["content"];
+    assert_eq!(c["kind"].as_str(), Some(kind), "{ev}");
+    assert_eq!(c.get("title").and_then(Value::as_str), title, "{ev}");
+    assert_eq!(c.get("subtitle").and_then(Value::as_str), subtitle, "{ev}");
+    match outcome {
+        None => {
+            assert!(c.get("triangulation").is_none(), "{ev}");
+            assert!(c.pointer("/payload/triangulation").is_none(), "{ev}");
+        }
+        Some((wp, exp)) => {
+            assert_eq!(c.pointer(wp).and_then(Value::as_str), Some(exp), "{ev}");
+        }
+    }
 }
 
 fn write_fake_cli(path: &Path) {
@@ -348,7 +384,7 @@ async fn room_auto_triangulation_split_quota_fail_closed_and_proposer_non_voting
         fx.post(u, json!({ "content": "PROPOSE_HIGH_STAKES_AUTO" }))
             .await,
     );
-    let ev = wait_ws(&mut ws, "room.card_updated").await;
+    let ev = next_ws(&mut ws, &mut VecDeque::new(), "room.card_updated").await;
     assert_eq!(ev["payload"]["card"]["status"], "pending");
     let ev_raw = ev["payload"]["card"]["evidenceJson"].as_str().expect("ev");
     let t = &pj(ev_raw)["triangulation"];
@@ -433,11 +469,17 @@ async fn manual_genui_single_sub_unknown_proposer_abstain_and_owner_guards_e2e()
         r#"{"blockId":"blk-f","kind":"form","content":{"fields":[{"name":"f"}]}}"#,
         r#"{"blockId":"blk-nr","kind":"choice_list","content":{"options":[{"id":"opt-1","title":"A"}]}}"#,
     );
-    for (bid, raw, code) in [("blk-f", bf, "invalid_genui_block"), ("blk-nr", bnr, nr)] {
+    let mut ws_buf = VecDeque::new();
+    for (bid, kind, raw, code) in [
+        ("blk-f", "form", bf, "invalid_genui_block"),
+        ("blk-nr", "choice_list", bnr, nr),
+    ] {
         assert_eq!(
             fx.post("/api/bots/bot-g/genui", pj(raw)).await.0,
             S::CREATED
         );
+        let cw = next_ws(&mut ws, &mut ws_buf, "bot.genui_block").await;
+        check_genui_ws(&cw, "bot-g", bid, kind, None, None, None);
         assert_err(fx.tri_genui("bot-g", bid).await, S::BAD_REQUEST, code);
     }
 
@@ -452,13 +494,27 @@ async fn manual_genui_single_sub_unknown_proposer_abstain_and_owner_guards_e2e()
         r#"{{"blockId":"blk-meta","kind":"choice_list","subtitle":"MetaS","content":{{"title":"MetaT"}},"projectId":"proj-dc2","payload":{rec}}}"#
     );
     let p_n = "/content/payload/triangulation/outcome";
-    for (bid, body, exp_t, ptr) in [
-        ("blk-n", b1, "Nested", p_n),
-        ("blk-null", b2, "NullT", "/triangulation/outcome"),
-        ("blk-meta", b3, "MetaT", "/payload/triangulation/outcome"),
+    for (bid, body, exp_t, exp_s, ptr) in [
+        ("blk-n", b1, "Nested", None, p_n),
+        (
+            "blk-null",
+            b2,
+            "NullT",
+            Some("NullS"),
+            "/triangulation/outcome",
+        ),
+        (
+            "blk-meta",
+            b3,
+            "MetaT",
+            Some("MetaS"),
+            "/payload/triangulation/outcome",
+        ),
     ] {
         let st = fx.post("/api/bots/bot-g/genui", pj(&body)).await.0;
         assert_eq!(st, S::CREATED);
+        let cw = next_ws(&mut ws, &mut ws_buf, "bot.genui_block").await;
+        check_genui_ws(&cw, "bot-g", bid, "choice_list", Some(exp_t), exp_s, None);
         let g_ok = ok_json(fx.tri_genui("bot-g", bid).await);
         let gt = &g_ok["triangulation"];
         assert!(gt["independence"] == "cross_provider" && gt["outcome"] == "split");
@@ -469,19 +525,32 @@ async fn manual_genui_single_sub_unknown_proposer_abstain_and_owner_guards_e2e()
             let g_get = ok_json(fx.get("/api/bots/bot-g/genui/blk-n").await);
             assert!(g_get.pointer(ptr).and_then(Value::as_str) == Some("split"));
         }
-        let w = wait_ws(&mut ws, "bot.genui_block").await;
-        let (c, wp) = (
-            &w["payload"]["content"],
-            ptr.strip_prefix("/content").unwrap_or(ptr),
+        let w = next_ws(&mut ws, &mut ws_buf, "bot.genui_block").await;
+        let wp = ptr.strip_prefix("/content").unwrap_or(ptr);
+        check_genui_ws(
+            &w,
+            "bot-g",
+            bid,
+            "choice_list",
+            Some(exp_t),
+            exp_s,
+            Some((wp, "split")),
         );
-        assert!(c["kind"] == "choice_list" && c["title"] == exp_t);
-        assert!(c.pointer(wp).and_then(Value::as_str) == Some("split"));
-        assert!(bid == "blk-n" || c["subtitle"].is_string());
     }
 
     fx.set_mode("fail");
     let at = &ok_json(fx.tri_genui("bot-g", "blk-n").await)["triangulation"];
     assert!(at["outcome"] == "abstain" && vlen(at) == Some(1));
+    let aw = next_ws(&mut ws, &mut ws_buf, "bot.genui_block").await;
+    check_genui_ws(
+        &aw,
+        "bot-g",
+        "blk-n",
+        "choice_list",
+        Some("Nested"),
+        None,
+        Some(("/payload/triangulation/outcome", "abstain")),
+    );
 
     let sub = json!({ "values": { "choice": "opt-1" } });
     assert_eq!(

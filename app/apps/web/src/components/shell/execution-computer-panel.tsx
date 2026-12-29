@@ -13,7 +13,7 @@ import {
   type WorkerEligibilityReason,
   type WorkerNodeRole,
 } from "@codeden/contracts";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Cloud, Laptop, RefreshCw, ShieldAlert } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -242,13 +242,14 @@ export function ExecutionComputerPanel({
 
   const statusQuery = useQuery({
     queryKey: remoteWorkKeys.status(hostInstanceId),
-    queryFn: ({ signal }) => {
-      if (!remoteWorkApi) {
-        throw new Error("remote_work_api_unavailable");
-      }
-      return remoteWorkApi.getStatus(signal);
-    },
-    enabled: canQueryRemoteWork,
+    queryFn: canQueryRemoteWork
+      ? ({ signal }) => {
+          if (!remoteWorkApi) {
+            throw new Error("remote_work_api_unavailable");
+          }
+          return remoteWorkApi.getStatus(signal);
+        }
+      : skipToken,
     retry: false,
   });
 
@@ -262,13 +263,14 @@ export function ExecutionComputerPanel({
 
   const plansQuery = useQuery({
     queryKey: remoteWorkKeys.plans(hostInstanceId),
-    queryFn: ({ signal }) => {
-      if (!remoteWorkApi) {
-        throw new Error("remote_work_api_unavailable");
-      }
-      return remoteWorkApi.listPlans(signal);
-    },
-    enabled: canQueryDetails,
+    queryFn: canQueryDetails
+      ? ({ signal }) => {
+          if (!remoteWorkApi) {
+            throw new Error("remote_work_api_unavailable");
+          }
+          return remoteWorkApi.listPlans(signal);
+        }
+      : skipToken,
     retry: false,
   });
 
@@ -282,13 +284,14 @@ export function ExecutionComputerPanel({
 
   const leasesQuery = useQuery({
     queryKey: remoteWorkKeys.leases(hostInstanceId, leaseFilter),
-    queryFn: ({ signal }) => {
-      if (!remoteWorkApi) {
-        throw new Error("remote_work_api_unavailable");
-      }
-      return remoteWorkApi.listLeases(leaseFilter, signal);
-    },
-    enabled: canQueryDetails,
+    queryFn: canQueryDetails
+      ? ({ signal }) => {
+          if (!remoteWorkApi) {
+            throw new Error("remote_work_api_unavailable");
+          }
+          return remoteWorkApi.listLeases(leaseFilter, signal);
+        }
+      : skipToken,
     retry: false,
   });
 
@@ -296,7 +299,7 @@ export function ExecutionComputerPanel({
 
   const stopMutation = useMutation({
     mutationFn: (leaseId: string) => {
-      if (!remoteWorkApi) {
+      if (!canOperateOwner || !remoteWorkApi) {
         throw new Error("remote_work_api_unavailable");
       }
       return remoteWorkApi.stopLease(leaseId);
@@ -331,7 +334,7 @@ export function ExecutionComputerPanel({
 
   const sweepMutation = useMutation({
     mutationFn: () => {
-      if (!remoteWorkApi) {
+      if (!canOperateOwner || !remoteWorkApi) {
         throw new Error("remote_work_api_unavailable");
       }
       return remoteWorkApi.sweepExpiredLeases();

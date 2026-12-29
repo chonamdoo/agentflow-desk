@@ -22,6 +22,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::{IngressMode, tokens_equal};
+use crate::capability::{Capability, Reason, unavailable_response_with_message};
 use crate::config::HostMode;
 use crate::encrypted_remote_ingress::{
     ENCRYPTED_REMOTE_DISABLED_CODE, EncryptedRemoteSessionHub, REMOTE_SCOPE_CLOUD_WEB_CHECK,
@@ -128,17 +129,34 @@ fn db_err_to_triple(err: DbError) -> ErrTriple {
     }
 }
 
-fn remote_ingress_err_resp(
-    ctx: &Batch2Context<'_>,
-    err: RemoteIngressError,
-) -> Response<Full<Bytes>> {
-    match err {
-        RemoteIngressError::Disabled => err_resp(
+fn disabled_resp(ctx: &Batch2Context<'_>, is_owner: bool, message: &str) -> Response<Full<Bytes>> {
+    if is_owner {
+        unavailable_response_with_message(
+            Capability::RemoteEncrypted,
+            Reason::Disabled,
+            message,
+            ctx.csp_host,
+            ctx.skip_csp,
+        )
+    } else {
+        err_resp(
             ctx,
             StatusCode::SERVICE_UNAVAILABLE,
             ENCRYPTED_REMOTE_DISABLED_CODE,
-            "Encrypted remote ingress is disabled.",
-        ),
+            message,
+        )
+    }
+}
+
+fn remote_ingress_err_resp(
+    ctx: &Batch2Context<'_>,
+    err: RemoteIngressError,
+    is_owner: bool,
+) -> Response<Full<Bytes>> {
+    match err {
+        RemoteIngressError::Disabled => {
+            disabled_resp(ctx, is_owner, "Encrypted remote ingress is disabled.")
+        }
         RemoteIngressError::DeviceNotFound => err_resp(
             ctx,
             StatusCode::NOT_FOUND,
@@ -224,12 +242,12 @@ fn classify_handshake_error(msg: &str) -> (StatusCode, &'static str) {
 
 fn require_hub(
     ctx: &Batch2Context<'_>,
+    is_owner: bool,
 ) -> Result<Arc<std::sync::Mutex<EncryptedRemoteSessionHub>>, Box<Response<Full<Bytes>>>> {
     let Some(server) = ctx.server_state.as_ref() else {
-        return Err(Box::new(err_resp(
+        return Err(Box::new(disabled_resp(
             ctx,
-            StatusCode::SERVICE_UNAVAILABLE,
-            ENCRYPTED_REMOTE_DISABLED_CODE,
+            is_owner,
             "Remote work runtime is unavailable.",
         )));
     };
@@ -239,20 +257,56 @@ fn require_hub(
         .map(|hub| hub.is_enabled())
         .unwrap_or(false);
     if !enabled {
-        return Err(Box::new(err_resp(
+        return Err(Box::new(disabled_resp(
             ctx,
-            StatusCode::SERVICE_UNAVAILABLE,
-            ENCRYPTED_REMOTE_DISABLED_CODE,
+            is_owner,
             "Encrypted remote ingress is disabled.",
         )));
     }
     Ok(Arc::clone(&server.encrypted_remote_hub))
 }
 
-fn check_host_mode(ctx: &Batch2Context<'_>, method: &Method) -> HttpResult {
+fn is_owner_remote_work_route(method: &Method, rest: &str) -> bool {
+    if matches!(
+        (method, rest),
+        (&Method::GET, "/status")
+            | (&Method::GET, "/plans")
+            | (&Method::POST, "/plans")
+            | (&Method::POST, "/cloud-plans")
+            | (&Method::POST, "/leases/sweep")
+            | (&Method::GET, "/leases")
+            | (&Method::POST, "/leases")
+            | (&Method::POST, "/cloud-leases")
+    ) {
+        return true;
+    }
+    if let Some(sub) = rest.strip_prefix("/plans/")
+        && let Some(plan_id) = sub.strip_suffix("/revoke")
+        && !plan_id.is_empty()
+        && !plan_id.contains('/')
+        && *method == Method::POST
+    {
+        return true;
+    }
+    if let Some(sub) = rest.strip_prefix("/leases/") {
+        if let Some(lease_id) = sub.strip_suffix("/stop")
+            && !lease_id.is_empty()
+            && !lease_id.contains('/')
+            && *method == Method::POST
+        {
+            return true;
+        }
+        if !sub.is_empty() && !sub.contains('/') && *method == Method::GET {
+            return true;
+        }
+    }
+    false
+}
+
+fn check_host_mode(ctx: &Batch2Context<'_>, method: &Method, is_owner: bool) -> HttpResult {
     let mode: HostMode = ctx.host_state.current_mode();
     if let Err(err) = check_host_mode_for_tunnel_request(mode, method) {
-        return Err(Box::new(remote_ingress_err_resp(ctx, err)));
+        return Err(Box::new(remote_ingress_err_resp(ctx, err, is_owner)));
     }
     Ok(())
 }
@@ -596,14 +650,17 @@ async fn handle_owner_remote_work(
     if let Err(resp) = require_local_owner(ctx) {
         return Some(*resp);
     }
-    if let Err(resp) = check_host_mode(ctx, method) {
+    let rest = path.strip_prefix("/remote-work").unwrap_or("");
+    if !is_owner_remote_work_route(method, rest) {
+        return None;
+    }
+    if let Err(resp) = check_host_mode(ctx, method, true) {
         return Some(*resp);
     }
-    let hub_arc = match require_hub(ctx) {
+    let hub_arc = match require_hub(ctx, true) {
         Ok(h) => h,
         Err(resp) => return Some(*resp),
     };
-    let rest = path.strip_prefix("/remote-work").unwrap_or("");
     let now_ms = current_unix_ms();
     let b1 = ctx.as_batch1();
 
@@ -752,7 +809,7 @@ async fn handle_owner_remote_work(
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
-            Ok(Err(err)) => remote_ingress_err_resp(ctx, err),
+            Ok(Err(err)) => remote_ingress_err_resp(ctx, err, true),
             Err(_) => err_resp(
                 ctx,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -789,7 +846,7 @@ async fn handle_owner_remote_work(
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
-            Ok(Err(err)) => remote_ingress_err_resp(ctx, err),
+            Ok(Err(err)) => remote_ingress_err_resp(ctx, err, true),
             Err(_) => err_resp(
                 ctx,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -950,20 +1007,21 @@ async fn handle_owner_remote_work(
             ));
         }
         let db = Arc::clone(ctx.db);
-        let res = tokio::task::spawn_blocking(move || -> Result<Value, ErrTriple> {
+        let res = tokio::task::spawn_blocking(move || -> Result<Value, OwnerRemoteErr> {
             let owned_paths = resolve_owned_paths(
                 &db,
                 &req.project_id,
                 &req.lease.plan_id,
                 &req.lease.slice_id,
                 &req.owned_paths,
-            )?;
+            )
+            .map_err(OwnerRemoteErr::Triple)?;
             let hub = hub_arc.lock().map_err(|_| {
-                (
+                OwnerRemoteErr::Triple((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "hub_lock_poisoned",
                     "Remote work hub lock failed.".to_owned(),
-                )
+                ))
             })?;
             let host_id = hub.config().host_id.clone();
             hub.ensure_worker_eligible_for_lease(
@@ -972,7 +1030,8 @@ async fn handle_owner_remote_work(
                 &req.project_id,
                 &req.required_capabilities,
                 now_ms,
-            )?;
+            )
+            .map_err(OwnerRemoteErr::Triple)?;
             check_db_scope_conflicts(
                 &db,
                 &host_id,
@@ -980,7 +1039,8 @@ async fn handle_owner_remote_work(
                 &req.lease.lease_id,
                 &owned_paths,
                 now_ms,
-            )?;
+            )
+            .map_err(OwnerRemoteErr::Triple)?;
 
             let (plan_row, lease_row) = match req.plan.as_ref() {
                 Some(plan) => hub
@@ -993,7 +1053,7 @@ async fn handle_owner_remote_work(
                         &owned_paths,
                         now_ms,
                     )
-                    .map_err(map_remote_ingress_triple)?,
+                    .map_err(map_owner_remote_ingress_err)?,
                 None => {
                     let lease_row = hub
                         .issue_lease_for_existing_plan_with_paths_verified(
@@ -1004,16 +1064,17 @@ async fn handle_owner_remote_work(
                             &owned_paths,
                             now_ms,
                         )
-                        .map_err(map_remote_ingress_triple)?;
+                        .map_err(map_owner_remote_ingress_err)?;
                     let plan_row = db
                         .get_remote_approved_plan(&host_id, &lease_row.plan_id)
-                        .map_err(db_err_to_triple)?
+                        .map_err(db_err_to_triple)
+                        .map_err(OwnerRemoteErr::Triple)?
                         .ok_or_else(|| {
-                            (
+                            OwnerRemoteErr::Triple((
                                 StatusCode::NOT_FOUND,
                                 "plan_not_found",
                                 "Approved plan not found.".to_owned(),
-                            )
+                            ))
                         })?;
                     (plan_row, lease_row)
                 }
@@ -1029,7 +1090,7 @@ async fn handle_owner_remote_work(
             Ok(Ok(val)) => {
                 json_response_opts(StatusCode::CREATED, &val, ctx.csp_host, ctx.skip_csp)
             }
-            Ok(Err(err)) => err_triple_resp(ctx, err),
+            Ok(Err(err)) => owner_remote_err_resp(ctx, err),
             Err(_) => err_resp(
                 ctx,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1062,20 +1123,21 @@ async fn handle_owner_remote_work(
             ));
         }
         let db = Arc::clone(ctx.db);
-        let res = tokio::task::spawn_blocking(move || -> Result<Value, ErrTriple> {
+        let res = tokio::task::spawn_blocking(move || -> Result<Value, OwnerRemoteErr> {
             let owned_paths = resolve_owned_paths(
                 &db,
                 &req.project_id,
                 &req.lease.plan_id,
                 &req.lease.slice_id,
                 &req.owned_paths,
-            )?;
+            )
+            .map_err(OwnerRemoteErr::Triple)?;
             let hub = hub_arc.lock().map_err(|_| {
-                (
+                OwnerRemoteErr::Triple((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "hub_lock_poisoned",
                     "Remote work hub lock failed.".to_owned(),
-                )
+                ))
             })?;
             let host_id = hub.config().host_id.clone();
             hub.ensure_cloud_worker_eligible_for_lease(
@@ -1084,7 +1146,8 @@ async fn handle_owner_remote_work(
                 &req.project_id,
                 &req.required_capabilities,
                 now_ms,
-            )?;
+            )
+            .map_err(OwnerRemoteErr::Triple)?;
             check_db_scope_conflicts(
                 &db,
                 &host_id,
@@ -1092,7 +1155,8 @@ async fn handle_owner_remote_work(
                 &req.lease.lease_id,
                 &owned_paths,
                 now_ms,
-            )?;
+            )
+            .map_err(OwnerRemoteErr::Triple)?;
 
             let (plan_row, lease_row) = match req.plan.as_ref() {
                 Some(plan) => hub
@@ -1105,7 +1169,7 @@ async fn handle_owner_remote_work(
                         &owned_paths,
                         now_ms,
                     )
-                    .map_err(map_remote_ingress_triple)?,
+                    .map_err(map_owner_remote_ingress_err)?,
                 None => {
                     let lease_row = hub
                         .issue_cloud_lease_for_existing_plan_verified(
@@ -1116,16 +1180,17 @@ async fn handle_owner_remote_work(
                             &owned_paths,
                             now_ms,
                         )
-                        .map_err(map_remote_ingress_triple)?;
+                        .map_err(map_owner_remote_ingress_err)?;
                     let plan_row = db
                         .get_remote_approved_plan(&host_id, &lease_row.plan_id)
-                        .map_err(db_err_to_triple)?
+                        .map_err(db_err_to_triple)
+                        .map_err(OwnerRemoteErr::Triple)?
                         .ok_or_else(|| {
-                            (
+                            OwnerRemoteErr::Triple((
                                 StatusCode::NOT_FOUND,
                                 "plan_not_found",
                                 "Approved plan not found.".to_owned(),
-                            )
+                            ))
                         })?;
                     (plan_row, lease_row)
                 }
@@ -1141,7 +1206,7 @@ async fn handle_owner_remote_work(
             Ok(Ok(val)) => {
                 json_response_opts(StatusCode::CREATED, &val, ctx.csp_host, ctx.skip_csp)
             }
-            Ok(Err(err)) => err_triple_resp(ctx, err),
+            Ok(Err(err)) => owner_remote_err_resp(ctx, err),
             Err(_) => err_resp(
                 ctx,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1255,10 +1320,10 @@ async fn handle_worker_lane(
         Ok(s) => s,
         Err(resp) => return Some(*resp),
     };
-    if let Err(resp) = check_host_mode(ctx, method) {
+    if let Err(resp) = check_host_mode(ctx, method, false) {
         return Some(*resp);
     }
-    let hub_arc = match require_hub(ctx) {
+    let hub_arc = match require_hub(ctx, false) {
         Ok(h) => h,
         Err(resp) => return Some(*resp),
     };
@@ -2055,27 +2120,37 @@ async fn handle_worker_lane(
     }
 }
 
-fn map_remote_ingress_triple(err: RemoteIngressError) -> ErrTriple {
+enum OwnerRemoteErr {
+    Triple(ErrTriple),
+    Disabled,
+}
+
+fn owner_remote_err_resp(ctx: &Batch2Context<'_>, err: OwnerRemoteErr) -> Response<Full<Bytes>> {
     match err {
-        RemoteIngressError::Disabled => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            ENCRYPTED_REMOTE_DISABLED_CODE,
-            "Encrypted remote ingress is disabled.".to_owned(),
-        ),
-        RemoteIngressError::DeviceNotFound => (
+        OwnerRemoteErr::Triple(triple) => err_triple_resp(ctx, triple),
+        OwnerRemoteErr::Disabled => {
+            disabled_resp(ctx, true, "Encrypted remote ingress is disabled.")
+        }
+    }
+}
+
+fn map_owner_remote_ingress_err(err: RemoteIngressError) -> OwnerRemoteErr {
+    match err {
+        RemoteIngressError::Disabled => OwnerRemoteErr::Disabled,
+        RemoteIngressError::DeviceNotFound => OwnerRemoteErr::Triple((
             StatusCode::NOT_FOUND,
             "device_not_found",
             "Approved device not found.".to_owned(),
-        ),
-        RemoteIngressError::DeviceRevoked => (
+        )),
+        RemoteIngressError::DeviceRevoked => OwnerRemoteErr::Triple((
             StatusCode::FORBIDDEN,
             "device_revoked",
             "Device has been revoked.".to_owned(),
-        ),
+        )),
         RemoteIngressError::HandshakeFailed(msg) => {
             let (status, code) = classify_handshake_error(&msg);
-            (status, code, msg)
+            OwnerRemoteErr::Triple((status, code, msg))
         }
-        other => (StatusCode::FORBIDDEN, "forbidden", other.message()),
+        other => OwnerRemoteErr::Triple((StatusCode::FORBIDDEN, "forbidden", other.message())),
     }
 }

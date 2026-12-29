@@ -67,6 +67,7 @@ pub use af_desk_routes::http1;
 pub use af_desk_routes::human_checks;
 pub(crate) use af_desk_routes::incident_store;
 pub use af_desk_routes::inline_report_mcp;
+pub(crate) use af_desk_routes::isolated_git;
 pub use af_desk_routes::limit_resume;
 pub use af_desk_routes::live_surface_sessions;
 pub use af_desk_routes::lock;

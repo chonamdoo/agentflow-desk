@@ -77,6 +77,7 @@ use crate::features::workflows::af_workflow_codec::{
 };
 use crate::features::workflows::af_workflow_modal::AfWorkflowSave;
 use crate::features::workflows::workflow_edit::{WorkflowEditOutcome, send_workflow_edits};
+use crate::features::workflows::workflow_modal::WorkflowSavePayload;
 use crate::host_pool::{
     ActionEligibility, HostCapabilityAction, HostDispatchError, HostId, HostPoolEntrySnapshot,
     MultiHostPool,
@@ -666,6 +667,7 @@ pub enum BackendMsg {
     SessionOverviewChanged {
         session_id: Option<String>,
     },
+    LoadSessionHtmlPreview(crate::session_html_view::SessionHtmlPreviewRequest),
     SessionTurnProgress {
         session_id: String,
         turn_id: String,
@@ -1858,6 +1860,7 @@ impl BackendMsg {
                 | Self::SessionQueueChanged { .. }
                 | Self::SessionTranscriptChanged(_)
                 | Self::SessionOverviewChanged { .. }
+                | Self::LoadSessionHtmlPreview(_)
                 | Self::BotsActionResult(_)
                 | Self::BotPromptResult(_)
                 | Self::BotSendReadOnly
@@ -12255,6 +12258,19 @@ impl BackendController {
                 }
             }
         });
+    }
+
+    pub(crate) fn save_bot_workflow(&self, payload: WorkflowSavePayload) {
+        match payload {
+            WorkflowSavePayload::Create { bot_id, request } => {
+                self.create_bot_workflow(bot_id, request);
+            }
+            WorkflowSavePayload::Patch {
+                bot_id,
+                saved,
+                patch,
+            } => self.patch_bot_workflow(bot_id, saved, patch),
+        }
     }
 
     pub fn create_bot_workflow(&self, bot_id: String, req: CreateBotWorkflowRequest) {

@@ -6354,7 +6354,7 @@ async fn improvement_refutation_r3_fixes() {
     fs::create_dir_all(&project_dir).expect("create project dir");
 
     let run_git = |args: &[&str]| -> String {
-        let out = std::process::Command::new("git")
+        let out = af_desk_server::git_env::git_std_command()
             .arg("-C")
             .arg(&project_dir)
             .args(args)
@@ -6785,7 +6785,7 @@ async fn improvement_refutation_r3_fixes() {
         action: std::sync::Mutex::new(Some(Box::new(move || {
             fs::write(drift_repo_dir.join("a.txt"), "two\n").expect("write a2");
             for args in [vec!["add", "a.txt"], vec!["commit", "-m", "advance-head"]] {
-                let out = std::process::Command::new("git")
+                let out = af_desk_server::git_env::git_std_command()
                     .arg("-C")
                     .arg(&drift_repo_dir)
                     .args(&args)
@@ -7145,7 +7145,7 @@ async fn improvement_refutation_r2_fixes() {
     fs::create_dir_all(&proj_b_dir).expect("create proj b dir");
 
     let run_git = |dir: &std::path::Path, args: &[&str]| -> String {
-        let out = std::process::Command::new("git")
+        let out = af_desk_server::git_env::git_std_command()
             .arg("-C")
             .arg(dir)
             .args(args)

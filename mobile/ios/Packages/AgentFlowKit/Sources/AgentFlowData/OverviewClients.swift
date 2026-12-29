@@ -183,6 +183,75 @@ extension WorkspaceClient {
         }
     }
 
+    package func fetchArtifactHtmlPreview(
+        artifactId: String,
+        sessionId: String,
+        itemId: String
+    ) async throws -> SessionHtmlArtifactPreview {
+        guard SessionHtmlArtifactPolicy.isTurnResultId(artifactId),
+              !sessionId.isEmpty,
+              !itemId.isEmpty else {
+            throw SessionHtmlArtifactPreviewError.invalidPayload
+        }
+        return try await execute { context in
+            let encodedId = try segment(artifactId)
+            let data: Data
+            let response: HTTPURLResponse
+            do {
+                (data, response) = try await api.getData(
+                    baseURL: context.profile.baseURL,
+                    path: "/api/artifacts/\(encodedId)",
+                    queryItems: [
+                        URLQueryItem(name: "view", value: "html-preview"),
+                        URLQueryItem(name: "sessionId", value: sessionId),
+                        URLQueryItem(name: "itemId", value: itemId)
+                    ],
+                    bearerToken: context.token,
+                    accept: "application/json",
+                    additionalHeaders: ["Cache-Control": "no-store"],
+                    cachePolicy: .reloadIgnoringLocalCacheData,
+                    passthroughStatuses: [400, 403, 404, 409, 413, 422]
+                )
+            } catch DomainError.unauthorized {
+                throw SessionHtmlArtifactPreviewError.unauthorized
+            }
+            let status = response.statusCode
+            if status == 200 {
+                return try SessionHtmlArtifactPreview.decodeStrict(
+                    from: data,
+                    expectedArtifactId: artifactId,
+                    expectedSessionId: sessionId,
+                    expectedItemId: itemId
+                )
+            }
+            let envelope = try? JSONDecoder().decode(ApiErrorEnvelope.self, from: data)
+            let rawCode = envelope?.error?.code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let code = (rawCode?.isEmpty == false) ? rawCode : nil
+            switch status {
+            case 401:
+                throw SessionHtmlArtifactPreviewError.unauthorized
+            case 403:
+                if let code, AgentFlowAPIClient.authLossForbiddenCodes.contains(code) {
+                    throw SessionHtmlArtifactPreviewError.unauthorized
+                }
+                throw SessionHtmlArtifactPreviewError.forbidden(code: code)
+            case 404:
+                throw SessionHtmlArtifactPreviewError.notFound
+            case 409:
+                throw SessionHtmlArtifactPreviewError.conflict(code: code)
+            case 413:
+                throw SessionHtmlArtifactPreviewError.tooLarge
+            case 400, 422:
+                throw SessionHtmlArtifactPreviewError.invalidPayload
+            default:
+                throw SessionHtmlArtifactPreviewError.failed(
+                    statusCode: status,
+                    message: envelope?.error?.message ?? "HTTP \(status)"
+                )
+            }
+        }
+    }
+
     package func fetchSessionArtifactContent(
         artifactId: String,
         mediaType: String,

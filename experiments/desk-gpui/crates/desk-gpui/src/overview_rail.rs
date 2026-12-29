@@ -977,8 +977,15 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.backend.current_desk_client() else {
+            self.thread_pane.update(cx, |pane, cx| {
+                pane.wipe_session_html();
+                cx.notify();
+            });
             return;
         };
+        let conn_gen = self.backend.connection_generation();
+        let conn_scope = self.backend.draft_connection_scope(conn_gen);
+        let html_epoch = self.thread_pane.read(cx).session_html.epoch();
         let session_id = sid.to_string();
         let req_sid = session_id.clone();
         let read = self.backend.runtime.spawn(async move {
@@ -987,20 +994,49 @@ impl DeskApp {
                 client.list_session_artifacts(&req_sid),
                 client.get_session_github(&req_sid),
             );
-            (flow.ok(), artifacts.ok(), github.ok())
+            let artifacts_status_res = artifacts.as_ref().map(|_| ()).map_err(|err| match err {
+                desk_protocol::DeskError::HttpStatus { status, .. } => Some(*status),
+                _ => None,
+            });
+            let artifacts_for_html = match (&artifacts, artifacts_status_res) {
+                (Ok(list), _) => Ok(list.clone()),
+                (Err(_), Err(status)) => Err(status),
+                (Err(_), Ok(())) => Err(None),
+            };
+            (flow.ok(), artifacts.ok(), github.ok(), artifacts_for_html)
         });
         cx.spawn(async move |this, cx| {
-            let Ok((flow, artifacts, github)) = read.await else {
+            let Ok((flow, artifacts, github, artifacts_for_html)) = read.await else {
                 return;
             };
             let _ = this.update(cx, |app, cx| {
-                if app.overview_session_data.accept_fetched(
+                let mut changed = app.overview_session_data.accept_fetched(
                     &session_id,
                     request_seq,
                     flow,
                     artifacts,
                     github,
-                ) {
+                );
+                if app.backend.connection_generation() == conn_gen
+                    && app.active_session_id.as_deref() == Some(session_id.as_str())
+                    && app.overview_session_data.session_id.as_deref() == Some(session_id.as_str())
+                    && app.overview_session_data.request_seq == request_seq
+                    && let Some(scope) = conn_scope.as_deref()
+                    && app.backend.draft_connection_scope(conn_gen).as_deref() == Some(scope)
+                {
+                    app.thread_pane.update(cx, |pane, cx| {
+                        pane.apply_session_html_artifacts(
+                            scope,
+                            &session_id,
+                            html_epoch,
+                            request_seq,
+                            artifacts_for_html,
+                        );
+                        cx.notify();
+                    });
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             });

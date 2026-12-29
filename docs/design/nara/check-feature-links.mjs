@@ -985,6 +985,92 @@ try {
         await waitFrames(frame);
         assert.equal(await frame.locator(".replyBody").evaluate(el => el.scrollTop), st0, `web touch long-press ${theme}`);
       }
+      for (const [sA, sB, expTa] of [
+        [[344, 330], [344, 320], 44],
+        [[320, 360], [320, 320], 44],
+        [[320, 360], [320, 300], 64],
+      ]) {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "phone", device: "web", layout: "b", size: "auto", theme }).toString();
+        await index.goto(url.href);
+        await setFrameSize(sA[0], sA[1]);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await waitFrames(frame);
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").last().click();
+        await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
+        await frame.locator(".phonewrite textarea").focus();
+        await waitFrames(frame);
+        await setFrameSize(sB[0], sB[1]);
+        await waitFrames(frame);
+        const lb = await measureBox(frame, "last");
+        const tb = await measureBox(frame, ".replyWrite textarea");
+        assert.equal(lb.vis, 48, `step shrink last ${sA.join("x")}->${sB.join("x")} ${theme} ${lb.vis}/${lb.h}`);
+        assert.equal(tb.vis, expTa, `step shrink ta ${sA.join("x")}->${sB.join("x")} ${theme} ${tb.vis}/${tb.h}`);
+      }
+      for (const [sA, sB] of [[[700, 300], [340, 300]], [[667, 200], [390, 280]], [[700, 300], [580, 300]]]) {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "web", layout: "b", size: "auto", theme }).toString();
+        await index.goto(url.href);
+        await setFrameSize(sA[0], sA[1]);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await waitFrames(frame);
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").first().click();
+        await frame.locator(".replyScroll").evaluate(el => { el.scrollTop = el.scrollHeight; });
+        await waitFrames(frame);
+        const optBefore = await frame.locator("body").evaluate(b => b.ownerDocument.activeElement?.dataset?.opt);
+        await setFrameSize(sB[0], sB[1]);
+        await waitFrames(frame);
+        const got = await frame.locator("body").evaluate(b => ({ opt: b.ownerDocument.activeElement?.dataset?.opt }));
+        const tb = await measureBox(frame, ".replyWrite textarea");
+        assert.equal(got.opt, optBefore, `wheel-bottom cross600 opt ${sA.join("x")}->${sB.join("x")} ${theme}`);
+        assert.ok(tb.vis >= tb.h - 1, `wheel-bottom cross600 ta ${sA.join("x")}->${sB.join("x")} ${theme} ${tb.vis}/${tb.h}`);
+      }
+      {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "web", layout: "b", size: "auto", theme }).toString();
+        await index.goto(url.href);
+        await setFrameSize(700, 300);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await waitFrames(frame);
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").last().click();
+        await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
+        await frame.locator(".compose textarea").focus();
+        await waitFrames(frame);
+        for (const [w, h] of [[580, 300], [340, 300], [280, 280]]) {
+          await setFrameSize(w, h);
+          await waitFrames(frame);
+          const lb = await measureBox(frame, "last");
+          const tb = await measureBox(frame, ".replyWrite textarea");
+          assert.equal(lb.vis, lb.h, `chain shrink ${w}x${h} ${theme} last ${lb.vis}/${lb.h}`);
+          assert.equal(tb.vis, tb.h, `chain shrink ${w}x${h} ${theme} ta ${tb.vis}/${tb.h}`);
+        }
+      }
+      {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "web", layout: "b", size: "auto", theme }).toString();
+        await index.goto(url.href);
+        await setFrameSize(700, 300);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await waitFrames(frame);
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").first().click();
+        await frame.locator(".replyScroll").evaluate(el => { el.scrollTop = 30; });
+        await waitFrames(frame);
+        await setFrameSize(340, 300);
+        await waitFrames(frame);
+        assert.equal(await frame.locator(".replyBody").evaluate(el => el.scrollTop), 30, `manual cross600 st=30 ${theme}`);
+      }
       const url = new URL("Nara-설정-비교.html", catalog);
       url.search = new URLSearchParams({ screen: "answerLong", platform: "mac", layout: "b", size: "344x882", theme }).toString();
       await index.goto(url.href);
@@ -1465,6 +1551,25 @@ try {
           await page.keyboard.press("Escape");
           await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
           assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
+          const chip949 = frame.getByTestId("live-surface-chip");
+          await chip949.click();
+          await frame.locator(".mirPanel").waitFor();
+          await frame.getByTestId("live-surface-more").click();
+          await frame.locator(".mirMenu").waitFor();
+          await trigger.click();
+          await frame.locator(".jumpIndex").waitFor();
+          await page.keyboard.press("Escape");
+          await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
+          assert.ok(await frame.locator(".mirMenu").isVisible(), label);
+          assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
+          await page.keyboard.press("Escape");
+          await frame.locator(".mirMenu").waitFor({ state: "hidden" });
+          assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
+          assert.ok(await frame.getByTestId("live-surface-more").evaluate(el => el.ownerDocument.activeElement === el), label);
+          await page.keyboard.press("Escape");
+          await frame.locator(".mirPanel").waitFor({ state: "hidden" });
+          await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+          assert.ok(await chip949.evaluate(el => el.ownerDocument.activeElement === el), label);
         } else if (target === "action950") {
           actionChecks.action950++;
           const log = frame.locator(".historyLog");
@@ -1620,6 +1725,21 @@ try {
           assert.equal(await frame.getByTestId("routine-mode-select").inputValue(), "daily", label);
           assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "15:30", label);
           assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "정산", label);
+          await frame.getByTestId("routine-say-input").fill("매일 3:30 오후 정산");
+          await frame.getByTestId("routine-say-fill").click();
+          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "15:30", label);
+          assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "정산", label);
+          await frame.getByTestId("routine-say-input").fill("매일 9시 오후반 점검");
+          await frame.getByTestId("routine-say-fill").click();
+          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:00", label);
+          assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "오후반 점검", label);
+          await frame.getByTestId("routine-say-input").fill("매일 오전 9시 오후 회의 준비");
+          await frame.getByTestId("routine-say-fill").click();
+          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:00", label);
+          assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "오후 회의 준비", label);
           await frame.getByTestId("routine-say-input").fill("매일 정오 보고");
           await frame.getByTestId("routine-say-fill").click();
           await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
