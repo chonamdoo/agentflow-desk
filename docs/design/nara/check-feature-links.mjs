@@ -43,7 +43,7 @@ try {
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1678);
+    assert.equal(screens.length, 1708);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -199,7 +199,7 @@ try {
         pending.push({ label, url, platform, target: link.searchParams.get("screen"), theme, steps });
       }
     }
-    const scenes = ["answerOne", "answerMany", "answerWrite", "jump", "reading", "rendered", "packing", "packingError", "packed",
+    const scenes = ["answerOne", "answerMany", "answerWrite", "answerLong", "answerSolo", "answerFold", "answerChoices", "answerDone", "answerClosed", "jump", "reading", "rendered", "packing", "packingError", "packed",
       "schedule", "schedulePaused", "scheduleNew", "scheduleDetail",
       "updateEntry", "updates", "updateTools", "updateApp", "updateUnknown", "updateQuiet", "updateConfirm"];
     const features = [];
@@ -219,7 +219,7 @@ try {
         }
       }
     }
-    assert.equal(features.length, 194);
+    assert.equal(features.length, 254);
     pending.unshift(...features);
     pending.push(...jobs);
     async function verify() {
@@ -261,15 +261,41 @@ try {
               await drop();
               if (!phone) assert.ok(await frame.getByRole("button", { name: "지금 업데이트" }).isDisabled(), label);
             }
+          } else if (target === "answerDone" || target === "answerClosed") {
+            await frame.locator(target === "answerDone" ? ".replySent" : ".replyClosed").waitFor();
+            assert.equal(await frame.locator(".replyDock").count(), 0, label);
+            assert.equal(await frame.getByLabel("메시지", { exact: true }).inputValue(), "검색 결과를 표로 정리해 줘.", label);
+          } else if (target === "answerSolo" || target === "answerChoices") {
+            const card = frame.locator(".replyDock");
+            await card.waitFor();
+            assert.equal(await card.getByRole("button", { name: /이전|다음/ }).count(), 0, label);
+            const send = card.getByRole("button", { name: "보내기" });
+            assert.ok(await send.isDisabled(), label);
+            await card.getByRole("radio").last().click();
+            await send.click();
+            await frame.locator(".replySent").waitFor();
+            assert.equal(await card.count(), 0, label);
           } else if (target.startsWith("answer")) {
             const card = frame.getByRole("region", { name: "질문에 답하기" });
             const action = name => card.getByRole("button", { name, exact: true });
-            const input = card.getByRole("textbox", { name: "직접 입력" });
+            if (target === "answerFold") await action("질문 펼치기").click();
+            const input = card.getByRole("textbox", { name: "기타 답변", exact: true });
             await card.waitFor();
             assert.equal(await frame.getByLabel("메시지", { exact: true }).count(), 0, label);
-            if (target === "answerMany") {
+            assert.equal(await input.getAttribute("placeholder"), "기타 답변", label);
+            assert.equal(await card.getByText("기타 답변", { exact: true }).count(), 0, label);
+            const original = await input.inputValue();
+            if (target === "answerLong") {
+              assert.ok(original.split("\n").length >= 5, label);
+              await input.fill(original + "\n" + "긴답변".repeat(80));
+              assert.ok(await input.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth), label);
+              await input.fill(original);
+              await action("다음").click();
               await action("이전").click();
-            } else if (target === "answerOne") {
+              assert.equal(await input.inputValue(), original, label);
+            } else if (target === "answerMany") {
+              await action("이전").click();
+            } else if (target === "answerOne" || target === "answerFold") {
               assert.equal(await action("이전").count(), 0, label);
               assert.ok(await action("다음").isDisabled(), label);
               await card.getByRole("radio").first().click();
@@ -285,11 +311,13 @@ try {
               await card.getByRole("checkbox").nth(0).click();
               await card.getByRole("checkbox").nth(1).click();
             }
-            await input.fill("검색");
+            assert.equal(await input.inputValue(), "", label);
+            await input.fill("알림 내역");
+            assert.equal(await card.getByText("기타 답변", { exact: true }).count(), 0, label);
             await action("질문 접기").click();
             await press("대화 바로가기");
             await frame.locator(".jumpIndex").getByRole("button", { name: /답변 대기/ }).click();
-            assert.equal(await input.inputValue(), "검색", label);
+            assert.equal(await input.inputValue(), "알림 내역", label);
             assert.equal(await card.getByRole("checkbox", { checked: true }).count(), 2, label);
             await action("다음").click();
             assert.equal(await action("다음").count(), 0, label);
@@ -297,8 +325,8 @@ try {
             await action("보내기").click();
             const sent = frame.locator(".replySent");
             await sent.waitFor();
-            assert.match(await sent.innerText(), /대화, 확인, 검색/);
-            assert.ok((await sent.innerText()).includes(target === "answerWrite" ? "태블릿" : "웹"), label);
+            assert.match(await sent.innerText(), /대화, 확인, 알림 내역/);
+            assert.ok((await sent.innerText()).includes(target === "answerLong" ? original : target === "answerWrite" ? "태블릿" : "웹"), label);
             assert.equal(await sent.count(), 1, label);
             assert.equal(await card.count(), 0, label);
             assert.equal(await frame.getByLabel("메시지", { exact: true }).inputValue(), "검색 결과를 표로 정리해 줘.", label);
