@@ -336,6 +336,17 @@ pub async fn handle(
         ));
     }
     if path == "/auth/ws-ticket" && *method == Method::POST {
+        if matches!(ctx.ingress_mode, IngressMode::EncryptedRemote { .. })
+            || ctx.actor == crate::encrypted_remote_ingress::REMOTE_SCOPE_DESKTOP_ATTACH
+        {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Encrypted remote sessions cannot mint local WebSocket tickets.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         if ctx.attach_session.is_some() || ctx.actor.starts_with("ssh_attach:") {
             return Some(json_error_opts(
                 StatusCode::FORBIDDEN,

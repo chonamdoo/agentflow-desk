@@ -3561,7 +3561,11 @@ async fn run_lifecycle_call(
     let args = OwnedDispatchArgs {
         parts: call.parts,
         body_bytes,
-        peer_ip: call.peer_ip,
+        peer_ip: if matches!(call.ingress_mode, IngressMode::EncryptedRemote { .. }) {
+            None
+        } else {
+            Some(call.peer_ip)
+        },
         decoded_path: call.decoded_path,
         set_cookie: call.set_cookie,
         strip_query_token: call.strip_query_token,
@@ -4054,7 +4058,6 @@ pub async fn dispatch_encrypted_remote_http_request(
         ));
     }
 
-    let peer_ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
     let ingress_mode = IngressMode::EncryptedRemote { session };
     let encrypted_remote_check =
         |session: &crate::encrypted_remote_ingress::VerifiedRemoteSession,
@@ -4072,7 +4075,7 @@ pub async fn dispatch_encrypted_remote_http_request(
     };
     let auth_parts = match authorize_request_with_verifiers_and_mode(
         &parts,
-        peer_ip,
+        None,
         &state.auth,
         state.upstream.is_some(),
         verifiers,
@@ -4154,7 +4157,7 @@ pub async fn dispatch_encrypted_remote_http_request(
     let args = OwnedDispatchArgs {
         parts,
         body_bytes: body,
-        peer_ip,
+        peer_ip: None,
         decoded_path: auth_parts.decoded_path,
         set_cookie: auth_parts.set_cookie,
         strip_query_token: auth_parts.strip_query_token,
@@ -4171,6 +4174,245 @@ pub async fn dispatch_encrypted_remote_http_request(
     };
 
     dispatch_and_apply_lifecycle(args, &state).await
+}
+
+pub struct EncryptedRemoteWsSession {
+    stream_id: u32,
+    path: String,
+    from_seq: Option<u64>,
+    subscription: crate::auth::SessionSubscription,
+    ws: tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl EncryptedRemoteWsSession {
+    pub const fn stream_id(&self) -> u32 {
+        self.stream_id
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub const fn from_seq(&self) -> Option<u64> {
+        self.from_seq
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.subscription.is_active()
+    }
+
+    pub async fn wait_cancelled(&mut self) {
+        if self.subscription.is_active() {
+            let _ = self.subscription.wait_revoked().await;
+        }
+    }
+
+    pub async fn send_text(
+        &mut self,
+        text: impl Into<String>,
+    ) -> Result<(), crate::encrypted_remote_ingress::RemoteIngressError> {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        if !self.subscription.is_active() {
+            return Err(crate::encrypted_remote_ingress::RemoteIngressError::SessionClosed);
+        }
+        self.ws
+            .send(Message::Text(text.into().into()))
+            .await
+            .map_err(|_| crate::encrypted_remote_ingress::RemoteIngressError::SessionClosed)
+    }
+
+    pub async fn recv_text(&mut self) -> Option<String> {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let sub = &mut self.subscription;
+        let ws = &mut self.ws;
+        loop {
+            let cancelled = async {
+                if sub.is_active() {
+                    let _ = sub.wait_revoked().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = cancelled => return None,
+                incoming = ws.next() => match incoming {
+                    Some(Ok(Message::Text(text))) => return Some(text.to_string()),
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+                    _ => continue,
+                },
+            }
+        }
+    }
+
+    pub async fn close(mut self) {
+        let _ = self.ws.close(None).await;
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for EncryptedRemoteWsSession {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+pub async fn dispatch_encrypted_remote_ws_open(
+    state: Arc<ServerState>,
+    session: crate::encrypted_remote_ingress::VerifiedRemoteSession,
+    frame: crate::encrypted_remote_ingress::ValidatedTunnelFrame,
+) -> Result<EncryptedRemoteWsSession, crate::encrypted_remote_ingress::RemoteIngressError> {
+    use crate::encrypted_remote_ingress::{
+        ChannelKind, RemoteIngressError, ValidatedTunnelFrame, check_host_mode_for_tunnel_session,
+        check_remote_route_policy, enforce_project_scope, reject_forbidden_remote_headers,
+    };
+    use futures_util::StreamExt;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
+
+    let ValidatedTunnelFrame::WsOpen {
+        stream_id,
+        path,
+        query,
+        sanitized_headers,
+        from_seq,
+    } = frame
+    else {
+        return Err(RemoteIngressError::InvalidFrame(
+            "expected_ws_open".to_owned(),
+        ));
+    };
+
+    check_host_mode_for_tunnel_session(state.host_state.current_mode())?;
+    reject_forbidden_remote_headers(&sanitized_headers)?;
+    let normalized_path = path.trim_end_matches('/');
+    let normalized_path = if normalized_path.is_empty() {
+        "/"
+    } else {
+        normalized_path
+    };
+    check_remote_route_policy(&Method::GET, normalized_path, session.permission_scope())?;
+    enforce_project_scope(&session, normalized_path, query.as_deref())?;
+    if normalized_path != "/ws" {
+        return Err(RemoteIngressError::ForbiddenRoute(
+            "ws_path_not_supported_over_tunnel",
+        ));
+    }
+
+    let now_ms = current_unix_ms();
+    let subscription = {
+        let mut hub = state
+            .encrypted_remote_hub
+            .lock()
+            .map_err(|_| RemoteIngressError::SessionClosed)?;
+        if !hub.is_enabled() {
+            return Err(RemoteIngressError::Disabled);
+        }
+        hub.verify_session_trust(&session, now_ms)?;
+        hub.check_write_generation(&session)?;
+        hub.register_session_subscription(
+            &session,
+            ChannelKind::WebSocket,
+            format!("ws-{}-{stream_id}", session.connection_id()),
+            now_ms,
+        )?
+    };
+    if !subscription.is_active() {
+        return Err(RemoteIngressError::SessionClosed);
+    }
+
+    let Some(db) = state.db.as_ref().map(Arc::clone) else {
+        return Err(RemoteIngressError::Disabled);
+    };
+    if capability::gate(
+        &Method::GET,
+        normalized_path,
+        &capability_probe(&state),
+        None,
+        false,
+    )
+    .is_some()
+    {
+        return Err(RemoteIngressError::ForbiddenRoute("capability_unavailable"));
+    }
+
+    let project_scope = session.recall_project_scope();
+    let mobile_readonly = session.role() == af_protocol::RemoteRole::MobileReadonly;
+    let viewer = crate::mobile_project_scope::WsEventViewer {
+        owner: false,
+        mobile_readonly,
+    };
+    let realtime = Arc::clone(&state.batch4_state);
+    let data_dir = state.data_dir.clone();
+    let server_version = state.config.version.clone();
+    let initial_from_seq = from_seq.map(|seq| i64::try_from(seq).unwrap_or(i64::MAX));
+    let mut task_sub = subscription.clone();
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let client_ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+    let task = tokio::spawn(async move {
+        let mut server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let revoked = {
+            let serve = crate::routes_batch4::ws_hub::serve_main_ws_io(
+                &mut server_ws,
+                db,
+                realtime,
+                server_version,
+                crate::routes_batch4::ws_hub::SocketContext {
+                    data_dir,
+                    personal: None,
+                    subagent_control: None,
+                    project_scope,
+                    viewer,
+                },
+                initial_from_seq,
+            );
+            let cancelled = async {
+                if task_sub.is_active() {
+                    let _ = task_sub.wait_revoked().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = cancelled => true,
+                () = serve => false,
+            }
+        };
+        if revoked {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                let _ = server_ws
+                    .close(Some(CloseFrame {
+                        code: CloseCode::Library(4001),
+                        reason: "session_revoked".into(),
+                    }))
+                    .await;
+                while let Some(Ok(msg)) = server_ws.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+    });
+
+    Ok(EncryptedRemoteWsSession {
+        stream_id,
+        path: normalized_path.to_owned(),
+        from_seq,
+        subscription,
+        ws: client_ws,
+        task: Some(task),
+    })
 }
 
 async fn handle_http_request(
@@ -4357,7 +4599,11 @@ async fn handle_http_request(
     }
     let auth_parts = match authorize_request_with_verifiers_and_mode(
         &parts,
-        peer_ip,
+        if matches!(ingress_mode, IngressMode::EncryptedRemote { .. }) {
+            None
+        } else {
+            Some(peer_ip)
+        },
         &state.auth,
         state.upstream.is_some(),
         verifiers,
@@ -5028,7 +5274,11 @@ async fn handle_http_request(
     let args = OwnedDispatchArgs {
         parts,
         body_bytes,
-        peer_ip,
+        peer_ip: if matches!(ingress_mode, IngressMode::EncryptedRemote { .. }) {
+            None
+        } else {
+            Some(peer_ip)
+        },
         decoded_path: auth_parts.decoded_path,
         set_cookie: auth_parts.set_cookie,
         strip_query_token: auth_parts.strip_query_token,
@@ -5050,7 +5300,7 @@ async fn handle_http_request(
 struct OwnedDispatchArgs {
     parts: http::request::Parts,
     body_bytes: Bytes,
-    peer_ip: IpAddr,
+    peer_ip: Option<IpAddr>,
     decoded_path: String,
     set_cookie: Option<String>,
     strip_query_token: bool,
@@ -5753,7 +6003,7 @@ async fn dispatch_in_request_scope(
             attach_session: attach_session.as_ref(),
             actor: &actor,
             origin: origin_header,
-            peer_ip: Some(peer_ip),
+            peer_ip,
             bearer_token,
             tailscale_ingress_host,
             tailscale_authenticated,
@@ -5870,6 +6120,13 @@ async fn dispatch_in_request_scope(
     {
         return Ok(finalize_local_response(
             attach_cookie(resp, set_cookie),
+            parts.method == Method::HEAD,
+        ));
+    }
+
+    if matches!(ingress_mode, IngressMode::EncryptedRemote { .. }) {
+        return Ok(finalize_local_response(
+            not_found_response(csp_host_ref, skip_csp),
             parts.method == Method::HEAD,
         ));
     }
@@ -6557,6 +6814,367 @@ mod tests {
             ENCRYPTED_REMOTE_SESSION_CLOSED_CODE
         );
 
+        server.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn dispatch_encrypted_remote_ws_ticket_blocked_at_allowlist_and_batch2_handler() {
+        use crate::encrypted_remote_ingress::{
+            ENCRYPTED_REMOTE_FORBIDDEN_ROUTE_CODE, REMOTE_SCOPE_DESKTOP_ATTACH,
+            handshake_hub_and_session_for_test,
+        };
+        use http_body_util::BodyExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "af-desk-encrypted-wsticket-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = root.join("data");
+        let lock_home = root.join("lock");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&lock_home).expect("mkdir lock");
+        let cfg = Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            attach_port: None,
+            token: "wsticket-test-token-0123456789abcdef".to_string(),
+            version: "0.0.0-test".to_string(),
+            instance_id: "wsticket-test".to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            resume_cmd: None,
+            lock_home,
+            data_dir: Some(data_dir.clone()),
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+            web_dir: None,
+            host_mode: HostMode::Normal,
+            headless_host: false,
+            enable_ssh_attach: false,
+        };
+        let server = spawn_server(cfg, None).await.expect("spawn server");
+        let state = server.state();
+        let (hub, _handle, session) = handshake_hub_and_session_for_test(
+            REMOTE_SCOPE_DESKTOP_ATTACH,
+            vec!["proj-a".to_owned()],
+            current_unix_ms(),
+        );
+        *state.encrypted_remote_hub.lock().unwrap() = hub;
+
+        let resp = dispatch_encrypted_remote_http_request(
+            Arc::clone(&state),
+            session.clone(),
+            Method::POST,
+            "/api/auth/ws-ticket".parse().unwrap(),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"]["code"], ENCRYPTED_REMOTE_FORBIDDEN_ROUTE_CODE);
+
+        let ingress_mode = IngressMode::EncryptedRemote { session };
+        let db = state.db.as_ref().unwrap();
+        let b2_ctx = Batch2Context {
+            db,
+            state: &state.batch2_state,
+            server_state: Some(Arc::clone(&state)),
+            tailscale_serve: Some(&state.tailscale_serve),
+            ssh_attach: Some(&state.ssh_attach),
+            ingress_mode: &ingress_mode,
+            attach_session: None,
+            actor: REMOTE_SCOPE_DESKTOP_ATTACH,
+            origin: None,
+            peer_ip: None,
+            bearer_token: None,
+            tailscale_ingress_host: None,
+            tailscale_authenticated: false,
+            data_dir: &data_dir,
+            host_state: &state.host_state,
+            model_discovery: Some(&state.model_discovery),
+            install_token: &state.auth.token,
+            version: &state.config.version,
+            port: state.auth.port,
+            csp_host: None,
+            skip_csp: false,
+            raw_query: None,
+            content_type: None,
+            body: b"",
+        };
+        let handler_resp = try_handle_batch2(&Method::POST, "/api/auth/ws-ticket", &b2_ctx)
+            .await
+            .expect("batch2 handles /api/auth/ws-ticket");
+        assert_eq!(handler_resp.status(), StatusCode::FORBIDDEN);
+        let handler_json: serde_json::Value =
+            serde_json::from_slice(&handler_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(handler_json["error"]["code"], "forbidden");
+
+        server.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn dispatch_encrypted_remote_blocks_legacy_upstream_fallback() {
+        use crate::encrypted_remote_ingress::{
+            REMOTE_SCOPE_MOBILE_STANDARD, handshake_hub_and_session_for_test,
+        };
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "af-desk-encrypted-noproxy-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = root.join("data");
+        let lock_home = root.join("lock");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&lock_home).expect("mkdir lock");
+        let cfg = Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            attach_port: None,
+            token: "noproxy-test-token-0123456789abcdef".to_string(),
+            version: "0.0.0-test".to_string(),
+            instance_id: "noproxy-test".to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: Some(format!("http://{upstream_addr}")),
+            shadow_log: None,
+            resume_cmd: None,
+            lock_home,
+            data_dir: Some(data_dir),
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+            web_dir: None,
+            host_mode: HostMode::Normal,
+            headless_host: false,
+            enable_ssh_attach: false,
+        };
+        let server = spawn_server(cfg, None).await.expect("spawn server");
+        let state = server.state();
+        let (hub, _handle, session) = handshake_hub_and_session_for_test(
+            REMOTE_SCOPE_MOBILE_STANDARD,
+            vec!["proj-a".to_owned()],
+            current_unix_ms(),
+        );
+        *state.encrypted_remote_hub.lock().unwrap() = hub;
+
+        let resp = dispatch_encrypted_remote_http_request(
+            Arc::clone(&state),
+            session,
+            Method::GET,
+            "/api/ag-ui/bots/bot-1/stream".parse().unwrap(),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        upstream_task.abort();
+        server.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn dispatch_encrypted_remote_ws_open_bridges_events_and_cancels_on_cutover_and_revocation()
+     {
+        use crate::encrypted_remote_ingress::{
+            EncryptedRemoteTestPeer, REMOTE_SCOPE_MOBILE_STANDARD, RemoteIngressError,
+            TunnelWsOpen, ValidatedTunnelFrame,
+        };
+        use af_protocol::{RemoteFrameKind, RemoteInnerFrame};
+
+        let now_ms = current_unix_ms();
+        let (peer, mut hub) = EncryptedRemoteTestPeer::new(
+            "host-ws-test",
+            "dev-ws",
+            REMOTE_SCOPE_MOBILE_STANDARD,
+            vec!["proj-a".to_owned()],
+            now_ms,
+        );
+        let (_h1, gen1) = peer.connect_encrypted(&mut hub, "conn-ws-1", 1, 0x81, now_ms);
+        let ws_open_json = serde_json::to_vec(&TunnelWsOpen {
+            target: "/ws?fromSeq=0".to_owned(),
+            headers: vec![],
+            from_seq: Some(0),
+        })
+        .unwrap();
+        let ws_frame1 =
+            RemoteInnerFrame::new(RemoteFrameKind::WsOpen, 0, 10, 1, ws_open_json.clone()).unwrap();
+        let validated1 = hub
+            .parse_and_validate_inner_frame(&gen1, HostMode::Normal, &ws_frame1, now_ms)
+            .unwrap();
+
+        let root =
+            std::env::temp_dir().join(format!("af-desk-encrypted-wsopen-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let lock_home = root.join("lock");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&lock_home).expect("mkdir lock");
+        let cfg = Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            attach_port: None,
+            token: "wsopen-test-token-0123456789abcdef".to_string(),
+            version: "0.0.0-test".to_string(),
+            instance_id: "wsopen-test".to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            resume_cmd: None,
+            lock_home,
+            data_dir: Some(data_dir),
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+            web_dir: None,
+            host_mode: HostMode::Normal,
+            headless_host: false,
+            enable_ssh_attach: false,
+        };
+        let server = spawn_server(cfg, None).await.expect("spawn server");
+        let state = server.state();
+        *state.encrypted_remote_hub.lock().unwrap() = hub;
+
+        let mut ws1 =
+            dispatch_encrypted_remote_ws_open(Arc::clone(&state), gen1.clone(), validated1)
+                .await
+                .expect("ws open succeeds without Connection: Upgrade");
+        assert!(ws1.is_active());
+        assert_eq!(ws1.path(), "/ws");
+        assert_eq!(ws1.stream_id(), 10);
+        assert_eq!(ws1.from_seq(), Some(0));
+
+        let hello_raw = tokio::time::timeout(std::time::Duration::from_secs(2), ws1.recv_text())
+            .await
+            .expect("hello timeout")
+            .expect("hello frame");
+        let hello: serde_json::Value = serde_json::from_str(&hello_raw).unwrap();
+        assert_eq!(hello["type"], "hello");
+
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        let bad_hdr_err = match dispatch_encrypted_remote_ws_open(
+            Arc::clone(&state),
+            gen1.clone(),
+            ValidatedTunnelFrame::WsOpen {
+                stream_id: 11,
+                path: "/ws".to_owned(),
+                query: None,
+                sanitized_headers: bad_headers,
+                from_seq: None,
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("Connection header must be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            bad_hdr_err,
+            RemoteIngressError::ForbiddenHeader("connection")
+        ));
+
+        let live_err = match dispatch_encrypted_remote_ws_open(
+            Arc::clone(&state),
+            gen1.clone(),
+            ValidatedTunnelFrame::WsOpen {
+                stream_id: 12,
+                path: "/ws/live-surface".to_owned(),
+                query: None,
+                sanitized_headers: HeaderMap::new(),
+                from_seq: None,
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("/ws/live-surface must be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(live_err, RemoteIngressError::ForbiddenRoute(_)));
+
+        let (_h2, gen2) = {
+            let mut hub = state.encrypted_remote_hub.lock().unwrap();
+            peer.connect_encrypted(&mut hub, "conn-ws-2", 2, 0x82, now_ms)
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), ws1.wait_cancelled())
+            .await
+            .expect("cutover must cancel previous generation ws");
+        assert!(!ws1.is_active());
+        assert!(ws1.send_text(r#"{"type":"ping"}"#).await.is_err());
+
+        let stale_err = match dispatch_encrypted_remote_ws_open(
+            Arc::clone(&state),
+            gen1,
+            ValidatedTunnelFrame::WsOpen {
+                stream_id: 13,
+                path: "/ws".to_owned(),
+                query: None,
+                sanitized_headers: HeaderMap::new(),
+                from_seq: None,
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("stale generation must be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            stale_err,
+            RemoteIngressError::StaleConnectionGeneration { .. }
+        ));
+
+        let ws_frame2 =
+            RemoteInnerFrame::new(RemoteFrameKind::WsOpen, 0, 20, 1, ws_open_json).unwrap();
+        let validated2 = {
+            let mut hub = state.encrypted_remote_hub.lock().unwrap();
+            hub.parse_and_validate_inner_frame(&gen2, HostMode::Normal, &ws_frame2, now_ms)
+                .unwrap()
+        };
+        let mut ws2 = dispatch_encrypted_remote_ws_open(Arc::clone(&state), gen2, validated2)
+            .await
+            .expect("gen2 ws open succeeds");
+        let hello2_raw = tokio::time::timeout(std::time::Duration::from_secs(2), ws2.recv_text())
+            .await
+            .expect("hello2 timeout")
+            .expect("hello2 frame");
+        let hello2: serde_json::Value = serde_json::from_str(&hello2_raw).unwrap();
+        assert_eq!(hello2["type"], "hello");
+
+        state
+            .encrypted_remote_hub
+            .lock()
+            .unwrap()
+            .revoke_device("dev-ws", current_unix_ms())
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), ws2.wait_cancelled())
+            .await
+            .expect("revocation must cancel ws2");
+        assert!(!ws2.is_active());
+
+        ws1.close().await;
+        ws2.close().await;
         server.shutdown().await;
         let _ = fs::remove_dir_all(&root);
     }

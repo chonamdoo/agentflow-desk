@@ -342,7 +342,8 @@ impl RemoteIngressError {
             Self::HostQuarantined | Self::HostAdopting => RemoteErrorCode::HostQuarantined,
             Self::HostBootHold => RemoteErrorCode::HostBootHold,
             Self::StaleConnectionGeneration { .. } => RemoteErrorCode::StaleGeneration,
-            Self::DeviceRevoked | Self::SessionClosed => RemoteErrorCode::DeviceRevoked,
+            Self::DeviceRevoked => RemoteErrorCode::DeviceRevoked,
+            Self::SessionClosed => RemoteErrorCode::SessionClosed,
             Self::DeviceNotFound => RemoteErrorCode::AuthFailed,
             Self::HandshakeFailed(_) => RemoteErrorCode::HandshakeFailed,
             Self::InvalidCursor(_) | Self::UnsupportedFrameKind(_) | Self::InvalidFrame(_) => {
@@ -795,7 +796,7 @@ fn is_standard_remote_route(method: &Method, parts: &[&str], is_read: bool) -> b
         | ["", "api", "bots", id, "computer", "stream"] => is_read && is_safe_single_segment(id),
         ["", "api", "settings"] => is_read || matches!(*method, Method::PATCH | Method::PUT),
         ["", "api", "policy", "evaluate"]
-        | ["", "api", "auth", "ws-ticket" | "sign-out"]
+        | ["", "api", "auth", "sign-out"]
         | ["", "api", "auth", "pair", "exchange"] => *method == Method::POST,
         ["", "api", "mobile", "devices", "current"] => is_read || *method == Method::DELETE,
         ["", "api", "mobile", "push-token"] => matches!(*method, Method::POST | Method::DELETE),
@@ -1366,7 +1367,7 @@ impl RemoteChannelHandle {
     pub fn is_closed(&self) -> bool {
         self.transport
             .lock()
-            .map(|guard| guard.is_none())
+            .map(|guard| guard.as_ref().is_none_or(SecureTransport::is_closed))
             .unwrap_or(true)
     }
 
@@ -1631,6 +1632,51 @@ impl EncryptedRemoteSessionHub {
             host_key_epoch: self.config.host_key_epoch,
             connection_id,
         })
+    }
+
+    pub fn finish_encrypted_auth_frame(
+        &mut self,
+        host_mode: HostMode,
+        mut pending: PendingRemoteHandshake,
+        encrypted_frame: &[u8],
+        challenge: &[u8; REMOTE_CHALLENGE_LEN],
+        now_ms: u64,
+    ) -> Result<
+        (
+            RemoteChannelHandle,
+            VerifiedRemoteSession,
+            ChannelCancellation,
+        ),
+        RemoteIngressError,
+    > {
+        if !self.config.enabled {
+            return Err(RemoteIngressError::Disabled);
+        }
+        check_host_mode_for_relay_registration(host_mode)?;
+        if self.active_session_count() >= self.config.max_active_connections {
+            return Err(RemoteIngressError::ConnectionLimitReached);
+        }
+        if self.sessions.contains_key(&pending.connection_id) {
+            return Err(RemoteIngressError::InvalidFrame(
+                "duplicate_connection_id".to_owned(),
+            ));
+        }
+        let frame = pending
+            .transport
+            .decrypt_control_frame(encrypted_frame)
+            .map_err(RemoteIngressError::from)?;
+        if frame.header.kind != RemoteFrameKind::Auth {
+            pending.transport.close();
+            return Err(RemoteIngressError::HandshakeFailed(
+                "expected_auth_frame".to_owned(),
+            ));
+        }
+        let auth_payload =
+            RemoteAuthPayload::decode_and_validate(&frame.payload).map_err(|err| {
+                pending.transport.close();
+                RemoteIngressError::InvalidFrame(err.to_string())
+            })?;
+        self.finish_auth_handshake(host_mode, pending, &auth_payload, challenge, now_ms)
     }
 
     pub fn finish_auth_handshake(
@@ -2487,6 +2533,147 @@ impl EncryptedRemoteSessionHub {
 }
 
 #[cfg(feature = "test-support")]
+pub struct EncryptedRemoteTestPeer {
+    host_id: String,
+    device_id: String,
+    host_noise: NoiseStaticKeypair,
+    host_identity: af_remote_secure::IdentityKeypair,
+    device_noise: NoiseStaticKeypair,
+    device_identity: af_remote_secure::IdentityKeypair,
+}
+
+#[cfg(feature = "test-support")]
+impl EncryptedRemoteTestPeer {
+    pub fn new(
+        host_id: impl Into<String>,
+        device_id: impl Into<String>,
+        scope: &str,
+        allowed_project_ids: Vec<String>,
+        now_ms: u64,
+    ) -> (Self, EncryptedRemoteSessionHub) {
+        use af_protocol::{ApprovedDeviceRecord, KeyProtectionLevel, RedactedArray};
+        use af_remote_secure::IdentityKeypair;
+
+        let host_id = host_id.into();
+        let device_id = device_id.into();
+        let host_noise = NoiseStaticKeypair::generate().unwrap();
+        let host_identity = IdentityKeypair::generate().unwrap();
+        let device_noise = NoiseStaticKeypair::generate().unwrap();
+        let device_identity = IdentityKeypair::generate().unwrap();
+        let registry = DeviceApprovalRegistry::new(host_id.clone(), 1).unwrap();
+        let ticket_key = ResumptionTicketKey::generate().unwrap();
+        let issuer = ResumptionTicketIssuer::new(
+            host_id.clone(),
+            ticket_key,
+            af_protocol::REMOTE_RESUMPTION_TICKET_TTL_SECS,
+        )
+        .unwrap();
+        let mut hub = EncryptedRemoteSessionHub::new(
+            EncryptedRemoteConfig::opt_in_enabled(host_id.clone(), 1),
+            registry,
+            issuer,
+        );
+        hub.seed_approved_device(ApprovedDeviceRecord {
+            device_id: device_id.clone(),
+            device_key_epoch: 1,
+            device_identity_pubkey: RedactedArray(*device_identity.public_key().as_bytes()),
+            device_noise_pubkey: RedactedArray(*device_noise.public_key()),
+            key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+            permission_scope: scope.to_owned(),
+            can_approve_enrollments: false,
+            allowed_project_ids,
+            approved_by: "qr:test".to_owned(),
+            approved_at_ms: now_ms.saturating_sub(1_000),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        })
+        .unwrap();
+        (
+            Self {
+                host_id,
+                device_id,
+                host_noise,
+                host_identity,
+                device_noise,
+                device_identity,
+            },
+            hub,
+        )
+    }
+
+    pub fn connect_encrypted(
+        &self,
+        hub: &mut EncryptedRemoteSessionHub,
+        connection_id: &str,
+        generation: u64,
+        session_id_byte: u8,
+        now_ms: u64,
+    ) -> (RemoteChannelHandle, VerifiedRemoteSession) {
+        use af_protocol::{REMOTE_PROTOCOL_VERSION, RedactedArray, RedactedBytes};
+        use af_remote_secure::{HostPin, NoiseInitiator, auth_signing_transcript};
+
+        let pin = HostPin::new(
+            self.host_id.clone(),
+            1,
+            self.host_identity.public_key(),
+            *self.host_noise.public_key(),
+        )
+        .unwrap();
+        let mut initiator = NoiseInitiator::new(&self.device_noise, pin).unwrap();
+        let msg1 = initiator.write_msg1().unwrap();
+        let session_id = [session_id_byte; REMOTE_SESSION_ID_LEN];
+        let pending = hub
+            .begin_handshake(
+                HostMode::Normal,
+                &self.host_noise,
+                &msg1,
+                session_id,
+                connection_id.to_owned(),
+                now_ms / 1_000,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+        let (mut client_unauth, hash) = initiator
+            .read_msg2(
+                &pending.msg2,
+                session_id,
+                1,
+                now_ms / 1_000,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+        let challenge = [0x55u8; REMOTE_CHALLENGE_LEN];
+        let mut auth_payload = RemoteAuthPayload {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: self.host_id.clone(),
+            host_key_epoch: 1,
+            device_id: self.device_id.clone(),
+            device_key_epoch: 1,
+            noise_handshake_hash: RedactedArray(hash),
+            connection_id: connection_id.to_owned(),
+            session_generation: generation,
+            challenge: RedactedArray(challenge),
+            expires_at_ms: now_ms + 30_000,
+            signature: RedactedBytes(Vec::new()),
+        };
+        let transcript = auth_signing_transcript(&auth_payload).unwrap();
+        auth_payload.signature =
+            RedactedBytes(self.device_identity.sign(&transcript).unwrap().to_vec());
+        let ct = client_unauth
+            .encrypt_control_frame(
+                RemoteFrameKind::Auth,
+                &auth_payload.encode().unwrap(),
+                now_ms / 1_000,
+            )
+            .unwrap();
+        let (handle, session, _cancel) = hub
+            .finish_encrypted_auth_frame(HostMode::Normal, pending, &ct, &challenge, now_ms)
+            .unwrap();
+        (handle, session)
+    }
+}
+
+#[cfg(feature = "test-support")]
 pub fn handshake_hub_and_session_for_test(
     scope: &str,
     allowed_project_ids: Vec<String>,
@@ -2608,7 +2795,6 @@ mod tests {
         resume_signing_transcript,
     };
     use http::Request;
-    use std::net::{IpAddr, Ipv4Addr};
 
     struct TestFixture {
         host_noise: NoiseStaticKeypair,
@@ -3060,7 +3246,6 @@ mod tests {
         assert!(!session.allows_project("proj-b"));
 
         let auth_cfg = AuthConfig::new("real-install-token".to_owned(), 4317, &[]);
-        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let mode = IngressMode::EncryptedRemote {
             session: session.clone(),
         };
@@ -3080,7 +3265,7 @@ mod tests {
         };
         match authorize_request_with_verifiers_and_mode(
             &ok_parts,
-            loopback,
+            None,
             &auth_cfg,
             false,
             AuthVerifiers::default(),
@@ -3092,7 +3277,7 @@ mod tests {
             _ => panic!("expected fail-closed without live hub verifier"),
         }
         match authorize_request_with_verifiers_and_mode(
-            &ok_parts, loopback, &auth_cfg, false, verifiers, &mode,
+            &ok_parts, None, &auth_cfg, false, verifiers, &mode,
         ) {
             AuthDecision::Allow {
                 set_cookie,
@@ -3115,7 +3300,7 @@ mod tests {
         let (denied_parts, _) = denied_proj.into_parts();
         match authorize_request_with_verifiers_and_mode(
             &denied_parts,
-            loopback,
+            None,
             &auth_cfg,
             false,
             verifiers,
@@ -3133,7 +3318,7 @@ mod tests {
         let (mixed_parts, _) = mixed_query.into_parts();
         match authorize_request_with_verifiers_and_mode(
             &mixed_parts,
-            loopback,
+            None,
             &auth_cfg,
             false,
             verifiers,
@@ -3152,7 +3337,7 @@ mod tests {
         let (auth_hdr_parts, _) = auth_hdr_req.into_parts();
         match authorize_request_with_verifiers_and_mode(
             &auth_hdr_parts,
-            loopback,
+            None,
             &auth_cfg,
             false,
             verifiers,
@@ -3405,7 +3590,6 @@ mod tests {
             .connect(HostMode::Normal, "conn-live-1", 1, 21, 1_000)
             .unwrap();
         let auth_cfg = AuthConfig::new("real-install-token".to_owned(), 4317, &[]);
-        let non_loopback = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
         let req = Request::builder()
             .method("GET")
             .uri("/api/projects/proj-a/sessions")
@@ -3422,7 +3606,7 @@ mod tests {
         assert!(matches!(
             authorize_request_with_verifiers_and_mode(
                 &parts,
-                non_loopback,
+                None,
                 &auth_cfg,
                 false,
                 AuthVerifiers {
@@ -3439,7 +3623,7 @@ mod tests {
         let tampered_mode = IngressMode::EncryptedRemote { session: tampered };
         match authorize_request_with_verifiers_and_mode(
             &parts,
-            non_loopback,
+            None,
             &auth_cfg,
             false,
             AuthVerifiers {
@@ -3457,7 +3641,7 @@ mod tests {
         };
         match authorize_request_with_verifiers_and_mode(
             &parts,
-            non_loopback,
+            None,
             &auth_cfg,
             false,
             AuthVerifiers {
@@ -3479,7 +3663,7 @@ mod tests {
         };
         match authorize_request_with_verifiers_and_mode(
             &parts,
-            non_loopback,
+            None,
             &auth_cfg,
             false,
             AuthVerifiers {
@@ -3501,7 +3685,7 @@ mod tests {
         };
         match authorize_request_with_verifiers_and_mode(
             &parts,
-            non_loopback,
+            None,
             &auth_cfg,
             false,
             AuthVerifiers {
@@ -4267,5 +4451,199 @@ mod tests {
             }
             other => panic!("expected SseOpen, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn ws_ticket_route_is_denied_for_all_encrypted_remote_scopes() {
+        for scope in [
+            REMOTE_SCOPE_DESKTOP_ATTACH,
+            REMOTE_SCOPE_MOBILE_STANDARD,
+            REMOTE_SCOPE_MOBILE_READONLY,
+            REMOTE_SCOPE_QA_NODE,
+            REMOTE_SCOPE_WORKER_BUILD,
+        ] {
+            let err =
+                check_remote_route_policy(&Method::POST, "/api/auth/ws-ticket", scope).unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::FORBIDDEN);
+            assert_eq!(err.error_code(), ENCRYPTED_REMOTE_FORBIDDEN_ROUTE_CODE);
+        }
+    }
+
+    #[test]
+    fn session_closed_maps_to_non_revoked_remote_error_code() {
+        assert_eq!(
+            RemoteIngressError::SessionClosed.remote_error_code(),
+            RemoteErrorCode::SessionClosed
+        );
+        assert_ne!(
+            RemoteIngressError::SessionClosed.remote_error_code(),
+            RemoteErrorCode::DeviceRevoked
+        );
+        assert_eq!(
+            RemoteIngressError::DeviceRevoked.remote_error_code(),
+            RemoteErrorCode::DeviceRevoked
+        );
+    }
+
+    #[test]
+    fn remote_channel_handle_is_closed_tracks_inner_transport_error_and_fails_trust() {
+        let mut fx = TestFixture::new(true, REMOTE_SCOPE_MOBILE_STANDARD, vec!["proj-a"], 1_000);
+        let (_client, server_handle, session, _cancel) = fx
+            .connect_with_transports(HostMode::Normal, "conn-inner-close", 1, 51, 1_000)
+            .unwrap();
+        assert!(!server_handle.is_closed());
+        assert!(fx.hub.verify_session_trust(&session, 1_000).is_ok());
+
+        let err = server_handle.decrypt_frame(b"corrupt").unwrap_err();
+        assert!(matches!(err, RemoteIngressError::HandshakeFailed(_)));
+        assert!(server_handle.is_closed());
+        assert_eq!(
+            fx.hub.verify_session_trust(&session, 1_000).unwrap_err(),
+            RemoteIngressError::SessionClosed
+        );
+    }
+
+    #[test]
+    fn finish_encrypted_auth_frame_decrypts_verifies_and_rejects_bad_frames() {
+        let mut fx = TestFixture::new(true, REMOTE_SCOPE_DESKTOP_ATTACH, vec!["proj-a"], 1_000);
+        let now_ms = 1_000u64;
+        let challenge = [0x77u8; REMOTE_CHALLENGE_LEN];
+
+        let mut bad_init = NoiseInitiator::new(&fx.device_noise, fx.host_pin()).unwrap();
+        let bad_msg1 = bad_init.write_msg1().unwrap();
+        let bad_sid = [0x61u8; REMOTE_SESSION_ID_LEN];
+        let bad_pending = fx
+            .hub
+            .begin_handshake(
+                HostMode::Normal,
+                &fx.host_noise,
+                &bad_msg1,
+                bad_sid,
+                "conn-enc-bad-kind".to_owned(),
+                now_ms / 1_000,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+        let (mut bad_client, _bad_hash) = bad_init
+            .read_msg2(
+                &bad_pending.msg2,
+                bad_sid,
+                1,
+                now_ms / 1_000,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+        let wrong_kind_frame = bad_client
+            .encrypt_control_frame(RemoteFrameKind::Resume, b"{}", now_ms / 1_000)
+            .unwrap();
+        let wrong_err = match fx.hub.finish_encrypted_auth_frame(
+            HostMode::Normal,
+            bad_pending,
+            &wrong_kind_frame,
+            &challenge,
+            now_ms,
+        ) {
+            Ok(_) => panic!("expected wrong frame kind to fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(wrong_err, RemoteIngressError::HandshakeFailed(_)));
+
+        let mut init = NoiseInitiator::new(&fx.device_noise, fx.host_pin()).unwrap();
+        let msg1 = init.write_msg1().unwrap();
+        let sid = [0x62u8; REMOTE_SESSION_ID_LEN];
+        let pending = fx
+            .hub
+            .begin_handshake(
+                HostMode::Normal,
+                &fx.host_noise,
+                &msg1,
+                sid,
+                "conn-enc-ok".to_owned(),
+                now_ms / 1_000,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+        let (mut client_unauth, client_hash) = init
+            .read_msg2(
+                &pending.msg2,
+                sid,
+                1,
+                now_ms / 1_000,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+        assert_eq!(client_hash, *pending.handshake_hash());
+        let mut auth_payload = RemoteAuthPayload {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: "host-seoul-1".to_owned(),
+            host_key_epoch: 1,
+            device_id: "dev-phone-1".to_owned(),
+            device_key_epoch: 1,
+            noise_handshake_hash: RedactedArray(client_hash),
+            connection_id: "conn-enc-ok".to_owned(),
+            session_generation: 1,
+            challenge: RedactedArray(challenge),
+            expires_at_ms: now_ms + 30_000,
+            signature: RedactedBytes(Vec::new()),
+        };
+        let transcript = auth_signing_transcript(&auth_payload).unwrap();
+        auth_payload.signature =
+            RedactedBytes(fx.device_identity.sign(&transcript).unwrap().to_vec());
+        let encoded = auth_payload.encode().unwrap();
+        let encrypted_auth = client_unauth
+            .encrypt_control_frame(RemoteFrameKind::Auth, &encoded, now_ms / 1_000)
+            .unwrap();
+        let (server_handle, session, _cancel) = fx
+            .hub
+            .finish_encrypted_auth_frame(
+                HostMode::Normal,
+                pending,
+                &encrypted_auth,
+                &challenge,
+                now_ms,
+            )
+            .unwrap();
+        assert_eq!(session.connection_id(), "conn-enc-ok");
+        assert_eq!(session.permission_scope(), REMOTE_SCOPE_DESKTOP_ATTACH);
+        assert!(fx.hub.verify_session_trust(&session, now_ms).is_ok());
+
+        let auth_ok = af_protocol::RemoteAuthOkPayload {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: "host-seoul-1".to_owned(),
+            host_key_epoch: 1,
+            device_id: "dev-phone-1".to_owned(),
+            device_key_epoch: 1,
+            role: RemoteRole::DesktopAttach,
+            allowed_project_ids: vec!["proj-a".to_owned()],
+            connection_generation: 1,
+            server_seq: 0,
+            resumption_ticket: None,
+        };
+        let encrypted_auth_ok = server_handle
+            .encrypt_frame(
+                RemoteFrameKind::AuthOk,
+                0,
+                0,
+                &auth_ok.encode().unwrap(),
+                now_ms / 1_000,
+            )
+            .unwrap();
+        let (mut client_secure, parsed_ok) = client_unauth
+            .complete_initiator_auth_ok(&encrypted_auth_ok, "host-seoul-1", 1, "dev-phone-1", 1)
+            .unwrap();
+        assert_eq!(parsed_ok.role, RemoteRole::DesktopAttach);
+
+        let ct = client_secure
+            .encrypt_frame(
+                RemoteFrameKind::HttpOpen,
+                0,
+                1,
+                br#"{"method":"GET","target":"/api/health","headers":[]}"#,
+                now_ms / 1_000,
+            )
+            .unwrap();
+        let decrypted = server_handle.decrypt_frame(&ct).unwrap();
+        assert_eq!(decrypted.header.kind, RemoteFrameKind::HttpOpen);
+        assert_eq!(decrypted.header.stream_id, 1);
     }
 }

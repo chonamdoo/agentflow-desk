@@ -470,7 +470,7 @@ pub fn authorize_request_with_mode(
 ) -> AuthDecision {
     authorize_request_with_verifiers_and_mode(
         parts,
-        peer_ip,
+        Some(peer_ip),
         config,
         has_upstream,
         AuthVerifiers::default(),
@@ -480,7 +480,7 @@ pub fn authorize_request_with_mode(
 
 pub fn authorize_request_with_verifiers_and_mode(
     parts: &Parts,
-    peer_ip: IpAddr,
+    peer_ip: Option<IpAddr>,
     config: &AuthConfig,
     has_upstream: bool,
     verifiers: AuthVerifiers<'_>,
@@ -504,7 +504,7 @@ pub fn authorize_request_with_verifiers_and_mode(
     };
     let raw_host_header = raw_host_owned.as_deref();
 
-    if !is_loopback_ip(peer_ip) {
+    if !peer_ip.is_some_and(is_loopback_ip) {
         return AuthDecision::Respond(text_response(
             StatusCode::FORBIDDEN,
             "Network access is off",
@@ -2359,7 +2359,7 @@ mod cds_denied_path_tests {
             };
             let decision = super::authorize_request_with_verifiers_and_mode(
                 &parts,
-                peer_ip,
+                Some(peer_ip),
                 &cfg,
                 false,
                 verifiers,
@@ -2980,7 +2980,7 @@ mod cds_denied_path_tests {
             .into_parts();
         let bad_origin_decision = super::authorize_request_with_verifiers_and_mode(
             &bad_origin_parts,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             &AuthConfig::new("owner-token".to_string(), 4310, &[]),
             false,
             super::AuthVerifiers::default(),

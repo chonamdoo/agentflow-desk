@@ -340,7 +340,7 @@ mod tests {
         let verifier = |token: &str| manager.verify_cookie_token(token);
         let decision = authorize_request_with_verifiers_and_mode(
             &parts,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             &auth_config,
             false,
             AuthVerifiers {

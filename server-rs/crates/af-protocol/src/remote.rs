@@ -378,6 +378,7 @@ pub enum RemoteErrorCode {
     StaleGeneration,
     RekeyRequired,
     DeviceRevoked,
+    SessionClosed,
     HostQuarantined,
     HostBootHold,
     RateLimited,
@@ -906,6 +907,17 @@ pub struct RemoteAuthPayload {
 }
 
 impl RemoteAuthPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, RemoteWireError> {
+        self.validate()?;
+        encode_json_bounded(self, REMOTE_CONTROL_FRAME_MAX_BYTES, "auth")
+    }
+
+    pub fn decode_and_validate(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        let payload: Self = decode_json_bounded(bytes, REMOTE_CONTROL_FRAME_MAX_BYTES, "auth")?;
+        payload.validate()?;
+        Ok(payload)
+    }
+
     pub fn validate(&self) -> Result<(), RemoteWireError> {
         if self.protocol_version != REMOTE_PROTOCOL_VERSION {
             return Err(RemoteWireError::UnsupportedVersion(self.protocol_version));
