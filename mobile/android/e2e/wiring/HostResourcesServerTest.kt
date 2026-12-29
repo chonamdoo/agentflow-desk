@@ -8,7 +8,10 @@ import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.data.repository.HostResourcesStore
 import com.agentflow.mobile.data.repository.PushRegistrationRepositoryImpl
+import com.agentflow.mobile.data.repository.SessionOverviewRepositoryImpl
+import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.repository.PushQuietHours
+import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import java.io.File
 import java.net.ServerSocket
@@ -150,5 +153,51 @@ class HostResourcesServerTest : WiringServerCase() {
         val unauth = runBlocking { repo.registerFcmToken("fcm-real-server-token-1") }
         assertTrue(unauth.isFailure)
         assertTrue(unauth.exceptionOrNull() is UnauthorizedSessionException)
+    }
+
+    @Test
+    fun realServerSessionOverviewEndpointsWireWithGracefulFlowFallback() {
+        val workDir = File(root, "overview-live-proj").apply { mkdirs() }.canonicalFile
+        val projectId = call(
+            "POST",
+            "/api/projects",
+            """{"name":"overview-live","source":{"type":"local","path":"${workDir.absolutePath}"}}""",
+        ).getValue("project").jsonObject.text("id")
+        val sessionId = call(
+            "POST",
+            "/api/sessions",
+            """{"provider":"claude","role":"worker","autonomy":"supervised","cwd":"${workDir.absolutePath}","projectId":"$projectId","title":"Overview live"}""",
+        ).text("sessionId")
+
+        val token = pairedToken(MobileScope.MOBILE_STANDARD)
+        val device = Device(token, MobileScope.MOBILE_STANDARD.wire)
+        val hosts = InMemoryHostRepository(listOf(device.host), token)
+        val registry = ActiveHostRegistry().apply {
+            update(device.host.baseUrl, token, device.host.id, device.host.pairedAtEpochMs)
+        }
+        val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+        val retrofit = NetworkModule.provideRetrofit(http, json)
+        val api = NetworkModule.provideApiService(retrofit)
+        val workspaceApi = NetworkModule.provideWorkspaceApi(retrofit)
+        val sessionExpiry = SessionExpiry()
+        val workspace = WorkspaceRepository(hosts, registry, workspaceApi, sessionExpiry) { error("unused") }
+        val repo = SessionOverviewRepositoryImpl(hosts, api, workspace, registry, sessionExpiry)
+
+        val endpoint = registry.snapshot()!!
+        val artifactsResp = runBlocking { api.getTurnArtifacts(endpoint.binding, sessionId, origin = "turn") }
+        assertTrue("Expected 200 from /api/artifacts, got ${artifactsResp.code()}", artifactsResp.isSuccessful)
+
+        val githubResp = runBlocking { workspaceApi.sessionGithub(endpoint.binding, sessionId) }
+        assertTrue("Expected 200 from /api/sessions/{id}/github, got ${githubResp.code()}", githubResp.isSuccessful)
+
+        val flowResp = runBlocking { api.getSessionFlow(endpoint.binding, sessionId) }
+        assertTrue(
+            "Expected 200 or 404 from /api/sessions/{id}/flow, got ${flowResp.code()}",
+            flowResp.isSuccessful || flowResp.code() == 404,
+        )
+
+        val overview = runBlocking { repo.loadOverview(device.host, sessionId).getOrThrow() }
+        assertEquals(sessionId, overview.sessionId)
+        assertNotNull(overview.diff)
     }
 }

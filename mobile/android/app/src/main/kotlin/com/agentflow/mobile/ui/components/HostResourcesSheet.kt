@@ -1,32 +1,64 @@
 package com.agentflow.mobile.ui.components
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import com.agentflow.mobile.core.designsystem.components.nara.NaraFlow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
+import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.SessionOverviewData
+import com.agentflow.mobile.core.model.SessionOverviewFormatter
+import com.agentflow.mobile.core.model.SessionWorkItem
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.dto.HostLocalServerDto
+
+@Immutable
+data class SessionOverviewBindings(
+    val data: SessionOverviewData = SessionOverviewData(),
+    val workItems: List<SessionWorkItem> = emptyList(),
+    val liveSurfaceDeviceName: String? = null,
+    val onSwitchHost: (() -> Unit)? = null,
+    val onOpenServerUrl: ((String) -> Unit)? = null,
+    val onOpenFlowDetail: (() -> Unit)? = null,
+    val onOpenArtifacts: (() -> Unit)? = null,
+    val onOpenWorkItems: (() -> Unit)? = null,
+    val onOpenDiff: (() -> Unit)? = null,
+    val onOpenGithub: (() -> Unit)? = null,
+    val onOpenLiveSurface: (() -> Unit)? = null,
+)
 
 internal fun executionHostLabel(host: HostProfile): String {
     val place = if (host.transportKind == TailscaleTransportKind.LAN_FALLBACK) "로컬" else "원격"
@@ -42,10 +74,11 @@ fun HostResourcesSheet(
     onHidePressure: ((HostPressureHideMode) -> Unit)? = null,
     onShowPressure: () -> Unit = {},
     executionHost: String? = null,
+    overview: SessionOverviewBindings? = null,
 ) {
     if (!state.sheetOpen) return
     NaraSheet(
-        title = "호스트 상태",
+        title = "한눈에 보기",
         sheetId = "host-resources-sheet",
         onDismiss = onDismiss,
         modifier = modifier,
@@ -56,6 +89,7 @@ fun HostResourcesSheet(
             onHidePressure = onHidePressure,
             onShowPressure = onShowPressure,
             executionHost = executionHost,
+            overview = overview,
         )
     }
 }
@@ -68,8 +102,10 @@ fun HostResourcesSheetBody(
     onHidePressure: ((HostPressureHideMode) -> Unit)? = null,
     onShowPressure: () -> Unit = {},
     executionHost: String? = null,
+    overview: SessionOverviewBindings? = null,
 ) {
     val alert = HostResourcesFormatter.formatPressureAlert(state.visiblePressure, compact = false)
+    val tokens = AgentFlowTokens.colors
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -81,14 +117,16 @@ fun HostResourcesSheetBody(
         if (!executionHost.isNullOrBlank()) {
             NaraRow(
                 title = executionHost,
+                trailing = if (overview?.onSwitchHost != null) "전환" else null,
                 leading = {
                     Icon(
                         imageVector = DsIcons.Device,
                         contentDescription = "실행 기기",
-                        tint = AgentFlowTokens.colors.fg3,
+                        tint = tokens.fg3,
                         modifier = Modifier.size(AgentFlowComponentSize.iconMd),
                     )
                 },
+                onClick = overview?.onSwitchHost,
                 modifier = Modifier.testTag("host-execution-host"),
             )
         }
@@ -116,6 +154,146 @@ fun HostResourcesSheetBody(
         HostServersSection(
             servers = state.servers,
             currentProjectId = currentProjectId,
+            onOpenServerUrl = overview?.onOpenServerUrl,
+        )
+        if (overview != null) {
+            SessionOverviewSection(overview = overview)
+        }
+    }
+}
+
+@Composable
+private fun SessionOverviewSection(overview: SessionOverviewBindings) {
+    val tokens = AgentFlowTokens.colors
+    val data = overview.data
+    val workItemsCount = SessionOverviewFormatter.formatWorkItemsCount(overview.workItems)
+    val diffText = SessionOverviewFormatter.formatDiffSummary(data.diff)
+    val artifactsCount = SessionOverviewFormatter.formatArtifactsCount(data.artifacts)
+    val githubCount = SessionOverviewFormatter.formatGithubCount(data.github)
+    val liveSurfaceName = SessionOverviewFormatter.formatLiveSurfaceLabel(overview.liveSurfaceDeviceName)
+
+    if (data.flow.shouldRender) {
+        Column(
+            modifier = Modifier.fillMaxWidth().testTag("overview-flow-section"),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = AgentFlowSpacing.s2u),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "진행",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = tokens.fg2,
+                )
+                if (overview.onOpenFlowDetail != null) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = NaraTouchMetrics.touchTarget)
+                            .clip(RoundedCornerShape(AgentFlowRadius.md))
+                            .clickable(role = Role.Button, onClick = overview.onOpenFlowDetail)
+                            .padding(horizontal = AgentFlowSpacing.s2u)
+                            .testTag("overview-flow-detail"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "자세히",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tokens.fg3,
+                        )
+                    }
+                }
+            }
+            NaraFlow(
+                steps = data.flow.steps.toNaraFlowSteps(),
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s2u),
+            )
+        }
+    }
+
+    if (artifactsCount != null) {
+        NaraRow(
+            title = "결과",
+            trailing = artifactsCount,
+            leading = {
+                Icon(
+                    imageVector = DsIcons.TabEvidence,
+                    contentDescription = null,
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
+            },
+            onClick = overview.onOpenArtifacts,
+            modifier = Modifier.testTag("overview-artifacts-row"),
+        )
+    }
+
+    if (workItemsCount != null) {
+        NaraRow(
+            title = "할 일",
+            trailing = workItemsCount,
+            leading = {
+                Icon(
+                    imageVector = DsIcons.Checklist,
+                    contentDescription = null,
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
+            },
+            onClick = overview.onOpenWorkItems,
+            modifier = Modifier.testTag("overview-work-items-row"),
+        )
+    }
+
+    if (diffText != null) {
+        NaraRow(
+            title = "Diff",
+            trailing = diffText,
+            leading = {
+                Icon(
+                    imageVector = DsIcons.Changes,
+                    contentDescription = null,
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
+            },
+            onClick = overview.onOpenDiff,
+            modifier = Modifier.testTag("overview-diff-row"),
+        )
+    }
+
+    if (githubCount != null) {
+        NaraRow(
+            title = "이슈 · PR",
+            trailing = githubCount,
+            leading = {
+                Icon(
+                    imageVector = DsIcons.GlyphPrOpen,
+                    contentDescription = null,
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
+            },
+            onClick = overview.onOpenGithub,
+            modifier = Modifier.testTag("overview-github-row"),
+        )
+    }
+
+    if (liveSurfaceName != null) {
+        NaraRow(
+            title = "실행 화면",
+            trailing = liveSurfaceName,
+            leading = {
+                Icon(
+                    imageVector = DsIcons.Device,
+                    contentDescription = null,
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowComponentSize.iconMd),
+                )
+            },
+            onClick = overview.onOpenLiveSurface,
+            modifier = Modifier.testTag("overview-live-surface-row"),
         )
     }
 }
@@ -144,6 +322,7 @@ fun HostServersSection(
     servers: List<HostLocalServerDto>,
     currentProjectId: String?,
     modifier: Modifier = Modifier,
+    onOpenServerUrl: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val visibleServers = HostResourcesFormatter.sortAndFilterServers(
@@ -203,7 +382,7 @@ fun HostServersSection(
         )
         if (expanded) {
             initialSlice.forEach { server ->
-                HostServerRow(server = server)
+                HostServerRow(server = server, onOpenServerUrl = onOpenServerUrl)
             }
             if (hiddenCount > 0) {
                 NaraRow(
@@ -221,20 +400,32 @@ fun HostServersSection(
                 )
             }
             overflowSlice.forEach { server ->
-                HostServerRow(server = server)
+                HostServerRow(server = server, onOpenServerUrl = onOpenServerUrl)
             }
         }
     }
 }
 
 @Composable
-private fun HostServerRow(server: HostLocalServerDto) {
+private fun HostServerRow(
+    server: HostLocalServerDto,
+    onOpenServerUrl: ((String) -> Unit)? = null,
+) {
     val tokens = AgentFlowTokens.colors
+    val uriHandler = LocalUriHandler.current
     val source = HostServerSource.fromWire(server.source)
     val icon = when (source) {
         HostServerSource.PROJECT -> DsIcons.Folder
         HostServerSource.AGENT -> DsIcons.Terminal
         HostServerSource.HOST -> DsIcons.Device
+    }
+    val safeUrl = SessionOverviewFormatter.safeExternalUri(server.url)
+    val clickAction: (() -> Unit)? = safeUrl?.let { url ->
+        when {
+            onOpenServerUrl != null -> { { onOpenServerUrl(url) } }
+            !SessionOverviewFormatter.isLoopbackHost(url) -> { { runCatching { uriHandler.openUri(url) } } }
+            else -> null
+        }
     }
     NaraRow(
         title = HostResourcesFormatter.formatServerAddress(server),
@@ -247,6 +438,7 @@ private fun HostServerRow(server: HostLocalServerDto) {
                 modifier = Modifier.size(AgentFlowComponentSize.iconMd),
             )
         },
+        onClick = clickAction,
         modifier = Modifier.testTag("host-server-row"),
     )
 }

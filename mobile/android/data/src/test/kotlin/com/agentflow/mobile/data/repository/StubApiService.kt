@@ -9,6 +9,8 @@ import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import org.junit.rules.TemporaryFolder
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
+import com.agentflow.mobile.core.network.dto.ArtifactResponseDto
+import com.agentflow.mobile.core.network.dto.SessionFlowResponseDto
 import com.agentflow.mobile.core.network.dto.RoomMessagesPageResponseDto
 import com.agentflow.mobile.core.network.dto.RoomsResponseDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
@@ -173,7 +175,11 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun stopRoom(roomId: String, request: StopRoomRequestDto): Response<JsonObject> = unused()
     override suspend fun haltRoom(roomId: String, request: StopRoomRequestDto): Response<JsonObject> = unused()
     override suspend fun commitRoomCard(roomId: String, cardId: String, request: CommitRoomCardRequestDto): Response<JsonObject> = unused()
-    override suspend fun getSessionDiff(sessionId: String, request: DiffRequestDto): Response<DiffResultDto> = unused()
+    override suspend fun getSessionDiff(
+        sessionId: String,
+        request: DiffRequestDto,
+        host: HostBinding?,
+    ): Response<DiffResultDto> = unused()
     override suspend fun getHarnessProgress(runId: String): Response<HarnessRunProgressDto> = unused()
     override suspend fun getQaEvidence(runId: String): Response<QaEvidenceListDto> = unused()
     override suspend fun getRecentSessionTurn(sessionId: String, binding: HostBinding): Response<SessionDetailResponseDto> = unused()
@@ -270,6 +276,16 @@ open class StubApiService : AgentFlowApiService {
         sessionId: String,
         body: com.agentflow.mobile.core.network.dto.SideChatRequestDto,
     ): Response<com.agentflow.mobile.core.network.dto.SideChatResponseDto> = unused()
+    override suspend fun getSessionFlow(host: HostBinding, sessionId: String): Response<SessionFlowResponseDto> = unused()
+    override suspend fun getTurnArtifacts(
+        host: HostBinding,
+        sessionId: String,
+        origin: String,
+    ): Response<List<ArtifactResponseDto>> = unused()
+    override suspend fun getArtifactContent(
+        host: HostBinding,
+        artifactId: String,
+    ): Response<okhttp3.ResponseBody> = unused()
 
     private fun <T> unused(): T = throw UnsupportedOperationException("endpoint not used by this test")
 }

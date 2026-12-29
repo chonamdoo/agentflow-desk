@@ -26,6 +26,7 @@ import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.OutboundSendRepositoryImpl
 import com.agentflow.mobile.data.repository.PushRegistrationRepositoryImpl
 import com.agentflow.mobile.data.repository.QuickInstructionRepositoryImpl
+import com.agentflow.mobile.data.repository.SessionOverviewRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionRecoveryRepositoryImpl
 import com.agentflow.mobile.data.repository.SessionWorkItemsRepositoryImpl
 import com.agentflow.mobile.data.repository.SwarmBatchRepositoryImpl
@@ -81,6 +82,7 @@ import com.agentflow.mobile.domain.repository.PersonalAssistRepository
 import com.agentflow.mobile.domain.repository.QaRepository
 import com.agentflow.mobile.domain.repository.QaResumeStore
 import com.agentflow.mobile.domain.repository.RoomRepository
+import com.agentflow.mobile.domain.repository.SessionOverviewRepository
 import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
 import com.agentflow.mobile.domain.repository.SessionWorkItemsRepository
 import com.agentflow.mobile.domain.repository.SwarmBatchRepository
@@ -279,4 +281,8 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindLiveSurfaceRepository(impl: LiveSurfaceRepositoryImpl): LiveSurfaceRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindSessionOverviewRepository(impl: SessionOverviewRepositoryImpl): SessionOverviewRepository
 }

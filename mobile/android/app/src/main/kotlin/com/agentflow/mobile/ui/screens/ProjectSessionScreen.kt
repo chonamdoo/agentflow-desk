@@ -1542,7 +1542,7 @@ fun ProjectSessionScreen(
                     if (onOpenHostResourcesSheet != null) {
                         val hostResourcesEnabled = !effectiveOffline && !hostResourcesState.offline
                         NaraRow(
-                            title = "호스트 상태",
+                            title = "한눈에 보기",
                             leading = {
                                 Icon(
                                     imageVector = DsIcons.Device,

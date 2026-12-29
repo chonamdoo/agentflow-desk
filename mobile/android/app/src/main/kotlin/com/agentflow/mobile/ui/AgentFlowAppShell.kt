@@ -24,6 +24,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
@@ -75,6 +76,11 @@ import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.components.HostResourcesSheet
 import com.agentflow.mobile.ui.components.HostResourcesSheetBody
 import com.agentflow.mobile.ui.components.NaraResponsiveNavPane
+import com.agentflow.mobile.ui.components.OverviewHostSwitcherSheet
+import com.agentflow.mobile.ui.components.SessionArtifactsSheet
+import com.agentflow.mobile.ui.components.SessionFlowSheet
+import com.agentflow.mobile.ui.components.SessionGithubSheet
+import com.agentflow.mobile.ui.components.SessionOverviewBindings
 import com.agentflow.mobile.ui.components.executionHostLabel
 import com.agentflow.mobile.ui.components.normalizeServiceTierId
 import com.agentflow.mobile.ui.screens.AccountManagementBinding
@@ -152,6 +158,8 @@ import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.ui.screens.SwarmPlanSection
 import com.agentflow.mobile.ui.screens.lastQuestionId
 import com.agentflow.mobile.ui.screens.workActionsBlockedReason
+import com.agentflow.mobile.ui.screens.SessionTodoSheet
+import com.agentflow.mobile.ui.screens.isInaccessibleSessionError
 import com.agentflow.mobile.ui.screens.resolveProjectSessionComposerLockReason
 import com.agentflow.mobile.ui.screens.projectSessionLockNoticeText
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
@@ -161,6 +169,7 @@ import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SchedulesViewModel
 import com.agentflow.mobile.viewmodel.SecretRequestViewModel
 import com.agentflow.mobile.viewmodel.SecretRequestsUiState
+import com.agentflow.mobile.viewmodel.SessionOverviewViewModel
 import com.agentflow.mobile.viewmodel.SessionRecoveryViewModel
 import com.agentflow.mobile.viewmodel.SettingsViewModel
 import com.agentflow.mobile.viewmodel.SwarmPlanActions
@@ -174,6 +183,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 internal fun HomeUiState.actionScope(reported: String): String = when {
@@ -250,6 +261,7 @@ fun AgentFlowAppShell(
     val swarmPlanViewModel: SwarmPlanViewModel = hiltViewModel()
     val accountManagementViewModel: AccountManagementViewModel = hiltViewModel()
     val liveSurfaceViewModel: com.agentflow.mobile.viewmodel.LiveSurfaceViewModel = hiltViewModel()
+    val sessionOverviewViewModel: SessionOverviewViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
     var questionDockExpanded by remember { mutableStateOf(false) }
@@ -274,6 +286,22 @@ fun AgentFlowAppShell(
     val activeLimitNotice by settingsViewModel.activeLimitNotice.collectAsStateWithLifecycle()
     val devicesState by devicesViewModel.state.collectAsStateWithLifecycle()
     val hostResourcesState by hostResourcesViewModel.state.collectAsStateWithLifecycle()
+    val liveSurfaceSummary by remember(liveSurfaceViewModel) {
+        liveSurfaceViewModel.state
+            .map { state ->
+                LiveSurfaceOverviewSummary(
+                    sessionId = state.sessionId,
+                    available = state.available,
+                    activeDeviceName = state.activeSurface?.displayName
+                        ?.takeIf { it.isNotBlank() }
+                        ?.takeIf { state.available && state.surfaces.isNotEmpty() },
+                )
+            }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = LiveSurfaceOverviewSummary())
+    val sessionOverviewState by sessionOverviewViewModel.state.collectAsStateWithLifecycle()
+    val overviewScope = rememberCoroutineScope()
+    val overviewUriHandler = LocalUriHandler.current
     val qaState by qaViewModel.state.collectAsStateWithLifecycle()
     val personalAssistantState by personalAssistantViewModel.state.collectAsStateWithLifecycle()
     val botParityState by botParityViewModel.state.collectAsStateWithLifecycle()
@@ -899,6 +927,113 @@ fun AgentFlowAppShell(
             )
         }
     }
+    val activeSessionId = (currentKey as? AppDestination.ProjectSession)?.sessionId
+    LaunchedEffect(
+        activeHost?.id,
+        activeHost?.displayName,
+        activeHost?.baseUrl,
+        activeHost?.pairedAtEpochMs,
+        activeSessionId,
+        homeState.authExpired,
+    ) {
+        sessionOverviewViewModel.bindSession(
+            host = activeHost?.takeUnless { homeState.authExpired },
+            sessionId = activeSessionId,
+        )
+    }
+    var overviewInitialSyncSkipped by remember(activeSessionId) { mutableStateOf(true) }
+    LaunchedEffect(
+        activeSessionId,
+        projectSessionState.messages.size,
+        projectSessionState.session?.updatedAt,
+        hostResourcesOffline,
+    ) {
+        if (overviewInitialSyncSkipped) {
+            overviewInitialSyncSkipped = false
+            return@LaunchedEffect
+        }
+        if (activeSessionId != null &&
+            sessionOverviewState.sessionId == activeSessionId &&
+            !hostResourcesOffline
+        ) {
+            sessionOverviewViewModel.refresh()
+        }
+    }
+    val activeLiveSurfaceDeviceName = if (
+        activeSessionId != null &&
+        liveSurfaceSummary.available &&
+        liveSurfaceSummary.sessionId == activeSessionId
+    ) {
+        liveSurfaceSummary.activeDeviceName
+    } else {
+        null
+    }
+    val overviewBindings = SessionOverviewBindings(
+        data = sessionOverviewState.data.takeIf { activeSessionId != null && it.sessionId == activeSessionId }
+            ?: com.agentflow.mobile.core.model.SessionOverviewData(),
+        workItems = if (activeSessionId != null && projectSessionState.sessionId == activeSessionId) {
+            projectSessionState.workItems.items
+        } else {
+            emptyList()
+        },
+        liveSurfaceDeviceName = activeLiveSurfaceDeviceName,
+        onSwitchHost = {
+            hostResourcesViewModel.closeSheet()
+            sessionOverviewViewModel.openHostSwitcher()
+        },
+        onOpenServerUrl = { rawUrl ->
+            hostResourcesViewModel.closeSheet()
+            val safeUrl = com.agentflow.mobile.core.model.SessionOverviewFormatter.safeExternalUri(rawUrl)
+            when {
+                safeUrl == null -> Unit
+                com.agentflow.mobile.core.model.SessionOverviewFormatter.isLoopbackHost(safeUrl) -> {
+                    if (activeLiveSurfaceDeviceName != null) {
+                        liveSurfaceViewModel.openOverlay()
+                    } else {
+                        overviewScope.launch {
+                            snackbarHostState.showAgentFlowSnackbar(
+                                "실행 컴퓨터 내부 주소는 휴대폰에서 바로 열 수 없어요. 원격 실행 화면으로 확인해 주세요.",
+                            )
+                        }
+                    }
+                }
+                else -> runCatching { overviewUriHandler.openUri(safeUrl) }
+            }
+        },
+        onOpenFlowDetail = {
+            hostResourcesViewModel.closeSheet()
+            sessionOverviewViewModel.openFlowSheet()
+        },
+        onOpenArtifacts = {
+            hostResourcesViewModel.closeSheet()
+            sessionOverviewViewModel.openArtifactsSheet()
+        },
+        onOpenWorkItems = {
+            hostResourcesViewModel.closeSheet()
+            sessionOverviewViewModel.openTodoSheet()
+        },
+        onOpenDiff = {
+            hostResourcesViewModel.closeSheet()
+            val matchedEvidence = activeSessionId?.let { sid ->
+                snapshot?.evidence?.firstOrNull { it.sessionId == sid }
+            }
+            if (matchedEvidence != null) {
+                push(AppDestination.EvidenceDetail(matchedEvidence.runId))
+            } else {
+                push(AppDestination.Projects(ProjectStart.CHANGES))
+            }
+        },
+        onOpenGithub = {
+            hostResourcesViewModel.closeSheet()
+            sessionOverviewViewModel.openGithubSheet()
+        },
+        onOpenLiveSurface = activeLiveSurfaceDeviceName?.let {
+            {
+                hostResourcesViewModel.closeSheet()
+                liveSurfaceViewModel.openOverlay()
+            }
+        },
+    )
     val showAdaptivePanes = currentKey != AppDestination.Pairing
     ShellScreen(
         state = shellUiState(
@@ -956,6 +1091,7 @@ fun AgentFlowAppShell(
                     onHidePressure = hostResourcesViewModel::hidePressure,
                     onShowPressure = hostResourcesViewModel::showPressure,
                     executionHost = activeHost?.let(::executionHostLabel),
+                    overview = overviewBindings,
                 )
             }
         } else {
@@ -1737,6 +1873,7 @@ fun AgentFlowAppShell(
                                 projectSessionViewModel.refresh()
                                 secretRequestViewModel.refresh()
                                 liveSurfaceViewModel.refreshSurfaces()
+                                sessionOverviewViewModel.refresh()
                             },
                             onBack = ::pop,
                             onReconnect = { push(AppDestination.Pairing) },
@@ -2864,7 +3001,79 @@ fun AgentFlowAppShell(
             onHidePressure = hostResourcesViewModel::hidePressure,
             onShowPressure = hostResourcesViewModel::showPressure,
             executionHost = activeHost?.let(::executionHostLabel),
+            overview = overviewBindings,
         )
+        if (sessionOverviewState.hostSwitcherOpen) {
+            OverviewHostSwitcherSheet(
+                profiles = connectionState.profiles,
+                activeHostId = activeHost?.id,
+                isBusy = connectionState.isBusy,
+                onSwitchHost = connectionViewModel::switchHost,
+                onManageConnections = { push(AppDestination.Pairing) },
+                onDismiss = {
+                    if (!connectionState.isBusy) {
+                        sessionOverviewViewModel.closeHostSwitcher()
+                    }
+                },
+            )
+        }
+        if (sessionOverviewState.flowSheetOpen) {
+            SessionFlowSheet(
+                steps = overviewBindings.data.flow.steps,
+                onDismiss = sessionOverviewViewModel::closeFlowSheet,
+            )
+        }
+        if (sessionOverviewState.artifactsSheetOpen) {
+            SessionArtifactsSheet(
+                artifacts = overviewBindings.data.artifacts,
+                onDismiss = sessionOverviewViewModel::closeArtifactsSheet,
+                onOpenArtifact = sessionOverviewViewModel::openArtifact,
+                preview = sessionOverviewState.artifactPreview,
+                previewLoading = sessionOverviewState.artifactPreviewLoading,
+                previewError = sessionOverviewState.artifactPreviewError,
+                onClosePreview = sessionOverviewViewModel::closeArtifactPreview,
+            )
+        }
+        if (sessionOverviewState.githubSheetOpen) {
+            SessionGithubSheet(
+                github = overviewBindings.data.github,
+                onDismiss = sessionOverviewViewModel::closeGithubSheet,
+            )
+        }
+        if (sessionOverviewState.todoSheetOpen &&
+            activeSessionId != null &&
+            projectSessionState.sessionId == activeSessionId
+        ) {
+            val sessionSynced = projectSessionState.sessionId == activeSessionId
+            val sessionOffline = homeState.isHostOffline ||
+                projectSessionState.isConnectionLost ||
+                (!homeState.authExpired && HomeBriefingHelpers.isConnectivityError(projectSessionState.errorMessage))
+            val sessionInaccessible = projectSessionState.errorMessage != null &&
+                isInaccessibleSessionError(projectSessionState.errorHttpStatus, projectSessionState.errorCode)
+            val sessionScope = homeState.hostPermissionScope(qaState.activeScope)
+            val isArchived = projectSessionState.session?.isArchived == true
+            val todoLockReason = resolveProjectSessionComposerLockReason(
+                scope = if (sessionSynced) sessionScope else MobileScope.MOBILE_READONLY.wire,
+                estopActive = snapshot?.estop?.active == true,
+                hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                authExpired = homeState.authExpired,
+                isOffline = sessionOffline,
+                isInaccessible = sessionInaccessible,
+                sessionSynced = sessionSynced,
+                isArchived = isArchived,
+                sessionLoaded = projectSessionState.session != null,
+            )
+            val canEditTodo = todoLockReason == null && !projectSessionState.isDeleted
+            SessionTodoSheet(
+                sessionId = activeSessionId,
+                state = projectSessionState.workItems,
+                canEdit = canEditTodo,
+                lockReason = todoLockReason,
+                isArchived = isArchived,
+                actions = projectSessionViewModel.workItemsActions,
+                onDismiss = sessionOverviewViewModel::closeTodoSheet,
+            )
+        }
         if (showCreateRoomSheet) {
             val installedBots = remember(snapshot?.bots) {
                 snapshot?.bots.orEmpty().toImmutableList()
@@ -2888,6 +3097,12 @@ fun AgentFlowAppShell(
         }
     }
 }
+
+private data class LiveSurfaceOverviewSummary(
+    val sessionId: String? = null,
+    val available: Boolean = false,
+    val activeDeviceName: String? = null,
+)
 
 internal fun resolvePreservedProjectMode(
     cachedMatchFound: Boolean,
