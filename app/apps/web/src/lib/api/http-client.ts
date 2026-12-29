@@ -119,6 +119,7 @@ import { providerBindingRequestBody } from "./provider-binding-body";
 import { httpQaApi } from "./qa-api";
 import { httpQueueApi } from "./queue-api";
 import { RealtimeSocket } from "./realtime-socket";
+import { httpRemoteWorkApi } from "./remote-work-api";
 import { parseRiskBriefing } from "./risk-briefing-api";
 import { httpSecretRequestsApi } from "./secret-requests-api";
 import { httpSelfImprovementApi } from "./self-improvement-api";
@@ -718,6 +719,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     botBackups: httpBotBackupsApi(http),
     selfImprovement: httpSelfImprovementApi(http),
     mobileAccess: httpMobileAccessApi(http),
+    remoteWork: httpRemoteWorkApi(http),
     secretRequests: httpSecretRequestsApi(http),
     prFeedbackFix: httpPrFeedbackFixApi(http),
     turnTiming: httpTurnTimingApi(http),
