@@ -1130,4 +1130,148 @@ describe("Dedicated Settings left sidebar and unified 3-tab Connections screen",
     expect(screen.getByTestId("external-bot-detail-panel").textContent).toContain("뒤늦게 온 봇");
     expect(screen.queryByTestId("external-bot-disconnect-btn")).toBeNull();
   });
+
+  it("fails closed without calling startConnectorOAuth when refetch omits or corrupts oauthConfiguredProviders", async () => {
+    const startOAuthCalls: string[] = [];
+    let refetchIndex = 0;
+    const refetchBodies: Array<Record<string, unknown>> = [
+      {
+        connectors: [],
+        mcpConnectors: [],
+        oauthConfiguredProviders: ["gmail"],
+        gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+      },
+      {
+        connectors: [],
+        gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+      },
+      {
+        connectors: [],
+        oauthConfiguredProviders: "gmail",
+        gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/oauth/start") && init?.method === "POST") {
+          startOAuthCalls.push(url);
+          return new Response(
+            JSON.stringify({
+              state: "st-should-not-happen",
+              authorizeUrl: "https://example.test/oauth",
+              mode: "loopback",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/connectors")) {
+          const body = refetchBodies[refetchIndex] ?? refetchBodies[refetchBodies.length - 1];
+          refetchIndex += 1;
+          return new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+
+    const client = makeClient();
+    const wizard = renderWithClient(
+      <ConnectWizardModal
+        open
+        initialKind="gmail"
+        gateBlocked={false}
+        onClose={vi.fn()}
+        onConnected={vi.fn(async () => {})}
+      />,
+      client,
+    );
+
+    await waitFor(() => expect(refetchIndex).toBe(1));
+    expect(within(wizard.container).getByTestId("wizard-oauth-connect-btn")).toBeTruthy();
+
+    fireEvent.click(within(wizard.container).getByTestId("wizard-oauth-connect-btn"));
+    await waitFor(() =>
+      expect(
+        within(wizard.container).getByTestId("wizard-error-banner").textContent,
+      ).toContain("브라우저 연결 설정 상태를 확인하지 못했어요"),
+    );
+    expect(startOAuthCalls).toHaveLength(0);
+
+    fireEvent.click(within(wizard.container).getByTestId("wizard-oauth-connect-btn"));
+    await waitFor(() => expect(refetchIndex).toBe(3));
+    expect(
+      within(wizard.container).getByTestId("wizard-error-banner").textContent,
+    ).toContain("브라우저 연결 설정 상태를 확인하지 못했어요");
+    expect(startOAuthCalls).toHaveLength(0);
+    wizard.unmount();
+  });
+
+  it("routes WhatsApp connect action to real WhatsApp setup panel instead of opening Gmail wizard", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/connectors")) {
+          return new Response(
+            JSON.stringify({
+              connectors: [],
+              mcpConnectors: [],
+              oauthConfiguredProviders: ["gmail"],
+              gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/channels/connectors")) {
+          return new Response(
+            JSON.stringify({
+              connectors: [
+                {
+                  provider: "whatsapp",
+                  connectorId: null,
+                  configured: false,
+                  enabled: false,
+                  mode: "webhook",
+                  webhookPath: "/api/channels/connectors/whatsapp/webhook",
+                  signatureAlgorithm: "HMAC-SHA256 sha256 (Meta X-Hub-Signature-256)",
+                  signatureHeader: "x-hub-signature-256",
+                  signatureVerified: false,
+                  hasCredentials: false,
+                  credentialFingerprint: null,
+                  lastInboundAt: null,
+                  lastOutboundAt: null,
+                  lastError: null,
+                  pollingActive: false,
+                },
+              ],
+              recentEvents: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+
+    const client = makeClient();
+    renderWithClient(<ConnectionsHub initialTab="channels" />, client);
+
+    const whatsappRow = await screen.findByTestId("connections-channel-row-whatsapp");
+    fireEvent.click(whatsappRow);
+    const connectBtn = await screen.findByTestId("connections-channel-connect-btn");
+    await waitFor(() => expect((connectBtn as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(connectBtn);
+
+    expect(screen.queryByTestId("connect-wizard-modal")).toBeNull();
+    expect(screen.getByTestId("channels-tab-connectors").getAttribute("aria-selected")).toBe(
+      "true",
+    );
+    expect(await screen.findByTestId("connector-card-whatsapp")).toBeTruthy();
+    expect(screen.getByTestId("connector-form-whatsapp")).toBeTruthy();
+    expect(screen.getByTestId("whatsapp-access-token-input")).toBeTruthy();
+  });
 });

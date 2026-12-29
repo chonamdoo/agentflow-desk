@@ -175,6 +175,10 @@ export function ConnectionsHub({
   const [advancedTab, setAdvancedTab] = useState<AdvancedChannelTab>(
     initialAdvancedTab ?? "pairings",
   );
+  const [connectorCardsEdit, setConnectorCardsEdit] = useState<{
+    readonly provider: MessengerProvider;
+    readonly seq: number;
+  } | null>(null);
   const [previewCatalogEmail, setPreviewCatalogEmail] = useState(false);
   const [selectedInstallId, setSelectedInstallId] = useState<string | null | "closed">(null);
   const [selectedChannelKey, setSelectedChannelKey] = useState<string | null | "closed">(null);
@@ -1408,7 +1412,10 @@ export function ConnectionsHub({
                 type="button"
                 aria-expanded={advancedOpen}
                 data-testid="channels-advanced-toggle"
-                onClick={() => setAdvancedOpen((prev) => !prev)}
+                onClick={() => {
+                  if (advancedOpen) setConnectorCardsEdit(null);
+                  setAdvancedOpen((prev) => !prev);
+                }}
                 className="flex min-h-11 w-full items-center gap-2 px-4 text-left text-[length:var(--t-ui)] font-medium text-[var(--fg2)] hover:text-[var(--fg)]"
               >
                 {advancedOpen ? (
@@ -1442,6 +1449,7 @@ export function ConnectionsHub({
                         data-testid={`channels-tab-${sub.id}`}
                         onClick={() => {
                           if (sub.id !== "catalog") setPreviewCatalogEmail(false);
+                          if (sub.id !== "connectors") setConnectorCardsEdit(null);
                           setAdvancedTab(sub.id);
                         }}
                         className={cn(
@@ -1458,6 +1466,12 @@ export function ConnectionsHub({
 
                   {advancedTab === "connectors" ? (
                     <ConnectorCards
+                      key={
+                        connectorCardsEdit
+                          ? `edit-${connectorCardsEdit.provider}-${connectorCardsEdit.seq}`
+                          : "default"
+                      }
+                      initialEditingProvider={connectorCardsEdit?.provider ?? null}
                       disconnectLocked={gateBlocked}
                       connectors={messengerAdapters}
                       onConfigure={async (provider, config, connectorId) => {
@@ -1562,7 +1576,19 @@ export function ConnectionsHub({
                 );
                 const isImap = def.id === "imap_smtp";
                 const isGmail = def.id === "gmail";
+                const openWhatsAppSetup = () => {
+                  setConnectorCardsEdit((prev) => ({
+                    provider: "whatsapp",
+                    seq: (prev?.seq ?? 0) + 1,
+                  }));
+                  setAdvancedTab("connectors");
+                  setAdvancedOpen(true);
+                };
                 const openWizardForRow = () => {
+                  if (def.id === "whatsapp") {
+                    openWhatsAppSetup();
+                    return;
+                  }
                   setWizardTarget({
                     key: `${def.id}:${unified?.id ?? "new"}`,
                     kind: def.id as ExternalConnectorKind,
@@ -1719,6 +1745,10 @@ export function ConnectionsHub({
                             type="button"
                             data-testid="connections-channel-manage-btn"
                             onClick={() => {
+                              if (def.id === "whatsapp") {
+                                openWhatsAppSetup();
+                                return;
+                              }
                               setAdvancedTab("connectors");
                               setAdvancedOpen(true);
                             }}
@@ -1741,6 +1771,10 @@ export function ConnectionsHub({
                             type="button"
                             data-testid="connections-channel-manage-btn"
                             onClick={() => {
+                              if (def.id === "whatsapp") {
+                                openWhatsAppSetup();
+                                return;
+                              }
                               setAdvancedTab("connectors");
                               setAdvancedOpen(true);
                             }}

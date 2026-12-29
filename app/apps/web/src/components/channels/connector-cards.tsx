@@ -18,6 +18,7 @@ import { DisconnectButton } from "./disconnect-button";
 export interface ConnectorCardsProps {
   readonly disconnectLocked: boolean;
   readonly connectors: readonly MessengerAdapterStatus[];
+  readonly initialEditingProvider?: MessengerProvider | null;
   readonly onConfigure: (
     provider: MessengerProvider,
     config: Record<string, unknown>,
@@ -113,14 +114,19 @@ function buildConfigPayload(
 export function ConnectorCards({
   disconnectLocked,
   connectors,
+  initialEditingProvider = null,
   onConfigure,
   onDisconnect,
   onTestDelivery,
 }: ConnectorCardsProps) {
   const { lang, t } = useI18n();
   const isKo = lang === "ko";
-  const [editingProvider, setEditingProvider] = useState<MessengerProvider | null>(null);
-  const [draft, setDraft] = useState<ProviderDraft>(() => emptyDraft());
+  const [editingProvider, setEditingProvider] = useState<MessengerProvider | null>(
+    initialEditingProvider,
+  );
+  const [draft, setDraft] = useState<ProviderDraft>(() =>
+    emptyDraft(initialEditingProvider ?? "telegram"),
+  );
   const [testingProvider, setTestingProvider] = useState<MessengerProvider | null>(null);
   const [testChannelId, setTestChannelId] = useState("");
   const [testResult, setTestResult] = useState<{

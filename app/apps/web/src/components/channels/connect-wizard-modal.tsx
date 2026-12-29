@@ -383,12 +383,15 @@ export function ConnectWizardModal({
       }
       if (Array.isArray(current.oauthConfiguredProviders)) {
         setDiscoveredOAuthProviders(current.oauthConfiguredProviders);
-        if (!current.oauthConfiguredProviders.includes(kind) && trimmedClientId.length < 4) {
+        if (trimmedClientId.length < 4 && !current.oauthConfiguredProviders.includes(kind)) {
           setError(
             "이 서비스의 브라우저 연결 설정이 준비되지 않았어요. credentials.json을 불러오거나 Client ID를 입력해 주세요.",
           );
           return;
         }
+      } else if (trimmedClientId.length < 4) {
+        setError("브라우저 연결 설정 상태를 확인하지 못했어요. 잠시 후 다시 시도해 주세요.");
+        return;
       }
       prevUpdatedAtRef.current =
         current.connectors.find((c) => c.id === connectorId)?.updatedAt ?? null;
