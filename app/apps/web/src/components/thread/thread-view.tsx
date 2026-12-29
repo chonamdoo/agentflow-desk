@@ -77,7 +77,7 @@ import {
   useSnapshotData,
   useTranscript,
 } from "@/lib/queries";
-import { useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
+import { isShowingSideChatParent, useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { checksRunning } from "@/lib/transcript/checks";
 import { activeTurn, hasLoadedRootTurn } from "@/lib/transcript/reducer";
@@ -174,6 +174,7 @@ function QuestionFollowUpComposer({
     <div data-testid="question-dual-composer" className="mt-2">
       <SessionComposer
         session={session}
+        questionFollowUp
         running={running}
         checking={checking}
         extraOptions={extraOptions}
@@ -234,11 +235,14 @@ function QuestionFollowUpComposer({
           const text = (input.text ?? "").trim();
           if (!text) return;
           const epoch = getComposerDraftAuthEpoch();
+          const askedFrom = window.location.pathname;
           const prompt = formatQuestionSideChatPrompt(payload, activeStepIndex, text);
           setSendingSideChat(true);
           try {
             const res = await client.startSideChat(session.id, { question: prompt });
             if (epoch !== getComposerDraftAuthEpoch()) return;
+            if (window.location.pathname !== askedFrom) return;
+            if (!isShowingSideChatParent(session.id)(useLayoutStore.getState())) return;
             openSideChat(session.id, res.sessionId);
             toast.success("원래 질문과 실행을 유지한 채 보조 대화에서 추가 질문에 답해요.");
           } finally {

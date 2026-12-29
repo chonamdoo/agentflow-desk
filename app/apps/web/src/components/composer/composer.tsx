@@ -522,6 +522,7 @@ export function SessionComposer({
   extraOptions,
   allowSideChat,
   compact = false,
+  questionFollowUp = false,
   onMessageSent,
   beforeSend,
   onSendSuccess,
@@ -541,6 +542,7 @@ export function SessionComposer({
   extraOptions?: ReactNode;
   allowSideChat?: boolean;
   compact?: boolean;
+  questionFollowUp?: boolean;
   onMessageSent?: () => void;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
   onSendSuccess?: (projectId: string | null) => void;
@@ -1121,7 +1123,7 @@ export function SessionComposer({
           homeMentions,
         }}
         placeholder={
-          compact
+          compact || questionFollowUp
             ? t("composer.sideChatPlaceholder")
             : running
               ? t("composer.placeholder.running")

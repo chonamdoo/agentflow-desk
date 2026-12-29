@@ -472,6 +472,39 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await expect(page.getByTestId("question-dock-header")).toHaveText("질문 2 / 3");
     await page.getByTestId("question-dock-option-0").click();
     await page.getByTestId("question-dock-option-1").click();
+    const followUp = page.getByTestId("question-dual-composer").locator("[data-composer-editor]");
+    const extraText = "두 선택지는 어떻게 다른가요?";
+    const longAnswer = "알림을 요청합니다.\n".repeat(14).trim();
+    await followUp.fill(extraText);
+    await input.fill(longAnswer);
+    await input.blur();
+    for (const [width, height] of [
+      [344, 882],
+      [884, 852],
+      [512, 768],
+      [568, 320],
+      [844, 390],
+      [320, 480],
+      [390, 844],
+    ]) {
+      await page.setViewportSize({ width, height });
+      await expect(input).toHaveValue(longAnswer);
+      await expectComposerValue(followUp, extraText);
+      await expect(page.getByTestId("question-dock-option-1")).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+      const body = page.getByTestId("question-dock-body");
+      await expect.poll(() => body.evaluate((el) => el.clientHeight)).toBeGreaterThanOrEqual(88);
+      await expect(page.getByTestId("question-dock-submit")).toBeInViewport({ ratio: 1 });
+      await expect(followUp).toBeInViewport({ ratio: 1 });
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth - innerWidth),
+      ).toBeLessThanOrEqual(0);
+    }
+    await followUp.fill("");
+    await input.fill("");
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByTestId("question-dock-submit").click();
     await expect(page.getByTestId("question-dock-header")).toHaveText("질문 3 / 3");
     await expect(page.getByTestId("question-dock-submit")).toHaveText("답변 보내기");
