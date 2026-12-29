@@ -439,4 +439,78 @@ final class SessionHtmlArtifactsTests: XCTestCase {
         XCTAssertEqual(matching, [.changed(sessionId: "s1")])
         XCTAssertTrue(other.isEmpty)
     }
+
+    @MainActor
+    func testRetryableErrorsRecoverOnRefreshAndRetryWhilePreservingSucceededCards() async {
+        let model = SessionHtmlArtifactsModel()
+        let scope = SessionHtmlArtifactScope(
+            sessionId: "s1",
+            hostId: "host-a",
+            origin: "https://desk.tail.ts.net",
+            hostEnvironmentId: "env-a",
+            authContextKey: "host-a:1:standard:1",
+            pairedGeneration: 1,
+            scope: .standard
+        )
+        let okArtifact = makeArtifact(id: art1, name: "ok.html")
+        let flakyArtifact = makeArtifact(id: art2, name: "flaky.html")
+        let okPreview = makePreview(artifactId: art1, title: "ok.html")
+        let flakyPreview = makePreview(artifactId: art2, title: "flaky.html")
+
+        await model.loadList(scope: scope, refreshToken: 0) { _ in [okArtifact, flakyArtifact] }
+        await model.loadPreview(for: okArtifact, scope: scope, itemId: "m1") { _, _, _ in okPreview }
+        await model.loadPreview(for: flakyArtifact, scope: scope, itemId: "m1") { _, _, _ in
+            throw SessionHtmlArtifactPreviewError.conflict(code: "preview_changed")
+        }
+        model.setShowRaw(true, for: okArtifact.id)
+        model.setExpanded(true, for: okArtifact.id)
+
+        XCTAssertEqual(model.errorsByArtifactId[flakyArtifact.id], .conflict(code: "preview_changed"))
+        XCTAssertEqual(model.retryNonce(for: flakyArtifact.id), 0)
+
+        await model.loadList(scope: scope, refreshToken: 0) { _ in [okArtifact, flakyArtifact] }
+        XCTAssertEqual(model.errorsByArtifactId[flakyArtifact.id], .conflict(code: "preview_changed"))
+        XCTAssertEqual(model.retryNonce(for: flakyArtifact.id), 0)
+
+        await model.loadList(scope: scope, refreshToken: 1) { _ in [okArtifact, flakyArtifact] }
+        XCTAssertNil(model.errorsByArtifactId[flakyArtifact.id])
+        XCTAssertEqual(model.retryNonce(for: flakyArtifact.id), 1)
+        XCTAssertEqual(model.previewsByArtifactId[okArtifact.id]?.rawSource, rawHtml)
+        XCTAssertTrue(model.isExpanded(okArtifact.id))
+        XCTAssertTrue(model.isShowingRaw(okArtifact.id))
+        XCTAssertEqual(model.retryNonce(for: okArtifact.id), 0)
+
+        await model.loadPreview(for: flakyArtifact, scope: scope, itemId: "m1") { _, _, _ in
+            throw SessionHtmlArtifactPreviewError.failed(statusCode: 503, message: "unavailable")
+        }
+        XCTAssertEqual(model.errorsByArtifactId[flakyArtifact.id], .failed(statusCode: 503, message: "unavailable"))
+        model.retryPreview(flakyArtifact.id)
+        XCTAssertNil(model.errorsByArtifactId[flakyArtifact.id])
+        XCTAssertEqual(model.retryNonce(for: flakyArtifact.id), 2)
+        await model.loadPreview(for: flakyArtifact, scope: scope, itemId: "m1") { _, _, _ in flakyPreview }
+        XCTAssertEqual(model.previewsByArtifactId[flakyArtifact.id]?.title, "flaky.html")
+
+        model.handleHostDisappear()
+        XCTAssertTrue(model.isExpanded(okArtifact.id))
+        XCTAssertEqual(model.previewsByArtifactId[okArtifact.id]?.rawSource, rawHtml)
+        model.setExpanded(false, for: okArtifact.id)
+        XCTAssertTrue(model.previewsByArtifactId.isEmpty)
+        XCTAssertNil(model.expandedArtifactId)
+
+        let art3 = "tres-\(String(repeating: "3", count: 64))"
+        let hugeArtifact = makeArtifact(id: art3, name: "huge.html")
+        model.setHostVisible(true)
+        await model.loadList(scope: scope, refreshToken: 2) { _ in [hugeArtifact] }
+        await model.loadPreview(for: hugeArtifact, scope: scope, itemId: "m1") { _, _, _ in
+            throw SessionHtmlArtifactPreviewError.tooLarge
+        }
+        await model.loadList(scope: scope, refreshToken: 3) { _ in [hugeArtifact] }
+        XCTAssertEqual(model.errorsByArtifactId[hugeArtifact.id], .tooLarge)
+        model.retryPreview(hugeArtifact.id)
+        XCTAssertEqual(model.errorsByArtifactId[hugeArtifact.id], .tooLarge)
+
+        model.handleHostDisappear()
+        XCTAssertTrue(model.groupedByItem.isEmpty)
+        XCTAssertTrue(model.errorsByArtifactId.isEmpty)
+    }
 }

@@ -77,6 +77,15 @@ public enum SessionHtmlArtifactPreviewError: Error, Sendable, Equatable {
     case identityMismatch
     case failed(statusCode: Int?, message: String)
 
+    public var isRetryable: Bool {
+        switch self {
+        case .conflict, .failed:
+            return true
+        case .tooLarge, .unauthorized, .forbidden, .notFound, .invalidPayload, .identityMismatch:
+            return false
+        }
+    }
+
     public var userMessageKo: String {
         switch self {
         case .tooLarge:

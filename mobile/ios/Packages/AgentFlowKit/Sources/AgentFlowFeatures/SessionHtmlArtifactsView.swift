@@ -20,9 +20,25 @@ public final class SessionHtmlArtifactsModel {
     @ObservationIgnored private var generation: UInt64 = 0
     @ObservationIgnored private var lastLoadedRefreshToken: UInt64?
     @ObservationIgnored private var activeListTask: Task<Void, Never>?
-    @ObservationIgnored private var activePreviewTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var retryNonceByArtifactId: [String: UInt64] = [:]
+    @ObservationIgnored private var isHostVisible = true
 
     public init() {}
+
+    public func setHostVisible(_ visible: Bool) {
+        isHostVisible = visible
+    }
+
+    public func handleHostDisappear() {
+        if expandedArtifactId != nil {
+            isHostVisible = false
+            activeListTask?.cancel()
+            activeListTask = nil
+            isLoadingList = false
+        } else {
+            invalidateAll()
+        }
+    }
 
     public func syncScope(_ scope: SessionHtmlArtifactScope) {
         if currentScope != scope {
@@ -37,19 +53,30 @@ public final class SessionHtmlArtifactsModel {
         generation &+= 1
         activeListTask?.cancel()
         activeListTask = nil
-        for task in activePreviewTasks.values {
-            task.cancel()
-        }
-        activePreviewTasks.removeAll()
         groupedByItem.removeAll()
         previewsByArtifactId.removeAll()
         errorsByArtifactId.removeAll()
         loadingArtifactIds.removeAll()
+        retryNonceByArtifactId.removeAll()
         expandedArtifactId = nil
         rawModeArtifactIds.removeAll()
         isLoadingList = false
         hasLoadedList = false
         lastLoadedRefreshToken = nil
+    }
+
+    public func retryNonce(for artifactId: String) -> UInt64 {
+        retryNonceByArtifactId[artifactId, default: 0]
+    }
+
+    public func retryPreview(_ artifactId: String) {
+        guard currentScope?.canLoad == true,
+              let error = errorsByArtifactId[artifactId],
+              error.isRetryable else {
+            return
+        }
+        errorsByArtifactId.removeValue(forKey: artifactId)
+        retryNonceByArtifactId[artifactId, default: 0] &+= 1
     }
 
     public func loadList(
@@ -82,8 +109,12 @@ public final class SessionHtmlArtifactsModel {
                 sessionId: scope.sessionId
             )
             let validIds = Set(nextGrouped.values.flatMap { $0.map(\.id) })
+            let isExplicitRefresh = force || (hasLoadedList && lastLoadedRefreshToken != refreshToken)
             groupedByItem = nextGrouped
             pruneInvalidArtifacts(keeping: validIds)
+            if isExplicitRefresh {
+                clearRetryableErrorsForRefresh()
+            }
             hasLoadedList = true
             lastLoadedRefreshToken = refreshToken
             isLoadingList = false
@@ -125,7 +156,6 @@ public final class SessionHtmlArtifactsModel {
         if previewsByArtifactId[artifact.id] != nil || errorsByArtifactId[artifact.id] != nil {
             return
         }
-        activePreviewTasks[artifact.id]?.cancel()
         let requestGen = generation
         loadingArtifactIds.insert(artifact.id)
         errorsByArtifactId.removeValue(forKey: artifact.id)
@@ -190,6 +220,9 @@ public final class SessionHtmlArtifactsModel {
             expandedArtifactId = artifactId
         } else if expandedArtifactId == artifactId {
             expandedArtifactId = nil
+            if !isHostVisible {
+                invalidateAll()
+            }
         }
     }
 
@@ -219,11 +252,20 @@ public final class SessionHtmlArtifactsModel {
     }
 
     public func dropArtifact(_ artifactId: String) {
-        activePreviewTasks[artifactId]?.cancel()
-        activePreviewTasks.removeValue(forKey: artifactId)
         loadingArtifactIds.remove(artifactId)
         errorsByArtifactId.removeValue(forKey: artifactId)
+        retryNonceByArtifactId.removeValue(forKey: artifactId)
         dropPreviewPresentation(artifactId)
+    }
+
+    private func clearRetryableErrorsForRefresh() {
+        let retryableIds = errorsByArtifactId.compactMap { id, error in
+            error.isRetryable ? id : nil
+        }
+        for id in retryableIds {
+            errorsByArtifactId.removeValue(forKey: id)
+            retryNonceByArtifactId[id, default: 0] &+= 1
+        }
     }
 
     private func dropPreviewPresentation(_ artifactId: String) {
@@ -235,14 +277,11 @@ public final class SessionHtmlArtifactsModel {
     }
 
     private func clearArtifactContent() {
-        for task in activePreviewTasks.values {
-            task.cancel()
-        }
-        activePreviewTasks.removeAll()
         groupedByItem.removeAll()
         previewsByArtifactId.removeAll()
         errorsByArtifactId.removeAll()
         loadingArtifactIds.removeAll()
+        retryNonceByArtifactId.removeAll()
         expandedArtifactId = nil
         rawModeArtifactIds.removeAll()
     }
@@ -274,8 +313,11 @@ struct SessionHtmlArtifactsLifecycle: ViewModifier {
             .onChange(of: scope, initial: true) { _, nextScope in
                 model.syncScope(nextScope)
             }
+            .onAppear {
+                model.setHostVisible(true)
+            }
             .onDisappear {
-                model.invalidateAll()
+                model.handleHostDisappear()
             }
             .task(id: refreshKey) {
                 guard scope.canLoad, let workspace else {
@@ -311,9 +353,10 @@ struct SessionHtmlArtifactCardsView: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 ForEach(validArtifacts) { artifact in
                     let cardKey = "\(scope.identityKey)|\(itemId)|\(artifact.id)"
+                    let taskKey = "\(cardKey)|\(model.retryNonce(for: artifact.id))"
                     cardRow(artifact: artifact, palette: palette)
                         .id(cardKey)
-                        .task(id: cardKey) {
+                        .task(id: taskKey) {
                             guard let workspace else {
                                 model.dropArtifact(artifact.id)
                                 return
@@ -340,21 +383,32 @@ struct SessionHtmlArtifactCardsView: View {
     @ViewBuilder
     private func cardRow(artifact: SessionArtifact, palette: AgentFlowPalette) -> some View {
         if let error = model.errorsByArtifactId[artifact.id] {
-            Text(error.userMessageKo)
-                .font(AgentFlowFont.xxs)
-                .foregroundStyle(palette.fg3)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, AgentFlowSpace.u3)
-                .padding(.vertical, AgentFlowSpace.u2)
-                .background(
-                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                        .fill(palette.s2)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                        .stroke(palette.line, lineWidth: 1)
-                )
-                .accessibilityIdentifier("session-html-artifact-error")
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text(error.userMessageKo)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if error.isRetryable {
+                    Button("다시 시도") {
+                        model.retryPreview(artifact.id)
+                    }
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    .accessibilityIdentifier("session-html-artifact-retry")
+                }
+            }
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u2)
+            .background(
+                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                    .fill(palette.s2)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                    .stroke(palette.line, lineWidth: 1)
+            )
+            .accessibilityIdentifier("session-html-artifact-error")
         } else if let preview = model.previewsByArtifactId[artifact.id] {
             HtmlResultCardView(
                 title: preview.title,
