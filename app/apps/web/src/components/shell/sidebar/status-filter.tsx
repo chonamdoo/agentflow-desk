@@ -27,12 +27,10 @@ const FILTER_OPTIONS: readonly {
 export function StatusFilterCapsules({
   value,
   counts,
-  singleRow = false,
   onChange,
 }: {
   value: SidebarStatusFilter;
   counts: SidebarStatusCounts;
-  singleRow?: boolean;
   onChange: (next: SidebarStatusFilter) => void;
 }) {
   const { t } = useI18n();
@@ -62,23 +60,17 @@ export function StatusFilterCapsules({
               data-active={active ? "true" : "false"}
               aria-pressed={active}
               onClick={() => onChange(option.value)}
-              className={cn(
-                "nara-focus-inset group/flt flex min-w-0 shrink-0 items-center justify-center border-0 bg-transparent p-0 whitespace-nowrap outline-none",
-                singleRow ? "min-h-11 py-1" : "min-h-7",
-              )}
+              className="nara-focus-inset group/flt flex min-h-7 min-w-0 shrink-0 items-center justify-center border-0 bg-transparent p-0 whitespace-nowrap outline-none"
             >
               <span
                 className={cn(
-                  "flex w-full min-w-0 items-center justify-center rounded-[var(--r-pill)] text-[length:var(--t-2xs)] transition-colors",
-                  singleRow ? "min-h-9 gap-1.5 px-2.5 py-1" : "h-7 gap-1.5 px-2",
+                  "flex h-7 w-full min-w-0 items-center justify-center gap-1.5 rounded-[var(--r-pill)] px-2 text-[length:var(--t-2xs)] transition-colors",
                   active
                     ? "bg-[var(--sel)] font-medium text-[var(--fg)]"
                     : "bg-transparent text-[var(--fg3)] group-hover/flt:bg-[var(--hov)] group-hover/flt:text-[var(--fg)]",
                 )}
               >
-                <span className={cn(singleRow ? "min-w-0 truncate" : "whitespace-nowrap")}>
-                  {t(option.labelKey)}
-                </span>
+                <span className="whitespace-nowrap">{t(option.labelKey)}</span>
                 <em className="shrink-0 not-italic tabular-nums text-[var(--fg3)]">{count}</em>
               </span>
             </button>

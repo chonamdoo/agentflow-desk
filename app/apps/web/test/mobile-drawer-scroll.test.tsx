@@ -314,6 +314,27 @@ describe("mobile web drawer layout invariants (#4313)", () => {
       expect(screen.queryByTestId("mobile-bottom-nav")).toBeNull();
       expect(screen.queryByTestId("host-disconnect-banner")).toBeNull();
       expect(screen.getByTestId("usage-connection-notice")).toBeTruthy();
+      expect(screen.queryByTestId("usage-stale-banner")).toBeNull();
+      expect((screen.getByTestId("usage-refresh-btn") as HTMLButtonElement).disabled).toBe(true);
+    });
+  });
+
+  it("does not duplicate connection-lost notice inside desktop usage overlay when only socket closes", async () => {
+    setViewportSize(1440, 900, false);
+    const client = await createDrawerClient();
+    useConnectionStore.setState({ disconnected: false, socket: "closed" });
+    renderRouterApp(["/new"], client);
+
+    await screen.findByTestId("host-disconnect-banner");
+
+    act(() => {
+      useUiStore.getState().setUsageOverlayOpen(true);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("host-disconnect-banner")).toBeTruthy();
+      expect(screen.getByTestId("usage-overlay")).toBeTruthy();
+      expect(screen.queryByTestId("usage-connection-notice")).toBeNull();
     });
   });
 

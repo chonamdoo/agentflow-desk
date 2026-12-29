@@ -767,9 +767,10 @@ export function NaraUsageOverlay({
     [limitsInputs, report, providerDescriptors],
   );
 
+  const showConnectionNotice = offline || (isMobile && connectionLost);
   const staleTargets = useMemo(
-    () => collectStaleUsageTargets(groups, offline, staleErrorTargets),
-    [groups, offline, staleErrorTargets],
+    () => collectStaleUsageTargets(groups, showConnectionNotice, staleErrorTargets),
+    [groups, showConnectionNotice, staleErrorTargets],
   );
 
   const hasPaceTick = useMemo(
@@ -1367,7 +1368,7 @@ export function NaraUsageOverlay({
         )}
 
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-6">
-          {(offline || connectionLost) && (
+          {showConnectionNotice && (
             <p
               role="status"
               data-testid="usage-connection-notice"
@@ -1404,7 +1405,7 @@ export function NaraUsageOverlay({
                 type="button"
                 data-testid="usage-refresh-btn"
                 aria-busy={refreshing}
-                disabled={offline || refreshing}
+                disabled={showConnectionNotice || refreshing}
                 onClick={onRefreshLimits}
                 className="nara-focus-inset flex min-h-12 w-full items-center gap-3 rounded-[var(--r-md)] px-2 text-left text-[length:var(--t-body)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:opacity-40"
               >
@@ -1557,7 +1558,7 @@ export function NaraUsageOverlayHost() {
   }, [navigate, onUsageRoute, resetRefresh, setStoreOpen]);
 
   const handleRefresh = useCallback(() => {
-    if (offline || refreshMutation.isPending) return;
+    if (offline || (viewport.phone && connectionLost) || refreshMutation.isPending) return;
     const waitSeconds = computeEarliestCooldownSeconds(groups, Date.now());
     if (waitSeconds !== null && waitSeconds > 0) {
       setRefreshNotice(
@@ -1577,7 +1578,7 @@ export function NaraUsageOverlayHost() {
         );
       },
     });
-  }, [offline, refreshMutation, groups, lang, localHostName]);
+  }, [offline, viewport.phone, connectionLost, refreshMutation, groups, lang, localHostName]);
 
   const handleNavigate = useCallback(
     (path: string) => {
