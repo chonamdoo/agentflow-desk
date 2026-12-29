@@ -1277,6 +1277,17 @@ class NaraUsageSheetAndBrandTest {
             "reset and pace must not collide horizontally or vertically",
             resetBounds.right <= paceBounds.left - 4.dp || resetBounds.bottom <= paceBounds.top + 0.5.dp,
         )
+
+        compose.onNode(hasScrollAction()).performScrollToNode(hasTestTag("nara-usage-accordion-claude:acc-2:1"))
+        val accordionRow = compose.onNodeWithTag("nara-usage-accordion-claude:acc-2:1").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val accountLabel = compose.onNodeWithText("사무실 계정", useUnmergedTree = true).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val accountStatus = compose.onNodeWithText("12% 남음", useUnmergedTree = true).assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue("collapsed account label must keep readable width", (accountLabel.right - accountLabel.left) >= 60.dp)
+        assertTrue("collapsed account label must stay inside row", accountLabel.right <= accordionRow.right + 0.5.dp)
+        assertTrue(
+            "collapsed account label and status must not collide",
+            accountLabel.right <= accountStatus.left - 4.dp || accountLabel.bottom <= accountStatus.top + 0.5.dp,
+        )
     }
 
     @Test

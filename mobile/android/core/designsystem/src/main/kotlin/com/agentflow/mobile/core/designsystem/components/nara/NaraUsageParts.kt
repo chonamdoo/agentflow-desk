@@ -583,53 +583,69 @@ fun NaraUsageAccountAccordionRow(
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = account.accountLabel,
-                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                color = tokens.fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (subtitle.isNotBlank()) {
+        val labelBlock: @Composable () -> Unit = {
+            Column {
                 Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = tokens.fg3,
-                    maxLines = 1,
+                    text = account.accountLabel,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = tokens.fg,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg3,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
-        if (showLow) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = DsIcons.Warning,
-                    contentDescription = null,
-                    tint = tokens.fg2,
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(
-                    text = "곧 차요",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                    color = tokens.fg2,
-                )
-            }
-        }
-        if (!expanded) {
+        if (expanded) {
+            Box(modifier = Modifier.weight(1f)) { labelBlock() }
+        } else {
             val statusText = when {
                 worstRemaining != null -> "$worstRemaining% 남음"
                 worstReached -> "한도 도달"
                 else -> "아직 몰라요"
             }
-            Text(
-                text = statusText,
-                style = MaterialTheme.typography.labelMedium,
-                color = if (worstRemaining == 0) tokens.failed else tokens.fg3,
-                maxLines = 1,
+            PairWrapRow(
+                modifier = Modifier.weight(1f),
+                leading = labelBlock,
+                trailing = {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (showLow) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = DsIcons.Warning,
+                                    contentDescription = null,
+                                    tint = tokens.fg2,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = "곧 차요",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = tokens.fg2,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (worstRemaining == 0) tokens.failed else tokens.fg3,
+                            maxLines = 1,
+                        )
+                    }
+                },
             )
         }
         Icon(
