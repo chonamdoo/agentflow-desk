@@ -59,28 +59,39 @@ export async function probeHostHealth(
     connectionPeriod: store.connectionPeriod,
     hostInstanceId: store.hostInstanceId,
   };
-  const isSameConnection = () => {
+  const isSameEpochAndPeriod = () => {
     const conn = useConnectionStore.getState();
     return (
       getComposerDraftAuthEpoch() === guard.authEpoch &&
       conn.connectionPeriod === guard.connectionPeriod &&
-      conn.hostInstanceId === guard.hostInstanceId &&
       conn.auth !== "unauthorized"
     );
   };
 
   try {
     const health: HealthResponse = await withTimeout(client.getHealth(), timeoutMs);
-    if (!isSameConnection() || useConnectionStore.getState().hostOriginExpired) {
+    const current = useConnectionStore.getState();
+    if (
+      !isSameEpochAndPeriod() ||
+      current.hostOriginExpired ||
+      (health.instanceId !== undefined &&
+        current.hostInstanceId !== null &&
+        current.hostInstanceId !== health.instanceId)
+    ) {
       return false;
     }
-    useConnectionStore.getState().markHealthy(now(), health);
+    current.markHealthy(now(), health);
     if (wasDisconnected) {
       void queryClient.refetchQueries({ queryKey: snapshotKey });
     }
     return true;
   } catch (error) {
-    if (!isSameConnection()) return false;
+    if (
+      !isSameEpochAndPeriod() ||
+      useConnectionStore.getState().hostInstanceId !== guard.hostInstanceId
+    ) {
+      return false;
+    }
     if (
       error instanceof ApiRequestError &&
       error.status === 403 &&

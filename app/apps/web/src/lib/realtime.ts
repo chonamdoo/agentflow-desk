@@ -1193,7 +1193,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   const retrySnapshot = (error: unknown, retry: () => void) => {
-    if (stopped) return;
+    if (stopped || conn().hostOriginExpired) return;
     if (error instanceof ApiRequestError && error.status >= 400 && error.status < 500) {
       conn().setSocket("closed");
       return;
@@ -1293,10 +1293,16 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   const start = async () => {
+    if (stopped || conn().hostOriginExpired) return;
     const epoch = getComposerDraftAuthEpoch();
     try {
       const snap = await loadInitial();
-      if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized")
+      if (
+        stopped ||
+        epoch !== getComposerDraftAuthEpoch() ||
+        conn().auth === "unauthorized" ||
+        conn().hostOriginExpired
+      )
         return;
       startupRetryDelay = 1000;
       conn().setAuth("ok");
@@ -1308,9 +1314,17 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       connect(snap.seq);
     } catch (error) {
-      if (stopped || epoch !== getComposerDraftAuthEpoch()) return;
+      if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().hostOriginExpired) return;
       if (error instanceof ApiRequestError && error.status === 401) {
         conn().setAuth("unauthorized");
+      }
+      if (
+        error instanceof ApiRequestError &&
+        error.status === 403 &&
+        error.code === "forbidden_host"
+      ) {
+        conn().setSocket("closed");
+        return;
       }
       retrySnapshot(error, () => void start());
     }

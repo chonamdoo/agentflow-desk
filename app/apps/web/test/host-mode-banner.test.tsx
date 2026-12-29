@@ -8,13 +8,25 @@ import { createFetcher } from "@/lib/api/http";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { probeHostHealth, startHostHeartbeat } from "@/lib/host-connection";
+import { useLivePollInterval } from "@/lib/live-poll";
 import { listLiveSurfaces } from "@/lib/live-surface-api";
+import { startRealtime } from "@/lib/realtime";
+import {
+  captureConnectionResponseGuard,
+  isConnectionResponseGuardCurrent,
+} from "@/lib/snapshot-inbox";
 import { purgePersistedComposerDrafts, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
 
 const PROJECT_ID = "proj-host";
+
+function PollProbe() {
+  const ms = useLivePollInterval(15_000, true);
+  return <span data-testid="poll-ms">{String(ms)}</span>;
+}
 
 async function snapshotWithMode(hostMode: HostMode): Promise<Snapshot> {
   const base = await createMockClient().getSnapshot();
@@ -533,6 +545,116 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
       });
       expect(useConnectionStore.getState().hostOriginExpired).toBe(true);
       expect(useConnectionStore.getState().auth).toBe("ok");
+    } finally {
+      useConnectionStore.setState({ auth: "unknown", draftScope: null, hostOriginExpired: false });
+    }
+  });
+
+  it("blocks stale 403 forbidden_host onAuthLoss, accepts rotated-instance 200 health, blocks stale start() overwrite, and stops live-poll on hostOriginExpired", async () => {
+    const clearControlsSpy = vi.spyOn(useTranscriptsStore.getState(), "clearSubagentControls");
+    let resolveStale403!: (res: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveStale403 = resolve;
+          }),
+      ),
+    );
+
+    try {
+      useConnectionStore.setState({
+        auth: "ok",
+        socket: "open",
+        disconnected: false,
+        hostOriginExpired: false,
+        hostInstanceId: "host-1",
+      });
+      const httpClient = createHttpClient("http://afold.localhost:4318");
+      const staleReq = httpClient.sendMessage("sess-1", { text: "old" }, "send", {
+        clientMessageId: "stale-1",
+      });
+      useConnectionStore.getState().resetHostConnection();
+      useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-2" });
+      resolveStale403(
+        new Response("Forbidden host", {
+          status: 403,
+          headers: { "content-type": "text/plain; charset=UTF-8" },
+        }),
+      );
+      await expect(staleReq).rejects.toMatchObject({ status: 403, code: "forbidden_host" });
+      expect(useConnectionStore.getState().hostOriginExpired).toBe(false);
+      expect(clearControlsSpy).toHaveBeenCalledTimes(0);
+
+      const baseClient = createMockClient();
+      const baseHealth = await baseClient.getHealth();
+      const view = renderWithClient(<HostDisconnectBanner />, baseClient);
+      let resolveHealth!: (h: typeof baseHealth) => void;
+      const getHealth = vi.fn(
+        () =>
+          new Promise<typeof baseHealth>((resolve) => {
+            resolveHealth = resolve;
+          }),
+      );
+      useConnectionStore.setState({
+        auth: "ok",
+        socket: "open",
+        disconnected: true,
+        hostOriginExpired: false,
+        hostInstanceId: "host-1",
+      });
+      const healthProbe = probeHostHealth({ ...baseClient, getHealth }, view.queryClient);
+      useConnectionStore.setState({ hostInstanceId: "host-2" });
+      resolveHealth({ ...baseHealth, instanceId: "host-2", hostMode: "normal" });
+      await expect(healthProbe).resolves.toBe(true);
+      expect(useConnectionStore.getState().disconnected).toBe(false);
+      expect(useConnectionStore.getState().hostInstanceId).toBe("host-2");
+
+      useConnectionStore.setState({ disconnected: true, hostInstanceId: "host-2" });
+      const mismatchedProbe = probeHostHealth(
+        {
+          ...baseClient,
+          getHealth: vi.fn(async () => ({ ...baseHealth, instanceId: "host-1" })),
+        },
+        view.queryClient,
+      );
+      await expect(mismatchedProbe).resolves.toBe(false);
+      expect(useConnectionStore.getState().disconnected).toBe(true);
+
+      const guard = captureConnectionResponseGuard();
+      expect(isConnectionResponseGuardCurrent(guard)).toBe(true);
+      useConnectionStore.getState().markHostOriginExpired(Date.now());
+      expect(isConnectionResponseGuardCurrent(guard)).toBe(false);
+
+      const snap = await baseClient.getSnapshot();
+      useConnectionStore.getState().resetHostConnection();
+      useConnectionStore.setState({ auth: "ok", hostInstanceId: "host-2" });
+      let resolveSnapshot!: (s: typeof snap) => void;
+      const stopRealtime = startRealtime(
+        {
+          ...baseClient,
+          getSnapshot: vi.fn(
+            () =>
+              new Promise<typeof snap>((resolve) => {
+                resolveSnapshot = resolve;
+              }),
+          ),
+        },
+        view.queryClient,
+      );
+      useConnectionStore.getState().markHostOriginExpired(Date.now());
+      resolveSnapshot(snap);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(useConnectionStore.getState().hostOriginExpired).toBe(true);
+      stopRealtime();
+
+      useConnectionStore.getState().markHostOriginExpired(Date.now());
+      const pollView = renderWithClient(<PollProbe />, baseClient);
+      expect(pollView.getByTestId("poll-ms").textContent).toBe("false");
+      act(() => useConnectionStore.getState().resetHostConnection());
+      expect(pollView.getByTestId("poll-ms").textContent).toBe("15000");
     } finally {
       useConnectionStore.setState({ auth: "unknown", draftScope: null, hostOriginExpired: false });
     }

@@ -363,18 +363,24 @@ export function createFetcher(
           : payload?.error?.message);
       if (res.status === 403 && epoch === getComposerDraftAuthEpoch()) {
         const currentConn = useConnectionStore.getState();
-        if (
+        const isStaleForbiddenHost =
           errCode === "forbidden_host" &&
-          sentInPeriod === currentConn.connectionPeriod &&
-          sentHostInstanceId === currentConn.hostInstanceId &&
-          currentConn.auth !== "unauthorized"
-        ) {
+          !(
+            sentInPeriod === currentConn.connectionPeriod &&
+            sentHostInstanceId === currentConn.hostInstanceId &&
+            currentConn.auth !== "unauthorized"
+          );
+        if (errCode === "forbidden_host" && !isStaleForbiddenHost) {
           currentConn.markHostOriginExpired(Date.now());
         }
         if (isReadonlyMobileForbiddenResponse(method, path, errCode, errMessage)) {
           useConnectionStore.getState().setViewOnly(sentInPeriod);
         }
-        if (errCode !== undefined && AUTH_LOSS_FORBIDDEN_CODES.has(errCode)) {
+        if (
+          !isStaleForbiddenHost &&
+          errCode !== undefined &&
+          AUTH_LOSS_FORBIDDEN_CODES.has(errCode)
+        ) {
           fetcherOpts.onAuthLoss?.(403, errCode);
         }
       }
