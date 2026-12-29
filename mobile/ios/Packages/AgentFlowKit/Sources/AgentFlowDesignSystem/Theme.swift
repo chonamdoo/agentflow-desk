@@ -474,10 +474,14 @@ public enum AgentFlowLayout {
     public static let statusDotDiameter = GeneratedAgentFlowShell.statusDotSize + statusDotBorder * 2
     public static let tabBarTrackInset: CGFloat = AgentFlowSpace.u1_5
     public static let tabBarActivePillHeight: CGFloat = 54
+    public static let tabBarSelectedBackgroundHeight: CGFloat = tabBarItemHeight
     public static let tabBarOuterHorizontalMargin: CGFloat = AgentFlowSpace.u4
     public static let tabBarBottomPadding = GeneratedAgentFlowShell.tabBottomGap
     public static let tabBarHorizontalMargin = GeneratedAgentFlowShell.tabHorizontalInset
     public static let phoneHeaderHeight: CGFloat = 48
+    public static let phoneNextChevronSize: CGFloat = 14
+    public static let phoneQuestionPrimaryMinWidth: CGFloat = 80
+    public static let phoneQuestionPrimaryVerticalInset: CGFloat = AgentFlowSpace.u0_5
 
     public static func windowControlsInset(window: CGSize, screen: CGSize, top: CGFloat) -> CGFloat {
         guard window.width < screen.width || window.height < screen.height else { return 0 }
@@ -592,9 +596,17 @@ public struct AchromaticPrimaryButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let fillsWidth: Bool
+    private let backgroundMinWidth: CGFloat?
+    private let backgroundVerticalInset: CGFloat
 
-    public init(fillsWidth: Bool = true) {
+    public init(
+        fillsWidth: Bool = true,
+        backgroundMinWidth: CGFloat? = nil,
+        backgroundVerticalInset: CGFloat = 0
+    ) {
         self.fillsWidth = fillsWidth
+        self.backgroundMinWidth = backgroundMinWidth
+        self.backgroundVerticalInset = backgroundVerticalInset
     }
 
     public static func disabledContrastColors(
@@ -613,17 +625,24 @@ public struct AchromaticPrimaryButtonStyle: ButtonStyle {
             .foregroundStyle(isEnabled ? palette.actionInk : disabledColors.foreground)
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.vertical, AgentFlowSpace.u2)
-            .frame(maxWidth: fillsWidth ? .infinity : nil, minHeight: AgentFlowLayout.controlMinHeight)
+            .frame(
+                minWidth: backgroundMinWidth,
+                maxWidth: fillsWidth ? .infinity : nil,
+                minHeight: AgentFlowLayout.controlMinHeight
+            )
             .background {
-                if isEnabled {
-                    shape.fill(
-                        palette.action
-                            .opacity(configuration.isPressed ? 0.88 : 1.0)
-                            .shadow(.drop(color: shadowColor, radius: 2, x: 0, y: 1))
-                    )
-                } else {
-                    shape.fill(disabledColors.background)
+                Group {
+                    if isEnabled {
+                        shape.fill(
+                            palette.action
+                                .opacity(configuration.isPressed ? 0.88 : 1.0)
+                                .shadow(.drop(color: shadowColor, radius: 2, x: 0, y: 1))
+                        )
+                    } else {
+                        shape.fill(disabledColors.background)
+                    }
                 }
+                .padding(.vertical, backgroundVerticalInset)
             }
             .contentShape(shape)
             .scaleEffect(configuration.isPressed && isEnabled && !reduceMotion ? AgentFlowMotion.pressScale : 1.0)

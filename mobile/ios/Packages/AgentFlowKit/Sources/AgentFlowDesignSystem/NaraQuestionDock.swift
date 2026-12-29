@@ -1209,11 +1209,20 @@ public struct NaraQuestionDock: View {
                             .lineLimit(1)
                         if !isLast && !isSending {
                             Image(systemName: "chevron.right")
-                                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                                .font(.system(
+                                    size: isPhone ? AgentFlowLayout.phoneNextChevronSize : AgentFlowComponentSize.iconSm,
+                                    weight: .semibold
+                                ))
                         }
                     }
                 }
-                .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
+                .buttonStyle(
+                    AchromaticPrimaryButtonStyle(
+                        fillsWidth: false,
+                        backgroundMinWidth: isPhone ? AgentFlowLayout.phoneQuestionPrimaryMinWidth : nil,
+                        backgroundVerticalInset: isPhone ? AgentFlowLayout.phoneQuestionPrimaryVerticalInset : 0
+                    )
+                )
                 .fixedSize(horizontal: true, vertical: false)
                 .layoutPriority(2)
                 .disabled(!canPressPrimary)
