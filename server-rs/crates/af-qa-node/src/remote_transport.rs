@@ -410,7 +410,7 @@ pub fn encrypt_tunnel_http_request(
     } else {
         body.len().div_ceil(REMOTE_INNER_CHUNK_MAX_BYTES)
     };
-    let mut frames = Vec::with_capacity(1 + chunk_count);
+    let mut frames = Vec::with_capacity(2 + chunk_count);
     frames.push(
         transport
             .encrypt_frame(
@@ -429,6 +429,11 @@ pub fn encrypt_tunnel_http_request(
                 .map_err(map_secure_error)?,
         );
     }
+    frames.push(
+        transport
+            .encrypt_frame(RemoteFrameKind::End, 0, stream_id, &[], now_secs)
+            .map_err(map_secure_error)?,
+    );
     Ok(frames)
 }
 
@@ -456,11 +461,32 @@ pub fn decrypt_tunnel_http_response(
     let header: TunnelHttpResponseHeader = serde_json::from_slice(&header_frame.payload)
         .map_err(|err| ClientError::InvalidResponse(err.to_string()))?;
     let mut body = Vec::new();
+    let mut ended = false;
     for ct in &ciphertexts[1..] {
         let frame = transport.decrypt_frame(ct).map_err(map_secure_error)?;
-        if frame.header.kind != RemoteFrameKind::HttpDataResponse
-            || frame.header.stream_id != expected_stream_id
-        {
+        if ended {
+            transport.close();
+            return Err(ClientError::Transport(
+                "unexpected encrypted frame after End".to_string(),
+            ));
+        }
+        if frame.header.stream_id != expected_stream_id {
+            transport.close();
+            return Err(ClientError::Transport(
+                "unexpected encrypted response stream_id".to_string(),
+            ));
+        }
+        if frame.header.kind == RemoteFrameKind::End {
+            if !frame.payload.is_empty() {
+                transport.close();
+                return Err(ClientError::Transport(
+                    "encrypted End frame must be empty".to_string(),
+                ));
+            }
+            ended = true;
+            continue;
+        }
+        if frame.header.kind != RemoteFrameKind::HttpDataResponse {
             transport.close();
             return Err(ClientError::Transport(
                 "unexpected encrypted HttpDataResponse frame".to_string(),
@@ -493,6 +519,7 @@ struct SessionState {
     resumption_ticket: Option<RemoteResumptionTicketEnvelope>,
     last_allowed_project_ids: Vec<String>,
     last_project_scope_restricted: bool,
+    last_connection_id: Option<String>,
     last_generation: u64,
     revoked_code: Option<String>,
 }
@@ -504,6 +531,7 @@ impl SessionState {
             resumption_ticket: None,
             last_allowed_project_ids: Vec::new(),
             last_project_scope_restricted: true,
+            last_connection_id: None,
             last_generation: 0,
             revoked_code: None,
         }
@@ -687,11 +715,19 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
             });
         }
         if challenge.session_generation == 0
-            || challenge.session_generation <= state.last_generation
+            || state.last_connection_id.as_deref() == Some(challenge.connection_id.as_str())
         {
             return Err(ClientError::Forbidden {
                 code: "stale_connection_generation".to_string(),
                 message: "coordinator returned stale or zero connection generation".to_string(),
+            });
+        }
+        if !self.config.allow_full_reauth_on_reconnect
+            && challenge.session_generation <= state.last_generation
+        {
+            return Err(ClientError::Forbidden {
+                code: "stale_connection_generation".to_string(),
+                message: "coordinator returned stale connection generation".to_string(),
             });
         }
         if now_ms >= challenge.expires_at_ms {
@@ -731,7 +767,9 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
             self.open_noise_initiator(state, now_ms).await?;
         let now_secs = now_ms / 1_000;
 
-        if let Some(ticket) = usable_ticket {
+        if let Some(ticket) = usable_ticket
+            && challenge.session_generation > state.last_generation
+        {
             let mut resume_payload = RemoteResumePayload {
                 protocol_version: REMOTE_PROTOCOL_VERSION,
                 host_id: self.identity.host_pin.host_id.clone(),
@@ -787,6 +825,7 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
                         });
                     }
                     state.last_generation = next_gen;
+                    state.last_connection_id = Some(challenge.connection_id.clone());
                     state.resumption_ticket = Some(verified.payload().next_ticket.clone());
                     state.active = Some(ActiveSession {
                         connection_id: challenge.connection_id,
@@ -900,13 +939,20 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
             });
         }
         let next_gen = verified.connection_generation();
-        if next_gen <= state.last_generation {
+        if next_gen == 0 || next_gen != challenge.session_generation {
+            return Err(ClientError::Forbidden {
+                code: "stale_connection_generation".to_string(),
+                message: "authenticated connection generation mismatch".to_string(),
+            });
+        }
+        if !self.config.allow_full_reauth_on_reconnect && next_gen <= state.last_generation {
             return Err(ClientError::Forbidden {
                 code: "stale_connection_generation".to_string(),
                 message: "authenticated connection generation did not advance".to_string(),
             });
         }
         state.last_generation = next_gen;
+        state.last_connection_id = Some(challenge.connection_id.clone());
         state.resumption_ticket = verified.payload().resumption_ticket.clone();
         state.last_allowed_project_ids = verified.allowed_project_ids().to_vec();
         state.last_project_scope_restricted = verified.project_scope_restricted();
@@ -1597,9 +1643,67 @@ mod tests {
         challenge: [u8; REMOTE_CHALLENGE_LEN],
     }
 
+    const MOCK_MAX_OPEN_STREAMS: usize = 256;
+    const MOCK_MAX_CLOSED_STREAMS: usize = 1024;
+
     struct ActiveServerConnection {
         device_id: String,
         transport: SecureTransport,
+        open_streams: BTreeSet<u32>,
+        closed_streams: BTreeSet<u32>,
+        closed_stream_order: VecDeque<u32>,
+    }
+
+    impl ActiveServerConnection {
+        fn new(device_id: String, transport: SecureTransport) -> Self {
+            Self {
+                device_id,
+                transport,
+                open_streams: BTreeSet::new(),
+                closed_streams: BTreeSet::new(),
+                closed_stream_order: VecDeque::new(),
+            }
+        }
+
+        fn open_stream(&mut self, stream_id: u32) -> Result<(), ClientError> {
+            if self.open_streams.contains(&stream_id) || self.closed_streams.contains(&stream_id) {
+                return Err(ClientError::HttpStatus {
+                    status: 400,
+                    code: "invalid_frame".to_string(),
+                    message: "duplicate_stream_id".to_string(),
+                    cancel_requested: false,
+                });
+            }
+            if self.open_streams.len() >= MOCK_MAX_OPEN_STREAMS {
+                return Err(ClientError::HttpStatus {
+                    status: 400,
+                    code: "invalid_frame".to_string(),
+                    message: "stream_limit_reached".to_string(),
+                    cancel_requested: false,
+                });
+            }
+            self.open_streams.insert(stream_id);
+            Ok(())
+        }
+
+        fn close_stream(&mut self, stream_id: u32) -> Result<(), ClientError> {
+            if !self.open_streams.remove(&stream_id) {
+                return Err(ClientError::HttpStatus {
+                    status: 400,
+                    code: "invalid_frame".to_string(),
+                    message: "stream_not_open".to_string(),
+                    cancel_requested: false,
+                });
+            }
+            self.closed_streams.insert(stream_id);
+            self.closed_stream_order.push_back(stream_id);
+            while self.closed_stream_order.len() > MOCK_MAX_CLOSED_STREAMS {
+                if let Some(evicted) = self.closed_stream_order.pop_front() {
+                    self.closed_streams.remove(&evicted);
+                }
+            }
+            Ok(())
+        }
     }
 
     #[derive(Clone)]
@@ -1633,6 +1737,7 @@ mod tests {
         delay_next_resume_ms: Option<u64>,
         delay_next_exchange_ms: Option<u64>,
         corrupt_next_response: bool,
+        send_response_end: bool,
         handshake_count: usize,
         auth_count: usize,
         resume_count: usize,
@@ -1678,6 +1783,7 @@ mod tests {
                     delay_next_resume_ms: None,
                     delay_next_exchange_ms: None,
                     corrupt_next_response: false,
+                    send_response_end: true,
                     handshake_count: 0,
                     auth_count: 0,
                     resume_count: 0,
@@ -1725,6 +1831,20 @@ mod tests {
                 noise_keypair: noise_kp,
                 host_pin,
             }
+        }
+
+        async fn simulate_server_restart(&self) {
+            let mut st = self.state.lock().await;
+            let host_id = st.host_id.clone();
+            st.pending.clear();
+            for (_, mut conn) in std::mem::take(&mut st.active) {
+                conn.transport.close();
+            }
+            st.device_ticket_expiry_ms.clear();
+            st.next_generation = 0;
+            let new_key = ResumptionTicketKey::generate().expect("new ticket key");
+            st.ticket_issuer =
+                ResumptionTicketIssuer::new(host_id, new_key, 60).expect("new issuer");
         }
 
         async fn revoke_device(&self, device_id: &str) {
@@ -2138,10 +2258,7 @@ mod tests {
                         .insert(live_peer.device_id.clone(), next_exp);
                     st.active.insert(
                         connection_id.to_string(),
-                        ActiveServerConnection {
-                            device_id: live_peer.device_id,
-                            transport,
-                        },
+                        ActiveServerConnection::new(live_peer.device_id, transport),
                     );
                     return Ok(resp_ct);
                 }
@@ -2217,10 +2334,7 @@ mod tests {
                     .insert(live_peer.device_id.clone(), ticket_exp);
                 st.active.insert(
                     connection_id.to_string(),
-                    ActiveServerConnection {
-                        device_id: live_peer.device_id,
-                        transport,
-                    },
+                    ActiveServerConnection::new(live_peer.device_id, transport),
                 );
                 Ok(resp_ct)
             })
@@ -2263,14 +2377,26 @@ mod tests {
                         .map_err(map_secure_error)?;
                     assert_eq!(open_frame.header.kind, RemoteFrameKind::HttpOpen);
                     let sid = open_frame.header.stream_id;
+                    conn.open_stream(sid)?;
                     let open: TunnelHttpOpen =
                         serde_json::from_slice(&open_frame.payload).expect("valid TunnelHttpOpen");
                     let mut body = Vec::new();
+                    let mut closed = false;
                     for ct in &request_frames[1..] {
                         let frame = conn.transport.decrypt_frame(ct).map_err(map_secure_error)?;
-                        assert_eq!(frame.header.kind, RemoteFrameKind::HttpData);
                         assert_eq!(frame.header.stream_id, sid);
-                        body.extend_from_slice(&frame.payload);
+                        assert!(!closed, "unexpected frame after End");
+                        match frame.header.kind {
+                            RemoteFrameKind::HttpData => {
+                                body.extend_from_slice(&frame.payload);
+                            }
+                            RemoteFrameKind::End => {
+                                assert!(frame.payload.is_empty(), "End payload must be empty");
+                                conn.close_stream(sid)?;
+                                closed = true;
+                            }
+                            other => panic!("unexpected request frame kind: {other:?}"),
+                        }
                     }
                     (sid, open, body)
                 };
@@ -2328,6 +2454,7 @@ mod tests {
                     headers: vec![("content-type".to_string(), "application/json".to_string())],
                 })
                 .unwrap();
+                let send_response_end = st.send_response_end;
                 let conn = st.active.get_mut(connection_id).expect("active conn");
                 let mut frames = Vec::new();
                 frames.push(
@@ -2351,6 +2478,13 @@ mod tests {
                                 chunk,
                                 now_secs,
                             )
+                            .map_err(map_secure_error)?,
+                    );
+                }
+                if send_response_end {
+                    frames.push(
+                        conn.transport
+                            .encrypt_frame(RemoteFrameKind::End, 0, stream_id, &[], now_secs)
                             .map_err(map_secure_error)?,
                     );
                 }
@@ -3437,5 +3571,269 @@ mod tests {
             .expect("run_once succeeds");
         assert!(matches!(outcome, RunOnceOutcome::Reported { .. }));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn sequential_257_requests_close_streams_and_accept_response_end() {
+        let coord = MockCoordinator::new("gcp-pm-seoul", 10_000);
+        let id = coord
+            .enroll_device("mac-qa-257", RemoteRole::QaNode, vec!["proj-1".to_string()])
+            .await;
+        let transport = Arc::new(EncryptedRemoteTransport::new(
+            id,
+            EncryptedRemoteTransportConfig::opt_in("gcp-pm-seoul".to_string())
+                .with_clock(Arc::new(|| 10_000)),
+            Arc::clone(&coord),
+        ));
+
+        for idx in 0..257u32 {
+            if idx == 100 {
+                coord.state.lock().await.send_response_end = false;
+            } else if idx == 150 {
+                coord.state.lock().await.send_response_end = true;
+            }
+            let h = transport.health().await.expect("health request succeeds");
+            assert_eq!(h.ok, Some(true));
+        }
+
+        let st = coord.state.lock().await;
+        assert_eq!(st.auth_count, 1);
+        assert_eq!(st.handshake_count, 1);
+        assert_eq!(st.exchange_count, 257);
+        assert!(st.active.values().all(|conn| conn.open_streams.is_empty()));
+        drop(st);
+
+        let id_bad = coord
+            .enroll_device(
+                "mac-qa-bad-end",
+                RemoteRole::QaNode,
+                vec!["proj-1".to_string()],
+            )
+            .await;
+        let mut init =
+            NoiseInitiator::new(&id_bad.noise_keypair, id_bad.host_pin.clone()).expect("init");
+        let msg1 = init.write_msg1().expect("msg1");
+        let ch = coord
+            .open_handshake(RemoteHandshakeHello {
+                protocol_version: REMOTE_PROTOCOL_VERSION,
+                msg1: RedactedBytes(msg1),
+            })
+            .await
+            .expect("open");
+        let (unauth_c, hh) = init
+            .read_msg2(
+                ch.msg2.as_slice(),
+                *ch.session_id.as_bytes(),
+                0,
+                10,
+                RekeyPolicy::default(),
+            )
+            .expect("read_msg2");
+        let mut auth_payload = RemoteAuthPayload {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: id_bad.host_pin.host_id.clone(),
+            host_key_epoch: id_bad.host_pin.host_key_epoch,
+            device_id: id_bad.device_id.clone(),
+            device_key_epoch: id_bad.device_key_epoch,
+            noise_handshake_hash: RedactedArray(hh),
+            connection_id: ch.connection_id.clone(),
+            session_generation: ch.session_generation,
+            challenge: ch.challenge,
+            expires_at_ms: ch.expires_at_ms,
+            signature: RedactedBytes(Vec::new()),
+        };
+        let transcript = auth_signing_transcript(&auth_payload).expect("tx");
+        auth_payload.signature =
+            RedactedBytes(id_bad.identity_keypair.sign(&transcript).unwrap().to_vec());
+        let mut unauth_c = unauth_c;
+        let auth_ct = unauth_c
+            .encrypt_control_frame(RemoteFrameKind::Auth, &auth_payload.encode().unwrap(), 10)
+            .expect("enc auth");
+        let auth_ok_ct = coord
+            .send_control(&ch.connection_id, auth_ct)
+            .await
+            .expect("send auth");
+        let (mut client_t, _) = unauth_c
+            .complete_initiator_auth_ok(
+                &auth_ok_ct,
+                &id_bad.host_pin.host_id,
+                id_bad.host_pin.host_key_epoch,
+                &id_bad.device_id,
+                id_bad.device_key_epoch,
+            )
+            .expect("auth ok");
+        let hdr = serde_json::to_vec(&TunnelHttpResponseHeader {
+            status: 200,
+            headers: Vec::new(),
+        })
+        .unwrap();
+        let bad_frames = {
+            let mut st = coord.state.lock().await;
+            let conn = st.active.get_mut(&ch.connection_id).unwrap();
+            vec![
+                conn.transport
+                    .encrypt_frame(RemoteFrameKind::HttpResponse, 0, 1, &hdr, 10)
+                    .unwrap(),
+                conn.transport
+                    .encrypt_frame(RemoteFrameKind::End, 0, 1, b"nonempty", 10)
+                    .unwrap(),
+            ]
+        };
+        assert!(matches!(
+            decrypt_tunnel_http_response(&mut client_t, 1, &bad_frames),
+            Err(ClientError::Transport(_))
+        ));
+
+        let mut client_t2 = {
+            let id_bad2 = coord
+                .enroll_device(
+                    "mac-qa-bad-trail",
+                    RemoteRole::QaNode,
+                    vec!["proj-1".to_string()],
+                )
+                .await;
+            let mut init2 =
+                NoiseInitiator::new(&id_bad2.noise_keypair, id_bad2.host_pin.clone()).unwrap();
+            let msg1 = init2.write_msg1().unwrap();
+            let ch2 = coord
+                .open_handshake(RemoteHandshakeHello {
+                    protocol_version: REMOTE_PROTOCOL_VERSION,
+                    msg1: RedactedBytes(msg1),
+                })
+                .await
+                .unwrap();
+            let (mut unauth2, hh2) = init2
+                .read_msg2(
+                    ch2.msg2.as_slice(),
+                    *ch2.session_id.as_bytes(),
+                    0,
+                    10,
+                    RekeyPolicy::default(),
+                )
+                .unwrap();
+            let mut ap2 = RemoteAuthPayload {
+                protocol_version: REMOTE_PROTOCOL_VERSION,
+                host_id: id_bad2.host_pin.host_id.clone(),
+                host_key_epoch: id_bad2.host_pin.host_key_epoch,
+                device_id: id_bad2.device_id.clone(),
+                device_key_epoch: id_bad2.device_key_epoch,
+                noise_handshake_hash: RedactedArray(hh2),
+                connection_id: ch2.connection_id.clone(),
+                session_generation: ch2.session_generation,
+                challenge: ch2.challenge,
+                expires_at_ms: ch2.expires_at_ms,
+                signature: RedactedBytes(Vec::new()),
+            };
+            let tx2 = auth_signing_transcript(&ap2).unwrap();
+            ap2.signature = RedactedBytes(id_bad2.identity_keypair.sign(&tx2).unwrap().to_vec());
+            let ct2 = unauth2
+                .encrypt_control_frame(RemoteFrameKind::Auth, &ap2.encode().unwrap(), 10)
+                .unwrap();
+            let ok2 = coord.send_control(&ch2.connection_id, ct2).await.unwrap();
+            let (ct_out, _) = unauth2
+                .complete_initiator_auth_ok(
+                    &ok2,
+                    &id_bad2.host_pin.host_id,
+                    id_bad2.host_pin.host_key_epoch,
+                    &id_bad2.device_id,
+                    id_bad2.device_key_epoch,
+                )
+                .unwrap();
+            (ch2.connection_id, ct_out)
+        };
+        let bad_trail = {
+            let mut st = coord.state.lock().await;
+            let conn = st.active.get_mut(&client_t2.0).unwrap();
+            vec![
+                conn.transport
+                    .encrypt_frame(RemoteFrameKind::HttpResponse, 0, 1, &hdr, 10)
+                    .unwrap(),
+                conn.transport
+                    .encrypt_frame(RemoteFrameKind::End, 0, 1, &[], 10)
+                    .unwrap(),
+                conn.transport
+                    .encrypt_frame(RemoteFrameKind::HttpDataResponse, 0, 1, b"late", 10)
+                    .unwrap(),
+            ]
+        };
+        assert!(matches!(
+            decrypt_tunnel_http_response(&mut client_t2.1, 1, &bad_trail),
+            Err(ClientError::Transport(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn server_restart_resets_generation_to_1_and_recovers_via_full_reauth() {
+        let coord = MockCoordinator::new("gcp-pm-seoul", 10_000);
+        let id = coord
+            .enroll_device(
+                "mac-qa-restart-gen",
+                RemoteRole::QaNode,
+                vec!["proj-1".to_string()],
+            )
+            .await;
+        let transport = Arc::new(EncryptedRemoteTransport::new(
+            id,
+            EncryptedRemoteTransportConfig::opt_in("gcp-pm-seoul".to_string())
+                .with_clock(Arc::new(|| 10_000)),
+            Arc::clone(&coord),
+        ));
+
+        assert!(transport.health().await.is_ok());
+        assert_eq!(transport.active_connection_generation().await, Some(1));
+
+        transport.simulate_transport_drop().await;
+        assert!(transport.health().await.is_ok());
+        assert_eq!(transport.active_connection_generation().await, Some(2));
+        assert_eq!(coord.state.lock().await.auth_count, 1);
+        assert_eq!(coord.state.lock().await.resume_count, 1);
+
+        coord.simulate_server_restart().await;
+        transport.simulate_transport_drop().await;
+        assert!(transport.health().await.is_ok());
+        assert_eq!(transport.active_connection_generation().await, Some(1));
+        assert!(!transport.is_revoked().await);
+        assert_eq!(coord.state.lock().await.auth_count, 2);
+
+        assert!(transport.health().await.is_ok());
+        assert_eq!(transport.active_connection_generation().await, Some(1));
+
+        let id_strict = coord
+            .enroll_device(
+                "mac-qa-restart-strict",
+                RemoteRole::QaNode,
+                vec!["proj-1".to_string()],
+            )
+            .await;
+        let strict_transport = Arc::new(EncryptedRemoteTransport::new(
+            id_strict,
+            EncryptedRemoteTransportConfig::opt_in("gcp-pm-seoul".to_string())
+                .with_full_reauth_on_reconnect(false)
+                .with_clock(Arc::new(|| 10_000)),
+            Arc::clone(&coord),
+        ));
+        assert!(strict_transport.health().await.is_ok());
+        strict_transport.simulate_transport_drop().await;
+        assert!(strict_transport.health().await.is_ok());
+        let strict_gen_before = strict_transport
+            .active_connection_generation()
+            .await
+            .unwrap();
+        assert!(strict_gen_before >= 2);
+        coord.simulate_server_restart().await;
+        strict_transport.simulate_transport_drop().await;
+        assert!(matches!(
+            strict_transport.health().await,
+            Err(ClientError::Forbidden { ref code, .. }) if code == "stale_connection_generation"
+        ));
+
+        coord.revoke_device("mac-qa-restart-gen").await;
+        coord.simulate_server_restart().await;
+        transport.simulate_transport_drop().await;
+        assert!(matches!(
+            transport.health().await,
+            Err(ClientError::Forbidden { ref code, .. }) if code == "device_revoked"
+        ));
+        assert!(transport.is_revoked().await);
     }
 }
