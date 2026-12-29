@@ -157,7 +157,20 @@ fn write_fake_claude(bin_dir: &Path, ver_file: &Path) {
 
 fn write_fake_af_exit_78(bin_dir: &Path, data_dir: &Path) {
     let af_path = bin_dir.join("af");
-    let script = "#!/bin/sh\nif [ \"$1\" = \"install\" ]; then\n  printf 'kit_upgrade_blocked: active run\\n' >&2\n  exit 78\nfi\nexit 0\n";
+    let script = r#"#!/bin/sh
+state_root="${XDG_STATE_HOME:?}/agent-flow"
+case "$1" in
+  state-root)
+    printf '{"resolved":"%s","source":"xdg"}\n' "$state_root"
+    ;;
+  install)
+    [ "$AGENT_FLOW_STATE_ROOT" = "$state_root" ] || exit 2
+    [ "$2" = "--root" ] && [ -d "$3" ] || exit 2
+    printf 'kit_upgrade_blocked: active run\n' >&2
+    exit 78
+    ;;
+esac
+"#;
     fs::write(&af_path, script).expect("write fake af");
     let mut perms = fs::metadata(&af_path).expect("af meta").permissions();
     perms.set_mode(0o755);
