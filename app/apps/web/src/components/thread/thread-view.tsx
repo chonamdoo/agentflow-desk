@@ -1098,7 +1098,11 @@ export function ThreadView({
         </div>
       )}
       {error ? (
-        <EmptyState icon={<Sparkles />} title="Couldn't load this session" className="flex-1">
+        <EmptyState
+          icon={<Sparkles />}
+          title="Couldn't load this session"
+          className="min-h-0 flex-1 overflow-y-auto"
+        >
           {error.message}
         </EmptyState>
       ) : hasItems && visibleTranscript && threadId ? (
@@ -1157,11 +1161,14 @@ export function ThreadView({
           )}
         </div>
       ) : isLoading || !transcript || !threadId ? (
-        <div className="flex-1">
+        <div className="min-h-0 flex-1 overflow-y-auto scroll-thin">
           <TranscriptSkeleton />
         </div>
       ) : (
-        <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin">
+        <div
+          data-thread-empty-scroll="true"
+          className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-[calc(var(--s7u)+var(--s2u))] scroll-thin"
+        >
           {empty}
           {requestCards && (
             <div className="mx-auto w-full max-w-[680px] px-6 pb-6 max-md:px-4">{requestCards}</div>
