@@ -62,9 +62,13 @@ import {
 import { useMcpOwnerAccess } from "@/components/mcp-marketplace/use-mcp-owner-access";
 import { LIVE_BOTS, useSidebarBots } from "@/components/shell/sidebar/sidebar-bots";
 import { useClient } from "@/lib/api";
+import { useClientDisconnected } from "@/lib/offline-guard";
 import { cn } from "@/lib/utils";
+import { useConnectionStore } from "@/stores/connection";
 import {
+  checkExternalBotRoomAccess,
   connectionsCapabilitiesQuery,
+  externalBotRoomNamesQuery,
   externalPairedBotsQuery,
   issueExternalBotPairingCode,
   pairExternalBot,
@@ -167,6 +171,8 @@ export function ConnectionsHub({
 }: ConnectionsHubProps) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const serverDisconnected = useClientDisconnected();
+  const roomAuthRequired = useConnectionStore((s) => s.auth === "unauthorized");
   const owner = useMcpOwnerAccess();
   const sidebarBots = useSidebarBots(LIVE_BOTS && botsProp === undefined);
   const bots = useMemo<readonly BotOptionItem[]>(() => {
@@ -240,6 +246,10 @@ export function ConnectionsHub({
   const externalBotsQuery = useQuery({
     ...externalPairedBotsQuery,
     enabled: activeTab === "external-bots" && useLiveExternalBots,
+  });
+  const externalRoomNamesQuery = useQuery({
+    ...externalBotRoomNamesQuery,
+    enabled: activeTab === "external-bots" && useLiveExternalBots && !serverDisconnected && !roomAuthRequired,
   });
   const unifiedQuery = useQuery(unifiedConnectorsQuery);
   const messengerQuery = useQuery({
@@ -326,7 +336,12 @@ export function ConnectionsHub({
       capabilitiesQuery.refetch(),
       ...(activeTab === "mcp" ? [catalogQuery.refetch(), installsQuery.refetch()] : []),
       ...(activeTab === "external-bots" && useLiveExternalBots
-        ? [externalBotsQuery.refetch()]
+        ? [
+            externalBotsQuery.refetch(),
+            ...(!serverDisconnected && !roomAuthRequired
+              ? [externalRoomNamesQuery.refetch()]
+              : []),
+          ]
         : []),
       refreshChannels(cancelPending),
     ]);
@@ -655,8 +670,9 @@ export function ConnectionsHub({
   const resolvedExternalBots = useMemo<readonly ExternalBotEntry[]>(() => {
     if (pairedExternalBots !== undefined) return pairedExternalBots;
     if (externalBotsQuery.data?.kind !== "ok") return [];
-    return externalBotsQuery.data.bots.map(mapExternalPairedBotToEntry);
-  }, [pairedExternalBots, externalBotsQuery.data]);
+    const roomNames = externalRoomNamesQuery.data;
+    return externalBotsQuery.data.bots.map((bot) => mapExternalPairedBotToEntry(bot, roomNames));
+  }, [pairedExternalBots, externalBotsQuery.data, externalRoomNamesQuery.data]);
 
   const externalBotsLoadState: ExternalBotsLoadState = !useLiveExternalBots
     ? "ok"
@@ -826,7 +842,8 @@ export function ConnectionsHub({
                 unifiedQuery.isFetching ||
                 messengerQuery.isFetching ||
                 (activeTab === "mcp" && (catalogQuery.isFetching || installsQuery.isFetching)) ||
-                (activeTab === "external-bots" && externalBotsQuery.isFetching)) &&
+                (activeTab === "external-bots" &&
+                  (externalBotsQuery.isFetching || externalRoomNamesQuery.isFetching))) &&
                 "animate-spin",
             )}
             aria-hidden="true"
@@ -2043,7 +2060,9 @@ export function ConnectionsHub({
           onRetryLoad={() => {
             void Promise.all([
               capabilitiesQuery.refetch(),
-              ...(useLiveExternalBots ? [externalBotsQuery.refetch()] : []),
+              ...(useLiveExternalBots
+                ? [externalBotsQuery.refetch(), externalRoomNamesQuery.refetch()]
+                : []),
             ]);
           }}
           onIssuePairingCode={useLiveExternalBots ? issueExternalBotPairingCode : undefined}
@@ -2051,7 +2070,12 @@ export function ConnectionsHub({
             useLiveExternalBots
               ? async (input) => {
                   const paired = await pairExternalBot(input);
-                  await externalBotsQuery.refetch();
+                  await Promise.all([
+                    externalBotsQuery.refetch(),
+                    ...(!serverDisconnected && !roomAuthRequired
+                      ? [externalRoomNamesQuery.refetch()]
+                      : []),
+                  ]);
                   return paired;
                 }
               : undefined
@@ -2061,6 +2085,9 @@ export function ConnectionsHub({
               ? (botId) => handleRevokeExternalBot(botId)
               : undefined
           }
+          serverDisconnected={serverDisconnected}
+          roomAuthRequired={roomAuthRequired}
+          onCheckRoomAccess={useLiveExternalBots ? checkExternalBotRoomAccess : undefined}
           onOpenRoom={onOpenExternalBotRoom}
         />
       ) : null}
