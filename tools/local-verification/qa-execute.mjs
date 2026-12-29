@@ -106,13 +106,20 @@ const sidebarTest = 'app/apps/web/test/sidebar-project-group-layout.test.tsx'
 const executionTest = 'tools/local-verification/qa-execute.test.mjs'
 const webProbesFile = 'tools/local-verification/qa-web-probes.mjs'
 const commandFiles = ['tools/local-verification/qa-execute.mjs',executionTest,'tools/local-verification/qa-run.md',webProbesFile]
+const designInputs = [
+  'app/apps/web/src/styles/generated-tokens.css',
+  'app/apps/web/src/styles/generated-spacing.css'
+]
 const catalogFiles = [
+  'docs/design/nara/composer.css',
+  'docs/design/nara/composer.js',
   'docs/design/nara/check-feature-links.mjs',
   'docs/design/nara/index.html',
   'docs/design/nara/Nara-피처맵.html',
   'docs/design/nara/Nara-설정-비교.html'
 ]
 const designFiles = [
+  'docs/design/nara/composer.css',
   'docs/design/nara/check.mjs',
   'docs/design/nara/components.html',
   'docs/design/nara/ui.css',
@@ -511,9 +518,9 @@ const catalog = [{
 },{
   id:'sidebar',files:[sidebar,sidebarTest],checks:['focused','pair','mutation'],probes:sidebarProbes
 },{
-  id:'design-catalog',files:catalogFiles,checks:['focused','pair'],probes:designCatalogProbes
+  id:'design-catalog',files:catalogFiles,inputs:designInputs,checks:['focused','pair'],probes:designCatalogProbes
 },{
-  id:'design-preview',files:designFiles,checks:['focused','pair'],probes:designProbes
+  id:'design-preview',files:designFiles,inputs:designInputs,checks:['focused','pair'],probes:designProbes
 },{
   id:'pm-composer',files:pmComposerFiles,reviewTests:pmComposerReviewTests,checks:['focused','pair'],probes:pmComposerProbes
 },{
@@ -597,10 +604,12 @@ function coverage(changes, fixtures) {
     const extra = planQa({changes:[item],fixtures}).extra
     for (const path of new Set([item.oldPath ?? item.path,item.path])) {
       for (const id of extra) {
-        const target = catalog.find(entry=>entry.files.includes(path) && entry.checks.includes(id))
-        if (!target) { uncovered.add(`uncovered:${id}:${path}`); continue }
-        if (!requested.has(target)) requested.set(target,new Set())
-        requested.get(target).add(id)
+        const targets = catalog.filter(entry=>entry.files.includes(path) && entry.checks.includes(id))
+        if (!targets.length) uncovered.add(`uncovered:${id}:${path}`)
+        for (const target of targets) {
+          if (!requested.has(target)) requested.set(target,new Set())
+          requested.get(target).add(id)
+        }
       }
     }
   }
@@ -621,7 +630,7 @@ function reviewHoldsFor(changes, targets) {
 
 function handlersFor(targets, ids, context) {
   const built = targets.map(target => ({...target,handlers:target.probes(context)}))
-  const files = [...new Set([commandFiles[0],webProbesFile,...targets.flatMap(target => target.files)])]
+  const files = [...new Set([commandFiles[0],webProbesFile,...targets.flatMap(target => target.files.concat(target.inputs ?? []))])]
   const tools = {node:process.version,...Object.fromEntries(files.map(file => {
     const full = join(context.root,file)
     return [file,existsSync(full) ? digest(readFileSync(full)) : 'missing']

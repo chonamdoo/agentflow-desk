@@ -218,6 +218,50 @@ try {
         }, screen === "answerLong");
         assert.deepEqual(frames, sizes.map(value => [value, value]), variant + theme);
         measured += frames.length;
+        if (screen !== "answerLong") continue;
+        url.searchParams.set("screen", "listen");
+        url.searchParams.set("recording", "1");
+        await index.goto(url.href);
+        const voice = body.locator(".voiceComposer");
+        await voice.waitFor();
+        for (const size of ["280x280", "320x568", "667x200"]) {
+          await index.selectOption("#size", size);
+          await voice.evaluate(async (el, [preset, color]) => {
+            await new Promise(requestAnimationFrame);
+            await new Promise(requestAnimationFrame);
+            const wave = el.querySelector("nara-waveform");
+            const view = el.closest(".otherbody,.phonebody").getBoundingClientRect();
+            const rect = el.getBoundingClientRect();
+            const style = getComputedStyle(el);
+            const expected = document.createElement("span");
+            expected.style.color = color;
+            el.after(expected);
+            const edge = getComputedStyle(expected).color;
+            expected.remove();
+            const controls = [wave, ...el.querySelectorAll("button")].map(node => node.getBoundingClientRect());
+            if (innerWidth + "x" + innerHeight !== preset || wave.scrollWidth > wave.clientWidth || !wave.clientWidth
+              || rect.bottom > view.bottom + 1 || rect.top < view.top - 1
+              || style.outlineStyle !== "solid" || style.outlineWidth !== "1px" || style.outlineColor !== edge
+              || el.scrollWidth > el.clientWidth || controls.length !== 3
+              || controls.some((a, i) => !a.width || !a.height || a.left < rect.left - 1 || a.right > rect.right + 1
+                || a.top < rect.top - 1 || a.bottom > rect.bottom + 1 || controls.slice(i + 1).some(b =>
+                  a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top))) {
+              throw Error("녹음 파형과 버튼 영역 확인 " + preset);
+            }
+          }, [size, line[theme].web]);
+        }
+        await index.selectOption("#theme", theme === "dark" ? "light" : "dark");
+        assert.equal(new URL(index.url()).searchParams.get("recording"), "1");
+        await voice.waitFor();
+        await voice.getByText("취소", { exact: true }).click();
+        await body.getByRole("button", { name: "말하기", exact: true }).first().click();
+        await body.getByText("마이크 사용 권한", { exact: true }).waitFor();
+        assert.equal(await voice.count(), 0);
+        await index.click("#reset");
+        assert.equal(new URL(index.url()).searchParams.has("recording"), false);
+        await index.selectOption("#screen", "listen");
+        await index.frameLocator("iframe").first().getByText("마이크 사용 권한", { exact: true }).waitFor();
+        assert.equal(await index.locator("iframe").first().contentFrame().locator(".voiceComposer").count(), 0);
       }
     }
     await index.goto(new URL("index.html?at=ask_q&dev=Android&size=344x882&theme=light", catalog).href);

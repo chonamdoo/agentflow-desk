@@ -279,7 +279,7 @@ exports.chromium = {
                   async waitFor() {},
                   async click() {}
                 }
-                if (sel === '#stage .offl') return { async waitFor() { if (!offline) throw timeoutError('offl') } }
+                if (sel === '#stage [data-shape="끊김 한 줄"][role="status"]') return { async waitFor() { if (!offline) throw timeoutError('offline') } }
                 if (sel === '#stage [data-a="send"]') return {
                   async waitFor() {},
                   async isDisabled() { return offline && !html.includes('OFFLINE_GUARD_BROKEN') },
@@ -544,13 +544,14 @@ process.exit(mode === 'exit1_all_passed' || failed > 0 ? 1 : 0)
 }
 
 test('catalog changes run the current screens and hold a broken prototype independently of components',t=>{
-  const {commit,run}=setup(t)
+  const {cwd,commit,run}=setup(t)
   const dir='docs/design/nara/'
   const path=dir+'Nara-설정-비교.html'
   const base=seedWebBase(commit,{
     [dir+'components.html']:'<body>ok</body>',
     [dir+'index.html']:'<body>index</body>',
     [dir+'Nara-피처맵.html']:'<body>map</body>',
+    [dir+'check.mjs']:"if (process.argv[2] !== 'composer') process.exit(1)\n",
     'docs/qa/desk-feature-map.md':'| row |',
     [dir+'check-feature-links.mjs']:`
       import {readFileSync} from 'node:fs'
@@ -562,8 +563,20 @@ test('catalog changes run the current screens and hold a broken prototype indepe
         {checks:{rows:1,links:1,screens:1,requests:1},failures:ok?[]:[{rule:'screens',kind:'empty'}]}))
     `
   })
-  const pass=run(commit(path,'<body>working</body>'),{base})
+  const working=commit(path,'<body>working</body>')
+  const pass=run(working,{base})
   assert.deepEqual([pass.result.state,pass.result.targets],['passed',['design-catalog']])
+  installFakeWebRuntime(cwd)
+  const script=commit(dir+'composer.js','const composer = true\n')
+  assert.deepEqual(run(script,{base:working}).result.targets,['design-catalog'])
+  const style=commit(dir+'composer.css','.voiceComposer { display: grid }\n')
+  const shared=run(style,{base:script})
+  assert.deepEqual([shared.result.state,shared.result.targets],['passed',['design-catalog','design-preview']])
+  for (const kind of ['tokens','spacing']) {
+    const token='app/apps/web/src/styles/generated-'+kind+'.css'
+    const product=run(commit(token,':root{}\n'),{base:style})
+    assert.ok(product.result.reasons.includes('uncovered:focused:'+token))
+  }
   const broken=run(commit(path,'<body></body>'),{base})
   assert.equal(broken.result.state,'held')
   assert.ok(broken.result.reasons.includes('failed:focused'))

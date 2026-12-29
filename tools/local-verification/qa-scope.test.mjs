@@ -30,6 +30,8 @@ const simple = [
   ['document picture',added('docs/evidence/a.png'),none],
   ['evidence picture beside tests',change('docs/evidence/12/tests/a.png'),none],
   ['style sheet',change('app/apps/web/src/index.css'),focused],
+  ['shared composer',change('docs/design/nara/composer.css'),pair],
+  ['component gallery',change('docs/design/nara/ui.css'),pair],
   ['Android strings',change('mobile/android/app/src/main/res/values/strings.xml'),focused],
   ['iOS strings catalog',change(ios+'AgentFlowFeatures/Localizable.xcstrings'),focused],
   ['web message catalog',change('app/apps/web/src/i18n/ko.json'),focused],
