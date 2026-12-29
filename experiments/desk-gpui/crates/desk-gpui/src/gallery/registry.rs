@@ -506,6 +506,66 @@ screens! {
         frame: Center,
         required: [Typical, Empty, Dense, LongText, Blocked, Busy],
     },
+    ConnectionsHub => {
+        key: "connections.hub",
+        entries: fixtures::connections_hub::ENTRIES,
+        frame: Center,
+        required: [Typical],
+    },
+    FirstRunAf => {
+        key: "component.first-run-af",
+        entries: fixtures::first_run_af::ENTRIES,
+        frame: Center,
+        required: [Typical],
+    },
+    LiveSurface => {
+        key: "component.live-surface",
+        entries: fixtures::live_surface::ENTRIES,
+        frame: Center,
+        required: [Typical],
+    },
+    MediaLightbox => {
+        key: "overlay.media-lightbox",
+        entries: fixtures::media_lightbox::ENTRIES,
+        frame: Modal,
+        required: [Typical],
+    },
+    ParityPanels => {
+        key: "component.parity-panels",
+        entries: fixtures::parity_panels::ENTRIES,
+        frame: Center,
+        required: [Typical],
+    },
+    QuestionDock => {
+        key: "component.question-dock",
+        entries: fixtures::question_dock::ENTRIES,
+        frame: Center,
+        required: [Typical],
+    },
+    SwarmBatches => {
+        key: "component.swarm-batches",
+        entries: fixtures::swarm_view::ENTRIES,
+        frame: Center,
+        required: [Typical],
+    },
+    SwarmReviseEditor => {
+        key: "component.swarm-revise-editor",
+        entries: fixtures::swarm_revise_editor::ENTRIES,
+        frame: Center,
+        required: [Typical],
+    },
+    TurnJumpRail => {
+        key: "component.turn-jump-rail",
+        entries: fixtures::turn_jump_rail::ENTRIES,
+        frame: Center,
+        required: [Typical],
+    },
+    UsageOverlay => {
+        key: "overlay.usage",
+        entries: fixtures::usage_overlay::ENTRIES,
+        frame: Modal,
+        required: [Typical],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use desk_protocol::file_viewer::{FileMetaResponse, ViewerKind};
 use desk_protocol::types::{
     SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse,
 };
@@ -7,22 +8,101 @@ use desk_protocol::{DiffChange, DiffFile, DiffResult, DiffScope, DiffTurn};
 use gpui::{AppContext, IntoElement};
 use serde_json::json;
 
-use super::{gallery_entries, rt, sv};
+use super::{rt, sv};
 use crate::diff_pane::{DiffPane, DiffPaneCallbacks, DiffScopeChoice, DiffViewMode, InspectorTab};
-use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
+use crate::gallery::registry::{
+    FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
+};
+use crate::ui_components::file_viewer::{FileViewerLoadState, FileViewerTab};
 use crate::ui_components::nara::NaraDisplayLang;
 
 const SOURCES: &[&str] = &["diff_pane.rs", "diff_pane/code_analysis.rs"];
+const FILE_VIEWER_SOURCES: &[&str] = &[
+    "diff_pane.rs",
+    "diff_pane/code_analysis.rs",
+    "ui_components/file_viewer.rs",
+];
 const LONG_ERROR: &str = "https://git.internal.example.com/repos/agentflow/compare/main...agy/release-check diff 계산 중 시간 초과가 발생했습니다.";
 
-pub const ENTRIES: &[GalleryEntry] = gallery_entries!(DiffInspector, SOURCES;
-    "typical", Typical, typical, || sv(&["src/lib.rs", "폴더", "변경"]), None;
-    "empty", Empty, empty, || sv(&["파일을 찾아보려면 프로젝트를 선택하세요."]), None;
-    "dense", Dense, dense, || sv(&["src/lib.rs", "src/ui.rs", "README.md"]), None;
-    "english", Dense, english, || sv(&["src/lib.rs", "Files", "Changes", "!text:폴더", "!text:변경"]), None;
-    "blocked", Blocked, blocked, || sv(&["원격 저장소 상태를 가져오지 못했습니다."]), None;
-    "long-text", LongText, long_text, || sv(&["변경", LONG_ERROR]), None;
-);
+pub const ENTRIES: &[GalleryEntry] = &[
+    GalleryEntry {
+        screen: ScreenId::DiffInspector,
+        state: "typical",
+        class: StateClass::Typical,
+        build: typical,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| sv(&["src/lib.rs", "폴더", "변경"])),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::DiffInspector,
+        state: "empty",
+        class: StateClass::Empty,
+        build: empty,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| sv(&["파일을 찾아보려면 프로젝트를 선택하세요."])),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::DiffInspector,
+        state: "dense",
+        class: StateClass::Dense,
+        build: dense,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| sv(&["src/lib.rs", "src/ui.rs", "README.md"])),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::DiffInspector,
+        state: "english",
+        class: StateClass::Dense,
+        build: english,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| sv(&["src/lib.rs", "Files", "Changes", "!text:폴더", "!text:변경"])),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::DiffInspector,
+        state: "blocked",
+        class: StateClass::Blocked,
+        build: blocked,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| sv(&["원격 저장소 상태를 가져오지 못했습니다."])),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::DiffInspector,
+        state: "long-text",
+        class: StateClass::LongText,
+        build: long_text,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| sv(&["변경", LONG_ERROR])),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::DiffInspector,
+        state: "file-viewer",
+        class: StateClass::Typical,
+        build: file_viewer,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: FILE_VIEWER_SOURCES,
+        expect: Some(|| sv(&["README.md", "미리보기", "소스"])),
+        min_nodes: None,
+    },
+];
 
 fn build_pane(
     fx: &mut FixtureCx,
@@ -152,5 +232,42 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
         seed_diff(p, "sess-diff-4", false, &[("src/lib.rs", 4, 2)]);
         p.error_message = Some(LONG_ERROR.into());
         p.set_tab(InspectorTab::Changes, cx);
+    })
+}
+
+fn file_viewer(fx: &mut FixtureCx) -> GalleryView {
+    build_pane(fx, |p, cx| {
+        seed_diff(p, "sess-diff-5", false, &[("README.md", 1, 0)]);
+        p.set_workspace_context(
+            Some("agentflow-desk".into()),
+            Some("main".into()),
+            Some("/tmp/wt".into()),
+        );
+        p.open_file("README.md".into(), cx);
+        let markdown = "# AgentFlow Desk\n\n파일 뷰어 미리보기 예시입니다.\n";
+        let content: SessionFileContentResponse = serde_json::from_value(json!({
+            "path": "README.md", "content": markdown, "sizeBytes": markdown.len()
+        }))
+        .unwrap();
+        p.apply_file_content("README.md", content);
+        p.file_viewer_state.project_id = Some("proj-demo".into());
+        p.file_viewer_state.path = Some("README.md".into());
+        p.file_viewer_state.active_etag = Some("\"etag-readme-1\"".into());
+        p.file_viewer_state.meta = Some(FileMetaResponse {
+            exists: true,
+            path: "README.md".into(),
+            name: "README.md".into(),
+            size_bytes: markdown.len() as u64,
+            etag: "\"etag-readme-1\"".into(),
+            viewer_kind: ViewerKind::Markdown,
+            mime_type: "text/markdown".into(),
+            is_executable: false,
+            previewable: true,
+            max_preview_bytes: 1_048_576,
+        });
+        p.file_viewer_state.load_state = FileViewerLoadState::Ready;
+        p.file_viewer_state.active_tab = FileViewerTab::Preview;
+        p.file_viewer_state.text_content = Some(markdown.into());
+        p.file_viewer_state.sanitized_preview = Some(markdown.into());
     })
 }

@@ -1,27 +1,136 @@
 use std::sync::Arc;
 
-use desk_protocol::BotApprovalCard;
+use desk_protocol::{BotApprovalCard, UserQuestionOption, UserQuestionPrompt};
 use gpui::{AppContext, IntoElement, ParentElement, Styled, div};
 
-use super::{gallery_entries, sv};
-use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
+use super::sv;
+use crate::gallery::registry::{
+    FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
+};
 use crate::inbox_pane::{InboxItemView, InboxPane};
+use crate::session_question_card::SessionQuestionMeta;
 use crate::ui_components::{stopped_run_cancel_label, stopped_run_notice};
 
 const SOURCES: &[&str] = &["inbox_pane.rs", "inbox_connection.rs"];
+const QUESTION_SOURCES: &[&str] = &[
+    "inbox_pane.rs",
+    "inbox_connection.rs",
+    "session_question_card.rs",
+];
 const LONG_TITLE: &str = "긴승인제목-외부저장소동기화및워크플로우승인요청검토안내-20261208";
 const LONG_BODY: &str = "https://ci.internal.example.com/approvals/20261208/long-approval-diff-summary-and-security-audit-details";
 
-pub const ENTRIES: &[GalleryEntry] = gallery_entries!(InboxPane, SOURCES;
-    "typical", Typical, typical, || sv(&["결정 1건이 기다립니다", "파일 수정 승인"]), None;
-    "empty", Empty, empty, || sv(&["확인이 필요한 항목이 없습니다", "승인 요청이나 에이전트 알림이 도착하면 여기에 표시됩니다."]), None;
-    "dense", Dense, dense, || sv(&["결정 4건이 기다립니다", "병합 검토", "스펙 승인", "코딩"]), None;
-    "blocked", Blocked, blocked, || sv(&["결정 1건이 기다립니다", "서버 연결이 일시적으로 중단되었습니다."]), None;
-    "long-text", LongText, long_text, || sv(&["결정 1건이 기다립니다", LONG_TITLE]), None;
-    "stopped-run", Typical, |fx| stopped_run(fx, false), || stopped_run_expectations(false), None;
-    "stopped-run-en", Typical, |fx| stopped_run(fx, true), || stopped_run_expectations(true), None;
-    "stopped-run-options", Typical, stopped_run_with_options, stopped_run_options_expectations, None;
-);
+pub const ENTRIES: &[GalleryEntry] = &[
+    GalleryEntry {
+        screen: ScreenId::InboxPane,
+        state: "typical",
+        class: StateClass::Typical,
+        build: typical,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| sv(&["결정 1건이 기다립니다", "파일 수정 승인"])),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::InboxPane,
+        state: "empty",
+        class: StateClass::Empty,
+        build: empty,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| {
+            sv(&[
+                "확인이 필요한 항목이 없습니다",
+                "승인 요청이나 에이전트 알림이 도착하면 여기에 표시됩니다.",
+            ])
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::InboxPane,
+        state: "dense",
+        class: StateClass::Dense,
+        build: dense,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| sv(&["결정 4건이 기다립니다", "병합 검토", "스펙 승인", "코딩"])),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::InboxPane,
+        state: "blocked",
+        class: StateClass::Blocked,
+        build: blocked,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| {
+            sv(&[
+                "결정 1건이 기다립니다",
+                "서버 연결이 일시적으로 중단되었습니다.",
+            ])
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::InboxPane,
+        state: "long-text",
+        class: StateClass::LongText,
+        build: long_text,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| sv(&["결정 1건이 기다립니다", LONG_TITLE])),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::InboxPane,
+        state: "stopped-run",
+        class: StateClass::Typical,
+        build: |fx| stopped_run(fx, false),
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| stopped_run_expectations(false)),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::InboxPane,
+        state: "stopped-run-en",
+        class: StateClass::Typical,
+        build: |fx| stopped_run(fx, true),
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| stopped_run_expectations(true)),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::InboxPane,
+        state: "stopped-run-options",
+        class: StateClass::Typical,
+        build: stopped_run_with_options,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(stopped_run_options_expectations),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::InboxPane,
+        state: "session-question",
+        class: StateClass::Typical,
+        build: session_question,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: QUESTION_SOURCES,
+        expect: Some(|| sv(&["배포 방식 선택", "점진 배포"])),
+        min_nodes: None,
+    },
+];
 
 fn sample_item(id: &str, kind: &str, priority: &str, title: &str, body: &str) -> InboxItemView {
     InboxItemView {
@@ -180,5 +289,49 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
             LONG_TITLE,
             LONG_BODY,
         )]);
+    })
+}
+
+fn session_question(fx: &mut FixtureCx) -> GalleryView {
+    build_pane(fx, |pane| {
+        let item = sample_item(
+            "inbox-q1",
+            "question",
+            "high",
+            "배포 방식 선택",
+            "어떤 방식으로 배포할까요?",
+        );
+        pane.question_metas.insert(
+            "inbox-q1".to_string(),
+            SessionQuestionMeta {
+                inbox_id: "inbox-q1".to_string(),
+                session_id: "sess-1".to_string(),
+                request_id: "req-inbox-q1".to_string(),
+                item_id: "item-q1".to_string(),
+                title: "배포 방식 선택".to_string(),
+                body: "어떤 방식으로 배포할까요?".to_string(),
+                questions: vec![UserQuestionPrompt {
+                    id: "q-deploy".to_string(),
+                    header: Some("배포".to_string()),
+                    question: "어떤 방식으로 배포할까요?".to_string(),
+                    options: vec![
+                        UserQuestionOption {
+                            id: "opt-canary".to_string(),
+                            label: "점진 배포".to_string(),
+                            description: Some("트래픽 10%부터 시작합니다.".to_string()),
+                        },
+                        UserQuestionOption {
+                            id: "opt-all".to_string(),
+                            label: "전체 배포".to_string(),
+                            description: Some("모든 인스턴스에 바로 반영합니다.".to_string()),
+                        },
+                    ],
+                    multi_select: false,
+                    allow_free_text: true,
+                }],
+            },
+        );
+        pane.selected_item_id = Some("inbox-q1".to_string());
+        pane.set_items(vec![item]);
     })
 }

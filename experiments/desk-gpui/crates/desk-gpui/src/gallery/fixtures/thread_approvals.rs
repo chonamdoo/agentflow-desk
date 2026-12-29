@@ -8,7 +8,7 @@ use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::thread_pane::ThreadPane;
 use crate::thread_pane::session_tool_approvals::{ToolApprovalFailure, ToolApprovalGate};
 
-const SOURCES: &[&str] = &["thread_pane.rs", "session_tool_approvals.rs"];
+const SOURCES: &[&str] = &["thread_pane.rs"];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ThreadApprovals, SOURCES;
     "waiting", Typical, waiting, || sv(&["승인 필요", "local_tool · 위험도 높음", "거절", "승인"]), None;
