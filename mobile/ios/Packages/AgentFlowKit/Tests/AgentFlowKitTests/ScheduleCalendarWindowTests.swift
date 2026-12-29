@@ -40,4 +40,256 @@ final class ScheduleCalendarWindowTests: XCTestCase {
         XCTAssertEqual(occurrence.statusLabel, "확인 필요")
         XCTAssertEqual(occurrence.statusTone, .needs)
     }
+
+    func testNextRunsPreviewForDailyWeekdaysWeeklyAndMonthly() throws {
+        let anchor = date(2026, 12, 31, 8, 30)
+
+        let daily = try SchedulePreviewCalculator.nextRuns(
+            mode: "daily",
+            timeOfDay: "09:00",
+            daysOfWeek: nil,
+            dayOfMonth: nil,
+            customCron: "",
+            timezone: "Asia/Seoul",
+            from: anchor,
+            count: 3
+        ).get()
+        XCTAssertEqual(
+            daily.map { SchedulePreviewCalculator.formatRun($0, timezone: "Asia/Seoul") },
+            [
+                "2026-12-31 (목) 09:00 Asia/Seoul",
+                "2027-01-01 (금) 09:00 Asia/Seoul",
+                "2027-01-02 (토) 09:00 Asia/Seoul",
+            ]
+        )
+
+        let weekdays = try SchedulePreviewCalculator.nextRuns(
+            mode: "weekdays",
+            timeOfDay: "09:00",
+            daysOfWeek: [1, 2, 3, 4, 5],
+            dayOfMonth: nil,
+            customCron: "",
+            timezone: "Asia/Seoul",
+            from: anchor,
+            count: 3
+        ).get()
+        XCTAssertEqual(
+            weekdays.map { SchedulePreviewCalculator.formatRun($0, timezone: "Asia/Seoul") },
+            [
+                "2026-12-31 (목) 09:00 Asia/Seoul",
+                "2027-01-01 (금) 09:00 Asia/Seoul",
+                "2027-01-04 (월) 09:00 Asia/Seoul",
+            ]
+        )
+
+        let weekly = try SchedulePreviewCalculator.nextRuns(
+            mode: "weekly",
+            timeOfDay: "22:15",
+            daysOfWeek: [0, 3],
+            dayOfMonth: nil,
+            customCron: "",
+            timezone: "Asia/Seoul",
+            from: anchor,
+            count: 3
+        ).get()
+        XCTAssertEqual(
+            weekly.map { SchedulePreviewCalculator.formatRun($0, timezone: "Asia/Seoul") },
+            [
+                "2027-01-03 (일) 22:15 Asia/Seoul",
+                "2027-01-06 (수) 22:15 Asia/Seoul",
+                "2027-01-10 (일) 22:15 Asia/Seoul",
+            ]
+        )
+
+        let monthly = try SchedulePreviewCalculator.nextRuns(
+            mode: "monthly",
+            timeOfDay: "10:00",
+            daysOfWeek: nil,
+            dayOfMonth: 31,
+            customCron: "",
+            timezone: "Asia/Seoul",
+            from: date(2027, 1, 1, 0, 0),
+            count: 3
+        ).get()
+        XCTAssertEqual(
+            monthly.map { SchedulePreviewCalculator.formatRun($0, timezone: "Asia/Seoul") },
+            [
+                "2027-01-31 (일) 10:00 Asia/Seoul",
+                "2027-03-31 (수) 10:00 Asia/Seoul",
+                "2027-05-31 (월) 10:00 Asia/Seoul",
+            ]
+        )
+    }
+
+    func testNextRunsPreviewRespectsCustomCronAndTimezone() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        let anchor = utc.date(from: DateComponents(year: 2026, month: 6, day: 1, hour: 0, minute: 0))!
+
+        let nyRuns = try SchedulePreviewCalculator.nextRuns(
+            mode: "custom",
+            timeOfDay: "",
+            daysOfWeek: nil,
+            dayOfMonth: nil,
+            customCron: "30 9 * * 7,1",
+            timezone: "America/New_York",
+            from: anchor,
+            count: 3
+        ).get()
+        XCTAssertEqual(
+            nyRuns.map { SchedulePreviewCalculator.formatRun($0, timezone: "America/New_York") },
+            [
+                "2026-06-01 (월) 09:30 America/New_York",
+                "2026-06-07 (일) 09:30 America/New_York",
+                "2026-06-08 (월) 09:30 America/New_York",
+            ]
+        )
+
+        let summerOffset = SchedulePreviewCalculator.tzOffsetMinutes(
+            for: "America/New_York",
+            at: nyRuns[0]
+        )
+        XCTAssertEqual(summerOffset, -240)
+
+        let winter = utc.date(from: DateComponents(year: 2026, month: 12, day: 15, hour: 12, minute: 0))!
+        XCTAssertEqual(
+            SchedulePreviewCalculator.tzOffsetMinutes(for: "America/New_York", at: winter),
+            -300
+        )
+    }
+
+    func testNextRunsPreviewRejectsInvalidInputs() {
+        let anchor = date(2026, 12, 31, 9, 0)
+        XCTAssertEqual(
+            SchedulePreviewCalculator.nextRuns(
+                mode: "daily",
+                timeOfDay: "09:00",
+                daysOfWeek: nil,
+                dayOfMonth: nil,
+                customCron: "",
+                timezone: "Invalid/Zone",
+                from: anchor
+            ),
+            .failure(.invalidTimezone("Invalid/Zone"))
+        )
+        XCTAssertEqual(
+            SchedulePreviewCalculator.nextRuns(
+                mode: "daily",
+                timeOfDay: "25:99",
+                daysOfWeek: nil,
+                dayOfMonth: nil,
+                customCron: "",
+                timezone: "Asia/Seoul",
+                from: anchor
+            ),
+            .failure(.invalidTimeOfDay("25:99"))
+        )
+        XCTAssertEqual(
+            SchedulePreviewCalculator.nextRuns(
+                mode: "weekly",
+                timeOfDay: "09:00",
+                daysOfWeek: [],
+                dayOfMonth: nil,
+                customCron: "",
+                timezone: "Asia/Seoul",
+                from: anchor
+            ),
+            .failure(.invalidDaysOfWeek)
+        )
+        XCTAssertEqual(
+            SchedulePreviewCalculator.nextRuns(
+                mode: "monthly",
+                timeOfDay: "09:00",
+                daysOfWeek: nil,
+                dayOfMonth: 32,
+                customCron: "",
+                timezone: "Asia/Seoul",
+                from: anchor
+            ),
+            .failure(.invalidDayOfMonth(32))
+        )
+        if case .failure(.invalidCron) = SchedulePreviewCalculator.nextRuns(
+            mode: "custom",
+            timeOfDay: "",
+            daysOfWeek: nil,
+            dayOfMonth: nil,
+            customCron: "0 9 *",
+            timezone: "Asia/Seoul",
+            from: anchor
+        ) {
+        } else {
+            XCTFail("Expected invalidCron for 3-field cron expression")
+        }
+        XCTAssertEqual(
+            SchedulePreviewCalculator.nextRuns(
+                mode: "custom",
+                timeOfDay: "",
+                daysOfWeek: nil,
+                dayOfMonth: nil,
+                customCron: "0 9 31 2 *",
+                timezone: "Asia/Seoul",
+                from: anchor
+            ),
+            .failure(.noUpcomingRuns)
+        )
+    }
+
+    func testScheduleDraftMappingAndPausedRegistration() {
+        let parsed = ParsedScheduleDraft(
+            title: "아침 PR 요약",
+            promptMd: "열린 PR을 요약해 주세요.",
+            scheduleMode: "monthly",
+            timeOfDay: "08:30",
+            daysOfWeek: [],
+            dayOfMonth: 15,
+            cron: "30 8 15 * *",
+            timezone: "America/New_York",
+            deepDrill: true,
+            scheduleSummary: "매월 15일 08:30"
+        )
+        let draft = ScheduleDraftInput.from(
+            draft: parsed,
+            botId: "bot-1",
+            fallbackTimezone: "Asia/Seoul"
+        )
+        let createSpec = draft.makeWriteSpec(paused: true)
+        XCTAssertEqual(createSpec.title, "아침 PR 요약")
+        XCTAssertEqual(createSpec.promptMd, "열린 PR을 요약해 주세요.")
+        XCTAssertEqual(createSpec.scheduleMode, "monthly")
+        XCTAssertEqual(createSpec.dayOfMonth, 15)
+        XCTAssertEqual(createSpec.timeOfDay, "08:30")
+        XCTAssertEqual(createSpec.cron, "30 8 15 * *")
+        XCTAssertEqual(createSpec.timezone, "America/New_York")
+        XCTAssertTrue(createSpec.deepDrill)
+        XCTAssertTrue(createSpec.paused)
+
+        let existingPaused = BotRoutineSummary(
+            routineId: "rt-1",
+            botId: "bot-1",
+            title: "기존 일정",
+            promptMd: "기존 지침",
+            state: "paused",
+            watchDisabled: true,
+            cron: "0 9 * * *",
+            timeOfDay: "09:00",
+            timezone: "UTC",
+            scheduleMode: "daily",
+            deepDrill: false
+        )
+        let editDraft = ScheduleDraftInput.from(routine: existingPaused, fallbackTimezone: "Asia/Seoul")
+        let editSpec = editDraft.makeWriteSpec(paused: existingPaused.isPaused)
+        XCTAssertEqual(editSpec.timezone, "UTC")
+        XCTAssertTrue(editSpec.paused)
+    }
+
+    func testScheduleEmptyActionCopyReflectsDraftAndPausedCreation() {
+        let canCreate = ScheduleEmptyAction(canManage: true, hasBots: true)
+        XCTAssertTrue(canCreate.canCreate)
+        XCTAssertEqual(canCreate.title, "새 일정 만들기")
+        XCTAssertTrue(canCreate.detail.contains("일시정지"))
+
+        let readOnly = ScheduleEmptyAction(canManage: false, hasBots: true)
+        XCTAssertFalse(readOnly.canCreate)
+        XCTAssertEqual(readOnly.title, "새로고침")
+    }
 }
