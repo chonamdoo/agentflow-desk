@@ -32,7 +32,7 @@ fn make_records(
         "seq": 12,
         "runner": { "state": "connected" },
         "projects": [{"id": "proj-1", "path": "/workspace/core", "name": "코어 저장소", "autonomyMode": "assisted"}],
-        "sessions": [{"id": "sess-1", "projectId": "proj-1", "af_run": "run-904", "status": "running"}],
+        "sessions": [{"id": "sess-1", "projectId": "proj-1", "afRun": "run-904", "status": "running"}],
         "af": {"projects": [{
             "id": "proj-1",
             "path": "/workspace/core",

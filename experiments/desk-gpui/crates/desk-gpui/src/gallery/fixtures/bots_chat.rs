@@ -175,7 +175,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: PROFILE_SOURCES,
-        expect: Some(|| super::sv(&["배포 도우미"])),
+        expect: Some(|| super::sv(&["id:decision-card", "봇 프로필 편집", "기본 아바타"])),
         min_nodes: None,
     },
     GalleryEntry {
@@ -186,7 +186,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: DECISION_SOURCES,
-        expect: Some(|| super::sv(&["배포 도우미"])),
+        expect: Some(|| super::sv(&["id:decision-card", "이 봇 멈추기", "멈추기"])),
         min_nodes: None,
     },
     GalleryEntry {
