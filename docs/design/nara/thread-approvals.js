@@ -52,12 +52,20 @@
 
   let items = [];
   let statusText = "";
+  let collapsed = false;
   let dockEl = null;
+  let countEl = null;
+  let toggleEl = null;
+  let statusEl = null;
+  let scrollEl = null;
+  let headingEl = null;
   let observedPane = null;
   let observedChrome = new Set();
   let resizeObserver = null;
   let initialConversationKey = null;
   let pendingFocus = null;
+  const heldKeys = new Set();
+  let repeatBlocked = false;
 
   const outerVerticalHeight = el => {
     if (!el) return 0;
@@ -68,8 +76,9 @@
 
   const getConversationKey = pane => {
     if (pane.classList.contains("phoneMain")) {
-      const header = pane.querySelector(":scope > .phoneheader b");
-      const text = header ? header.textContent.trim() : "";
+      if (pane.querySelector(".phonebody > .historyWrap")) return "phone:active-history";
+      const heading = pane.querySelector(".phonebody > .mobilechat h3");
+      const text = heading ? heading.textContent.trim() : "";
       return text ? `phone:${text}` : null;
     }
     const titlebar = document.querySelector(".titlebar");
@@ -141,10 +150,10 @@
   };
 
   const restoreFocus = () => {
-    if (!pendingFocus || !dockEl) return;
+    if (!pendingFocus || !dockEl || !scrollEl) return;
     const { index, action } = pendingFocus;
     pendingFocus = null;
-    const cards = dockEl.querySelectorAll(".naraApprovalCard");
+    const cards = scrollEl.querySelectorAll(".naraApprovalCard");
     if (cards.length) {
       const targetCard = cards[Math.min(index, cards.length - 1)];
       const targetBtn = targetCard.querySelector(`button[data-action="${action}"]`) || targetCard.querySelector("button");
@@ -153,37 +162,92 @@
         return;
       }
     }
-    const heading = dockEl.querySelector(".naraApprovalsHead h3");
-    if (heading) heading.focus({ preventScroll: true });
+    if (headingEl) headingEl.focus({ preventScroll: true });
+  };
+
+  const ensureDockScaffold = () => {
+    if (dockEl) return;
+    dockEl = document.createElement("section");
+    dockEl.className = "naraApprovalsDock";
+    dockEl.setAttribute("aria-label", "대화칸 승인 요청 목록");
+    dockEl.dataset.testid = "thread-approvals-dock";
+    dockEl.style.setProperty("--thread-actions-fraction", String(THREAD_ACTIONS_FRACTION));
+
+    const top = document.createElement("div");
+    top.className = "naraApprovalsTop";
+    const head = document.createElement("div");
+    head.className = "naraApprovalsHead";
+
+    headingEl = document.createElement("h3");
+    headingEl.tabIndex = -1;
+    headingEl.textContent = "확인할 요청";
+
+    const controls = document.createElement("div");
+    controls.className = "naraApprovalsHeadControls";
+    countEl = document.createElement("small");
+    toggleEl = document.createElement("button");
+    toggleEl.type = "button";
+    toggleEl.className = "naraApprovalsToggle";
+    toggleEl.dataset.action = "toggle";
+    toggleEl.addEventListener("click", () => {
+      collapsed = !collapsed;
+      renderDock();
+      updatePhonePaneHeight();
+    });
+    controls.append(countEl, toggleEl);
+    head.append(headingEl, controls);
+
+    statusEl = document.createElement("small");
+    statusEl.className = "naraApprovalsStatus";
+    statusEl.setAttribute("role", "status");
+    statusEl.setAttribute("aria-live", "polite");
+    statusEl.hidden = true;
+
+    top.append(head, statusEl);
+
+    scrollEl = document.createElement("div");
+    scrollEl.className = "naraApprovalsScroll";
+    scrollEl.dataset.testid = "thread-approvals-scroll";
+
+    dockEl.append(top, scrollEl);
+
+    dockEl.addEventListener("keydown", event => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      if (event.repeat || heldKeys.has(event.key)) {
+        repeatBlocked = true;
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      heldKeys.add(event.key);
+    }, true);
+
+    dockEl.addEventListener("keyup", event => {
+      heldKeys.delete(event.key);
+      if (!heldKeys.size) repeatBlocked = false;
+    }, true);
   };
 
   const renderDock = () => {
-    if (!dockEl) return;
-    const savedScroll = dockEl.scrollTop;
+    ensureDockScaffold();
+    const savedScroll = scrollEl.scrollTop;
     dockEl.dataset.count = String(items.length);
     dockEl.dataset.initialCount = String(initialCount);
-    dockEl.style.setProperty("--thread-actions-fraction", String(THREAD_ACTIONS_FRACTION));
-
-    const frag = document.createDocumentFragment();
-    const head = document.createElement("div");
-    head.className = "naraApprovalsHead";
-    const heading = document.createElement("h3");
-    heading.tabIndex = -1;
-    heading.textContent = "확인할 요청";
-    const countLabel = document.createElement("small");
-    countLabel.textContent = `${items.length}건`;
-    head.append(heading, countLabel);
-    frag.append(head);
+    dockEl.dataset.collapsed = String(collapsed);
+    countEl.textContent = `${items.length}건`;
+    toggleEl.textContent = collapsed ? "펼치기" : "접기";
+    toggleEl.setAttribute("aria-expanded", String(!collapsed));
+    toggleEl.hidden = items.length === 0;
 
     if (statusText) {
-      const status = document.createElement("small");
-      status.className = "naraApprovalsStatus";
-      status.setAttribute("role", "status");
-      status.setAttribute("aria-live", "polite");
-      status.textContent = statusText;
-      frag.append(status);
+      statusEl.hidden = false;
+      statusEl.textContent = statusText;
+    } else {
+      statusEl.hidden = true;
+      statusEl.textContent = "";
     }
 
+    const frag = document.createDocumentFragment();
     if (items.length) {
       const list = document.createElement("div");
       list.className = "naraApprovalsList";
@@ -214,13 +278,13 @@
         deny.type = "button";
         deny.textContent = "거절";
         deny.dataset.action = "deny";
-        deny.addEventListener("click", () => decide(item, index, "deny", "거절함"));
+        deny.addEventListener("click", event => decide(item, index, "deny", "거절함", event));
         const approve = document.createElement("button");
         approve.type = "button";
         approve.className = "primary";
         approve.textContent = "승인";
         approve.dataset.action = "approve";
-        approve.addEventListener("click", () => decide(item, index, "approve", "승인함"));
+        approve.addEventListener("click", event => decide(item, index, "approve", "승인함", event));
         actions.append(deny, approve);
 
         card.append(top, reason, actions);
@@ -238,16 +302,19 @@
       frag.append(empty);
     }
 
-    dockEl.replaceChildren(frag);
-    dockEl.scrollTop = savedScroll;
+    scrollEl.replaceChildren(frag);
+    scrollEl.scrollTop = savedScroll;
     restoreFocus();
   };
 
-  const decide = (item, index, action, outcome) => {
+  const decide = (item, index, action, outcome, event) => {
+    if (event && event.detail === 0 && repeatBlocked) return;
     pendingFocus = { index, action };
     items = items.filter(entry => entry.id !== item.id);
+    if (items.length === 0) collapsed = false;
     statusText = `${item.title} · ${outcome}`;
     renderDock();
+    updatePhonePaneHeight();
   };
 
   const ensureMounted = () => {
@@ -278,13 +345,7 @@
       beforeNode = anchor.previousElementSibling;
     }
 
-    if (!dockEl) {
-      dockEl = document.createElement("section");
-      dockEl.className = "naraApprovalsDock";
-      dockEl.setAttribute("aria-label", "대화칸 승인 요청 목록");
-      dockEl.dataset.testid = "thread-approvals-dock";
-      renderDock();
-    }
+    if (!dockEl) renderDock();
 
     if (dockEl.parentElement !== pane || dockEl.nextElementSibling !== beforeNode) {
       pane.insertBefore(dockEl, beforeNode);
@@ -309,6 +370,14 @@
     if (params.get("approvalsView") !== "1") return;
     initialCount = params.get("approvals") === "1" ? 1 : 4;
     items = sampleItems.slice(0, initialCount);
+    window.addEventListener("keyup", event => {
+      heldKeys.delete(event.key);
+      if (!heldKeys.size) repeatBlocked = false;
+    }, true);
+    window.addEventListener("blur", () => {
+      heldKeys.clear();
+      repeatBlocked = false;
+    });
     ensureMounted();
     const observer = new MutationObserver(() => ensureMounted());
     observer.observe(document.body, { childList: true, subtree: true });
