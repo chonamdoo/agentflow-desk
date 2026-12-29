@@ -1346,10 +1346,14 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                             .px(px(space::S3U))
                             .py(px(space::S2U))
                             .when_some(fh_well, |w, fh| {
-                                w.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    fh.focus(window);
-                                })
+                                let fh_click = fh.clone();
+                                w.track_focus(&fh).on_mouse_down(
+                                    MouseButton::Left,
+                                    move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        fh_click.focus(window);
+                                    },
+                                )
                             })
                             .child(props.composer_input_slot),
                     )
