@@ -607,7 +607,7 @@ describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
     expect(screen.getByTestId("turn-rail-preview-card")).toBeTruthy();
   });
 
-  it("re-renders when viewport crosses 768px even if container dimensions stay unchanged", () => {
+  it("keeps mobile fallback at 700x600 across 768px resize and switches to overlay when space returns", () => {
     const items = makeRoomItems();
     const box = makeMockBox(700, 600);
     const rafCallbacks: FrameRequestCallback[] = [];
@@ -618,7 +618,7 @@ describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
 
     setViewportMode({ width: 1024, coarse: false });
-    render(
+    const { rerender } = render(
       <TurnJumpRail
         conversationKey="room:room-1"
         items={items}
@@ -630,7 +630,7 @@ describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
       />,
     );
 
-    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
 
     setViewportMode({ width: 600, coarse: false });
     fireEvent(window, new Event("resize"));
@@ -641,6 +641,28 @@ describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
     });
 
     expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
+
+    setViewportMode({ width: 1024, coarse: false });
+    const wide = makeMockBox(820, 600);
+    rerender(
+      <TurnJumpRail
+        conversationKey="room:room-1"
+        items={items}
+        activeId={items[0]?.id ?? null}
+        jumpId={null}
+        scrollElement={wide.scroller}
+        contentElement={wide.content}
+        onJump={() => {}}
+      />,
+    );
+    fireEvent(window, new Event("resize"));
+    act(() => {
+      while (rafCallbacks.length > 0) {
+        rafCallbacks.shift()?.(16);
+      }
+    });
+
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("overlay");
   });
 });
 
@@ -795,6 +817,65 @@ describe("TurnJumpRail mobile responsive drawer (390x844)", () => {
 
       expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
       expect(screen.getByTestId("turn-rail-mobile-drawer")).toBeTruthy();
+    } finally {
+      parent.remove();
+    }
+  });
+
+  it("uses mobile trigger fallback on desktop when side panels narrow the center pane without flicker and hides when a fixed bar clips below 122px", () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    setViewportMode({ width: 1320, coarse: false });
+    const items = makeRoomItems();
+    const box = makeMockBox(654, 106);
+    const parent = document.createElement("div");
+    Object.defineProperty(parent, "clientWidth", { configurable: true, value: 665 });
+    Object.defineProperty(parent, "clientHeight", { configurable: true, value: 150 });
+    vi.spyOn(parent, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 665, 150));
+    document.body.appendChild(parent);
+    parent.appendChild(box.scroller);
+
+    try {
+      render(
+        <TurnJumpRail
+          conversationKey="room:desktop-fallback"
+          items={items}
+          activeId={items[0]?.id ?? null}
+          jumpId={null}
+          scrollElement={box.scroller}
+          contentElement={box.content}
+          onJump={() => {}}
+        />,
+        { container: parent },
+      );
+
+      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
+      expect(screen.queryByTestId("turn-rail-slider")).toBeNull();
+      expect(screen.getByTestId("turn-rail-mobile-trigger")).toBeTruthy();
+
+      fireEvent(window, new Event("resize"));
+      act(() => {
+        while (rafCallbacks.length > 0) {
+          rafCallbacks.shift()?.(16);
+        }
+      });
+      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
+
+      const topBar = document.createElement("div");
+      topBar.style.position = "fixed";
+      vi.spyOn(topBar, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 665, 30));
+      parent.appendChild(topBar);
+      fireEvent(window, new Event("resize"));
+      act(() => {
+        while (rafCallbacks.length > 0) {
+          rafCallbacks.shift()?.(16);
+        }
+      });
+      expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
+      expect(screen.queryByTestId("turn-rail-mobile-trigger")).toBeNull();
     } finally {
       parent.remove();
     }
