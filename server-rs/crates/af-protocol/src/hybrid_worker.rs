@@ -31,6 +31,9 @@ pub const HYBRID_MAX_PATH_PREFIX_LEN: usize = 256;
 pub const WORKER_CAPS_SIGNING_DOMAIN: &[u8] = b"nara-hybrid-worker-caps-v1\0";
 pub const OWNER_PLAN_SIGNING_DOMAIN: &[u8] = b"nara-hybrid-owner-plan-v1\0";
 pub const TASK_LEASE_SIGNING_DOMAIN: &[u8] = b"nara-hybrid-task-lease-v1\0";
+pub const CLOUD_CAPS_SIGNING_DOMAIN: &[u8] = b"nara-hybrid-cloud-caps-v1\0";
+pub const CLOUD_OWNER_PLAN_SIGNING_DOMAIN: &[u8] = b"nara-hybrid-cloud-plan-v1\0";
+pub const CLOUD_TASK_LEASE_SIGNING_DOMAIN: &[u8] = b"nara-hybrid-cloud-lease-v1\0";
 pub const GIT_BUNDLE_SIGNING_DOMAIN: &[u8] = b"nara-hybrid-git-bundle-v1\0";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +66,10 @@ pub enum HybridWorkerError {
         role: WorkerNodeRole,
         executor: FixedMacExecutor,
     },
+    CloudExecutorNotAllowedForRole {
+        role: WorkerNodeRole,
+        executor: FixedCloudExecutor,
+    },
     PlanProjectMismatch,
     EstopEpochMismatch {
         plan_epoch: u64,
@@ -76,6 +83,7 @@ pub enum HybridWorkerError {
         plan_expires_at_ms: u64,
     },
     ExecutorNotApprovedForPlan(FixedMacExecutor),
+    CloudExecutorNotApprovedForPlan(FixedCloudExecutor),
     RoleKeyNamespaceMismatch {
         role: WorkerNodeRole,
         expected: &'static str,
@@ -140,6 +148,14 @@ impl fmt::Display for HybridWorkerError {
                     role.as_str()
                 )
             }
+            Self::CloudExecutorNotAllowedForRole { role, executor } => {
+                write!(
+                    f,
+                    "cloud executor {} is not allowed for role {}",
+                    executor.as_str(),
+                    role.as_str()
+                )
+            }
             Self::PlanProjectMismatch => f.write_str("plan projectId does not match expected"),
             Self::EstopEpochMismatch {
                 plan_epoch,
@@ -160,6 +176,13 @@ impl fmt::Display for HybridWorkerError {
             ),
             Self::ExecutorNotApprovedForPlan(executor) => {
                 write!(f, "executor {} is not approved in plan", executor.as_str())
+            }
+            Self::CloudExecutorNotApprovedForPlan(executor) => {
+                write!(
+                    f,
+                    "cloud executor {} is not approved in plan",
+                    executor.as_str()
+                )
             }
             Self::RoleKeyNamespaceMismatch { role, expected } => {
                 write!(
@@ -280,6 +303,22 @@ impl FixedMacExecutor {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum FixedCloudExecutor {
+    #[serde(rename = "cloud.web.e2e")]
+    CloudWebE2e,
+}
+
+impl FixedCloudExecutor {
+    pub const ALL: &'static [FixedCloudExecutor] = &[Self::CloudWebE2e];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CloudWebE2e => "cloud.web.e2e",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerNodeRole {
     MacWorker,
@@ -304,6 +343,13 @@ impl WorkerNodeRole {
             Self::MacWorker => executor.is_worker_build_or_test_executor(),
             Self::MacSurface | Self::CloudSandbox => false,
         }
+    }
+
+    pub const fn allows_cloud_executor(self, executor: FixedCloudExecutor) -> bool {
+        matches!(
+            (self, executor),
+            (Self::CloudSandbox, FixedCloudExecutor::CloudWebE2e)
+        )
     }
 
     pub const fn select_role_key_namespace(self) -> &'static str {
@@ -1062,6 +1108,275 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignedCloudCapabilities {
+    pub worker_node_id: String,
+    pub host_key_epoch: u64,
+    pub role: WorkerNodeRole,
+    pub capabilities: Vec<WorkerCapabilityTag>,
+    pub allowed_executors: Vec<FixedCloudExecutor>,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub signature: RedactedBytes,
+}
+
+impl SignedCloudCapabilities {
+    pub fn validate(&self, now_ms: u64) -> Result<(), HybridWorkerError> {
+        validate_id(&self.worker_node_id, "workerNodeId")?;
+        if self.host_key_epoch < 1 {
+            return Err(HybridWorkerError::InvalidField("hostKeyEpoch"));
+        }
+        if self.role != WorkerNodeRole::CloudSandbox {
+            return Err(HybridWorkerError::InvalidField("role"));
+        }
+        validate_time_window(self.issued_at_ms, self.expires_at_ms, now_ms)?;
+        validate_unique_bounded_list(
+            &self.capabilities,
+            "capabilities",
+            HYBRID_MAX_CAPABILITIES,
+            false,
+        )?;
+        validate_unique_bounded_list(
+            &self.allowed_executors,
+            "allowedExecutors",
+            HYBRID_MAX_ALLOWED_EXECUTORS,
+            false,
+        )?;
+        for executor in &self.allowed_executors {
+            if !self.role.allows_cloud_executor(*executor) {
+                return Err(HybridWorkerError::CloudExecutorNotAllowedForRole {
+                    role: self.role,
+                    executor: *executor,
+                });
+            }
+        }
+        validate_sig_len(&self.signature)?;
+        Ok(())
+    }
+
+    pub fn encode_json(&self) -> Result<Vec<u8>, HybridWorkerError> {
+        serde_json::to_vec(self).map_err(|_| HybridWorkerError::InvalidField("json"))
+    }
+
+    pub fn decode_json(bytes: &[u8]) -> Result<Self, HybridWorkerError> {
+        serde_json::from_slice(bytes).map_err(|_| HybridWorkerError::InvalidField("json"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OwnerApprovedCloudPlan {
+    pub plan_id: String,
+    pub project_id: String,
+    pub plan_sha: String,
+    pub estop_epoch: u64,
+    pub allowed_executors: Vec<FixedCloudExecutor>,
+    pub allowed_commit_sha: String,
+    pub owner_device_id: String,
+    pub owner_key_epoch: u64,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub signature: RedactedBytes,
+}
+
+impl OwnerApprovedCloudPlan {
+    pub fn validate(&self, now_ms: u64) -> Result<(), HybridWorkerError> {
+        validate_id(&self.plan_id, "planId")?;
+        validate_id(&self.project_id, "projectId")?;
+        validate_lower_sha256(&self.plan_sha, "planSha")?;
+        validate_commit_sha(&self.allowed_commit_sha, "allowedCommitSha")?;
+        validate_id(&self.owner_device_id, "ownerDeviceId")?;
+        if self.owner_key_epoch < 1 {
+            return Err(HybridWorkerError::InvalidField("ownerKeyEpoch"));
+        }
+        validate_unique_bounded_list(
+            &self.allowed_executors,
+            "allowedExecutors",
+            HYBRID_MAX_ALLOWED_EXECUTORS,
+            false,
+        )?;
+        validate_time_window(self.issued_at_ms, self.expires_at_ms, now_ms)?;
+        validate_sig_len(&self.signature)?;
+        Ok(())
+    }
+
+    pub fn encode_json(&self) -> Result<Vec<u8>, HybridWorkerError> {
+        serde_json::to_vec(self).map_err(|_| HybridWorkerError::InvalidField("json"))
+    }
+
+    pub fn decode_json(bytes: &[u8]) -> Result<Self, HybridWorkerError> {
+        serde_json::from_slice(bytes).map_err(|_| HybridWorkerError::InvalidField("json"))
+    }
+
+    pub fn enforce_lease_within_plan(
+        &self,
+        lease: &CloudWebTaskLease,
+        expected_project_id: &str,
+        current_estop_epoch: u64,
+        now_ms: u64,
+    ) -> Result<(), HybridWorkerError> {
+        self.validate(now_ms)?;
+        lease.validate(now_ms)?;
+        if self.project_id != expected_project_id {
+            return Err(HybridWorkerError::PlanProjectMismatch);
+        }
+        if self.estop_epoch != current_estop_epoch {
+            return Err(HybridWorkerError::EstopEpochMismatch {
+                plan_epoch: self.estop_epoch,
+                current_epoch: current_estop_epoch,
+            });
+        }
+        if lease.plan_id != self.plan_id {
+            return Err(HybridWorkerError::PlanIdMismatch);
+        }
+        if lease.plan_sha != self.plan_sha {
+            return Err(HybridWorkerError::PlanShaMismatch);
+        }
+        if lease.commit_sha != self.allowed_commit_sha {
+            return Err(HybridWorkerError::CommitShaMismatch);
+        }
+        if lease.expires_at_ms > self.expires_at_ms {
+            return Err(HybridWorkerError::LeaseExceedsPlanExpiry {
+                lease_expires_at_ms: lease.expires_at_ms,
+                plan_expires_at_ms: self.expires_at_ms,
+            });
+        }
+        if !self.allowed_executors.contains(&lease.executor) {
+            return Err(HybridWorkerError::CloudExecutorNotApprovedForPlan(
+                lease.executor,
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CloudWebTaskLease {
+    pub lease_id: String,
+    pub coordinator_host_id: String,
+    pub coordinator_key_epoch: u64,
+    pub target_node_id: String,
+    pub request_id: String,
+    pub platform: String,
+    pub attempt: i64,
+    pub plan_id: String,
+    pub plan_sha: String,
+    pub slice_id: String,
+    pub executor: FixedCloudExecutor,
+    pub commit_sha: String,
+    pub bundle_sha256: String,
+    pub bundle_max_bytes: u64,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub pm_host_signature: RedactedBytes,
+}
+
+impl CloudWebTaskLease {
+    pub fn validate(&self, now_ms: u64) -> Result<(), HybridWorkerError> {
+        validate_id(&self.lease_id, "leaseId")?;
+        validate_coordinator_host_id(&self.coordinator_host_id)?;
+        if self.coordinator_key_epoch < 1 {
+            return Err(HybridWorkerError::InvalidField("coordinatorKeyEpoch"));
+        }
+        validate_id(&self.target_node_id, "targetNodeId")?;
+        validate_id(&self.request_id, "requestId")?;
+        validate_id(&self.platform, "platform")?;
+        if self.attempt < 1 {
+            return Err(HybridWorkerError::InvalidField("attempt"));
+        }
+        validate_id(&self.plan_id, "planId")?;
+        validate_lower_sha256(&self.plan_sha, "planSha")?;
+        validate_id(&self.slice_id, "sliceId")?;
+        validate_commit_sha(&self.commit_sha, "commitSha")?;
+        validate_lower_sha256(&self.bundle_sha256, "bundleSha256")?;
+        if self.bundle_max_bytes == 0 {
+            return Err(HybridWorkerError::InvalidField("bundleMaxBytes"));
+        }
+        validate_time_window(self.issued_at_ms, self.expires_at_ms, now_ms)?;
+        validate_sig_len(&self.pm_host_signature)?;
+        Ok(())
+    }
+
+    pub fn encode_json(&self) -> Result<Vec<u8>, HybridWorkerError> {
+        serde_json::to_vec(self).map_err(|_| HybridWorkerError::InvalidField("json"))
+    }
+
+    pub fn decode_json(bytes: &[u8]) -> Result<Self, HybridWorkerError> {
+        serde_json::from_slice(bytes).map_err(|_| HybridWorkerError::InvalidField("json"))
+    }
+}
+
+pub fn cloud_capabilities_signing_transcript(
+    caps: &SignedCloudCapabilities,
+) -> Result<Vec<u8>, HybridWorkerError> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(CLOUD_CAPS_SIGNING_DOMAIN);
+    out.push(HYBRID_PROTOCOL_VERSION);
+    push_str(&mut out, &caps.worker_node_id, "workerNodeId")?;
+    out.extend_from_slice(&caps.host_key_epoch.to_be_bytes());
+    push_str(&mut out, caps.role.as_str(), "role")?;
+    push_count(&mut out, caps.capabilities.len(), "capabilities")?;
+    for cap in &caps.capabilities {
+        push_str(&mut out, cap.as_str(), "capability")?;
+    }
+    push_count(&mut out, caps.allowed_executors.len(), "allowedExecutors")?;
+    for exec in &caps.allowed_executors {
+        push_str(&mut out, exec.as_str(), "executor")?;
+    }
+    out.extend_from_slice(&caps.issued_at_ms.to_be_bytes());
+    out.extend_from_slice(&caps.expires_at_ms.to_be_bytes());
+    Ok(out)
+}
+
+pub fn owner_approved_cloud_plan_signing_transcript(
+    plan: &OwnerApprovedCloudPlan,
+) -> Result<Vec<u8>, HybridWorkerError> {
+    let mut out = Vec::with_capacity(384);
+    out.extend_from_slice(CLOUD_OWNER_PLAN_SIGNING_DOMAIN);
+    out.push(HYBRID_PROTOCOL_VERSION);
+    push_str(&mut out, &plan.plan_id, "planId")?;
+    push_str(&mut out, &plan.project_id, "projectId")?;
+    push_str(&mut out, &plan.plan_sha, "planSha")?;
+    out.extend_from_slice(&plan.estop_epoch.to_be_bytes());
+    push_count(&mut out, plan.allowed_executors.len(), "allowedExecutors")?;
+    for exec in &plan.allowed_executors {
+        push_str(&mut out, exec.as_str(), "executor")?;
+    }
+    push_str(&mut out, &plan.allowed_commit_sha, "allowedCommitSha")?;
+    push_str(&mut out, &plan.owner_device_id, "ownerDeviceId")?;
+    out.extend_from_slice(&plan.owner_key_epoch.to_be_bytes());
+    out.extend_from_slice(&plan.issued_at_ms.to_be_bytes());
+    out.extend_from_slice(&plan.expires_at_ms.to_be_bytes());
+    Ok(out)
+}
+
+pub fn cloud_web_task_lease_signing_transcript(
+    lease: &CloudWebTaskLease,
+) -> Result<Vec<u8>, HybridWorkerError> {
+    let mut out = Vec::with_capacity(384);
+    out.extend_from_slice(CLOUD_TASK_LEASE_SIGNING_DOMAIN);
+    out.push(HYBRID_PROTOCOL_VERSION);
+    push_str(&mut out, &lease.lease_id, "leaseId")?;
+    push_str(&mut out, &lease.coordinator_host_id, "coordinatorHostId")?;
+    out.extend_from_slice(&lease.coordinator_key_epoch.to_be_bytes());
+    push_str(&mut out, &lease.target_node_id, "targetNodeId")?;
+    push_str(&mut out, &lease.request_id, "requestId")?;
+    push_str(&mut out, &lease.platform, "platform")?;
+    out.extend_from_slice(&lease.attempt.to_be_bytes());
+    push_str(&mut out, &lease.plan_id, "planId")?;
+    push_str(&mut out, &lease.plan_sha, "planSha")?;
+    push_str(&mut out, &lease.slice_id, "sliceId")?;
+    push_str(&mut out, lease.executor.as_str(), "executor")?;
+    push_str(&mut out, &lease.commit_sha, "commitSha")?;
+    push_str(&mut out, &lease.bundle_sha256, "bundleSha256")?;
+    out.extend_from_slice(&lease.bundle_max_bytes.to_be_bytes());
+    out.extend_from_slice(&lease.issued_at_ms.to_be_bytes());
+    out.extend_from_slice(&lease.expires_at_ms.to_be_bytes());
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1322,5 +1637,26 @@ mod tests {
             validate_evidence_budgets(1024, 0, 0, HYBRID_EVIDENCE_MIN_FREE_BYTES),
             Err(HybridWorkerError::InsufficientFreeSpace { .. })
         ));
+    }
+
+    #[test]
+    fn cloud_web_executor_is_isolated_from_fixed_mac_executors() {
+        assert_eq!(
+            serde_json::to_string(&FixedCloudExecutor::CloudWebE2e).unwrap(),
+            "\"cloud.web.e2e\""
+        );
+        assert!(serde_json::from_str::<FixedMacExecutor>("\"cloud.web.e2e\"").is_err());
+        assert!(serde_json::from_str::<FixedCloudExecutor>("\"macos.gpui.build\"").is_err());
+        assert!(serde_json::from_str::<FixedCloudExecutor>("\"sh -c id\"").is_err());
+
+        for &mac_exec in FixedMacExecutor::ALL {
+            assert!(!WorkerNodeRole::CloudSandbox.allows_executor(mac_exec));
+        }
+        assert!(
+            WorkerNodeRole::CloudSandbox.allows_cloud_executor(FixedCloudExecutor::CloudWebE2e)
+        );
+        assert!(!WorkerNodeRole::MacQaNode.allows_cloud_executor(FixedCloudExecutor::CloudWebE2e));
+        assert!(!WorkerNodeRole::MacWorker.allows_cloud_executor(FixedCloudExecutor::CloudWebE2e));
+        assert!(!WorkerNodeRole::MacSurface.allows_cloud_executor(FixedCloudExecutor::CloudWebE2e));
     }
 }

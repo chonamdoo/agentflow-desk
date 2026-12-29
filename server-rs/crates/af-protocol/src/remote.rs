@@ -343,6 +343,7 @@ pub enum RemoteRole {
     DesktopAttach = 3,
     QaNode = 4,
     WorkerBuild = 5,
+    CloudWebCheck = 6,
 }
 
 impl RemoteRole {
@@ -357,6 +358,7 @@ impl RemoteRole {
             3 => Ok(Self::DesktopAttach),
             4 => Ok(Self::QaNode),
             5 => Ok(Self::WorkerBuild),
+            6 => Ok(Self::CloudWebCheck),
             _ => Err(RemoteWireError::InvalidField("role")),
         }
     }
