@@ -3883,6 +3883,11 @@ fn check_sidebar_stale_frame_clip(
             bottom_of(frame.get("sidebar-scroll-region")),
             visible_bottom(frame)
         );
+        if bottom_of(frame.get("sidebar-scroll-region")) <= footer_top + EPS {
+            failures.push(format!(
+                "sidebar_scroll stale frame {label} ({theme:?}): fixture does not exercise footer clipping"
+            ));
+        }
         if visible_bottom(frame) > footer_top + EPS {
             failures.push(format!(
                 "sidebar_scroll stale frame {label} ({theme:?}): list paints to {:.1}, below footer top {footer_top:.1}",
@@ -4315,7 +4320,7 @@ fn measure_sidebar_scroll_regions(
     check_sidebar_reveal(&task_pane, &probe, theme, window, cx, failures);
     check_sidebar_shows_a_restored_session(&probe, theme, window, cx, failures);
     check_sidebar_no_overflow(theme, window, cx, failures);
-    check_sidebar_stale_frame_clip(short_h, theme, window, cx, failures);
+    check_sidebar_stale_frame_clip(threshold - 32.0, theme, window, cx, failures);
     check_sidebar_pinned_and_bot_label_widths(theme, window, cx, failures);
 }
 
