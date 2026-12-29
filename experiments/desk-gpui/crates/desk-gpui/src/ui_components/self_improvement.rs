@@ -265,10 +265,14 @@ pub(crate) fn render_self_improvement_settings_card(
 pub(crate) type SelfImprovementActionCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 pub(crate) type SelfImprovementRefreshCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
+pub(crate) const MAX_LESSON_CHARS: usize = 300;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LessonAddBlockReason {
     Archived,
     ReadOnly,
+    SettingsLoading,
+    SettingsUnavailable,
     SelfImprovementDisabled,
     CaptureDisabled,
 }
@@ -278,6 +282,10 @@ impl LessonAddBlockReason {
         match self {
             Self::Archived => "보관한 프로젝트라 배운 것을 적을 수 없습니다.",
             Self::ReadOnly => "읽기 전용 상태라 배운 것을 적을 수 없습니다.",
+            Self::SettingsLoading => "설정을 확인하는 중입니다. 잠시 후 다시 시도해 주세요.",
+            Self::SettingsUnavailable => {
+                "설정을 불러오지 못해 배운 것을 적을 수 없습니다. 다시 시도해 주세요."
+            }
             Self::SelfImprovementDisabled => {
                 "자기 개선이 꺼져 있어 배운 것을 적을 수 없습니다. 먼저 켜 주세요."
             }
@@ -290,6 +298,7 @@ impl LessonAddBlockReason {
 
 pub(crate) fn lesson_add_block_reason(
     settings: Option<&SelfImprovementSettings>,
+    settings_load_failed: bool,
     read_only: bool,
     archived: bool,
 ) -> Option<LessonAddBlockReason> {
@@ -297,12 +306,14 @@ pub(crate) fn lesson_add_block_reason(
         Some(LessonAddBlockReason::Archived)
     } else if read_only {
         Some(LessonAddBlockReason::ReadOnly)
-    } else if !settings.is_some_and(|s| s.enabled) {
-        Some(LessonAddBlockReason::SelfImprovementDisabled)
-    } else if !settings.is_some_and(|s| s.capture_review_lessons) {
-        Some(LessonAddBlockReason::CaptureDisabled)
     } else {
-        None
+        match settings {
+            None if settings_load_failed => Some(LessonAddBlockReason::SettingsUnavailable),
+            None => Some(LessonAddBlockReason::SettingsLoading),
+            Some(s) if !s.enabled => Some(LessonAddBlockReason::SelfImprovementDisabled),
+            Some(s) if !s.capture_review_lessons => Some(LessonAddBlockReason::CaptureDisabled),
+            Some(_) => None,
+        }
     }
 }
 
@@ -310,10 +321,12 @@ pub(crate) struct SelfImprovementLessonAddView<'a> {
     pub open: bool,
     pub busy: bool,
     pub can_submit: bool,
+    pub char_count: usize,
     pub block_reason: Option<LessonAddBlockReason>,
     pub error: Option<&'a str>,
     pub notice: Option<&'a str>,
     pub input: Option<gpui::AnyElement>,
+    pub draft_preview: Option<&'a str>,
 }
 
 pub(crate) struct SelfImprovementSectionActions {
@@ -534,8 +547,11 @@ pub(crate) fn render_self_improvement_project_section(
     let on_submit_lesson_add = Rc::clone(&actions.on_submit_lesson_add);
     let on_cancel_lesson_add = Rc::clone(&actions.on_cancel_lesson_add);
     let add_disabled = lesson_add.block_reason.is_some() || lesson_add.busy;
-    let submit_disabled =
-        lesson_add.block_reason.is_some() || lesson_add.busy || !lesson_add.can_submit;
+    let over_limit = lesson_add.char_count > MAX_LESSON_CHARS;
+    let submit_disabled = lesson_add.block_reason.is_some()
+        || lesson_add.busy
+        || !lesson_add.can_submit
+        || over_limit;
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let (submit_bg, submit_fg) = primary_action_style(palette, !submit_disabled);
 
@@ -594,6 +610,7 @@ pub(crate) fn render_self_improvement_project_section(
         );
     }
 
+    let over_limit = lesson_add.char_count > MAX_LESSON_CHARS;
     if lesson_add.open {
         let mut form = div()
             .id("si-lesson-add-form")
@@ -607,14 +624,48 @@ pub(crate) fn render_self_improvement_project_section(
             .flex_col()
             .gap(px(space::S2U))
             .child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.text_secondary))
-                    .child("배운 것"),
+                render_wrap_row_between()
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.text_secondary))
+                            .child("배운 것"),
+                    )
+                    .child(
+                        div()
+                            .id("si-lesson-char-count")
+                            .text_size(px(type_scale::XS2))
+                            .text_color(if over_limit {
+                                danger_fg
+                            } else {
+                                rgb(palette.text_tertiary)
+                            })
+                            .child(format!("{}/{MAX_LESSON_CHARS}", lesson_add.char_count)),
+                    ),
             );
         if let Some(input) = lesson_add.input {
             form = form.child(div().w_full().flex().child(input));
+        } else if let Some(preview) = lesson_add.draft_preview {
+            form = form.child(
+                div()
+                    .id("si-lesson-draft-preview")
+                    .w_full()
+                    .px(px(space::S2U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.sunk))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .opacity(0.7)
+                    .text_size(px(type_scale::UI))
+                    .text_color(rgb(palette.text_secondary))
+                    .child(if preview.is_empty() {
+                        "예: 배포는 오전에만".to_string()
+                    } else {
+                        preview.to_string()
+                    }),
+            );
         } else {
             form = form.child(
                 div()
@@ -628,6 +679,22 @@ pub(crate) fn render_self_improvement_project_section(
                     .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.text_tertiary))
                     .child("예: 배포는 오전에만"),
+            );
+        }
+        if over_limit {
+            form = form.child(
+                div()
+                    .id("si-lesson-add-limit-error")
+                    .w_full()
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .rounded(px(radius::MD))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .text_size(px(type_scale::XS2))
+                    .text_color(danger_fg)
+                    .child(format!("{MAX_LESSON_CHARS}자 이하로 적어 주세요.")),
             );
         }
         if let Some(err) = lesson_add.error {
@@ -877,21 +944,32 @@ mod tests {
             proposal_mode: "draft_only".to_string(),
         };
         let disabled = SelfImprovementSettings::default();
-        assert_eq!(lesson_add_block_reason(Some(&on), false, false), None);
         assert_eq!(
-            lesson_add_block_reason(Some(&disabled), false, false),
+            lesson_add_block_reason(Some(&on), false, false, false),
+            None
+        );
+        assert_eq!(
+            lesson_add_block_reason(None, false, false, false),
+            Some(LessonAddBlockReason::SettingsLoading)
+        );
+        assert_eq!(
+            lesson_add_block_reason(None, true, false, false),
+            Some(LessonAddBlockReason::SettingsUnavailable)
+        );
+        assert_eq!(
+            lesson_add_block_reason(Some(&disabled), false, false, false),
             Some(LessonAddBlockReason::SelfImprovementDisabled)
         );
         assert_eq!(
-            lesson_add_block_reason(Some(&capture_off), false, false),
+            lesson_add_block_reason(Some(&capture_off), false, false, false),
             Some(LessonAddBlockReason::CaptureDisabled)
         );
         assert_eq!(
-            lesson_add_block_reason(Some(&disabled), true, false),
+            lesson_add_block_reason(Some(&disabled), false, true, false),
             Some(LessonAddBlockReason::ReadOnly)
         );
         assert_eq!(
-            lesson_add_block_reason(Some(&disabled), true, true),
+            lesson_add_block_reason(Some(&disabled), false, true, true),
             Some(LessonAddBlockReason::Archived)
         );
     }

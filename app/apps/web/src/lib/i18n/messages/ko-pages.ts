@@ -1015,6 +1015,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "improve.lesson.saving": "저장 중…",
   "improve.lesson.cancel": "취소",
   "improve.lesson.saved": "배운 것을 적었어요.",
+  "improve.lesson.tooLong": "300자 이하로 적어 주세요.",
   "improve.lesson.manualSource": "내가 적음",
   "improve.lesson.forgottenSkip": "전에 잊은 내용이라 다시 넣지 않았어요. 다르게 적어 주세요.",
   "improve.lesson.blocked.disabled": "자기 개선이 꺼져 있어 배운 것을 적을 수 없어요. 먼저 켜세요.",

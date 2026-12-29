@@ -22,6 +22,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useState } from "react";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { LiveSurfaceMirrorHost } from "@/components/live-surface/live-surface-mirror";
 import { ArtifactsPanel } from "@/components/workbench/artifacts-panel";
 import { FlowDetailDialog } from "@/components/workbench/flow-detail-dialog";
 import { RightPanel, SessionRightStack } from "@/components/workbench/right-panel";
@@ -29,6 +30,7 @@ import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
 import { useConnectionStore } from "@/stores/connection";
+import { useLiveSurfaceStore } from "@/stores/live-surface";
 import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 
@@ -325,6 +327,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  useLiveSurfaceStore.getState().closeMirror();
   vi.unstubAllGlobals();
 });
 
@@ -409,7 +412,10 @@ describe("O2 Web Right Overview Card (8/8 wiring)", () => {
       },
     });
     const { queryClient } = renderWithAppRouter(
-      <SessionRightStack sessionId={SESSION_ID} showOverview />,
+      <>
+        <SessionRightStack sessionId={SESSION_ID} showOverview />
+        <LiveSurfaceMirrorHost sessionId={SESSION_ID} mode="docked" />
+      </>,
       client,
     );
 
@@ -506,7 +512,7 @@ describe("O2 Web Right Overview Card (8/8 wiring)", () => {
     expect(liveRow.textContent).toContain("실행 화면");
     expect(liveRow.textContent).toContain("Pixel 10");
     fireEvent.click(liveRow);
-    expect(await screen.findByRole("dialog")).toBeTruthy();
+    expect(await screen.findByTestId("live-surface-panel")).toBeTruthy();
   });
 
   it("shows file count instead of +0 −0 when diff returns null or fails", async () => {
@@ -944,6 +950,7 @@ describe("O2 Web Right Overview Card (8/8 wiring)", () => {
             toggle
           </button>
           <SessionRightStack sessionId={SESSION_ID} showOverview={showOverview} />
+          <LiveSurfaceMirrorHost sessionId={SESSION_ID} mode="docked" />
         </>
       );
     }
@@ -952,11 +959,11 @@ describe("O2 Web Right Overview Card (8/8 wiring)", () => {
 
     const liveRow = await screen.findByTestId("overview-row-live-surface");
     fireEvent.click(liveRow);
-    expect(await screen.findByRole("dialog")).toBeTruthy();
+    expect(await screen.findByTestId("live-surface-panel")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("toggle-overview"));
     expect(screen.queryByTestId("overview-row-live-surface")).toBeNull();
-    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(screen.getByTestId("live-surface-panel")).toBeTruthy();
   });
 
   it("deduplicates local backend row in HostLocationRow when remote or on docker backend", async () => {

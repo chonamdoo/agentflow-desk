@@ -14,6 +14,7 @@ import { AppShell } from "@/components/shell/app-shell";
 import { MobileNavButton, MobileNavDrawer } from "@/components/shell/mobile-nav";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { mockUsageApi } from "@/components/usage/mock-data";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { useConnectionStore } from "@/stores/connection";
@@ -319,10 +320,10 @@ describe("mobile web drawer layout invariants (#4313)", () => {
     });
   });
 
-  it("does not duplicate connection-lost notice inside desktop usage overlay when only socket closes", async () => {
+  it("hides shell disconnect banner and shows single notice inside desktop usage overlay when offline or socket closes", async () => {
     setViewportSize(1440, 900, false);
     const client = await createDrawerClient();
-    useConnectionStore.setState({ disconnected: false, socket: "closed" });
+    useConnectionStore.setState({ disconnected: true, socket: "closed" });
     renderRouterApp(["/new"], client);
 
     await screen.findByTestId("host-disconnect-banner");
@@ -332,10 +333,59 @@ describe("mobile web drawer layout invariants (#4313)", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId("host-disconnect-banner")).toBeTruthy();
+      expect(screen.queryByTestId("host-disconnect-banner")).toBeNull();
       expect(screen.getByTestId("usage-overlay")).toBeTruthy();
-      expect(screen.queryByTestId("usage-connection-notice")).toBeNull();
+      expect(screen.getByTestId("usage-connection-notice")).toBeTruthy();
+      expect(screen.getByTestId("usage-connection-retry")).toBeTruthy();
+      expect(screen.queryByTestId("usage-stale-banner")).toBeNull();
+      expect((screen.getByTestId("usage-refresh-btn") as HTMLButtonElement).disabled).toBe(true);
     });
+  });
+
+  it("refetches failed usage report once on reconnect without firing while disconnected", async () => {
+    setViewportSize(1440, 900, false);
+    const realReport = mockUsageApi.report;
+    let calls = 0;
+    const reportSpy = vi.spyOn(mockUsageApi, "report").mockImplementation(async (q) => {
+      calls += 1;
+      if (calls === 1) throw new Error("transient_server_down");
+      return realReport(q);
+    });
+    try {
+      const client = await createDrawerClient();
+      useConnectionStore.setState({ disconnected: false, socket: "open" });
+      renderRouterApp(["/new"], client);
+      await screen.findByTestId("new-page");
+
+      act(() => {
+        useUiStore.getState().setUsageOverlayOpen(true);
+      });
+      const overlay = await screen.findByTestId("usage-overlay");
+      fireEvent.click(within(overlay).getByRole("tab", { name: "비용" }));
+
+      expect(await within(overlay).findByText("사용 기록을 불러오지 못했어요.")).toBeTruthy();
+      expect(calls).toBe(1);
+
+      act(() => {
+        useConnectionStore.setState({ disconnected: true, socket: "closed" });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("usage-connection-notice")).toBeTruthy();
+        expect(within(overlay).queryByText("사용 기록을 불러오지 못했어요.")).toBeNull();
+      });
+      expect(calls).toBe(1);
+
+      act(() => {
+        useConnectionStore.setState({ disconnected: false, socket: "open" });
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId("usage-connection-notice")).toBeNull();
+        expect(within(overlay).queryByText("사용 기록을 불러오지 못했어요.")).toBeNull();
+        expect(calls).toBe(2);
+      });
+    } finally {
+      reportSpy.mockRestore();
+    }
   });
 
   it("hides mobile bottom tabs and underlying disconnect banner when usage overlay is open on phone", async () => {

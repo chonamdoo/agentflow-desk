@@ -310,10 +310,10 @@ test("Nara UX filters, queued 3-buttons & clamp, turn summary/file bundle guard,
     await expect(alert).toHaveCount(0);
     await expect(page.getByTestId("files-tree")).toBeVisible();
     await expect(page.getByText("파일을 선택하세요")).toHaveCount(0);
-    await expect(page.getByTitle("deploy-check.sh", { exact: true })).toBeVisible();
+    await expect(page.getByTestId("file-viewer-title")).toHaveText("deploy-check.sh");
 
     await page
-      .getByRole("button", { name: /Close panel|패널 닫기/ })
+      .getByRole("button", { name: /오른쪽 패널 토글|Toggle right panel/ })
       .first()
       .click();
     const overviewHostRow = page.getByTestId("host-server-row").first();

@@ -3856,6 +3856,11 @@ impl BackendController {
             && request == self.self_improvement_lesson_add_gen.load(Ordering::Acquire)
     }
 
+    pub(crate) fn invalidate_self_improvement_lesson_add(&self) {
+        self.self_improvement_lesson_add_gen
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
     fn connection_fence(&self) -> ConnectionFence {
         ConnectionFence {
             client_slot: self.client_slot.clone(),
@@ -8252,11 +8257,12 @@ impl BackendController {
                 Ok(raw) if is_forgotten_lesson_tombstone(&raw) => {
                     Ok(SelfImprovementLessonAddOutcome::ForgottenNotRelearned)
                 }
-                Ok(_) => client
-                    .get_self_improvement_state(&project_id)
-                    .await
-                    .map(SelfImprovementLessonAddOutcome::Saved)
-                    .map_err(|err| format_self_improvement_lesson_error(&err)),
+                Ok(_) => match client.get_self_improvement_state(&project_id).await {
+                    Ok(state) => Ok(SelfImprovementLessonAddOutcome::Saved(state)),
+                    Err(err) => Ok(SelfImprovementLessonAddOutcome::SavedRefreshFailed(
+                        format_self_improvement_refresh_error(&err),
+                    )),
+                },
                 Err(err) => Err(format_self_improvement_lesson_error(&err)),
             };
             let _ = tx
@@ -15506,7 +15512,20 @@ pub(crate) fn build_work_item_op_error(err: &DeskError) -> WorkItemOpError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelfImprovementLessonAddOutcome {
     Saved(SelfImprovementProjectState),
+    SavedRefreshFailed(String),
     ForgottenNotRelearned,
+}
+
+fn format_self_improvement_refresh_error(err: &DeskError) -> String {
+    if matches!(err, DeskError::SessionRevoked) {
+        return "세션이 만료되었습니다. 다시 연결한 뒤 새로고침해 주세요.".to_string();
+    }
+    match err {
+        DeskError::Transport(_) => {
+            "서버와 통신하지 못했습니다. 연결을 확인한 뒤 새로고침해 주세요.".to_string()
+        }
+        _ => format!("{err}"),
+    }
 }
 
 fn is_forgotten_lesson_tombstone(raw: &serde_json::Value) -> bool {
@@ -22302,6 +22321,23 @@ Idle: 2
             })
             .contains("읽기 전용")
         );
+        assert!(
+            format_self_improvement_refresh_error(&DeskError::Transport("timeout".to_string()))
+                .contains("새로고침")
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        let (tx, _rx) = async_channel::bounded(1);
+        let backend = BackendController::new(Arc::new(rt), tx);
+        let conn = backend.connection_generation();
+        let req = backend
+            .self_improvement_lesson_add_gen
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        assert!(backend.accepts_self_improvement_lesson_add(conn, req));
+        backend.invalidate_self_improvement_lesson_add();
+        assert!(!backend.accepts_self_improvement_lesson_add(conn, req));
     }
 
     #[test]

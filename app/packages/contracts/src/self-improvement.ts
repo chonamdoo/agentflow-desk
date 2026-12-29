@@ -29,8 +29,14 @@ export const SelfImprovementLesson = z.object({
 });
 export type SelfImprovementLesson = z.infer<typeof SelfImprovementLesson>;
 
+export const MAX_SELF_IMPROVEMENT_LESSON_CHARS = 300;
+
 export const SelfImprovementAddLessonRequest = z.object({
-  text: z.string().trim().min(1),
+  text: z
+    .string()
+    .trim()
+    .min(1)
+    .refine((value) => Array.from(value).length <= MAX_SELF_IMPROVEMENT_LESSON_CHARS),
   sourceRef: z.string().optional(),
 });
 export type SelfImprovementAddLessonRequest = z.infer<typeof SelfImprovementAddLessonRequest>;

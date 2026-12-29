@@ -4,7 +4,7 @@ import {
   type ProviderAccountWithStatus,
   type Session,
 } from "@codeden/contracts";
-import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Hourglass, RotateCcw } from "lucide-react";
 import { useState } from "react";
@@ -16,11 +16,13 @@ import {
 } from "@/components/composer/session-account";
 import { Button } from "@/components/ui/button";
 import { quotaWindowPeriod } from "@/components/usage/format";
-import { isBillingInactive } from "@/lib/account-rotation";
+import { isAccountUsable } from "@/lib/account-rotation";
 import { useClient } from "@/lib/api";
 import {
   accountQuotaSummary,
   effectiveAccountDisplayName,
+  normalizeAccountFailoverProvider,
+  providerUsageLimitsKey,
   useProviderAccountsList,
 } from "@/lib/api/provider-accounts-api";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
@@ -45,24 +47,76 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 
 const MAX_RESUMED_STREAK = 3;
 
+function poolKey(provider: string, accountId: string): string {
+  return `${normalizeAccountFailoverProvider(provider)}\0${accountId}`;
+}
+
+function isHostBackedAccount(
+  normProvider: string,
+  accountId: string,
+  entry: ProviderAccountWithStatus | undefined,
+): boolean {
+  return (
+    accountId === `default:${normProvider}` ||
+    accountId === `host:${normProvider}` ||
+    entry?.account.profileIsolation === "host_default" ||
+    entry?.status.isolationStatus === "host_shared"
+  );
+}
+
+function accountIdentityKey(entry: ProviderAccountWithStatus | undefined): string | null {
+  const subject = entry?.status.identitySubject?.trim();
+  if (!subject) return null;
+  return `${subject}\0${(entry?.status.identityOrg ?? "").trim()}`;
+}
+
+function isLoginExpired(status: ProviderAccountWithStatus["status"], nowMs: number): boolean {
+  if (!status.loginExpiresAt) return false;
+  const parsed = Date.parse(status.loginExpiresAt);
+  return Number.isFinite(parsed) && parsed <= nowMs;
+}
+
 function switchTargets(
   accounts: readonly ProviderAccountWithStatus[],
   session: Session,
   limitedId: string,
+  sharedPoolByAccount: ReadonlyMap<string, string>,
 ) {
-  return accounts.filter(
-    ({ account, status }) =>
-      account.providerKind === session.provider &&
-      account.authMode === "subscription_cli" &&
-      account.enabled &&
-      account.archivedAt === null &&
-      account.id !== limitedId &&
-      account.id !== session.accountId &&
-      !isBillingInactive({ status }) &&
-      status.verificationState === "verified" &&
-      (status.identitySource ?? "none") !== "none" &&
-      !accountQuotaSummary({ account, status }).isLimited,
+  const nowMs = Date.now();
+  const sessionProvider = normalizeAccountFailoverProvider(session.provider);
+  const limitedEntry = accounts.find(
+    (entry) =>
+      normalizeAccountFailoverProvider(entry.account.providerKind) === sessionProvider &&
+      entry.account.id === limitedId,
   );
+  const limitedPoolId = sharedPoolByAccount.get(poolKey(sessionProvider, limitedId)) ?? null;
+  const limitedIsHost = isHostBackedAccount(sessionProvider, limitedId, limitedEntry);
+  const limitedIdentity = accountIdentityKey(limitedEntry);
+
+  return accounts.filter((entry) => {
+    const { account, status } = entry;
+    if (normalizeAccountFailoverProvider(account.providerKind) !== sessionProvider) return false;
+    if (account.authMode !== "subscription_cli") return false;
+    if (account.id === limitedId || account.id === session.accountId) return false;
+    if (status.verificationState !== "verified" || (status.identitySource ?? "none") === "none") {
+      return false;
+    }
+    if (isLoginExpired(status, nowMs)) return false;
+    if (!isAccountUsable(entry, nowMs)) return false;
+    if (status.isolationStatus === "unsupported") return false;
+    if (
+      account.profileIsolation === "isolated_dir" &&
+      status.isolationStatus !== "isolated_verified"
+    ) {
+      return false;
+    }
+    const candidatePoolId = sharedPoolByAccount.get(poolKey(sessionProvider, account.id)) ?? null;
+    if (limitedPoolId !== null && candidatePoolId === limitedPoolId) return false;
+    if (limitedIsHost && isHostBackedAccount(sessionProvider, account.id, entry)) return false;
+    const candidateIdentity = accountIdentityKey(entry);
+    if (limitedIdentity !== null && candidateIdentity === limitedIdentity) return false;
+    return true;
+  });
 }
 
 export function UsageLimitCard({
@@ -106,6 +160,22 @@ export function UsageLimitCard({
   const providers = useEnabledProviders(session?.provider);
   const active = Boolean(latestTurnId && session && !archived && !session.archivedAt);
   const accounts = useProviderAccountsList({ enabled: active }).data?.accounts ?? [];
+  const hasUsageLimitsApi = typeof client.providerAccounts?.getUsageLimits === "function";
+  const usageLimitsQuery = useQuery({
+    queryKey: providerUsageLimitsKey,
+    queryFn: () => client.providerAccounts.getUsageLimits(),
+    enabled: active && hasUsageLimitsApi,
+    staleTime: (q) => (q.state.data?.summary?.refreshAfterSeconds ?? 60) * 1000,
+    retry: false,
+  });
+  const usageLimitsReady = !hasUsageLimitsApi || usageLimitsQuery.isSuccess;
+  const sharedPoolByAccount = new Map<string, string>();
+  for (const entry of usageLimitsQuery.data?.summary?.entries ?? []) {
+    const trimmedPoolId = entry.sharedPoolId?.trim();
+    if (trimmedPoolId) {
+      sharedPoolByAccount.set(poolKey(entry.provider, entry.accountId), trimmedPoolId);
+    }
+  }
   const [picked, setPicked] = useState<string | null>(null);
 
   const opensNew = isCapabilityAvailable(useCapabilities(), "providers.multi_account_login");
@@ -141,15 +211,19 @@ export function UsageLimitCard({
   });
 
   const provider = session?.provider ?? "";
+  const normProvider = normalizeAccountFailoverProvider(provider);
   const providerName = providers.find((p) => p.id === provider)?.displayName ?? provider;
-  const siblings = accounts.filter((entry) => entry.account.providerKind === provider);
+  const siblings = accounts.filter(
+    (entry) => normalizeAccountFailoverProvider(entry.account.providerKind) === normProvider,
+  );
   const nameOf = (entry: ProviderAccountWithStatus) =>
     `${providerName} · ${effectiveAccountDisplayName(entry, siblings)}`;
   const chosenId = session?.accountId ?? null;
   const moved = live?.sessionAccountId !== undefined && chosenId !== live.sessionAccountId;
   const marked = Boolean(latestTurnId) && switchedTurn === latestTurnId;
-  const currentId = chosenId ?? `default:${provider}`;
-  const limitedId = live ? (live.accountId ?? `default:${provider}`) : currentId;
+  const defaultAccountKey = `default:${normProvider || provider}`;
+  const currentId = chosenId ?? defaultAccountKey;
+  const limitedId = live ? (live.accountId ?? defaultAccountKey) : currentId;
   const switched = (moved || marked) && !(live && currentId === limitedId);
   const known =
     active && own && (live || !switched)
@@ -193,8 +267,14 @@ export function UsageLimitCard({
     autoRetry: limitResume !== undefined ? true : autoRetry,
   });
   const targets =
-    active && own && session && !switched && !unconfirmed && (!opensNew || session.role === "agent")
-      ? switchTargets(accounts, session, limitedId)
+    active &&
+    own &&
+    session &&
+    !switched &&
+    !unconfirmed &&
+    usageLimitsReady &&
+    (!opensNew || session.role === "agent")
+      ? switchTargets(accounts, session, limitedId, sharedPoolByAccount)
       : [];
   const target = targets.find((entry) => entry.account.id === picked) ?? targets[0];
   const busy = Boolean(session && isActiveSession(session)) || switching || retry.pending;

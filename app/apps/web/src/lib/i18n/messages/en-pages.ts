@@ -1023,6 +1023,7 @@ export const enPages = {
   "improve.lesson.saving": "Saving…",
   "improve.lesson.cancel": "Cancel",
   "improve.lesson.saved": "Lesson saved.",
+  "improve.lesson.tooLong": "Keep this within 300 characters.",
   "improve.lesson.manualSource": "Added by you",
   "improve.lesson.forgottenSkip":
     "This lesson was forgotten earlier, so it wasn't added again. Try different wording.",

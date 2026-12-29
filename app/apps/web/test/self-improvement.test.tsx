@@ -262,6 +262,57 @@ describe("self-improvement drafts and lessons", () => {
     expect(toggle.disabled).toBe(true);
   });
 
+  it("clears the draft when canceling and reopening the manual lesson editor", async () => {
+    setup({ ...STATE, settings: { enabled: true, captureReviewLessons: true } });
+    fireEvent.click(await screen.findByTestId("self-improvement-lesson-add-toggle"));
+    const input = screen.getByTestId("self-improvement-lesson-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Discard this draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByTestId("self-improvement-lesson-form")).toBeNull();
+    fireEvent.click(screen.getByTestId("self-improvement-lesson-add-toggle"));
+    expect((screen.getByTestId("self-improvement-lesson-input") as HTMLTextAreaElement).value).toBe(
+      "",
+    );
+  });
+
+  it("blocks saving lessons longer than 300 Unicode characters without truncating input", async () => {
+    const api = setup({ ...STATE, settings: { enabled: true, captureReviewLessons: true } });
+    fireEvent.click(await screen.findByTestId("self-improvement-lesson-add-toggle"));
+    const input = screen.getByTestId("self-improvement-lesson-input") as HTMLTextAreaElement;
+    const submit = screen.getByTestId("self-improvement-lesson-save") as HTMLButtonElement;
+    fireEvent.change(input, { target: { value: "😀".repeat(300) } });
+    expect(screen.getByTestId("self-improvement-lesson-count").textContent).toBe("300/300");
+    expect(submit.disabled).toBe(false);
+    expect(screen.queryByTestId("self-improvement-lesson-limit-error")).toBeNull();
+
+    const tooLong = "😀".repeat(301);
+    fireEvent.change(input, { target: { value: tooLong } });
+    expect(input.value).toBe(tooLong);
+    expect(screen.getByTestId("self-improvement-lesson-count").textContent).toBe("301/300");
+    expect(screen.getByTestId("self-improvement-lesson-limit-error").textContent).toContain(
+      "300 characters",
+    );
+    expect(submit.disabled).toBe(true);
+    fireEvent.submit(submit.closest("form") as HTMLFormElement);
+    expect(api.addLesson).not.toHaveBeenCalled();
+  });
+
+  it("disables the open manual lesson input when capture turns off", async () => {
+    setup({ ...STATE, settings: { enabled: true, captureReviewLessons: true } });
+    fireEvent.click(await screen.findByTestId("self-improvement-lesson-add-toggle"));
+    const input = screen.getByTestId("self-improvement-lesson-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Draft in progress" } });
+    fireEvent.click(screen.getByRole("switch", { name: "Gather review lessons" }));
+    await waitFor(() => expect(input.disabled).toBe(true));
+    expect((screen.getByTestId("self-improvement-lesson-save") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(screen.getByTestId("self-improvement-lesson-blocked").textContent).toContain(
+      "Lesson collection is off",
+    );
+    expect(input.value).toBe("Draft in progress");
+  });
+
   it("says the server is unreachable and recovers on retry", async () => {
     setup(STATE, {
       get: vi.fn(async () => STATE).mockRejectedValueOnce(new ApiRequestError(0, "network", "raw")),

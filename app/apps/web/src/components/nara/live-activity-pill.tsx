@@ -147,7 +147,15 @@ export function LiveActivityPill({
               {both ? (
                 <span data-testid="live-activity-device-count">{devicesCount}</span>
               ) : (
-                <span className="truncate">{deviceLabel}</span>
+                <>
+                  <span className="truncate max-md:hidden">{deviceLabel}</span>
+                  <span
+                    data-testid="live-activity-device-count"
+                    className="hidden tabular-nums max-md:inline"
+                  >
+                    {devicesCount}
+                  </span>
+                </>
               )}
             </button>
           )}

@@ -13,6 +13,8 @@ const MobileDeviceSchema = z.object({
   state: z.string(),
   canTouch: z.boolean(),
   touchBlockedReason: z.string().optional(),
+  canBoot: z.boolean().optional(),
+  bootBlockedReason: z.string().optional(),
 });
 export type MobileDevice = z.infer<typeof MobileDeviceSchema>;
 

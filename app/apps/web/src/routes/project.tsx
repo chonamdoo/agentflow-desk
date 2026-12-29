@@ -942,6 +942,7 @@ export function ProjectPage({
             <ProjectSettings project={project} />
             <ProjectExecution project={project} />
             <SelfImprovementSection
+              key={project.id}
               projectId={project.id}
               readOnly={readOnly}
               archived={Boolean(project.archivedAt)}

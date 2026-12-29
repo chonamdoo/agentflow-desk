@@ -10,20 +10,24 @@ use af_qa_node::config::{default_config_path, load_config, sanitize_secret_text}
 use af_qa_node::executor::AppQaCliExecutor;
 use af_qa_node::hybrid_runtime::{
     HybridExecInput, HybridNodeRuntime, HybridTrustStore, enroll_trust_store_locked,
-    inspect_hybrid_state_dir, revoke_trust_store_auth_session_locked,
+    inspect_hybrid_state_dir, load_trust_store, revoke_trust_store_auth_session_locked,
     rotate_trust_store_auth_session_locked,
 };
 use af_qa_node::probe::SystemDeviceProbe;
+use af_qa_node::remote_transport::verify_hybrid_trust_store_for_qa_node;
 use af_qa_node::runner::{
     DEFAULT_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS, DEFAULT_POLL_MS, PairParams, QaNodeRunner,
     RunOptions, RunnerError, run_once_exit_code, run_pair, run_status,
+};
+use af_qa_node::transport::{
+    ENCRYPTED_REMOTE_TRANSPORT_DISABLED_CODE, EncryptedRemoteTransportStub, is_class_b_disabled,
 };
 
 const USAGE: &str = "\
 Usage:
   qa-node pair --url <desk-url> --code <pair-code> --node-id <id> [--config <path>] [--device-name <name>] [--project-id <id>]... [--platform <android|ios>]... [--json]
   qa-node status [--config <path>] [--json]
-  qa-node run [--config <path>] [--once] [--poll-ms <ms>] [--heartbeat-ms <ms>] [--lease-ttl-ms <ms>] [--app-qa-bin <path>] [--journal-dir <path>] [--json]
+  qa-node run [--config <path>] [--once] [--poll-ms <ms>] [--heartbeat-ms <ms>] [--lease-ttl-ms <ms>] [--app-qa-bin <path>] [--journal-dir <path>] [--encrypted-remote --hybrid-state-dir <path> --coordinator-host-id <id>] [--json]
   qa-node hybrid-status [--state-dir <path>] [--json]
   qa-node hybrid-enroll --state-dir <path> --trust-store <path> [--json]
   qa-node hybrid-session --state-dir <path> (--rotate <session-id> | --revoke) [--node-id <id>] [--json]
@@ -265,6 +269,9 @@ async fn cmd_run(args: &[String]) -> u8 {
     let mut lease_ttl_ms = DEFAULT_LEASE_TTL_MS;
     let mut app_qa_bin = PathBuf::from("app-qa");
     let mut journal_dir: Option<PathBuf> = None;
+    let mut encrypted_remote = false;
+    let mut hybrid_state_dir: Option<PathBuf> = None;
+    let mut coordinator_host_id: Option<String> = None;
     let mut json_out = false;
 
     let mut i = 0;
@@ -322,6 +329,26 @@ async fn cmd_run(args: &[String]) -> u8 {
                 journal_dir = Some(PathBuf::from(v));
                 i += 2;
             }
+            "--encrypted-remote" => {
+                encrypted_remote = true;
+                i += 1;
+            }
+            "--hybrid-state-dir" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing value for --hybrid-state-dir");
+                    return 2;
+                };
+                hybrid_state_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--coordinator-host-id" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing value for --coordinator-host-id");
+                    return 2;
+                };
+                coordinator_host_id = Some(v.clone());
+                i += 2;
+            }
             "--json" => {
                 json_out = true;
                 i += 1;
@@ -335,6 +362,13 @@ async fn cmd_run(args: &[String]) -> u8 {
                 return 2;
             }
         }
+    }
+
+    if !encrypted_remote && (hybrid_state_dir.is_some() || coordinator_host_id.is_some()) {
+        eprintln!(
+            "--hybrid-state-dir and --coordinator-host-id require explicit --encrypted-remote opt-in"
+        );
+        return 2;
     }
 
     let path = config_path.unwrap_or_else(default_config_path);
@@ -359,19 +393,79 @@ async fn cmd_run(args: &[String]) -> u8 {
         opts.journal_dir = jdir;
     }
 
-    let runner = match QaNodeRunner::new(
-        cfg,
-        Arc::new(SystemDeviceProbe::default()),
-        Arc::new(AppQaCliExecutor::new(app_qa_bin)),
-        opts,
-    ) {
-        Ok(r) => r,
-        Err(err) => {
+    let runner = if encrypted_remote {
+        if is_class_b_disabled() {
             eprintln!(
-                "failed to initialize runner: {}",
-                sanitize_secret_text(&err.to_string(), &[secret_tok.as_str()])
+                "encrypted-remote transport failed: {ENCRYPTED_REMOTE_TRANSPORT_DISABLED_CODE}"
             );
-            return runner_error_exit_code(&err);
+            return 4;
+        }
+        let (Some(state_dir), Some(coord_id)) = (hybrid_state_dir, coordinator_host_id) else {
+            eprintln!(
+                "--encrypted-remote requires --hybrid-state-dir and --coordinator-host-id\n{USAGE}"
+            );
+            return 2;
+        };
+        let store = match load_trust_store(&state_dir) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!(
+                    "encrypted-remote trust store rejected: {}",
+                    sanitize_secret_text(&err.to_string(), &[secret_tok.as_str()])
+                );
+                return 4;
+            }
+        };
+        let verified = match verify_hybrid_trust_store_for_qa_node(
+            &store,
+            &cfg.node_id,
+            &coord_id,
+            &cfg.project_ids,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!(
+                    "encrypted-remote session rejected: {}",
+                    sanitize_secret_text(&err.to_string(), &[secret_tok.as_str()])
+                );
+                return 4;
+            }
+        };
+        let stub = Arc::new(EncryptedRemoteTransportStub::new(
+            verified.coordinator_host_id().to_string(),
+        ));
+        match QaNodeRunner::with_coordinator_transport(
+            cfg,
+            verified.coordinator_host_id(),
+            stub,
+            Arc::new(SystemDeviceProbe::default()),
+            Arc::new(AppQaCliExecutor::new(app_qa_bin)),
+            opts,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!(
+                    "failed to initialize encrypted-remote runner: {}",
+                    sanitize_secret_text(&err.to_string(), &[secret_tok.as_str()])
+                );
+                return runner_error_exit_code(&err);
+            }
+        }
+    } else {
+        match QaNodeRunner::new(
+            cfg,
+            Arc::new(SystemDeviceProbe::default()),
+            Arc::new(AppQaCliExecutor::new(app_qa_bin)),
+            opts,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!(
+                    "failed to initialize runner: {}",
+                    sanitize_secret_text(&err.to_string(), &[secret_tok.as_str()])
+                );
+                return runner_error_exit_code(&err);
+            }
         }
     };
 

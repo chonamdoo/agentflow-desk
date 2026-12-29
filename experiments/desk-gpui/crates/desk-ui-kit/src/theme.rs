@@ -524,6 +524,13 @@ pub mod nara_layout {
     pub const NARA_USAGE_OVERLAY_NARROW_WRAP_PX: f32 = dim::legacy::D760;
     pub const USAGE_OVERLAY_HEIGHT_PX: f32 = dim::legacy::D680;
     pub const USAGE_OVERLAY_MARGIN_PX: f32 = space::S4U;
+    pub const SETTINGS_OVERLAY_WIDTH_PX: f32 = 1032.0;
+    pub const SETTINGS_OVERLAY_HEIGHT_PX: f32 = 748.0;
+    pub const SETTINGS_OVERLAY_NAV_WIDTH_PX: f32 = 213.0;
+    pub const SETTINGS_OVERLAY_MARGIN_PX: f32 = space::S4U;
+    pub const SETTINGS_OVERLAY_HEADER_HEIGHT_PX: f32 = space::legacy::PX56;
+    pub const SETTINGS_OVERLAY_SINGLE_COL_WIDTH_PX: f32 = dim::legacy::D720;
+    pub const SETTINGS_OVERLAY_SINGLE_COL_HEIGHT_PX: f32 = dim::legacy::D540;
     pub const USAGE_FILTER_MAX_WIDTH_PX: f32 = dim::legacy::D160;
     pub const USAGE_FILTER_MENU_WIDTH_PX: f32 = dim::legacy::D240;
     pub const USAGE_CARD_MIN_WIDTH_PX: f32 = dim::legacy::D280;

@@ -168,7 +168,7 @@ fn view(
         on_submit_lesson_add: Rc::new(|_, _| {}),
         on_cancel_lesson_add: Rc::new(|_, _| {}),
     };
-    let lesson_block = lesson_add_block_reason(settings.as_ref(), false, false);
+    let lesson_block = lesson_add_block_reason(settings.as_ref(), error.is_some(), false, false);
     Box::new(move || {
         let stack = div()
             .w_full()
@@ -189,10 +189,12 @@ fn view(
                     open: false,
                     busy: false,
                     can_submit: false,
+                    char_count: 0,
                     block_reason: lesson_block,
                     error: None,
                     notice: None,
                     input: None,
+                    draft_preview: None,
                 },
                 palette,
                 &actions,

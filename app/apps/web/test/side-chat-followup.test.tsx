@@ -425,11 +425,6 @@ const pressToggle = () =>
 
 const CLOSE_PATHS: [string, number, () => Promise<unknown> | unknown][] = [
   [
-    "the panel's close button",
-    1440,
-    () => fireEvent.click(screen.getByRole("button", { name: "패널 닫기" })),
-  ],
-  [
     "the header's panel toggle",
     1440,
     () => fireEvent.click(screen.getByRole("button", { name: "오른쪽 패널 토글" })),
@@ -477,7 +472,7 @@ describe("closing an asked side chat", () => {
     await showSideChat(parent.id);
     act(() => useLayoutStore.getState().openRightTab("diff"));
     await waitFor(() => expect(panel()).toBeNull());
-    fireEvent.click(screen.getByRole("button", { name: "패널 닫기" }));
+    expect(screen.queryByRole("button", { name: "패널 닫기" })).toBeNull();
     pressToggle();
     expect(toast).not.toHaveBeenCalled();
   });
@@ -487,7 +482,7 @@ describe("closing an asked side chat", () => {
     renderApp(client, `/sessions/${parent.id}`);
     await showSideChat(parent.id);
     await waitFor(() => expect(useTranscriptsStore.getState().byId[SIDE]).toBeDefined());
-    fireEvent.click(screen.getByRole("button", { name: "패널 닫기" }));
+    fireEvent.click(screen.getByRole("button", { name: "오른쪽 패널 토글" }));
     await waitFor(() => expect(panel()).toBeNull());
     expect(toast).not.toHaveBeenCalled();
   });

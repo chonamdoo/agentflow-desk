@@ -1369,7 +1369,12 @@ async fn probe_claude_subscription_account_inner(
     };
 
     let expected_org = prev.as_ref().and_then(|r| r.identity_org_id.as_deref());
-    let effective_cfg_dir = profile_dir.clone().or_else(|| {
+    let probe_profile_dir = profile_dir.as_deref().or_else(|| {
+        (!isolated)
+            .then_some(env.claude_config_dir_override.as_deref())
+            .flatten()
+    });
+    let effective_cfg_dir = probe_profile_dir.map(PathBuf::from).or_else(|| {
         if isolated_bin_dir_from_env().is_none() && env.use_enriched_home_dirs {
             std::env::var("CLAUDE_CONFIG_DIR")
                 .ok()
@@ -1415,8 +1420,7 @@ async fn probe_claude_subscription_account_inner(
         return ClaudeAccountProbeResult { snapshot, record };
     }
 
-    let (extra_env, env_remove) =
-        build_claude_probe_env(data_dir, isolated, profile_dir.as_deref());
+    let (extra_env, env_remove) = build_claude_probe_env(data_dir, isolated, probe_profile_dir);
     CLAUDE_STATUS_PROBE_COUNT.fetch_add(1, Ordering::Relaxed);
     let run = run_account_cli_command(
         &bin,

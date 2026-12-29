@@ -250,6 +250,62 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
         })
         .map_err(|err| err.to_string())?;
     same("new work while disconnected", started_new_work, false)?;
+    let (duplicate_server_error, unrelated_error_visible) = screen
+        .app
+        .read_with(screen.cx, |app, _| {
+            let reason = app.surface_state.connection.disconnect_reason.as_deref();
+            let cloud = app.cloud_hosts_load_error.as_deref();
+            let dup = app.server_error.as_deref().is_some_and(|err| {
+                crate::should_render_server_error_banner(
+                    !app.surface_state.connection.connected,
+                    err,
+                    reason,
+                    cloud,
+                )
+            });
+            let unrelated = crate::should_render_server_error_banner(
+                !app.surface_state.connection.connected,
+                "로컬 브라우저 열기: 원격 VM 모드에서 비활성 (로컬 전용)",
+                reason,
+                cloud,
+            );
+            (dup, unrelated)
+        })
+        .map_err(|err| err.to_string())?;
+    same(
+        "duplicate server error banner while disconnected",
+        duplicate_server_error,
+        false,
+    )?;
+    same(
+        "unrelated server error remains visible while disconnected",
+        unrelated_error_visible,
+        true,
+    )?;
+    let (blocked_report_loading, pending_reports_count) = screen
+        .app
+        .update(screen.cx, |app, _| {
+            app.usage_overlay.open = true;
+            app.usage_overlay.loading_report = true;
+            app.usage_overlay.refresh_error = Some("stale refresh".to_string());
+            app.usage_overlay.report_error = Some("stale report".to_string());
+            app.dispatch_usage_overlay_reports(app.usage_overlay.active_range);
+            (
+                app.usage_overlay.loading_report,
+                app.usage_overlay.pending_reports.len(),
+            )
+        })
+        .map_err(|err| err.to_string())?;
+    same(
+        "usage report loading stopped while disconnected",
+        blocked_report_loading,
+        false,
+    )?;
+    same(
+        "usage report request not queued while disconnected",
+        pending_reports_count,
+        0,
+    )?;
     let stopped = screen.with_app(|app| std::mem::replace(&mut app.bots_estop, true))?;
     let during_stop = screen.shown()?.header;
     screen.with_app(|app| app.bots_estop = stopped)?;
@@ -283,6 +339,24 @@ async fn back_online(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), S
     same("the screen", screen.shown()?, connected())?;
     let stale = screen.with_app(|app| app.server_error.clone())?;
     same("the message from the lost connection", stale, None)?;
+    let (stale_usage_refresh, stale_usage_report) = screen.with_app(|app| {
+        let errs = (
+            app.usage_overlay.refresh_error.clone(),
+            app.usage_overlay.report_error.clone(),
+        );
+        app.usage_overlay.open = false;
+        errs
+    })?;
+    same(
+        "usage overlay refresh error cleared on reconnect",
+        stale_usage_refresh,
+        None,
+    )?;
+    same(
+        "usage overlay report error cleared on reconnect",
+        stale_usage_report,
+        None,
+    )?;
     screen.with_app(|app| app.server_error = Some("another failure".to_string()))?;
     let beside_another_failure = screen.shown()?;
     screen.with_app(|app| app.server_error = None)?;
