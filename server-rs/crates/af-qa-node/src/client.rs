@@ -953,7 +953,7 @@ fn require_non_empty(field: &str, value: &str) -> Result<(), ClientError> {
     validate_no_control_crlf(field, value)
 }
 
-fn validate_url_segment(field: &str, value: &str) -> Result<(), ClientError> {
+pub(crate) fn validate_url_segment(field: &str, value: &str) -> Result<(), ClientError> {
     if value.is_empty()
         || value.contains("..")
         || value.contains('/')
@@ -969,7 +969,7 @@ fn validate_url_segment(field: &str, value: &str) -> Result<(), ClientError> {
     Ok(())
 }
 
-fn job_action_path(
+pub(crate) fn job_action_path(
     request_id: &str,
     platform: &str,
     attempt: i64,
@@ -987,14 +987,14 @@ fn job_action_path(
     ))
 }
 
-fn error_cancel_requested(raw: &[u8]) -> bool {
+pub(crate) fn error_cancel_requested(raw: &[u8]) -> bool {
     serde_json::from_slice::<Value>(raw)
         .ok()
         .and_then(|val| val.get("error")?.get("cancelRequested")?.as_bool())
         .unwrap_or(false)
 }
 
-fn extract_error_fields(raw: &[u8], default_code: &str) -> (String, String) {
+pub(crate) fn extract_error_fields(raw: &[u8], default_code: &str) -> (String, String) {
     if let Ok(val) = serde_json::from_slice::<Value>(raw) {
         if let Some(err_obj) = val.get("error").and_then(Value::as_object) {
             let code = err_obj

@@ -344,6 +344,11 @@ impl QaNodeRunner {
         executor: Arc<dyn QaExecutor>,
         options: RunOptions,
     ) -> Result<Self, RunnerError> {
+        if transport.kind() == TransportKind::EncryptedRemote && config.project_ids.is_empty() {
+            return Err(RunnerError::Config(ConfigError::InvalidConfig(
+                "encrypted-remote runner requires explicit non-empty project_ids".to_string(),
+            )));
+        }
         let journal = JobJournal::for_coordinator(&options.journal_dir, coordinator_host_id)?;
         Ok(Self {
             config,
@@ -928,6 +933,7 @@ impl QaNodeRunner {
             }
         };
 
+        let exec_hb_timeout = gate_lease_check_budget(self.options.lease_ttl_ms);
         let mut hb_interval = tokio::time::interval(self.options.heartbeat_interval);
         hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         hb_interval.tick().await;
@@ -938,15 +944,18 @@ impl QaNodeRunner {
                     break output;
                 }
                 _ = hb_interval.tick() => {
-                    match self.transport.heartbeat(
-                        &job.request_id,
-                        &job.platform,
-                        job.attempt,
-                        &job.lease_id,
-                        &self.config.node_id,
-                        self.options.lease_ttl_ms,
+                    match tokio::time::timeout(
+                        exec_hb_timeout,
+                        self.transport.heartbeat(
+                            &job.request_id,
+                            &job.platform,
+                            job.attempt,
+                            &job.lease_id,
+                            &self.config.node_id,
+                            self.options.lease_ttl_ms,
+                        ),
                     ).await {
-                        Ok(hb) if hb.should_cancel() => {
+                        Ok(Ok(hb)) if hb.should_cancel() => {
                             handle.cancel().await;
                             self.finish_cancel(&active_entry, &job.lease_id).await?;
                             return Ok(RunOnceOutcome::Cancelled {
@@ -956,7 +965,7 @@ impl QaNodeRunner {
                                 lease_id: job.lease_id,
                             });
                         }
-                        Err(ref err) if is_lease_abort_error(err) => {
+                        Ok(Err(ref err)) if is_lease_abort_error(err) => {
                             handle.cancel().await;
                             self.finish_cancel(&active_entry, &job.lease_id).await?;
                             return Ok(RunOnceOutcome::Cancelled {

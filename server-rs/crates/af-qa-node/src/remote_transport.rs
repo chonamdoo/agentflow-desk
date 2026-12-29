@@ -13,13 +13,15 @@ use af_remote_secure::{
     SecureError, SecureTransport, auth_signing_transcript, resume_signing_transcript,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::client::{
     ArtifactUploadResponse, ClaimJobRequest, ClaimedJob, ClientError, HealthResponse,
     LeaseActionResponse, RegisterNodeRequest, RegisterNodeResponse, ReportAttemptRequest,
+    error_cancel_requested, extract_error_fields, job_action_path, validate_content_type,
+    validate_url_segment,
 };
 use crate::hybrid_runtime::HybridTrustStore;
 use crate::transport::{
@@ -33,7 +35,15 @@ pub const REMOTE_QA_RPC_MAX_BYTES: usize = 25 * 1024 * 1024;
 pub const REMOTE_QA_AUTH_TTL_MS: u64 = 30_000;
 pub const REMOTE_QA_SCOPE: &str = "qa:node";
 
-const RPC_HEADER_LEN_PREFIX: usize = 4;
+const FORBIDDEN_TUNNEL_HEADERS: &[&str] = &[
+    "host",
+    "origin",
+    "cookie",
+    "authorization",
+    "forwarded",
+    "connection",
+    "transfer-encoding",
+];
 
 fn default_now_ms() -> u64 {
     SystemTime::now()
@@ -139,15 +149,14 @@ pub fn verify_hybrid_trust_store_for_qa_node(
             message: "approved node hostKeyEpoch does not match coordinator host".to_string(),
         });
     }
-    if !entry.allowed_permission_scopes.is_empty()
-        && !entry
-            .allowed_permission_scopes
-            .iter()
-            .any(|scope| scope == REMOTE_QA_SCOPE)
+    if !entry
+        .allowed_permission_scopes
+        .iter()
+        .any(|scope| scope == REMOTE_QA_SCOPE)
     {
         return Err(ClientError::Forbidden {
             code: "missing_qa_node_scope".to_string(),
-            message: "approved node is missing qa:node permission scope".to_string(),
+            message: "approved node must explicitly grant qa:node permission scope".to_string(),
         });
     }
     if configured_project_ids.is_empty() {
@@ -295,285 +304,181 @@ impl fmt::Debug for EncryptedRemoteTransportConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub enum QaNodeRpcRequest {
-    Health,
-    Register {
-        request: RegisterNodeRequest,
-    },
-    Claim {
-        request: ClaimJobRequest,
-    },
-    Started {
-        job: Box<ClaimedJob>,
-        node_id: String,
-        device_id: String,
-        lease_ttl_ms: u64,
-    },
-    Heartbeat {
-        request_id: String,
-        platform: String,
-        attempt: i64,
-        lease_id: String,
-        node_id: String,
-        lease_ttl_ms: u64,
-    },
-    CancelAck {
-        request_id: String,
-        platform: String,
-        attempt: i64,
-        lease_id: String,
-        node_id: String,
-    },
-    Release {
-        request_id: String,
-        platform: String,
-        attempt: i64,
-        lease_id: String,
-        node_id: String,
-    },
-    UploadArtifact {
-        request_id: String,
-        platform: String,
-        attempt: i64,
-        rel_path: String,
-        content_type: String,
-        byte_len: usize,
-        sha256: String,
-    },
-    Report {
-        request_id: String,
-        platform: String,
-        attempt: i64,
-        request: Box<ReportAttemptRequest>,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct QaNodeRpcError {
-    pub status: u16,
-    pub code: String,
-    pub message: String,
+pub struct TunnelHttpOpen {
+    pub method: String,
+    pub target: String,
     #[serde(default)]
-    pub cancel_requested: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifact_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actual_sha256: Option<String>,
+    pub headers: Vec<(String, String)>,
 }
 
-impl QaNodeRpcError {
-    pub fn into_client_error(self) -> ClientError {
-        if self.status == 401 {
-            return ClientError::Unauthorized {
-                code: self.code,
-                message: self.message,
-            };
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TunnelHttpResponseHeader {
+    pub status: u16,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+}
+
+fn is_forbidden_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    FORBIDDEN_TUNNEL_HEADERS.contains(&lower.as_str()) || lower.starts_with("x-forwarded-")
+}
+
+fn validate_tunnel_target(method: &str, target: &str) -> Result<(), ClientError> {
+    if method == "CONNECT" {
+        return Err(ClientError::Forbidden {
+            code: "forbidden_remote_method".to_string(),
+            message: "CONNECT is forbidden over encrypted-remote tunnel".to_string(),
+        });
+    }
+    if target.is_empty()
+        || target.contains('\0')
+        || target.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || target.contains('\\')
+    {
+        return Err(ClientError::Forbidden {
+            code: "forbidden_remote_target".to_string(),
+            message: "invalid tunnel target".to_string(),
+        });
+    }
+    let lower = target.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ws://")
+        || lower.starts_with("wss://")
+        || !target.starts_with('/')
+        || target.starts_with("//")
+    {
+        return Err(ClientError::Forbidden {
+            code: "forbidden_remote_target".to_string(),
+            message: "tunnel target must be an origin-relative path".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_tunnel_headers(headers: &[(String, String)]) -> Result<(), ClientError> {
+    for (name, value) in headers {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || is_forbidden_header_name(trimmed) {
+            return Err(ClientError::Forbidden {
+                code: "forbidden_remote_header".to_string(),
+                message: "forbidden header in encrypted-remote tunnel".to_string(),
+            });
         }
-        if self.status == 403 {
-            return ClientError::Forbidden {
-                code: self.code,
-                message: self.message,
-            };
-        }
-        if self.status == 507
-            && let Some(artifact_id) = self.artifact_id
+        if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || value.bytes().any(|b| b < 0x20 || b == 0x7f)
         {
-            return ClientError::ArtifactStorageFull {
-                artifact_id,
-                code: self.code,
-                message: self.message,
-            };
-        }
-        if self.status == 409
-            && let Some(artifact_id) = self.artifact_id
-        {
-            return ClientError::ArtifactConflict {
-                artifact_id,
-                code: self.code,
-                message: self.message,
-            };
-        }
-        if let (Some(artifact_id), Some(expected), Some(actual)) =
-            (self.artifact_id, self.expected_sha256, self.actual_sha256)
-        {
-            return ClientError::ArtifactDigestMismatch {
-                artifact_id,
-                expected,
-                actual,
-            };
-        }
-        ClientError::HttpStatus {
-            status: self.status,
-            code: self.code,
-            message: self.message,
-            cancel_requested: self.cancel_requested,
+            return Err(ClientError::InvalidParameter(
+                "tunnel header contains control characters".to_string(),
+            ));
         }
     }
+    Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum QaNodeRpcResponse {
-    Health { value: HealthResponse },
-    Register { value: RegisterNodeResponse },
-    Claim { value: Option<ClaimedJob> },
-    LeaseAction { value: LeaseActionResponse },
-    ArtifactUpload { value: ArtifactUploadResponse },
-    Json { value: Value },
-    Error { error: QaNodeRpcError },
-}
-
-pub fn encode_rpc_request(
-    request: &QaNodeRpcRequest,
-    binary_payload: &[u8],
-) -> Result<Vec<u8>, ClientError> {
-    let header = serde_json::to_vec(request)
-        .map_err(|err| ClientError::InvalidParameter(err.to_string()))?;
-    let total = RPC_HEADER_LEN_PREFIX
-        .checked_add(header.len())
-        .and_then(|n| n.checked_add(binary_payload.len()))
-        .ok_or_else(|| ClientError::InvalidParameter("rpc payload length overflow".to_string()))?;
-    if total > REMOTE_QA_RPC_MAX_BYTES {
-        return Err(ClientError::InvalidParameter(
-            "rpc payload exceeds maximum size".to_string(),
-        ));
-    }
-    let header_len = u32::try_from(header.len())
-        .map_err(|_| ClientError::InvalidParameter("rpc header length overflow".to_string()))?;
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&header_len.to_be_bytes());
-    out.extend_from_slice(&header);
-    out.extend_from_slice(binary_payload);
-    Ok(out)
-}
-
-pub fn decode_rpc_request(bytes: &[u8]) -> Result<(QaNodeRpcRequest, Vec<u8>), ClientError> {
-    if bytes.len() < RPC_HEADER_LEN_PREFIX {
-        return Err(ClientError::InvalidResponse(
-            "truncated rpc request header".to_string(),
-        ));
-    }
-    if bytes.len() > REMOTE_QA_RPC_MAX_BYTES {
-        return Err(ClientError::InvalidResponse(
-            "rpc request exceeds maximum size".to_string(),
-        ));
-    }
-    let header_len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    let body_start = RPC_HEADER_LEN_PREFIX
-        .checked_add(header_len)
-        .ok_or_else(|| ClientError::InvalidResponse("rpc header length overflow".to_string()))?;
-    if body_start > bytes.len() {
-        return Err(ClientError::InvalidResponse(
-            "truncated rpc request body".to_string(),
-        ));
-    }
-    let request: QaNodeRpcRequest =
-        serde_json::from_slice(&bytes[RPC_HEADER_LEN_PREFIX..body_start])
-            .map_err(|err| ClientError::InvalidResponse(err.to_string()))?;
-    let payload = bytes[body_start..].to_vec();
-    match &request {
-        QaNodeRpcRequest::UploadArtifact {
-            byte_len, sha256, ..
-        } => {
-            if payload.len() != *byte_len {
-                return Err(ClientError::InvalidResponse(
-                    "artifact payload length mismatch".to_string(),
-                ));
-            }
-            if af_redact::sha256_hex(&payload) != *sha256 {
-                return Err(ClientError::InvalidResponse(
-                    "artifact payload sha256 mismatch".to_string(),
-                ));
-            }
-        }
-        _ => {
-            if !payload.is_empty() {
-                return Err(ClientError::InvalidResponse(
-                    "unexpected trailing binary payload".to_string(),
-                ));
-            }
-        }
-    }
-    Ok((request, payload))
-}
-
-pub fn encrypt_chunked_frames(
+pub fn encrypt_tunnel_http_request(
     transport: &mut SecureTransport,
     stream_id: u32,
-    first_kind: RemoteFrameKind,
-    cont_kind: RemoteFrameKind,
-    bytes: &[u8],
+    open: &TunnelHttpOpen,
+    body: &[u8],
     now_secs: u64,
 ) -> Result<Vec<Vec<u8>>, ClientError> {
-    if bytes.len() > REMOTE_QA_RPC_MAX_BYTES {
+    validate_tunnel_target(&open.method, &open.target)?;
+    validate_tunnel_headers(&open.headers)?;
+    if matches!(open.method.as_str(), "GET" | "HEAD") && !body.is_empty() {
         return Err(ClientError::InvalidParameter(
-            "encrypted rpc payload exceeds limit".to_string(),
+            "GET and HEAD tunnel requests must not include a body".to_string(),
         ));
     }
-    if bytes.is_empty() {
-        let ct = transport
-            .encrypt_frame(first_kind, 0, stream_id, &[], now_secs)
-            .map_err(map_secure_error)?;
-        return Ok(vec![ct]);
+    if body.len() > REMOTE_QA_RPC_MAX_BYTES {
+        return Err(ClientError::InvalidParameter(
+            "tunnel request body exceeds maximum size".to_string(),
+        ));
     }
-    let chunk_count = bytes.len().div_ceil(REMOTE_INNER_CHUNK_MAX_BYTES);
-    let mut frames = Vec::with_capacity(chunk_count);
-    for (idx, chunk) in bytes.chunks(REMOTE_INNER_CHUNK_MAX_BYTES).enumerate() {
-        let kind = if idx == 0 { first_kind } else { cont_kind };
-        let ct = transport
-            .encrypt_frame(kind, 0, stream_id, chunk, now_secs)
-            .map_err(map_secure_error)?;
-        frames.push(ct);
+    let open_bytes =
+        serde_json::to_vec(open).map_err(|err| ClientError::InvalidParameter(err.to_string()))?;
+    if open_bytes.len() > REMOTE_INNER_CHUNK_MAX_BYTES {
+        return Err(ClientError::InvalidParameter(
+            "tunnel HttpOpen header exceeds frame chunk limit".to_string(),
+        ));
+    }
+    let chunk_count = if body.is_empty() {
+        0
+    } else {
+        body.len().div_ceil(REMOTE_INNER_CHUNK_MAX_BYTES)
+    };
+    let mut frames = Vec::with_capacity(1 + chunk_count);
+    frames.push(
+        transport
+            .encrypt_frame(
+                RemoteFrameKind::HttpOpen,
+                0,
+                stream_id,
+                &open_bytes,
+                now_secs,
+            )
+            .map_err(map_secure_error)?,
+    );
+    for chunk in body.chunks(REMOTE_INNER_CHUNK_MAX_BYTES) {
+        frames.push(
+            transport
+                .encrypt_frame(RemoteFrameKind::HttpData, 0, stream_id, chunk, now_secs)
+                .map_err(map_secure_error)?,
+        );
     }
     Ok(frames)
 }
 
-pub fn decrypt_chunked_frames(
+pub fn decrypt_tunnel_http_response(
     transport: &mut SecureTransport,
     expected_stream_id: u32,
-    first_kind: RemoteFrameKind,
-    cont_kind: RemoteFrameKind,
     ciphertexts: &[Vec<u8>],
-) -> Result<Vec<u8>, ClientError> {
+) -> Result<(TunnelHttpResponseHeader, Vec<u8>), ClientError> {
     if ciphertexts.is_empty() {
-        return Err(ClientError::InvalidResponse(
-            "empty encrypted rpc response".to_string(),
+        return Err(ClientError::Transport(
+            "empty encrypted tunnel response".to_string(),
         ));
     }
-    let mut out = Vec::new();
-    for (idx, ct) in ciphertexts.iter().enumerate() {
+    let header_frame = transport
+        .decrypt_frame(&ciphertexts[0])
+        .map_err(map_secure_error)?;
+    if header_frame.header.kind != RemoteFrameKind::HttpResponse
+        || header_frame.header.stream_id != expected_stream_id
+    {
+        transport.close();
+        return Err(ClientError::Transport(
+            "unexpected encrypted HttpResponse frame header".to_string(),
+        ));
+    }
+    let header: TunnelHttpResponseHeader = serde_json::from_slice(&header_frame.payload)
+        .map_err(|err| ClientError::InvalidResponse(err.to_string()))?;
+    let mut body = Vec::new();
+    for ct in &ciphertexts[1..] {
         let frame = transport.decrypt_frame(ct).map_err(map_secure_error)?;
-        let expected_kind = if idx == 0 { first_kind } else { cont_kind };
-        if frame.header.kind != expected_kind {
+        if frame.header.kind != RemoteFrameKind::HttpDataResponse
+            || frame.header.stream_id != expected_stream_id
+        {
             transport.close();
             return Err(ClientError::Transport(
-                "unexpected encrypted frame kind; session reset required".to_string(),
+                "unexpected encrypted HttpDataResponse frame".to_string(),
             ));
         }
-        if frame.header.stream_id != expected_stream_id {
-            transport.close();
-            return Err(ClientError::Transport(
-                "encrypted frame stream_id mismatch; session reset required".to_string(),
-            ));
-        }
-        let next_len = out
+        let next_len = body
             .len()
             .checked_add(frame.payload.len())
             .ok_or_else(|| ClientError::InvalidResponse("response size overflow".to_string()))?;
         if next_len > REMOTE_QA_RPC_MAX_BYTES {
             transport.close();
             return Err(ClientError::InvalidResponse(
-                "encrypted rpc response exceeds limit".to_string(),
+                "encrypted tunnel response exceeds limit".to_string(),
             ));
         }
-        out.extend_from_slice(&frame.payload);
+        body.extend_from_slice(&frame.payload);
     }
-    Ok(out)
+    Ok((header, body))
 }
 
 struct ActiveSession {
@@ -610,9 +515,13 @@ impl SessionState {
         }
     }
 
-    fn invalidate(&mut self, code: impl Into<String>) {
+    fn clear_session_and_ticket(&mut self) {
         self.drop_active();
         self.resumption_ticket = None;
+    }
+
+    fn invalidate(&mut self, code: impl Into<String>) {
+        self.clear_session_and_ticket();
         self.last_allowed_project_ids.clear();
         self.last_project_scope_restricted = true;
         self.revoked_code = Some(code.into());
@@ -734,11 +643,18 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
         })
     }
 
-    async fn handshake_and_authenticate(
+    async fn open_noise_initiator(
         &self,
         state: &mut SessionState,
         now_ms: u64,
-    ) -> Result<(), ClientError> {
+    ) -> Result<
+        (
+            RemoteHandshakeChallenge,
+            af_remote_secure::UnauthenticatedTransport,
+            [u8; 32],
+        ),
+        ClientError,
+    > {
         if self.identity.host_pin.host_id != self.config.coordinator_host_id {
             state.invalidate("host_key_mismatch");
             return Err(ClientError::Forbidden {
@@ -779,13 +695,12 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
             });
         }
         if now_ms >= challenge.expires_at_ms {
-            return Err(ClientError::Unauthorized {
-                code: "auth_challenge_expired".to_string(),
-                message: "coordinator auth challenge already expired".to_string(),
-            });
+            return Err(ClientError::Transport(
+                "coordinator auth challenge already expired".to_string(),
+            ));
         }
         let now_secs = now_ms / 1_000;
-        let (mut unauth, handshake_hash) = initiator
+        let (unauth, handshake_hash) = initiator
             .read_msg2(
                 challenge.msg2.as_slice(),
                 *challenge.session_id.as_bytes(),
@@ -794,8 +709,15 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
                 RekeyPolicy::default(),
             )
             .map_err(map_secure_error)?;
+        Ok((challenge, unauth, handshake_hash))
+    }
 
-        let usable_ticket = state.resumption_ticket.as_ref().filter(|ticket| {
+    async fn handshake_and_authenticate(
+        &self,
+        state: &mut SessionState,
+        now_ms: u64,
+    ) -> Result<(), ClientError> {
+        let usable_ticket = state.resumption_ticket.take().filter(|ticket| {
             now_ms < ticket.expires_at_ms
                 && ticket.host_id == self.identity.host_pin.host_id
                 && ticket.host_key_epoch == self.identity.host_pin.host_key_epoch
@@ -805,7 +727,11 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
                 && ticket.role == RemoteRole::QaNode
         });
 
-        if let Some(ticket) = usable_ticket.cloned() {
+        let (challenge, mut unauth, handshake_hash) =
+            self.open_noise_initiator(state, now_ms).await?;
+        let now_secs = now_ms / 1_000;
+
+        if let Some(ticket) = usable_ticket {
             let mut resume_payload = RemoteResumePayload {
                 protocol_version: REMOTE_PROTOCOL_VERSION,
                 host_id: self.identity.host_pin.host_id.clone(),
@@ -834,50 +760,65 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
             let ct = unauth
                 .encrypt_control_frame(RemoteFrameKind::Resume, &encoded, now_secs)
                 .map_err(map_secure_error)?;
-            let resp_ct = match self
+            let resume_result = self
                 .channel
                 .send_control(&challenge.connection_id, ct)
-                .await
-            {
-                Ok(bytes) => bytes,
+                .await;
+            match resume_result {
+                Ok(resp_ct) => {
+                    let (transport, verified) = unauth
+                        .complete_initiator_resume_ok(
+                            &resp_ct,
+                            &ResumeOkExpectation {
+                                host_id: &self.identity.host_pin.host_id,
+                                host_key_epoch: self.identity.host_pin.host_key_epoch,
+                                device_id: &self.identity.device_id,
+                                device_key_epoch: self.identity.device_key_epoch,
+                                permission_epoch: self.identity.permission_epoch,
+                                role: RemoteRole::QaNode,
+                            },
+                        )
+                        .map_err(map_secure_error)?;
+                    let next_gen = verified.payload().connection_generation;
+                    if next_gen <= state.last_generation {
+                        return Err(ClientError::Forbidden {
+                            code: "stale_connection_generation".to_string(),
+                            message: "resumed connection generation did not advance".to_string(),
+                        });
+                    }
+                    state.last_generation = next_gen;
+                    state.resumption_ticket = Some(verified.payload().next_ticket.clone());
+                    state.active = Some(ActiveSession {
+                        connection_id: challenge.connection_id,
+                        connection_generation: next_gen,
+                        transport,
+                        next_stream_id: 1,
+                    });
+                    return Ok(());
+                }
                 Err(err) => {
                     unauth.close();
-                    self.maybe_invalidate_on_error(state, &err);
-                    if !is_transport_error(&err) && state.revoked_code.is_none() {
-                        state.resumption_ticket = None;
+                    if is_fatal_revocation_error(&err) {
+                        self.maybe_invalidate_on_error(state, &err);
+                        return Err(err);
                     }
-                    return Err(err);
+                    if !is_transient_resume_error(&err) {
+                        self.maybe_invalidate_on_error(state, &err);
+                        return Err(err);
+                    }
+                    if !self.config.allow_full_reauth_on_reconnect {
+                        return Err(ClientError::Unauthorized {
+                            code: "resumption_ticket_unavailable".to_string(),
+                            message: "resume rejected and full reauth is disabled".to_string(),
+                        });
+                    }
+                    let (auth_challenge, auth_unauth, auth_hash) =
+                        self.open_noise_initiator(state, now_ms).await?;
+                    return self
+                        .perform_full_auth(state, auth_challenge, auth_unauth, auth_hash, now_ms)
+                        .await;
                 }
-            };
-            let (transport, verified) = unauth
-                .complete_initiator_resume_ok(
-                    &resp_ct,
-                    &ResumeOkExpectation {
-                        host_id: &self.identity.host_pin.host_id,
-                        host_key_epoch: self.identity.host_pin.host_key_epoch,
-                        device_id: &self.identity.device_id,
-                        device_key_epoch: self.identity.device_key_epoch,
-                        permission_epoch: self.identity.permission_epoch,
-                        role: RemoteRole::QaNode,
-                    },
-                )
-                .map_err(map_secure_error)?;
-            let next_gen = verified.payload().connection_generation;
-            if next_gen <= state.last_generation {
-                return Err(ClientError::Forbidden {
-                    code: "stale_connection_generation".to_string(),
-                    message: "resumed connection generation did not advance".to_string(),
-                });
             }
-            state.last_generation = next_gen;
-            state.resumption_ticket = Some(verified.payload().next_ticket.clone());
-            state.active = Some(ActiveSession {
-                connection_id: challenge.connection_id,
-                connection_generation: next_gen,
-                transport,
-                next_stream_id: 1,
-            });
-            return Ok(());
         }
 
         if state.last_generation > 0 && !self.config.allow_full_reauth_on_reconnect {
@@ -888,6 +829,19 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
             });
         }
 
+        self.perform_full_auth(state, challenge, unauth, handshake_hash, now_ms)
+            .await
+    }
+
+    async fn perform_full_auth(
+        &self,
+        state: &mut SessionState,
+        challenge: RemoteHandshakeChallenge,
+        mut unauth: af_remote_secure::UnauthenticatedTransport,
+        handshake_hash: [u8; 32],
+        now_ms: u64,
+    ) -> Result<(), ClientError> {
+        let now_secs = now_ms / 1_000;
         let expires_at_ms = challenge
             .expires_at_ms
             .min(now_ms.saturating_add(REMOTE_QA_AUTH_TTL_MS));
@@ -968,7 +922,13 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
     fn maybe_invalidate_on_error(&self, state: &mut SessionState, err: &ClientError) {
         match err {
             ClientError::Unauthorized { code, .. } => {
-                state.invalidate(code.clone());
+                if is_revocation_code(code) {
+                    state.invalidate(code.clone());
+                } else if is_non_revocation_auth_code(code) {
+                    state.clear_session_and_ticket();
+                } else {
+                    state.invalidate(code.clone());
+                }
             }
             ClientError::Forbidden { code, .. } if is_revocation_code(code) => {
                 state.invalidate(code.clone());
@@ -1003,25 +963,57 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
         Ok(())
     }
 
-    async fn send_rpc(
+    fn decode_http_json_status(status: u16, raw: &[u8]) -> Result<Value, ClientError> {
+        if (200..300).contains(&status) {
+            if raw.is_empty() {
+                return Ok(Value::Null);
+            }
+            return serde_json::from_slice(raw)
+                .map_err(|err| ClientError::InvalidResponse(err.to_string()));
+        }
+        let (code, message) = extract_error_fields(raw, "http_error");
+        if status == 401 {
+            return Err(ClientError::Unauthorized { code, message });
+        }
+        if status == 403 {
+            return Err(ClientError::Forbidden { code, message });
+        }
+        Err(ClientError::HttpStatus {
+            status,
+            code,
+            message,
+            cancel_requested: error_cancel_requested(raw),
+        })
+    }
+
+    async fn send_http(
         &self,
-        request: QaNodeRpcRequest,
-        binary_payload: &[u8],
-    ) -> Result<QaNodeRpcResponse, ClientError> {
+        method: &str,
+        target: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>), ClientError> {
         self.check_enabled()?;
-        let encoded = encode_rpc_request(&request, binary_payload)?;
+        let mut headers = Vec::new();
+        if let Some(ct) = content_type {
+            headers.push(("content-type".to_string(), ct.to_string()));
+        }
+        let open = TunnelHttpOpen {
+            method: method.to_string(),
+            target: target.to_string(),
+            headers,
+        };
         let mut state = self.state.lock().await;
         let now_secs = (self.config.now_ms)() / 1_000;
-        let active = self.ensure_connected(&mut state, encoded.len()).await?;
+        let active = self.ensure_connected(&mut state, body.len()).await?;
         let stream_id = active.next_stream_id;
         active.next_stream_id = active.next_stream_id.checked_add(1).unwrap_or(1);
         let conn_id = active.connection_id.clone();
-        let req_frames = match encrypt_chunked_frames(
+        let req_frames = match encrypt_tunnel_http_request(
             &mut active.transport,
             stream_id,
-            RemoteFrameKind::HttpOpen,
-            RemoteFrameKind::HttpData,
-            &encoded,
+            &open,
+            body,
             now_secs,
         ) {
             Ok(frames) => frames,
@@ -1048,21 +1040,29 @@ impl<C: EncryptedRemoteChannel> EncryptedRemoteTransport<C> {
             guard.state.active.as_mut().ok_or_else(|| {
                 ClientError::Transport("encrypted-remote session closed".to_string())
             })?;
-        let plain = decrypt_chunked_frames(
-            &mut active.transport,
-            stream_id,
-            RemoteFrameKind::HttpResponse,
-            RemoteFrameKind::HttpDataResponse,
-            &resp_frames,
-        )?;
-        let response: QaNodeRpcResponse = serde_json::from_slice(&plain)
-            .map_err(|err| ClientError::InvalidResponse(err.to_string()))?;
+        let (resp_header, resp_body) =
+            decrypt_tunnel_http_response(&mut active.transport, stream_id, &resp_frames)?;
         guard.commit();
-        if let QaNodeRpcResponse::Error { ref error } = response {
-            let client_err = error.clone().into_client_error();
+        if resp_header.status == 401 {
+            let (code, message) = extract_error_fields(&resp_body, "http_error");
+            let client_err = ClientError::Unauthorized {
+                code: code.clone(),
+                message: message.clone(),
+            };
+            self.maybe_invalidate_on_error(&mut state, &client_err);
+            if is_non_revocation_auth_code(&code) {
+                return Err(ClientError::Transport(format!(
+                    "encrypted-remote session reset ({code}): {message}"
+                )));
+            }
+            return Err(client_err);
+        }
+        if resp_header.status == 403 {
+            let (code, message) = extract_error_fields(&resp_body, "http_error");
+            let client_err = ClientError::Forbidden { code, message };
             self.maybe_invalidate_on_error(&mut state, &client_err);
         }
-        Ok(response)
+        Ok((resp_header.status, resp_body))
     }
 }
 
@@ -1073,13 +1073,9 @@ impl<C: EncryptedRemoteChannel> QaNodeTransport for EncryptedRemoteTransport<C> 
 
     fn health<'a>(&'a self) -> TransportFuture<'a, HealthResponse> {
         Box::pin(async move {
-            match self.send_rpc(QaNodeRpcRequest::Health, &[]).await? {
-                QaNodeRpcResponse::Health { value } => Ok(value),
-                QaNodeRpcResponse::Error { error } => Err(error.into_client_error()),
-                _ => Err(ClientError::InvalidResponse(
-                    "unexpected rpc response for health".to_string(),
-                )),
-            }
+            let (status, raw) = self.send_http("GET", "/api/health", None, &[]).await?;
+            let val = Self::decode_http_json_status(status, &raw)?;
+            serde_json::from_value(val).map_err(|err| ClientError::InvalidResponse(err.to_string()))
         })
     }
 
@@ -1088,41 +1084,49 @@ impl<C: EncryptedRemoteChannel> QaNodeTransport for EncryptedRemoteTransport<C> 
         req: &'a RegisterNodeRequest,
     ) -> TransportFuture<'a, RegisterNodeResponse> {
         Box::pin(async move {
-            let rpc = QaNodeRpcRequest::Register {
-                request: req.clone(),
-            };
-            match self.send_rpc(rpc, &[]).await? {
-                QaNodeRpcResponse::Register { value } => Ok(value),
-                QaNodeRpcResponse::Error { error } => Err(error.into_client_error()),
-                _ => Err(ClientError::InvalidResponse(
-                    "unexpected rpc response for register".to_string(),
-                )),
-            }
+            let body = serde_json::to_vec(req)
+                .map_err(|err| ClientError::InvalidParameter(err.to_string()))?;
+            let (status, raw) = self
+                .send_http(
+                    "POST",
+                    "/api/qa-node/register",
+                    Some("application/json"),
+                    &body,
+                )
+                .await?;
+            let val = Self::decode_http_json_status(status, &raw)?;
+            serde_json::from_value(val).map_err(|err| ClientError::InvalidResponse(err.to_string()))
         })
     }
 
     fn claim<'a>(&'a self, req: &'a ClaimJobRequest) -> TransportFuture<'a, Option<ClaimedJob>> {
         Box::pin(async move {
-            let rpc = QaNodeRpcRequest::Claim {
-                request: req.clone(),
+            let body = serde_json::to_vec(req)
+                .map_err(|err| ClientError::InvalidParameter(err.to_string()))?;
+            let (status, raw) = self
+                .send_http(
+                    "POST",
+                    "/api/qa-node/claim",
+                    Some("application/json"),
+                    &body,
+                )
+                .await?;
+            let val = Self::decode_http_json_status(status, &raw)?;
+            let Some(job_val) = val.get("job") else {
+                return Ok(None);
             };
-            match self.send_rpc(rpc, &[]).await? {
-                QaNodeRpcResponse::Claim { value } => {
-                    if let Some(ref job) = value {
-                        if job.lease_id.trim().is_empty() {
-                            return Err(ClientError::InvalidResponse(
-                                "claimed job missing leaseId".to_string(),
-                            ));
-                        }
-                        self.check_claimed_job_scope(job).await?;
-                    }
-                    Ok(value)
-                }
-                QaNodeRpcResponse::Error { error } => Err(error.into_client_error()),
-                _ => Err(ClientError::InvalidResponse(
-                    "unexpected rpc response for claim".to_string(),
-                )),
+            if job_val.is_null() {
+                return Ok(None);
             }
+            let job: ClaimedJob = serde_json::from_value(job_val.clone())
+                .map_err(|err| ClientError::InvalidResponse(err.to_string()))?;
+            if job.lease_id.trim().is_empty() {
+                return Err(ClientError::InvalidResponse(
+                    "claimed job missing leaseId".to_string(),
+                ));
+            }
+            self.check_claimed_job_scope(&job).await?;
+            Ok(Some(job))
         })
     }
 
@@ -1134,19 +1138,25 @@ impl<C: EncryptedRemoteChannel> QaNodeTransport for EncryptedRemoteTransport<C> 
         lease_ttl_ms: u64,
     ) -> TransportFuture<'a, LeaseActionResponse> {
         Box::pin(async move {
-            let rpc = QaNodeRpcRequest::Started {
-                job: Box::new(job.clone()),
-                node_id: node_id.to_string(),
-                device_id: device_id.to_string(),
-                lease_ttl_ms,
-            };
-            match self.send_rpc(rpc, &[]).await? {
-                QaNodeRpcResponse::LeaseAction { value } => Ok(value),
-                QaNodeRpcResponse::Error { error } => Err(error.into_client_error()),
-                _ => Err(ClientError::InvalidResponse(
-                    "unexpected rpc response for started".to_string(),
-                )),
+            if job.lease_id.trim().is_empty() || device_id.trim().is_empty() {
+                return Err(ClientError::InvalidParameter(
+                    "leaseId and deviceId must not be empty".to_string(),
+                ));
             }
+            let path = job_action_path(&job.request_id, &job.platform, job.attempt, "started")?;
+            let payload = json!({
+                "leaseId": job.lease_id,
+                "nodeId": node_id,
+                "deviceId": device_id,
+                "leaseTtlMs": lease_ttl_ms,
+            });
+            let body = serde_json::to_vec(&payload)
+                .map_err(|err| ClientError::InvalidParameter(err.to_string()))?;
+            let (status, raw) = self
+                .send_http("POST", &path, Some("application/json"), &body)
+                .await?;
+            let val = Self::decode_http_json_status(status, &raw)?;
+            serde_json::from_value(val).map_err(|err| ClientError::InvalidResponse(err.to_string()))
         })
     }
 
@@ -1160,21 +1170,24 @@ impl<C: EncryptedRemoteChannel> QaNodeTransport for EncryptedRemoteTransport<C> 
         lease_ttl_ms: u64,
     ) -> TransportFuture<'a, LeaseActionResponse> {
         Box::pin(async move {
-            let rpc = QaNodeRpcRequest::Heartbeat {
-                request_id: request_id.to_string(),
-                platform: platform.to_string(),
-                attempt,
-                lease_id: lease_id.to_string(),
-                node_id: node_id.to_string(),
-                lease_ttl_ms,
-            };
-            match self.send_rpc(rpc, &[]).await? {
-                QaNodeRpcResponse::LeaseAction { value } => Ok(value),
-                QaNodeRpcResponse::Error { error } => Err(error.into_client_error()),
-                _ => Err(ClientError::InvalidResponse(
-                    "unexpected rpc response for heartbeat".to_string(),
-                )),
+            if lease_id.trim().is_empty() {
+                return Err(ClientError::InvalidParameter(
+                    "leaseId must not be empty".to_string(),
+                ));
             }
+            let path = job_action_path(request_id, platform, attempt, "heartbeat")?;
+            let payload = json!({
+                "leaseId": lease_id,
+                "nodeId": node_id,
+                "leaseTtlMs": lease_ttl_ms,
+            });
+            let body = serde_json::to_vec(&payload)
+                .map_err(|err| ClientError::InvalidParameter(err.to_string()))?;
+            let (status, raw) = self
+                .send_http("POST", &path, Some("application/json"), &body)
+                .await?;
+            let val = Self::decode_http_json_status(status, &raw)?;
+            serde_json::from_value(val).map_err(|err| ClientError::InvalidResponse(err.to_string()))
         })
     }
 
@@ -1187,20 +1200,22 @@ impl<C: EncryptedRemoteChannel> QaNodeTransport for EncryptedRemoteTransport<C> 
         node_id: &'a str,
     ) -> TransportFuture<'a, Value> {
         Box::pin(async move {
-            let rpc = QaNodeRpcRequest::CancelAck {
-                request_id: request_id.to_string(),
-                platform: platform.to_string(),
-                attempt,
-                lease_id: lease_id.to_string(),
-                node_id: node_id.to_string(),
-            };
-            match self.send_rpc(rpc, &[]).await? {
-                QaNodeRpcResponse::Json { value } => Ok(value),
-                QaNodeRpcResponse::Error { error } => Err(error.into_client_error()),
-                _ => Err(ClientError::InvalidResponse(
-                    "unexpected rpc response for cancel_ack".to_string(),
-                )),
+            if lease_id.trim().is_empty() {
+                return Err(ClientError::InvalidParameter(
+                    "leaseId must not be empty".to_string(),
+                ));
             }
+            let path = job_action_path(request_id, platform, attempt, "cancel-ack")?;
+            let payload = json!({
+                "leaseId": lease_id,
+                "nodeId": node_id,
+            });
+            let body = serde_json::to_vec(&payload)
+                .map_err(|err| ClientError::InvalidParameter(err.to_string()))?;
+            let (status, raw) = self
+                .send_http("POST", &path, Some("application/json"), &body)
+                .await?;
+            Self::decode_http_json_status(status, &raw)
         })
     }
 
@@ -1213,20 +1228,22 @@ impl<C: EncryptedRemoteChannel> QaNodeTransport for EncryptedRemoteTransport<C> 
         node_id: &'a str,
     ) -> TransportFuture<'a, Value> {
         Box::pin(async move {
-            let rpc = QaNodeRpcRequest::Release {
-                request_id: request_id.to_string(),
-                platform: platform.to_string(),
-                attempt,
-                lease_id: lease_id.to_string(),
-                node_id: node_id.to_string(),
-            };
-            match self.send_rpc(rpc, &[]).await? {
-                QaNodeRpcResponse::Json { value } => Ok(value),
-                QaNodeRpcResponse::Error { error } => Err(error.into_client_error()),
-                _ => Err(ClientError::InvalidResponse(
-                    "unexpected rpc response for release".to_string(),
-                )),
+            if lease_id.trim().is_empty() {
+                return Err(ClientError::InvalidParameter(
+                    "leaseId must not be empty".to_string(),
+                ));
             }
+            let path = job_action_path(request_id, platform, attempt, "release")?;
+            let payload = json!({
+                "leaseId": lease_id,
+                "nodeId": node_id,
+            });
+            let body = serde_json::to_vec(&payload)
+                .map_err(|err| ClientError::InvalidParameter(err.to_string()))?;
+            let (status, raw) = self
+                .send_http("POST", &path, Some("application/json"), &body)
+                .await?;
+            Self::decode_http_json_status(status, &raw)
         })
     }
 
@@ -1240,34 +1257,48 @@ impl<C: EncryptedRemoteChannel> QaNodeTransport for EncryptedRemoteTransport<C> 
         bytes: Vec<u8>,
     ) -> TransportFuture<'a, ArtifactUploadResponse> {
         Box::pin(async move {
-            let expected_sha = af_redact::sha256_hex(&bytes);
-            let rpc = QaNodeRpcRequest::UploadArtifact {
-                request_id: request_id.to_string(),
-                platform: platform.to_string(),
-                attempt,
-                rel_path: rel_path.to_string(),
-                content_type: content_type.to_string(),
-                byte_len: bytes.len(),
-                sha256: expected_sha.clone(),
-            };
-            match self.send_rpc(rpc, &bytes).await? {
-                QaNodeRpcResponse::ArtifactUpload { value } => {
-                    if let Some(ref server_sha) = value.sha256
-                        && !server_sha.eq_ignore_ascii_case(&expected_sha)
-                    {
-                        return Err(ClientError::ArtifactDigestMismatch {
-                            artifact_id: rel_path.to_string(),
-                            expected: expected_sha,
-                            actual: server_sha.clone(),
-                        });
-                    }
-                    Ok(value)
-                }
-                QaNodeRpcResponse::Error { error } => Err(error.into_client_error()),
-                _ => Err(ClientError::InvalidResponse(
-                    "unexpected rpc response for upload_artifact".to_string(),
-                )),
+            validate_url_segment("requestId", request_id)?;
+            validate_url_segment("platform", platform)?;
+            validate_url_segment("relPath", rel_path)?;
+            let safe_ct = validate_content_type(content_type)?;
+            if attempt < 1 {
+                return Err(ClientError::InvalidParameter(
+                    "attempt must be >= 1".to_string(),
+                ));
             }
+            let expected_sha = af_redact::sha256_hex(&bytes);
+            let path =
+                format!("/api/qa-node/jobs/{request_id}/{platform}/{attempt}/artifacts/{rel_path}");
+            let (status, raw) = self.send_http("PUT", &path, Some(&safe_ct), &bytes).await?;
+            if status == 507 {
+                let (code, message) = extract_error_fields(&raw, "insufficient_disk_space");
+                return Err(ClientError::ArtifactStorageFull {
+                    artifact_id: rel_path.to_string(),
+                    code,
+                    message,
+                });
+            }
+            if status == 409 {
+                let (code, message) = extract_error_fields(&raw, "artifact_conflict");
+                return Err(ClientError::ArtifactConflict {
+                    artifact_id: rel_path.to_string(),
+                    code,
+                    message,
+                });
+            }
+            let val = Self::decode_http_json_status(status, &raw)?;
+            let parsed: ArtifactUploadResponse = serde_json::from_value(val)
+                .map_err(|err| ClientError::InvalidResponse(err.to_string()))?;
+            if let Some(ref server_sha) = parsed.sha256
+                && !server_sha.eq_ignore_ascii_case(&expected_sha)
+            {
+                return Err(ClientError::ArtifactDigestMismatch {
+                    artifact_id: rel_path.to_string(),
+                    expected: expected_sha,
+                    actual: server_sha.clone(),
+                });
+            }
+            Ok(parsed)
         })
     }
 
@@ -1279,19 +1310,18 @@ impl<C: EncryptedRemoteChannel> QaNodeTransport for EncryptedRemoteTransport<C> 
         req: &'a ReportAttemptRequest,
     ) -> TransportFuture<'a, Value> {
         Box::pin(async move {
-            let rpc = QaNodeRpcRequest::Report {
-                request_id: request_id.to_string(),
-                platform: platform.to_string(),
-                attempt,
-                request: Box::new(req.clone()),
-            };
-            match self.send_rpc(rpc, &[]).await? {
-                QaNodeRpcResponse::Json { value } => Ok(value),
-                QaNodeRpcResponse::Error { error } => Err(error.into_client_error()),
-                _ => Err(ClientError::InvalidResponse(
-                    "unexpected rpc response for report".to_string(),
-                )),
+            if req.lease_id.trim().is_empty() {
+                return Err(ClientError::InvalidParameter(
+                    "leaseId must not be empty".to_string(),
+                ));
             }
+            let path = job_action_path(request_id, platform, attempt, "report")?;
+            let body = serde_json::to_vec(req)
+                .map_err(|err| ClientError::InvalidParameter(err.to_string()))?;
+            let (status, raw) = self
+                .send_http("POST", &path, Some("application/json"), &body)
+                .await?;
+            Self::decode_http_json_status(status, &raw)
         })
     }
 }
@@ -1312,6 +1342,36 @@ fn is_revocation_code(code: &str) -> bool {
             | "invalid_remote_role"
             | "session_revoked"
     )
+}
+
+fn is_non_revocation_auth_code(code: &str) -> bool {
+    matches!(
+        code,
+        "ticket_invalid"
+            | "ticket_expired"
+            | "ticket_replayed"
+            | "resumption_ticket_unavailable"
+            | "auth_challenge_expired"
+            | "session_closed"
+            | "handshake_failed"
+    )
+}
+
+fn is_fatal_revocation_error(err: &ClientError) -> bool {
+    match err {
+        ClientError::Forbidden { code, .. } | ClientError::Unauthorized { code, .. } => {
+            is_revocation_code(code)
+        }
+        _ => false,
+    }
+}
+
+fn is_transient_resume_error(err: &ClientError) -> bool {
+    match err {
+        ClientError::Transport(_) => true,
+        ClientError::Unauthorized { code, .. } => is_non_revocation_auth_code(code),
+        _ => false,
+    }
 }
 
 fn map_secure_error(err: SecureError) -> ClientError {
@@ -1368,7 +1428,7 @@ pub fn generate_connection_id() -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1379,7 +1439,6 @@ mod tests {
         AuthExpectation, DeviceAllowlist, NoiseResponder, PairedDeviceRecord,
         ResumptionTicketIssuer, ResumptionTicketKey, TicketIssueRequest,
     };
-    use serde_json::json;
 
     use super::*;
     use crate::config::NodeConfig;
@@ -1493,7 +1552,7 @@ mod tests {
                         Vec::new()
                     } else {
                         vec![ProducedArtifact {
-                            rel_path: "shots/home.png".to_string(),
+                            rel_path: "shot-1.png".to_string(),
                             content_type: "image/png".to_string(),
                             bytes: artifact_bytes,
                         }]
@@ -1569,14 +1628,17 @@ mod tests {
         artifacts: BTreeMap<(String, String), Vec<u8>>,
         reports: BTreeMap<(String, String, i64), StoredReport>,
         drop_next_report: bool,
+        fail_next_resume_with_ticket_invalid: bool,
+        fail_next_exchange_with_session_closed: bool,
+        delay_next_resume_ms: Option<u64>,
+        delay_next_exchange_ms: Option<u64>,
+        corrupt_next_response: bool,
         handshake_count: usize,
         auth_count: usize,
         resume_count: usize,
         exchange_count: usize,
-        authenticated_devices: std::collections::BTreeSet<String>,
+        authenticated_devices: BTreeSet<String>,
         device_ticket_expiry_ms: BTreeMap<String, u64>,
-        delay_next_exchange_ms: Option<u64>,
-        corrupt_next_response: bool,
         clock_ms: u64,
     }
 
@@ -1611,14 +1673,17 @@ mod tests {
                     artifacts: BTreeMap::new(),
                     reports: BTreeMap::new(),
                     drop_next_report: false,
+                    fail_next_resume_with_ticket_invalid: false,
+                    fail_next_exchange_with_session_closed: false,
+                    delay_next_resume_ms: None,
+                    delay_next_exchange_ms: None,
+                    corrupt_next_response: false,
                     handshake_count: 0,
                     auth_count: 0,
                     resume_count: 0,
                     exchange_count: 0,
-                    authenticated_devices: std::collections::BTreeSet::new(),
+                    authenticated_devices: BTreeSet::new(),
                     device_ticket_expiry_ms: BTreeMap::new(),
-                    delay_next_exchange_ms: None,
-                    corrupt_next_response: false,
                     clock_ms,
                 }),
             })
@@ -1682,207 +1747,245 @@ mod tests {
             self.state.lock().await.queued_jobs.push_back(job);
         }
 
-        async fn handle_rpc(
+        fn json_response(status: u16, value: Value) -> (u16, Vec<u8>) {
+            (status, serde_json::to_vec(&value).expect("serialize json"))
+        }
+
+        fn handle_http(
             st: &mut CoordinatorState,
             device_id: &str,
-            req: QaNodeRpcRequest,
-            payload: Vec<u8>,
-        ) -> QaNodeRpcResponse {
-            match req {
-                QaNodeRpcRequest::Health => QaNodeRpcResponse::Health {
-                    value: HealthResponse {
-                        status: Some("ok".to_string()),
-                        ok: Some(true),
-                        version: Some("test".to_string()),
-                        instance_id: Some(st.host_id.clone()),
-                        host_mode: Some("normal".to_string()),
-                    },
-                },
-                QaNodeRpcRequest::Register { request } => {
-                    if request.node_id != device_id {
-                        return QaNodeRpcResponse::Error {
-                            error: QaNodeRpcError {
-                                status: 403,
-                                code: "node_id_mismatch".to_string(),
-                                message: "node_id mismatch".to_string(),
-                                cancel_requested: false,
-                                artifact_id: None,
-                                expected_sha256: None,
-                                actual_sha256: None,
-                            },
-                        };
-                    }
-                    st.registered_nodes.push(request.node_id.clone());
-                    QaNodeRpcResponse::Register {
-                        value: RegisterNodeResponse {
-                            ok: true,
-                            node_id: Some(request.node_id),
-                            session_id: Some("sess-1".to_string()),
-                            state: Some("online".to_string()),
-                            online: Some(true),
-                        },
-                    }
+            open: &TunnelHttpOpen,
+            body: &[u8],
+        ) -> (u16, Vec<u8>) {
+            validate_tunnel_target(&open.method, &open.target).expect("valid tunnel target");
+            validate_tunnel_headers(&open.headers).expect("valid tunnel headers");
+            let parts: Vec<&str> = open.target.split('/').collect();
+            match (open.method.as_str(), parts.as_slice()) {
+                ("GET", ["", "api", "health"]) => {
+                    assert!(body.is_empty());
+                    Self::json_response(
+                        200,
+                        json!({
+                            "status": "ok",
+                            "ok": true,
+                            "version": "test",
+                            "instanceId": st.host_id,
+                            "hostMode": "normal",
+                        }),
+                    )
                 }
-                QaNodeRpcRequest::Claim { request } => {
+                ("POST", ["", "api", "qa-node", "register"]) => {
+                    let req: RegisterNodeRequest = serde_json::from_slice(body).expect("register");
+                    if req.node_id != device_id {
+                        return Self::json_response(
+                            403,
+                            json!({ "error": { "code": "node_id_mismatch", "message": "node_id mismatch" } }),
+                        );
+                    }
+                    st.registered_nodes.push(req.node_id.clone());
+                    Self::json_response(
+                        200,
+                        json!({
+                            "ok": true,
+                            "nodeId": req.node_id,
+                            "sessionId": "sess-1",
+                            "state": "online",
+                            "online": true,
+                        }),
+                    )
+                }
+                ("POST", ["", "api", "qa-node", "claim"]) => {
+                    let req: ClaimJobRequest = serde_json::from_slice(body).expect("claim");
                     if let Some(mut job) = st.queued_jobs.pop_front() {
-                        job.node_id = Some(request.node_id.clone());
-                        st.active_leases
-                            .insert(job.lease_id.clone(), request.node_id);
-                        QaNodeRpcResponse::Claim { value: Some(job) }
+                        job.node_id = Some(req.node_id.clone());
+                        st.active_leases.insert(job.lease_id.clone(), req.node_id);
+                        Self::json_response(200, json!({ "job": job }))
                     } else {
-                        QaNodeRpcResponse::Claim { value: None }
+                        Self::json_response(200, json!({ "job": Value::Null }))
                     }
                 }
-                QaNodeRpcRequest::Started { job, node_id, .. } => {
-                    if st.active_leases.get(&job.lease_id).map(String::as_str)
-                        != Some(node_id.as_str())
-                    {
-                        return QaNodeRpcResponse::Error {
-                            error: QaNodeRpcError {
-                                status: 409,
-                                code: "stale_lease".to_string(),
-                                message: "lease owner mismatch".to_string(),
-                                cancel_requested: false,
-                                artifact_id: None,
-                                expected_sha256: None,
-                                actual_sha256: None,
-                            },
-                        };
+                (
+                    "POST",
+                    [
+                        "",
+                        "api",
+                        "qa-node",
+                        "jobs",
+                        _req_id,
+                        _plat,
+                        _att,
+                        "started",
+                    ],
+                ) => {
+                    let v: Value = serde_json::from_slice(body).expect("started");
+                    let lease_id = v["leaseId"].as_str().unwrap_or_default().to_string();
+                    let node_id = v["nodeId"].as_str().unwrap_or_default();
+                    if st.active_leases.get(&lease_id).map(String::as_str) != Some(node_id) {
+                        return Self::json_response(
+                            409,
+                            json!({ "error": { "code": "stale_lease", "message": "lease owner mismatch" } }),
+                        );
                     }
-                    st.started_leases.push(job.lease_id);
-                    QaNodeRpcResponse::LeaseAction {
-                        value: LeaseActionResponse {
-                            ok: true,
-                            state: Some("running".to_string()),
-                            cancel_requested: false,
-                            cancel: false,
-                            lease_expires_in_ms: Some(60_000),
-                        },
-                    }
+                    st.started_leases.push(lease_id);
+                    Self::json_response(
+                        200,
+                        json!({
+                            "ok": true,
+                            "state": "running",
+                            "cancelRequested": false,
+                            "cancel": false,
+                            "leaseExpiresInMs": 60000,
+                        }),
+                    )
                 }
-                QaNodeRpcRequest::Heartbeat {
-                    lease_id, node_id, ..
-                } => {
+                (
+                    "POST",
+                    [
+                        "",
+                        "api",
+                        "qa-node",
+                        "jobs",
+                        _req_id,
+                        _plat,
+                        _att,
+                        "heartbeat",
+                    ],
+                ) => {
+                    let v: Value = serde_json::from_slice(body).expect("heartbeat");
+                    let lease_id = v["leaseId"].as_str().unwrap_or_default().to_string();
+                    let node_id = v["nodeId"].as_str().unwrap_or_default().to_string();
                     if st.active_leases.get(&lease_id).map(String::as_str) != Some(node_id.as_str())
                     {
-                        return QaNodeRpcResponse::Error {
-                            error: QaNodeRpcError {
-                                status: 409,
-                                code: "stale_lease".to_string(),
-                                message: "lease owner mismatch".to_string(),
-                                cancel_requested: false,
-                                artifact_id: None,
-                                expected_sha256: None,
-                                actual_sha256: None,
-                            },
-                        };
+                        return Self::json_response(
+                            409,
+                            json!({ "error": { "code": "stale_lease", "message": "lease owner mismatch" } }),
+                        );
                     }
                     st.heartbeats.push((lease_id, node_id));
-                    QaNodeRpcResponse::LeaseAction {
-                        value: LeaseActionResponse {
-                            ok: true,
-                            state: Some("running".to_string()),
-                            cancel_requested: false,
-                            cancel: false,
-                            lease_expires_in_ms: Some(60_000),
-                        },
-                    }
+                    Self::json_response(
+                        200,
+                        json!({
+                            "ok": true,
+                            "state": "running",
+                            "cancelRequested": false,
+                            "cancel": false,
+                            "leaseExpiresInMs": 60000,
+                        }),
+                    )
                 }
-                QaNodeRpcRequest::CancelAck { lease_id, .. } => {
-                    st.active_leases.remove(&lease_id);
-                    QaNodeRpcResponse::Json {
-                        value: json!({ "ok": true }),
+                (
+                    "POST",
+                    [
+                        "",
+                        "api",
+                        "qa-node",
+                        "jobs",
+                        _req_id,
+                        _plat,
+                        _att,
+                        "cancel-ack",
+                    ],
+                ) => {
+                    let v: Value = serde_json::from_slice(body).expect("cancel-ack");
+                    if let Some(lease_id) = v["leaseId"].as_str() {
+                        st.active_leases.remove(lease_id);
                     }
+                    Self::json_response(200, json!({ "ok": true }))
                 }
-                QaNodeRpcRequest::Release { lease_id, .. } => {
-                    st.active_leases.remove(&lease_id);
-                    QaNodeRpcResponse::Json {
-                        value: json!({ "ok": true }),
+                (
+                    "POST",
+                    [
+                        "",
+                        "api",
+                        "qa-node",
+                        "jobs",
+                        _req_id,
+                        _plat,
+                        _att,
+                        "release",
+                    ],
+                ) => {
+                    let v: Value = serde_json::from_slice(body).expect("release");
+                    if let Some(lease_id) = v["leaseId"].as_str() {
+                        st.active_leases.remove(lease_id);
                     }
+                    Self::json_response(200, json!({ "ok": true }))
                 }
-                QaNodeRpcRequest::UploadArtifact {
-                    request_id,
-                    rel_path,
-                    sha256,
-                    ..
-                } => {
-                    let actual_sha = af_redact::sha256_hex(&payload);
-                    if actual_sha != sha256 {
-                        return QaNodeRpcResponse::Error {
-                            error: QaNodeRpcError {
-                                status: 502,
-                                code: "artifact_digest_mismatch".to_string(),
-                                message: "sha256 mismatch".to_string(),
-                                cancel_requested: false,
-                                artifact_id: Some(rel_path),
-                                expected_sha256: Some(sha256),
-                                actual_sha256: Some(actual_sha),
-                            },
-                        };
-                    }
-                    let byte_len = payload.len() as i64;
-                    let key = (request_id, rel_path.clone());
+                (
+                    "PUT",
+                    [
+                        "",
+                        "api",
+                        "qa-node",
+                        "jobs",
+                        req_id,
+                        _plat,
+                        _att,
+                        "artifacts",
+                        rel_path @ ..,
+                    ],
+                ) => {
+                    let joined = rel_path.join("/");
+                    let sha = af_redact::sha256_hex(body);
+                    let key = ((*req_id).to_string(), joined.clone());
                     let idempotent = st.artifacts.contains_key(&key);
-                    st.artifacts.entry(key).or_insert(payload);
-                    QaNodeRpcResponse::ArtifactUpload {
-                        value: ArtifactUploadResponse {
-                            artifact_id: Some(rel_path.clone()),
-                            relative_path: Some(rel_path),
-                            sha256: Some(actual_sha),
-                            bytes: Some(byte_len),
-                            idempotent,
-                        },
-                    }
+                    st.artifacts.entry(key).or_insert_with(|| body.to_vec());
+                    Self::json_response(
+                        200,
+                        json!({
+                            "artifactId": joined,
+                            "relativePath": joined,
+                            "sha256": sha,
+                            "bytes": body.len() as i64,
+                            "idempotent": idempotent,
+                        }),
+                    )
                 }
-                QaNodeRpcRequest::Report {
-                    request_id,
-                    platform,
-                    attempt,
-                    request,
-                } => {
-                    let key = (request_id, platform, attempt);
-                    let incoming_sha = request.result_sha256.clone().unwrap_or_default();
+                ("POST", ["", "api", "qa-node", "jobs", req_id, plat, att, "report"]) => {
+                    let attempt: i64 = att.parse().expect("attempt");
+                    let req: ReportAttemptRequest = serde_json::from_slice(body).expect("report");
+                    let key = ((*req_id).to_string(), (*plat).to_string(), attempt);
+                    let incoming_sha = req.result_sha256.clone().unwrap_or_default();
                     if let Some(existing) = st.reports.get(&key) {
                         if existing.result_sha256 == incoming_sha {
-                            return QaNodeRpcResponse::Json {
-                                value: json!({
+                            return Self::json_response(
+                                200,
+                                json!({
                                     "ok": true,
                                     "verdict": existing.verdict,
                                     "idempotent": true,
                                     "isAfRunDone": existing.is_af_run_done,
                                 }),
-                            };
+                            );
                         }
-                        return QaNodeRpcResponse::Error {
-                            error: QaNodeRpcError {
-                                status: 409,
-                                code: "result_conflict".to_string(),
-                                message: "conflicting report result_sha256".to_string(),
-                                cancel_requested: false,
-                                artifact_id: None,
-                                expected_sha256: None,
-                                actual_sha256: None,
-                            },
-                        };
+                        return Self::json_response(
+                            409,
+                            json!({ "error": { "code": "result_conflict", "message": "conflicting report result_sha256" } }),
+                        );
                     }
                     st.reports.insert(
                         key,
                         StoredReport {
                             result_sha256: incoming_sha,
-                            verdict: request.verdict.clone(),
+                            verdict: req.verdict.clone(),
                             is_af_run_done: false,
                         },
                     );
-                    st.active_leases.remove(&request.lease_id);
-                    QaNodeRpcResponse::Json {
-                        value: json!({
+                    st.active_leases.remove(&req.lease_id);
+                    Self::json_response(
+                        200,
+                        json!({
                             "ok": true,
-                            "verdict": request.verdict,
+                            "verdict": req.verdict,
                             "idempotent": false,
                             "isAfRunDone": false,
                         }),
-                    }
+                    )
                 }
+                _ => Self::json_response(
+                    404,
+                    json!({ "error": { "code": "not_found", "message": open.target } }),
+                ),
             }
         }
     }
@@ -1945,7 +2048,7 @@ mod tests {
                     st.pending
                         .remove(connection_id)
                         .ok_or_else(|| ClientError::Unauthorized {
-                            code: "unknown_connection".to_string(),
+                            code: "session_closed".to_string(),
                             message: "pending connection not found".to_string(),
                         })?;
                 let live_peer = st
@@ -1971,6 +2074,24 @@ mod tests {
                         .get(&live_peer.device_id)
                         .is_some_and(|exp| now_ms < *exp);
                 if expect_resume {
+                    if let Some(delay_ms) = st.delay_next_resume_ms.take() {
+                        st.device_ticket_expiry_ms.remove(&live_peer.device_id);
+                        pending.unauth.close();
+                        drop(st);
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        return Err(ClientError::Transport(
+                            "delayed resume response".to_string(),
+                        ));
+                    }
+                    if st.fail_next_resume_with_ticket_invalid {
+                        st.fail_next_resume_with_ticket_invalid = false;
+                        st.device_ticket_expiry_ms.remove(&live_peer.device_id);
+                        pending.unauth.close();
+                        return Err(ClientError::Unauthorized {
+                            code: "ticket_invalid".to_string(),
+                            message: "simulated server restart ticket rejection".to_string(),
+                        });
+                    }
                     let host_id = st.host_id.clone();
                     let host_key_epoch = st.host_key_epoch;
                     let (mut transport, _payload, _ticket) = pending
@@ -2134,25 +2255,26 @@ mod tests {
                         message: "device has been revoked".to_string(),
                     });
                 }
-                let (stream_id, raw_req) = {
+                let (stream_id, open, body) = {
                     let conn = st.active.get_mut(connection_id).expect("active conn");
-                    let mut out = Vec::new();
-                    let mut sid = 0u32;
-                    for (idx, ct) in request_frames.iter().enumerate() {
+                    let open_frame = conn
+                        .transport
+                        .decrypt_frame(&request_frames[0])
+                        .map_err(map_secure_error)?;
+                    assert_eq!(open_frame.header.kind, RemoteFrameKind::HttpOpen);
+                    let sid = open_frame.header.stream_id;
+                    let open: TunnelHttpOpen =
+                        serde_json::from_slice(&open_frame.payload).expect("valid TunnelHttpOpen");
+                    let mut body = Vec::new();
+                    for ct in &request_frames[1..] {
                         let frame = conn.transport.decrypt_frame(ct).map_err(map_secure_error)?;
-                        if idx == 0 {
-                            assert_eq!(frame.header.kind, RemoteFrameKind::HttpOpen);
-                            sid = frame.header.stream_id;
-                        } else {
-                            assert_eq!(frame.header.kind, RemoteFrameKind::HttpData);
-                            assert_eq!(frame.header.stream_id, sid);
-                        }
-                        out.extend_from_slice(&frame.payload);
+                        assert_eq!(frame.header.kind, RemoteFrameKind::HttpData);
+                        assert_eq!(frame.header.stream_id, sid);
+                        body.extend_from_slice(&frame.payload);
                     }
-                    (sid, out)
+                    (sid, open, body)
                 };
-                let (rpc_req, payload) = decode_rpc_request(&raw_req)?;
-                if matches!(rpc_req, QaNodeRpcRequest::Report { .. }) && st.drop_next_report {
+                if open.target.ends_with("/report") && st.drop_next_report {
                     st.drop_next_report = false;
                     if let Some(mut conn) = st.active.remove(connection_id) {
                         conn.transport.close();
@@ -2161,22 +2283,77 @@ mod tests {
                         "simulated mid-report drop".to_string(),
                     ));
                 }
+                let now_secs = st.clock_ms / 1_000;
+                if st.fail_next_exchange_with_session_closed {
+                    st.fail_next_exchange_with_session_closed = false;
+                    st.device_ticket_expiry_ms.remove(&device_id);
+                    let header_bytes = serde_json::to_vec(&TunnelHttpResponseHeader {
+                        status: 401,
+                        headers: Vec::new(),
+                    })
+                    .unwrap();
+                    let err_body = serde_json::to_vec(&json!({
+                        "error": { "code": "session_closed", "message": "server restarted" }
+                    }))
+                    .unwrap();
+                    let conn = st.active.get_mut(connection_id).expect("active conn");
+                    let frames = vec![
+                        conn.transport
+                            .encrypt_frame(
+                                RemoteFrameKind::HttpResponse,
+                                0,
+                                stream_id,
+                                &header_bytes,
+                                now_secs,
+                            )
+                            .map_err(map_secure_error)?,
+                        conn.transport
+                            .encrypt_frame(
+                                RemoteFrameKind::HttpDataResponse,
+                                0,
+                                stream_id,
+                                &err_body,
+                                now_secs,
+                            )
+                            .map_err(map_secure_error)?,
+                    ];
+                    return Ok(frames);
+                }
                 let delay_ms = st.delay_next_exchange_ms.take();
                 let corrupt = st.corrupt_next_response;
                 st.corrupt_next_response = false;
-                let rpc_resp = Self::handle_rpc(&mut st, &device_id, rpc_req, payload).await;
-                let resp_bytes = serde_json::to_vec(&rpc_resp)
-                    .map_err(|err| ClientError::InvalidResponse(err.to_string()))?;
-                let now_secs = st.clock_ms / 1_000;
+                let (status, resp_bytes) = Self::handle_http(&mut st, &device_id, &open, &body);
+                let header_bytes = serde_json::to_vec(&TunnelHttpResponseHeader {
+                    status,
+                    headers: vec![("content-type".to_string(), "application/json".to_string())],
+                })
+                .unwrap();
                 let conn = st.active.get_mut(connection_id).expect("active conn");
-                let mut frames = encrypt_chunked_frames(
-                    &mut conn.transport,
-                    stream_id,
-                    RemoteFrameKind::HttpResponse,
-                    RemoteFrameKind::HttpDataResponse,
-                    &resp_bytes,
-                    now_secs,
-                )?;
+                let mut frames = Vec::new();
+                frames.push(
+                    conn.transport
+                        .encrypt_frame(
+                            RemoteFrameKind::HttpResponse,
+                            0,
+                            stream_id,
+                            &header_bytes,
+                            now_secs,
+                        )
+                        .map_err(map_secure_error)?,
+                );
+                for chunk in resp_bytes.chunks(REMOTE_INNER_CHUNK_MAX_BYTES) {
+                    frames.push(
+                        conn.transport
+                            .encrypt_frame(
+                                RemoteFrameKind::HttpDataResponse,
+                                0,
+                                stream_id,
+                                chunk,
+                                now_secs,
+                            )
+                            .map_err(map_secure_error)?,
+                    );
+                }
                 if corrupt
                     && let Some(first) = frames.first_mut()
                     && let Some(b) = first.last_mut()
@@ -2360,12 +2537,26 @@ mod tests {
             Err(ClientError::Forbidden { ref code, .. }) if code == "host_key_epoch_mismatch"
         ));
 
-        let mut missing_scope = valid;
+        let mut missing_scope = valid.clone();
         missing_scope.approved_nodes[0].allowed_permission_scopes =
             vec!["mobile:readonly".to_string()];
         assert!(matches!(
             verify_hybrid_trust_store_for_qa_node(
                 &missing_scope,
+                "mac-qa-a",
+                "gcp-pm-seoul",
+                &projects
+            ),
+            Err(ClientError::Forbidden { ref code, .. }) if code == "missing_qa_node_scope"
+        ));
+
+        let mut empty_scopes = valid;
+        empty_scopes.approved_nodes[0]
+            .allowed_permission_scopes
+            .clear();
+        assert!(matches!(
+            verify_hybrid_trust_store_for_qa_node(
+                &empty_scopes,
                 "mac-qa-a",
                 "gcp-pm-seoul",
                 &projects
@@ -2581,7 +2772,7 @@ mod tests {
             let rep = st.reports.get(&key).expect("stored report");
             (
                 st.artifacts
-                    .get(&("req-1".to_string(), "shots/home.png".to_string()))
+                    .get(&("req-1".to_string(), "shot-1.png".to_string()))
                     .cloned()
                     .expect("stored artifact"),
                 st.reports.len(),
@@ -2699,6 +2890,60 @@ mod tests {
         assert_eq!(st.auth_count, 1);
         assert_eq!(st.resume_count, 1);
         assert!(transport.active_connection_generation().await.unwrap() > 1);
+    }
+
+    #[tokio::test]
+    async fn resume_ticket_rejected_401_and_server_restart_recover_via_full_reauth() {
+        let coord = MockCoordinator::new("gcp-pm-seoul", 10_000);
+        let id = coord
+            .enroll_device("mac-qa-rst", RemoteRole::QaNode, vec!["proj-1".to_string()])
+            .await;
+        let transport = Arc::new(EncryptedRemoteTransport::new(
+            id,
+            EncryptedRemoteTransportConfig::opt_in("gcp-pm-seoul".to_string())
+                .with_clock(Arc::new(|| 10_000)),
+            Arc::clone(&coord),
+        ));
+
+        assert!(transport.health().await.is_ok());
+        assert_eq!(coord.state.lock().await.auth_count, 1);
+
+        coord
+            .state
+            .lock()
+            .await
+            .fail_next_resume_with_ticket_invalid = true;
+        transport.simulate_transport_drop().await;
+        assert!(transport.health().await.is_ok());
+        assert!(!transport.is_revoked().await);
+        assert_eq!(coord.state.lock().await.auth_count, 2);
+
+        coord
+            .state
+            .lock()
+            .await
+            .fail_next_exchange_with_session_closed = true;
+        let reset_err = transport.health().await.unwrap_err();
+        assert!(matches!(reset_err, ClientError::Transport(_)));
+        assert!(!transport.is_revoked().await);
+        assert!(transport.health().await.is_ok());
+        assert_eq!(coord.state.lock().await.auth_count, 3);
+
+        coord.state.lock().await.delay_next_resume_ms = Some(200);
+        transport.simulate_transport_drop().await;
+        let timed_out = tokio::time::timeout(Duration::from_millis(30), transport.health()).await;
+        assert!(timed_out.is_err());
+        assert!(!transport.is_revoked().await);
+        assert!(transport.health().await.is_ok());
+        assert_eq!(coord.state.lock().await.auth_count, 4);
+
+        coord.revoke_device("mac-qa-rst").await;
+        transport.simulate_transport_drop().await;
+        assert!(matches!(
+            transport.health().await,
+            Err(ClientError::Forbidden { ref code, .. }) if code == "device_revoked"
+        ));
+        assert!(transport.is_revoked().await);
     }
 
     #[tokio::test]
@@ -3073,15 +3318,15 @@ mod tests {
 
         let dir_runner = TestDir::new("af-qa-runner-scope");
         let calls_r = Arc::new(AtomicUsize::new(0));
-        let id_unrestricted = coord
+        let id_broad = coord
             .enroll_device(
                 "mac-qa-runner-only",
                 RemoteRole::QaNode,
                 vec!["proj-1".to_string(), "proj-forbidden".to_string()],
             )
             .await;
-        let transport_unrestricted = Arc::new(EncryptedRemoteTransport::new(
-            id_unrestricted,
+        let transport_broad = Arc::new(EncryptedRemoteTransport::new(
+            id_broad,
             EncryptedRemoteTransportConfig::opt_in("gcp-pm-seoul".to_string())
                 .with_clock(Arc::new(|| 10_000)),
             Arc::clone(&coord),
@@ -3092,7 +3337,7 @@ mod tests {
         let runner_scoped = QaNodeRunner::with_coordinator_transport(
             make_node_config("mac-qa-runner-only"),
             "gcp-pm-seoul",
-            transport_unrestricted,
+            transport_broad,
             Arc::new(FakeProbe {
                 device_id: "emulator-r".to_string(),
             }),
@@ -3118,5 +3363,79 @@ mod tests {
                 .active_leases
                 .contains_key("lease-runner-wrong")
         );
+    }
+
+    #[tokio::test]
+    async fn runner_with_coordinator_transport_rejects_empty_project_ids() {
+        let dir = TestDir::new("af-qa-empty-projects");
+        let stub = Arc::new(EncryptedRemoteTransportStub::new(
+            "gcp-pm-seoul".to_string(),
+        ));
+        let mut cfg = make_node_config("mac-qa-empty");
+        cfg.project_ids.clear();
+        let res = QaNodeRunner::with_coordinator_transport(
+            cfg,
+            "gcp-pm-seoul",
+            stub,
+            Arc::new(FakeProbe {
+                device_id: "emulator-e".to_string(),
+            }),
+            Arc::new(FakeExecutor {
+                calls: Arc::new(AtomicUsize::new(0)),
+                artifact_bytes: Vec::new(),
+                exec_delay: Duration::from_millis(5),
+            }),
+            RunOptions::from_config_path(&dir.path().join("config.json")),
+        );
+        assert!(matches!(res, Err(RunnerError::Config(_))));
+    }
+
+    #[tokio::test]
+    async fn execution_heartbeat_timeout_does_not_hang_or_abort_job() {
+        let dir = TestDir::new("af-qa-exec-hb-tmo");
+        let coord = MockCoordinator::new("gcp-pm-seoul", 10_000);
+        let id = coord
+            .enroll_device(
+                "mac-qa-exec-hb",
+                RemoteRole::QaNode,
+                vec!["proj-1".to_string()],
+            )
+            .await;
+        let transport = Arc::new(EncryptedRemoteTransport::new(
+            id,
+            EncryptedRemoteTransportConfig::opt_in("gcp-pm-seoul".to_string())
+                .with_clock(Arc::new(|| 10_000)),
+            Arc::clone(&coord),
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut opts = RunOptions::from_config_path(&dir.path().join("config.json"));
+        opts.lease_ttl_ms = 200;
+        opts.heartbeat_interval = Duration::from_millis(20);
+        let runner = QaNodeRunner::with_coordinator_transport(
+            make_node_config("mac-qa-exec-hb"),
+            "gcp-pm-seoul",
+            transport,
+            Arc::new(FakeProbe {
+                device_id: "emulator-hb".to_string(),
+            }),
+            Arc::new(FakeExecutor {
+                calls: Arc::clone(&calls),
+                artifact_bytes: Vec::new(),
+                exec_delay: Duration::from_millis(220),
+            }),
+            opts,
+        )
+        .expect("runner");
+
+        coord
+            .enqueue_job(make_sample_job("req-exec-hb", "lease-exec-hb"))
+            .await;
+        coord.state.lock().await.delay_next_exchange_ms = Some(500);
+        let outcome = tokio::time::timeout(Duration::from_secs(3), runner.run_once())
+            .await
+            .expect("run_once must not hang")
+            .expect("run_once succeeds");
+        assert!(matches!(outcome, RunOnceOutcome::Reported { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
