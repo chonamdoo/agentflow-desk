@@ -193,6 +193,8 @@ fn build_settings_view(fx: &mut FixtureCx, tab: SettingsTab, caps: Capabilities)
         slug: "demo-project".to_string(),
         path: "/Users/demo/project".to_string(),
         is_git_repo: true,
+        project_mode: None,
+        code_scope_globs: Vec::new(),
         default_branch: Some("main".to_string()),
         default_provider: Some("claude".to_string()),
         default_model: None,
