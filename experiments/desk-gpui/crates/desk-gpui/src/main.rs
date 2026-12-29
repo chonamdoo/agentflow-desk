@@ -31442,34 +31442,60 @@ impl Render for DeskApp {
             .visible_host_resource_notice(&host_device_id, now_ms)
         {
             let menu_open = self.surface_state.host_alert_menu_open;
-            let snooze_slot = notice.can_snooze.then(|| {
+            let trailing_action = if notice.can_free_disk {
+                Some(
+                    div()
+                        .px(px(space::S2U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(self.display_lang.text("공간 비우기", "Free space"))
+                        .into_any_element(),
+                )
+            } else if notice.can_snooze {
+                Some(
+                    div()
+                        .id("host-alert-more")
+                        .px(px(space::S2U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.surface_state.host_alert_menu_open =
+                                !this.surface_state.host_alert_menu_open;
+                            cx.notify();
+                        }))
+                        .child(if menu_open { "접기" } else { "더 보기" })
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+            let expanded_slot = (notice.can_snooze && menu_open).then(|| {
                 let device_clear = host_device_id.clone();
                 let device_hour = host_device_id.clone();
-                let mut row = div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .child(
+                let mut col = div().w_full().flex().flex_col().gap(px(space::S1U));
+                if let Some(reason) = &notice.reason {
+                    col = col.child(
                         div()
-                            .id("host-alert-more")
-                            .px(px(space::S2U))
-                            .py(px(space::S0_5U))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s2))
                             .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg2))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.surface_state.host_alert_menu_open =
-                                    !this.surface_state.host_alert_menu_open;
-                                cx.notify();
-                            }))
-                            .child(if menu_open { "접기" } else { "더 보기" }),
+                            .child(reason.clone()),
                     );
-                if menu_open {
-                    row = row
+                }
+                col.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S1_5U))
                         .child(
                             div()
                                 .text_size(px(type_scale::XS2))
@@ -31514,20 +31540,19 @@ impl Render for DeskApp {
                                     cx.notify();
                                 }))
                                 .child("1시간"),
-                        );
-                }
-                row.into_any_element()
+                        ),
+                )
+                .into_any_element()
             });
             host_notice_banner = Some(
                 div()
                     .w_full()
                     .flex_shrink_0()
                     .px(px(space::S4U))
-                    .child(ui_components::nara::nara_host_notice_box_with_snooze(
+                    .child(ui_components::nara::nara_host_notice_bar_with_actions(
                         &notice,
-                        self.display_lang,
-                        menu_open,
-                        snooze_slot,
+                        trailing_action,
+                        expanded_slot,
                         palette,
                     ))
                     .into_any_element(),

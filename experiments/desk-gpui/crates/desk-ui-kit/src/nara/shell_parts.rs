@@ -830,13 +830,21 @@ pub fn nara_host_notice_bar(
     lang: NaraDisplayLang,
     palette: &ThemePalette,
 ) -> Div {
-    div()
+    let action =
+        render_action_button(lang.text("보기", "View"), false, false, palette).into_any_element();
+    nara_host_notice_bar_with_actions(notice, Some(action), None, palette)
+}
+
+pub fn nara_host_notice_bar_with_actions(
+    notice: &HostResourceNotice,
+    trailing_action: Option<AnyElement>,
+    expanded_slot: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
+    let mut header = div()
         .w_full()
-        .max_w(px(nara_layout::HOST_BAR_MAX_WIDTH_PX))
+        .min_w(px(nara_layout::ZERO_PX))
         .h(px(nara_layout::HOST_BAR_HEIGHT_PX))
-        .px(px(space::S4U))
-        .rounded(px(radius::LG))
-        .bg(rgba(palette.hov))
         .flex()
         .items_center()
         .justify_between()
@@ -870,13 +878,32 @@ pub fn nara_host_notice_bar(
                         .text_color(rgb(palette.fg3))
                         .child(notice.bar_metrics.clone()),
                 ),
-        )
-        .child(render_action_button(
-            lang.text("보기", "View"),
-            false,
-            false,
-            palette,
-        ))
+        );
+    if let Some(action) = trailing_action {
+        header = header.child(div().flex_shrink_0().child(action));
+    }
+    let mut bar = div()
+        .w_full()
+        .max_w(px(nara_layout::HOST_BAR_MAX_WIDTH_PX))
+        .min_h(px(nara_layout::HOST_BAR_HEIGHT_PX))
+        .px(px(space::S4U))
+        .rounded(px(radius::LG))
+        .bg(rgba(palette.hov))
+        .flex()
+        .flex_col()
+        .child(header);
+    if let Some(expanded) = expanded_slot {
+        bar = bar.pb(px(space::S2U)).child(
+            div()
+                .w_full()
+                .pl(px(space::S6U))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .child(expanded),
+        );
+    }
+    bar
 }
 
 pub type RunningServerToggleHandler = Arc<dyn Fn(&mut Window, &mut App) + 'static>;
