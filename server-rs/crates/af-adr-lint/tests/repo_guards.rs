@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,7 +25,6 @@ use af_adr_lint::repo_guards::ts_tok::{for_each_js_import_spec, tokenize_js};
 use af_adr_lint::repo_guards::{
     RepoGuardConfig, RepoGuardRule as R, RepoGuardRules, check_repo_guards,
 };
-use af_adr_lint::rules::{DS_SHARED_PARTS_LIST, DS_SHARED_PARTS_MANIFEST};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -52,41 +53,7 @@ impl TempRepo {
     }
 
     fn write_shared_parts_fixture(&self) {
-        self.write(
-            DS_SHARED_PARTS_MANIFEST,
-            concat!(
-                "{\n",
-                "  \"schema\": \"agentflow.design.shared-parts.v1\",\n",
-                "  \"parts\": [\n",
-                "    {\n",
-                "      \"id\": \"brand_logo\",\n",
-                "      \"label\": \"Brand Logo\",\n",
-                "      \"forbidden_suffixes\": [\"BrandLogo\"],\n",
-                "      \"platforms\": {\n",
-                "        \"web\": {\n",
-                "          \"canonical_path\": \"app/apps/web/src/components/ui/brand-logo.tsx\",\n",
-                "          \"symbol\": \"BrandLogo\",\n",
-                "          \"search_roots\": [\"app/apps/web/src\"],\n",
-                "          \"exclude_prefixes\": [\"app/apps/web/src/components/ui/brand-logo.tsx\"]\n",
-                "        }\n",
-                "      }\n",
-                "    }\n",
-                "  ]\n",
-                "}\n",
-            ),
-        );
-        self.write(DS_SHARED_PARTS_LIST, "");
-        self.write(
-            "app/apps/web/src/components/ui/brand-logo.tsx",
-            "export function BrandLogo() { return null; }\n",
-        );
-        self.write(
-            "app/apps/web/src/components/shell/header.tsx",
-            concat!(
-                "import { BrandLogo } from \"../ui/brand-logo\";\n",
-                "export const Header = () => <BrandLogo />;\n",
-            ),
-        );
+        support::write_shared_parts_fixture(self.path());
     }
 
     fn git(&self, args: &[&str]) {
@@ -122,10 +89,11 @@ impl Drop for TempRepo {
 }
 
 fn run_cli(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_af-adr-lint"))
-        .args(args)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-adr-lint"));
+    cmd.args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    support::clear_ds_guard_disable_envs(&mut cmd)
         .output()
         .expect("run af-adr-lint")
 }
@@ -711,6 +679,7 @@ fn af_boundaries_enforces_qa_imports_and_disable_to_fail_and_cli() {
             && e.contains("no-focused-test")
             && e.contains("no-unreasoned-test-skip")
     );
+    support::assert_no_ds_violations(&e);
 }
 
 #[test]
