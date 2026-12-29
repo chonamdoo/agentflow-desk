@@ -4,11 +4,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
@@ -89,34 +87,29 @@ class BotPauseConfirmationTest {
     }
 
     @Test
-    fun catalogRequiresConfirmationAndDiscardsItDuringEmergencyStop() {
-        var stopped by mutableStateOf(false)
-        val calls = mutableListOf<Pair<String, Boolean>>()
+    fun catalogShowsStatusOnlyAndOpensBotDetailInsteadOfInlineControls() {
+        val opened = mutableListOf<String>()
         compose.setContent {
             AgentFlowTheme(darkTheme = true) {
                 BotCatalogScreen(
                     state = BotCatalogUiState(),
                     installedBots = persistentListOf(first),
                     scope = MobileScope.MOBILE_STANDARD.wire,
-                    estopActive = stopped,
+                    estopActive = false,
                     hostMode = HostMode.NORMAL,
                     onSelectCategory = {},
                     onRetry = {},
-                    onToggleBotPaused = { target, pause -> calls.add(target to pause) },
-                    onOpenBot = {},
+                    onOpenBot = { opened.add(it) },
                     onBack = {},
                 )
             }
         }
-        compose.onNodeWithText("이 봇 멈추기").performScrollTo().performClick()
-        compose.runOnIdle { assertEquals(0, calls.size) }
-        compose.onNodeWithText("멈추기").assertIsDisplayed()
-        compose.runOnIdle { stopped = true }
-        compose.onNodeWithText("멈추기").assertDoesNotExist()
-        compose.onNodeWithText("이 봇 멈추기").assertIsNotEnabled()
-        compose.runOnIdle { stopped = false }
-        compose.onNodeWithText("이 봇 멈추기").performScrollTo().performClick()
-        compose.onNodeWithText("멈추기").performClick()
-        compose.runOnIdle { assertEquals(listOf("first" to true), calls) }
+        compose.onNodeWithText("목록에서는 상태만 표시합니다").assertIsDisplayed()
+        compose.onNodeWithText("이 봇 멈추기").assertDoesNotExist()
+        compose.onNodeWithText("삭제").assertDoesNotExist()
+        compose.onNodeWithText("작업 봇").performClick()
+        compose.runOnIdle {
+            assertEquals(listOf("first"), opened)
+        }
     }
 }
