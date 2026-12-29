@@ -4341,19 +4341,20 @@ impl crate::AccessDb<'_> {
             with_write_tx(conn, |tx| {
                 let lease = get_lease_on_conn(tx, host_id, lease_id)?
                     .ok_or_else(|| not_found("lease_not_found", "Work lease not found"))?;
-                if lease.state == "leased" {
+                if matches!(lease.state.as_str(), "leased" | "queued") {
+                    let from_state = lease.state.as_str();
                     tx.execute(
                         "UPDATE remote_work_leases
                          SET stop_requested = 1, state = 'cancelled', terminal_reason = 'stop_requested', updated_at_ms = ?1
-                         WHERE host_id = ?2 AND lease_id = ?3 AND state = 'leased'",
-                        params![now_i, host_id, lease_id],
+                         WHERE host_id = ?2 AND lease_id = ?3 AND state = ?4",
+                        params![now_i, host_id, lease_id, from_state],
                     )?;
                     insert_lease_history_on_conn(
                         tx,
                         LeaseHistoryEntry {
                             lease_id,
                             host_id,
-                            from_state: Some("leased"),
+                            from_state: Some(from_state),
                             to_state: "cancelled",
                             reason_code: "stop_requested",
                             actor,

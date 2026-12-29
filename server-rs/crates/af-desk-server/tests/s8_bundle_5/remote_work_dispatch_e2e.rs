@@ -2901,3 +2901,730 @@ async fn remote_work_r2_idempotent_reissue_cross_lane_403_and_atomic_evidence() 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn remote_work_parallel_mac_qa_cloud_isolation_reconnect_stop_and_expiry() {
+    use af_desk_server::encrypted_remote_ingress::{
+        EncryptedRemoteConfig, EncryptedRemoteSessionHub, HostPin, IdentityKeypair, NoiseInitiator,
+        REMOTE_SCOPE_CLOUD_WEB_CHECK, REMOTE_SCOPE_DESKTOP_ATTACH, REMOTE_SCOPE_QA_NODE,
+        RemoteDeviceApprovalRegistry, RemoteNoiseStaticKeypair, RemoteRekeyPolicy,
+        RemoteResumptionTicketIssuer, RemoteResumptionTicketKey, remote_auth_signing_transcript,
+    };
+    use af_protocol::hybrid_worker::{
+        cloud_capabilities_signing_transcript, cloud_web_task_lease_signing_transcript,
+        owner_approved_cloud_plan_signing_transcript, owner_approved_plan_signing_transcript,
+        worker_capabilities_signing_transcript, worker_task_lease_signing_transcript,
+    };
+    use af_protocol::{
+        ApprovedDeviceRecord, KeyProtectionLevel, REMOTE_CHALLENGE_LEN, REMOTE_PROTOCOL_VERSION,
+        REMOTE_SESSION_ID_LEN, RedactedArray, RemoteAuthPayload,
+    };
+
+    let (root, server) = spawn_isolated_server("parallel-lifecycle").await;
+    let state = server.state();
+    let port = state.auth.port;
+    let db = state.db.as_ref().expect("db");
+    seed_session(&state, SESSION_ID, PROJECT_ID);
+
+    let start = now_ms();
+    let host_noise = RemoteNoiseStaticKeypair::generate().unwrap();
+    let host_identity = IdentityKeypair::generate().unwrap();
+    let owner_noise = RemoteNoiseStaticKeypair::generate().unwrap();
+    let owner_identity = IdentityKeypair::generate().unwrap();
+    let qa_ios_noise = RemoteNoiseStaticKeypair::generate().unwrap();
+    let qa_ios_identity = IdentityKeypair::generate().unwrap();
+    let qa_and_noise = RemoteNoiseStaticKeypair::generate().unwrap();
+    let qa_and_identity = IdentityKeypair::generate().unwrap();
+    let cloud_noise = RemoteNoiseStaticKeypair::generate().unwrap();
+    let cloud_identity = IdentityKeypair::generate().unwrap();
+
+    db.ensure_remote_host_identity(
+        HOST_ID,
+        1,
+        Some(host_identity.public_key().as_bytes()),
+        Some(host_noise.public_key()),
+        start,
+    )
+    .unwrap();
+
+    let make_dev =
+        |id: &str, scope: &str, id_key: &IdentityKeypair, noise: &RemoteNoiseStaticKeypair| {
+            ApprovedDeviceRecord {
+                device_id: id.to_owned(),
+                device_key_epoch: 1,
+                device_identity_pubkey: RedactedArray(*id_key.public_key().as_bytes()),
+                device_noise_pubkey: RedactedArray(*noise.public_key()),
+                key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+                permission_scope: scope.to_owned(),
+                can_approve_enrollments: false,
+                project_scope_restricted: true,
+                allowed_project_ids: vec![PROJECT_ID.to_owned()],
+                approved_by: "qr:4291".to_owned(),
+                approved_at_ms: start.saturating_sub(1_000),
+                expires_at_ms: None,
+                revoked_at_ms: None,
+            }
+        };
+    for (id, scope, id_key, noise) in [
+        (
+            "dev-owner-par",
+            REMOTE_SCOPE_DESKTOP_ATTACH,
+            &owner_identity,
+            &owner_noise,
+        ),
+        (
+            "dev-qa-ios-par",
+            REMOTE_SCOPE_QA_NODE,
+            &qa_ios_identity,
+            &qa_ios_noise,
+        ),
+        (
+            "dev-qa-and-par",
+            REMOTE_SCOPE_QA_NODE,
+            &qa_and_identity,
+            &qa_and_noise,
+        ),
+        (
+            "dev-cloud-par",
+            REMOTE_SCOPE_CLOUD_WEB_CHECK,
+            &cloud_identity,
+            &cloud_noise,
+        ),
+    ] {
+        db.upsert_approved_remote_device(HOST_ID, &make_dev(id, scope, id_key, noise), start)
+            .unwrap();
+    }
+
+    let registry = RemoteDeviceApprovalRegistry::new(HOST_ID.to_owned(), 1).unwrap();
+    let issuer = RemoteResumptionTicketIssuer::new(
+        HOST_ID.to_owned(),
+        RemoteResumptionTicketKey::generate().unwrap(),
+        af_protocol::REMOTE_RESUMPTION_TICKET_TTL_SECS,
+    )
+    .unwrap();
+    let mut hub = EncryptedRemoteSessionHub::new(
+        EncryptedRemoteConfig::opt_in_enabled(HOST_ID, 1),
+        registry,
+        issuer,
+    );
+    hub.hydrate_from_durable_store(db, start).unwrap();
+
+    let connect = |hub: &mut EncryptedRemoteSessionHub,
+                   dev_id: &str,
+                   id_key: &IdentityKeypair,
+                   noise: &RemoteNoiseStaticKeypair,
+                   sid_byte: u8,
+                   conn_id: &str,
+                   generation: u64,
+                   ts: u64| {
+        let pin = HostPin::new(
+            HOST_ID.to_owned(),
+            1,
+            host_identity.public_key(),
+            *host_noise.public_key(),
+        )
+        .unwrap();
+        let mut init = NoiseInitiator::new(noise, pin).unwrap();
+        let msg1 = init.write_msg1().unwrap();
+        let sid = [sid_byte; REMOTE_SESSION_ID_LEN];
+        let pending = hub
+            .begin_handshake(
+                HostMode::Normal,
+                &host_noise,
+                &msg1,
+                sid,
+                conn_id.to_owned(),
+                ts / 1_000,
+                RemoteRekeyPolicy::default(),
+            )
+            .unwrap();
+        let (_ct, hash) = init
+            .read_msg2(
+                &pending.msg2,
+                sid,
+                1,
+                ts / 1_000,
+                RemoteRekeyPolicy::default(),
+            )
+            .unwrap();
+        let challenge = [sid_byte.wrapping_add(1); REMOTE_CHALLENGE_LEN];
+        let mut auth = RemoteAuthPayload {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: HOST_ID.to_owned(),
+            host_key_epoch: 1,
+            device_id: dev_id.to_owned(),
+            device_key_epoch: 1,
+            noise_handshake_hash: RedactedArray(hash),
+            connection_id: conn_id.to_owned(),
+            session_generation: generation,
+            challenge: RedactedArray(challenge),
+            expires_at_ms: ts.saturating_add(60_000),
+            signature: RedactedBytes(Vec::new()),
+        };
+        let tx = remote_auth_signing_transcript(&auth).unwrap();
+        auth.signature = RedactedBytes(id_key.sign(&tx).unwrap().to_vec());
+        hub.finish_auth_handshake(HostMode::Normal, pending, &auth, &challenge, ts)
+            .unwrap()
+            .1
+    };
+
+    let qa_ios_sess = connect(
+        &mut hub,
+        "dev-qa-ios-par",
+        &qa_ios_identity,
+        &qa_ios_noise,
+        0x51,
+        "conn-qa-ios-1",
+        1,
+        start,
+    );
+    let qa_and_sess = connect(
+        &mut hub,
+        "dev-qa-and-par",
+        &qa_and_identity,
+        &qa_and_noise,
+        0x52,
+        "conn-qa-and-1",
+        1,
+        start,
+    );
+    let cloud_sess = connect(
+        &mut hub,
+        "dev-cloud-par",
+        &cloud_identity,
+        &cloud_noise,
+        0x53,
+        "conn-cloud-1",
+        1,
+        start,
+    );
+    *state.encrypted_remote_hub.lock().unwrap() = hub;
+
+    let mut qa_ios_caps = SignedWorkerCapabilities {
+        worker_node_id: "dev-qa-ios-par".to_owned(),
+        host_key_epoch: 1,
+        role: WorkerNodeRole::MacQaNode,
+        capabilities: vec![
+            WorkerCapabilityTag::Macos,
+            WorkerCapabilityTag::IosSimulator,
+        ],
+        allowed_executors: vec![FixedMacExecutor::IosSimulatorQa],
+        issued_at_ms: start.saturating_sub(1_000),
+        expires_at_ms: start.saturating_add(120_000),
+        signature: RedactedBytes(vec![0u8; af_protocol::REMOTE_P256_SIG_LEN]),
+    };
+    qa_ios_caps.signature = RedactedBytes(
+        qa_ios_identity
+            .sign(&worker_capabilities_signing_transcript(&qa_ios_caps).unwrap())
+            .unwrap()
+            .to_vec(),
+    );
+    assert_eq!(
+        remote_http(
+            &state,
+            &qa_ios_sess,
+            Method::POST,
+            "/api/qa-node/capabilities",
+            Some(&serde_json::to_value(&qa_ios_caps).unwrap())
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let mut qa_and_caps = SignedWorkerCapabilities {
+        worker_node_id: "dev-qa-and-par".to_owned(),
+        host_key_epoch: 1,
+        role: WorkerNodeRole::MacQaNode,
+        capabilities: vec![
+            WorkerCapabilityTag::Macos,
+            WorkerCapabilityTag::AndroidEmulator,
+        ],
+        allowed_executors: vec![FixedMacExecutor::AndroidEmulatorQa],
+        issued_at_ms: start.saturating_sub(1_000),
+        expires_at_ms: start.saturating_add(120_000),
+        signature: RedactedBytes(vec![0u8; af_protocol::REMOTE_P256_SIG_LEN]),
+    };
+    qa_and_caps.signature = RedactedBytes(
+        qa_and_identity
+            .sign(&worker_capabilities_signing_transcript(&qa_and_caps).unwrap())
+            .unwrap()
+            .to_vec(),
+    );
+    assert_eq!(
+        remote_http(
+            &state,
+            &qa_and_sess,
+            Method::POST,
+            "/api/qa-node/capabilities",
+            Some(&serde_json::to_value(&qa_and_caps).unwrap())
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let mut cloud_caps = SignedCloudCapabilities {
+        worker_node_id: "dev-cloud-par".to_owned(),
+        host_key_epoch: 1,
+        role: WorkerNodeRole::CloudSandbox,
+        capabilities: vec![WorkerCapabilityTag::WebE2e],
+        allowed_executors: vec![FixedCloudExecutor::CloudWebE2e],
+        issued_at_ms: start.saturating_sub(1_000),
+        expires_at_ms: start.saturating_add(120_000),
+        signature: RedactedBytes(vec![0u8; af_protocol::REMOTE_P256_SIG_LEN]),
+    };
+    cloud_caps.signature = RedactedBytes(
+        cloud_identity
+            .sign(&cloud_capabilities_signing_transcript(&cloud_caps).unwrap())
+            .unwrap()
+            .to_vec(),
+    );
+    assert_eq!(
+        remote_http(
+            &state,
+            &cloud_sess,
+            Method::POST,
+            "/api/cloud-web/capabilities",
+            Some(&serde_json::to_value(&cloud_caps).unwrap())
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let mut cloud_self_plan = OwnerApprovedCloudPlan {
+        plan_id: "plan-cloud-self-approve".to_owned(),
+        project_id: PROJECT_ID.to_owned(),
+        plan_sha: PLAN_SHA.to_owned(),
+        estop_epoch: 0,
+        allowed_executors: vec![FixedCloudExecutor::CloudWebE2e],
+        allowed_commit_sha: COMMIT_SHA.to_owned(),
+        owner_device_id: "dev-cloud-par".to_owned(),
+        owner_key_epoch: 1,
+        issued_at_ms: start.saturating_sub(1_000),
+        expires_at_ms: start.saturating_add(120_000),
+        signature: RedactedBytes(vec![0u8; af_protocol::REMOTE_P256_SIG_LEN]),
+    };
+    cloud_self_plan.signature = RedactedBytes(
+        cloud_identity
+            .sign(&owner_approved_cloud_plan_signing_transcript(&cloud_self_plan).unwrap())
+            .unwrap()
+            .to_vec(),
+    );
+    let (status, cloud_self_body) = owner_http(
+        port,
+        "POST",
+        "/api/remote-work/cloud-plans",
+        Some(&serde_json::to_value(&cloud_self_plan).unwrap()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "cloud_self_body={cloud_self_body}"
+    );
+    assert_eq!(cloud_self_body["error"]["code"], "owner_scope_not_allowed");
+
+    let mut mac_plan = make_plan("dev-owner-par", start, "plan-par-mac");
+    mac_plan.allowed_executors = vec![
+        FixedMacExecutor::IosSimulatorQa,
+        FixedMacExecutor::AndroidEmulatorQa,
+    ];
+    mac_plan.signature = RedactedBytes(
+        owner_identity
+            .sign(&owner_approved_plan_signing_transcript(&mac_plan).unwrap())
+            .unwrap()
+            .to_vec(),
+    );
+
+    let mut lease_ios = make_lease(LeaseSpec {
+        lease_id: "lease-par-ios",
+        target_node_id: "dev-qa-ios-par",
+        request_id: "req-par-shared",
+        platform: "ios",
+        attempt: 1,
+        plan_id: "plan-par-mac",
+        slice_id: "slice-par-ios",
+        executor: FixedMacExecutor::IosSimulatorQa,
+        issued_at_ms: start.saturating_sub(500),
+        expires_at_ms: start.saturating_add(60_000),
+    });
+    lease_ios.pm_host_signature = RedactedBytes(
+        host_identity
+            .sign(&worker_task_lease_signing_transcript(&lease_ios).unwrap())
+            .unwrap()
+            .to_vec(),
+    );
+    let mut lease_and = make_lease(LeaseSpec {
+        lease_id: "lease-par-and",
+        target_node_id: "dev-qa-and-par",
+        request_id: "req-par-shared",
+        platform: "android",
+        attempt: 1,
+        plan_id: "plan-par-mac",
+        slice_id: "slice-par-and",
+        executor: FixedMacExecutor::AndroidEmulatorQa,
+        issued_at_ms: start.saturating_sub(500),
+        expires_at_ms: start.saturating_add(60_000),
+    });
+    lease_and.pm_host_signature = RedactedBytes(
+        host_identity
+            .sign(&worker_task_lease_signing_transcript(&lease_and).unwrap())
+            .unwrap()
+            .to_vec(),
+    );
+
+    assert_eq!(
+        owner_http(port, "POST", "/api/remote-work/leases", Some(&json!({
+            "projectId": PROJECT_ID, "sessionId": SESSION_ID, "plan": mac_plan, "lease": lease_ios,
+            "ownedPaths": ["mobile/ios/**"], "requiredCapabilities": ["ios_simulator"],
+        }))).await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        owner_http(
+            port,
+            "POST",
+            "/api/remote-work/leases",
+            Some(&json!({
+                "projectId": PROJECT_ID, "sessionId": SESSION_ID, "lease": lease_and,
+                "ownedPaths": ["mobile/android/**"], "requiredCapabilities": ["android_emulator"],
+            }))
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        remote_http(
+            &state,
+            &qa_ios_sess,
+            Method::POST,
+            "/api/qa-node/leases/lease-par-ios/ack",
+            Some(&json!({}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        remote_http(
+            &state,
+            &qa_and_sess,
+            Method::POST,
+            "/api/qa-node/leases/lease-par-and/ack",
+            Some(&json!({}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let mut cloud_plan = OwnerApprovedCloudPlan {
+        plan_id: "plan-par-cloud".to_owned(),
+        project_id: PROJECT_ID.to_owned(),
+        plan_sha: PLAN_SHA.to_owned(),
+        estop_epoch: 0,
+        allowed_executors: vec![FixedCloudExecutor::CloudWebE2e],
+        allowed_commit_sha: COMMIT_SHA.to_owned(),
+        owner_device_id: "dev-owner-par".to_owned(),
+        owner_key_epoch: 1,
+        issued_at_ms: start.saturating_sub(1_000),
+        expires_at_ms: start.saturating_add(120_000),
+        signature: RedactedBytes(vec![0u8; af_protocol::REMOTE_P256_SIG_LEN]),
+    };
+    cloud_plan.signature = RedactedBytes(
+        owner_identity
+            .sign(&owner_approved_cloud_plan_signing_transcript(&cloud_plan).unwrap())
+            .unwrap()
+            .to_vec(),
+    );
+    let cloud_now = now_ms();
+    let mut lease_cloud = CloudWebTaskLease {
+        lease_id: "lease-par-cloud".to_owned(),
+        coordinator_host_id: HOST_ID.to_owned(),
+        coordinator_key_epoch: 1,
+        target_node_id: "dev-cloud-par".to_owned(),
+        request_id: "req-par-cloud".to_owned(),
+        platform: "web".to_owned(),
+        attempt: 1,
+        plan_id: "plan-par-cloud".to_owned(),
+        plan_sha: PLAN_SHA.to_owned(),
+        slice_id: "slice-par-cloud".to_owned(),
+        executor: FixedCloudExecutor::CloudWebE2e,
+        commit_sha: COMMIT_SHA.to_owned(),
+        bundle_sha256: BUNDLE_SHA.to_owned(),
+        bundle_max_bytes: 4096,
+        issued_at_ms: cloud_now.saturating_sub(100),
+        expires_at_ms: cloud_now.saturating_add(900),
+        pm_host_signature: RedactedBytes(vec![0u8; af_protocol::REMOTE_P256_SIG_LEN]),
+    };
+    lease_cloud.pm_host_signature = RedactedBytes(
+        host_identity
+            .sign(&cloud_web_task_lease_signing_transcript(&lease_cloud).unwrap())
+            .unwrap()
+            .to_vec(),
+    );
+    assert_eq!(
+        owner_http(port, "POST", "/api/remote-work/cloud-leases", Some(&json!({
+            "projectId": PROJECT_ID, "sessionId": SESSION_ID, "plan": cloud_plan, "lease": lease_cloud,
+            "ownedPaths": ["app/e2e/par/**"], "requiredCapabilities": ["web_e2e"],
+        }))).await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        remote_http(
+            &state,
+            &cloud_sess,
+            Method::POST,
+            "/api/cloud-web/jobs/lease-par-cloud/ack",
+            Some(&json!({}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let q_now = now_ms();
+    let mut lease_queued_stop = make_lease(LeaseSpec {
+        lease_id: "lease-par-queued-stop",
+        target_node_id: "dev-qa-ios-par",
+        request_id: "req-par-queued-stop",
+        platform: "ios",
+        attempt: 1,
+        plan_id: "plan-par-mac",
+        slice_id: "slice-par-queued-stop",
+        executor: FixedMacExecutor::IosSimulatorQa,
+        issued_at_ms: q_now.saturating_sub(100),
+        expires_at_ms: q_now.saturating_add(160),
+    });
+    lease_queued_stop.pm_host_signature = RedactedBytes(
+        host_identity
+            .sign(&worker_task_lease_signing_transcript(&lease_queued_stop).unwrap())
+            .unwrap()
+            .to_vec(),
+    );
+    assert_eq!(
+        owner_http(
+            port,
+            "POST",
+            "/api/remote-work/leases",
+            Some(&json!({
+                "projectId": PROJECT_ID, "sessionId": SESSION_ID, "lease": lease_queued_stop,
+                "ownedPaths": ["mobile/ios-queued/**"], "requiredCapabilities": ["ios_simulator"],
+            }))
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    let (status, sweep) = owner_http(
+        port,
+        "POST",
+        "/api/remote-work/leases/sweep",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sweep["requeued"], 1);
+    let (status, stopped_q) = owner_http(
+        port,
+        "POST",
+        "/api/remote-work/leases/lease-par-queued-stop/stop",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stopped_q["lease"]["state"], "cancelled");
+    assert_eq!(stopped_q["lease"]["stopRequested"], true);
+
+    let mut reissue_after_q_stop = make_lease(LeaseSpec {
+        lease_id: "lease-par-queued-reissue",
+        target_node_id: "dev-qa-ios-par",
+        request_id: "req-par-queued-stop",
+        platform: "ios",
+        attempt: 2,
+        plan_id: "plan-par-mac",
+        slice_id: "slice-par-queued-stop",
+        executor: FixedMacExecutor::IosSimulatorQa,
+        issued_at_ms: now_ms().saturating_sub(50),
+        expires_at_ms: now_ms().saturating_add(60_000),
+    });
+    reissue_after_q_stop.pm_host_signature = RedactedBytes(
+        host_identity
+            .sign(&worker_task_lease_signing_transcript(&reissue_after_q_stop).unwrap())
+            .unwrap()
+            .to_vec(),
+    );
+    let (status, reissue_err) = owner_http(
+        port,
+        "POST",
+        "/api/remote-work/leases",
+        Some(&json!({
+            "projectId": PROJECT_ID, "sessionId": SESSION_ID, "lease": reissue_after_q_stop,
+            "ownedPaths": ["mobile/ios-queued/**"], "requiredCapabilities": ["ios_simulator"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reissue_err["error"]["code"], "lease_slice_stopped");
+
+    let qa_and_sess_2 = {
+        let mut hub = state.encrypted_remote_hub.lock().unwrap();
+        let lost = hub
+            .disconnect_transport(qa_and_sess.connection_id())
+            .unwrap();
+        assert!(!lost.device_revoked);
+        assert!(!lost.server_work_aborted);
+        connect(
+            &mut hub,
+            "dev-qa-and-par",
+            &qa_and_identity,
+            &qa_and_noise,
+            0x62,
+            "conn-qa-and-2",
+            2,
+            now_ms(),
+        )
+    };
+    let (old_st, _) = remote_http(
+        &state,
+        &qa_and_sess,
+        Method::GET,
+        "/api/qa-node/leases/lease-par-and",
+        None,
+    )
+    .await;
+    assert_eq!(old_st, StatusCode::UNAUTHORIZED);
+
+    let make_and_ev = |conn_id: &str| {
+        let resv = EvidenceUploadReservation {
+            upload_id: "up-par-and".to_owned(),
+            lease_id: "lease-par-and".to_owned(),
+            coordinator_host_id: HOST_ID.to_owned(),
+            auth_session_id: conn_id.to_owned(),
+            node_id: "dev-qa-and-par".to_owned(),
+            artifact_rel_path: "android/screen.png".to_owned(),
+            file_bytes: 128,
+            job_used_bytes: 0,
+            total_used_bytes: 0,
+            available_free_bytes: HYBRID_EVIDENCE_MIN_FREE_BYTES + 1024,
+        };
+        let ch = ChunkedEvidenceHeader {
+            upload_id: "up-par-and".to_owned(),
+            lease_id: "lease-par-and".to_owned(),
+            coordinator_host_id: HOST_ID.to_owned(),
+            auth_session_id: conn_id.to_owned(),
+            node_id: "dev-qa-and-par".to_owned(),
+            artifact_rel_path: "android/screen.png".to_owned(),
+            total_file_bytes: 128,
+            chunk_index: 0,
+            total_chunks: 1,
+            chunk_bytes: 128,
+            chunk_sha256: EVIDENCE_SHA.to_owned(),
+            file_sha256: EVIDENCE_SHA.to_owned(),
+        };
+        json!({ "reservation": resv, "chunkHeader": ch })
+    };
+    let (stale_ev_st, stale_ev_body) = remote_http(
+        &state,
+        &qa_and_sess_2,
+        Method::POST,
+        "/api/qa-node/leases/lease-par-and/evidence",
+        Some(&make_and_ev("conn-qa-and-1")),
+    )
+    .await;
+    assert_eq!(stale_ev_st, StatusCode::FORBIDDEN);
+    assert_eq!(stale_ev_body["error"]["code"], "evidence_binding_mismatch");
+
+    assert_eq!(
+        remote_http(
+            &state,
+            &qa_and_sess_2,
+            Method::POST,
+            "/api/qa-node/leases/lease-par-and/evidence",
+            Some(&make_and_ev("conn-qa-and-2")),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    let cloud_ev = {
+        let resv = EvidenceUploadReservation {
+            upload_id: "up-par-cloud-exp".to_owned(),
+            lease_id: "lease-par-cloud".to_owned(),
+            coordinator_host_id: HOST_ID.to_owned(),
+            auth_session_id: cloud_sess.connection_id().to_owned(),
+            node_id: "dev-cloud-par".to_owned(),
+            artifact_rel_path: "web/trace.zip".to_owned(),
+            file_bytes: 64,
+            job_used_bytes: 0,
+            total_used_bytes: 0,
+            available_free_bytes: HYBRID_EVIDENCE_MIN_FREE_BYTES + 1024,
+        };
+        let ch = ChunkedEvidenceHeader {
+            upload_id: "up-par-cloud-exp".to_owned(),
+            lease_id: "lease-par-cloud".to_owned(),
+            coordinator_host_id: HOST_ID.to_owned(),
+            auth_session_id: cloud_sess.connection_id().to_owned(),
+            node_id: "dev-cloud-par".to_owned(),
+            artifact_rel_path: "web/trace.zip".to_owned(),
+            total_file_bytes: 64,
+            chunk_index: 0,
+            total_chunks: 1,
+            chunk_bytes: 64,
+            chunk_sha256: RESULT_SHA_2.to_owned(),
+            file_sha256: RESULT_SHA_2.to_owned(),
+        };
+        json!({ "reservation": resv, "chunkHeader": ch })
+    };
+    let (exp_ev_st, exp_ev_body) = remote_http(
+        &state,
+        &cloud_sess,
+        Method::POST,
+        "/api/cloud-web/jobs/lease-par-cloud/evidence",
+        Some(&cloud_ev),
+    )
+    .await;
+    assert_eq!(exp_ev_st, StatusCode::CONFLICT);
+    assert_eq!(exp_ev_body["error"]["code"], "lease_expired");
+    assert_eq!(
+        owner_http(port, "GET", "/api/remote-work/leases/lease-par-cloud", None)
+            .await
+            .1["lease"]["state"],
+        "unknown"
+    );
+
+    let (ios_st, ios_res) = remote_http(
+        &state,
+        &qa_ios_sess,
+        Method::POST,
+        "/api/qa-node/leases/lease-par-ios/complete",
+        Some(
+            &json!({ "responseId": "resp-par-ios", "passed": true, "resultSha256": EVIDENCE_SHA }),
+        ),
+    )
+    .await;
+    assert_eq!(ios_st, StatusCode::OK);
+    assert_eq!(ios_res["isAfRunDone"], false);
+    let (and_st, and_res) = remote_http(
+        &state,
+        &qa_and_sess_2,
+        Method::POST,
+        "/api/qa-node/leases/lease-par-and/complete",
+        Some(
+            &json!({ "responseId": "resp-par-and", "passed": true, "resultSha256": EVIDENCE_SHA }),
+        ),
+    )
+    .await;
+    assert_eq!(and_st, StatusCode::OK);
+    assert_eq!(and_res["isAfRunDone"], false);
+    assert_eq!(count_events(&state, "run.done"), 0);
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
