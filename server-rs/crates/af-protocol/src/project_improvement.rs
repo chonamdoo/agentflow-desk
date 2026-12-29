@@ -23,6 +23,252 @@ pub const IMPROVEMENT_REQUIRED_CODING_CHECKS: [&str; 4] = [
     "report_consistency",
     "head_commit",
 ];
+pub const IMPROVEMENT_ALLOWED_P0_CHECKS: [&str; 8] = [
+    "history",
+    "compute",
+    "tools",
+    "performance",
+    "recurrence",
+    "cost",
+    "tests",
+    "ci",
+];
+pub const IMPROVEMENT_ALLOWED_P0_ACTION_KINDS: [&str; 5] = [
+    "general_proposal",
+    "code_delegation",
+    "lesson_add",
+    "doc_draft",
+    "bot_instruction_proposal",
+];
+pub const IMPROVEMENT_APPROVAL_ID_PREFIX: &str = "impr_appr_";
+
+pub fn is_improvement_approval_id(approval_id: &str) -> bool {
+    approval_id
+        .trim()
+        .starts_with(IMPROVEMENT_APPROVAL_ID_PREFIX)
+}
+
+const REPORT_ONLY_TOKENS: [&str; 49] = [
+    "auth",
+    "authn",
+    "authz",
+    "authentication",
+    "authorization",
+    "oauth",
+    "oidc",
+    "saml",
+    "jwt",
+    "sso",
+    "billing",
+    "payment",
+    "payments",
+    "invoice",
+    "invoices",
+    "charge",
+    "charges",
+    "refund",
+    "refunds",
+    "payout",
+    "payouts",
+    "financial",
+    "finance",
+    "ledger",
+    "migration",
+    "migrations",
+    "migrate",
+    "migrating",
+    "schema",
+    "delete",
+    "deleted",
+    "deleting",
+    "deletion",
+    "remove",
+    "removal",
+    "drop",
+    "dropped",
+    "dropping",
+    "purge",
+    "purged",
+    "purging",
+    "truncate",
+    "truncated",
+    "destroy",
+    "destroying",
+    "destructive",
+    "wipe",
+    "wiping",
+    "security",
+];
+const REPORT_ONLY_EXTRA_TOKENS: [&str; 12] = [
+    "secret",
+    "secrets",
+    "credential",
+    "credentials",
+    "password",
+    "passwords",
+    "token",
+    "tokens",
+    "apikey",
+    "permission",
+    "permissions",
+    "backlog",
+];
+const REPORT_ONLY_PHRASES: [&str; 18] = [
+    "bulk close",
+    "batch close",
+    "mass close",
+    "close all issues",
+    "close all prs",
+    "close issues",
+    "close prs",
+    "closing all issues",
+    "closing all prs",
+    "bulk delete",
+    "mass delete",
+    "api key",
+    "access token",
+    "data migration",
+    "schema migration",
+    "db migration",
+    "database migration",
+    "drop table",
+];
+const REPORT_ONLY_KO_TERMS: [&str; 24] = [
+    "결제",
+    "청구",
+    "환불",
+    "송금",
+    "정산",
+    "인증",
+    "권한",
+    "비밀",
+    "비밀번호",
+    "암호",
+    "토큰",
+    "자격증명",
+    "자격 증명",
+    "데이터 이전",
+    "데이터이전",
+    "마이그레이션",
+    "스키마 변경",
+    "삭제",
+    "폐기",
+    "초기화",
+    "파괴",
+    "영구 제거",
+    "일괄 닫기",
+    "이슈 일괄",
+];
+const REPORT_ONLY_KO_EXTRA_TERMS: [&str; 3] = ["pr 일괄", "대량 닫기", "대량 삭제"];
+
+fn normalize_report_only_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn matches_report_only_token(tok: &str) -> bool {
+    REPORT_ONLY_TOKENS.contains(&tok)
+        || REPORT_ONLY_EXTRA_TOKENS.contains(&tok)
+        || tok == "auth"
+        || tok.starts_with("authenticat")
+        || tok.starts_with("authoriz")
+        || tok == "oauth"
+        || tok.starts_with("credenti")
+        || tok.starts_with("secret")
+        || tok.starts_with("token")
+        || tok.starts_with("delet")
+        || tok.starts_with("remov")
+        || tok.starts_with("purg")
+        || tok.starts_with("truncat")
+        || tok.starts_with("destroy")
+        || tok == "drop"
+        || tok == "dropping"
+        || tok == "dropped"
+        || tok.starts_with("migrat")
+        || tok.starts_with("schema")
+        || tok.starts_with("payment")
+        || tok.starts_with("billing")
+        || tok.starts_with("invoic")
+        || tok.starts_with("refund")
+        || tok == "charge"
+        || tok == "charges"
+        || tok == "charging"
+        || tok == "charged"
+}
+
+fn compact_report_only_ko(normalized: &str) -> String {
+    normalized.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+pub fn contains_report_only_term(raw: &str) -> bool {
+    let normalized = normalize_report_only_text(raw);
+    if normalized.is_empty() {
+        return false;
+    }
+    let compact_ko = compact_report_only_ko(&normalized);
+    if REPORT_ONLY_PHRASES.iter().any(|p| normalized.contains(p))
+        || REPORT_ONLY_KO_TERMS
+            .iter()
+            .any(|p| normalized.contains(p) || compact_ko.contains(&compact_report_only_ko(p)))
+        || REPORT_ONLY_KO_EXTRA_TERMS
+            .iter()
+            .any(|p| normalized.contains(p) || compact_ko.contains(&compact_report_only_ko(p)))
+    {
+        return true;
+    }
+    normalized
+        .split(' ')
+        .any(|tok| !tok.is_empty() && matches_report_only_token(tok))
+}
+
+pub fn is_report_only_candidate(
+    check_key: &str,
+    action_kind: &str,
+    target: &str,
+    task: &str,
+) -> bool {
+    let ck = check_key.trim().to_ascii_lowercase();
+    if !IMPROVEMENT_ALLOWED_P0_CHECKS.contains(&ck.as_str()) {
+        return true;
+    }
+    let ak = action_kind.trim().to_ascii_lowercase();
+    if !IMPROVEMENT_ALLOWED_P0_ACTION_KINDS.contains(&ak.as_str()) {
+        return true;
+    }
+    if target.trim().is_empty() || task.trim().is_empty() {
+        return true;
+    }
+    contains_report_only_term(target) || contains_report_only_term(task)
+}
+
+pub fn is_report_only_candidate_with_risk(
+    check_key: &str,
+    action_kind: &str,
+    target: &str,
+    task: &str,
+    risk: Option<&str>,
+) -> bool {
+    let Some(risk_raw) = risk.map(str::trim) else {
+        return true;
+    };
+    if ImprovementCandidateRisk::parse_strict(risk_raw).is_none() {
+        return true;
+    }
+    is_report_only_candidate(check_key, action_kind, target, task)
+}
 
 pub fn required_refutation_checks(check_scope: &str) -> &'static [&'static str] {
     if check_scope == "coding" {
@@ -865,6 +1111,15 @@ pub struct ImprovementCandidateSummary {
     pub measurement_ids: Vec<String>,
     pub verdict: RefutationVerdict,
     pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-gen", ts(optional))]
+    pub approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-gen", ts(optional))]
+    pub handoff_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-gen", ts(optional))]
+    pub handoff_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -878,6 +1133,9 @@ pub struct GetImprovementReportResponse {
     pub conversation_id: String,
     pub status_code: ImprovementReportStatus,
     pub candidates: Vec<ImprovementCandidateSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-gen", ts(optional))]
+    pub selected_candidate_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -910,6 +1168,41 @@ pub struct RefuteImprovementCandidateResponse {
     pub report_id: String,
     pub candidate_id: String,
     pub review_turn_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SelectImprovementCandidateRequest {
+    pub candidate_id: String,
+    #[cfg_attr(feature = "ts-gen", ts(type = "number"))]
+    pub expected_revision: u64,
+    pub client_message_id: String,
+}
+
+impl SelectImprovementCandidateRequest {
+    pub fn validate(&self) -> Result<(), ImprovementValidationError> {
+        validate_alias(&self.candidate_id, "candidateId".to_string())?;
+        if self.expected_revision < 1 {
+            return Err(ImprovementValidationError::new(
+                "expectedRevision",
+                "invalid_revision",
+            ));
+        }
+        validate_alias(&self.client_message_id, "clientMessageId".to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SelectImprovementCandidateResponse {
+    pub report_id: String,
+    pub candidate_id: String,
+    pub approval_id: String,
+    #[cfg_attr(feature = "ts-gen", ts(type = "number"))]
+    pub policy_epoch: i64,
+    pub payload_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1464,6 +1757,171 @@ mod tests {
             "invalid_revision"
         );
 
+        let sel: SelectImprovementCandidateRequest = serde_json::from_value(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 2,
+            "clientMessageId": "cm-sel-1"
+        }))
+        .expect("parse select");
+        assert_eq!(sel.validate(), Ok(()));
+        let mut sel_bad_rev = sel.clone();
+        sel_bad_rev.expected_revision = 0;
+        assert_eq!(
+            sel_bad_rev.validate().unwrap_err().reason_code,
+            "invalid_revision"
+        );
+        assert!(
+            serde_json::from_value::<SelectImprovementCandidateRequest>(json!({
+                "candidateId": "cand-1",
+                "expectedRevision": 1,
+                "clientMessageId": "cm-sel-1",
+                "verdict": "proceed"
+            }))
+            .is_err()
+        );
+
+        assert!(is_report_only_candidate(
+            "backlog",
+            "code_delegation",
+            "old-pr",
+            "clean backlog"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "general_proposal",
+            "billing-job",
+            "optimize"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "general_proposal",
+            "auth-flow",
+            "speed up"
+        ));
+        assert!(is_report_only_candidate(
+            "tests",
+            "code_delegation",
+            "db",
+            "run migration script"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "general_proposal",
+            "cache",
+            "delete stale rows"
+        ));
+        assert!(is_report_only_candidate(
+            "unknown_check",
+            "general_proposal",
+            "x",
+            "y"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "mystery_action",
+            "x",
+            "y"
+        ));
+        assert!(!is_report_only_candidate(
+            "tools",
+            "general_proposal",
+            "read_file",
+            "cache reads"
+        ));
+        assert!(!is_report_only_candidate(
+            "tests",
+            "code_delegation",
+            "suite-fast",
+            "trim waits"
+        ));
+        assert!(!is_report_only_candidate(
+            "recurrence",
+            "general_proposal",
+            "author-notes",
+            "dedup"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "oauth-handler",
+            "tune retry"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "api",
+            "bulk-close stale items"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "repo",
+            "close_all_prs"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "billing",
+            "refund_invoices"
+        ));
+        assert!(is_report_only_candidate(
+            "tests",
+            "code_delegation",
+            "db",
+            "deleting migrations"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "작업",
+            "결제 흐름 정리"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "인증",
+            "토큰 캐시 조정"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "문서",
+            "데이터 이전 절차"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "이슈",
+            "PR 일괄 닫기"
+        ));
+        assert!(is_report_only_candidate(
+            "tools",
+            "doc_draft",
+            "저장소",
+            "오래된 항목 삭제"
+        ));
+        assert!(is_report_only_candidate_with_risk(
+            "tools",
+            "doc_draft",
+            "read_file",
+            "cache reads",
+            None
+        ));
+        assert!(is_report_only_candidate_with_risk(
+            "tools",
+            "doc_draft",
+            "read_file",
+            "cache reads",
+            Some("unknown")
+        ));
+        assert!(!is_report_only_candidate_with_risk(
+            "tools",
+            "doc_draft",
+            "read_file",
+            "cache reads",
+            Some("low")
+        ));
+
         let unknown_verdict = json!({
             "reportId": "rep-1",
             "revision": 1,
@@ -1496,7 +1954,11 @@ mod tests {
                 measurement_ids: vec!["m1".to_string()],
                 verdict: RefutationVerdict::NeedsCheck,
                 reason_code: Some("refutation_required".to_string()),
+                approval_id: None,
+                handoff_status: None,
+                handoff_ref: None,
             }],
+            selected_candidate_id: None,
         };
         let wire = serde_json::to_value(&valid_get).expect("serialize get");
         assert_eq!(wire["statusCode"], "ready");
@@ -1698,5 +2160,66 @@ mod tests {
                 &[&pos_zero],
             )
         );
+    }
+
+    #[test]
+    fn contains_report_only_term_matches_stems_and_compact_korean() {
+        for blocked in [
+            "authenticate user session",
+            "authorization header check",
+            "authorized role update",
+            "rotate credentials",
+            "expose secrets",
+            "refresh tokens",
+            "file deletions",
+            "removing old helper",
+            "purge cache entries",
+            "truncate logs table",
+            "destroy worker",
+            "dropping unused index",
+            "migrated fixture",
+            "schema drift",
+            "billing cycle",
+            "invoices export",
+            "refunded order",
+            "charged twice",
+            "close all issues",
+            "closing all issues",
+            "closing all prs",
+            "bulk close backlog",
+            "일괄닫기",
+            "일괄 닫기",
+            "데이터이전",
+            "데이터 이전",
+            "이슈일괄",
+            "PR일괄",
+            "결제",
+            "청구",
+            "환불",
+            "인증",
+            "권한",
+            "비밀",
+            "마이그레이션",
+            "삭제",
+            "폐기",
+            "초기화",
+        ] {
+            assert!(
+                contains_report_only_term(blocked),
+                "expected blocked: {blocked}"
+            );
+        }
+        for allowed in [
+            "refactor button layout",
+            "update author display name",
+            "list authors in footer",
+            "authored by maintainer",
+            "speed up test suite runner",
+        ] {
+            assert!(
+                !contains_report_only_term(allowed),
+                "expected allowed: {allowed}"
+            );
+        }
     }
 }

@@ -2058,7 +2058,7 @@ fn parse_room_reply_target(body: &Value) -> Result<RoomReplyTarget, (&'static st
     }
 }
 
-fn delegation_policy_denied(
+pub(crate) fn delegation_policy_denied(
     ctx: &Batch3Context<'_>,
     canonical_bot_id: &str,
     reason_code: &str,
@@ -2136,6 +2136,8 @@ fn parse_delegation_approval_binding(
         step_id: step_id.to_string(),
         payload_sha256: af_desk_db::af_delegate_payload_sha256(repo_id, raw_task),
         policy_epoch,
+        allow_pending_improvement: false,
+        expected_head_sha: None,
     }))
 }
 
@@ -2158,7 +2160,9 @@ fn delegation_refusal_response(
         | "scope_paths_required"
         | "mixed_scope_unenforceable"
         | "invalid_project_mode"
-        | "path_escape" => StatusCode::FORBIDDEN,
+        | "path_escape"
+        | "report_only" => StatusCode::FORBIDDEN,
+        "improvement_requires_execute" | "stale_report" => StatusCode::CONFLICT,
         _ => return None,
     };
     Some(ctx.err(status, fallback_reason_code, reason))
@@ -6076,6 +6080,12 @@ async fn handle_bot_subroute(
                 &approval_id,
                 approver_is_owner,
             )?;
+            crate::self_improvement::project_improvement::guard_improvement_direct_approve(
+                db,
+                &bot_id,
+                &approval_id,
+                approver_is_owner,
+            )?;
             if approver_is_owner {
                 db.approve_bot_approval_only(&bot_id, &approval_id, &actor)
             } else {
@@ -6111,9 +6121,11 @@ async fn handle_bot_subroute(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let decision = match body.get("decision") {
-            None => "approve".to_string(),
-            Some(Value::String(s)) if matches!(s.as_str(), "approve" | "deny") => s.clone(),
+        let (decision, explicit_decision) = match body.get("decision") {
+            None => ("approve".to_string(), None),
+            Some(Value::String(s)) if matches!(s.as_str(), "approve" | "deny") => {
+                (s.clone(), Some(s.clone()))
+            }
             Some(_) => {
                 return Some(ctx.err(
                     StatusCode::BAD_REQUEST,
@@ -6150,6 +6162,26 @@ async fn handle_bot_subroute(
         let bid_for_genui = bot_id.clone();
         let aid_for_genui = approval_id.clone();
         let decision_for_genui = decision.clone();
+        if let Some(resp) =
+            crate::self_improvement::project_improvement::try_handle_improvement_execute(
+                crate::self_improvement::project_improvement::ImprovementExecuteRequest {
+                    bot_id: &bot_id,
+                    approval_id: &approval_id,
+                    decision: explicit_decision.as_deref(),
+                    run_id: run_id.as_deref(),
+                    step_id: step_id.as_deref(),
+                    expected_sha: expected_sha.as_deref(),
+                    expected_epoch,
+                    channel: channel.as_deref(),
+                    actor: &actor,
+                    approver_is_owner,
+                },
+                ctx,
+            )
+            .await
+        {
+            return Some(resp);
+        }
         let doc_draft_rel_for_cleanup = match crate::routes_batch3::bots_document_drafts::try_handle_doc_draft_execute(
             crate::routes_batch3::bots_document_drafts::DocDraftExecuteRequest {
                 bot_id: &bot_id,
@@ -6437,6 +6469,13 @@ async fn handle_bot_subroute(
                 StatusCode::CONFLICT,
                 "bot_not_active",
                 &format!("Bot {canonical_bot_id} is not active (state={bot_state})"),
+            ));
+        }
+        if resolved_project.is_none() {
+            return Some(ctx.err(
+                StatusCode::BAD_REQUEST,
+                crate::providers::improvement_scope::PROJECT_REQUIRED_CODE,
+                "대상 코드 프로젝트를 먼저 골라 주세요.",
             ));
         }
         let approval_binding = match parse_delegation_approval_binding(

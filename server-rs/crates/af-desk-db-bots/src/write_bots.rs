@@ -2601,6 +2601,15 @@ pub(crate) fn insert_bot_approval_on_tx(
     input: &CreateBotApprovalBoundInput<'_>,
     now: i64,
 ) -> Result<Value, DbError> {
+    insert_bot_approval_with_id_on_tx(tx, input, now, None)
+}
+
+pub(crate) fn insert_bot_approval_with_id_on_tx(
+    tx: &Connection,
+    input: &CreateBotApprovalBoundInput<'_>,
+    now: i64,
+    explicit_approval_id: Option<&str>,
+) -> Result<Value, DbError> {
     if input
         .channel
         .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
@@ -2674,7 +2683,13 @@ pub(crate) fn insert_bot_approval_on_tx(
             message: format!("Bot {bid} is not active (state={bot_state})"),
         });
     }
-    let approval_id = new_uuid();
+    let approval_id = match explicit_approval_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id.to_string(),
+        None => new_uuid(),
+    };
     let payload_sha = if bid != input.bot_id
         && input.payload_sha256
             == sha256_lower_hex(
@@ -2878,6 +2893,19 @@ pub(crate) fn approve_bot_approval_only_on_tx(
         return Err(DbError::Forbidden {
             code: "email_approval_channel_forbidden",
             message: "Approvals over email channel are forbidden".to_string(),
+        });
+    }
+    let is_improvement = crate::project_improvement::is_improvement_approval_on_conn(tx, aid)?;
+    if is_improvement {
+        if !caller_is_owner {
+            return Err(DbError::Forbidden {
+                code: "owner_required",
+                message: "Only the local owner can decide improvement approvals.".to_string(),
+            });
+        }
+        return Err(DbError::Conflict {
+            code: "improvement_requires_execute",
+            message: "Improvement approvals must be decided via /execute.".to_string(),
         });
     }
     let doc_draft_is_signoff = row.action_class == "deliverable_signoff"
@@ -4183,6 +4211,21 @@ impl BotsDb<'_> {
                     message: "Approval does not belong to requested bot".to_string(),
                 });
             }
+            if crate::project_improvement::is_improvement_approval_on_conn(tx, input.approval_id)? {
+                if !caller_is_owner {
+                    return Err(DbError::Forbidden {
+                        code: "owner_required",
+                        message: "Only the local owner can decide improvement approvals."
+                            .to_string(),
+                    });
+                }
+                if input.decision == "approve" {
+                    return Err(DbError::Conflict {
+                        code: "improvement_requires_execute",
+                        message: "Improvement approvals must be decided via /execute.".to_string(),
+                    });
+                }
+            }
             let is_doc_draft = appr_action_class == "deliverable_signoff"
                 || crate::document_drafts::is_signoff_or_doc_draft_approval_on_conn(
                     tx,
@@ -4419,6 +4462,7 @@ impl BotsDb<'_> {
                 params![aid, now],
             );
             crate::document_drafts::cancel_document_draft_for_approval_on_tx(tx, &aid, now)?;
+            crate::project_improvement::sync_improvement_selection_denied_on_tx(tx, &aid, now)?;
             append_event_on_conn(
                 tx,
                 None,

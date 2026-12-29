@@ -18,13 +18,14 @@ function deferredResponse() {
   return { promise, resolve };
 }
 
-function openPanel(initialProjectId = "proj-1") {
+function openPanel(initialProjectId = "proj-1", handoffSupported = false) {
   const view = renderWithClient(
     <BotImprovementReportPanel
       botId="bot-1"
       conversationId="conv-1"
       initialProjectId={initialProjectId}
       locked={false}
+      handoffSupported={handoffSupported}
     />,
   );
   const details = screen.getByTestId("inspector-disclosure-project-improvement") as HTMLDetailsElement;
@@ -276,5 +277,301 @@ describe("BotImprovementReportPanel lifecycle", () => {
         (screen.getByRole("button", { name: "Request refutation" }) as HTMLButtonElement).disabled,
       ).toBe(false);
     });
+  });
+
+  it("hides selection when handoff capability is disabled or verdict is not proceed", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(() =>
+      Promise.resolve(
+        jsonResponse({
+          ...sampleReport("proj-1", "rep-1", "suite-gate"),
+          candidates: [
+            {
+              ...sampleReport("proj-1", "rep-1", "suite-gate").candidates[0],
+              verdict: "proceed",
+            },
+          ],
+        }),
+      ),
+    );
+
+    openPanel("proj-1", false);
+    fireEvent.change(screen.getByPlaceholderText("Report ID"), { target: { value: "rep-1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Load" }));
+    expect(await screen.findByText("suite-gate")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Request approval" })).toBeNull();
+    cleanup();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(() =>
+      Promise.resolve(jsonResponse(sampleReport("proj-1", "rep-2", "suite-unverified"))),
+    );
+    openPanel("proj-1", true);
+    fireEvent.change(screen.getByPlaceholderText("Report ID"), { target: { value: "rep-2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Load" }));
+    expect(await screen.findByText("suite-unverified")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Request approval" })).toBeNull();
+  });
+
+  it("keeps controls busy through select POST and refresh GET and renders handoff state", async () => {
+    const loadDeferred = deferredResponse();
+    const selectDeferred = deferredResponse();
+    const refreshDeferred = deferredResponse();
+    let getCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (init?.method === "POST" && url.endsWith("/select")) {
+        return selectDeferred.promise;
+      }
+      getCount += 1;
+      return getCount === 1 ? loadDeferred.promise : refreshDeferred.promise;
+    });
+
+    openPanel("proj-1", true);
+    fireEvent.change(screen.getByPlaceholderText("Report ID"), { target: { value: "rep-sel" } });
+    fireEvent.click(screen.getByRole("button", { name: "Load" }));
+    loadDeferred.resolve(
+      jsonResponse({
+        ...sampleReport("proj-1", "rep-sel", "suite-proceed"),
+        candidates: [
+          {
+            ...sampleReport("proj-1", "rep-sel", "suite-proceed").candidates[0],
+            verdict: "proceed",
+          },
+        ],
+      }),
+    );
+
+    const selectBtn = await screen.findByRole("button", { name: "Request approval" });
+    fireEvent.click(selectBtn);
+
+    expect(await screen.findByRole("button", { name: "Selecting…" })).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Load" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: "Request refutation" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect((screen.getByRole("button", { name: "Selecting…" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+
+    selectDeferred.resolve(
+      jsonResponse(
+        {
+          reportId: "rep-sel",
+          candidateId: "cand-1",
+          approvalId: "appr-1",
+          policyEpoch: 1,
+          payloadSha256: "a".repeat(64),
+        },
+        201,
+      ),
+    );
+    await waitFor(() => expect(getCount).toBe(2));
+    expect((screen.getByRole("button", { name: "Load" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(await screen.findByText(/appr-1/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Selecting…" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Request approval" })).toBeNull();
+
+    refreshDeferred.resolve(
+      jsonResponse({
+        ...sampleReport("proj-1", "rep-sel", "suite-proceed"),
+        selectedCandidateId: "cand-1",
+        candidates: [
+          {
+            ...sampleReport("proj-1", "rep-sel", "suite-proceed").candidates[0],
+            verdict: "proceed",
+            approvalId: "appr-1",
+            handoffStatus: "submitted",
+            handoffRef: "del-123",
+          },
+        ],
+      }),
+    );
+
+    expect(await screen.findByText(/appr-1/)).toBeTruthy();
+    expect(await screen.findByText(/Submitted/)).toBeTruthy();
+    expect(await screen.findByText(/del-123/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Request approval" })).toBeNull();
+    await waitFor(() => {
+      expect((screen.getByRole("button", { name: "Load" }) as HTMLButtonElement).disabled).toBe(
+        false,
+      );
+    });
+  });
+
+  it("shows selection errors and re-enables the button", async () => {
+    let getCount = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (init?.method === "POST" && url.endsWith("/select")) {
+        return Promise.resolve(
+          jsonResponse(
+            { error: { code: "selection_conflict", message: "Already selected" } },
+            409,
+          ),
+        );
+      }
+      getCount += 1;
+      return Promise.resolve(
+        jsonResponse({
+          ...sampleReport("proj-1", "rep-err", "suite-err"),
+          candidates: [
+            {
+              ...sampleReport("proj-1", "rep-err", "suite-err").candidates[0],
+              verdict: "proceed",
+            },
+          ],
+        }),
+      );
+    });
+
+    openPanel("proj-1", true);
+    fireEvent.change(screen.getByPlaceholderText("Report ID"), { target: { value: "rep-err" } });
+    fireEvent.click(screen.getByRole("button", { name: "Load" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Request approval" }));
+
+    expect(await screen.findByText("Already selected")).toBeTruthy();
+    expect(getCount).toBe(1);
+    expect(
+      (screen.getByRole("button", { name: "Request approval" }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+
+  it("keeps selected approval visible and surfaces error when follow-up GET fails after 201 select", async () => {
+    let getCount = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (init?.method === "POST" && url.endsWith("/select")) {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              reportId: "rep-gf",
+              candidateId: "cand-1",
+              approvalId: "impr_appr_gf-1",
+              policyEpoch: 1,
+              payloadSha256: "b".repeat(64),
+            },
+            201,
+          ),
+        );
+      }
+      getCount += 1;
+      if (getCount === 1) {
+        return Promise.resolve(
+          jsonResponse({
+            ...sampleReport("proj-1", "rep-gf", "suite-gf"),
+            candidates: [
+              {
+                ...sampleReport("proj-1", "rep-gf", "suite-gf").candidates[0],
+                verdict: "proceed",
+              },
+            ],
+          }),
+        );
+      }
+      return Promise.resolve(
+        jsonResponse({ error: { code: "internal_error", message: "Refresh failed" } }, 500),
+      );
+    });
+
+    openPanel("proj-1", true);
+    fireEvent.change(screen.getByPlaceholderText("Report ID"), { target: { value: "rep-gf" } });
+    fireEvent.click(screen.getByRole("button", { name: "Load" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Request approval" }));
+
+    expect(await screen.findByText(/impr_appr_gf-1/)).toBeTruthy();
+    expect(await screen.findByText("Refresh failed")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Request approval" })).toBeNull();
+  });
+
+  it("ignores stale select responses after projectId change or unmount", async () => {
+    const selectDeferred = deferredResponse();
+    let getCount = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (init?.method === "POST" && url.endsWith("/select")) {
+        return selectDeferred.promise;
+      }
+      getCount += 1;
+      return Promise.resolve(
+        jsonResponse({
+          ...sampleReport("proj-1", "rep-mid", "suite-mid"),
+          candidates: [
+            {
+              ...sampleReport("proj-1", "rep-mid", "suite-mid").candidates[0],
+              verdict: "proceed",
+            },
+          ],
+        }),
+      );
+    });
+
+    const view = openPanel("proj-1", true);
+    fireEvent.change(screen.getByPlaceholderText("Report ID"), { target: { value: "rep-mid" } });
+    fireEvent.click(screen.getByRole("button", { name: "Load" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Request approval" }));
+    expect(await screen.findByRole("button", { name: "Selecting…" })).toBeTruthy();
+
+    fireEvent.change(screen.getByPlaceholderText("Project ID"), { target: { value: "proj-2" } });
+    expect((screen.getByRole("button", { name: "Load" }) as HTMLButtonElement).disabled).toBe(false);
+    selectDeferred.resolve(
+      jsonResponse(
+        {
+          reportId: "rep-mid",
+          candidateId: "cand-1",
+          approvalId: "impr_appr_stale",
+          policyEpoch: 1,
+          payloadSha256: "c".repeat(64),
+        },
+        201,
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText(/impr_appr_stale/)).toBeNull();
+    expect(getCount).toBe(1);
+    view.unmount();
+
+    const unmountDeferred = deferredResponse();
+    let unmountGetCount = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (init?.method === "POST" && url.endsWith("/select")) {
+        return unmountDeferred.promise;
+      }
+      unmountGetCount += 1;
+      return Promise.resolve(
+        jsonResponse({
+          ...sampleReport("proj-1", "rep-unmount", "suite-unmount"),
+          candidates: [
+            {
+              ...sampleReport("proj-1", "rep-unmount", "suite-unmount").candidates[0],
+              verdict: "proceed",
+            },
+          ],
+        }),
+      );
+    });
+    const view2 = openPanel("proj-1", true);
+    fireEvent.change(screen.getByPlaceholderText("Report ID"), {
+      target: { value: "rep-unmount" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Load" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Request approval" }));
+    const callsBeforeUnmount = unmountGetCount;
+    expect(callsBeforeUnmount).toBe(1);
+    view2.unmount();
+    unmountDeferred.resolve(
+      jsonResponse(
+        {
+          reportId: "rep-unmount",
+          candidateId: "cand-1",
+          approvalId: "impr_appr_unmount",
+          policyEpoch: 1,
+          payloadSha256: "d".repeat(64),
+        },
+        201,
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(unmountGetCount).toBe(callsBeforeUnmount);
   });
 });

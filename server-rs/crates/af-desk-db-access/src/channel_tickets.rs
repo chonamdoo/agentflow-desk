@@ -508,6 +508,30 @@ fn map_bot_ticket_row(r: &Row<'_>) -> rusqlite::Result<BotActionTicketRecord> {
     })
 }
 
+fn is_improvement_approval_on_conn(conn: &Connection, approval_id: &str) -> Result<bool, DbError> {
+    let aid = approval_id.trim();
+    if aid.is_empty() {
+        return Ok(false);
+    }
+    if af_protocol::is_improvement_approval_id(aid) {
+        return Ok(true);
+    }
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'improvement_selection_requests')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(false);
+    }
+    let found: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM improvement_selection_requests WHERE approval_id = ?1)",
+        [aid],
+        |r| r.get(0),
+    )?;
+    Ok(found)
+}
+
 fn is_signoff_or_doc_draft_approval_on_conn(
     conn: &Connection,
     approval_id: &str,
@@ -1427,6 +1451,12 @@ impl crate::AccessDb<'_> {
                         message: "Bot approval not found".to_string(),
                     });
                 };
+                if is_improvement_approval_on_conn(tx, approval_id)? {
+                    return Err(DbError::Conflict {
+                        code: "improvement_requires_execute",
+                        message: "Improvement approvals cannot use action tickets".to_string(),
+                    });
+                }
                 if action_class == "deliverable_signoff"
                     || is_signoff_or_doc_draft_approval_on_conn(tx, approval_id)?
                 {
@@ -1607,6 +1637,12 @@ impl crate::AccessDb<'_> {
                         message: "Referenced bot approval not found".to_string(),
                     });
                 };
+                if is_improvement_approval_on_conn(tx, &rec.approval_id)? {
+                    return Err(DbError::Conflict {
+                        code: "improvement_requires_execute",
+                        message: "Improvement approvals cannot use action tickets".to_string(),
+                    });
+                }
                 if appr_action_class == "deliverable_signoff"
                     || is_signoff_or_doc_draft_approval_on_conn(tx, &rec.approval_id)?
                 {

@@ -344,6 +344,7 @@ pub(crate) fn deny_bot_approval_on_tx(
         );
     }
     crate::document_drafts::cancel_document_draft_for_approval_on_tx(tx, aid, now)?;
+    crate::project_improvement::sync_improvement_selection_denied_on_tx(tx, aid, now)?;
     append_event_on_conn(
         tx,
         None,
@@ -713,6 +714,14 @@ impl BotsDb<'_> {
                             message: "Approval does not belong to requested bot".to_string(),
                         });
                     }
+                }
+                if crate::project_improvement::is_improvement_approval_on_conn(tx, aid)?
+                    && !caller_is_owner
+                {
+                    return Err(DbError::Forbidden {
+                        code: "owner_required",
+                        message: "Only the local owner can deny improvement approvals.".to_string(),
+                    });
                 }
                 let is_signoff_or_doc_draft =
                     crate::document_drafts::is_signoff_or_doc_draft_approval_on_conn(tx, aid)?;

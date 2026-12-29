@@ -1,13 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use af_desk_db_core::{
-    DbError, check_secret_verdict, inspect_text_clean, new_uuid, normalize_provider_id, now_millis,
-    sha256_lower_hex, with_write_tx,
+    DbError, append_event_on_conn, check_secret_verdict, inspect_text_clean, new_uuid,
+    normalize_provider_id, now_millis, sha256_lower_hex, with_write_tx,
 };
 use af_protocol::project_improvement::{
-    ImprovementCandidateRisk, ImprovementMeasurementRecord, ImprovementReport,
-    ImprovementReportStatus, Observation, RefutationVerdict, canonical_candidate_evidence_payload,
-    is_full_commit_hex, is_sha256_hex, required_refutation_checks,
+    IMPROVEMENT_APPROVAL_ID_PREFIX, ImprovementCandidateRisk, ImprovementMeasurementRecord,
+    ImprovementReport, ImprovementReportStatus, Observation, RefutationVerdict,
+    canonical_candidate_evidence_payload, is_full_commit_hex, is_improvement_approval_id,
+    is_report_only_candidate_with_risk, is_sha256_hex, required_refutation_checks,
 };
 use af_redact::{
     inspect_chat_markdown_for_persistence, inspect_json_for_persistence,
@@ -17,6 +19,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::BotsDb;
+use crate::bot_policy::GENERAL_APPROVAL_TTL_SEC;
 use crate::read_bots::bot_flag_on_conn;
 use crate::write_bots::ensure_not_estopped_on_conn;
 
@@ -2562,4 +2565,1231 @@ impl BotsDb<'_> {
             })
         })
     }
+
+    pub fn select_improvement_candidate(
+        &self,
+        input: SelectImprovementCandidateDbInput<'_>,
+    ) -> Result<SelectImprovementCandidateDbOutcome, DbError> {
+        check_secret_verdict(inspect_text_for_persistence(input.client_message_id))?;
+        inspect_md_clean(input.client_message_id)?;
+        let now = now_millis();
+        let request_sha256 = sha256_lower_hex(
+            json!({
+                "projectId": input.project_id,
+                "reportId": input.report_id,
+                "candidateId": input.candidate_id,
+                "expectedRevision": input.expected_revision,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        self.with_conn(|conn| with_write_tx(conn, |tx| {
+            if let Some((stored_cid, stored_req_sha, stored_approval_id, stored_epoch, stored_payload_sha)) = tx
+                .query_row(
+                    "SELECT candidate_id, request_sha256, approval_id, policy_epoch, payload_sha256 \
+                     FROM improvement_selection_requests \
+                     WHERE project_id = ?1 AND report_id = ?2 AND client_message_id = ?3 LIMIT 1",
+                    params![input.project_id, input.report_id, input.client_message_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, String>(4)?,
+                        ))
+                    },
+                )
+                .optional()?
+            {
+                if stored_req_sha == request_sha256 && stored_cid == input.candidate_id {
+                    return Ok(SelectImprovementCandidateDbOutcome::Replayed {
+                        report_id: input.report_id.to_string(),
+                        candidate_id: stored_cid,
+                        approval_id: stored_approval_id,
+                        policy_epoch: stored_epoch,
+                        payload_sha256: stored_payload_sha,
+                    });
+                }
+                return Err(DbError::Conflict {
+                    code: "request_conflict",
+                    message: "clientMessageId already used for another selection request"
+                        .to_string(),
+                });
+            }
+            let report = get_report_on_conn(tx, input.project_id, input.report_id)?;
+            if report.source_evidence_invalidated {
+                return Err(stale_report("Source evidence message was deleted"));
+            }
+            if report.status_code != ImprovementReportStatus::Ready {
+                return Err(stale_report("Only ready reports can be selected"));
+            }
+            if report.revision != input.expected_revision {
+                return Err(stale_report("Report revision does not match expectedRevision"));
+            }
+            let Some(cand) = report
+                .candidates
+                .iter()
+                .find(|c| c.candidate_id == input.candidate_id)
+                .cloned()
+            else {
+                return Err(not_found_report("Improvement candidate not found"));
+            };
+            let existing_selection: Option<String> = tx
+                .query_row(
+                    "SELECT candidate_id FROM improvement_selection_requests \
+                     WHERE report_id = ?1 AND revision = ?2 LIMIT 1",
+                    params![input.report_id, report.revision as i64],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing_selection.is_some() || report.selected_candidate_id.is_some() {
+                return Err(DbError::Conflict {
+                    code: "selection_conflict",
+                    message: "A candidate has already been selected for this report".to_string(),
+                });
+            }
+            if is_report_only_candidate_with_risk(
+                &cand.check_key,
+                &cand.action_kind,
+                &cand.target,
+                &cand.task,
+                Some(cand.risk.as_str()),
+            ) {
+                return Err(DbError::Forbidden {
+                    code: "report_only",
+                    message: "This proposal is report-only in P0 and cannot be selected"
+                        .to_string(),
+                });
+            }
+            if cand.verdict != RefutationVerdict::Proceed {
+                return Err(DbError::Conflict {
+                    code: "refutation_required",
+                    message: "Independent refutation with verdict 'proceed' is required before selection".to_string(),
+                });
+            }
+            let (Some(review_turn_id), Some(reviewer_id)) = (
+                cand.review_turn_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                cand.reviewer_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) else {
+                return Err(DbError::Conflict {
+                    code: "refutation_required",
+                    message: "Independent review record is missing for selected candidate"
+                        .to_string(),
+                });
+            };
+            if reviewer_id.eq_ignore_ascii_case(cand.proposer_id.trim()) {
+                return Err(DbError::Conflict {
+                    code: "refutation_required",
+                    message: "Self-review cannot authorize candidate selection".to_string(),
+                });
+            }
+            let review_req_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM improvement_refutation_requests \
+                 WHERE report_id = ?1 AND revision = ?2 AND candidate_id = ?3 AND review_turn_id = ?4)",
+                params![
+                    input.report_id,
+                    report.revision as i64,
+                    cand.candidate_id,
+                    review_turn_id
+                ],
+                |row| row.get(0),
+            )?;
+            if !review_req_exists {
+                return Err(stale_report(
+                    "Pinned independent review request record is missing",
+                ));
+            }
+            if !has_complete_proceed_review(&cand) {
+                return Err(stale_report(
+                    "Pinned independent review checks are incomplete or contain counter-evidence",
+                ));
+            }
+            if cand.approval_id.is_some() {
+                return Err(DbError::Conflict {
+                    code: "selection_conflict",
+                    message: "Candidate already has an approval binding".to_string(),
+                });
+            }
+            let project_mode: String = tx
+                .query_row(
+                    "SELECT project_mode FROM projects WHERE id = ?1 LIMIT 1",
+                    [input.project_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| not_found_report("Project not found"))?;
+            if cand.check_scope == "coding" {
+                if project_mode != "coding" {
+                    return Err(stale_report(
+                        "Coding improvement candidates require a coding project",
+                    ));
+                }
+                let Some(expected_base) = cand.base_sha.as_deref() else {
+                    return Err(stale_report("Coding candidate missing baseSha"));
+                };
+                if !is_full_commit_hex(expected_base) {
+                    return Err(stale_report("Coding candidate has invalid baseSha"));
+                }
+                if !input.head_readable || input.head_sha != Some(expected_base) {
+                    return Err(stale_report(
+                        "Repository HEAD commit does not match candidate baseSha",
+                    ));
+                }
+            }
+            ensure_not_estopped_on_conn(tx)?;
+            let (bot_state, live_epoch): (String, i64) = tx
+                .query_row(
+                    "SELECT state, policy_epoch FROM bots WHERE bot_id = ?1 LIMIT 1",
+                    [&report.bot_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| not_found_report("Bot not found"))?;
+            if bot_state != "active" {
+                return Err(DbError::Conflict {
+                    code: "bot_not_active",
+                    message: format!("Bot {} is not active (state={bot_state})", report.bot_id),
+                });
+            }
+            let action_class = if cand.check_scope == "coding" {
+                "af_delegate"
+            } else if cand.action_kind == "lesson_add"
+                || cand.check_key == "recurrence"
+                || cand.action_kind == "bot_instruction_proposal"
+            {
+                "write_scoped"
+            } else if matches!(cand.action_kind.as_str(), "doc_draft" | "general_proposal") {
+                "draft_local"
+            } else {
+                return Err(DbError::Forbidden {
+                    code: "report_only",
+                    message: "Unknown improvement action kind is report-only in P0".to_string(),
+                });
+            };
+            let payload_sha256 = if action_class == "af_delegate" {
+                crate::af_delegations::af_delegate_payload_sha256(
+                    input.public_project_id,
+                    &cand.task,
+                )
+            } else {
+                sha256_lower_hex(
+                    json!([
+                        input.project_id,
+                        report.report_id,
+                        report.revision,
+                        cand.candidate_id,
+                        action_class,
+                        cand.target,
+                        cand.task,
+                        cand.evidence_digest,
+                    ])
+                    .to_string()
+                    .as_bytes(),
+                )
+            };
+            let run_id = format!("impr_run_{}", new_uuid().replace('-', ""));
+            let step_id = format!("impr_{}", &new_uuid().replace('-', "")[..16]);
+            tx.execute(
+                "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, authority_ceiling, policy_epoch, state, token_budget, tokens_used, created_at, updated_at) \
+                 VALUES (?1, ?2, 'research', ?1, 'owner', 1, 1, ?3, 'WAITING_APPROVAL', 1, 0, ?4, ?4)",
+                params![run_id, report.bot_id, live_epoch, now],
+            )?;
+            let explicit_approval_id = format!("{IMPROVEMENT_APPROVAL_ID_PREFIX}{}", new_uuid());
+            let approval = crate::write_bots::insert_bot_approval_with_id_on_tx(
+                tx,
+                &crate::write_bots::CreateBotApprovalBoundInput {
+                    bot_id: &report.bot_id,
+                    run_id: &run_id,
+                    action_id: &step_id,
+                    action_class,
+                    reversible: false,
+                    tainted: true,
+                    payload_sha256: &payload_sha256,
+                    ttl_sec: GENERAL_APPROVAL_TTL_SEC,
+                    channel: None,
+                },
+                now,
+                Some(&explicit_approval_id),
+            )?;
+            let approval_id = approval["approvalId"]
+                .as_str()
+                .ok_or_else(|| DbError::Conflict {
+                    code: "approval_create_failed",
+                    message: "Missing approvalId after approval insert".to_string(),
+                })?
+                .to_string();
+            let policy_epoch = approval["policyEpoch"].as_i64().unwrap_or(live_epoch);
+            tx.execute(
+                "INSERT INTO improvement_selection_requests \
+                 (project_id, report_id, revision, client_message_id, candidate_id, expected_revision, request_sha256, approval_id, run_id, step_id, action_class, policy_epoch, payload_sha256, base_sha, evidence_digest, review_turn_id, reviewer_id, review_evidence_digest, handoff_status, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 'pending', ?19, ?19)",
+                params![
+                    input.project_id,
+                    input.report_id,
+                    report.revision as i64,
+                    input.client_message_id,
+                    cand.candidate_id,
+                    input.expected_revision as i64,
+                    request_sha256,
+                    approval_id,
+                    run_id,
+                    step_id,
+                    action_class,
+                    policy_epoch,
+                    payload_sha256,
+                    cand.base_sha.as_deref(),
+                    cand.evidence_digest,
+                    review_turn_id,
+                    reviewer_id,
+                    cand.evidence_digest,
+                    now,
+                ],
+            )?;
+            let report_changed = tx.execute(
+                "UPDATE improvement_reports \
+                 SET selected_candidate_id = ?1, updated_at = ?2 \
+                 WHERE report_id = ?3 AND revision = ?4 AND selected_candidate_id IS NULL",
+                params![cand.candidate_id, now, input.report_id, report.revision as i64],
+            )?;
+            if report_changed != 1 {
+                return Err(DbError::Conflict {
+                    code: "selection_conflict",
+                    message: "Report selection already committed concurrently".to_string(),
+                });
+            }
+            let cand_changed = tx.execute(
+                "UPDATE improvement_candidates \
+                 SET approval_id = ?1, updated_at = ?2 \
+                 WHERE report_id = ?3 AND revision = ?4 AND candidate_id = ?5 AND approval_id IS NULL",
+                params![
+                    approval_id,
+                    now,
+                    input.report_id,
+                    report.revision as i64,
+                    cand.candidate_id
+                ],
+            )?;
+            if cand_changed != 1 {
+                return Err(DbError::Conflict {
+                    code: "selection_conflict",
+                    message: "Candidate approval binding already exists".to_string(),
+                });
+            }
+            append_event_on_conn(
+                tx,
+                Some(input.project_id),
+                "improvement.candidate.selected",
+                &json!({
+                    "reportId": input.report_id,
+                    "candidateId": cand.candidate_id,
+                    "approvalId": approval_id,
+                    "actionClass": action_class,
+                    "policyEpoch": policy_epoch,
+                }),
+            )?;
+            Ok(SelectImprovementCandidateDbOutcome::Selected {
+                report_id: input.report_id.to_string(),
+                candidate_id: cand.candidate_id,
+                approval_id,
+                policy_epoch,
+                payload_sha256,
+            })
+        }))
+    }
+
+    pub fn is_improvement_approval(&self, approval_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| is_improvement_approval_on_conn(conn, approval_id))
+    }
+
+    pub fn lookup_improvement_selection_by_approval(
+        &self,
+        bot_id: &str,
+        approval_id: &str,
+    ) -> Result<Option<ImprovementSelectionRecord>, DbError> {
+        self.with_conn(|conn| {
+            let rec = load_selection_by_approval_on_conn(conn, approval_id)?;
+            if let Some(ref sel) = rec {
+                if !bot_id.is_empty() && sel.bot_id != bot_id {
+                    return Err(DbError::Conflict {
+                        code: "approval_bot_mismatch",
+                        message: "Approval does not belong to requested bot".to_string(),
+                    });
+                }
+                return Ok(Some(sel.clone()));
+            }
+            if is_improvement_approval_on_conn(conn, approval_id)? {
+                if !bot_id.is_empty() {
+                    let stored_bot: Option<String> = conn
+                        .query_row(
+                            "SELECT bot_id FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                            [approval_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(b) = stored_bot
+                        && b != bot_id
+                    {
+                        return Err(DbError::Conflict {
+                            code: "approval_bot_mismatch",
+                            message: "Approval does not belong to requested bot".to_string(),
+                        });
+                    }
+                }
+                return Err(stale_report(
+                    "Improvement report or candidate for this approval no longer exists",
+                ));
+            }
+            Ok(None)
+        })
+    }
+
+    pub fn get_improvement_handoff_map(
+        &self,
+        report_id: &str,
+        revision: u64,
+    ) -> Result<HashMap<String, ImprovementCandidateHandoffInfo>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT candidate_id, approval_id, handoff_status, handoff_ref \
+                 FROM improvement_selection_requests \
+                 WHERE report_id = ?1 AND revision = ?2",
+            )?;
+            let rows = stmt.query_map(params![report_id, revision as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    ImprovementCandidateHandoffInfo {
+                        approval_id: row.get(1)?,
+                        handoff_status: row.get(2)?,
+                        handoff_ref: row.get(3)?,
+                    },
+                ))
+            })?;
+            let mut out = HashMap::new();
+            for r in rows {
+                let (cid, info) = r?;
+                out.insert(cid, info);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn deny_improvement_approval(
+        &self,
+        input: DenyImprovementApprovalDbInput<'_>,
+    ) -> Result<Value, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let Some(sel) = load_selection_by_approval_on_conn(tx, input.approval_id)? else {
+                    return Err(DbError::NotFound {
+                        code: "approval_not_found",
+                        message: "Improvement selection approval not found".to_string(),
+                    });
+                };
+                if sel.bot_id != input.bot_id {
+                    return Err(DbError::Conflict {
+                        code: "approval_bot_mismatch",
+                        message: "Approval does not belong to requested bot".to_string(),
+                    });
+                }
+                if sel.payload_sha256 != input.expected_payload_sha256
+                    || sel.policy_epoch != input.expected_policy_epoch
+                {
+                    return Err(DbError::Conflict {
+                        code: "approval_binding_mismatch",
+                        message: "expectedPayloadSha256 or expectedPolicyEpoch does not match"
+                            .to_string(),
+                    });
+                }
+                let res = BotsDb::consume_bot_approval_on_tx(
+                    tx,
+                    &crate::write_bots::ConsumeBotApprovalInput {
+                        bot_id: input.bot_id,
+                        approval_id: input.approval_id,
+                        decision: "deny",
+                        run_id: Some(&sel.run_id),
+                        step_id: Some(&sel.step_id),
+                        expected_payload_sha256: Some(input.expected_payload_sha256),
+                        expected_policy_epoch: Some(input.expected_policy_epoch),
+                        channel: None,
+                        actor: input.actor,
+                    },
+                    None,
+                    false,
+                    true,
+                    self.deps.reject_personal_action,
+                )??;
+                tx.execute(
+                    "UPDATE improvement_selection_requests \
+                     SET handoff_status = 'denied', updated_at = ?1 \
+                     WHERE approval_id = ?2 AND handoff_status = 'pending'",
+                    params![now, input.approval_id],
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "status": "denied",
+                    "approvalId": res["approvalId"],
+                    "botId": sel.bot_id,
+                    "runId": sel.run_id,
+                    "actionId": sel.step_id,
+                }))
+            })
+        })
+    }
+
+    pub fn execute_general_improvement_approval(
+        &self,
+        input: ExecuteGeneralImprovementApprovalDbInput<'_>,
+    ) -> Result<Value, DbError> {
+        let now = now_millis();
+        let mut created_draft_path: Option<std::path::PathBuf> = None;
+        let result = self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let Some(sel) = verify_improvement_approval_on_conn(
+                    tx,
+                    input.approval_id,
+                    input.expected_project_id,
+                    input.expected_run_id,
+                    input.expected_step_id,
+                    input.bot_id,
+                    None,
+                    false,
+                )?
+                else {
+                    return Err(DbError::NotFound {
+                        code: "approval_not_found",
+                        message: "Improvement selection approval not found".to_string(),
+                    });
+                };
+                if sel.action_class == "af_delegate" {
+                    return Err(DbError::Conflict {
+                        code: "improvement_wrong_execution_path",
+                        message: "Coding improvement approvals must use code delegation"
+                            .to_string(),
+                    });
+                }
+                if sel.payload_sha256 != input.expected_payload_sha256
+                    || sel.policy_epoch != input.expected_policy_epoch
+                {
+                    return Err(DbError::Conflict {
+                        code: "approval_binding_mismatch",
+                        message: "expectedPayloadSha256 or expectedPolicyEpoch does not match"
+                            .to_string(),
+                    });
+                }
+                BotsDb::consume_bot_approval_on_tx(
+                    tx,
+                    &crate::write_bots::ConsumeBotApprovalInput {
+                        bot_id: input.bot_id,
+                        approval_id: input.approval_id,
+                        decision: "approve",
+                        run_id: Some(&sel.run_id),
+                        step_id: Some(&sel.step_id),
+                        expected_payload_sha256: Some(input.expected_payload_sha256),
+                        expected_policy_epoch: Some(input.expected_policy_epoch),
+                        channel: None,
+                        actor: input.actor,
+                    },
+                    None,
+                    false,
+                    true,
+                    self.deps.reject_personal_action,
+                )??;
+                let deliverable_id = format!("deliv_{}", new_uuid().replace('-', ""));
+                let artifact_payload = json!({
+                    "kind": "project_improvement_handoff",
+                    "reportId": sel.report_id,
+                    "revision": sel.revision,
+                    "candidateId": sel.candidate_id,
+                    "checkKey": sel.check_key,
+                    "actionKind": sel.action_kind,
+                    "actionClass": sel.action_class,
+                    "target": sel.target,
+                    "task": sel.task,
+                    "evidenceDigest": sel.evidence_digest,
+                    "reviewTurnId": sel.review_turn_id,
+                    "reviewerId": sel.reviewer_id,
+                })
+                .to_string();
+                let artifact_bytes = artifact_payload.as_bytes();
+                let artifact_sha256 = sha256_lower_hex(artifact_bytes);
+                let validators_json = json!([
+                    { "validator": "independent_refutation", "status": "passed", "verdict": "proceed", "reviewTurnId": sel.review_turn_id, "reviewerId": sel.reviewer_id },
+                    { "validator": "evidence_digest", "status": "passed", "sha256": sel.evidence_digest }
+                ])
+                .to_string();
+                let validators_sha256 = sha256_lower_hex(validators_json.as_bytes());
+                let is_lesson_action =
+                    sel.action_kind == "lesson_add" || sel.check_key == "recurrence";
+                let is_instruction_action = sel.action_kind == "bot_instruction_proposal";
+                let is_draft_action =
+                    matches!(sel.action_kind.as_str(), "doc_draft" | "general_proposal");
+                let mut lesson_id: Option<String> = None;
+                let mut playbook_id: Option<String> = None;
+                let mut playbook_revision: Option<i64> = None;
+                let mut shared_bot_scope_blocked = false;
+                let mut draft_ref: Option<String> = None;
+                let handoff_kind: &'static str;
+                let vault_ref: String;
+                let external_effect_ref: Option<String>;
+
+                if is_lesson_action {
+                    if sel.action_class != "write_scoped" {
+                        return Err(DbError::Conflict {
+                            code: "improvement_wrong_action_class",
+                            message: "Lesson actions require write_scoped approval class"
+                                .to_string(),
+                        });
+                    }
+                    let lessons_exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'self_improvement_lessons')",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    if !lessons_exists {
+                        return Err(DbError::Conflict {
+                            code: "lesson_store_unavailable",
+                            message: "Lesson persistence table is unavailable".to_string(),
+                        });
+                    }
+                    let lid = format!("les_{}", new_uuid().replace('-', ""));
+                    let key = format!("improvement:{}:{}", sel.report_id, sel.candidate_id);
+                    let seen_at = chrono::Utc::now().to_rfc3339();
+                    let safe_lesson_text = format!("{} — {}", sel.target, sel.task);
+                    let lesson_json = json!({
+                        "text": safe_lesson_text,
+                        "sourceRef": format!("improvement_lesson:{lid}"),
+                        "reportId": sel.report_id,
+                        "candidateId": sel.candidate_id,
+                        "approvalId": input.approval_id,
+                        "reviewTurnId": sel.review_turn_id,
+                    })
+                    .to_string();
+                    inspect_text_clean(&safe_lesson_text)?;
+                    inspect_md_clean(&safe_lesson_text)?;
+                    inspect_json_str_clean(&lesson_json)?;
+                    tx.execute(
+                        "INSERT INTO self_improvement_lessons (id, project_id, key, lesson, last_seen_at, removed_at) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                        params![lid, sel.project_id, key, lesson_json, seen_at],
+                    )?;
+                    vault_ref = format!("improvement_lesson:{lid}");
+                    external_effect_ref = Some(vault_ref.clone());
+                    lesson_id = Some(lid);
+                    handoff_kind = "lesson_add";
+                } else if is_instruction_action {
+                    if sel.action_class != "write_scoped" {
+                        return Err(DbError::Conflict {
+                            code: "improvement_wrong_action_class",
+                            message:
+                                "Bot instruction proposals require write_scoped approval class"
+                                    .to_string(),
+                        });
+                    }
+                    let bot_bound_project = bot_flag_on_conn(tx, "bot_project_id", &sel.bot_id)?
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let has_other_project_msgs: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM bot_chat_messages WHERE bot_id = ?1 AND linked_project_id IS NOT NULL AND linked_project_id != ?2)",
+                        params![sel.bot_id, sel.project_id],
+                        |row| row.get(0),
+                    )?;
+                    shared_bot_scope_blocked = has_other_project_msgs
+                        || bot_bound_project
+                            .as_deref()
+                            .is_some_and(|p| p != sel.project_id);
+                    let pb_name = format!("improvement:{}:{}", sel.report_id, sel.candidate_id);
+                    let prev_rev: i64 = tx.query_row(
+                        "SELECT COALESCE(MAX(revision), 0) FROM bot_playbooks WHERE bot_id = ?1 AND name = ?2",
+                        params![sel.bot_id, pb_name],
+                        |row| row.get(0),
+                    )?;
+                    let next_rev = prev_rev + 1;
+                    let pid = format!("pb_impr_{}", new_uuid().replace('-', ""));
+                    let parameters_json = json!({
+                        "projectId": sel.project_id,
+                        "reportId": sel.report_id,
+                        "reportRevision": sel.revision,
+                        "candidateId": sel.candidate_id,
+                        "target": sel.target,
+                        "evidenceDigest": sel.evidence_digest,
+                        "reviewTurnId": sel.review_turn_id,
+                        "sharedBotScopeBlocked": shared_bot_scope_blocked,
+                    })
+                    .to_string();
+                    let steps_json = json!([
+                        {
+                            "kind": "instruction_proposal",
+                            "target": sel.target,
+                            "task": sel.task,
+                        }
+                    ])
+                    .to_string();
+                    inspect_text_clean(&sel.target)?;
+                    inspect_text_clean(&sel.task)?;
+                    inspect_json_str_clean(&parameters_json)?;
+                    inspect_json_str_clean(&steps_json)?;
+                    let playbook_sha256 = sha256_lower_hex(
+                        format!("{pb_name}:{next_rev}:{parameters_json}:{steps_json}").as_bytes(),
+                    );
+                    tx.execute(
+                        "INSERT INTO bot_playbooks \
+                         (playbook_id, bot_id, name, revision, status, parameters_json, steps_json, playbook_sha256, approval_id, supervised_first_run_completed, created_at, updated_at) \
+                         VALUES (?1, ?2, ?3, ?4, 'draft', ?5, ?6, ?7, ?8, 0, ?9, ?9)",
+                        params![
+                            pid,
+                            sel.bot_id,
+                            pb_name,
+                            next_rev,
+                            parameters_json,
+                            steps_json,
+                            playbook_sha256,
+                            input.approval_id,
+                            now,
+                        ],
+                    )?;
+                    vault_ref = format!("improvement_playbook:{pid}:r{next_rev}");
+                    external_effect_ref = Some(vault_ref.clone());
+                    playbook_id = Some(pid);
+                    playbook_revision = Some(next_rev);
+                    handoff_kind = "bot_instruction_proposal";
+                } else if is_draft_action {
+                    if sel.action_class != "draft_local" {
+                        return Err(DbError::Conflict {
+                            code: "improvement_wrong_action_class",
+                            message: "Document draft actions require draft_local approval class"
+                                .to_string(),
+                        });
+                    }
+                    let Some(draft_base) = input.draft_dir else {
+                        return Err(DbError::Conflict {
+                            code: "draft_store_unavailable",
+                            message: "Draft storage directory is unavailable".to_string(),
+                        });
+                    };
+                    inspect_json_str_clean(&artifact_payload)?;
+                    let draft_dir = draft_base.join("improvement-drafts");
+                    std::fs::create_dir_all(&draft_dir).map_err(|err| DbError::Conflict {
+                        code: "draft_write_failed",
+                        message: format!("Failed to create draft directory: {err}"),
+                    })?;
+                    let draft_path = draft_dir.join(format!("{deliverable_id}.json"));
+                    std::fs::write(&draft_path, artifact_bytes).map_err(|err| {
+                        DbError::Conflict {
+                            code: "draft_write_failed",
+                            message: format!("Failed to persist document draft: {err}"),
+                        }
+                    })?;
+                    created_draft_path = Some(draft_path);
+                    vault_ref = format!("improvement_draft:{deliverable_id}");
+                    external_effect_ref = Some(format!("impr_draft:{deliverable_id}"));
+                    draft_ref = Some(vault_ref.clone());
+                    handoff_kind = "doc_draft";
+                } else {
+                    return Err(DbError::Forbidden {
+                        code: "report_only",
+                        message: "Unknown improvement action kind is report-only in P0".to_string(),
+                    });
+                }
+
+                let sealed_sha256 = sha256_lower_hex(
+                    json!([
+                        artifact_sha256,
+                        validators_sha256,
+                        input.approval_id,
+                        external_effect_ref.as_deref().unwrap_or("")
+                    ])
+                    .to_string()
+                    .as_bytes(),
+                );
+                tx.execute(
+                    "INSERT INTO bot_deliverables \
+                     (deliverable_id, run_id, bot_id, step_id, issuer, type, artifact_sha256, bytes, vault_ref, receipt_state, required, validators_json, validators_sha256, signoff_required, signoff_approval_id, external_effect_ref, sealed_sha256, sealed_at) \
+                     VALUES (?1, ?2, ?3, NULL, 'desk', 'research_report', ?4, ?5, ?6, 'SEALED', 1, ?7, ?8, 1, ?9, ?10, ?11, ?12)",
+                    params![
+                        deliverable_id,
+                        sel.run_id,
+                        sel.bot_id,
+                        artifact_sha256,
+                        artifact_bytes.len() as i64,
+                        vault_ref,
+                        validators_json,
+                        validators_sha256,
+                        input.approval_id,
+                        external_effect_ref,
+                        sealed_sha256,
+                        now,
+                    ],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    Some(&sel.project_id),
+                    "deliverable.sealed",
+                    &json!({
+                        "deliverableId": deliverable_id,
+                        "runId": sel.run_id,
+                        "botId": sel.bot_id,
+                        "approvalId": input.approval_id,
+                        "sealedSha256": sealed_sha256,
+                        "reportId": sel.report_id,
+                        "candidateId": sel.candidate_id,
+                        "handoffKind": handoff_kind,
+                    }),
+                )?;
+                tx.execute(
+                    "UPDATE bot_runs SET state = 'DONE', updated_at = ?2, finished_at = ?2 WHERE run_id = ?1",
+                    params![sel.run_id, now],
+                )?;
+                let sel_changed = tx.execute(
+                    "UPDATE improvement_selection_requests \
+                     SET handoff_status = 'executed', handoff_ref = ?1, updated_at = ?2 \
+                     WHERE approval_id = ?3 AND handoff_status = 'pending'",
+                    params![deliverable_id, now, input.approval_id],
+                )?;
+                if sel_changed != 1 {
+                    return Err(DbError::Conflict {
+                        code: "approval_already_consumed",
+                        message: "Improvement selection is no longer pending".to_string(),
+                    });
+                }
+                Ok(json!({
+                    "ok": true,
+                    "status": "executed",
+                    "approvalId": input.approval_id,
+                    "botId": sel.bot_id,
+                    "runId": sel.run_id,
+                    "actionClass": sel.action_class,
+                    "handoffKind": handoff_kind,
+                    "deliverableId": deliverable_id,
+                    "handoffRef": deliverable_id,
+                    "draftRef": draft_ref,
+                    "lessonId": lesson_id,
+                    "playbookId": playbook_id,
+                    "playbookRevision": playbook_revision,
+                    "sharedBotScopeBlocked": shared_bot_scope_blocked,
+                    "sealedSha256": sealed_sha256,
+                    "sealedEvent": true,
+                }))
+            })
+        });
+        if result.is_err()
+            && let Some(path) = created_draft_path
+        {
+            let _ = std::fs::remove_file(path);
+        }
+        result
+    }
+
+    pub fn mark_improvement_selection_handoff(
+        &self,
+        approval_id: &str,
+        status: &str,
+        delegation_id: Option<&str>,
+        handoff_ref: Option<&str>,
+    ) -> Result<(), DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "UPDATE improvement_selection_requests \
+                     SET handoff_status = ?1, delegation_id = COALESCE(?2, delegation_id), handoff_ref = COALESCE(?3, handoff_ref), updated_at = ?4 \
+                     WHERE approval_id = ?5",
+                    params![status, delegation_id, handoff_ref, now, approval_id],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Conflict {
+                        code: "improvement_selection_missing",
+                        message: format!(
+                            "Improvement selection for approval {approval_id} not found"
+                        ),
+                    });
+                }
+                if let Some(sel) = load_selection_by_approval_on_conn(tx, approval_id)?
+                    && status == "submitted"
+                {
+                    let run_changed = tx.execute(
+                        "UPDATE bot_runs SET state = 'WAITING_DELEGATION', updated_at = ?2 \
+                         WHERE run_id = ?1 AND state IN ('WAITING_APPROVAL', 'RUNNING', 'WAITING_DELEGATION')",
+                        params![sel.run_id, now],
+                    )?;
+                    if run_changed != 1 {
+                        return Err(DbError::Conflict {
+                            code: "run_state_transition_failed",
+                            message: format!(
+                                "Bot run {} could not transition to WAITING_DELEGATION",
+                                sel.run_id
+                            ),
+                        });
+                    }
+                }
+                Ok(())
+            })
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectImprovementCandidateDbInput<'a> {
+    pub project_id: &'a str,
+    pub public_project_id: &'a str,
+    pub report_id: &'a str,
+    pub candidate_id: &'a str,
+    pub expected_revision: u64,
+    pub client_message_id: &'a str,
+    pub head_sha: Option<&'a str>,
+    pub head_readable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectImprovementCandidateDbOutcome {
+    Selected {
+        report_id: String,
+        candidate_id: String,
+        approval_id: String,
+        policy_epoch: i64,
+        payload_sha256: String,
+    },
+    Replayed {
+        report_id: String,
+        candidate_id: String,
+        approval_id: String,
+        policy_epoch: i64,
+        payload_sha256: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ImprovementCandidateHandoffInfo {
+    pub approval_id: String,
+    pub handoff_status: String,
+    pub handoff_ref: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImprovementSelectionRecord {
+    pub project_id: String,
+    pub report_id: String,
+    pub revision: u64,
+    pub candidate_id: String,
+    pub approval_id: String,
+    pub run_id: String,
+    pub step_id: String,
+    pub action_class: String,
+    pub policy_epoch: i64,
+    pub payload_sha256: String,
+    pub base_sha: Option<String>,
+    pub evidence_digest: String,
+    pub review_turn_id: String,
+    pub reviewer_id: String,
+    pub review_evidence_digest: String,
+    pub delegation_id: Option<String>,
+    pub handoff_status: String,
+    pub handoff_ref: Option<String>,
+    pub bot_id: String,
+    pub conversation_id: String,
+    pub check_scope: String,
+    pub check_key: String,
+    pub action_kind: String,
+    pub target: String,
+    pub task: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DenyImprovementApprovalDbInput<'a> {
+    pub bot_id: &'a str,
+    pub approval_id: &'a str,
+    pub expected_payload_sha256: &'a str,
+    pub expected_policy_epoch: i64,
+    pub actor: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecuteGeneralImprovementApprovalDbInput<'a> {
+    pub bot_id: &'a str,
+    pub approval_id: &'a str,
+    pub expected_project_id: &'a str,
+    pub expected_run_id: &'a str,
+    pub expected_step_id: &'a str,
+    pub expected_payload_sha256: &'a str,
+    pub expected_policy_epoch: i64,
+    pub actor: &'a str,
+    pub draft_dir: Option<&'a Path>,
+}
+
+pub(crate) fn is_improvement_approval_on_conn(
+    conn: &Connection,
+    approval_id: &str,
+) -> Result<bool, DbError> {
+    let aid = approval_id.trim();
+    if aid.is_empty() {
+        return Ok(false);
+    }
+    if is_improvement_approval_id(aid) {
+        return Ok(true);
+    }
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'improvement_selection_requests')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(false);
+    }
+    let found: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM improvement_selection_requests WHERE approval_id = ?1)",
+        [aid],
+        |r| r.get(0),
+    )?;
+    Ok(found)
+}
+
+pub(crate) fn sync_improvement_selection_denied_on_tx(
+    tx: &Connection,
+    approval_id: &str,
+    now: i64,
+) -> Result<(), DbError> {
+    let has_table: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'improvement_selection_requests')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE improvement_selection_requests \
+         SET handoff_status = 'denied', updated_at = ?1 \
+         WHERE approval_id = ?2 AND handoff_status = 'pending'",
+        params![now, approval_id],
+    )?;
+    Ok(())
+}
+
+fn has_complete_proceed_review(cand: &ImprovementCandidateRecord) -> bool {
+    if cand.verdict != RefutationVerdict::Proceed {
+        return false;
+    }
+    let required = required_refutation_checks(&cand.check_scope);
+    let checks_ok = cand
+        .refutation_checks
+        .as_ref()
+        .is_some_and(|checks| required.iter().all(|req| checks.iter().any(|c| c == req)));
+    let no_counter = cand.counter_evidence.as_ref().is_none_or(Vec::is_empty);
+    let no_unchecked = cand.unchecked.as_ref().is_none_or(Vec::is_empty);
+    checks_ok && no_counter && no_unchecked
+}
+
+fn load_selection_by_approval_on_conn(
+    conn: &Connection,
+    approval_id: &str,
+) -> Result<Option<ImprovementSelectionRecord>, DbError> {
+    Ok(conn
+        .query_row(
+            "SELECT s.project_id, s.report_id, s.revision, s.candidate_id, s.approval_id, s.run_id, s.step_id, \
+                    s.action_class, s.policy_epoch, s.payload_sha256, s.base_sha, s.evidence_digest, \
+                    s.review_turn_id, s.reviewer_id, s.review_evidence_digest, \
+                    s.delegation_id, s.handoff_status, s.handoff_ref, r.bot_id, r.conversation_id, \
+                    c.check_scope, c.check_key, c.action_kind, c.target, c.task \
+             FROM improvement_selection_requests s \
+             INNER JOIN improvement_reports r ON r.report_id = s.report_id \
+             INNER JOIN improvement_candidates c ON c.report_id = s.report_id AND c.revision = s.revision AND c.candidate_id = s.candidate_id \
+             WHERE s.approval_id = ?1 LIMIT 1",
+            [approval_id],
+            |row| {
+                Ok(ImprovementSelectionRecord {
+                    project_id: row.get(0)?,
+                    report_id: row.get(1)?,
+                    revision: row.get::<_, i64>(2)?.max(1) as u64,
+                    candidate_id: row.get(3)?,
+                    approval_id: row.get(4)?,
+                    run_id: row.get(5)?,
+                    step_id: row.get(6)?,
+                    action_class: row.get(7)?,
+                    policy_epoch: row.get(8)?,
+                    payload_sha256: row.get(9)?,
+                    base_sha: row.get(10)?,
+                    evidence_digest: row.get(11)?,
+                    review_turn_id: row.get(12)?,
+                    reviewer_id: row.get(13)?,
+                    review_evidence_digest: row.get(14)?,
+                    delegation_id: row.get(15)?,
+                    handoff_status: row.get(16)?,
+                    handoff_ref: row.get(17)?,
+                    bot_id: row.get(18)?,
+                    conversation_id: row.get(19)?,
+                    check_scope: row.get(20)?,
+                    check_key: row.get(21)?,
+                    action_kind: row.get(22)?,
+                    target: row.get(23)?,
+                    task: row.get(24)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(crate) fn verify_improvement_approval_on_conn(
+    conn: &Connection,
+    approval_id: &str,
+    expected_repo_id: &str,
+    expected_run_id: &str,
+    expected_step_id: &str,
+    expected_bot_id: &str,
+    current_head_sha: Option<&str>,
+    require_coding_scope: bool,
+) -> Result<Option<ImprovementSelectionRecord>, DbError> {
+    let Some(sel) = load_selection_by_approval_on_conn(conn, approval_id)? else {
+        if is_improvement_approval_on_conn(conn, approval_id)? {
+            return Err(stale_report(
+                "Improvement report or candidate for this approval no longer exists",
+            ));
+        }
+        return Ok(None);
+    };
+    if sel.bot_id != expected_bot_id {
+        return Err(DbError::Conflict {
+            code: "approval_bot_mismatch",
+            message: "Approval does not belong to requested bot".to_string(),
+        });
+    }
+    if sel.handoff_status != "pending" {
+        return Err(DbError::Conflict {
+            code: "approval_already_consumed",
+            message: format!(
+                "Improvement approval {approval_id} already settled (status={})",
+                sel.handoff_status
+            ),
+        });
+    }
+    if sel.project_id != expected_repo_id {
+        return Err(stale_report(
+            "Approval project does not match execution project",
+        ));
+    }
+    if sel.run_id != expected_run_id || sel.step_id != expected_step_id {
+        return Err(DbError::Conflict {
+            code: "approval_binding_mismatch",
+            message: "Approval runId or stepId does not match selection binding".to_string(),
+        });
+    }
+    let report = get_report_on_conn(conn, &sel.project_id, &sel.report_id).map_err(|_| {
+        stale_report("Improvement report for this approval is missing or inaccessible")
+    })?;
+    if report.source_evidence_invalidated {
+        return Err(stale_report("Source evidence message was deleted"));
+    }
+    if report.status_code != ImprovementReportStatus::Ready {
+        return Err(stale_report("Improvement report is no longer ready"));
+    }
+    if report.revision != sel.revision {
+        return Err(stale_report("Improvement report revision has changed"));
+    }
+    let Some(cand) = report
+        .candidates
+        .iter()
+        .find(|c| c.candidate_id == sel.candidate_id)
+    else {
+        return Err(stale_report(
+            "Selected improvement candidate no longer exists",
+        ));
+    };
+    if cand.approval_id.as_deref() != Some(approval_id) {
+        return Err(stale_report("Candidate approval binding has changed"));
+    }
+    if is_report_only_candidate_with_risk(
+        &cand.check_key,
+        &cand.action_kind,
+        &cand.target,
+        &cand.task,
+        Some(cand.risk.as_str()),
+    ) {
+        return Err(DbError::Forbidden {
+            code: "report_only",
+            message: "Selected proposal is report-only in P0".to_string(),
+        });
+    }
+    if cand.evidence_digest != sel.evidence_digest
+        || cand.evidence_digest != sel.review_evidence_digest
+    {
+        return Err(stale_report("Candidate evidence digest has changed"));
+    }
+    if cand.review_turn_id.as_deref() != Some(sel.review_turn_id.as_str())
+        || cand.reviewer_id.as_deref() != Some(sel.reviewer_id.as_str())
+        || sel
+            .reviewer_id
+            .trim()
+            .eq_ignore_ascii_case(cand.proposer_id.trim())
+    {
+        return Err(stale_report(
+            "Pinned independent review record no longer matches candidate",
+        ));
+    }
+    let review_req_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM improvement_refutation_requests \
+         WHERE report_id = ?1 AND revision = ?2 AND candidate_id = ?3 AND review_turn_id = ?4)",
+        params![
+            sel.report_id,
+            sel.revision as i64,
+            sel.candidate_id,
+            sel.review_turn_id
+        ],
+        |row| row.get(0),
+    )?;
+    if !review_req_exists {
+        return Err(stale_report(
+            "Pinned independent review request record no longer exists",
+        ));
+    }
+    if !has_complete_proceed_review(cand) {
+        return Err(stale_report(
+            "Candidate no longer satisfies independent refutation verdict 'proceed'",
+        ));
+    }
+    if require_coding_scope {
+        if cand.check_scope != "coding" {
+            return Err(stale_report(
+                "Only coding improvement candidates can be delegated via af",
+            ));
+        }
+        let project_mode: Option<String> = conn
+            .query_row(
+                "SELECT project_mode FROM projects WHERE id = ?1 LIMIT 1",
+                [&sel.project_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if project_mode.as_deref() != Some("coding") {
+            return Err(stale_report(
+                "Project mode is no longer coding for this improvement delegation",
+            ));
+        }
+        if cand.base_sha != sel.base_sha
+            || sel
+                .base_sha
+                .as_deref()
+                .is_none_or(|s| !is_full_commit_hex(s))
+        {
+            return Err(stale_report(
+                "Coding candidate baseSha has drifted or is missing",
+            ));
+        }
+        let Some(head) = current_head_sha else {
+            return Err(stale_report(
+                "Repository HEAD commit could not be verified for improvement delegation",
+            ));
+        };
+        if sel.base_sha.as_deref() != Some(head) {
+            return Err(stale_report(
+                "Repository HEAD commit no longer matches candidate baseSha",
+            ));
+        }
+    }
+    Ok(Some(sel))
 }

@@ -2382,6 +2382,8 @@ impl SubmitRig {
             step_id: step_id.to_string(),
             payload_sha256: af_desk_db::af_delegate_payload_sha256(SUBMIT_PROJECT, SUBMIT_TASK),
             policy_epoch: approval.1,
+            allow_pending_improvement: false,
+            expected_head_sha: None,
         }
     }
 

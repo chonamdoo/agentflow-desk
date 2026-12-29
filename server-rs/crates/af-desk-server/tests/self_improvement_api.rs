@@ -4471,7 +4471,7 @@ async fn run_improvement_refutation_scenario(expect_class_b_off: bool) {
     );
     assert_eq!(
         snap_on["capabilities"]["items"]["bots.project_improvement_handoff"]["state"],
-        "unavailable"
+        "available"
     );
 
     let (st_overview, overview) = http_req(
@@ -4787,7 +4787,7 @@ async fn run_improvement_refutation_scenario(expect_class_b_off: bool) {
     assert_eq!(cands[2]["verdict"], "needs_check");
     assert_eq!(cands[2]["reasonCode"], "evidence_unverified");
 
-    let (st_select_closed, select_closed) = http_req(
+    let (st_select_unrefuted, select_unrefuted) = http_req(
         port,
         Method::POST,
         &format!("/api/projects/{project_id}/self-improvement/reports/{report_id}/select"),
@@ -4799,14 +4799,11 @@ async fn run_improvement_refutation_scenario(expect_class_b_off: bool) {
     )
     .await;
     assert_eq!(
-        st_select_closed,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "{select_closed}"
+        st_select_unrefuted,
+        StatusCode::CONFLICT,
+        "{select_unrefuted}"
     );
-    assert_eq!(
-        select_closed["error"]["capability"],
-        "bots.project_improvement_handoff"
-    );
+    assert_eq!(select_unrefuted["error"]["code"], "refutation_required");
 
     let (st_stale, stale) = http_req(
         port,
@@ -9153,6 +9150,2350 @@ async fn improvement_refutation_r2_fixes() {
         .expect("get structured report");
     assert_eq!(stored_struct.source_kind, "structured");
     assert_eq!(stored_struct.proposal_turn_id, None);
+
+    handle.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+async fn http_req_full(
+    port: u16,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, http::HeaderMap, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let auth = token.unwrap_or(TEST_TOKEN);
+    let bytes = body
+        .map(|v| serde_json::to_vec(&v).expect("encode"))
+        .unwrap_or_default();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {auth}"));
+    if !bytes.is_empty() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::from(bytes)))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let json_val = serde_json::from_slice(&raw)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&raw) }));
+    (status, headers, json_val)
+}
+
+fn init_test_git_repo_with_commit(dir: &Path, filename: &str, content: &str) -> String {
+    fs::create_dir_all(dir).expect("create repo dir");
+    let run = |args: &[&str]| {
+        let out = af_desk_server::git_env::git_std_command()
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    if !dir.join(".git").exists() {
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+    }
+    fs::write(dir.join(filename), content).expect("write repo file");
+    run(&["add", filename]);
+    run(&["commit", "-m", "commit"]);
+    run(&["rev-parse", "HEAD"]).to_ascii_lowercase()
+}
+
+async fn wait_for_verdict(
+    port: u16,
+    project_id: &str,
+    report_id: &str,
+    candidate_idx: usize,
+    expected_verdict: &str,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (st, body) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/projects/{project_id}/self-improvement/reports/{report_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let cand = &body["candidates"][candidate_idx];
+        let verdict = cand["verdict"].as_str().unwrap_or("");
+        let reason = cand["reasonCode"].as_str().unwrap_or("");
+        if verdict == expected_verdict && reason != "refutation_running" {
+            return body;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for verdict {expected_verdict}, got {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn improvement_select_once_and_handoff_e2e() {
+    let root = unique_temp_dir("impr-p0-06-e2e");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("locks");
+    let general_dir = root.join("general-docs");
+    let coding_dir = root.join("coding-repo");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&general_dir).expect("general dir");
+    fs::write(general_dir.join("notes.md"), "original-notes-content\n").expect("write notes");
+    let initial_sha = init_test_git_repo_with_commit(&coding_dir, "lib.rs", "pub fn a() {}\n");
+
+    let af_calls_log = root.join("af-calls.log");
+    let fake_af = root.join("fake-af.sh");
+    let script = format!(
+        "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  printf '{{\"resolved\":\"{state_root}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\nif [ \"${{1:-}}\" = \"host\" ] && [ \"${{2:-}}\" = \"id\" ]; then\n  printf '0190a1b2-c3d4-7e5f-8a9b-0000000000aa\\n'\n  exit 0\nfi\nif [ \"${{1:-}}\" = \"status\" ]; then\n  printf '{{\"schema\":\"af-board/1\",\"runs\":[]}}\\n'\n  exit 0\nfi\necho \"$*\" >> \"{log}\"\nif [ \"${{1:-}}\" = \"start\" ]; then\n  printf '{{\"run\":\"afrun-impr-1\",\"branch\":\"af/afrun-impr-1\"}}\\n'\n  exit 0\nfi\necho \"unexpected args: $*\" >&2\nexit 2\n",
+        state_root = root.join("state-root").display(),
+        log = af_calls_log.display(),
+    );
+    fs::write(&fake_af, script).expect("write fake af");
+    fs::set_permissions(&fake_af, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+    fs::write(
+        data_dir.join("tools.lock.json"),
+        serde_json::to_string(&json!({
+            "schema": 1,
+            "af": { "path": fake_af.display().to_string() }
+        }))
+        .expect("serialize tools lock"),
+    )
+    .expect("write tools lock");
+
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] },
+            "selfImprovement": { "enabled": false, "proposalMode": "draft_only" }
+        }))
+        .expect("serialize settings"),
+    )
+    .expect("write settings");
+
+    let handle = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = handle.port();
+
+    let (st_gen, created_gen) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "General Notes",
+            "path": general_dir.display().to_string(),
+            "projectMode": "general"
+        })),
+    )
+    .await;
+    assert_eq!(st_gen, StatusCode::CREATED, "{created_gen}");
+    let general_pid = created_gen["project"]["id"].as_str().unwrap().to_string();
+
+    let (st_code, created_code) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Coding Repo",
+            "path": coding_dir.display().to_string(),
+            "projectMode": "coding"
+        })),
+    )
+    .await;
+    assert_eq!(st_code, StatusCode::CREATED, "{created_code}");
+    let coding_pid = created_code["project"]["id"].as_str().unwrap().to_string();
+
+    let (st_snap_off, snap_off) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st_snap_off, StatusCode::OK);
+    assert_eq!(
+        snap_off["capabilities"]["items"]["bots.project_improvement_handoff"]["state"],
+        "unavailable"
+    );
+
+    let (st_sel_off, _, sel_off) = http_req_full(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/rep-off/select"),
+        None,
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-off"
+        })),
+    )
+    .await;
+    assert_eq!(st_sel_off, StatusCode::SERVICE_UNAVAILABLE, "{sel_off}");
+    assert_eq!(
+        sel_off["error"]["capability"],
+        "bots.project_improvement_handoff"
+    );
+
+    let (st_enable, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "selfImprovement": { "enabled": true, "proposalMode": "draft_only" } })),
+    )
+    .await;
+    assert_eq!(st_enable, StatusCode::OK);
+
+    let (st_snap_on, snap_on) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st_snap_on, StatusCode::OK);
+    assert_eq!(
+        snap_on["capabilities"]["items"]["bots.project_improvement_handoff"]["state"],
+        "available"
+    );
+
+    let (st_mna, mna_headers, _) = http_req_full(
+        port,
+        Method::GET,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/rep-x/select"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_mna, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        mna_headers.get("allow").and_then(|v| v.to_str().ok()),
+        Some("POST")
+    );
+    assert_eq!(
+        mna_headers
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    let (st_pair_ro, pair_ro) = http_req(
+        port,
+        Method::POST,
+        "/api/network/mobile-pair",
+        Some(json!({ "scope": "mobile:readonly", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st_pair_ro, StatusCode::OK, "{pair_ro}");
+    let (st_ex_ro, ex_ro) = http_req(
+        port,
+        Method::POST,
+        "/api/auth/pair/exchange",
+        Some(json!({ "code": pair_ro["code"], "deviceName": "RoPhone" })),
+    )
+    .await;
+    assert_eq!(st_ex_ro, StatusCode::OK, "{ex_ro}");
+    let ro_token = ex_ro["sessionToken"].as_str().unwrap().to_string();
+
+    let (st_ro_sel, _, ro_sel) = http_req_full(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/rep-x/select"),
+        Some(&ro_token),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-ro-sel"
+        })),
+    )
+    .await;
+    assert_eq!(st_ro_sel, StatusCode::FORBIDDEN, "{ro_sel}");
+
+    let soul_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let db_path = data_dir.join("agentflow.db");
+    let db_seed = db_path.clone();
+    let g_pid_seed = general_pid.clone();
+    let c_pid_seed = coding_pid.clone();
+    let sha_seed = initial_sha.clone();
+    let receipt_tests = json!({
+        "headCommitSha": sha_seed,
+        "kind": "tests",
+        "target": "suite-p06",
+        "samples": 1,
+        "passed": true,
+        "durationMs": 250.0,
+        "checks": [{ "kind": "tests", "target": "suite-p06", "samples": 1, "passed": true, "durationMs": 250.0 }]
+    })
+    .to_string();
+
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_seed, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO provider_bindings (binding_id, harness, model, auth_mode) \
+                 VALUES ('bind-p06', 'codex', 'gpt-5', 'host_cli_login')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at) \
+                 VALUES ('bot-prop-g', 'bot-prop-g', 'GenProp', 'specialist', 'reviewer', ?1, 0, 1, 'bind-p06', 1, 'active', 1000, 1000)",
+                [soul_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at) \
+                 VALUES ('bot-rev-g', 'bot-rev-g', 'GenRev', 'specialist', 'reviewer', ?1, 0, 1, 'bind-p06', 1, 'active', 1001, 1001)",
+                [soul_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES ('bot_project_id:bot-rev-g', ?1, 1001)",
+                [&g_pid_seed],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
+                 VALUES ('conv-g', 'bot-prop-g', 'General', 1000, 1000)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_project_id, tool_events_json, phase, created_at) \
+                 VALUES ('msg-tool-g', 'conv-g', 'bot-prop-g', 1, 'assistant', 'tool output', ?1, '[{\"callId\":\"call-g-1\",\"tool\":\"read_file\",\"status\":\"done\",\"durationMs\":42},{\"callId\":\"call-g-pay\",\"tool\":\"billing_api\",\"status\":\"done\",\"durationMs\":99}]', 'done', 1001)",
+                [&g_pid_seed],
+            )?;
+            tx.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at) \
+                 VALUES ('bot-prop-c', 'bot-prop-c', 'CodeProp', 'specialist', 'reviewer', ?1, 0, 1, 'bind-p06', 1, 'active', 1002, 1002)",
+                [soul_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at) \
+                 VALUES ('bot-rev-c', 'bot-rev-c', 'CodeRev', 'specialist', 'reviewer', ?1, 0, 1, 'bind-p06', 1, 'active', 1003, 1003)",
+                [soul_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES ('bot_project_id:bot-rev-c', ?1, 1003)",
+                [&c_pid_seed],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
+                 VALUES ('conv-c', 'bot-prop-c', 'Coding', 1002, 1002)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_project_id, tool_events_json, phase, created_at) \
+                 VALUES ('msg-code-ev', 'conv-c', 'bot-prop-c', 1, 'assistant', 'code ev', ?1, '[{\"callId\":\"call-c-1\",\"tool\":\"run_cmd\",\"status\":\"done\",\"durationMs\":10}]', 'done', 1003)",
+                [&c_pid_seed],
+            )?;
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, receipt_json) \
+                 VALUES ('deleg-p06-tests', 'req-p06-tests', 'bot-prop-c', 'run-p06-tests', 'step-p06-1', ?1, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'k-p06-tests', 0, 'afrun-p06-tests', 'DONE_VERIFIED', 1005, ?2)",
+                af_desk_db::rusqlite::params![&c_pid_seed, receipt_tests],
+            )?;
+            tx.execute(
+                "INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, resets_at, observed_at, observation_source) \
+                 VALUES ('default:codex', 'codex', 0, '5h', 'ok', 10.0, '2099-01-01T00:00:00Z', ?1, 'synthetic')",
+                [chrono::Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .expect("seed p06 db");
+    })
+    .await
+    .expect("join seed");
+
+    struct ScriptedP06Reviewer {
+        verdict_json: std::sync::Mutex<String>,
+    }
+    impl af_desk_server::self_improvement::project_improvement::ImprovementReviewerRunner
+        for ScriptedP06Reviewer
+    {
+        fn run_review<'a>(
+            &'a self,
+            _project_id: &'a str,
+            _reviewer_bot_id: &'a str,
+            _review_turn_id: &'a str,
+            _prompt: &'a str,
+            _timeout: Duration,
+        ) -> af_desk_server::self_improvement::project_improvement::ReviewerTurnFuture<'a> {
+            let raw = self.verdict_json.lock().unwrap().clone();
+            Box::pin(async move {
+                af_desk_server::self_improvement::project_improvement::parse_reviewer_verdict_json(
+                    &raw,
+                )
+            })
+        }
+    }
+
+    let reviewer = std::sync::Arc::new(ScriptedP06Reviewer {
+        verdict_json: std::sync::Mutex::new(
+            json!({
+                "verdict": "proceed",
+                "checks": ["evidence_refs", "scope_check", "report_consistency"],
+                "evidenceRefs": ["call-g-1"]
+            })
+            .to_string(),
+        ),
+    });
+    handle.set_test_improvement_reviewer_runner(Some(reviewer.clone()));
+
+    let gen_report = json!({
+        "schema": "improvement-report/1",
+        "projectId": general_pid,
+        "commit": null,
+        "asOfMs": 1798416000000i64,
+        "coverage": [],
+        "measurements": [
+            {
+                "id": "m-g-ok",
+                "projectId": general_pid,
+                "check": "tools",
+                "target": "read_file",
+                "metric": "duration_sum",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": null,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 42.0,
+                    "samples": 1,
+                    "evidenceRefs": ["call-g-1"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-g"],
+                "rollback": "none",
+                "verifiedScope": ["conv-g"],
+                "unverifiedScope": []
+            },
+            {
+                "id": "m-g-pay",
+                "projectId": general_pid,
+                "check": "tools",
+                "target": "billing_api",
+                "metric": "duration_sum",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": null,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 99.0,
+                    "samples": 1,
+                    "evidenceRefs": ["call-g-pay"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-pay"],
+                "rollback": "none",
+                "verifiedScope": ["conv-g"],
+                "unverifiedScope": []
+            },
+            {
+                "id": "m-g-unv",
+                "projectId": general_pid,
+                "check": "tools",
+                "target": "unverified_tool",
+                "metric": "duration_sum",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": null,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 5.0,
+                    "samples": 1,
+                    "evidenceRefs": ["call-missing"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-unv"],
+                "rollback": "none",
+                "verifiedScope": [],
+                "unverifiedScope": ["missing"]
+            }
+        ],
+        "findings": [
+            { "check": "tools", "target": "read_file", "measurementIds": ["m-g-ok"], "reasonCode": "slow_tool" },
+            { "check": "tools", "target": "billing_api", "measurementIds": ["m-g-pay"], "reasonCode": "billing_cost" },
+            { "check": "tools", "target": "unverified_tool", "measurementIds": ["m-g-unv"], "reasonCode": "slow_tool" }
+        ],
+        "gaps": []
+    });
+
+    let (st_g_rep, g_rep) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop-g",
+            "conversationId": "conv-g",
+            "clientMessageId": "cm-g-rep",
+            "report": gen_report
+        })),
+    )
+    .await;
+    assert_eq!(st_g_rep, StatusCode::CREATED, "{g_rep}");
+    let g_rid = g_rep["reportId"].as_str().unwrap().to_string();
+
+    let (st_cross, cross) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{coding_pid}/self-improvement/reports/{g_rid}/select"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-cross"
+        })),
+    )
+    .await;
+    assert_eq!(st_cross, StatusCode::NOT_FOUND, "{cross}");
+    assert_eq!(cross["error"]["code"], "report_not_found");
+
+    let (st_stale_rev, stale_rev) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{g_rid}/select"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 42,
+            "clientMessageId": "cm-stale-rev"
+        })),
+    )
+    .await;
+    assert_eq!(st_stale_rev, StatusCode::CONFLICT, "{stale_rev}");
+    assert_eq!(stale_rev["error"]["code"], "stale_report");
+
+    let (st_unknown_field, unknown_field) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{g_rid}/select"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-unk",
+            "verdict": "proceed"
+        })),
+    )
+    .await;
+    assert_eq!(st_unknown_field, StatusCode::BAD_REQUEST, "{unknown_field}");
+    assert_eq!(unknown_field["error"]["code"], "invalid_request");
+
+    let (st_unv_sel, unv_sel) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{g_rid}/select"),
+        Some(json!({
+            "candidateId": "cand-3",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-unv"
+        })),
+    )
+    .await;
+    assert_eq!(st_unv_sel, StatusCode::CONFLICT, "{unv_sel}");
+    assert_eq!(unv_sel["error"]["code"], "refutation_required");
+
+    let (st_ro_cand, ro_cand) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{g_rid}/select"),
+        Some(json!({
+            "candidateId": "cand-2",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-ro-cand"
+        })),
+    )
+    .await;
+    assert_eq!(st_ro_cand, StatusCode::FORBIDDEN, "{ro_cand}");
+    assert_eq!(ro_cand["error"]["code"], "report_only");
+
+    let (st_ref_g, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{g_rid}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-ref-g"
+        })),
+    )
+    .await;
+    assert_eq!(st_ref_g, StatusCode::ACCEPTED);
+    wait_for_verdict(port, &general_pid, &g_rid, 0, "proceed").await;
+
+    let (st_sel_g, sel_g_headers, sel_g) = http_req_full(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{g_rid}/select"),
+        None,
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-sel-g1"
+        })),
+    )
+    .await;
+    assert_eq!(st_sel_g, StatusCode::CREATED, "{sel_g}");
+    assert_eq!(
+        sel_g_headers
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let g_approval_id = sel_g["approvalId"].as_str().unwrap().to_string();
+    assert!(
+        g_approval_id.starts_with("impr_appr_"),
+        "expected impr_appr_ prefix, got {g_approval_id}"
+    );
+    let g_policy_epoch = sel_g["policyEpoch"].as_i64().unwrap();
+    let g_payload_sha = sel_g["payloadSha256"].as_str().unwrap().to_string();
+
+    let (st_get_miss, miss_headers, miss_body) = http_req_full(
+        port,
+        Method::GET,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/rep-does-not-exist"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_get_miss, StatusCode::NOT_FOUND, "{miss_body}");
+    assert_eq!(
+        miss_headers
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    let (st_sel_replay, sel_replay) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{g_rid}/select"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-sel-g1"
+        })),
+    )
+    .await;
+    assert_eq!(st_sel_replay, StatusCode::CREATED, "{sel_replay}");
+    assert_eq!(sel_replay["approvalId"], g_approval_id);
+
+    let (st_sel_dup_key, sel_dup_key) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{g_rid}/select"),
+        Some(json!({
+            "candidateId": "cand-2",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-sel-g1"
+        })),
+    )
+    .await;
+    assert_eq!(st_sel_dup_key, StatusCode::CONFLICT, "{sel_dup_key}");
+    assert_eq!(sel_dup_key["error"]["code"], "request_conflict");
+
+    let (st_sel_other, sel_other) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{g_rid}/select"),
+        Some(json!({
+            "candidateId": "cand-2",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-sel-g2"
+        })),
+    )
+    .await;
+    assert_eq!(st_sel_other, StatusCode::CONFLICT, "{sel_other}");
+    assert_eq!(sel_other["error"]["code"], "selection_conflict");
+
+    let (st_direct_approve, direct_approve) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/bot-prop-g/approvals/{g_approval_id}/approve"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_direct_approve, StatusCode::CONFLICT, "{direct_approve}");
+    assert_eq!(
+        direct_approve["error"]["code"],
+        "improvement_requires_execute"
+    );
+
+    let (st_missing_bind, missing_bind) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/bot-prop-g/approvals/{g_approval_id}/execute"),
+        Some(json!({ "decision": "approve" })),
+    )
+    .await;
+    assert_eq!(st_missing_bind, StatusCode::BAD_REQUEST, "{missing_bind}");
+    assert_eq!(missing_bind["error"]["code"], "invalid_request");
+
+    let exec_body = json!({
+        "decision": "approve",
+        "expectedPayloadSha256": g_payload_sha,
+        "expectedPolicyEpoch": g_policy_epoch
+    });
+    let g_exec_path = format!("/api/bots/bot-prop-g/approvals/{g_approval_id}/execute");
+    let ((st_e1, e1), (st_e2, e2)) = tokio::join!(
+        http_req(port, Method::POST, &g_exec_path, Some(exec_body.clone()),),
+        http_req(port, Method::POST, &g_exec_path, Some(exec_body.clone()),),
+    );
+    let statuses = [st_e1, st_e2];
+    assert_eq!(
+        statuses.iter().filter(|s| **s == StatusCode::OK).count(),
+        1,
+        "expected exactly 1 OK: ({st_e1}, {e1}) / ({st_e2}, {e2})"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "expected exactly 1 CONFLICT: ({st_e1}, {e1}) / ({st_e2}, {e2})"
+    );
+    let ok_exec = if st_e1 == StatusCode::OK { &e1 } else { &e2 };
+    assert_eq!(ok_exec["status"], "executed", "{ok_exec}");
+    assert_eq!(ok_exec["handoffKind"], "doc_draft", "{ok_exec}");
+    assert_eq!(ok_exec["sealedEvent"], true);
+    let deliverable_id = ok_exec["deliverableId"].as_str().unwrap().to_string();
+    let draft_file = data_dir
+        .join("improvement-drafts")
+        .join(format!("{deliverable_id}.json"));
+    assert!(
+        draft_file.is_file(),
+        "expected persisted doc draft file outside project dir: {}",
+        draft_file.display()
+    );
+    assert_eq!(
+        fs::read_to_string(general_dir.join("notes.md")).unwrap(),
+        "original-notes-content\n"
+    );
+
+    let (st_g_after, g_after) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{g_rid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_g_after, StatusCode::OK, "{g_after}");
+    assert_eq!(g_after["selectedCandidateId"], "cand-1");
+    assert_eq!(g_after["candidates"][0]["approvalId"], g_approval_id);
+    assert_eq!(g_after["candidates"][0]["handoffStatus"], "executed");
+    assert_eq!(g_after["candidates"][0]["handoffRef"], deliverable_id);
+
+    let db_check_g = db_path.clone();
+    let deliv_check = deliverable_id.clone();
+    let g_pid_check = general_pid.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_check_g, None).expect("open db");
+        let (state, seal_count, del_count): (String, i64, i64) = db
+            .with_write_tx(|tx| {
+                let state: String = tx.query_row(
+                    "SELECT receipt_state FROM bot_deliverables WHERE deliverable_id = ?1",
+                    [&deliv_check],
+                    |r| r.get(0),
+                )?;
+                let seal_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM events WHERE type = 'deliverable.sealed'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let del_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM af_delegations WHERE repo_id = ?1",
+                    [&g_pid_check],
+                    |r| r.get(0),
+                )?;
+                Ok((state, seal_count, del_count))
+            })
+            .expect("query general handoff");
+        assert_eq!(state, "SEALED");
+        assert_eq!(seal_count, 1);
+        assert_eq!(del_count, 0);
+    })
+    .await
+    .expect("join db check g");
+
+    let deny_report = json!({
+        "schema": "improvement-report/1",
+        "projectId": general_pid,
+        "commit": null,
+        "asOfMs": 1798416001000i64,
+        "coverage": [],
+        "measurements": [
+            {
+                "id": "m-g-deny",
+                "projectId": general_pid,
+                "check": "tools",
+                "target": "read_file",
+                "metric": "duration_sum",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": null,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 42.0,
+                    "samples": 1,
+                    "evidenceRefs": ["call-g-1"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-deny"],
+                "rollback": "none",
+                "verifiedScope": ["conv-g"],
+                "unverifiedScope": []
+            }
+        ],
+        "findings": [
+            { "check": "tools", "target": "read_file", "measurementIds": ["m-g-deny"], "reasonCode": "slow_tool" }
+        ],
+        "gaps": []
+    });
+    let (st_d_rep, d_rep) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop-g",
+            "conversationId": "conv-g",
+            "clientMessageId": "cm-d-rep",
+            "report": deny_report
+        })),
+    )
+    .await;
+    assert_eq!(st_d_rep, StatusCode::CREATED, "{d_rep}");
+    let d_rid = d_rep["reportId"].as_str().unwrap().to_string();
+    let (st_ref_d, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{d_rid}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-ref-d"
+        })),
+    )
+    .await;
+    assert_eq!(st_ref_d, StatusCode::ACCEPTED);
+    wait_for_verdict(port, &general_pid, &d_rid, 0, "proceed").await;
+
+    let (st_sel_d, sel_d) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{d_rid}/select"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-sel-d"
+        })),
+    )
+    .await;
+    assert_eq!(st_sel_d, StatusCode::CREATED, "{sel_d}");
+    let d_aid = sel_d["approvalId"].as_str().unwrap().to_string();
+    assert!(d_aid.starts_with("impr_appr_"));
+    let d_epoch = sel_d["policyEpoch"].as_i64().unwrap();
+    let d_sha = sel_d["payloadSha256"].as_str().unwrap().to_string();
+
+    let (st_ticket_issue, ticket_issue) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": d_aid,
+            "cardId": "card-bypass",
+            "action": "approve",
+            "payloadSha256": d_sha,
+            "policyEpoch": d_epoch
+        })),
+    )
+    .await;
+    assert_eq!(st_ticket_issue, StatusCode::CONFLICT, "{ticket_issue}");
+    assert_eq!(
+        ticket_issue["error"]["code"],
+        "improvement_requires_execute"
+    );
+
+    let (st_ro_deny, _, ro_deny) = http_req_full(
+        port,
+        Method::POST,
+        &format!("/api/bots/bot-prop-g/approvals/{d_aid}/deny"),
+        Some(&ro_token),
+        Some(json!({
+            "expectedPayloadSha256": d_sha,
+            "expectedPolicyEpoch": d_epoch
+        })),
+    )
+    .await;
+    assert_eq!(st_ro_deny, StatusCode::FORBIDDEN, "{ro_deny}");
+
+    let (st_pair_std, pair_std) = http_req(
+        port,
+        Method::POST,
+        "/api/network/mobile-pair",
+        Some(json!({ "scope": "mobile:standard", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st_pair_std, StatusCode::OK, "{pair_std}");
+    let (st_ex_std, ex_std) = http_req(
+        port,
+        Method::POST,
+        "/api/auth/pair/exchange",
+        Some(json!({ "code": pair_std["code"], "deviceName": "StdPhone" })),
+    )
+    .await;
+    assert_eq!(st_ex_std, StatusCode::OK, "{ex_std}");
+    let std_token = ex_std["sessionToken"].as_str().unwrap().to_string();
+
+    let (st_std_deny, _, std_deny) = http_req_full(
+        port,
+        Method::POST,
+        &format!("/api/bots/bot-prop-g/approvals/{d_aid}/deny"),
+        Some(&std_token),
+        Some(json!({
+            "expectedPayloadSha256": d_sha,
+            "expectedPolicyEpoch": d_epoch
+        })),
+    )
+    .await;
+    assert_eq!(st_std_deny, StatusCode::FORBIDDEN, "{std_deny}");
+    assert_eq!(std_deny["error"]["code"], "owner_required");
+
+    let (st_std_exec, _, std_exec) = http_req_full(
+        port,
+        Method::POST,
+        &format!("/api/bots/bot-prop-g/approvals/{d_aid}/execute"),
+        Some(&std_token),
+        Some(json!({
+            "decision": "approve",
+            "expectedPayloadSha256": d_sha,
+            "expectedPolicyEpoch": d_epoch
+        })),
+    )
+    .await;
+    assert_eq!(st_std_exec, StatusCode::FORBIDDEN, "{std_exec}");
+    assert_eq!(std_exec["error"]["code"], "owner_required");
+
+    let (st_std_ticket, _, std_ticket) = http_req_full(
+        port,
+        Method::POST,
+        "/api/bots/tickets/issue",
+        Some(&std_token),
+        Some(json!({
+            "approvalId": d_aid,
+            "cardId": "card-bypass-std",
+            "action": "approve",
+            "payloadSha256": d_sha,
+            "policyEpoch": d_epoch
+        })),
+    )
+    .await;
+    assert_eq!(st_std_ticket, StatusCode::CONFLICT, "{std_ticket}");
+    assert_eq!(std_ticket["error"]["code"], "improvement_requires_execute");
+
+    let (st_missing_decision, missing_decision) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/bot-prop-g/approvals/{d_aid}/execute"),
+        Some(json!({
+            "expectedPayloadSha256": d_sha,
+            "expectedPolicyEpoch": d_epoch
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_missing_decision,
+        StatusCode::BAD_REQUEST,
+        "{missing_decision}"
+    );
+    assert_eq!(missing_decision["error"]["code"], "invalid_request");
+
+    let (st_deny, deny_res) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/bot-prop-g/approvals/{d_aid}/execute"),
+        Some(json!({
+            "decision": "deny",
+            "expectedPayloadSha256": d_sha,
+            "expectedPolicyEpoch": d_epoch
+        })),
+    )
+    .await;
+    assert_eq!(st_deny, StatusCode::OK, "{deny_res}");
+    assert_eq!(deny_res["status"], "denied");
+
+    let (st_d_after, d_after) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{d_rid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_d_after, StatusCode::OK, "{d_after}");
+    assert_eq!(d_after["candidates"][0]["handoffStatus"], "denied");
+
+    let (st_approve_after_deny, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/bot-prop-g/approvals/{d_aid}/execute"),
+        Some(json!({
+            "decision": "approve",
+            "expectedPayloadSha256": d_sha,
+            "expectedPolicyEpoch": d_epoch
+        })),
+    )
+    .await;
+    assert_eq!(st_approve_after_deny, StatusCode::CONFLICT);
+
+    *reviewer.verdict_json.lock().unwrap() = json!({
+        "verdict": "proceed",
+        "checks": ["evidence_refs", "scope_check", "report_consistency", "head_commit"],
+        "evidenceRefs": ["deleg-p06-tests"]
+    })
+    .to_string();
+
+    let code_report = json!({
+        "schema": "improvement-report/1",
+        "projectId": coding_pid,
+        "commit": initial_sha,
+        "asOfMs": 1798416002000i64,
+        "coverage": [],
+        "measurements": [
+            {
+                "id": "m-c-tests",
+                "projectId": coding_pid,
+                "check": "tests",
+                "target": "suite-p06",
+                "metric": "test_total",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": initial_sha,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 250.0,
+                    "samples": 1,
+                    "evidenceRefs": ["deleg-p06-tests"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-c"],
+                "rollback": "git revert",
+                "verifiedScope": ["conv-c"],
+                "unverifiedScope": []
+            }
+        ],
+        "findings": [
+            { "check": "tests", "target": "suite-p06", "measurementIds": ["m-c-tests"], "reasonCode": "slow_tests" }
+        ],
+        "gaps": []
+    });
+
+    let (st_c_rep, c_rep) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{coding_pid}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-prop-c",
+            "conversationId": "conv-c",
+            "clientMessageId": "cm-c-rep",
+            "report": code_report
+        })),
+    )
+    .await;
+    assert_eq!(st_c_rep, StatusCode::CREATED, "{c_rep}");
+    let c_rid = c_rep["reportId"].as_str().unwrap().to_string();
+
+    let (st_ref_c, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{coding_pid}/self-improvement/reports/{c_rid}/refute"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-ref-c"
+        })),
+    )
+    .await;
+    assert_eq!(st_ref_c, StatusCode::ACCEPTED);
+    wait_for_verdict(port, &coding_pid, &c_rid, 0, "proceed").await;
+
+    let (st_sel_c, sel_c) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{coding_pid}/self-improvement/reports/{c_rid}/select"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-sel-c"
+        })),
+    )
+    .await;
+    assert_eq!(st_sel_c, StatusCode::CREATED, "{sel_c}");
+    let c_aid = sel_c["approvalId"].as_str().unwrap().to_string();
+    assert!(c_aid.starts_with("impr_appr_"));
+    let c_epoch = sel_c["policyEpoch"].as_i64().unwrap();
+    let c_sha = sel_c["payloadSha256"].as_str().unwrap().to_string();
+
+    let db_before_projless = db_path.clone();
+    let (approvals_before, delegations_before) = tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_before_projless, None).expect("open db");
+        db.with_write_tx(|tx| {
+            let approvals: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM bot_approvals WHERE bot_id = 'bot-prop-c'",
+                [],
+                |r| r.get(0),
+            )?;
+            let delegations: i64 =
+                tx.query_row("SELECT COUNT(*) FROM af_delegations", [], |r| r.get(0))?;
+            Ok((approvals, delegations))
+        })
+        .expect("count before projectless")
+    })
+    .await
+    .expect("join before projectless");
+
+    let (st_projectless, projectless) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/bot-prop-c/delegate-af",
+        Some(json!({
+            "task": "Check=tests"
+        })),
+    )
+    .await;
+    assert_eq!(st_projectless, StatusCode::BAD_REQUEST, "{projectless}");
+    assert_eq!(projectless["error"]["code"], "project_required");
+
+    let db_after_projless = db_path.clone();
+    let (approvals_after, delegations_after) = tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_after_projless, None).expect("open db");
+        db.with_write_tx(|tx| {
+            let approvals: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM bot_approvals WHERE bot_id = 'bot-prop-c'",
+                [],
+                |r| r.get(0),
+            )?;
+            let delegations: i64 =
+                tx.query_row("SELECT COUNT(*) FROM af_delegations", [], |r| r.get(0))?;
+            Ok((approvals, delegations))
+        })
+        .expect("count after projectless")
+    })
+    .await
+    .expect("join after projectless");
+    assert_eq!(approvals_after, approvals_before);
+    assert_eq!(delegations_after, delegations_before);
+
+    let (st_bypass_del, bypass_del) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/bot-prop-c/delegate-af",
+        Some(json!({
+            "projectId": coding_pid,
+            "task": "Check=tests Target=suite-p06 Reason=slow_tests Measurements=m-c-tests",
+            "approvalId": c_aid,
+            "runId": "run-bypass",
+            "stepId": "step-bypass",
+            "policyEpoch": c_epoch,
+            "payloadSha256": c_sha
+        })),
+    )
+    .await;
+    assert_eq!(st_bypass_del, StatusCode::CONFLICT, "{bypass_del}");
+    assert_eq!(bypass_del["error"]["code"], "improvement_requires_execute");
+
+    let db_deny_guard = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_deny_guard, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO bot_guards (bot_id, guard, mode, tz) VALUES ('bot-prop-c', 'af_delegate', 'deny', 'UTC')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("insert deny guard");
+    })
+    .await
+    .expect("join deny guard");
+
+    let (st_guard_deny, guard_deny) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/bot-prop-c/approvals/{c_aid}/execute"),
+        Some(json!({
+            "decision": "approve",
+            "expectedPayloadSha256": c_sha,
+            "expectedPolicyEpoch": c_epoch
+        })),
+    )
+    .await;
+    assert_eq!(st_guard_deny, StatusCode::FORBIDDEN, "{guard_deny}");
+    assert_eq!(guard_deny["error"]["code"], "af_delegate_denied");
+
+    let db_clear_guard = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_clear_guard, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "DELETE FROM bot_guards WHERE bot_id = 'bot-prop-c' AND guard = 'af_delegate'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("clear deny guard");
+    })
+    .await
+    .expect("join clear guard");
+
+    let _drifted_sha = init_test_git_repo_with_commit(&coding_dir, "lib.rs", "pub fn b() {}\n");
+    let (st_drifted, drifted) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/bot-prop-c/approvals/{c_aid}/execute"),
+        Some(json!({
+            "decision": "approve",
+            "expectedPayloadSha256": c_sha,
+            "expectedPolicyEpoch": c_epoch
+        })),
+    )
+    .await;
+    assert_eq!(st_drifted, StatusCode::CONFLICT, "{drifted}");
+    assert_eq!(drifted["error"]["code"], "stale_report");
+
+    let reset_out = af_desk_server::git_env::git_std_command()
+        .arg("-C")
+        .arg(&coding_dir)
+        .args(["reset", "--hard", &initial_sha])
+        .output()
+        .expect("git reset");
+    assert!(reset_out.status.success());
+
+    let db_flip = db_path.clone();
+    let c_pid_flip = coding_pid.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_flip, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE projects SET project_mode = 'general' WHERE id = ?1",
+                [&c_pid_flip],
+            )?;
+            Ok(())
+        })
+        .expect("flip mode");
+    })
+    .await
+    .expect("join flip");
+
+    let (st_mode_changed, mode_changed) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/bot-prop-c/approvals/{c_aid}/execute"),
+        Some(json!({
+            "decision": "approve",
+            "expectedPayloadSha256": c_sha,
+            "expectedPolicyEpoch": c_epoch
+        })),
+    )
+    .await;
+    assert_eq!(st_mode_changed, StatusCode::CONFLICT, "{mode_changed}");
+    assert_eq!(mode_changed["error"]["code"], "stale_report");
+
+    let db_restore = db_path.clone();
+    let c_pid_restore = coding_pid.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_restore, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE projects SET project_mode = 'coding' WHERE id = ?1",
+                [&c_pid_restore],
+            )?;
+            Ok(())
+        })
+        .expect("restore mode");
+    })
+    .await
+    .expect("join restore");
+
+    let code_exec_body = json!({
+        "decision": "approve",
+        "expectedPayloadSha256": c_sha,
+        "expectedPolicyEpoch": c_epoch
+    });
+    let c_exec_path = format!("/api/bots/bot-prop-c/approvals/{c_aid}/execute");
+    let ((st_c1, c1), (st_c2, c2)) = tokio::join!(
+        http_req(
+            port,
+            Method::POST,
+            &c_exec_path,
+            Some(code_exec_body.clone()),
+        ),
+        http_req(
+            port,
+            Method::POST,
+            &c_exec_path,
+            Some(code_exec_body.clone()),
+        ),
+    );
+    let c_statuses = [st_c1, st_c2];
+    assert_eq!(
+        c_statuses.iter().filter(|s| **s == StatusCode::OK).count(),
+        1,
+        "expected exactly 1 OK for coding execute: ({st_c1}, {c1}) / ({st_c2}, {c2})"
+    );
+    assert_eq!(
+        c_statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "expected exactly 1 CONFLICT for coding execute: ({st_c1}, {c1}) / ({st_c2}, {c2})"
+    );
+    let ok_c = if st_c1 == StatusCode::OK { &c1 } else { &c2 };
+    assert_eq!(ok_c["status"], "submitted", "{ok_c}");
+    let delegation_id = ok_c["delegationId"].as_str().unwrap().to_string();
+
+    let (st_c_after, c_after) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{coding_pid}/self-improvement/reports/{c_rid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_c_after, StatusCode::OK, "{c_after}");
+    assert_eq!(c_after["candidates"][0]["handoffStatus"], "submitted");
+    assert_eq!(c_after["candidates"][0]["handoffRef"], delegation_id);
+
+    let db_check_c = db_path.clone();
+    let del_check_id = delegation_id.clone();
+    let c_aid_check = c_aid.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_check_c, None).expect("open db");
+        let (status, count, run_state): (String, i64, String) = db
+            .with_write_tx(|tx| {
+                let status: String = tx.query_row(
+                    "SELECT status FROM af_delegations WHERE delegation_id = ?1",
+                    [&del_check_id],
+                    |r| r.get(0),
+                )?;
+                let count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM af_delegations WHERE delegation_id = ?1",
+                    [&del_check_id],
+                    |r| r.get(0),
+                )?;
+                let run_state: String = tx.query_row(
+                    "SELECT r.state FROM bot_runs r \
+                     INNER JOIN improvement_selection_requests s ON s.run_id = r.run_id \
+                     WHERE s.approval_id = ?1",
+                    [&c_aid_check],
+                    |r| r.get(0),
+                )?;
+                Ok((status, count, run_state))
+            })
+            .expect("query coding handoff");
+        assert_eq!(count, 1);
+        assert_ne!(status, "DONE_VERIFIED");
+        assert_eq!(run_state, "WAITING_DELEGATION");
+    })
+    .await
+    .expect("join db check c");
+
+    let (st_c_replay, c_replay) = http_req(
+        port,
+        Method::POST,
+        &c_exec_path,
+        Some(code_exec_body.clone()),
+    )
+    .await;
+    assert_eq!(st_c_replay, StatusCode::OK, "{c_replay}");
+    assert_eq!(c_replay["status"], "submitted");
+    assert_eq!(c_replay["delegationId"], delegation_id);
+    assert_eq!(c_replay["idempotentReplay"], true);
+
+    let db_mark_failed = db_path.clone();
+    let del_fail_id = delegation_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_mark_failed, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE af_delegations SET status = 'FAILED' WHERE delegation_id = ?1",
+                [&del_fail_id],
+            )?;
+            Ok(())
+        })
+        .expect("mark delegation failed");
+    })
+    .await
+    .expect("join mark failed");
+
+    let (st_c_failed_replay, c_failed_replay) = http_req(
+        port,
+        Method::POST,
+        &c_exec_path,
+        Some(code_exec_body.clone()),
+    )
+    .await;
+    assert_eq!(st_c_failed_replay, StatusCode::OK, "{c_failed_replay}");
+    assert_eq!(c_failed_replay["status"], "submitted");
+    assert_eq!(c_failed_replay["delegationId"], delegation_id);
+    assert_eq!(c_failed_replay["idempotentReplay"], true);
+
+    let db_count_after_fail = db_path.clone();
+    let del_count_id = delegation_id.clone();
+    let (total_dels_after_fail, matching_del_count) = tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_count_after_fail, None).expect("open db");
+        db.with_write_tx(|tx| {
+            let total: i64 =
+                tx.query_row("SELECT COUNT(*) FROM af_delegations", [], |r| r.get(0))?;
+            let matching: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM af_delegations WHERE delegation_id = ?1",
+                [&del_count_id],
+                |r| r.get(0),
+            )?;
+            Ok((total, matching))
+        })
+        .expect("count delegations after failed replay")
+    })
+    .await
+    .expect("join delegation count");
+    assert_eq!(total_dels_after_fail, delegations_before + 1);
+    assert_eq!(matching_del_count, 1);
+
+    let af_log = fs::read_to_string(&af_calls_log).unwrap_or_default();
+    let start_calls = af_log.lines().filter(|l| l.starts_with("start ")).count();
+    assert_eq!(start_calls, 1, "expected exactly 1 af start call: {af_log}");
+
+    handle.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn improvement_r2_general_actions_and_guards_e2e() {
+    let root = unique_temp_dir("impr-r2-guards-e2e");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("locks");
+    let general_dir = root.join("general-docs");
+    let mixed_dir = root.join("mixed-repo");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&general_dir).expect("general dir");
+    fs::create_dir_all(mixed_dir.join("docs")).expect("mixed docs dir");
+    let mixed_sha = init_test_git_repo_with_commit(&mixed_dir, "docs/guide.md", "hello\n");
+
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "providers": { "disabled": ["claude", "codex", "cursor", "gemini"] },
+            "selfImprovement": { "enabled": true, "proposalMode": "draft_only" }
+        }))
+        .expect("serialize settings"),
+    )
+    .expect("write settings");
+
+    let handle = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = handle.port();
+
+    let (st_gen, created_gen) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "General R2",
+            "path": general_dir.display().to_string(),
+            "projectMode": "general"
+        })),
+    )
+    .await;
+    assert_eq!(st_gen, StatusCode::CREATED, "{created_gen}");
+    let general_pid = created_gen["project"]["id"].as_str().unwrap().to_string();
+
+    let (st_mix, created_mix) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Mixed R2",
+            "path": mixed_dir.display().to_string(),
+            "projectMode": "mixed",
+            "codeScopeGlobs": ["src/**"]
+        })),
+    )
+    .await;
+    assert_eq!(st_mix, StatusCode::CREATED, "{created_mix}");
+    let mixed_pid = created_mix["project"]["id"].as_str().unwrap().to_string();
+
+    let soul_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let db_path = data_dir.join("agentflow.db");
+    let db_seed = db_path.clone();
+    let g_pid_seed = general_pid.clone();
+    let m_pid_seed = mixed_pid.clone();
+    let m_sha_seed = mixed_sha.clone();
+    let receipt_mix = json!({
+        "headCommitSha": m_sha_seed,
+        "kind": "tests",
+        "target": "suite-mix",
+        "samples": 1,
+        "passed": true,
+        "durationMs": 120.0,
+        "checks": [{ "kind": "tests", "target": "suite-mix", "samples": 1, "passed": true, "durationMs": 120.0 }]
+    })
+    .to_string();
+    let ev_hist = json!([{
+        "kind": "project_improvement_measurement",
+        "projectId": g_pid_seed,
+        "check": "history",
+        "target": "hist-playbook",
+        "metric": "latency_ms",
+        "unit": "ms",
+        "value": 30.0,
+        "samples": 1,
+        "inputDigest": soul_sha
+    }])
+    .to_string();
+    let ev_rec = json!([{
+        "kind": "project_improvement_measurement",
+        "projectId": g_pid_seed,
+        "check": "recurrence",
+        "target": "retry-loop",
+        "metric": "count",
+        "unit": "runs",
+        "value": 3.0,
+        "samples": 1,
+        "inputDigest": soul_sha
+    }])
+    .to_string();
+
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_seed, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO provider_bindings (binding_id, harness, model, auth_mode) \
+                 VALUES ('bind-r2g', 'codex', 'gpt-5', 'host_cli_login')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at) \
+                 VALUES ('bot-r2-prop', 'bot-r2-prop', 'R2Prop', 'specialist', 'reviewer', ?1, 0, 1, 'bind-r2g', 1, 'active', 1000, 1000)",
+                [soul_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at) \
+                 VALUES ('bot-r2-rev', 'bot-r2-rev', 'R2Rev', 'specialist', 'reviewer', ?1, 0, 1, 'bind-r2g', 1, 'active', 1001, 1001)",
+                [soul_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO bots (bot_id, slug, display_name, kind, role, soul_sha256, autonomy_level, exec_tier, binding_id, policy_epoch, state, created_at, updated_at) \
+                 VALUES ('bot-r2-mrev', 'bot-r2-mrev', 'R2MRev', 'specialist', 'reviewer', ?1, 0, 1, 'bind-r2g', 1, 'active', 1002, 1002)",
+                [soul_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES ('bot_project_id:bot-r2-rev', ?1, 1001)",
+                [&g_pid_seed],
+            )?;
+            tx.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES ('bot_project_id:bot-r2-mrev', ?1, 1002)",
+                [&m_pid_seed],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at) \
+                 VALUES ('conv-r2g', 'bot-r2-prop', 'GenR2', 1000, 1000)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_project_id, tool_events_json, phase, created_at) \
+                 VALUES ('msg-r2-hist', 'conv-r2g', 'bot-r2-prop', 1, 'assistant', 'hist', ?1, ?2, 'done', 1001)",
+                af_desk_db::rusqlite::params![&g_pid_seed, ev_hist],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_project_id, tool_events_json, phase, created_at) \
+                 VALUES ('msg-r2-rec', 'conv-r2g', 'bot-r2-prop', 2, 'assistant', 'rec', ?1, ?2, 'done', 1002)",
+                af_desk_db::rusqlite::params![&g_pid_seed, ev_rec],
+            )?;
+            tx.execute(
+                "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, linked_project_id, tool_events_json, phase, created_at) \
+                 VALUES ('msg-r2-ko', 'conv-r2g', 'bot-r2-prop', 3, 'assistant', 'ko', ?1, '[{\"callId\":\"call-ko-pay\",\"tool\":\"결제흐름\",\"status\":\"done\",\"durationMs\":15}]', 'done', 1003)",
+                [&g_pid_seed],
+            )?;
+            tx.execute(
+                "INSERT INTO af_delegations (delegation_id, request_id, bot_id, run_id, step_id, repo_id, task_sha256, repeat_failed_task_key, taint, af_run_id, status, observed_at, receipt_json) \
+                 VALUES ('deleg-mix-tests', 'req-mix-tests', 'bot-r2-prop', 'run-mix-tests', 'step-mix-1', ?1, 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd', 'k-mix-tests', 0, 'afrun-mix-tests', 'DONE_VERIFIED', 1005, ?2)",
+                af_desk_db::rusqlite::params![&m_pid_seed, receipt_mix],
+            )?;
+            tx.execute(
+                "INSERT INTO rate_limit_windows (account_id, provider, auth_generation, window_id, status, used_percent, resets_at, observed_at, observation_source) \
+                 VALUES ('default:codex', 'codex', 0, '5h', 'ok', 10.0, '2099-01-01T00:00:00Z', ?1, 'synthetic')",
+                [chrono::Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .expect("seed r2 guards db");
+    })
+    .await
+    .expect("join seed r2 guards");
+
+    struct ScriptedR2Reviewer {
+        verdict_json: std::sync::Mutex<String>,
+    }
+    impl af_desk_server::self_improvement::project_improvement::ImprovementReviewerRunner
+        for ScriptedR2Reviewer
+    {
+        fn run_review<'a>(
+            &'a self,
+            _project_id: &'a str,
+            _reviewer_bot_id: &'a str,
+            _review_turn_id: &'a str,
+            _prompt: &'a str,
+            _timeout: Duration,
+        ) -> af_desk_server::self_improvement::project_improvement::ReviewerTurnFuture<'a> {
+            let raw = self.verdict_json.lock().unwrap().clone();
+            Box::pin(async move {
+                af_desk_server::self_improvement::project_improvement::parse_reviewer_verdict_json(
+                    &raw,
+                )
+            })
+        }
+    }
+
+    let reviewer = std::sync::Arc::new(ScriptedR2Reviewer {
+        verdict_json: std::sync::Mutex::new(
+            json!({
+                "verdict": "proceed",
+                "checks": ["evidence_refs", "scope_check", "report_consistency"],
+                "evidenceRefs": ["msg-r2-hist"]
+            })
+            .to_string(),
+        ),
+    });
+    handle.set_test_improvement_reviewer_runner(Some(reviewer.clone()));
+
+    let hist_report = json!({
+        "schema": "improvement-report/1",
+        "projectId": general_pid,
+        "commit": null,
+        "asOfMs": 1798416010000i64,
+        "coverage": [],
+        "measurements": [{
+            "id": "m-hist",
+            "projectId": general_pid,
+            "check": "history",
+            "target": "hist-playbook",
+            "metric": "latency_ms",
+            "unit": "ms",
+            "lowerIsBetter": true,
+            "before": {
+                "commit": null,
+                "environment": "lab-a",
+                "inputDigest": soul_sha,
+                "value": 30.0,
+                "samples": 1,
+                "evidenceRefs": ["msg-r2-hist"]
+            },
+            "after": null,
+            "improvement": null,
+            "improvementPct": null,
+            "reproduce": ["replay-hist"],
+            "rollback": "none",
+            "verifiedScope": ["conv-r2g"],
+            "unverifiedScope": []
+        }],
+        "findings": [
+            { "check": "history", "target": "hist-playbook", "measurementIds": ["m-hist"], "reasonCode": "slow_step" }
+        ],
+        "gaps": []
+    });
+    let (st_h, h_rep) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-r2-prop",
+            "conversationId": "conv-r2g",
+            "clientMessageId": "cm-h-rep",
+            "report": hist_report
+        })),
+    )
+    .await;
+    assert_eq!(st_h, StatusCode::CREATED, "{h_rep}");
+    let h_rid = h_rep["reportId"].as_str().unwrap().to_string();
+    assert_eq!(
+        http_req(
+            port,
+            Method::POST,
+            &format!("/api/projects/{general_pid}/self-improvement/reports/{h_rid}/refute"),
+            Some(json!({
+                "candidateId": "cand-1",
+                "expectedRevision": 1,
+                "clientMessageId": "cm-h-ref"
+            })),
+        )
+        .await
+        .0,
+        StatusCode::ACCEPTED
+    );
+    wait_for_verdict(port, &general_pid, &h_rid, 0, "proceed").await;
+    let (st_h_sel, h_sel) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{h_rid}/select"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-h-sel"
+        })),
+    )
+    .await;
+    assert_eq!(st_h_sel, StatusCode::CREATED, "{h_sel}");
+    let (st_h_exec, h_exec) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/bots/bot-r2-prop/approvals/{}/execute",
+            h_sel["approvalId"].as_str().unwrap()
+        ),
+        Some(json!({
+            "decision": "approve",
+            "expectedPayloadSha256": h_sel["payloadSha256"],
+            "expectedPolicyEpoch": h_sel["policyEpoch"]
+        })),
+    )
+    .await;
+    assert_eq!(st_h_exec, StatusCode::OK, "{h_exec}");
+    assert_eq!(h_exec["handoffKind"], "bot_instruction_proposal");
+    assert_eq!(h_exec["actionClass"], "write_scoped");
+    let playbook_id = h_exec["playbookId"].as_str().unwrap().to_string();
+    assert_eq!(h_exec["playbookRevision"], 1);
+
+    *reviewer.verdict_json.lock().unwrap() = json!({
+        "verdict": "proceed",
+        "checks": ["evidence_refs", "scope_check", "report_consistency"],
+        "evidenceRefs": ["msg-r2-rec"]
+    })
+    .to_string();
+    let rec_report = json!({
+        "schema": "improvement-report/1",
+        "projectId": general_pid,
+        "commit": null,
+        "asOfMs": 1798416011000i64,
+        "coverage": [],
+        "measurements": [{
+            "id": "m-rec",
+            "projectId": general_pid,
+            "check": "recurrence",
+            "target": "retry-loop",
+            "metric": "count",
+            "unit": "runs",
+            "lowerIsBetter": true,
+            "before": {
+                "commit": null,
+                "environment": "lab-a",
+                "inputDigest": soul_sha,
+                "value": 3.0,
+                "samples": 1,
+                "evidenceRefs": ["msg-r2-rec"]
+            },
+            "after": null,
+            "improvement": null,
+            "improvementPct": null,
+            "reproduce": ["replay-rec"],
+            "rollback": "none",
+            "verifiedScope": ["conv-r2g"],
+            "unverifiedScope": []
+        }],
+        "findings": [
+            { "check": "recurrence", "target": "retry-loop", "measurementIds": ["m-rec"], "reasonCode": "repeated_failure" }
+        ],
+        "gaps": []
+    });
+    let (st_r, r_rep) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-r2-prop",
+            "conversationId": "conv-r2g",
+            "clientMessageId": "cm-r-rep",
+            "report": rec_report
+        })),
+    )
+    .await;
+    assert_eq!(st_r, StatusCode::CREATED, "{r_rep}");
+    let r_rid = r_rep["reportId"].as_str().unwrap().to_string();
+    assert_eq!(
+        http_req(
+            port,
+            Method::POST,
+            &format!("/api/projects/{general_pid}/self-improvement/reports/{r_rid}/refute"),
+            Some(json!({
+                "candidateId": "cand-1",
+                "expectedRevision": 1,
+                "clientMessageId": "cm-r-ref"
+            })),
+        )
+        .await
+        .0,
+        StatusCode::ACCEPTED
+    );
+    wait_for_verdict(port, &general_pid, &r_rid, 0, "proceed").await;
+    let (st_r_sel, r_sel) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{r_rid}/select"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-r-sel"
+        })),
+    )
+    .await;
+    assert_eq!(st_r_sel, StatusCode::CREATED, "{r_sel}");
+    let (st_r_exec, r_exec) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/bots/bot-r2-prop/approvals/{}/execute",
+            r_sel["approvalId"].as_str().unwrap()
+        ),
+        Some(json!({
+            "decision": "approve",
+            "expectedPayloadSha256": r_sel["payloadSha256"],
+            "expectedPolicyEpoch": r_sel["policyEpoch"]
+        })),
+    )
+    .await;
+    assert_eq!(st_r_exec, StatusCode::OK, "{r_exec}");
+    assert_eq!(r_exec["handoffKind"], "lesson_add");
+    assert_eq!(r_exec["actionClass"], "write_scoped");
+    let lesson_id = r_exec["lessonId"].as_str().unwrap().to_string();
+
+    let db_verify = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_verify, None).expect("open db");
+        let (pb_status, les_count): (String, i64) = db
+            .with_write_tx(|tx| {
+                let pb_status: String = tx.query_row(
+                    "SELECT status FROM bot_playbooks WHERE playbook_id = ?1",
+                    [&playbook_id],
+                    |r| r.get(0),
+                )?;
+                let les_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM self_improvement_lessons WHERE id = ?1",
+                    [&lesson_id],
+                    |r| r.get(0),
+                )?;
+                Ok((pb_status, les_count))
+            })
+            .expect("verify playbook and lesson");
+        assert_eq!(pb_status, "draft");
+        assert_eq!(les_count, 1);
+    })
+    .await
+    .expect("join db verify");
+
+    let ko_report = json!({
+        "schema": "improvement-report/1",
+        "projectId": general_pid,
+        "commit": null,
+        "asOfMs": 1798416012000i64,
+        "coverage": [],
+        "measurements": [{
+            "id": "m-ko",
+            "projectId": general_pid,
+            "check": "tools",
+            "target": "결제흐름",
+            "metric": "duration_sum",
+            "unit": "ms",
+            "lowerIsBetter": true,
+            "before": {
+                "commit": null,
+                "environment": "lab-a",
+                "inputDigest": soul_sha,
+                "value": 15.0,
+                "samples": 1,
+                "evidenceRefs": ["call-ko-pay"]
+            },
+            "after": null,
+            "improvement": null,
+            "improvementPct": null,
+            "reproduce": ["replay-ko"],
+            "rollback": "none",
+            "verifiedScope": ["conv-r2g"],
+            "unverifiedScope": []
+        }],
+        "findings": [
+            { "check": "tools", "target": "결제흐름", "measurementIds": ["m-ko"], "reasonCode": "slow_tool" }
+        ],
+        "gaps": []
+    });
+    let (st_ko, ko_rep) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-r2-prop",
+            "conversationId": "conv-r2g",
+            "clientMessageId": "cm-ko-rep",
+            "report": ko_report
+        })),
+    )
+    .await;
+    assert_eq!(st_ko, StatusCode::CREATED, "{ko_rep}");
+    let ko_rid = ko_rep["reportId"].as_str().unwrap().to_string();
+    let (st_ko_sel, ko_sel) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{ko_rid}/select"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-ko-sel"
+        })),
+    )
+    .await;
+    assert_eq!(st_ko_sel, StatusCode::FORBIDDEN, "{ko_sel}");
+    assert_eq!(ko_sel["error"]["code"], "report_only");
+
+    let (st_gen_code_del, gen_code_del) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/bot-r2-prop/delegate-af",
+        Some(json!({
+            "projectId": general_pid,
+            "task": "edit code"
+        })),
+    )
+    .await;
+    assert_eq!(st_gen_code_del, StatusCode::BAD_REQUEST, "{gen_code_del}");
+    assert_eq!(
+        gen_code_del["error"]["code"],
+        "general_project_delegation_forbidden"
+    );
+
+    let (st_mix_code_del, mix_code_del) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/bot-r2-prop/delegate-af",
+        Some(json!({
+            "projectId": mixed_pid,
+            "task": "edit outside",
+            "targetPaths": ["docs/guide.md"]
+        })),
+    )
+    .await;
+    assert_eq!(st_mix_code_del, StatusCode::FORBIDDEN, "{mix_code_del}");
+
+    *reviewer.verdict_json.lock().unwrap() = json!({
+        "verdict": "proceed",
+        "checks": ["evidence_refs", "scope_check", "report_consistency", "head_commit"],
+        "evidenceRefs": ["deleg-mix-tests"]
+    })
+    .to_string();
+    let mix_report = json!({
+        "schema": "improvement-report/1",
+        "projectId": mixed_pid,
+        "commit": mixed_sha,
+        "asOfMs": 1798416013000i64,
+        "coverage": [],
+        "measurements": [{
+            "id": "m-mix",
+            "projectId": mixed_pid,
+            "check": "tests",
+            "target": "suite-mix",
+            "metric": "test_total",
+            "unit": "ms",
+            "lowerIsBetter": true,
+            "before": {
+                "commit": mixed_sha,
+                "environment": "lab-a",
+                "inputDigest": soul_sha,
+                "value": 120.0,
+                "samples": 1,
+                "evidenceRefs": ["deleg-mix-tests"]
+            },
+            "after": null,
+            "improvement": null,
+            "improvementPct": null,
+            "reproduce": ["replay-mix"],
+            "rollback": "git revert",
+            "verifiedScope": ["conv-r2g"],
+            "unverifiedScope": []
+        }],
+        "findings": [
+            { "check": "tests", "target": "suite-mix", "measurementIds": ["m-mix"], "reasonCode": "slow_tests" }
+        ],
+        "gaps": []
+    });
+    let (st_m_rep, m_rep) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{mixed_pid}/self-improvement/reports"),
+        Some(json!({
+            "botId": "bot-r2-prop",
+            "conversationId": "conv-r2g",
+            "clientMessageId": "cm-m-rep",
+            "report": mix_report
+        })),
+    )
+    .await;
+    assert_eq!(st_m_rep, StatusCode::CREATED, "{m_rep}");
+    let m_rid = m_rep["reportId"].as_str().unwrap().to_string();
+    assert_eq!(
+        http_req(
+            port,
+            Method::POST,
+            &format!("/api/projects/{mixed_pid}/self-improvement/reports/{m_rid}/refute"),
+            Some(json!({
+                "candidateId": "cand-1",
+                "expectedRevision": 1,
+                "clientMessageId": "cm-m-ref"
+            })),
+        )
+        .await
+        .0,
+        StatusCode::ACCEPTED
+    );
+    wait_for_verdict(port, &mixed_pid, &m_rid, 0, "proceed").await;
+    let (st_m_sel, m_sel) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{mixed_pid}/self-improvement/reports/{m_rid}/select"),
+        Some(json!({
+            "candidateId": "cand-1",
+            "expectedRevision": 1,
+            "clientMessageId": "cm-m-sel"
+        })),
+    )
+    .await;
+    assert_eq!(st_m_sel, StatusCode::CONFLICT, "{m_sel}");
+    assert_eq!(m_sel["error"]["code"], "stale_report");
+
+    *reviewer.verdict_json.lock().unwrap() = json!({
+        "verdict": "proceed",
+        "checks": ["evidence_refs", "scope_check", "report_consistency"],
+        "evidenceRefs": ["msg-r2-hist"]
+    })
+    .to_string();
+    let mut g_guard_rids = Vec::new();
+    for (idx, suffix) in ["deny", "exp", "pause", "revdel", "repdel"]
+        .iter()
+        .enumerate()
+    {
+        let rep = json!({
+            "schema": "improvement-report/1",
+            "projectId": general_pid,
+            "commit": null,
+            "asOfMs": 1798416020000i64 + idx as i64,
+            "coverage": [],
+            "measurements": [{
+                "id": format!("m-g-{suffix}"),
+                "projectId": general_pid,
+                "check": "history",
+                "target": "hist-playbook",
+                "metric": "latency_ms",
+                "unit": "ms",
+                "lowerIsBetter": true,
+                "before": {
+                    "commit": null,
+                    "environment": "lab-a",
+                    "inputDigest": soul_sha,
+                    "value": 30.0,
+                    "samples": 1,
+                    "evidenceRefs": ["msg-r2-hist"]
+                },
+                "after": null,
+                "improvement": null,
+                "improvementPct": null,
+                "reproduce": ["replay-hist"],
+                "rollback": "none",
+                "verifiedScope": ["conv-r2g"],
+                "unverifiedScope": []
+            }],
+            "findings": [
+                { "check": "history", "target": "hist-playbook", "measurementIds": [format!("m-g-{suffix}")], "reasonCode": "slow_step" }
+            ],
+            "gaps": []
+        });
+        let (st, body) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/projects/{general_pid}/self-improvement/reports"),
+            Some(json!({
+                "botId": "bot-r2-prop",
+                "conversationId": "conv-r2g",
+                "clientMessageId": format!("cm-g-{suffix}"),
+                "report": rep
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+        let rid = body["reportId"].as_str().unwrap().to_string();
+        assert_eq!(
+            http_req(
+                port,
+                Method::POST,
+                &format!("/api/projects/{general_pid}/self-improvement/reports/{rid}/refute"),
+                Some(json!({
+                    "candidateId": "cand-1",
+                    "expectedRevision": 1,
+                    "clientMessageId": format!("cm-ref-{suffix}")
+                })),
+            )
+            .await
+            .0,
+            StatusCode::ACCEPTED
+        );
+        wait_for_verdict(port, &general_pid, &rid, 0, "proceed").await;
+        let (st_s, sel) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/projects/{general_pid}/self-improvement/reports/{rid}/select"),
+            Some(json!({
+                "candidateId": "cand-1",
+                "expectedRevision": 1,
+                "clientMessageId": format!("cm-sel-{suffix}")
+            })),
+        )
+        .await;
+        assert_eq!(st_s, StatusCode::CREATED, "{sel}");
+        g_guard_rids.push((rid, sel));
+    }
+
+    let (deny_rid, deny_sel) = &g_guard_rids[0];
+    let (st_dd, dd) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/bots/bot-r2-prop/approvals/{}/deny",
+            deny_sel["approvalId"].as_str().unwrap()
+        ),
+        Some(json!({
+            "expectedPayloadSha256": deny_sel["payloadSha256"],
+            "expectedPolicyEpoch": deny_sel["policyEpoch"]
+        })),
+    )
+    .await;
+    assert_eq!(st_dd, StatusCode::OK, "{dd}");
+    let (_, deny_after) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{general_pid}/self-improvement/reports/{deny_rid}"),
+        None,
+    )
+    .await;
+    assert_eq!(deny_after["candidates"][0]["handoffStatus"], "denied");
+
+    let (_, exp_sel) = &g_guard_rids[1];
+    let exp_aid = exp_sel["approvalId"].as_str().unwrap().to_string();
+    let db_exp = db_path.clone();
+    let exp_aid_db = exp_aid.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_exp, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE bot_approvals SET expires_at = created_at + 1 WHERE approval_id = ?1",
+                [&exp_aid_db],
+            )?;
+            Ok(())
+        })
+        .expect("expire approval");
+    })
+    .await
+    .expect("join expire");
+    let (st_exp, exp_res) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/bot-r2-prop/approvals/{exp_aid}/execute"),
+        Some(json!({
+            "decision": "approve",
+            "expectedPayloadSha256": exp_sel["payloadSha256"],
+            "expectedPolicyEpoch": exp_sel["policyEpoch"]
+        })),
+    )
+    .await;
+    assert_eq!(st_exp, StatusCode::CONFLICT, "{exp_res}");
+
+    let (_, pause_sel) = &g_guard_rids[2];
+    let db_pause = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_pause, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE bots SET state = 'paused' WHERE bot_id = 'bot-r2-prop'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("pause bot");
+    })
+    .await
+    .expect("join pause");
+    let (st_pause, pause_res) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/bots/bot-r2-prop/approvals/{}/execute",
+            pause_sel["approvalId"].as_str().unwrap()
+        ),
+        Some(json!({
+            "decision": "approve",
+            "expectedPayloadSha256": pause_sel["payloadSha256"],
+            "expectedPolicyEpoch": pause_sel["policyEpoch"]
+        })),
+    )
+    .await;
+    assert_eq!(st_pause, StatusCode::CONFLICT, "{pause_res}");
+    assert_eq!(pause_res["error"]["code"], "scope_paused");
+    let db_unpause = db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_unpause, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE bots SET state = 'active' WHERE bot_id = 'bot-r2-prop'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("unpause bot");
+    })
+    .await
+    .expect("join unpause");
+
+    let pause_aid = pause_sel["approvalId"].as_str().unwrap().to_string();
+    let pause_sha = pause_sel["payloadSha256"].as_str().unwrap().to_string();
+    let pause_epoch = pause_sel["policyEpoch"].as_i64().unwrap();
+    let db_cas_deny = db_path.clone();
+    let pause_aid_db = pause_aid.clone();
+    let (cas_appr_status, cas_handoff_status) = tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_cas_deny, None).expect("open db");
+        let denied = db
+            .consume_bot_approval_cas(af_desk_db::write_bots::ConsumeBotApprovalInput {
+                bot_id: "bot-r2-prop",
+                approval_id: &pause_aid_db,
+                decision: "deny",
+                run_id: None,
+                step_id: None,
+                expected_payload_sha256: Some(&pause_sha),
+                expected_policy_epoch: Some(pause_epoch),
+                channel: Some("http"),
+                actor: "owner",
+            })
+            .expect("consume_bot_approval_cas deny");
+        assert_eq!(denied["status"], "denied");
+        db.with_write_tx(|tx| {
+            let appr: String = tx.query_row(
+                "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                [&pause_aid_db],
+                |r| r.get(0),
+            )?;
+            let handoff: String = tx.query_row(
+                "SELECT handoff_status FROM improvement_selection_requests WHERE approval_id = ?1",
+                [&pause_aid_db],
+                |r| r.get(0),
+            )?;
+            Ok((appr, handoff))
+        })
+        .expect("query denied selection status")
+    })
+    .await
+    .expect("join cas deny");
+    assert_eq!(cas_appr_status, "denied");
+    assert_eq!(cas_handoff_status, "denied");
+
+    let (revdel_rid, revdel_sel) = &g_guard_rids[3];
+    let db_revdel = db_path.clone();
+    let revdel_rid_db = revdel_rid.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_revdel, None).expect("open db");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "DELETE FROM improvement_refutation_requests WHERE report_id = ?1",
+                [&revdel_rid_db],
+            )?;
+            Ok(())
+        })
+        .expect("delete refutation request");
+    })
+    .await
+    .expect("join revdel");
+    let (st_revdel, revdel_res) = http_req(
+        port,
+        Method::POST,
+        &format!(
+            "/api/bots/bot-r2-prop/approvals/{}/execute",
+            revdel_sel["approvalId"].as_str().unwrap()
+        ),
+        Some(json!({
+            "decision": "approve",
+            "expectedPayloadSha256": revdel_sel["payloadSha256"],
+            "expectedPolicyEpoch": revdel_sel["policyEpoch"]
+        })),
+    )
+    .await;
+    assert_eq!(st_revdel, StatusCode::CONFLICT, "{revdel_res}");
+    assert_eq!(revdel_res["error"]["code"], "stale_report");
+
+    let (repdel_rid, repdel_sel) = &g_guard_rids[4];
+    let repdel_aid = repdel_sel["approvalId"].as_str().unwrap().to_string();
+    let db_repdel = db_path.clone();
+    let repdel_rid_db = repdel_rid.clone();
+    let repdel_aid_db = repdel_aid.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = af_desk_db::DeskDb::open(&db_repdel, None).expect("open db");
+        let appr_status: String = db
+            .with_write_tx(|tx| {
+                tx.execute(
+                    "DELETE FROM improvement_reports WHERE report_id = ?1",
+                    [&repdel_rid_db],
+                )?;
+                tx.query_row(
+                    "SELECT status FROM bot_approvals WHERE approval_id = ?1",
+                    [&repdel_aid_db],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .expect("delete report and inspect approval");
+        assert_eq!(appr_status, "void");
+    })
+    .await
+    .expect("join repdel");
+    let (st_repdel, repdel_res) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/bot-r2-prop/approvals/{repdel_aid}/execute"),
+        Some(json!({
+            "decision": "approve",
+            "expectedPayloadSha256": repdel_sel["payloadSha256"],
+            "expectedPolicyEpoch": repdel_sel["policyEpoch"]
+        })),
+    )
+    .await;
+    assert_eq!(st_repdel, StatusCode::CONFLICT, "{repdel_res}");
+    assert_eq!(repdel_res["error"]["code"], "stale_report");
 
     handle.shutdown().await;
     fs::remove_dir_all(root).unwrap();

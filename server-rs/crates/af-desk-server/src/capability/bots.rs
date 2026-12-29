@@ -1,5 +1,5 @@
 use super::{
-    Capability, ProbeCtx, Reason, Row, State, Verb, available, computer_control, disabled,
+    Capability, ProbeCtx, Reason, Row, State, Verb, available, computer_control,
     live_browser_available, route,
 };
 
@@ -154,6 +154,6 @@ pub(super) const ROWS: &[Row] = &[
             Verb::Post,
             "/api/projects/*/self-improvement/reports/*/select",
         )],
-        state: disabled,
+        state: project_improvement_state,
     },
 ];

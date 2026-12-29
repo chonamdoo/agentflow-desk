@@ -1658,15 +1658,23 @@ pub(super) async fn verify_mobile_ticket_dispatch_biometric(
         }
     }
     let aid = ticket.approval_id.clone();
-    let (summary, is_signoff_or_doc_draft) = run_db(ctx.db, move |db| {
+    let (summary, is_signoff_or_doc_draft, is_improvement) = run_db(ctx.db, move |db| {
         let summary = db.get_approval_push_summary(&aid)?;
         let is_doc_draft = db
             .is_signoff_or_doc_draft_approval("", &aid)?
             .unwrap_or(false);
-        Ok((summary, is_doc_draft))
+        let is_impr = db.is_improvement_approval(&aid)?;
+        Ok((summary, is_doc_draft, is_impr))
     })
     .await
     .map_err(|err| Box::new(db_error_response(err, &b1)))?;
+    if is_improvement || af_protocol::is_improvement_approval_id(&ticket.approval_id) {
+        return Err(Box::new(ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Improvement approvals cannot be dispatched via action tickets.",
+        )));
+    }
     if is_signoff_or_doc_draft
         || summary
             .as_ref()

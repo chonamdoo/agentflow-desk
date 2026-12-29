@@ -14,9 +14,12 @@ pub use af_desk_db_bots::document_drafts::{
 };
 pub use af_desk_db_bots::project_improvement::{
     ApplyHostRefutationDbInput, CreateImprovementCandidateDbInput, CreateImprovementReportDbInput,
-    CreateImprovementReportDbOutcome, FailImprovementRefutationDbInput, ImprovementCandidateRecord,
-    ImprovementReportRecord, ImprovementSourceMessageRow, MAX_IMPROVEMENT_CANDIDATES_PER_REPORT,
-    REFUTATION_LEASE_TIMEOUT_MS, StartRefutationDbInput, StartRefutationDbOutcome,
+    CreateImprovementReportDbOutcome, DenyImprovementApprovalDbInput,
+    ExecuteGeneralImprovementApprovalDbInput, FailImprovementRefutationDbInput,
+    ImprovementCandidateHandoffInfo, ImprovementCandidateRecord, ImprovementReportRecord,
+    ImprovementSelectionRecord, ImprovementSourceMessageRow, MAX_IMPROVEMENT_CANDIDATES_PER_REPORT,
+    REFUTATION_LEASE_TIMEOUT_MS, SelectImprovementCandidateDbInput,
+    SelectImprovementCandidateDbOutcome, StartRefutationDbInput, StartRefutationDbOutcome,
 };
 pub use af_desk_db_bots::write_bots::*;
 
@@ -1234,5 +1237,62 @@ impl DeskDb {
         input: FailImprovementRefutationDbInput<'_>,
     ) -> Result<bool, DbError> {
         self.bots().fail_improvement_refutation(input)
+    }
+
+    pub fn select_improvement_candidate(
+        &self,
+        input: SelectImprovementCandidateDbInput<'_>,
+    ) -> Result<SelectImprovementCandidateDbOutcome, DbError> {
+        self.bots().select_improvement_candidate(input)
+    }
+
+    pub fn lookup_improvement_selection_by_approval(
+        &self,
+        bot_id: &str,
+        approval_id: &str,
+    ) -> Result<Option<ImprovementSelectionRecord>, DbError> {
+        self.bots()
+            .lookup_improvement_selection_by_approval(bot_id, approval_id)
+    }
+
+    pub fn is_improvement_approval(&self, approval_id: &str) -> Result<bool, DbError> {
+        self.bots().is_improvement_approval(approval_id)
+    }
+
+    pub fn get_improvement_handoff_map(
+        &self,
+        report_id: &str,
+        revision: u64,
+    ) -> Result<std::collections::HashMap<String, ImprovementCandidateHandoffInfo>, DbError> {
+        self.bots().get_improvement_handoff_map(report_id, revision)
+    }
+
+    pub fn deny_improvement_approval(
+        &self,
+        input: DenyImprovementApprovalDbInput<'_>,
+    ) -> Result<Value, DbError> {
+        self.bots().deny_improvement_approval(input)
+    }
+
+    pub fn execute_general_improvement_approval(
+        &self,
+        input: ExecuteGeneralImprovementApprovalDbInput<'_>,
+    ) -> Result<Value, DbError> {
+        self.bots().execute_general_improvement_approval(input)
+    }
+
+    pub fn mark_improvement_selection_handoff(
+        &self,
+        approval_id: &str,
+        status: &str,
+        delegation_id: Option<&str>,
+        handoff_ref: Option<&str>,
+    ) -> Result<(), DbError> {
+        self.bots().mark_improvement_selection_handoff(
+            approval_id,
+            status,
+            delegation_id,
+            handoff_ref,
+        )
     }
 }

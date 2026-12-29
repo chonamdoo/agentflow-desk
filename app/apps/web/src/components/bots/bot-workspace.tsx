@@ -259,6 +259,7 @@ import {
   postBotRoomMessage,
   postResolveBotBrowserWall,
   refuteImprovementCandidate,
+  selectImprovementCandidate,
   type RoomActionKind,
   type RoomActionProposalOption,
   type RoomReplyTarget,
@@ -1432,11 +1433,13 @@ export function BotImprovementReportPanel({
   conversationId,
   initialProjectId = "",
   locked,
+  handoffSupported = false,
 }: {
   readonly botId: string;
   readonly conversationId: string;
   readonly initialProjectId?: string;
   readonly locked: boolean;
+  readonly handoffSupported?: boolean;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -1449,10 +1452,12 @@ export function BotImprovementReportPanel({
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
   const [busyCandidateId, setBusyCandidateId] = useState<string | null>(null);
+  const [selectingCandidateId, setSelectingCandidateId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const submitKeysRef = useRef<Map<string, string>>(new Map());
   const refuteKeysRef = useRef<Map<string, string>>(new Map());
+  const selectKeysRef = useRef<Map<string, string>>(new Map());
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
   const scopeKey = `${botId}|${conversationId}|${initialProjectId}|${projectId}`;
@@ -1488,6 +1493,14 @@ export function BotImprovementReportPanel({
     return next;
   };
 
+  const getStableSelectKey = (intentKey: string): string => {
+    const existing = selectKeysRef.current.get(intentKey);
+    if (existing) return existing;
+    const next = makeStableClientId("select");
+    selectKeysRef.current.set(intentKey, next);
+    return next;
+  };
+
   const fetchReportForSeq = async (pid: string, rid: string, seq: number, reqScope: string) => {
     setLoading(true);
     setError(null);
@@ -1510,6 +1523,7 @@ export function BotImprovementReportPanel({
     const seq = ++requestSeqRef.current;
     setCreating(false);
     setBusyCandidateId(null);
+    setSelectingCandidateId(null);
     await fetchReportForSeq(pid, rid, seq, scopeKey);
   };
 
@@ -1538,6 +1552,7 @@ export function BotImprovementReportPanel({
     const reqScope = scopeKey;
     setLoading(false);
     setBusyCandidateId(null);
+    setSelectingCandidateId(null);
     setCreating(true);
     setError(null);
     setNotice(null);
@@ -1569,6 +1584,7 @@ export function BotImprovementReportPanel({
     const reqScope = scopeKey;
     setLoading(false);
     setCreating(false);
+    setSelectingCandidateId(null);
     setBusyCandidateId(candidateId);
     setError(null);
     setNotice(null);
@@ -1597,7 +1613,68 @@ export function BotImprovementReportPanel({
     }
   };
 
-  const isBusy = loading || creating || busyCandidateId !== null;
+  const requestSelection = async (candidateId: string) => {
+    if (!report || locked || !handoffSupported) return;
+    const targetProjectId = report.projectId;
+    const targetReportId = report.reportId;
+    const targetRevision = report.revision;
+    const intentKey = `${targetProjectId}|${targetReportId}|${targetRevision}|${candidateId}`;
+    const clientMessageId = getStableSelectKey(intentKey);
+    const seq = ++requestSeqRef.current;
+    const reqScope = scopeKey;
+    setLoading(false);
+    setCreating(false);
+    setBusyCandidateId(null);
+    setSelectingCandidateId(candidateId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await selectImprovementCandidate(targetProjectId, targetReportId, {
+        candidateId,
+        expectedRevision: targetRevision,
+        clientMessageId,
+      });
+      if (!isActiveRequest(seq, reqScope)) return;
+      if (!res.ok) {
+        setError(res.error || t("bots.improvement.selectFailed"));
+        return;
+      }
+      selectKeysRef.current.delete(intentKey);
+      setReport((prev) => {
+        if (!prev || prev.reportId !== targetReportId || prev.revision !== targetRevision) {
+          return prev;
+        }
+        return {
+          ...prev,
+          selectedCandidateId: res.data.candidateId,
+          candidates: prev.candidates.map((cand) =>
+            cand.id === res.data.candidateId
+              ? {
+                  ...cand,
+                  approvalId: res.data.approvalId,
+                  handoffStatus: cand.handoffStatus ?? "pending",
+                }
+              : cand,
+          ),
+        };
+      });
+      setNotice(t("bots.improvement.selectRequested"));
+      const refreshed = await getImprovementReport(targetProjectId, targetReportId);
+      if (!isActiveRequest(seq, reqScope)) return;
+      if (refreshed.ok) {
+        setReport(refreshed.data);
+      } else {
+        setError(refreshed.error || t("bots.improvement.loadFailed"));
+      }
+    } finally {
+      if (isActiveRequest(seq, reqScope)) {
+        setSelectingCandidateId(null);
+      }
+    }
+  };
+
+  const isBusy = loading || creating || busyCandidateId !== null || selectingCandidateId !== null;
+  const hasSelectedCandidate = Boolean(report?.selectedCandidateId);
   const canSubmit =
     !locked &&
     !isBusy &&
@@ -1639,6 +1716,7 @@ export function BotImprovementReportPanel({
                 setLoading(false);
                 setCreating(false);
                 setBusyCandidateId(null);
+                setSelectingCandidateId(null);
                 setError(null);
                 setNotice(null);
                 setReport(null);
@@ -1771,7 +1849,24 @@ export function BotImprovementReportPanel({
                           {cand.reasonCode}
                         </p>
                       ) : null}
-                      <div className="pt-1">
+                      {cand.approvalId ? (
+                        <p className="font-mono text-[length:var(--t-2xs)] text-muted-foreground">
+                          {t("bots.improvement.approvalLabel")}: {cand.approvalId}
+                          {cand.handoffStatus === "pending"
+                            ? ` · ${t("bots.improvement.handoffStatus.pending")}`
+                            : cand.handoffStatus === "denied"
+                              ? ` · ${t("bots.improvement.handoffStatus.denied")}`
+                              : cand.handoffStatus === "executed"
+                                ? ` · ${t("bots.improvement.handoffStatus.executed")}`
+                                : cand.handoffStatus === "submitted"
+                                  ? ` · ${t("bots.improvement.handoffStatus.submitted")}`
+                                  : cand.handoffStatus
+                                    ? ` · ${cand.handoffStatus}`
+                                    : ""}
+                          {cand.handoffRef ? ` · ${cand.handoffRef}` : ""}
+                        </p>
+                      ) : null}
+                      <div className="flex flex-wrap gap-1.5 pt-1">
                         <Button
                           type="button"
                           size="sm"
@@ -1783,6 +1878,22 @@ export function BotImprovementReportPanel({
                             ? t("bots.improvement.refuting")
                             : t("bots.improvement.refute")}
                         </Button>
+                        {handoffSupported &&
+                        cand.verdict === "proceed" &&
+                        !cand.approvalId &&
+                        !hasSelectedCandidate ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="default"
+                            disabled={locked || isBusy}
+                            onClick={() => void requestSelection(cand.id)}
+                          >
+                            {selectingCandidateId === cand.id
+                              ? t("bots.improvement.selecting")
+                              : t("bots.improvement.select")}
+                          </Button>
+                        ) : null}
                       </div>
                     </li>
                   ))}
@@ -3088,6 +3199,10 @@ export function BotWorkspace({
   const projectImprovementSupported = isCapabilityAvailable(
     capabilities,
     "bots.project_improvement",
+  );
+  const projectImprovementHandoffSupported = isCapabilityAvailable(
+    capabilities,
+    "bots.project_improvement_handoff",
   );
   const materialsCopy = useMemo(() => getProjectMaterialsCopy(lang), [lang]);
   const ambientQueryClient = useContext(QueryClientContext);
@@ -8505,6 +8620,7 @@ export function BotWorkspace({
                   conversationId={activeConversationId ?? ""}
                   initialProjectId={activeBot.projectId ?? ""}
                   locked={viewOnly || changesLocked || Boolean(bootHold)}
+                  handoffSupported={projectImprovementHandoffSupported}
                 />
               ) : null}
 

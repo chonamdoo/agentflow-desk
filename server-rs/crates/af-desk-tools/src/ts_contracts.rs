@@ -28,7 +28,7 @@ use af_protocol::project_improvement::{
     ImprovementFinding, ImprovementGap, ImprovementMeasurementRecord, ImprovementMessageReportRef,
     ImprovementReport, ImprovementReportSource, ImprovementReportStatus, Observation,
     RefutationVerdict, RefuteImprovementCandidateRequest, RefuteImprovementCandidateResponse,
-    SourceCoverage, Span,
+    SelectImprovementCandidateRequest, SelectImprovementCandidateResponse, SourceCoverage, Span,
 };
 use af_protocol::settings::{
     AfAttachBackoffSettings, AfProgressSettings, ImageEngineSetting, MAX_ATTACHMENTS_PER_MESSAGE,
@@ -244,6 +244,8 @@ pub fn build_default_registry() -> ContractRegistry {
     r.register_type::<RefutationVerdict>("bots.ts");
     r.register_type::<RefuteImprovementCandidateRequest>("bots.ts");
     r.register_type::<RefuteImprovementCandidateResponse>("bots.ts");
+    r.register_type::<SelectImprovementCandidateRequest>("bots.ts");
+    r.register_type::<SelectImprovementCandidateResponse>("bots.ts");
     r.register_type::<SourceCoverage>("bots.ts");
     r.register_type::<Span>("bots.ts");
     r.register_type::<Capabilities>("capabilities.ts");

@@ -39,6 +39,8 @@ import type {
   RefutationVerdict,
   RefuteImprovementCandidateRequest,
   RefuteImprovementCandidateResponse,
+  SelectImprovementCandidateRequest,
+  SelectImprovementCandidateResponse,
 } from "@/generated/contracts";
 import { serverOrigin } from "@/lib/api";
 import { parseRoomOwnerCardsBoundary, RoomOwnerCardWireSchema } from "@/lib/decision-queries";
@@ -1329,6 +1331,7 @@ export async function postBotMessage(
 async function postExecuteBotApproval(params: {
   readonly botId: string;
   readonly approvalId: string;
+  readonly decision: "approve" | "deny";
   readonly expectedPayloadSha256?: string;
   readonly expectedPolicyEpoch?: number;
 }): Promise<
@@ -1342,6 +1345,7 @@ async function postExecuteBotApproval(params: {
         credentials: "include",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          decision: params.decision,
           ...(params.expectedPayloadSha256
             ? { expectedPayloadSha256: params.expectedPayloadSha256 }
             : {}),
@@ -1671,10 +1675,31 @@ export async function dispatchCardTicket(
     return result.ok ? result : { ...result, error: result.error || SERVER_UNREACHABLE_MESSAGE };
   }
 
+  const isImprovementApproval = ticket.approvalId.startsWith("impr_appr_");
+  if (
+    isImprovementApproval &&
+    (ticket.action === "approve" || ticket.action === "deny") &&
+    sourceCard?.botId
+  ) {
+    const executed = await postExecuteBotApproval({
+      botId: sourceCard.botId,
+      approvalId: ticket.approvalId,
+      decision: ticket.action,
+      expectedPayloadSha256: ticket.payloadSha256,
+      expectedPolicyEpoch: ticket.policyEpoch,
+    });
+    if (executed.ok) {
+      const executeOutcome: { ok: true } = { ok: true };
+      return executeOutcome;
+    }
+    return { ok: false, error: executed.error };
+  }
+
   if (ticket.action === "approve" && sourceCard?.botId) {
     const executed = await postExecuteBotApproval({
       botId: sourceCard.botId,
       approvalId: ticket.approvalId,
+      decision: "approve",
       expectedPayloadSha256: ticket.payloadSha256,
       expectedPolicyEpoch: ticket.policyEpoch,
     });
@@ -2632,6 +2657,8 @@ export type {
   RefutationVerdict,
   RefuteImprovementCandidateRequest,
   RefuteImprovementCandidateResponse,
+  SelectImprovementCandidateRequest,
+  SelectImprovementCandidateResponse,
 };
 
 export type ImprovementReportApiResult<T> =
@@ -2718,6 +2745,37 @@ export async function refuteImprovementCandidate(
       | (RefuteImprovementCandidateResponse & { error?: { code?: string; message?: string } })
       | null;
     if (!res.ok || !body || typeof body.reviewTurnId !== "string") {
+      return {
+        ok: false,
+        statusCode: res.status,
+        code: body?.error?.code,
+        error: body?.error?.message ?? `HTTP ${res.status}`,
+      };
+    }
+    return { ok: true, data: body };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function selectImprovementCandidate(
+  projectId: string,
+  reportId: string,
+  payload: SelectImprovementCandidateRequest,
+): Promise<ImprovementReportApiResult<SelectImprovementCandidateResponse>> {
+  try {
+    const res = await fetch(
+      `${serverOrigin}/api/projects/${encodeURIComponent(projectId)}/self-improvement/reports/${encodeURIComponent(reportId)}/select`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    );
+    const body = (await res.json().catch(() => null)) as
+      | (SelectImprovementCandidateResponse & { error?: { code?: string; message?: string } })
+      | null;
+    if (!res.ok || !body || typeof body.approvalId !== "string") {
       return {
         ok: false,
         statusCode: res.status,
