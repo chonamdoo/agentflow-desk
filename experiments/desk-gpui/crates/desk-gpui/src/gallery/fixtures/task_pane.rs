@@ -14,7 +14,7 @@ const LONG_SIDEBAR_ERROR: &str = "https://desk.internal.example.com/api/events/s
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SidebarTasks, SOURCES;
     "typical", Typical, typical, || sv(&["Nara", "코어 저장소", "인증 흐름 정리"]), None;
-    "empty", Empty, empty, || sv(&["Nara", "프로젝트", "새 봇"]), None;
+    "empty", Empty, empty, || sv(&["Nara", "프로젝트", "새 봇", "!id:sidebar-project-0", "!id:sidebar-bot-0"]), None;
     "dense", Dense, dense, || sv(&["Nara", "코어 저장소", "id:sidebar-bot-0", "배포 회의실"]), None;
     "blocked", Blocked, blocked, || sv(&["Nara", "서버와 연결이 끊어졌습니다."]), None;
     "long-text", LongText, long_text, || sv(&["Nara", LONG_SIDEBAR_ERROR]), None;
