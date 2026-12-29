@@ -1489,6 +1489,7 @@ pub type ScopedPairCallback = Arc<dyn Fn(MobileScope, u64) + Send + Sync>;
 pub struct MobilePairingView {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
+    pub display_lang: crate::ui_components::nara::NaraDisplayLang,
     pub network: NetworkStatus,
     pub tailscale: Option<TailscaleStatus>,
     pub tailscale_error: Option<String>,
@@ -1500,6 +1501,7 @@ pub struct MobilePairingView {
     pub loading: bool,
     pub pair_busy: bool,
     pub tailscale_busy: bool,
+    pub pending_tailscale_opt_in: bool,
     pub devices_busy: bool,
     pub tailscale_request_gen: u64,
     pub mobile_pair_request_gen: u64,
@@ -1530,12 +1532,27 @@ struct SetupGuideStepSpec {
     actions: Vec<gpui::Stateful<gpui::Div>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MobilePairingEscapeAction {
+    CancelTailscaleOptIn,
+    CloseModal,
+}
+
+fn mobile_pairing_escape_action(pending_tailscale_opt_in: bool) -> MobilePairingEscapeAction {
+    if pending_tailscale_opt_in {
+        MobilePairingEscapeAction::CancelTailscaleOptIn
+    } else {
+        MobilePairingEscapeAction::CloseModal
+    }
+}
+
 impl MobilePairingView {
     /// Creates a new [`MobilePairingView`] entity state.
     pub fn new(cx: &mut Context<Self>, callbacks: MobilePairingCallbacks) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
+            display_lang: crate::ui_components::nara::NaraDisplayLang::Ko,
             network: NetworkStatus::default(),
             tailscale: None,
             tailscale_error: None,
@@ -1547,6 +1564,7 @@ impl MobilePairingView {
             loading: false,
             pair_busy: false,
             tailscale_busy: false,
+            pending_tailscale_opt_in: false,
             devices_busy: false,
             tailscale_request_gen: 0,
             mobile_pair_request_gen: 0,
@@ -1671,7 +1689,34 @@ impl MobilePairingView {
     fn hide_active_issuance(&mut self, cx: &mut Context<Self>) {
         self.clear_active_issuance();
         self.requested_issuance = None;
+        self.pending_tailscale_opt_in = false;
         cx.notify();
+    }
+
+    pub(super) fn request_tailscale_opt_in(&mut self, cx: &mut Context<Self>) {
+        self.pending_tailscale_opt_in = true;
+        self.error_message = None;
+        cx.notify();
+    }
+
+    pub(super) fn cancel_tailscale_opt_in(&mut self, cx: &mut Context<Self>) {
+        if self.pending_tailscale_opt_in {
+            self.pending_tailscale_opt_in = false;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn confirm_tailscale_opt_in(&mut self, cx: &mut Context<Self>) {
+        if self.tailscale_busy || self.pair_busy || self.network.remote {
+            return;
+        }
+        self.pending_tailscale_opt_in = false;
+        let req_gen = self.begin_tailscale_toggle(true, cx);
+        if let Some(cb) = self.on_toggle_tailscale_scoped.as_ref() {
+            cb(true, ISSUED_PAIR_SCOPE, req_gen);
+        } else {
+            (self.callbacks.on_toggle_tailscale)(true);
+        }
     }
 
     fn active_scope_description(&self) -> &'static str {
@@ -1687,6 +1732,7 @@ impl MobilePairingView {
         self.clear_active_issuance();
         self.requested_issuance = None;
         self.tailscale_busy = false;
+        self.pending_tailscale_opt_in = false;
         self.pair_busy = false;
         self.next_tailscale_request_gen();
         self.next_mobile_pair_request_gen();
@@ -1734,6 +1780,9 @@ impl MobilePairingView {
             || port_changed
         {
             self.clear_active_issuance();
+        }
+        if next_enabled {
+            self.pending_tailscale_opt_in = false;
         }
         self.network = network;
         self.tailscale = tailscale;
@@ -1928,7 +1977,14 @@ impl MobilePairingView {
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" {
             cx.stop_propagation();
-            (self.callbacks.on_close)();
+            match mobile_pairing_escape_action(self.pending_tailscale_opt_in) {
+                MobilePairingEscapeAction::CancelTailscaleOptIn => {
+                    self.cancel_tailscale_opt_in(cx);
+                }
+                MobilePairingEscapeAction::CloseModal => {
+                    (self.callbacks.on_close)();
+                }
+            }
         }
     }
 
@@ -2159,7 +2215,7 @@ impl MobilePairingView {
             ))
             .child(Self::render_pill_button(
                 SharedString::from("pair-hide-qr"),
-                "숨기기",
+                crate::ui_components::nara::UiCopyKey::SettingsPhoneQrHide.text(self.display_lang),
                 true,
                 palette,
                 |this, cx| this.hide_active_issuance(cx),
@@ -2223,7 +2279,18 @@ impl MobilePairingView {
                                 .child(issuance.scope.label_ko()),
                         )
                     })
-                    .child(action_row),
+                    .child(action_row)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(
+                                crate::ui_components::nara::UiCopyKey::SettingsPhoneQrHideNotice
+                                    .text(self.display_lang),
+                            ),
+                    ),
             )
     }
 
@@ -2239,9 +2306,7 @@ impl MobilePairingView {
         let is_busy = self.pair_busy || self.tailscale_busy;
         let (action_bg, action_fg) = primary_action_style(palette, !is_busy && !is_remote);
         let on_issue = self.callbacks.on_issue_mobile_pair.clone();
-        let on_toggle_ts = self.callbacks.on_toggle_tailscale.clone();
         let on_issue_gen = self.on_issue_mobile_pair_gen.clone();
-        let on_toggle_ts_scoped = self.on_toggle_tailscale_scoped.clone();
         let on_issue_sim_fallback = self.callbacks.on_issue_mobile_pair.clone();
         let on_issue_gen_sim_fallback = self.on_issue_mobile_pair_gen.clone();
         let button_label = if !ts_enabled {
@@ -2349,12 +2414,7 @@ impl MobilePairingView {
                                                     on_issue(ISSUED_PAIR_SCOPE);
                                                 }
                                             } else {
-                                                let req_gen = this.begin_tailscale_toggle(true, cx);
-                                                if let Some(cb) = on_toggle_ts_scoped.as_ref() {
-                                                    cb(true, ISSUED_PAIR_SCOPE, req_gen);
-                                                } else {
-                                                    on_toggle_ts(true);
-                                                }
+                                                this.request_tailscale_opt_in(cx);
                                             }
                                         },
                                     ))
@@ -2378,6 +2438,81 @@ impl MobilePairingView {
                     .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg3))
                     .child("원격 기기에서는 보기만 가능합니다. 새 페어링 QR 발급과 연결 변경은 호스트에서 진행하세요."),
+            );
+        }
+
+        if self.pending_tailscale_opt_in && !ts_enabled {
+            let lang = self.display_lang;
+            let (confirm_bg, confirm_fg) = primary_action_style(palette, !is_busy);
+            section = section.child(
+                div()
+                    .id("mobile-tailscale-optin-confirm")
+                    .w_full()
+                    .min_w_0()
+                    .p(px(space::S3_5U))
+                    .rounded(px(radius::LG))
+                    .bg(palette.tint_bg(palette.ember))
+                    .border_1()
+                    .border_color(palette.tint_border(palette.ember))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2_5U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::legacy::T12))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(
+                                crate::ui_components::nara::UiCopyKey::SettingsPhoneOptInTitle
+                                    .text(lang),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .text_color(rgb(palette.fg2))
+                            .child(
+                                crate::ui_components::nara::UiCopyKey::SettingsPhoneOptInBody
+                                    .text(lang),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .id("mobile-tailscale-optin-confirm-btn")
+                                    .px(px(space::S3U))
+                                    .py(px(space::legacy::PX6_5))
+                                    .rounded(px(radius::MD))
+                                    .bg(confirm_bg)
+                                    .text_size(px(type_scale::legacy::T11_5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(confirm_fg)
+                                    .when(!is_busy, |btn| {
+                                        btn.cursor_pointer().on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.confirm_tailscale_opt_in(cx);
+                                            },
+                                        ))
+                                    })
+                                    .child(
+                                        crate::ui_components::nara::UiCopyKey::SettingsPhoneOptInConfirm
+                                            .text(lang),
+                                    ),
+                            )
+                            .child(Self::render_pill_button(
+                                SharedString::from("mobile-tailscale-optin-cancel-btn"),
+                                crate::ui_components::nara::UiCopyKey::SettingsCancel.text(lang),
+                                true,
+                                palette,
+                                |this, cx| this.cancel_tailscale_opt_in(cx),
+                                cx,
+                            )),
+                    ),
             );
         }
 
@@ -4174,6 +4309,18 @@ mod tests {
         assert_ne!(
             readonly.scope.description_ko(),
             ISSUED_PAIR_SCOPE.description_ko()
+        );
+    }
+
+    #[test]
+    fn mobile_pairing_escape_cancels_opt_in_before_closing_modal() {
+        assert_eq!(
+            mobile_pairing_escape_action(true),
+            MobilePairingEscapeAction::CancelTailscaleOptIn
+        );
+        assert_eq!(
+            mobile_pairing_escape_action(false),
+            MobilePairingEscapeAction::CloseModal
         );
     }
 }

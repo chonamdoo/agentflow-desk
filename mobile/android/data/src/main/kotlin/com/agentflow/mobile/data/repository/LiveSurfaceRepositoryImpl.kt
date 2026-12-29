@@ -87,13 +87,65 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
             throw httpFailure(response, "Android 에뮬레이터 목록을 불러오지 못했습니다")
         }
         body.devices
-            .filter {
-                it.platform == LiveSurfaceKind.ANDROID.wire &&
-                    it.state == ANDROID_READY_STATE &&
-                    it.deviceId.startsWith(ANDROID_EMULATOR_PREFIX)
+            .mapNotNull { device ->
+                if (device.platform != LiveSurfaceKind.ANDROID.wire) return@mapNotNull null
+                val id = device.deviceId
+                when {
+                    device.state == ANDROID_READY_STATE && id.startsWith(ANDROID_EMULATOR_PREFIX) ->
+                        LiveSurfaceTarget(
+                            id = id,
+                            name = device.name.ifBlank { id },
+                            isStopped = false,
+                        )
+                    device.state == ANDROID_STOPPED_STATE &&
+                        id.startsWith(ANDROID_AVD_PREFIX) &&
+                        isValidAvdName(id.removePrefix(ANDROID_AVD_PREFIX)) ->
+                        LiveSurfaceTarget(
+                            id = id,
+                            name = device.name.ifBlank { id.removePrefix(ANDROID_AVD_PREFIX) },
+                            isStopped = true,
+                            canBoot = device.canBoot,
+                            bootBlockedReason = device.bootBlockedReason,
+                        )
+                    else -> null
+                }
             }
-            .map { LiveSurfaceTarget(id = it.deviceId, name = it.name.ifBlank { it.deviceId }) }
             .distinctBy { it.id }
+            .sortedBy { it.isStopped }
+    }
+
+    override suspend fun listIosTargets(): Result<List<LiveSurfaceTarget>> = runCatchingSuspend {
+        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        val response = api.listMobileDevices()
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            throw httpFailure(response, "iOS 시뮬레이터 목록을 불러오지 못했습니다")
+        }
+        body.devices
+            .filter {
+                it.platform == LiveSurfaceKind.IOS.wire &&
+                    it.state.equals(IOS_BOOTED_STATE, ignoreCase = true) &&
+                    IOS_UDID_REGEX.matches(it.deviceId)
+            }
+            .map { LiveSurfaceTarget(id = it.deviceId, name = it.name.ifBlank { it.deviceId }, isStopped = false) }
+            .distinctBy { it.id }
+    }
+
+    override suspend fun shutdownDevice(kind: LiveSurfaceKind, targetId: String): Result<Unit> = runCatchingSuspend {
+        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        val allowed = (kind == LiveSurfaceKind.ANDROID && targetId.startsWith(ANDROID_EMULATOR_PREFIX)) ||
+            (kind == LiveSurfaceKind.IOS && IOS_UDID_REGEX.matches(targetId))
+        if (!allowed) {
+            throw LiveSurfaceHttpException(
+                statusCode = 400,
+                message = "이 대상은 전원 종료를 지원하지 않습니다",
+                code = "invalid_target_id",
+            )
+        }
+        val response = api.shutdownMobileDevice(kind.wire, targetId)
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (!response.isSuccessful) throw httpFailure(response, "기기 전원을 끄지 못했습니다")
     }
 
     override suspend fun issueTicket(surfaceId: String): Result<LiveSurfaceTicket> = runCatchingSuspend {
@@ -252,8 +304,23 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
         Result.failure(t)
     }
 
+    private fun isValidAvdName(name: String): Boolean {
+        if (name.isEmpty() || name.length > MAX_AVD_NAME_LENGTH) return false
+        val first = name[0]
+        if (!isAsciiAlphaNumeric(first)) return false
+        return name.all { isAsciiAlphaNumeric(it) || it == '-' || it == '_' || it == '.' }
+    }
+
+    private fun isAsciiAlphaNumeric(ch: Char): Boolean =
+        ch in '0'..'9' || ch in 'A'..'Z' || ch in 'a'..'z'
+
     private companion object {
         const val ANDROID_READY_STATE = "device"
+        const val ANDROID_STOPPED_STATE = "stopped"
+        const val IOS_BOOTED_STATE = "booted"
         const val ANDROID_EMULATOR_PREFIX = "emulator-"
+        const val ANDROID_AVD_PREFIX = "avd:"
+        const val MAX_AVD_NAME_LENGTH = 128
+        val IOS_UDID_REGEX = Regex("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
     }
 }

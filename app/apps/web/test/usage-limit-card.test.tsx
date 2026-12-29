@@ -11,10 +11,11 @@ import type { ReactNode } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ErrorCard } from "@/components/thread/cards/simple-cards";
-import { providerAccountsKey } from "@/lib/api/provider-accounts-api";
+import { providerAccountsKey, providerUsageLimitsKey } from "@/lib/api/provider-accounts-api";
 import { sessionRecordKey, snapshotKey } from "@/lib/queries";
 import { emptyTranscript } from "@/lib/transcript/reducer";
 import { limitResetLabel } from "@/lib/usage-limit";
+import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLocaleStore } from "@/stores/locale";
 import { useSessionLimitsStore } from "@/stores/session-limits";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -30,6 +31,8 @@ const live = vi.hoisted(() => ({
   accountId: "a1" as string | null,
   multiAccount: true,
   accounts: [] as unknown[],
+  usageLimits: undefined as unknown,
+  usageLimitsMode: "seeded" as "seeded" | "pending" | "error",
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -38,7 +41,21 @@ vi.mock("@/lib/api", () => ({
     setSessionAccount: live.switchAccount,
     getSessions: live.getSessions,
     sendMessage: live.send,
-    providerAccounts: { list: async () => ({ accounts: live.accounts }) },
+    providerAccounts: {
+      list: async () => ({ accounts: live.accounts }),
+      getUsageLimits: async () => {
+        if (live.usageLimitsMode === "error") throw new Error("usage limits unavailable");
+        if (live.usageLimitsMode === "pending") return new Promise(() => {});
+        return (
+          live.usageLimits ?? {
+            windows: [],
+            warnPercent: 80,
+            billing: {},
+            summary: { refreshAfterSeconds: 60, entries: [] },
+          }
+        );
+      },
+    },
   }),
 }));
 vi.mock("@tanstack/react-router", () => ({
@@ -154,6 +171,17 @@ let queries: QueryClient;
 function show(latest: boolean | string = true, errorItem: ItemOf<"error"> = item) {
   queries = new QueryClient();
   queries.setQueryData(providerAccountsKey, { accounts: live.accounts });
+  if (live.usageLimitsMode === "seeded") {
+    queries.setQueryData(
+      providerUsageLimitsKey,
+      live.usageLimits ?? {
+        windows: [],
+        warnPercent: 80,
+        billing: {},
+        summary: { refreshAfterSeconds: 60, entries: [] },
+      },
+    );
+  }
   queries.setQueryData(snapshotKey, {
     sessions: [{ id: "s1", title: "earlier", updatedAt: "2026-12-23T00:00:00Z" }],
   });
@@ -179,6 +207,8 @@ beforeEach(() => {
   live.provider = "claude";
   live.accountId = "a1";
   live.multiAccount = true;
+  live.usageLimits = undefined;
+  live.usageLimitsMode = "seeded";
   live.accounts = [
     account("a1", "계정 1", limited()),
     account("a2", "계정 2", { limitingWindowId: "weekly", limitingRemainingPercent: 41 }),
@@ -505,5 +535,377 @@ describe("usage limit card", () => {
       `Nara를 켜 두면 ${limitResetLabel(scheduledAt, "ko")}에 저절로 이어서 해요.`,
     );
     expect(screen.queryByRole("button", { name: "다시 시도하기" })).toBeNull();
+  });
+
+  it("excludes unsupported isolation, unverified isolated dirs, and non-ready auth states while preserving original draft", async () => {
+    const okIsolated = {
+      account: {
+        id: "a-iso-ok",
+        label: "검증됨",
+        providerKind: "codex",
+        authMode: "subscription_cli",
+        profileIsolation: "isolated_dir",
+        enabled: true,
+        archivedAt: null,
+        priority: 0,
+      },
+      status: {
+        authState: "ready",
+        verificationState: "verified",
+        isolationStatus: "isolated_verified",
+        identitySource: "cli_status",
+        quotaSnapshot: {
+          status: "ok",
+          resetsAt: null,
+          worstRemainingPercent: 55,
+          limitingWindowId: "5h",
+          limitingRemainingPercent: 55,
+          limitingResetsAt: inHours(2),
+        },
+      },
+    } as unknown as ProviderAccountWithStatus;
+    const badIso = {
+      account: {
+        ...okIsolated.account,
+        id: "a-iso-bad",
+        label: "격리 미확인",
+      },
+      status: { ...okIsolated.status, isolationStatus: "unverified" },
+    } as unknown as ProviderAccountWithStatus;
+    const unsupportedIso = {
+      account: {
+        ...okIsolated.account,
+        id: "a-iso-unsupported",
+        label: "지원 안 함",
+      },
+      status: { ...okIsolated.status, isolationStatus: "unsupported" },
+    } as unknown as ProviderAccountWithStatus;
+    const staleNeedsLogin = {
+      account: {
+        ...okIsolated.account,
+        id: "a-stale-auth",
+        label: "만료됨",
+      },
+      status: { ...okIsolated.status, authState: "needs_login" },
+    } as unknown as ProviderAccountWithStatus;
+
+    live.provider = "codex";
+    live.accountId = "a-codex-limited";
+    live.multiAccount = true;
+    live.accounts = [
+      {
+        account: { ...okIsolated.account, id: "a-codex-limited", label: "한도 참" },
+        status: { ...okIsolated.status, quotaSnapshot: limited() },
+      } as unknown as ProviderAccountWithStatus,
+      okIsolated,
+      badIso,
+      unsupportedIso,
+      staleNeedsLogin,
+    ];
+
+    useComposerStore.getState().setText("s1", "보존할 초안");
+    const created = { id: "s2", accountId: "a-iso-ok" };
+    live.switchAccount.mockResolvedValue(created);
+    show();
+
+    const choices = screen.getByRole("group", { name: "새 대화에 쓸 계정" });
+    expect([...choices.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
+      "Codex · 검증됨5시간 55% 남음",
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "새 대화 시작하기" }));
+    await waitFor(() => expect(live.navigate).toHaveBeenCalled());
+    expect(getDraft(useComposerStore.getState(), "s1").text).toBe("보존할 초안");
+    expect(getDraft(useComposerStore.getState(), "s2").text).toBe("");
+    useComposerStore.getState().setText("s1", "");
+  });
+
+  it("excludes shared pool, host-shared, same identity, zero-remaining warning, and expired login candidates while normalizing provider aliases", () => {
+    const expiredIso = new Date(Date.now() - 3_600_000).toISOString();
+    const baseAccount = (
+      id: string,
+      label: string,
+      overAccount: Record<string, unknown> = {},
+      overStatus: Record<string, unknown> = {},
+    ) =>
+      ({
+        account: {
+          id,
+          label,
+          providerKind: "claude",
+          authMode: "subscription_cli",
+          profileIsolation: "isolated_dir",
+          enabled: true,
+          archivedAt: null,
+          priority: 0,
+          ...overAccount,
+        },
+        status: {
+          authState: "ready",
+          verificationState: "verified",
+          isolationStatus: "isolated_verified",
+          identitySource: "cli_status",
+          identitySubject: null,
+          identityOrg: null,
+          loginExpiresAt: null,
+          quotaSnapshot: { status: "ok", resetsAt: null, worstRemainingPercent: null },
+          ...overStatus,
+        },
+      }) as unknown as ProviderAccountWithStatus;
+
+    live.provider = "claude";
+    live.accountId = null;
+    live.multiAccount = true;
+    live.accounts = [
+      baseAccount("acc-iso-same-pool", "같은 공유 풀", { providerKind: "claude-code" }),
+      baseAccount(
+        "acc-host-shared",
+        "호스트 공유",
+        { profileIsolation: "host_default" },
+        { isolationStatus: "host_shared" },
+      ),
+      baseAccount(
+        "acc-zero-warning",
+        "잔여 0 경고",
+        {},
+        {
+          quotaSnapshot: {
+            status: "warning",
+            resetsAt: inHours(2),
+            worstRemainingPercent: 0,
+            limitingWindowId: "5h",
+            limitingRemainingPercent: 0,
+            limitingResetsAt: inHours(2),
+          },
+        },
+      ),
+      baseAccount("acc-expired-login", "만료된 로그인", {}, { loginExpiresAt: expiredIso }),
+      baseAccount(
+        "acc-distinct-pool",
+        "별도 계정",
+        { providerKind: "claude-code" },
+        {
+          quotaSnapshot: {
+            status: "ok",
+            resetsAt: inHours(3),
+            worstRemainingPercent: 64,
+            limitingWindowId: "5h",
+            limitingRemainingPercent: 64,
+            limitingResetsAt: inHours(3),
+          },
+        },
+      ),
+    ];
+    live.usageLimits = {
+      windows: [],
+      warnPercent: 80,
+      billing: {},
+      summary: {
+        refreshAfterSeconds: 60,
+        entries: [
+          {
+            provider: "claude",
+            accountId: "default:claude",
+            displayName: "Claude Host",
+            accountLabel: null,
+            source: "host",
+            state: "limited",
+            remainingPercent: 0,
+            observedAt: null,
+            resetsAt: inHours(2),
+            windowId: "5h",
+            sharedPoolId: "pool-host-1",
+          },
+          {
+            provider: "claude",
+            accountId: "acc-iso-same-pool",
+            displayName: "Isolated Same Pool",
+            accountLabel: null,
+            source: "account",
+            state: "unknown",
+            remainingPercent: null,
+            observedAt: null,
+            resetsAt: null,
+            windowId: null,
+            sharedPoolId: "pool-host-1",
+          },
+          {
+            provider: "claude",
+            accountId: "acc-distinct-pool",
+            displayName: "Distinct",
+            accountLabel: null,
+            source: "account",
+            state: "ok",
+            remainingPercent: 64,
+            observedAt: null,
+            resetsAt: inHours(3),
+            windowId: "5h",
+            sharedPoolId: "pool-other-2",
+          },
+        ],
+      },
+    };
+    show();
+    const choices = screen.getByRole("group", { name: "새 대화에 쓸 계정" });
+    expect([...choices.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
+      "Claude · 별도 계정5시간 64% 남음",
+    ]);
+
+    cleanup();
+    live.accountId = "acc-id-limited";
+    live.usageLimits = undefined;
+    live.accounts = [
+      baseAccount(
+        "acc-id-limited",
+        "소진 계정",
+        {},
+        {
+          identitySubject: "subj-1",
+          identityOrg: "org-1",
+          quotaSnapshot: limited(),
+        },
+      ),
+      baseAccount(
+        "acc-id-same",
+        "동일 신원",
+        {},
+        {
+          identitySubject: "subj-1",
+          identityOrg: "org-1",
+        },
+      ),
+      baseAccount(
+        "acc-id-other",
+        "다른 신원",
+        {},
+        {
+          identitySubject: "subj-2",
+          identityOrg: "org-1",
+        },
+      ),
+    ];
+    show();
+    const idChoices = screen.getByRole("group", { name: "새 대화에 쓸 계정" });
+    expect([...idChoices.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
+      "Claude · 다른 신원한도 정보 없음",
+    ]);
+  });
+
+  it("normalizes aliased host default limitedId and fails closed while usage limits are pending or failing", async () => {
+    const isoSamePool = {
+      account: {
+        id: "acc-iso-same-pool",
+        label: "같은 풀 격리",
+        providerKind: "claude",
+        authMode: "subscription_cli",
+        profileIsolation: "isolated_dir",
+        enabled: true,
+        archivedAt: null,
+        priority: 0,
+      },
+      status: {
+        authState: "ready",
+        verificationState: "verified",
+        isolationStatus: "isolated_verified",
+        identitySource: "cli_status",
+        quotaSnapshot: { status: "ok", resetsAt: null, worstRemainingPercent: null },
+      },
+    } as unknown as ProviderAccountWithStatus;
+    const hostShared = {
+      account: {
+        ...isoSamePool.account,
+        id: "acc-host-shared",
+        label: "호스트 공유",
+        profileIsolation: "host_default",
+      },
+      status: { ...isoSamePool.status, isolationStatus: "host_shared" },
+    } as unknown as ProviderAccountWithStatus;
+    const distinct = {
+      account: { ...isoSamePool.account, id: "acc-distinct", label: "독립 계정" },
+      status: {
+        ...isoSamePool.status,
+        quotaSnapshot: {
+          status: "ok",
+          resetsAt: inHours(3),
+          worstRemainingPercent: 70,
+          limitingWindowId: "5h",
+          limitingRemainingPercent: 70,
+          limitingResetsAt: inHours(3),
+        },
+      },
+    } as unknown as ProviderAccountWithStatus;
+
+    live.provider = "claude-code";
+    live.accountId = null;
+    live.multiAccount = true;
+    live.accounts = [isoSamePool, hostShared, distinct];
+    live.usageLimits = {
+      windows: [],
+      warnPercent: 80,
+      billing: {},
+      summary: {
+        refreshAfterSeconds: 60,
+        entries: [
+          {
+            provider: "claude",
+            accountId: "default:claude",
+            displayName: "Claude Host",
+            accountLabel: null,
+            source: "host",
+            state: "limited",
+            remainingPercent: 0,
+            observedAt: null,
+            resetsAt: inHours(2),
+            windowId: "5h",
+            sharedPoolId: "pool-host-alias",
+          },
+          {
+            provider: "claude",
+            accountId: "acc-iso-same-pool",
+            displayName: "Same Pool",
+            accountLabel: null,
+            source: "account",
+            state: "unknown",
+            remainingPercent: null,
+            observedAt: null,
+            resetsAt: null,
+            windowId: null,
+            sharedPoolId: "pool-host-alias",
+          },
+          {
+            provider: "claude",
+            accountId: "acc-distinct",
+            displayName: "Distinct",
+            accountLabel: null,
+            source: "account",
+            state: "ok",
+            remainingPercent: 70,
+            observedAt: null,
+            resetsAt: inHours(3),
+            windowId: "5h",
+            sharedPoolId: "pool-distinct",
+          },
+        ],
+      },
+    };
+    show();
+    const aliasChoices = screen.getByRole("group", { name: "새 대화에 쓸 계정" });
+    expect([...aliasChoices.querySelectorAll("button")].map((b) => b.textContent)).toEqual([
+      "claude-code · 독립 계정5시간 70% 남음",
+    ]);
+
+    cleanup();
+    live.usageLimitsMode = "pending";
+    show();
+    expect(screen.queryByRole("group", { name: "새 대화에 쓸 계정" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "새 대화 시작하기" })).toBeNull();
+
+    cleanup();
+    live.usageLimitsMode = "error";
+    show();
+    await waitFor(() =>
+      expect(queries.getQueryState(providerUsageLimitsKey)?.status).toBe("error"),
+    );
+    expect(screen.queryByRole("group", { name: "새 대화에 쓸 계정" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "새 대화 시작하기" })).toBeNull();
   });
 });

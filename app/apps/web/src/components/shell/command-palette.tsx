@@ -48,6 +48,7 @@ import { isWorkSession } from "@/lib/session-filter";
 import { formatCombo, type ShortcutId, shortcut } from "@/lib/shortcuts";
 import { useToggleRightPanel } from "@/lib/side-chat";
 import { useLayoutStore } from "@/stores/layout";
+import { toggleSidebarRespectingMirror } from "@/stores/live-surface";
 import { useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
 import { PaletteTranscripts, paletteFilter } from "./palette-transcripts";
@@ -437,7 +438,7 @@ function CommandPaletteContent({
             icon={<PanelLeft />}
             label={t("palette.toggleSidebar")}
             keys="sidebar"
-            onSelect={run(layout.toggleSidebar)}
+            onSelect={run(() => toggleSidebarRespectingMirror(layout.toggleSidebar))}
           />
           <Row
             icon={<PanelRight />}

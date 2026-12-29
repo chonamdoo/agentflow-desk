@@ -371,7 +371,10 @@ export function SessionRightStack({
       });
     }
     const files = git.data?.files ?? [];
-    if (hasMeasuredDiff && (diffFiles.length > 0 || files.length > 0 || totalAdditions > 0 || totalDeletions > 0)) {
+    if (
+      hasMeasuredDiff &&
+      (diffFiles.length > 0 || files.length > 0 || totalAdditions > 0 || totalDeletions > 0)
+    ) {
       summaryItems.push({
         id: "diff",
         testId: "overview-row-diff",
@@ -463,11 +466,11 @@ export function SessionRightStack({
   const showHostSection = showOverview && !offline && (pressureKind !== null || hostServersLoaded);
   const activePip = pip && pip.sessionId === sessionId ? pip : null;
   const showStack = showOverview || Boolean(activePip);
-  if (!showStack && !liveSurfaces.dialog) return null;
+  if (!showStack) return null;
 
   const hostHeaderContent = (
     <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
-      <HostLocationRow projectId={session?.projectId ?? undefined} />
+      <HostLocationRow projectId={session?.projectId ?? undefined} sessionId={sessionId} />
       {pressureKind !== null && <HostResourceNote resources={hostResources} variant="stack" />}
       {showHostSection && (
         <HostServersSection
@@ -521,7 +524,6 @@ export function SessionRightStack({
           onOpenChange={setFlowDialogOpen}
         />
       )}
-      {liveSurfaces.dialog}
     </>
   );
 }
@@ -553,6 +555,7 @@ export function RightPanel({
   wide,
   fill = false,
   mobileFullScreen = false,
+  allowCloseButton = false,
   canPinPip = false,
   allowSessionTabs = false,
   onToggleWide,
@@ -562,6 +565,7 @@ export function RightPanel({
   wide?: boolean;
   fill?: boolean;
   mobileFullScreen?: boolean;
+  allowCloseButton?: boolean;
   canPinPip?: boolean;
   allowSessionTabs?: boolean;
   onToggleWide?: () => void;
@@ -708,7 +712,9 @@ export function RightPanel({
       fill={fill}
       mobileFullScreen={mobileFullScreen}
       onToggleWide={onToggleWide}
-      onClose={() => togglePanel(false, sessionId)}
+      onClose={
+        mobileFullScreen || allowCloseButton ? () => togglePanel(false, sessionId) : undefined
+      }
       closeLabel={
         mobileFullScreen ? t("search.back") : locale === "ko" ? "패널 닫기" : "Close panel"
       }
@@ -766,6 +772,7 @@ export function RightPanel({
       <div className="flex h-full min-h-0 flex-col">
         <HostLocationRow
           projectId={session?.projectId ?? undefined}
+          sessionId={sessionId}
           className="px-[var(--s3u)] pt-[var(--s2u)]"
         />
         <div ref={observeBrowser} className="relative flex min-h-0 flex-1 flex-col">

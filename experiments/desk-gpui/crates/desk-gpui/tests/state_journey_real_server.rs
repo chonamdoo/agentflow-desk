@@ -880,10 +880,13 @@ fn focus_visible_pane(app: &DeskApp, window: &mut gpui::Window, cx: &App) {
         app.task_pane.read(cx).focus_handle.focus(window);
         return;
     }
+    if app.settings_open {
+        app.settings_focus.focus(window);
+        return;
+    }
     match app.center_mode {
         CenterMode::Bots => app.bots_pane.read(cx).focus_handle.focus(window),
         CenterMode::Confirm => app.inbox_pane.read(cx).focus_handle.focus(window),
-        CenterMode::Settings => app.settings_focus.focus(window),
         _ => app.thread_pane.read(cx).focus_handle.focus(window),
     }
 }
@@ -2158,11 +2161,11 @@ impl RealJourneyHarness {
                             }
                         }
                         GpuiShortcutStep::OpenSettings => {
-                            let mode = app_entity
-                                .read_with(cx, |a, _| a.center_mode)
-                                .map_err(|e| format!("read mode: {e}"))?;
-                            if mode != CenterMode::Settings {
-                                return Err(format!("secondary-, expected Settings, got {mode:?}"));
+                            let open = app_entity
+                                .read_with(cx, |a, _| a.settings_open)
+                                .map_err(|e| format!("read settings_open: {e}"))?;
+                            if !open {
+                                return Err("secondary-, expected settings overlay open".to_string());
                             }
                         }
                         GpuiShortcutStep::ToggleSidebar => {

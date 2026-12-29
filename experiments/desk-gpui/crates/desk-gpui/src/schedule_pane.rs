@@ -308,6 +308,33 @@ pub fn slice_day_overflow<T>(items: &[T], limit: usize) -> (&[T], usize) {
     }
 }
 
+pub fn resolve_effective_occurrence_status(paused: bool, raw_status: &str) -> &str {
+    if paused
+        && matches!(
+            raw_status.trim().to_ascii_lowercase().as_str(),
+            "upcoming" | "pending"
+        )
+    {
+        "paused"
+    } else {
+        raw_status
+    }
+}
+
+pub fn routine_status_spec(
+    paused: bool,
+    raw_state: &str,
+    lang: NaraDisplayLang,
+) -> (&'static str, &'static str, StatusTone) {
+    if paused || raw_state.trim().eq_ignore_ascii_case("paused") {
+        return ("⏸", lang.text("일시정지", "Paused"), StatusTone::Failed);
+    }
+    match raw_state.trim().to_ascii_lowercase().as_str() {
+        "enabled" | "active" => ("●", lang.text("활성", "Active"), StatusTone::Done),
+        _ => occurrence_status_spec(raw_state, lang),
+    }
+}
+
 /// Maps wire occurrence status strings to glyph, Korean label, and ADR-0008 status tone.
 pub fn occurrence_status_spec(
     status: &str,
@@ -388,7 +415,6 @@ pub struct SchedulePaneCallbacks {
     pub on_new_schedule: Arc<dyn Fn() + Send + Sync>,
     pub on_edit_routine: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_run_routine: Arc<dyn Fn(String, String) + Send + Sync>,
-    pub on_toggle_pause: Arc<dyn Fn(String, String, bool) + Send + Sync>,
     pub on_delete_routine: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_open_bot: Arc<dyn Fn(String) + Send + Sync>,
     pub on_open_automations: Arc<dyn Fn() + Send + Sync>,
@@ -728,6 +754,15 @@ impl SchedulePane {
             .is_some_and(|r| r.paused || r.state.eq_ignore_ascii_case("paused"))
     }
 
+    fn effective_occurrence_status<'a>(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        raw_status: &'a str,
+    ) -> &'a str {
+        resolve_effective_occurrence_status(self.is_routine_paused(bot_id, routine_id), raw_status)
+    }
+
     fn group_occurrences_by_date(&self) -> BTreeMap<CivilDate, Vec<ScheduleOccurrenceItem>> {
         let mut map: BTreeMap<CivilDate, Vec<ScheduleOccurrenceItem>> = BTreeMap::new();
         for item in &self.occurrences {
@@ -1051,7 +1086,9 @@ impl SchedulePane {
                 );
             } else {
                 for (item_ix, occ) in visible.iter().enumerate() {
-                    let (glyph, _, tone) = occurrence_status_spec(&occ.status, lang);
+                    let effective_status =
+                        self.effective_occurrence_status(&occ.bot_id, &occ.routine_id, &occ.status);
+                    let (glyph, _, tone) = occurrence_status_spec(effective_status, lang);
                     let time_str = format_local_hhmm(occ.scheduled_at_ms, self.tz_offset_minutes);
                     let avatar = resolve_bot_avatar(
                         occ.bot_avatar_key.as_deref(),
@@ -1331,9 +1368,10 @@ impl SchedulePane {
             );
         } else {
             for (ix, occ) in day_items.iter().enumerate() {
-                let (glyph, status_label, tone) = occurrence_status_spec(&occ.status, lang);
+                let effective_status =
+                    self.effective_occurrence_status(&occ.bot_id, &occ.routine_id, &occ.status);
+                let (glyph, status_label, tone) = occurrence_status_spec(effective_status, lang);
                 let time_str = format_local_hhmm(occ.scheduled_at_ms, self.tz_offset_minutes);
-                let is_paused = self.is_routine_paused(&occ.bot_id, &occ.routine_id);
                 let avatar = resolve_bot_avatar(
                     occ.bot_avatar_key.as_deref(),
                     &occ.bot_id,
@@ -1342,10 +1380,6 @@ impl SchedulePane {
                 let run_cb = self.callbacks.on_run_routine.clone();
                 let run_bot = occ.bot_id.clone();
                 let run_rt = occ.routine_id.clone();
-
-                let pause_cb = self.callbacks.on_toggle_pause.clone();
-                let pause_bot = occ.bot_id.clone();
-                let pause_rt = occ.routine_id.clone();
 
                 let edit_cb = self.callbacks.on_edit_routine.clone();
                 let edit_bot = occ.bot_id.clone();
@@ -1464,46 +1498,6 @@ impl SchedulePane {
                                             Hsla::from(rgb(palette.fg2)),
                                         ))
                                         .child(lang.text("지금 실행", "Run now")),
-                                )
-                                .child(
-                                    div()
-                                        .id(("schedule-day-pause", ix))
-                                        .px(px(space::S2U))
-                                        .py(px(space::S1U))
-                                        .rounded(px(radius::SM))
-                                        .bg(rgb(palette.s2))
-                                        .hover(|s| s.bg(rgb(palette.s3)))
-                                        .border_1()
-                                        .border_color(rgba(palette.line2))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(space::S1U))
-                                        .text_size(px(type_scale::XS2))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(palette.fg2))
-                                        .whitespace_nowrap()
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, _| {
-                                            pause_cb(
-                                                pause_bot.clone(),
-                                                pause_rt.clone(),
-                                                !is_paused,
-                                            );
-                                        })
-                                        .child(icon_svg(
-                                            if is_paused {
-                                                IconName::Play
-                                            } else {
-                                                IconName::Pause
-                                            },
-                                            11.0,
-                                            Hsla::from(rgb(palette.fg3)),
-                                        ))
-                                        .child(if is_paused {
-                                            lang.text("재개", "Resume")
-                                        } else {
-                                            lang.text("일시정지", "Pause")
-                                        }),
                                 )
                                 .child(
                                     div()
@@ -1763,7 +1757,9 @@ impl SchedulePane {
                     );
 
                 for occ in visible {
-                    let (_, _, tone) = occurrence_status_spec(&occ.status, lang);
+                    let effective_status =
+                        self.effective_occurrence_status(&occ.bot_id, &occ.routine_id, &occ.status);
+                    let (_, _, tone) = occurrence_status_spec(effective_status, lang);
                     let time_str = format_local_hhmm(occ.scheduled_at_ms, self.tz_offset_minutes);
                     cell = cell.child(
                         div()
@@ -1982,12 +1978,11 @@ impl SchedulePane {
 
                 for (ix, routine) in self.routines.iter().enumerate() {
                     let edit_cb = self.callbacks.on_edit_routine.clone();
-                    let pause_cb = self.callbacks.on_toggle_pause.clone();
                     let bot_id = routine.bot_id.clone();
                     let routine_id = routine.routine_id.clone();
-                    let pause_bot = routine.bot_id.clone();
-                    let pause_rt = routine.routine_id.clone();
                     let is_paused = self.is_routine_paused(&routine.bot_id, &routine.routine_id);
+                    let (status_glyph, status_label, status_tone) =
+                        routine_status_spec(is_paused, &routine.state, lang);
                     let del_armed = self.is_pending_delete(&routine.bot_id, &routine.routine_id);
                     let del_bot = routine.bot_id.clone();
                     let del_rt = routine.routine_id.clone();
@@ -2053,41 +2048,12 @@ impl SchedulePane {
                                     .items_center()
                                     .justify_end()
                                     .gap(px(space::S1U))
-                                    .child(
-                                        div()
-                                            .id(("schedule-fallback-pause", ix))
-                                            .px(px(space::legacy::PX7))
-                                            .py(px(space::legacy::PX2_5))
-                                            .rounded(px(radius::SM))
-                                            .bg(rgb(palette.s1))
-                                            .hover(|s| s.bg(rgb(palette.s3)))
-                                            .border_1()
-                                            .border_color(rgba(palette.line))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(space::legacy::PX3))
-                                            .text_size(px(type_scale::XS3))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(palette.fg2))
-                                            .whitespace_nowrap()
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                pause_cb(
-                                                    pause_bot.clone(),
-                                                    pause_rt.clone(),
-                                                    !is_paused,
-                                                );
-                                            })
-                                            .child(if is_paused {
-                                                lang.text("재개", "Resume")
-                                            } else {
-                                                lang.text("일시정지", "Pause")
-                                            }),
-                                    )
+                                    .child(status_pill(
+                                        palette,
+                                        status_glyph,
+                                        status_label,
+                                        status_tone,
+                                    ))
                                     .when(!del_armed, |d| {
                                         let arm_bot = del_bot.clone();
                                         let arm_rt = del_rt.clone();
@@ -2197,7 +2163,14 @@ impl SchedulePane {
                     .gap(px(space::S1_5U));
 
                 for (ix, item) in self.upcoming.iter().enumerate() {
-                    let normalized_status = item.status.trim().to_ascii_lowercase();
+                    let effective_status = self.effective_occurrence_status(
+                        &item.bot_id,
+                        &item.routine_id,
+                        &item.status,
+                    );
+                    let normalized_status = effective_status.trim().to_ascii_lowercase();
+                    let (status_glyph, status_label, status_tone) =
+                        occurrence_status_spec(effective_status, lang);
                     let dot_hex = match normalized_status.as_str() {
                         "failed" | "error" | "missed" => palette.failed,
                         "running" | "waiting" | "pending" | "upcoming" => palette.needs,
@@ -2222,14 +2195,10 @@ impl SchedulePane {
                     );
                     let edit_cb = self.callbacks.on_edit_routine.clone();
                     let run_cb = self.callbacks.on_run_routine.clone();
-                    let pause_cb = self.callbacks.on_toggle_pause.clone();
                     let bot_id = item.bot_id.clone();
                     let routine_id = item.routine_id.clone();
                     let run_bot = item.bot_id.clone();
                     let run_rt = item.routine_id.clone();
-                    let pause_bot = item.bot_id.clone();
-                    let pause_rt = item.routine_id.clone();
-                    let is_paused = self.is_routine_paused(&item.bot_id, &item.routine_id);
                     let del_armed = self.is_pending_delete(&item.bot_id, &item.routine_id);
                     let del_bot = item.bot_id.clone();
                     let del_rt = item.routine_id.clone();
@@ -2310,6 +2279,12 @@ impl SchedulePane {
                                     .items_center()
                                     .justify_end()
                                     .gap(px(space::S1U))
+                                    .child(status_pill(
+                                        palette,
+                                        status_glyph,
+                                        status_label,
+                                        status_tone,
+                                    ))
                                     .child(
                                         div()
                                             .id(("schedule-upcoming-run", ix))
@@ -2341,50 +2316,6 @@ impl SchedulePane {
                                                 Hsla::from(rgb(palette.fg3)),
                                             ))
                                             .child(lang.text("지금 실행", "Run now")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("schedule-upcoming-pause", ix))
-                                            .px(px(space::legacy::PX7))
-                                            .py(px(space::legacy::PX2_5))
-                                            .rounded(px(radius::SM))
-                                            .bg(rgb(palette.s1))
-                                            .hover(|s| s.bg(rgb(palette.s3)))
-                                            .border_1()
-                                            .border_color(rgba(palette.line))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(space::legacy::PX3))
-                                            .text_size(px(type_scale::XS3))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(palette.fg2))
-                                            .whitespace_nowrap()
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                pause_cb(
-                                                    pause_bot.clone(),
-                                                    pause_rt.clone(),
-                                                    !is_paused,
-                                                );
-                                            })
-                                            .child(icon_svg(
-                                                if is_paused {
-                                                    IconName::Play
-                                                } else {
-                                                    IconName::Pause
-                                                },
-                                                10.0,
-                                                Hsla::from(rgb(palette.fg3)),
-                                            ))
-                                            .child(if is_paused {
-                                                lang.text("재개", "Resume")
-                                            } else {
-                                                lang.text("일시정지", "Pause")
-                                            }),
                                     )
                                     .when(!del_armed, |d| {
                                         let arm_bot = del_bot.clone();
@@ -3013,6 +2944,58 @@ mod tests {
             .expect("schedule reload guard");
         let reload = "self.schedule_pane.update(cx,|pane,cx|{pane.reload_current_range(cx);});";
         assert!(when_open.starts_with(reload));
+    }
+
+    #[test]
+    fn paused_routine_marks_upcoming_as_paused_without_altering_active_runs() {
+        assert_eq!(
+            resolve_effective_occurrence_status(true, "upcoming"),
+            "paused"
+        );
+        assert_eq!(
+            resolve_effective_occurrence_status(true, "pending"),
+            "paused"
+        );
+        assert_eq!(
+            resolve_effective_occurrence_status(true, "needs_you"),
+            "needs_you"
+        );
+        assert_eq!(
+            resolve_effective_occurrence_status(true, "missed"),
+            "missed"
+        );
+        assert_eq!(
+            resolve_effective_occurrence_status(true, "skipped"),
+            "skipped"
+        );
+        assert_eq!(
+            resolve_effective_occurrence_status(true, "cancelled"),
+            "cancelled"
+        );
+        assert_eq!(
+            resolve_effective_occurrence_status(true, "running"),
+            "running"
+        );
+        assert_eq!(
+            resolve_effective_occurrence_status(true, "completed"),
+            "completed"
+        );
+        assert_eq!(
+            resolve_effective_occurrence_status(true, "failed"),
+            "failed"
+        );
+        assert_eq!(
+            resolve_effective_occurrence_status(false, "upcoming"),
+            "upcoming"
+        );
+        assert_eq!(
+            routine_status_spec(false, "enabled", NaraDisplayLang::Ko).1,
+            "활성"
+        );
+        assert_eq!(
+            routine_status_spec(true, "enabled", NaraDisplayLang::Ko).1,
+            "일시정지"
+        );
     }
 }
 

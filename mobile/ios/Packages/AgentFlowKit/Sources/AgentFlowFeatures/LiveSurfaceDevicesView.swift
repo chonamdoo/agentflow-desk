@@ -85,22 +85,31 @@ public struct LiveSurfaceDevicesView: View {
                     if !others.isEmpty {
                         VStack(spacing: 0) {
                             ForEach(others) { choice in
+                                let rowStatus = viewModel.statusText(of: choice)
+                                let rowA11y = choice.unavailableReason.map {
+                                    "\(choice.name), \(choice.kind.categoryKo), \(rowStatus), \($0)"
+                                } ?? "\(choice.name), \(choice.kind.categoryKo), \(rowStatus)"
                                 NaraRow(
                                     title: choice.name,
                                     subtitle: choice.kind.categoryKo,
-                                    trailingText: viewModel.statusText(of: choice),
+                                    trailingText: rowStatus,
                                     action: { open(choice) },
                                     leading: { icon(choice.kind, palette: palette) }
                                 )
-                                .disabled(viewModel.openingChoice != nil)
+                                .disabled(choice.unavailableReason != nil || viewModel.openingChoice != nil)
+                                .accessibilityLabel(rowA11y)
                                 .accessibilityIdentifier("live-surface-device-\(choice.id)")
                             }
                         }
                     }
                     ForEach(blocked) { choice in
-                        NaraNote(message: choice.kind.labelKo, reason: choice.unavailableReason)
+                        NaraNote(message: choice.targetId == nil ? choice.kind.labelKo : choice.name, reason: choice.unavailableReason)
                             .accessibilityElement(children: .combine)
-                            .accessibilityIdentifier("live-surface-reason-\(choice.kind.rawValue)")
+                            .accessibilityIdentifier(
+                                choice.targetId == nil
+                                    ? "live-surface-reason-\(choice.kind.rawValue)"
+                                    : "live-surface-reason-\(choice.id)"
+                            )
                     }
                     Text(footer)
                         .font(AgentFlowFont.xxs)
@@ -136,6 +145,7 @@ public struct LiveSurfaceDevicesView: View {
 
     private func tile(_ choice: LiveSurfaceChoice, palette: AgentFlowPalette) -> some View {
         let isBlocked = choice.unavailableReason != nil
+        let isDimmed = isBlocked || choice.requiresBoot
         let isOpening = viewModel.openingChoice?.id == choice.id
         let status = viewModel.statusText(of: choice)
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
@@ -149,6 +159,7 @@ public struct LiveSurfaceDevicesView: View {
                             ProgressView()
                         } else {
                             icon(choice.kind, palette: palette)
+                                .opacity(isDimmed ? AgentFlowOpacity.disabled : 1)
                         }
                     }
                     .frame(maxWidth: .infinity, minHeight: AgentFlowSpace.u9 * 2, maxHeight: AgentFlowSpace.u9 * 2)
@@ -172,7 +183,10 @@ public struct LiveSurfaceDevicesView: View {
         }
         .buttonStyle(.plain)
         .disabled(isBlocked || viewModel.openingChoice != nil)
-        .accessibilityLabel("\(choice.name), \(choice.kind.categoryKo), \(status)")
+        .accessibilityLabel(
+            choice.unavailableReason.map { "\(choice.name), \(choice.kind.categoryKo), \(status), \($0)" }
+                ?? "\(choice.name), \(choice.kind.categoryKo), \(status)"
+        )
         .accessibilityIdentifier("live-surface-tile-\(choice.kind.rawValue)")
     }
 }

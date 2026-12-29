@@ -340,20 +340,35 @@ const settingsSectionRoute = createRoute({
   path: "/settings/$section",
   validateSearch: (
     s: Record<string, unknown>,
-  ): { tab?: "accounts" | "cli-updates" | ConnectionsTab } => {
+  ): {
+    tab?: "accounts" | "cli-updates" | ConnectionsTab;
+    bot?: string;
+    routine?: string;
+  } => {
+    const out: {
+      tab?: "accounts" | "cli-updates" | ConnectionsTab;
+      bot?: string;
+      routine?: string;
+    } = {};
     if (s.tab === "cli-updates" || s.tab === "accounts" || isConnectionsTab(s.tab)) {
-      return { tab: s.tab };
+      out.tab = s.tab;
     }
-    return {};
+    const bot = text(s.bot);
+    const routine = text(s.routine);
+    if (bot) out.bot = bot;
+    if (routine) out.routine = routine;
+    return out;
   },
   component: withPage(SettingsPage, function Settings() {
     const { section } = settingsSectionRoute.useParams();
-    const { tab } = settingsSectionRoute.useSearch();
+    const { tab, bot, routine } = settingsSectionRoute.useSearch();
     return (
       <SettingsPage
         section={section}
         providerTab={tab === "accounts" || tab === "cli-updates" ? tab : undefined}
         connectionsTab={isConnectionsTab(tab) ? tab : undefined}
+        scheduleBotId={bot}
+        scheduleRoutineId={routine}
       />
     );
   }),

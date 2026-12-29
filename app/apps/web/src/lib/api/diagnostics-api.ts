@@ -163,7 +163,7 @@ export function sanitizeActiveEnvResponse(raw: unknown): SafeActiveEnv {
 interface OriginRunnerStatusOptions {
   readonly signal?: AbortSignal;
   readonly onUnauthorized?: (code: string) => void;
-  readonly onAuthLoss?: (status: 401 | 403) => void;
+  readonly onAuthLoss?: (status: 401 | 403, code?: string) => void;
 }
 
 export async function fetchOriginRunnerStatus(
@@ -221,7 +221,7 @@ export function httpDiagnosticsApi(
   probeTicketedWs: (signal?: AbortSignal) => Promise<WsTicketProbeResult>,
   authCallbacks?: {
     readonly onUnauthorized?: (code: string) => void;
-    readonly onAuthLoss?: (status: 401 | 403) => void;
+    readonly onAuthLoss?: (status: 401 | 403, code?: string) => void;
   },
 ): DiagnosticsApi {
   return {

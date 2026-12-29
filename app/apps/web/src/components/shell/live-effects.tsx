@@ -23,10 +23,12 @@ import { platform } from "@/lib/platform";
 import { setupKey, snapshotKey, useSnapshot } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { isDeletingSessionLocally } from "@/lib/session-actions";
+import { getSnapshotHost } from "@/lib/snapshot-inbox";
 import { startReadAloud } from "@/lib/voice/read-aloud";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
-import { useSessionReadStore } from "@/stores/session-read";
+import { resolveSessionReadScope, useSessionReadStore } from "@/stores/session-read";
 import { getThemeRuntimeMeta, hydrateThemeFromServer, type ThemePreference } from "@/stores/theme";
 import { SIDEBAR_BOTS_QUERY_KEY } from "./sidebar/sidebar-bots";
 import { useAttention } from "./use-attention";
@@ -58,6 +60,11 @@ export function LiveEffects() {
   const router = useRouter({ warn: false });
   const { data } = useSnapshot();
   const activeSessionId = useLayoutStore((s) => s.activeRightSessionId);
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
+  const draftScope = useConnectionStore((s) => s.draftScope);
+  const accountScope = useConnectionStore((s) => s.accountScope);
+  const auth = useConnectionStore((s) => s.auth);
+  const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
   const syncSessionRead = useSessionReadStore((s) => s.syncSnapshot);
   const openCount = data?.inbox.filter((i) => i.status === "open").length ?? 0;
   const serverLanguage = data?.settings.appearance.language;
@@ -68,7 +75,15 @@ export function LiveEffects() {
 
   useEffect(() => {
     if (data?.sessions) {
-      syncSessionRead(data.sessions, activeSessionId ?? undefined);
+      const snapshotHost = getSnapshotHost(queryClient);
+      const readScope = resolveSessionReadScope({
+        draftScope,
+        accountScope,
+        identitySettled: auth === "ok" && !checkingDrafts,
+      });
+      if (readScope !== null && (snapshotHost === undefined || snapshotHost === hostInstanceId)) {
+        syncSessionRead(data.sessions, activeSessionId ?? undefined, readScope);
+      }
     }
     if (serverLanguage && lastSyncedLanguageRef.current !== serverLanguage) {
       lastSyncedLanguageRef.current = serverLanguage;
@@ -89,7 +104,19 @@ export function LiveEffects() {
         }
       }
     }
-  }, [data?.sessions, activeSessionId, syncSessionRead, serverLanguage, serverTheme]);
+  }, [
+    queryClient,
+    data?.sessions,
+    activeSessionId,
+    hostInstanceId,
+    draftScope,
+    accountScope,
+    auth,
+    checkingDrafts,
+    syncSessionRead,
+    serverLanguage,
+    serverTheme,
+  ]);
 
   useEffect(() => platform.setBadge(openCount), [openCount]);
   // After the badge, so a flashing title is redrawn on top of it.

@@ -237,7 +237,7 @@ private final class URLSessionLiveSurfaceWebSocketTask: LiveSurfaceWebSocketTask
     }
 }
 
-public final class LiveSurfaceClient: LiveSurfaceClientProtocol, Sendable {
+public final class LiveSurfaceClient: LiveSurfaceClientProtocol, LiveSurfaceDevicePowerClientProtocol, Sendable {
     private let api: AgentFlowAPIClient
     private let profileStore: RemoteProfileStore
     private let boundHost: RemoteHostProfile?
@@ -392,6 +392,26 @@ public final class LiveSurfaceClient: LiveSurfaceClientProtocol, Sendable {
             )
             return envelope.devices
         }
+    }
+
+    public func shutdownDevice(platform: LiveSurfaceKind, deviceId: String) async throws {
+        guard LiveSurfaceDevice.canShutdown(kind: platform, deviceId: deviceId) else {
+            throw DomainError.invalidInput("이 기기는 전원 종료를 지원하지 않아요.")
+        }
+        let encodedId = try Self.encodeSegment(deviceId, field: "deviceId")
+        let _: ShutdownEnvelope = try await execute(write: true) { context in
+            struct EmptyBody: Encodable {}
+            return try await api.post(
+                baseURL: context.profile.baseURL,
+                path: "/api/qa/mobile/devices/\(platform.rawValue)/\(encodedId)/shutdown",
+                body: EmptyBody(),
+                bearerToken: context.token
+            )
+        }
+    }
+
+    private struct ShutdownEnvelope: Decodable {
+        let ok: Bool?
     }
 
     public func webSocketURL(surfaceId: String, ticket: String) async -> URL? {

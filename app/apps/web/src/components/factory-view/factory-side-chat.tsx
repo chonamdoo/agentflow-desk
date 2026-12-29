@@ -38,7 +38,7 @@ export function FactorySideChat({ projectId }: { projectId: string }) {
     <div ref={holdPanel} className="flex shrink-0">
       {asked && column && columnOpen && (
         <div className="flex" style={{ width: RIGHT.min }}>
-          <RightPanel sessionId={asked} width={RIGHT.min} />
+          <RightPanel sessionId={asked} width={RIGHT.min} allowCloseButton />
         </div>
       )}
       {asked && !column && (
@@ -59,7 +59,7 @@ export function FactorySideChat({ projectId }: { projectId: string }) {
             <SheetDescription className="sr-only">
               {t(hasSideChat ? "sideChat.readOnly" : "childThread.talkElsewhere")}
             </SheetDescription>
-            <RightPanel sessionId={asked} width="100%" />
+            <RightPanel sessionId={asked} width="100%" allowCloseButton />
           </SheetContent>
         </Sheet>
       )}
