@@ -394,6 +394,9 @@ pub async fn handle(
                         ctx.skip_csp,
                     ));
                 }
+                if let Err(resp) = runtime_settings::validate_optional_host_body(&body, ctx) {
+                    return Some(resp);
+                }
                 if let Some(rejection) = reserved_account_id_rejection(&body, ctx) {
                     return Some(rejection);
                 }
@@ -1128,11 +1131,8 @@ pub async fn handle(
                                 ctx.skip_csp,
                             ));
                         }
-                        if let Err(resp) = runtime_settings::validate_optional_host_fields(
-                            body.get("hostKind").and_then(Value::as_str),
-                            body.get("hostId").and_then(Value::as_str),
-                            ctx,
-                        ) {
+                        if let Err(resp) = runtime_settings::validate_optional_host_body(&body, ctx)
+                        {
                             return Some(resp);
                         }
                         if runtime_settings::account_has_running_turn(ctx.state, &id) {

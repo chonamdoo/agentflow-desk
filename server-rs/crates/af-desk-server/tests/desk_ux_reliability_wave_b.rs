@@ -1301,3 +1301,335 @@ async fn g17_isolated_cli_rejects_traversal_symlink_mkdir_fail_and_recovers_on_l
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn provider_account_create_and_patch_validate_host_fields_before_mutation() {
+    let root = unique_temp_dir("account-create-host-validation");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(data_dir.join("profiles")).expect("data profiles");
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.7.14-host-val".to_string(),
+        instance_id: "inst-host-val".to_string(),
+        attach_port: None,
+        headless_host: true,
+        enable_ssh_attach: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+
+    let srv = spawn_server_with_isolated_discovery(cfg, root.join("home"), root.join("bin"), true)
+        .await
+        .expect("spawn");
+    let port = srv.port();
+
+    let (st_rt, rt_body) =
+        http_req(port, Method::GET, "/api/providers/runtime-settings", None).await;
+    assert_eq!(st_rt, StatusCode::OK, "{rt_body}");
+    let host_kind = rt_body["host"]["hostKind"]
+        .as_str()
+        .expect("hostKind")
+        .to_string();
+    let host_id = rt_body["host"]["hostId"]
+        .as_str()
+        .expect("hostId")
+        .to_string();
+    let other_host_kind = if host_kind == "cloud_vm" {
+        "local_mac"
+    } else {
+        "cloud_vm"
+    };
+
+    let bad_cases = [
+        (
+            "bad-host-kind",
+            json!({
+                "id": "acc-bad-host-kind",
+                "providerKind": "claude",
+                "label": "Bad Host Kind",
+                "authMode": "api_key",
+                "apiKey": "sk-test-must-not-persist",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/acc-bad-host-kind",
+                "hostKind": other_host_kind,
+                "hostId": host_id,
+            }),
+            StatusCode::CONFLICT,
+            "host_mismatch",
+            Some("profiles/acc-bad-host-kind"),
+        ),
+        (
+            "bad-host-id",
+            json!({
+                "id": "acc-bad-host-id",
+                "providerKind": "claude",
+                "label": "Bad Host Id",
+                "authMode": "api_key",
+                "apiKey": "sk-test-must-not-persist",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/acc-bad-host-id",
+                "hostKind": host_kind,
+                "hostId": "wrong-host-id",
+            }),
+            StatusCode::CONFLICT,
+            "host_mismatch",
+            Some("profiles/acc-bad-host-id"),
+        ),
+        (
+            "unknown-host-kind",
+            json!({
+                "id": "acc-unknown-host-kind",
+                "providerKind": "claude",
+                "label": "Unknown Host Kind",
+                "authMode": "api_key",
+                "apiKey": "sk-test-must-not-persist",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/acc-unknown-host-kind",
+                "hostKind": "unknown_host",
+            }),
+            StatusCode::BAD_REQUEST,
+            "invalid_host_kind",
+            Some("profiles/acc-unknown-host-kind"),
+        ),
+        (
+            "non-string-host-kind",
+            json!({
+                "id": "acc-non-string-host-kind",
+                "providerKind": "claude",
+                "label": "Non String Host Kind",
+                "authMode": "api_key",
+                "apiKey": "sk-test-must-not-persist",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/acc-non-string-host-kind",
+                "hostKind": 123,
+            }),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            Some("profiles/acc-non-string-host-kind"),
+        ),
+        (
+            "non-string-host-id",
+            json!({
+                "id": "acc-non-string-host-id",
+                "providerKind": "claude",
+                "label": "Non String Host Id",
+                "authMode": "api_key",
+                "apiKey": "sk-test-must-not-persist",
+                "profileIsolation": "isolated_dir",
+                "profileDir": "profiles/acc-non-string-host-id",
+                "hostId": 456,
+            }),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            Some("profiles/acc-non-string-host-id"),
+        ),
+        (
+            "default-dir-wrong-host",
+            json!({
+                "id": "acc-default-dir-wrong-host",
+                "providerKind": "claude",
+                "label": "Default Dir Wrong Host",
+                "authMode": "api_key",
+                "apiKey": "sk-test-must-not-persist",
+                "profileIsolation": "isolated_dir",
+                "hostId": "wrong-host-id",
+            }),
+            StatusCode::CONFLICT,
+            "host_mismatch",
+            Some("profiles/acc-default-dir-wrong-host"),
+        ),
+        (
+            "host-default-wrong-host",
+            json!({
+                "id": "acc-host-default-wrong-host",
+                "providerKind": "claude",
+                "label": "Host Default Wrong Host",
+                "authMode": "subscription_cli",
+                "profileIsolation": "host_default",
+                "hostId": "wrong-host-id",
+            }),
+            StatusCode::CONFLICT,
+            "host_mismatch",
+            None,
+        ),
+    ];
+
+    for (name, payload, expected_status, expected_code, profile_rel) in bad_cases {
+        let (st, err_body) =
+            http_req(port, Method::POST, "/api/provider-accounts", Some(payload)).await;
+        assert_eq!(st, expected_status, "{name}: {err_body}");
+        assert_eq!(
+            err_body["error"]["code"], expected_code,
+            "{name}: {err_body}"
+        );
+        if let Some(rel) = profile_rel {
+            assert!(
+                !data_dir.join(rel).exists(),
+                "{name}: dir must not be created"
+            );
+        }
+        assert!(
+            !data_dir.join("secrets.json").exists(),
+            "{name}: secrets.json must not be created"
+        );
+    }
+
+    let (st_list_empty, list_empty) =
+        http_req(port, Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(st_list_empty, StatusCode::OK);
+    assert_eq!(
+        list_empty["accounts"].as_array().expect("accounts").len(),
+        0,
+        "{list_empty}"
+    );
+
+    let (st_ok_host, created_host) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "acc-host-ok",
+            "providerKind": "claude",
+            "label": "Valid Host",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-host-ok",
+            "hostKind": host_kind,
+            "hostId": host_id,
+        })),
+    )
+    .await;
+    assert_eq!(st_ok_host, StatusCode::CREATED, "{created_host}");
+    assert_eq!(created_host["account"]["id"], "acc-host-ok");
+    assert!(data_dir.join("profiles/acc-host-ok").is_dir());
+
+    let (st_ok_omit, created_omit) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "acc-host-omit",
+            "providerKind": "codex",
+            "label": "Omitted Host",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-host-omit",
+        })),
+    )
+    .await;
+    assert_eq!(st_ok_omit, StatusCode::CREATED, "{created_omit}");
+    assert_eq!(created_omit["account"]["id"], "acc-host-omit");
+    assert!(data_dir.join("profiles/acc-host-omit").is_dir());
+
+    let (st_conflict, conflict_body) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "acc-host-conflict",
+            "providerKind": "codex",
+            "label": "Conflict Host",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-host-ok",
+            "hostKind": host_kind,
+            "hostId": host_id,
+        })),
+    )
+    .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT, "{conflict_body}");
+    assert_eq!(conflict_body["error"]["code"], "profile_dir_conflict");
+
+    for (name, payload, expected_status, expected_code) in [
+        (
+            "patch-bad-host-id",
+            json!({
+                "profileDir": "profiles/acc-host-moved",
+                "hostKind": host_kind,
+                "hostId": "wrong-host-id",
+            }),
+            StatusCode::CONFLICT,
+            "host_mismatch",
+        ),
+        (
+            "patch-unknown-host-kind",
+            json!({
+                "profileDir": "profiles/acc-host-moved",
+                "hostKind": "unknown_host",
+            }),
+            StatusCode::BAD_REQUEST,
+            "invalid_host_kind",
+        ),
+        (
+            "patch-non-string-host-kind",
+            json!({
+                "profileDir": "profiles/acc-host-moved",
+                "hostKind": 123,
+            }),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            "patch-conflict",
+            json!({
+                "profileDir": "profiles/acc-host-ok",
+                "hostKind": host_kind,
+                "hostId": host_id,
+            }),
+            StatusCode::CONFLICT,
+            "profile_dir_conflict",
+        ),
+    ] {
+        let (st, err_body) = http_req(
+            port,
+            Method::PATCH,
+            "/api/provider-accounts/acc-host-omit",
+            Some(payload),
+        )
+        .await;
+        assert_eq!(st, expected_status, "{name}: {err_body}");
+        assert_eq!(
+            err_body["error"]["code"], expected_code,
+            "{name}: {err_body}"
+        );
+    }
+
+    let (st_after_bad_patch, after_bad_patch) =
+        http_req(port, Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(st_after_bad_patch, StatusCode::OK);
+    let acc_omit = after_bad_patch["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .find(|entry| entry["account"]["id"] == "acc-host-omit")
+        .expect("acc-host-omit");
+    assert_eq!(acc_omit["account"]["profileDir"], "profiles/acc-host-omit");
+
+    let (st_patch_ok, patch_ok) = http_req(
+        port,
+        Method::PATCH,
+        "/api/provider-accounts/acc-host-omit",
+        Some(json!({
+            "profileDir": "profiles/acc-host-moved",
+            "hostKind": host_kind,
+            "hostId": host_id,
+        })),
+    )
+    .await;
+    assert_eq!(st_patch_ok, StatusCode::OK, "{patch_ok}");
+    assert_eq!(patch_ok["account"]["profileDir"], "profiles/acc-host-moved");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
