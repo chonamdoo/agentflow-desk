@@ -371,7 +371,10 @@ export function SessionRightStack({
       });
     }
     const files = git.data?.files ?? [];
-    if (hasMeasuredDiff && (diffFiles.length > 0 || files.length > 0 || totalAdditions > 0 || totalDeletions > 0)) {
+    if (
+      hasMeasuredDiff &&
+      (diffFiles.length > 0 || files.length > 0 || totalAdditions > 0 || totalDeletions > 0)
+    ) {
       summaryItems.push({
         id: "diff",
         testId: "overview-row-diff",
@@ -467,7 +470,7 @@ export function SessionRightStack({
 
   const hostHeaderContent = (
     <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
-      <HostLocationRow projectId={session?.projectId ?? undefined} />
+      <HostLocationRow projectId={session?.projectId ?? undefined} sessionId={sessionId} />
       {pressureKind !== null && <HostResourceNote resources={hostResources} variant="stack" />}
       {showHostSection && (
         <HostServersSection
@@ -769,6 +772,7 @@ export function RightPanel({
       <div className="flex h-full min-h-0 flex-col">
         <HostLocationRow
           projectId={session?.projectId ?? undefined}
+          sessionId={sessionId}
           className="px-[var(--s3u)] pt-[var(--s2u)]"
         />
         <div ref={observeBrowser} className="relative flex min-h-0 flex-1 flex-col">

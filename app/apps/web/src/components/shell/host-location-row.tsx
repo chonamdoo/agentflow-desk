@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Check, ChevronRight, Cloud, Laptop, Server } from "lucide-react";
 import { useState } from "react";
+import { ExecutionComputerPanel } from "@/components/shell/execution-computer-panel";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useClient } from "@/lib/api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
@@ -41,16 +42,19 @@ function formatRunnerState(
 export function HostLocationRow({
   className,
   projectId,
+  sessionId,
   onSelect,
 }: {
   className?: string;
   projectId?: string;
+  sessionId?: string;
   onSelect?: () => void;
 }) {
   const { t } = useI18n();
   const client = useClient();
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const currentProject = useProject(projectId);
   const { setExecutionBackend } = useProjectActions();
   const viewOnly = useConnectionStore((s) => s.viewOnly);
@@ -65,8 +69,7 @@ export function HostLocationRow({
   });
   const backendsQuery = useQuery({
     queryKey: ["execution-backends", "host-switcher", projectId ?? "global"],
-    queryFn: () =>
-      client.executionBackends(projectId ? { projectId } : undefined),
+    queryFn: () => client.executionBackends(projectId ? { projectId } : undefined),
     enabled: !onSelect && open,
     staleTime: 30_000,
     retry: false,
@@ -117,128 +120,148 @@ export function HostLocationRow({
   }
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          data-testid="host-location-row"
-          data-host-location={local ? "local" : "remote"}
-          aria-label={label}
-          title={label}
-          className={triggerClass}
+    <>
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger asChild>
+          <button
+            type="button"
+            data-testid="host-location-row"
+            data-host-location={local ? "local" : "remote"}
+            aria-label={label}
+            title={label}
+            className={triggerClass}
+          >
+            {triggerContent}
+          </button>
+        </PopoverTrigger>
+        <PopoverContent
+          align="start"
+          data-testid="host-switcher-popover"
+          className="w-64 gap-1 p-[var(--s2u)]"
         >
-          {triggerContent}
-        </button>
-      </PopoverTrigger>
-      <PopoverContent
-        align="start"
-        data-testid="host-switcher-popover"
-        className="w-64 gap-1 p-[var(--s2u)]"
-      >
-        <p className="px-[var(--s2u)] pb-[var(--s1u)] text-[length:var(--t-2xs)] font-medium text-[var(--fg4)]">
-          {t("hostLocation.switcherTitle")}
-        </p>
-        <button
-          type="button"
-          data-testid="host-switcher-current"
-          aria-current={currentBackend === "local" ? "true" : undefined}
-          disabled={currentBackend !== "local" && !canSwitchBackend}
-          onClick={() => {
-            if (currentProject && currentBackend !== "local" && canSwitchBackend) {
-              void setExecutionBackend(currentProject, "local");
-            }
-            setOpen(false);
-          }}
-          className={cn(
-            "nara-focus-inset flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)] disabled:cursor-default disabled:opacity-50",
-            currentBackend === "local" && "bg-[var(--sel)]",
-          )}
-        >
-          <Icon className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
-          <span className="min-w-0 flex-1 truncate">{label}</span>
-          {currentBackend === "local" && (
-            <Check className="size-3.5 shrink-0 text-[var(--fg)]" aria-hidden="true" />
-          )}
-        </button>
-        {extraBackends.map((backend) => {
-          const backendId = backend.id ?? backend.backend;
-          const isSelected = Boolean(currentProject) && currentBackend === backend.backend;
-          const unavailableReason = [backend.reason, backend.fix].filter(Boolean).join(". ");
-          const disabled = !backend.available || (Boolean(currentProject) && !canSwitchBackend);
-          return (
-            <button
-              key={backendId}
-              type="button"
-              data-testid={`host-switcher-backend-${backendId}`}
-              aria-current={isSelected ? "true" : undefined}
-              disabled={disabled}
-              title={unavailableReason || undefined}
-              onClick={() => {
-                if (currentProject) {
-                  if (!isSelected) {
-                    void setExecutionBackend(currentProject, backend.backend);
+          <p className="px-[var(--s2u)] pb-[var(--s1u)] text-[length:var(--t-2xs)] font-medium text-[var(--fg4)]">
+            {t("hostLocation.switcherTitle")}
+          </p>
+          <button
+            type="button"
+            data-testid="host-switcher-current"
+            aria-current={currentBackend === "local" ? "true" : undefined}
+            disabled={currentBackend !== "local" && !canSwitchBackend}
+            onClick={() => {
+              if (currentProject && currentBackend !== "local" && canSwitchBackend) {
+                void setExecutionBackend(currentProject, "local");
+              }
+              setOpen(false);
+            }}
+            className={cn(
+              "nara-focus-inset flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg)] hover:bg-[var(--hov)] disabled:cursor-default disabled:opacity-50",
+              currentBackend === "local" && "bg-[var(--sel)]",
+            )}
+          >
+            <Icon className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+            <span className="min-w-0 flex-1 truncate">{label}</span>
+            {currentBackend === "local" && (
+              <Check className="size-3.5 shrink-0 text-[var(--fg)]" aria-hidden="true" />
+            )}
+          </button>
+          {extraBackends.map((backend) => {
+            const backendId = backend.id ?? backend.backend;
+            const isSelected = Boolean(currentProject) && currentBackend === backend.backend;
+            const unavailableReason = [backend.reason, backend.fix].filter(Boolean).join(". ");
+            const disabled = !backend.available || (Boolean(currentProject) && !canSwitchBackend);
+            return (
+              <button
+                key={backendId}
+                type="button"
+                data-testid={`host-switcher-backend-${backendId}`}
+                aria-current={isSelected ? "true" : undefined}
+                disabled={disabled}
+                title={unavailableReason || undefined}
+                onClick={() => {
+                  if (currentProject) {
+                    if (!isSelected) {
+                      void setExecutionBackend(currentProject, backend.backend);
+                    }
+                    setOpen(false);
+                    return;
                   }
                   setOpen(false);
+                  void navigate({ to: "/channels" });
+                }}
+                className={cn(
+                  "nara-focus-inset flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:cursor-default disabled:opacity-50",
+                  isSelected && "bg-[var(--sel)] text-[var(--fg)]",
+                )}
+              >
+                <Server className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+                <span className="min-w-0 flex-1 truncate">{backend.label ?? backend.backend}</span>
+                {isSelected ? (
+                  <Check className="size-3.5 shrink-0 text-[var(--fg)]" aria-hidden="true" />
+                ) : (
+                  <span className="shrink-0 text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                    {t(backend.available ? "hostLocation.available" : "hostLocation.unavailable")}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+          {remoteRunners.map((runner) => (
+            <button
+              key={runner.id}
+              type="button"
+              data-testid={`host-switcher-runner-${runner.id}`}
+              onClick={() => {
+                setOpen(false);
+                if (runner.sessionId) {
+                  void navigate({
+                    to: "/sessions/$sessionId",
+                    params: { sessionId: runner.sessionId },
+                  });
                   return;
                 }
-                setOpen(false);
                 void navigate({ to: "/channels" });
               }}
-              className={cn(
-                "nara-focus-inset flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:cursor-default disabled:opacity-50",
-                isSelected && "bg-[var(--sel)] text-[var(--fg)]",
-              )}
+              className="nara-focus-inset flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
             >
-              <Server className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
-              <span className="min-w-0 flex-1 truncate">{backend.label ?? backend.backend}</span>
-              {isSelected ? (
-                <Check className="size-3.5 shrink-0 text-[var(--fg)]" aria-hidden="true" />
-              ) : (
-                <span className="shrink-0 text-[length:var(--t-2xs)] text-[var(--fg3)]">
-                  {t(backend.available ? "hostLocation.available" : "hostLocation.unavailable")}
-                </span>
-              )}
+              <Cloud className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+              <span className="min-w-0 flex-1 truncate">{runner.runnerId ?? runner.backend}</span>
+              <span className="shrink-0 text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                {formatRunnerState(runner.state, t)}
+              </span>
             </button>
-          );
-        })}
-        {remoteRunners.map((runner) => (
+          ))}
           <button
-            key={runner.id}
             type="button"
-            data-testid={`host-switcher-runner-${runner.id}`}
+            data-testid="host-switcher-remote-work-open"
             onClick={() => {
               setOpen(false);
-              if (runner.sessionId) {
-                void navigate({
-                  to: "/sessions/$sessionId",
-                  params: { sessionId: runner.sessionId },
-                });
-                return;
-              }
+              setDetailsOpen(true);
+            }}
+            className="nara-focus-inset mt-[var(--s1u)] flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] border-t border-[var(--line)] px-[var(--s2u)] pt-[var(--s2u)] pb-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+          >
+            <span className="min-w-0 flex-1 truncate">{t("executionComputer.openDetails")}</span>
+            <ChevronRight className="size-3.5 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            data-testid="host-switcher-manage"
+            onClick={() => {
+              setOpen(false);
               void navigate({ to: "/channels" });
             }}
             className="nara-focus-inset flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
           >
-            <Cloud className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
-            <span className="min-w-0 flex-1 truncate">{runner.runnerId ?? runner.backend}</span>
-            <span className="shrink-0 text-[length:var(--t-2xs)] text-[var(--fg3)]">
-              {formatRunnerState(runner.state, t)}
-            </span>
+            <span className="min-w-0 flex-1 truncate">{t("hostLocation.manageChannels")}</span>
+            <ChevronRight className="size-3.5 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
           </button>
-        ))}
-        <button
-          type="button"
-          data-testid="host-switcher-manage"
-          onClick={() => {
-            setOpen(false);
-            void navigate({ to: "/channels" });
-          }}
-          className="nara-focus-inset mt-[var(--s1u)] flex min-h-8 w-full items-center gap-[var(--s2u)] rounded-[var(--r-md)] border-t border-[var(--line)] px-[var(--s2u)] pt-[var(--s2u)] pb-[var(--s1u)] text-left text-[length:var(--t-ui)] text-[var(--fg2)] hover:bg-[var(--hov)] hover:text-[var(--fg)]"
-        >
-          <span className="min-w-0 flex-1 truncate">{t("hostLocation.manageChannels")}</span>
-          <ChevronRight className="size-3.5 shrink-0 text-[var(--fg4)]" aria-hidden="true" />
-        </button>
-      </PopoverContent>
-    </Popover>
+        </PopoverContent>
+      </Popover>
+      <ExecutionComputerPanel
+        open={detailsOpen}
+        onClose={() => setDetailsOpen(false)}
+        projectId={projectId}
+        sessionId={sessionId}
+      />
+    </>
   );
 }

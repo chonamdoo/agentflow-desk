@@ -105,6 +105,7 @@ export const CapabilityId = z.enum([
   "live.ios",
   "live.chrome",
   "live.remote_control",
+  "remote.encrypted",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

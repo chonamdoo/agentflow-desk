@@ -1,8 +1,8 @@
-import { useNavigate } from "@tanstack/react-router";
 import { AlertTriangle, ChevronDown, Copy, Folder, Globe, Monitor, Sparkles } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { NaraNote, NaraRow, NaraSheet } from "@/components/nara";
+import { ExecutionComputerPanel } from "@/components/shell/execution-computer-panel";
 import { HostLocationRow } from "@/components/shell/host-location-row";
 import type {
   HostLocalServer,
@@ -355,7 +355,6 @@ export function HostResourcesBar({
   hasWorkbench: boolean;
 }) {
   const { t } = useI18n();
-  const navigate = useNavigate();
   const viewport = useViewport();
   const viewportWidth = useWindowWidth();
   const offline = useClientDisconnected();
@@ -364,6 +363,7 @@ export function HostResourcesBar({
   const hostServersLoaded = useConnectionStore((s) => s.hostServersLoaded);
   const toggleRight = useLayoutStore((s) => s.toggleRight);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [executionComputerOpen, setExecutionComputerOpen] = useState(false);
 
   const pressureKind = offline ? null : resolveHostPressureKind(hostResources);
   const mobileProjectServers = viewport.phone
@@ -425,9 +425,11 @@ export function HostResourcesBar({
           className="flex flex-col gap-[var(--s2u)] px-[var(--s2u)] pb-[var(--s2u)]"
         >
           <HostLocationRow
+            projectId={currentProjectId}
+            sessionId={sessionId ?? undefined}
             onSelect={() => {
               setSheetOpen(false);
-              void navigate({ to: "/channels" });
+              setExecutionComputerOpen(true);
             }}
           />
           {pressureKind && <HostResourceNote resources={hostResources} variant="sheet" />}
@@ -440,6 +442,12 @@ export function HostResourcesBar({
           />
         </div>
       </NaraSheet>
+      <ExecutionComputerPanel
+        open={executionComputerOpen}
+        onClose={() => setExecutionComputerOpen(false)}
+        projectId={currentProjectId}
+        sessionId={sessionId ?? undefined}
+      />
     </>
   );
 }
