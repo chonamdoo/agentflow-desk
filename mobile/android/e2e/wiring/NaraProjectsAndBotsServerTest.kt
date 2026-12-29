@@ -31,6 +31,7 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationEntry
+import com.agentflow.mobile.core.model.ProjectMode
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.api.WorkspaceApi
@@ -414,7 +415,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
     }
 
     @Test
-    fun realServerWithoutProjectModesKeepsGeneralModeHiddenAndCodingTabsVisible() {
+    fun realServerExposesProjectModesAndLegacySnapshotHidesGeneralMode() {
         val workDir = File(root, "modes-check").apply { mkdirs() }
         val projectId = call(
             "POST",
@@ -426,8 +427,14 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
         val ownerDevice = Device(ownerToken, MobileScope.MOBILE_STANDARD.wire)
         val liveSnapshot = runBlocking { ownerDevice.snapshots.fetchSnapshot().getOrThrow() }
         val liveProject = liveSnapshot.projects.first { it.projectId == projectId }
-        assertFalse(liveSnapshot.projectModesAvailable)
-        assertNull(liveProject.projectMode)
+        assertTrue(liveSnapshot.projectModesAvailable)
+        assertEquals(ProjectMode.GENERAL, liveProject.projectMode)
+        val legacySnapshot = liveSnapshot.copy(
+            projectModesAvailable = false,
+            projects = liveSnapshot.projects.map { project ->
+                if (project.projectId == projectId) project.copy(projectMode = null) else project
+            },
+        )
         val vm = WorkspaceViewModel(ownerRepo, DevicePrefs(RuntimeEnvironment.getApplication()))
         var selectedProjectId by mutableStateOf<String?>(projectId)
 
@@ -436,7 +443,7 @@ class NaraProjectsAndBotsServerTest : WiringServerCase() {
                 ProvideNaraSheetHost {
                     WorkspaceScreen(
                         host = ownerHost,
-                        snapshot = liveSnapshot,
+                        snapshot = legacySnapshot,
                         splitProjects = false,
                         selected = selectedProjectId,
                         onSelectProject = { selectedProjectId = it },

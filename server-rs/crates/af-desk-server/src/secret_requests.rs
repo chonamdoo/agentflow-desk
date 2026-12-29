@@ -1818,6 +1818,12 @@ async fn handle_answer_secret_request(
     ctx: &RouteRequest<'_>,
     deps: SecretRequestsRouteDeps<'_>,
 ) -> Response<Full<Bytes>> {
+    let actor = ctx.actor.to_string();
+    let data_dir = ctx.data_dir.to_path_buf();
+    if let Err(err) = precheck_secret_request_actor(&actor, &data_dir) {
+        return err.into_response(ctx.csp_host, ctx.skip_csp);
+    }
+
     let body: Value = match serde_json::from_slice(ctx.body) {
         Ok(v) => v,
         Err(_) => {
@@ -1831,11 +1837,6 @@ async fn handle_answer_secret_request(
     };
 
     let scope = deps.recall_scope.clone();
-    let actor = ctx.actor.to_string();
-    let data_dir = ctx.data_dir.to_path_buf();
-    if let Err(err) = precheck_secret_request_actor(&actor, &data_dir) {
-        return err.into_response(ctx.csp_host, ctx.skip_csp);
-    }
     let sid_pre = sid.clone();
     let rid_pre = request_id.clone();
     let exists_check = run_db(ctx.db, move |db| {
