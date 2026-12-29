@@ -165,7 +165,7 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
             CREATE INDEX IF NOT EXISTS idx_remote_approved_plans_project_status
                 ON remote_approved_plans(host_id, project_id, status);
             CREATE TABLE IF NOT EXISTS remote_work_leases (
-                lease_id TEXT PRIMARY KEY NOT NULL,
+                lease_id TEXT NOT NULL,
                 host_id TEXT NOT NULL,
                 coordinator_host_id TEXT NOT NULL,
                 coordinator_key_epoch INTEGER NOT NULL CHECK (coordinator_key_epoch >= 1),
@@ -187,7 +187,7 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
                 pm_host_signature_hex TEXT NOT NULL CHECK (
                     length(pm_host_signature_hex) = 128 AND pm_host_signature_hex NOT GLOB '*[^0-9a-f]*'
                 ),
-                session_id TEXT,
+                session_id TEXT NOT NULL,
                 issued_at_ms INTEGER NOT NULL,
                 expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > issued_at_ms),
                 state TEXT NOT NULL CHECK (
@@ -205,7 +205,9 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
                 is_af_run_done INTEGER NOT NULL DEFAULT 0 CHECK (is_af_run_done = 0),
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
-                FOREIGN KEY (host_id, plan_id) REFERENCES remote_approved_plans(host_id, plan_id) ON DELETE RESTRICT
+                PRIMARY KEY (host_id, lease_id),
+                FOREIGN KEY (host_id, plan_id) REFERENCES remote_approved_plans(host_id, plan_id) ON DELETE RESTRICT,
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE RESTRICT
             );
             CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_work_leases_active_slot
                 ON remote_work_leases(host_id, request_id, platform, attempt)
@@ -230,7 +232,7 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
                 ),
                 recorded_at_ms INTEGER NOT NULL,
                 PRIMARY KEY (host_id, lease_id, response_id),
-                FOREIGN KEY (lease_id) REFERENCES remote_work_leases(lease_id) ON DELETE RESTRICT
+                FOREIGN KEY (host_id, lease_id) REFERENCES remote_work_leases(host_id, lease_id) ON DELETE RESTRICT
             );
             CREATE TABLE IF NOT EXISTS remote_work_lease_history (
                 history_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -245,7 +247,7 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
                 response_id TEXT,
                 result_sha256 TEXT,
                 occurred_at_ms INTEGER NOT NULL,
-                FOREIGN KEY (lease_id) REFERENCES remote_work_leases(lease_id) ON DELETE RESTRICT
+                FOREIGN KEY (host_id, lease_id) REFERENCES remote_work_leases(host_id, lease_id) ON DELETE RESTRICT
             );
             CREATE INDEX IF NOT EXISTS idx_remote_work_lease_history_lease
                 ON remote_work_lease_history(host_id, lease_id, history_id);",
@@ -451,7 +453,7 @@ pub struct RemoteWorkLeaseRow {
     pub bundle_sha256: String,
     pub bundle_max_bytes: u64,
     pub pm_host_signature_hex: String,
-    pub session_id: Option<String>,
+    pub session_id: String,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub state: String,
@@ -464,6 +466,33 @@ pub struct RemoteWorkLeaseRow {
     pub is_af_run_done: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+impl RemoteWorkLeaseRow {
+    pub fn to_worker_task_lease(&self) -> Result<WorkerTaskLease, DbError> {
+        let mut sig = [0u8; REMOTE_P256_SIG_LEN];
+        decode_lower_hex_exact(&self.pm_host_signature_hex, &mut sig)
+            .map_err(|_| invalid_input("invalid_lease_signature", "Invalid lease signature"))?;
+        Ok(WorkerTaskLease {
+            lease_id: self.lease_id.clone(),
+            coordinator_host_id: self.coordinator_host_id.clone(),
+            coordinator_key_epoch: self.coordinator_key_epoch,
+            target_node_id: self.target_node_id.clone(),
+            request_id: self.request_id.clone(),
+            platform: self.platform.clone(),
+            attempt: self.attempt,
+            plan_id: self.plan_id.clone(),
+            plan_sha: self.plan_sha.clone(),
+            slice_id: self.slice_id.clone(),
+            executor: self.executor,
+            commit_sha: self.commit_sha.clone(),
+            bundle_sha256: self.bundle_sha256.clone(),
+            bundle_max_bytes: self.bundle_max_bytes,
+            issued_at_ms: self.issued_at_ms,
+            expires_at_ms: self.expires_at_ms,
+            pm_host_signature: af_protocol::RedactedBytes(sig.to_vec()),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -504,6 +533,7 @@ pub enum RemoteLeaseResultDisposition {
 pub struct SubmitRemoteWorkLeaseResultInput<'a> {
     pub host_id: &'a str,
     pub lease_id: &'a str,
+    pub expected_session_id: &'a str,
     pub node_id: &'a str,
     pub node_key_epoch: u64,
     pub response_id: &'a str,
@@ -1147,7 +1177,224 @@ fn emit_lease_event_on_conn(
     if let (Some(map), Some(sha)) = (payload.as_object_mut(), result_sha256) {
         map.insert("resultSha256".to_owned(), json!(sha));
     }
-    append_event_on_conn(conn, lease.session_id.as_deref(), event_type, &payload)
+    append_event_on_conn(conn, Some(lease.session_id.as_str()), event_type, &payload)
+}
+
+fn is_owner_approval_scope(scope: &str) -> bool {
+    matches!(
+        scope,
+        REMOTE_SCOPE_DESKTOP_ATTACH | REMOTE_SCOPE_MOBILE_STANDARD
+    )
+}
+
+fn verify_session_for_project_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    expected_project_id: &str,
+) -> Result<(), DbError> {
+    let row: Option<Option<String>> = conn
+        .query_row(
+            "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
+            [session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(project_id) = row else {
+        return Err(not_found("session_not_found", "Origin session not found"));
+    };
+    if project_id.as_deref() != Some(expected_project_id) {
+        return Err(forbidden(
+            "session_project_mismatch",
+            "Origin session does not belong to plan project",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_owner_device_for_plan_on_conn(
+    conn: &Connection,
+    host: &RemoteHostIdentityRow,
+    owner_device_id: &str,
+    owner_key_epoch: u64,
+    project_id: &str,
+    now_ms: u64,
+) -> Result<RemoteDevicePermissionRow, DbError> {
+    let owner_device = get_device_on_conn(conn, &host.host_id, owner_device_id)?
+        .ok_or_else(|| not_found("owner_device_not_found", "Plan owner device not registered"))?;
+    verify_device_active_row(&owner_device, owner_key_epoch, None, now_ms)?;
+    if !is_owner_approval_scope(&owner_device.permission_scope) {
+        return Err(forbidden(
+            "owner_scope_not_allowed",
+            "Plan owner device scope cannot approve work plans",
+        ));
+    }
+    if owner_device.project_scope_restricted
+        && !owner_device
+            .allowed_project_ids
+            .iter()
+            .any(|p| p == project_id)
+    {
+        return Err(forbidden(
+            "owner_project_scope_denied",
+            "Plan owner device is not authorized for this project",
+        ));
+    }
+    if let Some(host_pub) = host.host_identity_pubkey_hex.as_deref()
+        && ct_eq_hex_64_or_len(host_pub, &owner_device.device_identity_pubkey_hex)
+    {
+        return Err(forbidden(
+            "owner_equals_host_forbidden",
+            "Plan owner device key cannot match PM host identity key",
+        ));
+    }
+    Ok(owner_device)
+}
+
+fn verify_lease_authority_on_conn(
+    conn: &Connection,
+    host_id: &str,
+    lease: &WorkerTaskLease,
+    expected_project_id: &str,
+    session_id: &str,
+    expected_node_key_epoch: Option<u64>,
+    now_ms: u64,
+) -> Result<(RemoteApprovedPlanRow, RemoteDevicePermissionRow), DbError> {
+    let host = get_host_on_conn(conn, host_id)?
+        .ok_or_else(|| not_found("host_not_found", "Host identity not initialized"))?;
+    if host.host_key_epoch != lease.coordinator_key_epoch {
+        return Err(forbidden(
+            "host_key_epoch_mismatch",
+            "Lease coordinatorKeyEpoch does not match current host epoch",
+        ));
+    }
+    if is_estop_on_conn(conn)? {
+        return Err(forbidden(
+            "estop_active",
+            "Remote work lease operation rejected while estop is active",
+        ));
+    }
+    let current_estop = current_estop_epoch_u64(conn)?;
+    let plan_row = get_plan_on_conn(conn, host_id, &lease.plan_id)?
+        .ok_or_else(|| not_found("plan_not_found", "Approved plan not found"))?;
+    if plan_row.status != "active" || plan_row.revoked_at_ms.is_some() {
+        return Err(forbidden("plan_revoked", "Approved plan is not active"));
+    }
+    if now_ms >= plan_row.expires_at_ms {
+        return Err(gone("plan_expired", "Approved plan has expired"));
+    }
+    if plan_row.project_id != expected_project_id {
+        return Err(forbidden(
+            "plan_scope_mismatch",
+            "Plan projectId does not match expected",
+        ));
+    }
+    verify_session_for_project_on_conn(conn, session_id, expected_project_id)?;
+    let _owner_device = verify_owner_device_for_plan_on_conn(
+        conn,
+        &host,
+        &plan_row.owner_device_id,
+        plan_row.owner_key_epoch,
+        &plan_row.project_id,
+        now_ms,
+    )?;
+    if plan_row.owner_device_id == lease.target_node_id {
+        return Err(forbidden(
+            "self_approval_forbidden",
+            "Target worker node cannot approve its own work plan",
+        ));
+    }
+    let plan = plan_row.to_owner_approved_plan()?;
+    plan.enforce_lease_within_plan(lease, expected_project_id, current_estop, now_ms)
+        .map_err(map_hybrid_err)?;
+    let target_node = get_device_on_conn(conn, host_id, &lease.target_node_id)?
+        .ok_or_else(|| not_found("target_node_not_found", "Target worker node not registered"))?;
+    let required_epoch = expected_node_key_epoch.unwrap_or(target_node.device_key_epoch);
+    verify_device_active_row(&target_node, required_epoch, None, now_ms)?;
+    validate_executor_allowed_for_scope(&target_node.permission_scope, lease.executor)?;
+    if target_node.project_scope_restricted
+        && !target_node
+            .allowed_project_ids
+            .iter()
+            .any(|p| p == expected_project_id)
+    {
+        return Err(forbidden(
+            "project_scope_denied",
+            "Target worker node is not authorized for this project",
+        ));
+    }
+    Ok((plan_row, target_node))
+}
+
+fn invalidate_active_lease_on_conn(
+    conn: &Connection,
+    lease: &RemoteWorkLeaseRow,
+    reason_code: &str,
+    actor: &str,
+    now_ms: u64,
+) -> Result<&'static str, DbError> {
+    let now_i = to_i64(now_ms, "nowMs")?;
+    if lease.state == "leased" {
+        let changed = conn.execute(
+            "UPDATE remote_work_leases
+             SET state = 'cancelled', terminal_reason = ?1, updated_at_ms = ?2
+             WHERE host_id = ?3 AND lease_id = ?4 AND state = 'leased'",
+            params![reason_code, now_i, lease.host_id, lease.lease_id],
+        )?;
+        if changed != 1 {
+            return Err(conflict("stale_lease", "Lease state changed concurrently"));
+        }
+        insert_lease_history_on_conn(
+            conn,
+            LeaseHistoryEntry {
+                lease_id: &lease.lease_id,
+                host_id: &lease.host_id,
+                from_state: Some("leased"),
+                to_state: "cancelled",
+                reason_code,
+                actor,
+                response_id: None,
+                result_sha256: None,
+                occurred_at_ms: now_ms,
+            },
+        )?;
+        Ok("cancelled")
+    } else if lease.state == "running" {
+        let changed = conn.execute(
+            "UPDATE remote_work_leases
+             SET state = 'unknown', terminal_reason = ?1, updated_at_ms = ?2
+             WHERE host_id = ?3 AND lease_id = ?4 AND state = 'running'",
+            params![reason_code, now_i, lease.host_id, lease.lease_id],
+        )?;
+        if changed != 1 {
+            return Err(conflict("stale_lease", "Lease state changed concurrently"));
+        }
+        insert_lease_history_on_conn(
+            conn,
+            LeaseHistoryEntry {
+                lease_id: &lease.lease_id,
+                host_id: &lease.host_id,
+                from_state: Some("running"),
+                to_state: "unknown",
+                reason_code,
+                actor,
+                response_id: None,
+                result_sha256: None,
+                occurred_at_ms: now_ms,
+            },
+        )?;
+        emit_lease_event_on_conn(
+            conn,
+            lease,
+            REMOTE_EVENT_WORK_LEASE_UNKNOWN,
+            "unknown",
+            reason_code,
+            None,
+            None,
+        )?;
+        Ok("unknown")
+    } else {
+        Ok("unchanged")
+    }
 }
 
 fn verify_device_active_row(
@@ -1387,6 +1634,11 @@ impl crate::AccessDb<'_> {
         get_host_on_conn(&conn, host_id)
     }
 
+    pub fn get_remote_estop_epoch(&self) -> Result<u64, DbError> {
+        let conn = self.read_conn()?;
+        current_estop_epoch_u64(&conn)
+    }
+
     pub fn advance_remote_host_key_epoch(
         &self,
         host_id: &str,
@@ -1414,7 +1666,10 @@ impl crate::AccessDb<'_> {
                 let restore_ts = if restore_invalidated {
                     Some(now_i)
                 } else {
-                    existing.restore_invalidated_at_ms.map(|v| v as i64)
+                    existing
+                        .restore_invalidated_at_ms
+                        .map(|v| to_i64(v, "restoreInvalidatedAtMs"))
+                        .transpose()?
                 };
                 tx.execute(
                     "UPDATE remote_host_identity_state
@@ -1432,6 +1687,23 @@ impl crate::AccessDb<'_> {
                      WHERE host_id = ?2 AND state = 'issued'",
                     params![now_i, host_id],
                 )?;
+                let mut stmt = tx.prepare(&format!(
+                    "{LEASE_SELECT} WHERE host_id = ?1 AND state IN ('leased', 'running')"
+                ))?;
+                let active_leases: Vec<RemoteWorkLeaseRow> = stmt
+                    .query_map([host_id], |r| Ok(map_lease_row(r)))?
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                let lease_reason = if restore_invalidated {
+                    "host_restored"
+                } else {
+                    "host_key_rotated"
+                };
+                for lease in active_leases {
+                    invalidate_active_lease_on_conn(tx, &lease, lease_reason, host_id, now_ms)?;
+                }
                 let row = get_host_on_conn(tx, host_id)?
                     .ok_or_else(|| not_found("host_not_found", "Host identity row missing"))?;
                 Ok((row, invalidated))
@@ -1472,8 +1744,16 @@ impl crate::AccessDb<'_> {
             .transpose()?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let _host = get_host_on_conn(tx, host_id)?
+                let host = get_host_on_conn(tx, host_id)?
                     .ok_or_else(|| not_found("host_not_found", "Host identity not initialized"))?;
+                if let Some(host_pub) = host.host_identity_pubkey_hex.as_deref()
+                    && ct_eq_hex_64_or_len(host_pub, &identity_hex)
+                {
+                    return Err(forbidden(
+                        "device_equals_host_forbidden",
+                        "Remote device identity public key cannot match host identity key",
+                    ));
+                }
                 if let Some(existing) = get_device_on_conn(tx, host_id, &record.device_id)? {
                     if existing.device_key_epoch == record.device_key_epoch
                         && ct_eq_hex_64_or_len(&existing.device_identity_pubkey_hex, &identity_hex)
@@ -1632,12 +1912,21 @@ impl crate::AccessDb<'_> {
                     input.device_id,
                     input.now_ms,
                 )?;
+                let event_kind = if existing.permission_scope == input.permission_scope
+                    && existing.allowed_project_ids == normalized_projects
+                    && existing.project_scope_restricted == input.project_scope_restricted
+                    && existing.can_approve_enrollments != input.can_approve_enrollments
+                {
+                    "enrollment_authority_changed"
+                } else {
+                    "scope_updated"
+                };
                 insert_device_history_on_conn(
                     tx,
                     DeviceHistoryEntry {
                         host_id: input.host_id,
                         device_id: input.device_id,
-                        event_kind: "scope_updated",
+                        event_kind,
                         device_key_epoch: existing.device_key_epoch,
                         permission_epoch: next_perm_epoch,
                         revocation_seq: None,
@@ -1648,6 +1937,53 @@ impl crate::AccessDb<'_> {
                         occurred_at_ms: input.now_ms,
                     },
                 )?;
+                let mut stmt = tx.prepare(&format!(
+                    "{LEASE_SELECT} WHERE host_id = ?1 AND state IN ('leased', 'running')"
+                ))?;
+                let active_leases: Vec<RemoteWorkLeaseRow> = stmt
+                    .query_map([input.host_id], |r| Ok(map_lease_row(r)))?
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                for lease in active_leases {
+                    let Some(plan_row) = get_plan_on_conn(tx, input.host_id, &lease.plan_id)?
+                    else {
+                        invalidate_active_lease_on_conn(
+                            tx,
+                            &lease,
+                            "plan_revoked",
+                            input.actor,
+                            input.now_ms,
+                        )?;
+                        continue;
+                    };
+                    let target_affected = lease.target_node_id == input.device_id
+                        && (validate_executor_allowed_for_scope(
+                            input.permission_scope,
+                            lease.executor,
+                        )
+                        .is_err()
+                            || (input.project_scope_restricted
+                                && !normalized_projects
+                                    .iter()
+                                    .any(|p| p == &plan_row.project_id)));
+                    let owner_affected = plan_row.owner_device_id == input.device_id
+                        && (!is_owner_approval_scope(input.permission_scope)
+                            || (input.project_scope_restricted
+                                && !normalized_projects
+                                    .iter()
+                                    .any(|p| p == &plan_row.project_id)));
+                    if target_affected || owner_affected {
+                        invalidate_active_lease_on_conn(
+                            tx,
+                            &lease,
+                            "permissions_changed",
+                            input.actor,
+                            input.now_ms,
+                        )?;
+                    }
+                }
                 let updated =
                     get_device_on_conn(tx, input.host_id, input.device_id)?.ok_or_else(|| {
                         not_found("device_not_found", "Device row missing after update")
@@ -1674,6 +2010,17 @@ impl crate::AccessDb<'_> {
                     .ok_or_else(|| not_found("host_not_found", "Host identity not initialized"))?;
                 let existing = get_device_on_conn(tx, host_id, device_id)?
                     .ok_or_else(|| not_found("device_not_found", "Remote device not found"))?;
+                if let Some(prev_revoked_at) = existing.revoked_at_ms {
+                    return Ok(RemoteDeviceRevocationReport {
+                        device_id: device_id.to_owned(),
+                        new_device_key_epoch: existing.device_key_epoch,
+                        revocation_seq: host.revocation_seq,
+                        revoked_at_ms: prev_revoked_at,
+                        invalidated_tickets: 0,
+                        requeued_leases: 0,
+                        unknown_leases: 0,
+                    });
+                }
                 let next_device_epoch = existing
                     .device_key_epoch
                     .checked_add(1)
@@ -1682,7 +2029,7 @@ impl crate::AccessDb<'_> {
                     .revocation_seq
                     .checked_add(1)
                     .ok_or_else(|| conflict("counter_exhausted", "Revocation sequence overflow"))?;
-                let effective_revoked_at = existing.revoked_at_ms.unwrap_or(revoked_at_ms);
+                let effective_revoked_at = revoked_at_ms;
                 let revoked_i = to_i64(effective_revoked_at, "revokedAtMs")?;
                 let next_epoch_i = to_i64(next_device_epoch, "deviceKeyEpoch")?;
                 let next_seq_i = to_i64(next_revocation_seq, "revocationSeq")?;
@@ -1721,7 +2068,16 @@ impl crate::AccessDb<'_> {
                     },
                 )?;
                 let mut stmt = tx.prepare(&format!(
-                    "{LEASE_SELECT} WHERE host_id = ?1 AND target_node_id = ?2 AND state IN ('leased', 'running')"
+                    "{LEASE_SELECT}
+                     WHERE host_id = ?1
+                       AND state IN ('leased', 'running')
+                       AND (
+                           target_node_id = ?2
+                           OR plan_id IN (
+                               SELECT plan_id FROM remote_approved_plans
+                               WHERE host_id = ?1 AND owner_device_id = ?2
+                           )
+                       )"
                 ))?;
                 let active_leases: Vec<RemoteWorkLeaseRow> = stmt
                     .query_map(params![host_id, device_id], |r| Ok(map_lease_row(r)))?
@@ -1732,14 +2088,14 @@ impl crate::AccessDb<'_> {
                 let mut requeued_leases = 0usize;
                 let mut unknown_leases = 0usize;
                 for lease in active_leases {
-                    match transition_expired_lease_on_conn(
-                        tx,
-                        &lease,
-                        "device_revoked",
-                        actor,
-                        revoked_at_ms,
-                    )? {
-                        "queued" | "cancelled" => requeued_leases = requeued_leases.saturating_add(1),
+                    let reason = if lease.target_node_id == device_id {
+                        "device_revoked"
+                    } else {
+                        "owner_device_revoked"
+                    };
+                    match invalidate_active_lease_on_conn(tx, &lease, reason, actor, revoked_at_ms)?
+                    {
+                        "cancelled" => requeued_leases = requeued_leases.saturating_add(1),
                         "unknown" => unknown_leases = unknown_leases.saturating_add(1),
                         _ => {}
                     }
@@ -2085,7 +2441,7 @@ impl crate::AccessDb<'_> {
         let now_i = to_i64(now_ms, "nowMs")?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let _host = get_host_on_conn(tx, host_id)?
+                let host = get_host_on_conn(tx, host_id)?
                     .ok_or_else(|| not_found("host_not_found", "Host identity not initialized"))?;
                 if is_estop_on_conn(tx)? {
                     return Err(forbidden("estop_active", "Cannot record approved plan while estop is active"));
@@ -2097,9 +2453,14 @@ impl crate::AccessDb<'_> {
                         format!("Plan estopEpoch {} does not match current {current_estop}", plan.estop_epoch),
                     ));
                 }
-                let owner_device = get_device_on_conn(tx, host_id, &plan.owner_device_id)?
-                    .ok_or_else(|| not_found("owner_device_not_found", "Plan owner device not registered"))?;
-                verify_device_active_row(&owner_device, plan.owner_key_epoch, None, now_ms)?;
+                let _owner_device = verify_owner_device_for_plan_on_conn(
+                    tx,
+                    &host,
+                    &plan.owner_device_id,
+                    plan.owner_key_epoch,
+                    &plan.project_id,
+                    now_ms,
+                )?;
                 if let Some(existing) = get_plan_on_conn(tx, host_id, &plan.plan_id)? {
                     if existing.project_id == plan.project_id
                         && existing.plan_sha == plan.plan_sha
@@ -2169,6 +2530,18 @@ impl crate::AccessDb<'_> {
                      WHERE host_id = ?2 AND plan_id = ?3",
                     params![now_i, host_id, plan_id],
                 )?;
+                let mut stmt = tx.prepare(&format!(
+                    "{LEASE_SELECT} WHERE host_id = ?1 AND plan_id = ?2 AND state IN ('leased', 'running')"
+                ))?;
+                let active_leases: Vec<RemoteWorkLeaseRow> = stmt
+                    .query_map(params![host_id, plan_id], |r| Ok(map_lease_row(r)))?
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                for lease in active_leases {
+                    invalidate_active_lease_on_conn(tx, &lease, "plan_revoked", host_id, now_ms)?;
+                }
                 get_plan_on_conn(tx, host_id, plan_id)?
                     .ok_or_else(|| not_found("plan_not_found", "Approved plan row missing after revoke"))
             })
@@ -2208,14 +2581,12 @@ impl crate::AccessDb<'_> {
         host_id: &str,
         lease: &WorkerTaskLease,
         expected_project_id: &str,
-        session_id: Option<&str>,
+        session_id: &str,
         now_ms: u64,
     ) -> Result<RemoteWorkLeaseRow, DbError> {
         validate_id(host_id, "hostId")?;
         validate_id(expected_project_id, "projectId")?;
-        if let Some(sid) = session_id {
-            validate_id(sid, "sessionId")?;
-        }
+        validate_id(session_id, "sessionId")?;
         lease.validate(now_ms).map_err(map_hybrid_err)?;
         if lease.coordinator_host_id != host_id {
             return Err(forbidden(
@@ -2237,18 +2608,15 @@ impl crate::AccessDb<'_> {
         let now_i = to_i64(now_ms, "nowMs")?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let host = get_host_on_conn(tx, host_id)?
-                    .ok_or_else(|| not_found("host_not_found", "Host identity not initialized"))?;
-                if host.host_key_epoch != lease.coordinator_key_epoch {
-                    return Err(forbidden(
-                        "host_key_epoch_mismatch",
-                        "Lease coordinatorKeyEpoch does not match current host epoch",
-                    ));
-                }
-                if is_estop_on_conn(tx)? {
-                    return Err(forbidden("estop_active", "Cannot issue work lease while estop is active"));
-                }
-                let current_estop = current_estop_epoch_u64(tx)?;
+                let (_plan_row, _target_node) = verify_lease_authority_on_conn(
+                    tx,
+                    host_id,
+                    lease,
+                    expected_project_id,
+                    session_id,
+                    None,
+                    now_ms,
+                )?;
                 if let Some(existing) = get_lease_on_conn(tx, host_id, &lease.lease_id)? {
                     if existing.coordinator_host_id == lease.coordinator_host_id
                         && existing.coordinator_key_epoch == lease.coordinator_key_epoch
@@ -2266,36 +2634,13 @@ impl crate::AccessDb<'_> {
                         && existing.pm_host_signature_hex == sig_hex
                         && existing.issued_at_ms == lease.issued_at_ms
                         && existing.expires_at_ms == lease.expires_at_ms
-                        && existing.session_id.as_deref() == session_id
+                        && existing.session_id == session_id
                     {
                         return Ok(existing);
                     }
                     return Err(conflict(
                         "lease_id_conflict",
                         "Lease ID already exists with different parameters",
-                    ));
-                }
-                let plan_row = get_plan_on_conn(tx, host_id, &lease.plan_id)?
-                    .ok_or_else(|| not_found("plan_not_found", "Approved plan not found"))?;
-                if plan_row.status != "active" || plan_row.revoked_at_ms.is_some() {
-                    return Err(forbidden("plan_revoked", "Approved plan is not active"));
-                }
-                let owner_device = get_device_on_conn(tx, host_id, &plan_row.owner_device_id)?
-                    .ok_or_else(|| not_found("owner_device_not_found", "Plan owner device not registered"))?;
-                verify_device_active_row(&owner_device, plan_row.owner_key_epoch, None, now_ms)?;
-                let plan = plan_row.to_owner_approved_plan()?;
-                plan.enforce_lease_within_plan(lease, expected_project_id, current_estop, now_ms)
-                    .map_err(map_hybrid_err)?;
-                let target_node = get_device_on_conn(tx, host_id, &lease.target_node_id)?
-                    .ok_or_else(|| not_found("target_node_not_found", "Target worker node not registered"))?;
-                verify_device_active_row(&target_node, target_node.device_key_epoch, None, now_ms)?;
-                validate_executor_allowed_for_scope(&target_node.permission_scope, lease.executor)?;
-                if target_node.project_scope_restricted
-                    && !target_node.allowed_project_ids.iter().any(|p| p == expected_project_id)
-                {
-                    return Err(forbidden(
-                        "project_scope_denied",
-                        "Target worker node is not authorized for this project",
                     ));
                 }
                 let slot_conflict: Option<String> = tx
@@ -2314,21 +2659,26 @@ impl crate::AccessDb<'_> {
                         format!("Work slot already has lease in state {state}; automatic re-execution is blocked"),
                     ));
                 }
-                let slice_conflict: Option<String> = tx
-                    .query_row(
-                        "SELECT state FROM remote_work_leases
-                         WHERE host_id = ?1 AND plan_id = ?2 AND slice_id = ?3
-                           AND state IN ('leased', 'running', 'unknown', 'reported', 'cancelled')
-                         LIMIT 1",
-                        params![host_id, lease.plan_id, lease.slice_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(state) = slice_conflict {
-                    return Err(conflict(
-                        "lease_slice_unavailable",
-                        format!("Plan slice already has lease in state {state}; automatic re-execution is blocked"),
-                    ));
+                let mut slice_stmt = tx.prepare(
+                    "SELECT state, attempt, result_passed FROM remote_work_leases
+                     WHERE host_id = ?1 AND plan_id = ?2 AND slice_id = ?3
+                       AND state IN ('leased', 'running', 'unknown', 'reported', 'cancelled')",
+                )?;
+                let prior_slices: Vec<(String, i64, Option<i64>)> = slice_stmt
+                    .query_map(params![host_id, lease.plan_id, lease.slice_id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(slice_stmt);
+                for (state, prev_attempt, passed) in prior_slices {
+                    let retry_after_failure =
+                        state == "reported" && passed == Some(0) && lease.attempt > prev_attempt;
+                    if !retry_after_failure {
+                        return Err(conflict(
+                            "lease_slice_unavailable",
+                            format!("Plan slice already has lease in state {state}; automatic re-execution is blocked"),
+                        ));
+                    }
                 }
                 tx.execute(
                     "INSERT INTO remote_work_leases(
@@ -2410,23 +2760,7 @@ impl crate::AccessDb<'_> {
                         "Work lease is assigned to a different node",
                     ));
                 }
-                if lease.state == "running" {
-                    if now_ms >= lease.expires_at_ms {
-                        let _ = transition_expired_lease_on_conn(
-                            tx,
-                            &lease,
-                            "lease_expired",
-                            node_id,
-                            now_ms,
-                        )?;
-                        return Ok(Err(conflict(
-                            "lease_expired",
-                            "Running work lease expired and moved to unknown",
-                        )));
-                    }
-                    return Ok(Ok(lease));
-                }
-                if lease.state != "leased" {
+                if !matches!(lease.state.as_str(), "leased" | "running") {
                     return Err(conflict(
                         "stale_lease",
                         format!("Cannot start lease in state {}", lease.state),
@@ -2440,10 +2774,36 @@ impl crate::AccessDb<'_> {
                         node_id,
                         now_ms,
                     )?;
-                    return Ok(Err(conflict(
-                        "lease_expired",
-                        "Pre-start work lease expired and returned to queued",
-                    )));
+                    let msg = if lease.state == "running" {
+                        "Running work lease expired and moved to unknown"
+                    } else {
+                        "Pre-start work lease expired and returned to queued"
+                    };
+                    return Ok(Err(conflict("lease_expired", msg)));
+                }
+                let plan_row = get_plan_on_conn(tx, host_id, &lease.plan_id)?
+                    .ok_or_else(|| not_found("plan_not_found", "Approved plan not found"))?;
+                let lease_contract = lease.to_worker_task_lease()?;
+                if let Err(err) = verify_lease_authority_on_conn(
+                    tx,
+                    host_id,
+                    &lease_contract,
+                    &plan_row.project_id,
+                    &lease.session_id,
+                    Some(node_key_epoch),
+                    now_ms,
+                ) {
+                    let _ = invalidate_active_lease_on_conn(
+                        tx,
+                        &lease,
+                        "authority_revoked",
+                        node_id,
+                        now_ms,
+                    )?;
+                    return Ok(Err(err));
+                }
+                if lease.state == "running" {
+                    return Ok(Ok(lease));
                 }
                 let changed = tx.execute(
                     "UPDATE remote_work_leases
@@ -2483,6 +2843,7 @@ impl crate::AccessDb<'_> {
     ) -> Result<SubmitRemoteWorkLeaseResultOutcome, DbError> {
         validate_id(input.host_id, "hostId")?;
         validate_id(input.lease_id, "leaseId")?;
+        validate_id(input.expected_session_id, "sessionId")?;
         validate_id(input.node_id, "nodeId")?;
         validate_id(input.response_id, "responseId")?;
         validate_sha256_lower(input.result_sha256, "resultSha256")?;
@@ -2507,6 +2868,74 @@ impl crate::AccessDb<'_> {
                             "lease_node_mismatch",
                             "Work lease is assigned to a different node",
                         ));
+                    }
+                    if lease.session_id != input.expected_session_id {
+                        return Err(forbidden(
+                            "lease_session_mismatch",
+                            "Work lease does not belong to the expected origin session",
+                        ));
+                    }
+                    if matches!(lease.state.as_str(), "leased" | "running") {
+                        if input.now_ms >= lease.expires_at_ms {
+                            let _ = transition_expired_lease_on_conn(
+                                tx,
+                                &lease,
+                                "lease_expired",
+                                input.node_id,
+                                input.now_ms,
+                            )?;
+                            tx.execute(
+                                "INSERT INTO remote_work_lease_responses(
+                                    host_id, lease_id, response_id, result_sha256, passed, disposition, recorded_at_ms
+                                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'rejected_stale', ?6)",
+                                params![
+                                    input.host_id,
+                                    input.lease_id,
+                                    input.response_id,
+                                    input.result_sha256,
+                                    passed_i,
+                                    now_i,
+                                ],
+                            )?;
+                            return Ok(Err(conflict(
+                                "lease_expired",
+                                "Work lease expired before result submission",
+                            )));
+                        }
+                        let plan_row = get_plan_on_conn(tx, input.host_id, &lease.plan_id)?
+                            .ok_or_else(|| not_found("plan_not_found", "Approved plan not found"))?;
+                        let lease_contract = lease.to_worker_task_lease()?;
+                        if let Err(err) = verify_lease_authority_on_conn(
+                            tx,
+                            input.host_id,
+                            &lease_contract,
+                            &plan_row.project_id,
+                            &lease.session_id,
+                            Some(input.node_key_epoch),
+                            input.now_ms,
+                        ) {
+                            let _ = invalidate_active_lease_on_conn(
+                                tx,
+                                &lease,
+                                "authority_revoked",
+                                input.node_id,
+                                input.now_ms,
+                            )?;
+                            tx.execute(
+                                "INSERT INTO remote_work_lease_responses(
+                                    host_id, lease_id, response_id, result_sha256, passed, disposition, recorded_at_ms
+                                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'rejected_stale', ?6)",
+                                params![
+                                    input.host_id,
+                                    input.lease_id,
+                                    input.response_id,
+                                    input.result_sha256,
+                                    passed_i,
+                                    now_i,
+                                ],
+                            )?;
+                            return Ok(Err(err));
+                        }
                     }
                     let existing_resp: Option<RemoteWorkLeaseResponseRow> = tx
                         .query_row(
@@ -2581,34 +3010,6 @@ impl crate::AccessDb<'_> {
                         return Ok(Err(conflict(
                             "lease_result_conflict",
                             "Work lease already reported a different result",
-                        )));
-                    }
-                    if matches!(lease.state.as_str(), "leased" | "running")
-                        && input.now_ms >= lease.expires_at_ms
-                    {
-                        let _ = transition_expired_lease_on_conn(
-                            tx,
-                            &lease,
-                            "lease_expired",
-                            input.node_id,
-                            input.now_ms,
-                        )?;
-                        tx.execute(
-                            "INSERT INTO remote_work_lease_responses(
-                                host_id, lease_id, response_id, result_sha256, passed, disposition, recorded_at_ms
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, 'rejected_stale', ?6)",
-                            params![
-                                input.host_id,
-                                input.lease_id,
-                                input.response_id,
-                                input.result_sha256,
-                                passed_i,
-                                now_i,
-                            ],
-                        )?;
-                        return Ok(Err(conflict(
-                            "lease_expired",
-                            "Work lease expired before result submission",
                         )));
                     }
                     if lease.state != "running" {
@@ -2742,6 +3143,20 @@ impl crate::AccessDb<'_> {
                          SET stop_requested = 1, updated_at_ms = ?1
                          WHERE host_id = ?2 AND lease_id = ?3 AND state = 'running'",
                         params![now_i, host_id, lease_id],
+                    )?;
+                    insert_lease_history_on_conn(
+                        tx,
+                        LeaseHistoryEntry {
+                            lease_id,
+                            host_id,
+                            from_state: Some("running"),
+                            to_state: "running",
+                            reason_code: "stop_requested",
+                            actor,
+                            response_id: None,
+                            result_sha256: None,
+                            occurred_at_ms: now_ms,
+                        },
                     )?;
                 }
                 get_lease_on_conn(tx, host_id, lease_id)?

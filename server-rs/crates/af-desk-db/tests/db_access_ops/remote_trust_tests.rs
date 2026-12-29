@@ -155,6 +155,38 @@ fn count_events(db: &DeskDb, event_type: &str, session_id: Option<&str>) -> i64 
     .expect("count events")
 }
 
+fn seed_session(db: &DeskDb, session_id: &str, project_id: Option<&str>) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT OR IGNORE INTO sessions(
+                id, project_id, role, started_by, purpose, work_key, scope, provider,
+                autonomy, status, cwd, created_at, updated_at
+             ) VALUES (?1, ?2, 'pm', 'human', 'remote-test', ?1, 'project', 'claude',
+                       'assisted', 'running', '/tmp/test', '2026-12-29T00:00:00Z', '2026-12-29T00:00:00Z')",
+            rusqlite::params![session_id, project_id],
+        )?;
+        Ok(())
+    })
+    .expect("seed session");
+}
+
+fn set_estop(db: &DeskDb, enabled: bool, epoch: i64) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO desk_flags(key, value, updated_at) VALUES ('estop', ?1, '2026-12-29T00:00:00Z')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            [if enabled { "1" } else { "0" }],
+        )?;
+        conn.execute(
+            "INSERT INTO desk_flags(key, value, updated_at) VALUES ('estop_epoch', ?1, '2026-12-29T00:00:00Z')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            [epoch.to_string()],
+        )?;
+        Ok(())
+    })
+    .expect("set estop");
+}
+
 #[test]
 fn durable_permissions_epochs_and_tickets_survive_restart_without_secrets() {
     let path = temp_db_path("restart-tickets");
@@ -453,6 +485,40 @@ fn durable_permissions_epochs_and_tickets_survive_restart_without_secrets() {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].event_kind, "approved");
         assert_eq!(history[1].event_kind, "scope_updated");
+
+        let (enroll_updated, _) = db
+            .update_remote_device_permissions(UpdateRemoteDevicePermissionsInput {
+                host_id,
+                device_id: "dev-phone-1",
+                permission_scope: "mobile:standard",
+                allowed_project_ids: &["proj-a".to_owned()],
+                project_scope_restricted: true,
+                can_approve_enrollments: true,
+                actor: "owner-local",
+                now_ms: now_ms + 5_500,
+            })
+            .expect("promote to standard");
+        assert_eq!(enroll_updated.permission_epoch, 3);
+        let (enroll_only, _) = db
+            .update_remote_device_permissions(UpdateRemoteDevicePermissionsInput {
+                host_id,
+                device_id: "dev-phone-1",
+                permission_scope: "mobile:standard",
+                allowed_project_ids: &["proj-a".to_owned()],
+                project_scope_restricted: true,
+                can_approve_enrollments: false,
+                actor: "owner-local",
+                now_ms: now_ms + 5_600,
+            })
+            .expect("toggle enrollment authority only");
+        assert_eq!(enroll_only.permission_epoch, 4);
+        let history = db
+            .list_remote_device_permission_history(host_id, "dev-phone-1")
+            .expect("list history after authority change");
+        assert_eq!(
+            history.last().unwrap().event_kind,
+            "enrollment_authority_changed"
+        );
     }
 
     remove_temp_db(&path);
@@ -470,6 +536,8 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
 
     {
         let db = DeskDb::open(&path, Some(&migrations_dir())).expect("open db");
+        seed_session(&db, session_id, Some("proj-1"));
+        seed_session(&db, "sess-other-proj", Some("proj-other"));
         db.ensure_remote_host_identity(host_a, 1, None, None, now_ms)
             .expect("host a");
         db.ensure_remote_host_identity(host_b, 1, None, None, now_ms)
@@ -545,9 +613,49 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
             now_ms + 30_000,
         );
         assert!(matches!(
-            db.issue_remote_work_lease(host_a, &wrong_exec, "proj-1", Some(session_id), now_ms),
+            db.issue_remote_work_lease(host_a, &wrong_exec, "proj-1", session_id, now_ms),
             Err(DbError::Forbidden {
                 code: "executor_not_allowed_for_scope",
+                ..
+            })
+        ));
+
+        let lease_missing_session = make_lease(
+            "lease-missing-sess",
+            host_a,
+            "node-qa-1",
+            "req-miss",
+            "ios",
+            1,
+            "plan-1",
+            "slice-miss",
+            FixedMacExecutor::IosSimulatorQa,
+            now_ms,
+            now_ms + 30_000,
+        );
+        assert!(matches!(
+            db.issue_remote_work_lease(
+                host_a,
+                &lease_missing_session,
+                "proj-1",
+                "sess-nope",
+                now_ms
+            ),
+            Err(DbError::NotFound {
+                code: "session_not_found",
+                ..
+            })
+        ));
+        assert!(matches!(
+            db.issue_remote_work_lease(
+                host_a,
+                &lease_missing_session,
+                "proj-1",
+                "sess-other-proj",
+                now_ms
+            ),
+            Err(DbError::Forbidden {
+                code: "session_project_mismatch",
                 ..
             })
         ));
@@ -565,10 +673,10 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
             now_ms,
             now_ms + 30_000,
         );
-        db.issue_remote_work_lease(host_a, &lease1, "proj-1", Some(session_id), now_ms)
+        db.issue_remote_work_lease(host_a, &lease1, "proj-1", session_id, now_ms)
             .expect("issue lease 1");
         let idempotent = db
-            .issue_remote_work_lease(host_a, &lease1, "proj-1", Some(session_id), now_ms + 100)
+            .issue_remote_work_lease(host_a, &lease1, "proj-1", session_id, now_ms + 100)
             .expect("idempotent lease issue");
         assert_eq!(idempotent.lease_id, "lease-1");
 
@@ -586,7 +694,7 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
             now_ms + 30_000,
         );
         assert!(matches!(
-            db.issue_remote_work_lease(host_a, &dup_slot, "proj-1", Some(session_id), now_ms),
+            db.issue_remote_work_lease(host_a, &dup_slot, "proj-1", session_id, now_ms),
             Err(DbError::Conflict {
                 code: "lease_slot_unavailable",
                 ..
@@ -608,9 +716,30 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
             .expect("start lease 1");
         assert_eq!(started.state, "running");
 
+        let wrong_sess_res = db.submit_remote_work_lease_result(SubmitRemoteWorkLeaseResultInput {
+            host_id: host_a,
+            lease_id: "lease-1",
+            expected_session_id: "sess-other-proj",
+            node_id: "node-qa-1",
+            node_key_epoch: 1,
+            response_id: "resp-wrong-sess",
+            result_sha256: &result_sha,
+            passed: true,
+            is_af_run_done: false,
+            now_ms: now_ms + 900,
+        });
+        assert!(matches!(
+            wrong_sess_res,
+            Err(DbError::Forbidden {
+                code: "lease_session_mismatch",
+                ..
+            })
+        ));
+
         let forbidden_done = db.submit_remote_work_lease_result(SubmitRemoteWorkLeaseResultInput {
             host_id: host_a,
             lease_id: "lease-1",
+            expected_session_id: session_id,
             node_id: "node-qa-1",
             node_key_epoch: 1,
             response_id: "resp-bad-done",
@@ -631,6 +760,7 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
             .submit_remote_work_lease_result(SubmitRemoteWorkLeaseResultInput {
                 host_id: host_a,
                 lease_id: "lease-1",
+                expected_session_id: session_id,
                 node_id: "node-qa-1",
                 node_key_epoch: 1,
                 response_id: "resp-1",
@@ -661,14 +791,8 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
             now_ms,
             now_ms + 10_000,
         );
-        db.issue_remote_work_lease(
-            host_a,
-            &lease_pre_expire,
-            "proj-1",
-            Some(session_id),
-            now_ms,
-        )
-        .expect("issue pre-start expire lease");
+        db.issue_remote_work_lease(host_a, &lease_pre_expire, "proj-1", session_id, now_ms)
+            .expect("issue pre-start expire lease");
 
         let lease_run_expire = make_lease(
             "lease-run-exp",
@@ -683,14 +807,8 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
             now_ms,
             now_ms + 10_000,
         );
-        db.issue_remote_work_lease(
-            host_a,
-            &lease_run_expire,
-            "proj-1",
-            Some(session_id),
-            now_ms,
-        )
-        .expect("issue running expire lease");
+        db.issue_remote_work_lease(host_a, &lease_run_expire, "proj-1", session_id, now_ms)
+            .expect("issue running expire lease");
         db.start_remote_work_lease(host_a, "lease-run-exp", "node-build-1", 1, now_ms + 1_000)
             .expect("start running expire lease");
     }
@@ -702,6 +820,7 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
             .submit_remote_work_lease_result(SubmitRemoteWorkLeaseResultInput {
                 host_id: host_a,
                 lease_id: "lease-1",
+                expected_session_id: session_id,
                 node_id: "node-qa-1",
                 node_key_epoch: 1,
                 response_id: "resp-1",
@@ -721,6 +840,7 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
             .submit_remote_work_lease_result(SubmitRemoteWorkLeaseResultInput {
                 host_id: host_a,
                 lease_id: "lease-1",
+                expected_session_id: session_id,
                 node_id: "node-qa-1",
                 node_key_epoch: 1,
                 response_id: "resp-2",
@@ -739,6 +859,7 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
         let conflict_resp = db.submit_remote_work_lease_result(SubmitRemoteWorkLeaseResultInput {
             host_id: host_a,
             lease_id: "lease-1",
+            expected_session_id: session_id,
             node_id: "node-qa-1",
             node_key_epoch: 1,
             response_id: "resp-conflict",
@@ -800,7 +921,7 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
                 host_a,
                 &retry_unknown,
                 "proj-1",
-                Some(session_id),
+                session_id,
                 now_ms + 11_000
             ),
             Err(DbError::Conflict {
@@ -812,6 +933,7 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
         let late_result = db.submit_remote_work_lease_result(SubmitRemoteWorkLeaseResultInput {
             host_id: host_a,
             lease_id: "lease-run-exp",
+            expected_session_id: session_id,
             node_id: "node-build-1",
             node_key_epoch: 1,
             response_id: "resp-late",
@@ -841,14 +963,8 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
             now_ms + 10_500,
             now_ms + 40_000,
         );
-        db.issue_remote_work_lease(
-            host_a,
-            &retry_pre,
-            "proj-1",
-            Some(session_id),
-            now_ms + 11_000,
-        )
-        .expect("re-lease pre-start expired slot");
+        db.issue_remote_work_lease(host_a, &retry_pre, "proj-1", session_id, now_ms + 11_000)
+            .expect("re-lease pre-start expired slot");
         db.start_remote_work_lease(
             host_a,
             "lease-pre-exp-retry",
@@ -879,6 +995,17 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
         assert_eq!(rev.revocation_seq, 1);
         assert_eq!(rev.invalidated_tickets, 1);
         assert_eq!(rev.unknown_leases, 1);
+        let rev_idempotent = db
+            .revoke_remote_device(host_a, "node-build-1", "owner-local", now_ms + 12_100)
+            .expect("idempotent revoke worker node");
+        assert_eq!(rev_idempotent.new_device_key_epoch, 2);
+        assert_eq!(rev_idempotent.revocation_seq, 1);
+        assert_eq!(
+            db.list_remote_device_permission_history(host_a, "node-build-1")
+                .unwrap()
+                .len(),
+            2
+        );
         assert_eq!(
             count_events(&db, REMOTE_EVENT_WORK_LEASE_UNKNOWN, Some(session_id)),
             1
@@ -887,6 +1014,7 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
         let after_rev = db.submit_remote_work_lease_result(SubmitRemoteWorkLeaseResultInput {
             host_id: host_a,
             lease_id: "lease-pre-exp-retry",
+            expected_session_id: session_id,
             node_id: "node-build-1",
             node_key_epoch: 1,
             response_id: "resp-after-rev",
@@ -925,6 +1053,319 @@ fn work_lease_duplicate_responses_expiry_revocation_and_restart_isolation() {
             3
         );
     }
+
+    remove_temp_db(&path);
+}
+
+#[test]
+fn authority_revocation_estop_host_rotation_owner_scope_and_failure_retry() {
+    let path = temp_db_path("authority-invalidation");
+    let now_ms = 1_700_000_200_000u64;
+    let host_a = "host-auth-a";
+    let host_b = "host-auth-b";
+    let session_id = "sess-auth-1";
+    let fail_sha = sample_sha256('f');
+
+    let db = DeskDb::open(&path, Some(&migrations_dir())).expect("open db");
+    seed_session(&db, session_id, Some("proj-1"));
+    db.ensure_remote_host_identity(host_a, 1, None, None, now_ms)
+        .unwrap();
+    db.ensure_remote_host_identity(host_b, 1, None, None, now_ms)
+        .unwrap();
+
+    let readonly_dev = make_device(
+        "dev-readonly",
+        0x21,
+        "mobile:readonly",
+        vec!["proj-1".to_owned()],
+        KeyProtectionLevel::HardwareSecureEnclave,
+        now_ms,
+    );
+    let owner_dev = make_device(
+        "dev-owner",
+        0x22,
+        "desktop:attach",
+        vec!["proj-1".to_owned()],
+        KeyProtectionLevel::HardwareSecureEnclave,
+        now_ms,
+    );
+    let qa_node_a = make_device(
+        "node-qa-a",
+        0x23,
+        "qa:node",
+        vec!["proj-1".to_owned()],
+        KeyProtectionLevel::HardwareSecureEnclave,
+        now_ms,
+    );
+    let qa_node_b = make_device(
+        "node-qa-a",
+        0x24,
+        "qa:node",
+        vec!["proj-1".to_owned()],
+        KeyProtectionLevel::HardwareSecureEnclave,
+        now_ms,
+    );
+    let owner_b = make_device(
+        "dev-owner-b",
+        0x25,
+        "desktop:attach",
+        vec!["proj-1".to_owned()],
+        KeyProtectionLevel::HardwareSecureEnclave,
+        now_ms,
+    );
+    db.upsert_approved_remote_device(host_a, &readonly_dev, now_ms)
+        .unwrap();
+    db.upsert_approved_remote_device(host_a, &owner_dev, now_ms)
+        .unwrap();
+    db.upsert_approved_remote_device(host_a, &qa_node_a, now_ms)
+        .unwrap();
+    db.upsert_approved_remote_device(host_b, &owner_b, now_ms)
+        .unwrap();
+    db.upsert_approved_remote_device(host_b, &qa_node_b, now_ms)
+        .unwrap();
+
+    let bad_owner_plan = make_plan(
+        "plan-ro",
+        "proj-1",
+        "dev-readonly",
+        1,
+        vec![FixedMacExecutor::IosSimulatorQa],
+        0,
+        now_ms,
+    );
+    assert!(matches!(
+        db.record_remote_approved_plan(host_a, &bad_owner_plan, now_ms),
+        Err(DbError::Forbidden {
+            code: "owner_scope_not_allowed",
+            ..
+        })
+    ));
+
+    let plan_a = make_plan(
+        "plan-a",
+        "proj-1",
+        "dev-owner",
+        1,
+        vec![FixedMacExecutor::IosSimulatorQa],
+        0,
+        now_ms,
+    );
+    let plan_b = make_plan(
+        "plan-b",
+        "proj-1",
+        "dev-owner-b",
+        1,
+        vec![FixedMacExecutor::IosSimulatorQa],
+        0,
+        now_ms,
+    );
+    db.record_remote_approved_plan(host_a, &plan_a, now_ms)
+        .unwrap();
+    db.record_remote_approved_plan(host_b, &plan_b, now_ms)
+        .unwrap();
+
+    let shared_lease_a = make_lease(
+        "same-lease-id",
+        host_a,
+        "node-qa-a",
+        "req-fail",
+        "ios",
+        1,
+        "plan-a",
+        "slice-fail",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms,
+        now_ms + 60_000,
+    );
+    let shared_lease_b = make_lease(
+        "same-lease-id",
+        host_b,
+        "node-qa-a",
+        "req-b",
+        "ios",
+        1,
+        "plan-b",
+        "slice-b",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms,
+        now_ms + 60_000,
+    );
+    db.issue_remote_work_lease(host_a, &shared_lease_a, "proj-1", session_id, now_ms)
+        .unwrap();
+    db.issue_remote_work_lease(host_b, &shared_lease_b, "proj-1", session_id, now_ms)
+        .unwrap();
+
+    db.start_remote_work_lease(host_a, "same-lease-id", "node-qa-a", 1, now_ms + 100)
+        .unwrap();
+    db.submit_remote_work_lease_result(SubmitRemoteWorkLeaseResultInput {
+        host_id: host_a,
+        lease_id: "same-lease-id",
+        expected_session_id: session_id,
+        node_id: "node-qa-a",
+        node_key_epoch: 1,
+        response_id: "resp-fail-1",
+        result_sha256: &fail_sha,
+        passed: false,
+        is_af_run_done: false,
+        now_ms: now_ms + 200,
+    })
+    .unwrap();
+
+    let retry_attempt2 = make_lease(
+        "lease-retry-2",
+        host_a,
+        "node-qa-a",
+        "req-fail",
+        "ios",
+        2,
+        "plan-a",
+        "slice-fail",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms + 300,
+        now_ms + 60_000,
+    );
+    db.issue_remote_work_lease(host_a, &retry_attempt2, "proj-1", session_id, now_ms + 300)
+        .expect("attempt 2 after reported failure should be allowed");
+
+    let stop_running = db
+        .start_remote_work_lease(host_a, "lease-retry-2", "node-qa-a", 1, now_ms + 350)
+        .unwrap();
+    assert_eq!(stop_running.state, "running");
+    db.request_remote_work_lease_stop(host_a, "lease-retry-2", "owner-local", now_ms + 400)
+        .unwrap();
+    assert!(
+        db.list_remote_work_lease_history(host_a, "lease-retry-2")
+            .unwrap()
+            .iter()
+            .any(|h| h.from_state.as_deref() == Some("running")
+                && h.to_state == "running"
+                && h.reason_code == "stop_requested")
+    );
+
+    let lease_for_estop = make_lease(
+        "lease-estop",
+        host_a,
+        "node-qa-a",
+        "req-estop",
+        "ios",
+        1,
+        "plan-a",
+        "slice-estop",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms + 500,
+        now_ms + 60_000,
+    );
+    db.issue_remote_work_lease(host_a, &lease_for_estop, "proj-1", session_id, now_ms + 500)
+        .unwrap();
+    set_estop(&db, true, 1);
+    assert!(matches!(
+        db.start_remote_work_lease(host_a, "lease-estop", "node-qa-a", 1, now_ms + 600),
+        Err(DbError::Forbidden {
+            code: "estop_active",
+            ..
+        })
+    ));
+    assert_eq!(
+        db.get_remote_work_lease(host_a, "lease-estop")
+            .unwrap()
+            .unwrap()
+            .state,
+        "cancelled"
+    );
+    set_estop(&db, false, 0);
+
+    let lease_for_plan_revoke = make_lease(
+        "lease-plan-rev",
+        host_a,
+        "node-qa-a",
+        "req-prev",
+        "ios",
+        1,
+        "plan-a",
+        "slice-prev",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms + 700,
+        now_ms + 60_000,
+    );
+    db.issue_remote_work_lease(
+        host_a,
+        &lease_for_plan_revoke,
+        "proj-1",
+        session_id,
+        now_ms + 700,
+    )
+    .unwrap();
+    db.revoke_remote_approved_plan(host_a, "plan-a", now_ms + 800)
+        .unwrap();
+    assert_eq!(
+        db.get_remote_work_lease(host_a, "lease-plan-rev")
+            .unwrap()
+            .unwrap()
+            .state,
+        "cancelled"
+    );
+    assert!(matches!(
+        db.start_remote_work_lease(host_a, "lease-plan-rev", "node-qa-a", 1, now_ms + 850),
+        Err(DbError::Conflict {
+            code: "stale_lease",
+            ..
+        })
+    ));
+
+    let plan_c = make_plan(
+        "plan-c",
+        "proj-1",
+        "dev-owner",
+        1,
+        vec![FixedMacExecutor::IosSimulatorQa],
+        0,
+        now_ms + 900,
+    );
+    db.record_remote_approved_plan(host_a, &plan_c, now_ms + 900)
+        .unwrap();
+    let lease_owner_rev = make_lease(
+        "lease-owner-rev",
+        host_a,
+        "node-qa-a",
+        "req-orev",
+        "ios",
+        1,
+        "plan-c",
+        "slice-orev",
+        FixedMacExecutor::IosSimulatorQa,
+        now_ms + 900,
+        now_ms + 60_000,
+    );
+    db.issue_remote_work_lease(host_a, &lease_owner_rev, "proj-1", session_id, now_ms + 900)
+        .unwrap();
+    db.revoke_remote_device(host_a, "dev-owner", "owner-local", now_ms + 1_000)
+        .unwrap();
+    assert_eq!(
+        db.get_remote_work_lease(host_a, "lease-owner-rev")
+            .unwrap()
+            .unwrap()
+            .state,
+        "cancelled"
+    );
+
+    let (rotated, _) = db
+        .advance_remote_host_key_epoch(host_b, 2, None, None, true, now_ms + 1_100)
+        .unwrap();
+    assert_eq!(rotated.restore_invalidated_at_ms, Some(now_ms + 1_100));
+    assert_eq!(
+        db.get_remote_work_lease(host_b, "same-lease-id")
+            .unwrap()
+            .unwrap()
+            .state,
+        "cancelled"
+    );
+    assert!(matches!(
+        db.upsert_approved_remote_device(host_a, &owner_dev, now_ms + 1_200),
+        Err(DbError::Conflict {
+            code: "device_already_registered",
+            ..
+        })
+    ));
 
     remove_temp_db(&path);
 }

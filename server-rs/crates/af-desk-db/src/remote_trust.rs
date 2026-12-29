@@ -33,6 +33,10 @@ impl DeskDb {
         AccessDb(&self.handle).get_remote_host_identity(host_id)
     }
 
+    pub fn get_remote_estop_epoch(&self) -> Result<u64, crate::DbError> {
+        AccessDb(&self.handle).get_remote_estop_epoch()
+    }
+
     pub fn advance_remote_host_key_epoch(
         &self,
         host_id: &str,
@@ -186,7 +190,7 @@ impl DeskDb {
         host_id: &str,
         lease: &WorkerTaskLease,
         expected_project_id: &str,
-        session_id: Option<&str>,
+        session_id: &str,
         now_ms: u64,
     ) -> Result<RemoteWorkLeaseRow, crate::DbError> {
         AccessDb(&self.handle).issue_remote_work_lease(
