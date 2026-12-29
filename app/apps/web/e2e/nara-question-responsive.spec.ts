@@ -1228,6 +1228,53 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     expect(bubbleMetrics!.br).toBe(16);
     expect(bubbleMetrics!.bl).toBe(16);
 
+    const longSpacelessKo = "가".repeat(360);
+    const longInput = `알림 내역\n${longSpacelessKo}`;
+    await page.setViewportSize({ width: 390, height: 844 });
+    const longSession = await api<{ status: string; sessionId: string }>("POST", "/sessions", {
+      projectId: project.id,
+      provider: "claude",
+      role: "agent",
+      autonomy: "supervised",
+      workspace: "repo_root",
+      purpose: "Verify 390px long spaceless Korean wrap",
+      input: { text: longInput },
+    });
+    expect(longSession.status).toBe("started");
+    await page.goto(`${server.url}/sessions/${longSession.sessionId}`);
+    await expect(page.getByTestId("nara-msg-user-box").first()).toBeVisible();
+
+    const wrapMetrics = await page.evaluate(() => {
+      const box = document.querySelector<HTMLElement>('[data-testid="nara-msg-user-box"]');
+      const parent = box?.parentElement;
+      if (!box || !parent) return null;
+      const boxRect = box.getBoundingClientRect();
+      const parentRect = parent.getBoundingClientRect();
+      const st = getComputedStyle(box);
+      return {
+        left: boxRect.left,
+        right: boxRect.right,
+        width: boxRect.width,
+        parentWidth: parentRect.width,
+        overflowWrap: st.overflowWrap,
+        whiteSpace: st.whiteSpace,
+        text: box.innerText,
+        viewportWidth: document.documentElement.clientWidth,
+        scrollWidth: document.documentElement.scrollWidth,
+      };
+    });
+    expect(wrapMetrics).not.toBeNull();
+    if (wrapMetrics) {
+      expect(wrapMetrics.left).toBeGreaterThanOrEqual(-0.5);
+      expect(wrapMetrics.right).toBeLessThanOrEqual(wrapMetrics.viewportWidth + 0.5);
+      expect(wrapMetrics.width).toBeLessThanOrEqual(wrapMetrics.parentWidth + 1);
+      expect(wrapMetrics.scrollWidth).toBeLessThanOrEqual(wrapMetrics.viewportWidth);
+      expect(wrapMetrics.overflowWrap).toBe("anywhere");
+      expect(wrapMetrics.whiteSpace).toBe("pre-wrap");
+      expect(wrapMetrics.text).toContain("알림 내역\n");
+      expect(wrapMetrics.text).toContain(longSpacelessKo);
+    }
+
     expect(pageErrors).toEqual([]);
   });
 

@@ -752,6 +752,7 @@ pub struct QuestionDockRenderProps<'a> {
     pub show_numeric_shortcuts: bool,
     pub scroll_handle: &'a ScrollHandle,
     pub card_focus_handle: Option<&'a gpui::FocusHandle>,
+    pub input_focus_handle: Option<&'a gpui::FocusHandle>,
     pub composer_input_slot: AnyElement,
     pub callbacks: QuestionDockCallbacks,
     pub palette: &'a ThemePalette,
@@ -870,6 +871,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
     let card_focus_for_prev = props.card_focus_handle.cloned();
     let card_focus_for_collapse = props.card_focus_handle.cloned();
     let card_focus_for_opts = props.card_focus_handle.cloned();
+    let input_focus_for_well = props.input_focus_handle.cloned();
 
     let submit_label = question_dock_submit_label(current_index, total);
     let on_submit = props.callbacks.on_submit.clone();
@@ -897,7 +899,8 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
         }))
         .when(can_send, |el| {
             el.cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
                     on_submit();
                 })
         })
@@ -923,7 +926,8 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                 .bg(rgb(palette.action_bg))
                 .when(props.lock.can_send(), |el| {
                     el.cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
                             on_stop();
                         })
                 })
@@ -1114,10 +1118,16 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                     .flex()
                     .items_start()
                     .gap(px(space::S3U))
+                    .when(checked && !dimmed, |el| el.bg(rgb(palette.s3)))
                     .when(dimmed, |el| el.opacity(opacity::MUTED))
-                    .when(props.lock.can_edit() && !single_free_text_override, |el| {
-                        el.cursor_pointer().hover(|s| s.bg(rgba(palette.hov)))
-                    })
+                    .when(
+                        props.lock.can_edit() && !single_free_text_override && !checked,
+                        |el| el.cursor_pointer().hover(|s| s.bg(rgba(palette.hov))),
+                    )
+                    .when(
+                        props.lock.can_edit() && !single_free_text_override && checked,
+                        |el| el.cursor_pointer(),
+                    )
                     .when(props.lock.can_edit(), |el| {
                         el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
@@ -1286,17 +1296,22 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                 .child(header)
                 .child(body_col)
                 .when(q.allow_free_text, |el| {
+                    let fh_well = input_focus_for_well.clone();
                     el.child(
                         div()
                             .id(ElementId::Name(format!("qdock-well-{slug}").into()))
                             .w_full()
                             .min_h(px(nara_layout::QUESTION_DOCK_COMPOSER_MIN_HEIGHT_PX))
-                            .max_h(px(nara_layout::QUESTION_DOCK_INPUT_MAX_HEIGHT_PX))
-                            .overflow_y_scroll()
                             .rounded(px(radius::MD))
                             .bg(rgb(well_bg))
                             .px(px(space::S3U))
                             .py(px(space::S2U))
+                            .when_some(fh_well, |w, fh| {
+                                w.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    fh.focus(window);
+                                })
+                            })
                             .child(props.composer_input_slot),
                     )
                 })

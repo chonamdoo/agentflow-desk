@@ -358,7 +358,7 @@ fun NaraQuestionDock(
                             vertical = if (isCompactNow) AgentFlowSpacing.s1u else AgentFlowSpacing.s1_5u,
                         )
                         .semantics {
-                            contentDescription = "질문 접기"
+                            contentDescription = "${NaraQuestionDockCopy.stepHeader(state.safeIndex, state.total)}, ${NaraQuestionDockCopy.selectionMode(question.multiSelect)}, 질문 접기"
                         }
                         .testTag("nara-question-collapse-$keyPrefix"),
                     verticalAlignment = Alignment.CenterVertically,
@@ -511,7 +511,7 @@ fun NaraQuestionDock(
                             onValueChange = { onStateChange(state.updateTypedText(it)) },
                             enabled = controlsEnabled,
                             singleLine = false,
-                            maxLines = if (isCompactNow) 2 else 4,
+                            maxLines = if (resolvedHeight <= NaraQuestionDockMetrics.compactLandscapeMaxHeight * 0.6f) 1 else if (isCompactNow) 2 else 4,
                             textStyle = MaterialTheme.typography.bodyMedium.copy(
                                 color = if (controlsEnabled) tokens.fg else tokens.fg4,
                             ),
@@ -678,7 +678,7 @@ private fun NaraQuestionOptionRow(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = NaraQuestionDockMetrics.optionMinHeight)
-            .background(if (checked) tokens.sel else tokens.liftControl.copy(alpha = 0f), rowShape)
+            .background(if (checked && !dimmed) tokens.s3 else tokens.liftControl.copy(alpha = 0f), rowShape)
             .then(interaction)
             .then(if (dimmed) Modifier.alpha(AgentFlowOpacity.DISABLED) else Modifier)
             .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s2u),

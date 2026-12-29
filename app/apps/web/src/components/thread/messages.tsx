@@ -312,7 +312,7 @@ export function UserMessage({
   const text = delivery ? folded.text.replace(SIDE_CHAT_HEADER, "") : folded.text;
   const formatted = timestamp ? messageTimestamp(timestamp, lang) : "";
   return (
-    <div className="group flex flex-col items-end gap-1.5 animate-rise">
+    <div className="group flex min-w-0 max-w-full flex-col items-end gap-1.5 animate-rise">
       <DigestDisclosure folded={folded} />
       {delivery && (
         <p data-testid="side-chat-delivery" className="px-1 text-3xs text-[var(--fg3)] break-words">
@@ -330,7 +330,7 @@ export function UserMessage({
               author=""
               state="done"
               content={
-                <span className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                <span className="block min-w-0 max-w-full whitespace-pre-wrap [overflow-wrap:anywhere]">
                   {text}
                 </span>
               }

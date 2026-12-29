@@ -7737,6 +7737,11 @@ impl ThreadPane {
         !self.question_dock_edit_lock().can_edit()
             || self
                 .question_dock
+                .active_payload
+                .as_ref()
+                .is_some_and(|p| self.question_dock.draft_for(&p.key).collapsed)
+            || self
+                .question_dock
                 .current_prompt()
                 .is_some_and(|p| !p.allow_free_text)
     }
@@ -11004,6 +11009,7 @@ struct ComposerInputHook {
     focused: bool,
     caret_visible: bool,
     scroll_y: Pixels,
+    max_height_px: f32,
 }
 
 impl IntoElement for ComposerInputHook {
@@ -11050,6 +11056,7 @@ impl gpui::Element for ComposerInputHook {
             false,
         );
         let line_height = px(THREAD_COMPOSER_LINE_HEIGHT_PX);
+        let max_height_px = self.max_height_px;
         let layout_id = window.request_measured_layout(
             style,
             move |known_dimensions, available_space, window, _cx| {
@@ -11091,7 +11098,7 @@ impl gpui::Element for ComposerInputHook {
                 let max_h = crate::composer::composer_max_height_px(
                     f32::from(window.viewport_size().height),
                     THREAD_COMPOSER_MIN_HEIGHT_PX,
-                    200.0,
+                    max_height_px,
                 );
                 let height = (shaped_height + px(space::both_sides(THREAD_COMPOSER_PAD_Y_PX)))
                     .max(px(THREAD_COMPOSER_MIN_HEIGHT_PX))
@@ -13957,6 +13964,12 @@ impl Render for ThreadPane {
                 focused: composer_focused,
                 caret_visible: composer_caret_visible,
                 scroll_y: self.composer_scroll_y,
+                max_height_px: if self.question_dock.current_prompt().is_some() {
+                    crate::theme::nara_layout::QUESTION_DOCK_INPUT_MAX_HEIGHT_PX
+                        - space::both_sides(space::S2U)
+                } else {
+                    200.0
+                },
             });
         let toolbar = if let Some(session) = &self.dictation {
             dictation::toolbar(self, session, layout, palette, cx)
@@ -14136,6 +14149,7 @@ impl Render for ThreadPane {
             let tx_submit = self.a2ui_action_tx.clone();
             let tx_stop = self.a2ui_action_tx.clone();
             let focus_well = self.focus_handle.clone();
+            let focus_well_slot = focus_well.clone();
             let card_focus = self.question_dock_focus_handle.clone();
             let well_slot = div()
                 .id("qdock-composer-well-hit")
@@ -14144,7 +14158,7 @@ impl Render for ThreadPane {
                     MouseButton::Left,
                     cx.listener(move |_this, _, window, cx| {
                         cx.stop_propagation();
-                        focus_well.focus(window);
+                        focus_well_slot.focus(window);
                         cx.notify();
                     }),
                 )
@@ -14163,6 +14177,7 @@ impl Render for ThreadPane {
                         show_numeric_shortcuts: true,
                         scroll_handle: &scroll_handle,
                         card_focus_handle: Some(&card_focus),
+                        input_focus_handle: Some(&focus_well),
                         composer_input_slot: well_slot,
                         callbacks: crate::ui_components::nara::QuestionDockCallbacks {
                             on_toggle_option: Arc::new(move |option_id| {

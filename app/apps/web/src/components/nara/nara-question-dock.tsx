@@ -98,16 +98,16 @@ export function NaraQuestionAnsweredSummary({
       data-state="done"
       data-testid="answered-question-card"
       className={cn(
-        "flex flex-col gap-3 rounded-[var(--r-xl)] bg-[var(--s2)] px-4 py-2.5 text-[length:var(--t-body)] text-[var(--fg)]",
+        "flex min-w-0 max-w-full flex-col gap-3 rounded-[var(--r-xl)] bg-[var(--s2)] px-4 py-2.5 text-[length:var(--t-body)] text-[var(--fg)]",
         className,
       )}
     >
-      <dl className="flex flex-col gap-3">
+      <dl className="flex min-w-0 max-w-full flex-col gap-3">
         {payload.questions.map((question) => {
           const rawValues = Object.hasOwn(answers, question.id) ? (answers[question.id] ?? []) : [];
           const labels = resolveAnswerLabels(question, rawValues);
           return (
-            <div key={question.id} className="flex gap-2">
+            <div key={question.id} className="flex min-w-0 gap-2">
               <Mark
                 aria-hidden="true"
                 className={cn(
@@ -116,10 +116,10 @@ export function NaraQuestionAnsweredSummary({
                 )}
               />
               <div className="min-w-0 flex-1">
-                <dt className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg3)]">
+                <dt className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg3)] [overflow-wrap:anywhere]">
                   {question.question}
                 </dt>
-                <dd className="mt-0.5 whitespace-pre-wrap [overflow-wrap:anywhere] text-[length:var(--t-body)] text-[var(--fg)]">
+                <dd className="mt-0.5 min-w-0 max-w-full whitespace-pre-wrap [overflow-wrap:anywhere] text-[length:var(--t-body)] text-[var(--fg)]">
                   {labels.length > 0 ? labels.join(", ") : "—"}
                 </dd>
               </div>
@@ -543,7 +543,13 @@ export function NaraQuestionDock({
             type="button"
             onClick={toggleCollapsed}
             aria-expanded="false"
-            aria-label={`${collapsedSummary}, 펼치기`}
+            aria-label={
+              unknownOutcome
+                ? `${collapsedSummary}, 확인 필요, 펼치기`
+                : errorText
+                  ? `${collapsedSummary}, 오류, 펼치기`
+                  : `${collapsedSummary}, 펼치기`
+            }
             data-testid="question-dock-toggle"
             className="nara-qsr nara-focus-inset"
           >
@@ -551,6 +557,22 @@ export function NaraQuestionDock({
             <span title={currentQuestion.question} className="min-w-0 flex-1 truncate">
               {currentQuestion.question}
             </span>
+            {unknownOutcome && (
+              <span
+                data-testid="question-dock-collapsed-status"
+                className="shrink-0 text-[length:var(--t-2xs)] font-medium text-[var(--fg2)]"
+              >
+                확인 필요
+              </span>
+            )}
+            {!unknownOutcome && errorText && (
+              <span
+                data-testid="question-dock-collapsed-status"
+                className="shrink-0 text-[length:var(--t-2xs)] font-medium text-[var(--failed)]"
+              >
+                오류
+              </span>
+            )}
             <ChevronDown className="size-4 shrink-0 rotate-180" aria-hidden="true" />
           </button>
         ) : (
@@ -558,7 +580,7 @@ export function NaraQuestionDock({
             <div className="nara-qsh">
               <button
                 type="button"
-                aria-label="질문 접기"
+                aria-label={`${headerText}, ${selectionModeText}, 접기`}
                 aria-expanded="true"
                 data-testid="question-dock-toggle"
                 onClick={toggleCollapsed}
@@ -622,6 +644,7 @@ export function NaraQuestionDock({
                         role={currentQuestion.multiSelect ? "checkbox" : "radio"}
                         aria-checked={checked}
                         aria-disabled={singleTextOverride ? "true" : undefined}
+                        data-dim={singleTextOverride ? "true" : undefined}
                         disabled={inputLocked}
                         data-testid={`question-dock-option-${optionIdx}`}
                         onClick={() => toggleOption(currentQuestion, option.id)}
@@ -689,6 +712,7 @@ export function NaraQuestionDock({
             {currentQuestion.allowFreeText && (
               <div data-testid="question-dock-composer" className="nara-qsi">
                 <textarea
+                  key={currentQuestion.id}
                   ref={bindTextareaRef}
                   rows={1}
                   value={currentFreeText}

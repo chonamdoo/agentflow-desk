@@ -7788,6 +7788,7 @@ fn measure_nara_question_dock_and_fold(
             show_numeric_shortcuts: true,
             scroll_handle: &scroll,
             card_focus_handle: None,
+            input_focus_handle: None,
             composer_input_slot: div()
                 .w_full()
                 .h(px(28.0))

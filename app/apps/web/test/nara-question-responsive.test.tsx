@@ -448,6 +448,9 @@ describe("NaraQuestionDock interaction", () => {
     const card = screen.getByTestId("nara-question-card");
     expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 1 / 3");
     expect(screen.getByTestId("question-dock-selection-mode").textContent).toBe("하나 선택");
+    expect(screen.getByTestId("question-dock-toggle").getAttribute("aria-label")).toBe(
+      "질문 1 / 3, 하나 선택, 접기",
+    );
     expect(screen.queryByTestId("question-dock-prev")).toBeNull();
     expect(screen.queryByTestId("question-dock-next")).toBeNull();
     expect(screen.queryByTestId("question-dock-other-label")).toBeNull();
@@ -460,10 +463,12 @@ describe("NaraQuestionDock interaction", () => {
     fireEvent.change(input, { target: { value: "첫째 줄\n둘째 줄" } });
     expect(input.getAttribute("aria-label")).toBe("기타 답변");
     expect(screen.getByTestId("question-dock-other-hint").textContent).toBe("입력한 답만 사용");
+    expect(screen.getByTestId("question-dock-option-0").getAttribute("data-dim")).toBe("true");
 
     fireEvent.click(screen.getByTestId("question-dock-submit"));
     expect(screen.getByTestId("question-dock-header").textContent).toBe("질문 2 / 3");
     expect(screen.getByTestId("question-dock-selection-mode").textContent).toBe("여러 개 선택");
+    expect(screen.getByTestId("question-dock-input")).not.toBe(input);
     const prev = screen.getByTestId("question-dock-prev");
     expect(card.contains(prev)).toBe(true);
     expect(onSubmit).not.toHaveBeenCalled();
@@ -488,6 +493,16 @@ describe("NaraQuestionDock interaction", () => {
     };
     const second = render(<NaraQuestionDock payload={noFreeTextPayload} onSubmit={vi.fn()} />);
     expect(second.container.querySelector('[data-testid="question-dock-input"]')).toBeNull();
+
+    const failedRender = render(
+      <NaraQuestionDock payload={payload} errorText="전송 실패" onSubmit={vi.fn()} />,
+    );
+    const failedToggle = failedRender.getAllByTestId("question-dock-toggle").at(-1)!;
+    fireEvent.click(failedToggle);
+    expect(failedRender.getByTestId("question-dock-collapsed-status").textContent).toBe("오류");
+    expect(
+      failedRender.getAllByTestId("question-dock-toggle").at(-1)?.getAttribute("aria-label"),
+    ).toContain("오류");
   });
 
   it("preserves newlines and blocks Enter advance during IME composition, Shift+Enter, or coarse pointer", () => {
