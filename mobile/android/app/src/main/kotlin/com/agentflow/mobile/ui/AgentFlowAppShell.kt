@@ -1755,16 +1755,17 @@ fun AgentFlowAppShell(
                                 Lifecycle.Event.ON_START -> {
                                     projectSessionViewModel.setVisible(key.sessionId, true, key.focusItemId)
                                     liveSurfaceViewModel.onAppForegrounded()
-                                    sessionOverviewViewModel.onSessionVisible()
+                                    sessionOverviewViewModel.setForeground(true)
                                 }
                                 Lifecycle.Event.ON_STOP -> {
                                     projectSessionViewModel.setVisible(key.sessionId, false)
                                     liveSurfaceViewModel.onAppBackgrounded()
-                                    sessionOverviewViewModel.onSessionHidden()
+                                    sessionOverviewViewModel.setForeground(false)
                                 }
                                 else -> Unit
                             }
                         }
+                        sessionOverviewViewModel.setForeground(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
                         lifecycle.addObserver(observer)
                         onDispose {
                             lifecycle.removeObserver(observer)
@@ -1783,11 +1784,9 @@ fun AgentFlowAppShell(
                             projectSessionState.errorCode,
                         )
                     LaunchedEffect(key.sessionId, sessionOffline, projectSessionState.isDeleted, sessionInaccessible) {
-                        if (sessionOffline || projectSessionState.isDeleted || sessionInaccessible) {
-                            sessionOverviewViewModel.onSessionHidden()
-                        } else {
-                            sessionOverviewViewModel.onSessionVisible()
-                        }
+                        sessionOverviewViewModel.setSessionAccessible(
+                            !(sessionOffline || projectSessionState.isDeleted || sessionInaccessible),
+                        )
                     }
                     ReadFinishedAnswers(
                         screen = key.sessionId,

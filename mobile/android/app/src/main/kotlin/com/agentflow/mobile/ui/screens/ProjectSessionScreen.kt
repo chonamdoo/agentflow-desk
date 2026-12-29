@@ -889,6 +889,7 @@ fun ProjectSessionScreen(
                                         artifact = artifact,
                                         sessionId = state.sessionId,
                                         threadId = messageItem.threadId,
+                                        requireThreadId = true,
                                     )
                             }
                         } else {

@@ -143,7 +143,7 @@ class SessionOverviewRepositoryImpl internal constructor(
                                 throw UnauthorizedSessionException()
                             }
                             response.isSuccessful -> SessionOverviewMapper.mapArtifacts(response.body())
-                            response.code() == 404 -> emptyList()
+                            response.code() == 403 || response.code() == 404 -> emptyList()
                             else -> null
                         }
                     } finally {
@@ -184,9 +184,10 @@ class SessionOverviewRepositoryImpl internal constructor(
             SessionOverviewData(
                 sessionId = id,
                 flow = flowResult ?: base?.flow ?: SessionFlowSnapshot(),
-                artifacts = artifactsResult.orEmpty(),
+                artifacts = artifactsResult ?: base?.artifacts.orEmpty(),
                 github = githubResult ?: base?.github ?: SessionGithubLinks(),
                 diff = diffResult ?: base?.diff,
+                artifactsRefreshFailed = artifactsResult == null,
             )
         }
     }

@@ -35,7 +35,12 @@ internal fun SessionHtmlArtifactCards(
     if (sessionId.isBlank() || itemId.isBlank() || artifacts.isEmpty()) return
     val valid = artifacts.filter { artifact ->
         artifact.itemId == itemId &&
-            SessionHtmlArtifacts.isAttributedHtmlTurnArtifact(artifact, sessionId, threadId)
+            SessionHtmlArtifacts.isAttributedHtmlTurnArtifact(
+                artifact = artifact,
+                sessionId = sessionId,
+                threadId = threadId,
+                requireThreadId = true,
+            )
     }
     if (valid.isEmpty()) return
     val tokens = AgentFlowTokens.colors

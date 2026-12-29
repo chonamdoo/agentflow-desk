@@ -76,11 +76,29 @@ class SessionOverviewViewModel @Inject constructor(
     private var activeAccountKey: String? = null
     private var hostOffline: Boolean = false
     private var wsDisconnected: Boolean = false
-    private var htmlPreviewsClearedByVisibility: Boolean = false
+    private var isForeground: Boolean = true
+    private var isSessionAccessible: Boolean = true
     private var generation: Long = 0L
     private var previewGeneration: Long = 0L
     private var htmlPreviewEpoch: Long = 0L
     private var htmlPreviewSeq: Long = 0L
+
+    private val canShowAndFetchHtml: Boolean
+        get() = activeHost != null &&
+            activeSessionId != null &&
+            !hostOffline &&
+            !wsDisconnected &&
+            !mutableState.value.isRevoked &&
+            isForeground &&
+            isSessionAccessible
+
+    private fun loadingEntriesFor(
+        sessionId: String,
+        artifacts: List<SessionArtifactSummary>,
+    ): Map<String, SessionHtmlPreviewState> =
+        artifacts
+            .filter { SessionHtmlArtifacts.isAttributedHtmlTurnArtifact(it, sessionId, it.threadId) }
+            .associate { it.id to SessionHtmlPreviewState.Loading }
 
     private fun artifactFingerprint(artifact: SessionArtifactSummary): String =
         listOf(
@@ -148,7 +166,6 @@ class SessionOverviewViewModel @Inject constructor(
         loadJob?.cancel()
         previewJob?.cancel()
         cancelHtmlPreviewJobs()
-        htmlPreviewsClearedByVisibility = false
         generation += 1L
         previewGeneration += 1L
         val nextEpoch = htmlPreviewEpoch + 1L
@@ -180,6 +197,9 @@ class SessionOverviewViewModel @Inject constructor(
         hostOffline = offline
         if (identityChanged || (wasHostOffline && !offline)) {
             wsDisconnected = false
+        }
+        if (identityChanged) {
+            isSessionAccessible = true
         }
         val effectiveOffline = hostOffline || wsDisconnected
         val availabilityChanged = effectiveOffline != prevState.isOffline || revoked != prevState.isRevoked
@@ -215,47 +235,75 @@ class SessionOverviewViewModel @Inject constructor(
             loadJob?.cancel()
             previewJob?.cancel()
             cancelHtmlPreviewJobs()
-            htmlPreviewsClearedByVisibility = false
             generation += 1L
             previewGeneration += 1L
             val nextEpoch = htmlPreviewEpoch + 1L
             htmlPreviewEpoch = nextEpoch
+            val canLoadNow = isForeground && isSessionAccessible
             mutableState.value = SessionOverviewUiState(
                 sessionId = nextSessionId,
                 hostKey = nextHostKey,
                 data = SessionOverviewData(sessionId = nextSessionId),
-                isLoading = true,
+                isLoading = canLoadNow,
                 isOffline = false,
                 isRevoked = false,
                 htmlPreviewsByArtifactId = emptyMap(),
                 htmlPreviewEpoch = nextEpoch,
             )
-            fetch(host, nextSessionId, generation, nextEpoch, previous = null, expectedHostKey = nextHostKey)
+            if (canLoadNow) {
+                fetch(host, nextSessionId, generation, nextEpoch, previous = null, expectedHostKey = nextHostKey)
+            }
             return
         }
-        htmlPreviewsClearedByVisibility = false
         mutableState.update { prev ->
             prev.copy(
                 isOffline = false,
                 isRevoked = false,
             )
         }
-        refresh()
+        seedLoadingAndRefresh()
     }
 
-    fun onSessionHidden() {
-        htmlPreviewsClearedByVisibility = true
-        purgeHtmlPreviews(
-            offline = hostOffline || wsDisconnected,
-            revoked = mutableState.value.isRevoked,
-            cancelOverview = false,
-        )
+    fun setForeground(foreground: Boolean) {
+        if (isForeground == foreground) return
+        isForeground = foreground
+        if (!foreground) {
+            purgeHtmlPreviews(
+                offline = hostOffline || wsDisconnected,
+                revoked = mutableState.value.isRevoked,
+                cancelOverview = true,
+            )
+            return
+        }
+        seedLoadingAndRefresh()
     }
 
-    fun onSessionVisible() {
-        if (!htmlPreviewsClearedByVisibility) return
-        htmlPreviewsClearedByVisibility = false
-        if (hostOffline || wsDisconnected || mutableState.value.isRevoked) return
+    fun setSessionAccessible(accessible: Boolean) {
+        if (isSessionAccessible == accessible) return
+        isSessionAccessible = accessible
+        if (!accessible) {
+            purgeHtmlPreviews(
+                offline = hostOffline || wsDisconnected,
+                revoked = mutableState.value.isRevoked,
+                cancelOverview = true,
+            )
+            return
+        }
+        seedLoadingAndRefresh()
+    }
+
+    private fun seedLoadingAndRefresh() {
+        val sessionId = activeSessionId ?: return
+        if (!canShowAndFetchHtml) return
+        val loadingMap = loadingEntriesFor(sessionId, mutableState.value.data.artifacts)
+        if (loadingMap.isNotEmpty()) {
+            mutableState.update { prev ->
+                if (prev.sessionId != sessionId || prev.isOffline || prev.isRevoked) return@update prev
+                prev.copy(
+                    htmlPreviewsByArtifactId = prev.htmlPreviewsByArtifactId.ifEmpty { loadingMap },
+                )
+            }
+        }
         refresh()
     }
 
@@ -278,13 +326,13 @@ class SessionOverviewViewModel @Inject constructor(
                     if (prev.sessionId != sessionId) return@update prev
                     prev.copy(isOffline = false)
                 }
-                if (host.id.isNotBlank()) {
-                    refresh()
+                if (host.id.isNotBlank() && canShowAndFetchHtml) {
+                    seedLoadingAndRefresh()
                 }
             }
             is DeskRealtimeEvent.ArtifactCreated -> {
                 val currentSessionId = activeSessionId ?: return
-                if (hostOffline || wsDisconnected || mutableState.value.isRevoked) return
+                if (!canShowAndFetchHtml) return
                 if (event.sessionId == null || event.sessionId == currentSessionId) {
                     refresh()
                 }
@@ -296,7 +344,7 @@ class SessionOverviewViewModel @Inject constructor(
     fun refresh() {
         val host = activeHost ?: return
         val sessionId = activeSessionId ?: return
-        if (hostOffline || wsDisconnected || mutableState.value.isRevoked) return
+        if (!canShowAndFetchHtml) return
         val expectedHostKey = hostScopeKey(host, activeAccountKey)
         loadJob?.cancel()
         generation += 1L
@@ -316,7 +364,14 @@ class SessionOverviewViewModel @Inject constructor(
     ) {
         loadJob = viewModelScope.launch {
             val result = repository.loadOverview(host, sessionId, previous)
-            if (requestGen != generation || requestEpoch != htmlPreviewEpoch) return@launch
+            if (requestGen != generation) return@launch
+            if (requestEpoch != htmlPreviewEpoch) {
+                mutableState.update { current ->
+                    if (current.sessionId != sessionId || current.hostKey != expectedHostKey) return@update current
+                    current.copy(isLoading = false)
+                }
+                return@launch
+            }
             val error = result.exceptionOrNull()
             if (error is UnauthorizedSessionException) {
                 purgeSensitiveArtifacts(
@@ -325,6 +380,13 @@ class SessionOverviewViewModel @Inject constructor(
                     offline = hostOffline || wsDisconnected,
                     revoked = true,
                 )
+                return@launch
+            }
+            if (!canShowAndFetchHtml) {
+                mutableState.update { current ->
+                    if (current.sessionId != sessionId || current.hostKey != expectedHostKey) return@update current
+                    current.copy(isLoading = false)
+                }
                 return@launch
             }
             if (result.isFailure) {
@@ -371,6 +433,30 @@ class SessionOverviewViewModel @Inject constructor(
             val activeEpoch = htmlPreviewEpoch
             val prevCheck = mutableState.value
             if (prevCheck.sessionId != sessionId || prevCheck.hostKey != expectedHostKey || prevCheck.isOffline || prevCheck.isRevoked) {
+                return@launch
+            }
+            if (nextData.artifactsRefreshFailed) {
+                mutableState.update { prev ->
+                    if (prev.sessionId != sessionId || prev.hostKey != expectedHostKey || prev.isOffline || prev.isRevoked) {
+                        return@update prev
+                    }
+                    val nextPreviews = attributed.associate { art ->
+                        val fp = artifactFingerprint(art)
+                        val existing = prev.htmlPreviewsByArtifactId[art.id]
+                        val keepLoaded = existing is SessionHtmlPreviewState.Loaded &&
+                            loadedArtifactFingerprints[art.id] == fp
+                        art.id to if (keepLoaded) {
+                            existing
+                        } else {
+                            SessionHtmlPreviewState.Error(message = "HTML 결과를 불러오지 못했어요.")
+                        }
+                    }
+                    prev.copy(
+                        data = nextData,
+                        isLoading = false,
+                        htmlPreviewsByArtifactId = nextPreviews,
+                    )
+                }
                 return@launch
             }
             val toFetch = mutableListOf<SessionArtifactSummary>()
@@ -431,8 +517,7 @@ class SessionOverviewViewModel @Inject constructor(
         artifact: SessionArtifactSummary,
         requestEpoch: Long,
     ) {
-        if (requestEpoch != htmlPreviewEpoch) return
-        if (hostOffline || wsDisconnected || mutableState.value.isRevoked) return
+        if (requestEpoch != htmlPreviewEpoch || !canShowAndFetchHtml) return
         val fingerprint = artifactFingerprint(artifact)
         htmlPreviewJobs.remove(artifact.id)?.cancel()
         val reqSeq = htmlPreviewSeq + 1L
@@ -468,7 +553,7 @@ class SessionOverviewViewModel @Inject constructor(
                     }
                     return@launch
                 }
-                if (htmlPreviewJobSeqs[artifact.id] != reqSeq) return@launch
+                if (!canShowAndFetchHtml || htmlPreviewJobSeqs[artifact.id] != reqSeq) return@launch
                 if (result.isSuccess) {
                     loadedArtifactFingerprints[artifact.id] = fingerprint
                 } else {

@@ -215,6 +215,30 @@ class SessionHtmlArtifactsTest {
         assertFalse(SessionHtmlArtifacts.isAttributedHtmlTurnArtifact(artifact(isExecutable = true), "s1", "t1"))
         assertFalse(SessionHtmlArtifacts.isAttributedHtmlTurnArtifact(artifact(name = "run.sh"), "s1", "t1"))
 
+        assertFalse(
+            SessionHtmlArtifacts.isAttributedHtmlTurnArtifact(
+                artifact = artifact(),
+                sessionId = "s1",
+                threadId = null,
+                requireThreadId = true,
+            ),
+        )
+        assertFalse(
+            SessionHtmlArtifacts.isAttributedHtmlTurnArtifact(
+                artifact = artifact(),
+                sessionId = "s1",
+                threadId = "t2",
+                requireThreadId = true,
+            ),
+        )
+        assertTrue(
+            SessionHtmlArtifacts.isAttributedHtmlTurnArtifact(
+                artifact = artifact(),
+                sessionId = "s1",
+                threadId = "t1",
+                requireThreadId = true,
+            ),
+        )
         val grouped = SessionHtmlArtifacts.groupByItemId(
             artifacts = listOf(
                 artifact(),
@@ -370,7 +394,70 @@ class SessionHtmlArtifactsTest {
                 diff = SessionDiffSummary(additions = 1, deletions = 0, fileCount = 1),
             )
             val partialFail = repo.loadOverview(host, "s1", previous = prevWithArtifact).getOrThrow()
-            assertTrue(partialFail.artifacts.isEmpty())
+            assertEquals(listOf(art1), partialFail.artifacts.map { it.id })
+            assertTrue(partialFail.artifactsRefreshFailed)
+
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    return when {
+                        path.startsWith("/api/artifacts?") -> MockResponse()
+                            .setResponseCode(200)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""[]""")
+                        path.endsWith("/diff") -> MockResponse()
+                            .setResponseCode(200)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{"files":[{"path":"A.kt","additions":1,"deletions":0}]}""")
+                        path.endsWith("/flow") -> MockResponse()
+                            .setResponseCode(404)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{}""")
+                        path.endsWith("/github") -> MockResponse()
+                            .setResponseCode(200)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{}""")
+                        else -> MockResponse()
+                            .setResponseCode(401)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{"error":{"code":"unauthorized","message":"expired"},"rawSource":"<script>secret</script>"}""")
+                    }
+                }
+            }
+            val authoritativeEmpty = repo.loadOverview(host, "s1", previous = prevWithArtifact).getOrThrow()
+            assertTrue(authoritativeEmpty.artifacts.isEmpty())
+            assertFalse(authoritativeEmpty.artifactsRefreshFailed)
+
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    return when {
+                        path.startsWith("/api/artifacts?") -> MockResponse()
+                            .setResponseCode(403)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{"error":{"code":"forbidden","message":"denied"}}""")
+                        path.endsWith("/diff") -> MockResponse()
+                            .setResponseCode(200)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{"files":[{"path":"A.kt","additions":1,"deletions":0}]}""")
+                        path.endsWith("/flow") -> MockResponse()
+                            .setResponseCode(404)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{}""")
+                        path.endsWith("/github") -> MockResponse()
+                            .setResponseCode(200)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{}""")
+                        else -> MockResponse()
+                            .setResponseCode(401)
+                            .addHeader("Content-Type", "application/json")
+                            .setBody("""{"error":{"code":"unauthorized","message":"expired"},"rawSource":"<script>secret</script>"}""")
+                    }
+                }
+            }
+            val forbiddenCleared = repo.loadOverview(host, "s1", previous = prevWithArtifact).getOrThrow()
+            assertTrue(forbiddenCleared.artifacts.isEmpty())
+            assertFalse(forbiddenCleared.artifactsRefreshFailed)
 
             val unauth = repo.loadArtifactHtmlPreview(host, artifact(), "s1", "m1")
             assertTrue(unauth.exceptionOrNull() is UnauthorizedSessionException)
@@ -412,12 +499,18 @@ class SessionHtmlArtifactsTest {
             var previewCalls = 0
             var currentArt = artifact()
             var failOverview = false
+            val resumeOverviewDeferred = CompletableDeferred<Result<SessionOverviewData>>()
+            var holdNextOverview = false
             val repo = object : SessionOverviewRepository {
                 override suspend fun loadOverview(
                     host: HostProfile,
                     sessionId: String,
                     previous: SessionOverviewData?,
                 ): Result<SessionOverviewData> {
+                    if (holdNextOverview) {
+                        holdNextOverview = false
+                        return resumeOverviewDeferred.await()
+                    }
                     if (failOverview) return Result.failure(java.io.IOException("boom"))
                     return Result.success(
                         SessionOverviewData(
@@ -491,11 +584,36 @@ class SessionHtmlArtifactsTest {
             assertTrue(vm.state.value.htmlPreviewsByArtifactId[art1] is SessionHtmlPreviewState.Error)
 
             failOverview = false
-            vm.onSessionHidden()
+            vm.setForeground(false)
+            vm.setSessionAccessible(false)
             assertTrue(vm.state.value.htmlPreviewsByArtifactId.isEmpty())
-            vm.onSessionVisible()
+            assertFalse(vm.state.value.isLoading)
+
+            val callsWhileHidden = previewCalls
+            vm.refresh()
+            vm.onRealtimeEvent(DeskRealtimeEvent.ArtifactCreated(art1, "p1", "s1", 14L))
+            vm.onRealtimeEvent(DeskRealtimeEvent.Reconnected("back", 15L))
+            vm.setSessionAccessible(true)
+            advanceUntilIdle()
+            assertEquals(callsWhileHidden, previewCalls)
+            assertTrue(vm.state.value.htmlPreviewsByArtifactId.isEmpty())
+            assertFalse(vm.state.value.isLoading)
+
+            holdNextOverview = true
+            vm.setForeground(true)
+            assertTrue(vm.state.value.htmlPreviewsByArtifactId[art1] is SessionHtmlPreviewState.Loading)
+            resumeOverviewDeferred.complete(
+                Result.success(
+                    SessionOverviewData(
+                        sessionId = "s1",
+                        artifacts = listOf(currentArt),
+                        diff = SessionDiffSummary(additions = 5, deletions = 1, fileCount = 1),
+                    ),
+                ),
+            )
             advanceUntilIdle()
             assertTrue(vm.state.value.htmlPreviewsByArtifactId[art1] is SessionHtmlPreviewState.Loaded)
+            assertFalse(vm.state.value.isLoading)
 
             vm.bindSession(hostA.copy(environmentId = "env-b"), "s1")
             advanceUntilIdle()
@@ -688,7 +806,19 @@ class SessionHtmlArtifactsTest {
                     messageId = "m1",
                     role = BotChatRole.ASSISTANT,
                     content = "결과 확인",
+                    threadId = "t1",
+                ),
+                ProjectSessionMessage(
+                    messageId = "m-missing-thread",
+                    role = BotChatRole.ASSISTANT,
+                    content = "스레드 누락",
                     threadId = null,
+                ),
+                ProjectSessionMessage(
+                    messageId = "m-wrong-thread",
+                    role = BotChatRole.ASSISTANT,
+                    content = "스레드 불일치",
+                    threadId = "t2",
                 ),
             ),
         )
@@ -705,13 +835,22 @@ class SessionHtmlArtifactsTest {
                     onSelectModel = {},
                     onRetry = {},
                     onBack = {},
-                    htmlArtifactsByItem = mapOf("m1" to listOf(artifact())),
-                    htmlPreviewsByArtifactId = mapOf(art1 to SessionHtmlPreviewState.Loaded(previewModel())),
+                    htmlArtifactsByItem = mapOf(
+                        "m1" to listOf(artifact()),
+                        "m-missing-thread" to listOf(artifact(id = art2, itemId = "m-missing-thread", threadId = "t1")),
+                        "m-wrong-thread" to listOf(artifact(id = "tres-${"3".repeat(64)}", itemId = "m-wrong-thread", threadId = "t1")),
+                    ),
+                    htmlPreviewsByArtifactId = mapOf(
+                        art1 to SessionHtmlPreviewState.Loaded(previewModel()),
+                        art2 to SessionHtmlPreviewState.Loaded(previewModel(artifactId = art2, itemId = "m-missing-thread")),
+                        "tres-${"3".repeat(64)}" to SessionHtmlPreviewState.Loaded(previewModel(artifactId = "tres-${"3".repeat(64)}", itemId = "m-wrong-thread")),
+                    ),
                     htmlPreviewScopeKey = "h-a|0|s1",
                     htmlPreviewEnabled = true,
                 )
             }
         }
+        composeRule.onAllNodesWithTag("html-result-card").assertCountEquals(1)
         composeRule.onNodeWithTag("html-result-expand-btn").performScrollTo().performClick()
         val dialogBounds = composeRule.onNodeWithTag("html-result-expanded-dialog").getUnclippedBoundsInRoot()
         val expandedCardBounds = composeRule.onNodeWithTag("html-result-card-expanded").getUnclippedBoundsInRoot()

@@ -87,6 +87,7 @@ object SessionHtmlArtifacts {
         artifact: SessionArtifactSummary,
         sessionId: String,
         threadId: String? = null,
+        requireThreadId: Boolean = false,
     ): Boolean {
         val targetSessionId = sessionId.trim()
         if (targetSessionId.isEmpty()) return false
@@ -96,6 +97,7 @@ object SessionHtmlArtifacts {
         val artThreadId = artifact.threadId?.trim().orEmpty()
         if (artThreadId.isEmpty()) return false
         val expectedThreadId = threadId?.trim().orEmpty()
+        if (requireThreadId && expectedThreadId.isEmpty()) return false
         if (expectedThreadId.isNotEmpty() && artThreadId != expectedThreadId) return false
         if (artifact.itemId?.trim().isNullOrEmpty()) return false
         if (normalizeMimeType(artifact.mediaType) != "text/html") return false
@@ -117,11 +119,12 @@ object SessionHtmlArtifacts {
         artifacts: List<SessionArtifactSummary>,
         sessionId: String,
         threadId: String? = null,
+        requireThreadId: Boolean = false,
     ): Map<String, List<SessionArtifactSummary>> {
         if (sessionId.isBlank() || artifacts.isEmpty()) return emptyMap()
         val grouped = linkedMapOf<String, MutableList<SessionArtifactSummary>>()
         for (artifact in artifacts) {
-            if (!isAttributedHtmlTurnArtifact(artifact, sessionId, threadId)) continue
+            if (!isAttributedHtmlTurnArtifact(artifact, sessionId, threadId, requireThreadId)) continue
             val itemId = artifact.itemId?.trim().orEmpty()
             if (itemId.isEmpty()) continue
             grouped.getOrPut(itemId) { mutableListOf() }.add(artifact)
@@ -208,6 +211,7 @@ data class SessionOverviewData(
     val artifacts: List<SessionArtifactSummary> = emptyList(),
     val github: SessionGithubLinks = SessionGithubLinks(),
     val diff: SessionDiffSummary? = null,
+    val artifactsRefreshFailed: Boolean = false,
 )
 
 object SessionOverviewFormatter {
