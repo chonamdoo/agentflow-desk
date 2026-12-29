@@ -906,6 +906,17 @@ pub struct RemoteAuthPayload {
 }
 
 impl RemoteAuthPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, RemoteWireError> {
+        self.validate()?;
+        encode_json_bounded(self, REMOTE_CONTROL_FRAME_MAX_BYTES, "auth")
+    }
+
+    pub fn decode_and_validate(bytes: &[u8]) -> Result<Self, RemoteWireError> {
+        let payload: Self = decode_json_bounded(bytes, REMOTE_CONTROL_FRAME_MAX_BYTES, "auth")?;
+        payload.validate()?;
+        Ok(payload)
+    }
+
     pub fn validate(&self) -> Result<(), RemoteWireError> {
         if self.protocol_version != REMOTE_PROTOCOL_VERSION {
             return Err(RemoteWireError::UnsupportedVersion(self.protocol_version));
@@ -930,6 +941,8 @@ pub struct RemoteAuthOkPayload {
     pub device_key_epoch: u64,
     pub role: RemoteRole,
     pub allowed_project_ids: Vec<String>,
+    #[serde(default)]
+    pub project_scope_restricted: bool,
     pub connection_generation: u64,
     pub server_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1583,6 +1596,8 @@ pub struct ApprovedDeviceRecord {
     pub can_approve_enrollments: bool,
     #[serde(default)]
     pub allowed_project_ids: Vec<String>,
+    #[serde(default)]
+    pub project_scope_restricted: bool,
     pub approved_by: String,
     pub approved_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

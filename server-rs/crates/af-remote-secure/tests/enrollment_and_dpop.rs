@@ -11,10 +11,10 @@ use af_remote_secure::{
     DeviceApprovalRegistry, DpopExpectedRequest, DpopProofClaims, DpopVerifier,
     HostEnrollmentGrant, HostKeyPinStore, HostKeyRotationRole, HostPin, IdentityKeypair,
     MAX_ENROLLMENT_FUTURE_SKEW_MS, MAX_ENROLLMENT_REQUEST_AGE_MS, NoiseStaticKeypair,
-    QrInviteStore, SecureError, base64url_decode, base64url_encode, compute_ath, compute_dpop_jkt,
-    create_dpop_proof, device_enrollment_approval_transcript, device_enrollment_proof_transcript,
-    generate_dpop_jti, generate_pkce_verifier, host_key_fingerprint, host_key_rotation_transcript,
-    pkce_code_challenge_s256, verify_pkce_s256,
+    ProjectAccessScope, QrInviteStore, SecureError, base64url_decode, base64url_encode,
+    compute_ath, compute_dpop_jkt, create_dpop_proof, device_enrollment_approval_transcript,
+    device_enrollment_proof_transcript, generate_dpop_jti, generate_pkce_verifier,
+    host_key_fingerprint, host_key_rotation_transcript, pkce_code_challenge_s256, verify_pkce_s256,
 };
 
 struct EnrollmentDraft<'a> {
@@ -540,6 +540,7 @@ fn enrollment_binds_both_keys_rejects_unprotected_and_enforces_authority_and_rev
         permission_scope: REMOTE_SCOPE_MOBILE_READONLY.to_owned(),
         can_approve_enrollments: false,
         allowed_project_ids: vec![],
+        project_scope_restricted: true,
         approved_by: "bootstrap".to_owned(),
         approved_at_ms: 1_000,
         expires_at_ms: None,
@@ -781,6 +782,7 @@ fn enrollment_enforces_host_grant_ceilings_freshness_and_transcript_binding() {
     let elevated_grant = HostEnrollmentGrant {
         permission_scope: "mobile:standard".to_owned(),
         allowed_project_ids: vec!["proj-a".to_owned()],
+        project_scope_restricted: true,
         can_enroll_devices: false,
     };
     assert!(matches!(
@@ -790,6 +792,7 @@ fn enrollment_enforces_host_grant_ceilings_freshness_and_transcript_binding() {
     let web_enroller_grant = HostEnrollmentGrant {
         permission_scope: REMOTE_SCOPE_MOBILE_READONLY.to_owned(),
         allowed_project_ids: vec![],
+        project_scope_restricted: true,
         can_enroll_devices: true,
     };
     assert!(matches!(
@@ -936,6 +939,7 @@ fn enrollment_enforces_host_grant_ceilings_freshness_and_transcript_binding() {
             permission_scope: "mobile:standard".to_owned(),
             can_approve_enrollments: true,
             allowed_project_ids: vec!["proj-a".to_owned(), "proj-b".to_owned()],
+            project_scope_restricted: true,
             approved_by: "bootstrap".to_owned(),
             approved_at_ms: 1_000,
             expires_at_ms: None,
@@ -954,6 +958,7 @@ fn enrollment_enforces_host_grant_ceilings_freshness_and_transcript_binding() {
             permission_scope: REMOTE_SCOPE_MOBILE_READONLY.to_owned(),
             can_approve_enrollments: true,
             allowed_project_ids: vec!["proj-a".to_owned()],
+            project_scope_restricted: true,
             approved_by: "bootstrap".to_owned(),
             approved_at_ms: 1_000,
             expires_at_ms: None,
@@ -1014,6 +1019,7 @@ fn enrollment_enforces_host_grant_ceilings_freshness_and_transcript_binding() {
     let owner_grant = HostEnrollmentGrant {
         permission_scope: "owner".to_owned(),
         allowed_project_ids: vec!["proj-a".to_owned()],
+        project_scope_restricted: true,
         can_enroll_devices: false,
     };
     assert!(matches!(
@@ -1023,6 +1029,7 @@ fn enrollment_enforces_host_grant_ceilings_freshness_and_transcript_binding() {
     let other_proj_grant = HostEnrollmentGrant {
         permission_scope: "mobile:standard".to_owned(),
         allowed_project_ids: vec!["proj-c".to_owned()],
+        project_scope_restricted: true,
         can_enroll_devices: false,
     };
     assert!(matches!(
@@ -1032,6 +1039,7 @@ fn enrollment_enforces_host_grant_ceilings_freshness_and_transcript_binding() {
     let unrestricted_grant = HostEnrollmentGrant {
         permission_scope: "mobile:standard".to_owned(),
         allowed_project_ids: vec![],
+        project_scope_restricted: false,
         can_enroll_devices: false,
     };
     assert!(matches!(
@@ -1283,4 +1291,125 @@ fn dpop_preserves_clock_rollback_defense_after_expired_proof_and_u64_max() {
         )
         .unwrap();
     assert_eq!(verifier.cached_count(), 1);
+}
+
+#[test]
+fn enrollment_distinguishes_unrestricted_from_empty_restricted_project_scope() {
+    let default_grant = HostEnrollmentGrant::default();
+    assert!(default_grant.project_scope_restricted);
+    assert!(!default_grant.project_scope().allows_project("proj-a"));
+
+    let host_id = IdentityKeypair::generate().unwrap();
+    let host_noise = NoiseStaticKeypair::generate().unwrap();
+    let mut invites = QrInviteStore::new(
+        "host-scope-1".to_owned(),
+        1,
+        host_id.public_key(),
+        *host_noise.public_key(),
+        REMOTE_QR_INVITE_MAX_TTL_MS,
+    )
+    .unwrap();
+    let mut registry = DeviceApprovalRegistry::new("host-scope-1".to_owned(), 1).unwrap();
+
+    let approver_id = IdentityKeypair::generate().unwrap();
+    let approver_noise = NoiseStaticKeypair::generate().unwrap();
+    registry
+        .seed_approved_device(ApprovedDeviceRecord {
+            device_id: "approver-restricted".to_owned(),
+            device_key_epoch: 1,
+            device_identity_pubkey: RedactedArray(*approver_id.public_key().as_bytes()),
+            device_noise_pubkey: RedactedArray(*approver_noise.public_key()),
+            key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+            permission_scope: "mobile:standard".to_owned(),
+            can_approve_enrollments: true,
+            allowed_project_ids: vec!["proj-a".to_owned()],
+            project_scope_restricted: true,
+            approved_by: "bootstrap".to_owned(),
+            approved_at_ms: 1_000,
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        })
+        .unwrap();
+
+    let child_id = IdentityKeypair::generate().unwrap();
+    let child_noise = NoiseStaticKeypair::generate().unwrap();
+    let mut child_req = build_signed_enrollment_request(EnrollmentDraft {
+        host_id: "host-scope-1",
+        host_key_epoch: 1,
+        device_id: "dev-zero-scope",
+        device_identity: &child_id,
+        device_noise: &child_noise,
+        protection: KeyProtectionLevel::HardwareSecureEnclave,
+        issued_at_ms: 2_000,
+        approval: DeviceEnrollmentApproval::ApprovedDevice {
+            approver_device_id: "approver-restricted".to_owned(),
+            approver_key_epoch: 1,
+            approver_signature: RedactedBytes(vec![0u8; 64]),
+        },
+    });
+    sign_as_approver(
+        &mut child_req,
+        "approver-restricted",
+        1,
+        Some(10_000),
+        &approver_id,
+    );
+
+    let unrestricted_grant = HostEnrollmentGrant {
+        permission_scope: "mobile:standard".to_owned(),
+        allowed_project_ids: vec![],
+        project_scope_restricted: false,
+        can_enroll_devices: false,
+    };
+    assert!(matches!(
+        registry.enroll_device(&child_req, None, &unrestricted_grant, 2_000, Some(10_000)),
+        Err(SecureError::EnrollmentUnauthorized)
+    ));
+
+    let zero_grant = HostEnrollmentGrant {
+        permission_scope: "mobile:standard".to_owned(),
+        allowed_project_ids: vec![],
+        project_scope_restricted: true,
+        can_enroll_devices: false,
+    };
+    let enrolled = registry
+        .enroll_device(&child_req, None, &zero_grant, 2_000, Some(10_000))
+        .unwrap();
+    assert!(enrolled.allowed_project_ids.is_empty());
+    assert!(enrolled.project_scope_restricted);
+
+    let qr_id = IdentityKeypair::generate().unwrap();
+    let qr_noise = NoiseStaticKeypair::generate().unwrap();
+    let invite = invites.issue_invite(2_000, 60_000, None).unwrap();
+    let qr_req = build_signed_enrollment_request(EnrollmentDraft {
+        host_id: "host-scope-1",
+        host_key_epoch: 1,
+        device_id: "dev-qr-unrestricted",
+        device_identity: &qr_id,
+        device_noise: &qr_noise,
+        protection: KeyProtectionLevel::HardwareSecureEnclave,
+        issued_at_ms: 2_000,
+        approval: DeviceEnrollmentApproval::QrInvite {
+            invite_id: invite.invite_id,
+            invite_secret: invite.invite_secret,
+        },
+    });
+    let qr_enrolled = registry
+        .enroll_device(
+            &qr_req,
+            Some(&mut invites),
+            &unrestricted_grant,
+            2_000,
+            Some(10_000),
+        )
+        .unwrap();
+    assert!(qr_enrolled.allowed_project_ids.is_empty());
+    assert!(!qr_enrolled.project_scope_restricted);
+    assert!(
+        ProjectAccessScope::from_parts(
+            qr_enrolled.allowed_project_ids,
+            qr_enrolled.project_scope_restricted,
+        )
+        .allows_project("proj-any")
+    );
 }

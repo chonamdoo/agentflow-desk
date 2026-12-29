@@ -1,3 +1,6 @@
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use af_protocol::{
     REMOTE_HANDSHAKE_HASH_LEN, REMOTE_HANDSHAKE_MSG1_MAX_BYTES, REMOTE_HANDSHAKE_MSG2_MAX_BYTES,
     REMOTE_NOISE_PATTERN, REMOTE_PROTOCOL_NAME, REMOTE_PROTOCOL_VERSION, REMOTE_SESSION_ID_LEN,
@@ -8,10 +11,93 @@ use subtle::ConstantTimeEq;
 
 use crate::error::SecureError;
 use crate::identity::{
-    DeviceAllowlist, HostPin, NoiseStaticKeypair, PairedDeviceRecord, auth_signing_transcript,
-    noise_params, noise_resolver, push_len_prefixed_str, resume_signing_transcript,
+    DeviceAllowlist, HostPin, IdentityPublicKey, NoiseStaticKeypair, PairedDeviceRecord,
+    auth_signing_transcript, noise_params, noise_resolver, push_len_prefixed_str,
+    resume_signing_transcript,
 };
 use crate::transport::{RekeyPolicy, SecureTransport, UnauthenticatedTransport};
+
+static NEXT_HANDSHAKE_PROOF_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_handshake_proof_seq() -> Result<u64, SecureError> {
+    NEXT_HANDSHAKE_PROOF_SEQ
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .map_err(|_| SecureError::CounterExhausted)
+}
+
+pub struct VerifiedNoiseHandshakeProof {
+    proof_seq: u64,
+    host_id: String,
+    host_key_epoch: u64,
+    host_identity_pubkey: IdentityPublicKey,
+    host_noise_pubkey: [u8; REMOTE_X25519_KEY_LEN],
+    handshake_hash: [u8; REMOTE_HANDSHAKE_HASH_LEN],
+}
+
+impl fmt::Debug for VerifiedNoiseHandshakeProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedNoiseHandshakeProof")
+            .field("proof_seq", &self.proof_seq)
+            .field("host_id", &self.host_id)
+            .field("host_key_epoch", &self.host_key_epoch)
+            .field("host_identity_pubkey", &self.host_identity_pubkey)
+            .field("host_noise_pubkey", &self.host_noise_pubkey)
+            .field("handshake_hash", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl VerifiedNoiseHandshakeProof {
+    fn new(
+        host_id: String,
+        host_key_epoch: u64,
+        host_identity_pubkey: IdentityPublicKey,
+        host_noise_pubkey: [u8; REMOTE_X25519_KEY_LEN],
+        handshake_hash: [u8; REMOTE_HANDSHAKE_HASH_LEN],
+    ) -> Result<Self, SecureError> {
+        let hash_is_zero: bool = handshake_hash
+            .ct_eq(&[0u8; REMOTE_HANDSHAKE_HASH_LEN])
+            .into();
+        if hash_is_zero {
+            return Err(SecureError::HandshakeFailed);
+        }
+        let proof_seq = allocate_handshake_proof_seq()?;
+        Ok(Self {
+            proof_seq,
+            host_id,
+            host_key_epoch,
+            host_identity_pubkey,
+            host_noise_pubkey,
+            handshake_hash,
+        })
+    }
+
+    pub const fn proof_seq(&self) -> u64 {
+        self.proof_seq
+    }
+
+    pub fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
+    pub const fn host_key_epoch(&self) -> u64 {
+        self.host_key_epoch
+    }
+
+    pub const fn host_identity_pubkey(&self) -> &IdentityPublicKey {
+        &self.host_identity_pubkey
+    }
+
+    pub const fn host_noise_pubkey(&self) -> &[u8; REMOTE_X25519_KEY_LEN] {
+        &self.host_noise_pubkey
+    }
+
+    pub const fn handshake_hash(&self) -> &[u8; REMOTE_HANDSHAKE_HASH_LEN] {
+        &self.handshake_hash
+    }
+}
 
 pub fn build_prologue(host_id: &str, host_key_epoch: u64) -> Result<Vec<u8>, SecureError> {
     validate_remote_identifier(host_id, "hostId")?;
@@ -92,6 +178,16 @@ impl NoiseInitiator {
             .get_handshake_hash()
             .try_into()
             .map_err(|_| SecureError::HandshakeFailed)?;
+        let verified_noise_pubkey: [u8; REMOTE_X25519_KEY_LEN] = remote_static
+            .try_into()
+            .map_err(|_| SecureError::HostKeyMismatch)?;
+        let proof = VerifiedNoiseHandshakeProof::new(
+            self.host_pin.host_id.clone(),
+            self.host_pin.host_key_epoch,
+            self.host_pin.identity_public_key,
+            verified_noise_pubkey,
+            handshake_hash,
+        )?;
         let transport_state = self
             .state
             .into_transport_mode()
@@ -105,7 +201,7 @@ impl NoiseInitiator {
             rekey_policy,
         );
         Ok((
-            UnauthenticatedTransport::new(inner, handshake_hash),
+            UnauthenticatedTransport::new_initiator(inner, handshake_hash, proof),
             handshake_hash,
         ))
     }

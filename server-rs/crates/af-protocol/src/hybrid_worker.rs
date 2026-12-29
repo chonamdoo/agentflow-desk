@@ -63,6 +63,28 @@ pub enum HybridWorkerError {
         role: WorkerNodeRole,
         executor: FixedMacExecutor,
     },
+    PlanProjectMismatch,
+    EstopEpochMismatch {
+        plan_epoch: u64,
+        current_epoch: u64,
+    },
+    PlanIdMismatch,
+    PlanShaMismatch,
+    CommitShaMismatch,
+    LeaseExceedsPlanExpiry {
+        lease_expires_at_ms: u64,
+        plan_expires_at_ms: u64,
+    },
+    ExecutorNotApprovedForPlan(FixedMacExecutor),
+    RoleKeyNamespaceMismatch {
+        role: WorkerNodeRole,
+        expected: &'static str,
+    },
+    CrossRoleKeyReuse {
+        expected: WorkerNodeRole,
+        actual: WorkerNodeRole,
+    },
+    QaRunDoneForbidden,
     BudgetExceeded {
         kind: &'static str,
         actual: u64,
@@ -118,6 +140,43 @@ impl fmt::Display for HybridWorkerError {
                     role.as_str()
                 )
             }
+            Self::PlanProjectMismatch => f.write_str("plan projectId does not match expected"),
+            Self::EstopEpochMismatch {
+                plan_epoch,
+                current_epoch,
+            } => write!(
+                f,
+                "plan estopEpoch {plan_epoch} does not match current {current_epoch}"
+            ),
+            Self::PlanIdMismatch => f.write_str("lease planId does not match plan"),
+            Self::PlanShaMismatch => f.write_str("lease planSha does not match plan"),
+            Self::CommitShaMismatch => f.write_str("lease commitSha does not match plan"),
+            Self::LeaseExceedsPlanExpiry {
+                lease_expires_at_ms,
+                plan_expires_at_ms,
+            } => write!(
+                f,
+                "lease expiresAtMs {lease_expires_at_ms} exceeds plan expiresAtMs {plan_expires_at_ms}"
+            ),
+            Self::ExecutorNotApprovedForPlan(executor) => {
+                write!(f, "executor {} is not approved in plan", executor.as_str())
+            }
+            Self::RoleKeyNamespaceMismatch { role, expected } => {
+                write!(
+                    f,
+                    "role {} key namespace mismatch, expected {expected}",
+                    role.as_str()
+                )
+            }
+            Self::CrossRoleKeyReuse { expected, actual } => {
+                write!(
+                    f,
+                    "cross-role key reuse rejected: {} cannot use key of {}",
+                    expected.as_str(),
+                    actual.as_str()
+                )
+            }
+            Self::QaRunDoneForbidden => f.write_str("QA completion payload cannot assert run.done"),
             Self::BudgetExceeded {
                 kind,
                 actual,
@@ -246,6 +305,39 @@ impl WorkerNodeRole {
             Self::MacSurface | Self::CloudSandbox => false,
         }
     }
+
+    pub const fn select_role_key_namespace(self) -> &'static str {
+        match self {
+            Self::MacWorker => "hybrid/role/mac-worker",
+            Self::MacQaNode => "hybrid/role/mac-qa-node",
+            Self::MacSurface => "hybrid/role/mac-surface",
+            Self::CloudSandbox => "hybrid/role/cloud-sandbox",
+        }
+    }
+}
+
+pub fn enforce_role_key_isolation(
+    role: WorkerNodeRole,
+    key_namespace: &str,
+    other_role_keys: &[(WorkerNodeRole, &[u8])],
+    presented_key: &[u8],
+) -> Result<(), HybridWorkerError> {
+    if presented_key.is_empty() {
+        return Err(HybridWorkerError::InvalidField("roleKey"));
+    }
+    let expected = role.select_role_key_namespace();
+    if key_namespace != expected {
+        return Err(HybridWorkerError::RoleKeyNamespaceMismatch { role, expected });
+    }
+    for (other_role, other_key) in other_role_keys {
+        if *other_role != role && ct_eq_bytes(presented_key, other_key) {
+            return Err(HybridWorkerError::CrossRoleKeyReuse {
+                expected: role,
+                actual: *other_role,
+            });
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +387,14 @@ impl SignedWorkerCapabilities {
         validate_sig_len(&self.signature)?;
         Ok(())
     }
+
+    pub fn encode_json(&self) -> Result<Vec<u8>, HybridWorkerError> {
+        serde_json::to_vec(self).map_err(|_| HybridWorkerError::InvalidField("json"))
+    }
+
+    pub fn decode_json(bytes: &[u8]) -> Result<Self, HybridWorkerError> {
+        serde_json::from_slice(bytes).map_err(|_| HybridWorkerError::InvalidField("json"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,6 +433,89 @@ impl OwnerApprovedPlan {
         validate_sig_len(&self.signature)?;
         Ok(())
     }
+
+    pub fn encode_json(&self) -> Result<Vec<u8>, HybridWorkerError> {
+        serde_json::to_vec(self).map_err(|_| HybridWorkerError::InvalidField("json"))
+    }
+
+    pub fn decode_json(bytes: &[u8]) -> Result<Self, HybridWorkerError> {
+        serde_json::from_slice(bytes).map_err(|_| HybridWorkerError::InvalidField("json"))
+    }
+
+    pub fn enforce_lease_within_plan(
+        &self,
+        lease: &WorkerTaskLease,
+        expected_project_id: &str,
+        current_estop_epoch: u64,
+        now_ms: u64,
+    ) -> Result<(), HybridWorkerError> {
+        self.validate(now_ms)?;
+        lease.validate(now_ms)?;
+        if self.project_id != expected_project_id {
+            return Err(HybridWorkerError::PlanProjectMismatch);
+        }
+        if self.estop_epoch != current_estop_epoch {
+            return Err(HybridWorkerError::EstopEpochMismatch {
+                plan_epoch: self.estop_epoch,
+                current_epoch: current_estop_epoch,
+            });
+        }
+        if lease.plan_id != self.plan_id {
+            return Err(HybridWorkerError::PlanIdMismatch);
+        }
+        if lease.plan_sha != self.plan_sha {
+            return Err(HybridWorkerError::PlanShaMismatch);
+        }
+        if lease.commit_sha != self.allowed_commit_sha {
+            return Err(HybridWorkerError::CommitShaMismatch);
+        }
+        if lease.expires_at_ms > self.expires_at_ms {
+            return Err(HybridWorkerError::LeaseExceedsPlanExpiry {
+                lease_expires_at_ms: lease.expires_at_ms,
+                plan_expires_at_ms: self.expires_at_ms,
+            });
+        }
+        if !self.allowed_executors.contains(&lease.executor) {
+            return Err(HybridWorkerError::ExecutorNotApprovedForPlan(
+                lease.executor,
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QaCompletionPayload {
+    pub lease_id: String,
+    pub node_id: String,
+    pub executor: FixedMacExecutor,
+    pub passed: bool,
+    pub is_af_run_done: bool,
+    pub evidence_sha256: String,
+}
+
+pub fn parse_qa_completion_payload_strict(
+    json: &str,
+) -> Result<QaCompletionPayload, HybridWorkerError> {
+    const {
+        assert!(!HYBRID_QA_IS_AF_RUN_DONE);
+    }
+    let payload: QaCompletionPayload =
+        serde_json::from_str(json).map_err(|_| HybridWorkerError::InvalidField("qaCompletion"))?;
+    validate_id(&payload.lease_id, "leaseId")?;
+    validate_id(&payload.node_id, "nodeId")?;
+    if !payload.executor.is_qa_executor() {
+        return Err(HybridWorkerError::ExecutorNotAllowedForRole {
+            role: WorkerNodeRole::MacQaNode,
+            executor: payload.executor,
+        });
+    }
+    validate_lower_sha256(&payload.evidence_sha256, "evidenceSha256")?;
+    if payload.is_af_run_done != HYBRID_QA_IS_AF_RUN_DONE {
+        return Err(HybridWorkerError::QaRunDoneForbidden);
+    }
+    Ok(payload)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -371,6 +554,14 @@ impl WorkerTaskLease {
         validate_time_window(self.issued_at_ms, self.expires_at_ms, now_ms)?;
         validate_sig_len(&self.pm_host_signature)?;
         Ok(())
+    }
+
+    pub fn encode_json(&self) -> Result<Vec<u8>, HybridWorkerError> {
+        serde_json::to_vec(self).map_err(|_| HybridWorkerError::InvalidField("json"))
+    }
+
+    pub fn decode_json(bytes: &[u8]) -> Result<Self, HybridWorkerError> {
+        serde_json::from_slice(bytes).map_err(|_| HybridWorkerError::InvalidField("json"))
     }
 }
 
@@ -487,6 +678,14 @@ impl ChunkedEvidenceHeader {
         validate_lower_sha256(&self.file_sha256, "fileSha256")?;
         validate_lower_sha256(&self.chunk_sha256, "chunkSha256")?;
         Ok(())
+    }
+
+    pub fn encode_json(&self) -> Result<Vec<u8>, HybridWorkerError> {
+        serde_json::to_vec(self).map_err(|_| HybridWorkerError::InvalidField("json"))
+    }
+
+    pub fn decode_json(bytes: &[u8]) -> Result<Self, HybridWorkerError> {
+        serde_json::from_slice(bytes).map_err(|_| HybridWorkerError::InvalidField("json"))
     }
 }
 
@@ -836,6 +1035,17 @@ fn push_str(out: &mut Vec<u8>, value: &str, field: &'static str) -> Result<(), H
     out.extend_from_slice(&encoded.to_be_bytes());
     out.extend_from_slice(value.as_bytes());
     Ok(())
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[cfg(test)]
