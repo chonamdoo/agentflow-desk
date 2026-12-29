@@ -812,6 +812,10 @@ impl DeviceApprovalRegistry {
         self.records.get(device_id)
     }
 
+    pub fn records(&self) -> impl Iterator<Item = &ApprovedDeviceRecord> {
+        self.records.values()
+    }
+
     pub fn verify_device_binding(
         &self,
         device_id: &str,
