@@ -19,6 +19,7 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Textarea,
 } from "@/components/ui/design-system";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
@@ -30,6 +31,10 @@ const stateKey = (projectId: string) => ["self-improvement", projectId] as const
 
 const ERRORS = {
   self_improvement_disabled: "improve.err.disabled",
+  review_lessons_capture_disabled: "improve.err.captureDisabled",
+  invalid_lesson: "improve.err.invalidLesson",
+  project_archived: "improve.err.projectArchived",
+  class_b_disabled: "improve.err.classBDisabled",
   self_approval_forbidden: "improve.err.ownProposal",
   author_unknown_review_blocked: "improve.err.unknownAuthor",
   unverified_system_author_blocked: "improve.err.unknownAuthor",
@@ -251,10 +256,22 @@ function ProposalRow({
   );
 }
 
-export function SelfImprovementSection({ projectId }: { projectId: string }) {
+export function SelfImprovementSection({
+  projectId,
+  readOnly = false,
+  archived = false,
+}: {
+  projectId: string;
+  readOnly?: boolean;
+  archived?: boolean;
+}) {
   const client = useClient();
   const queryClient = useQueryClient();
   const { t, lang } = useI18n();
+  const lessonInputId = useId();
+  const [addingLesson, setAddingLesson] = useState(false);
+  const [lessonDraft, setLessonDraft] = useState("");
+  const [lessonNotice, setLessonNotice] = useState<string | null>(null);
   const reload = () => queryClient.invalidateQueries({ queryKey: stateKey(projectId) });
   const state = useQuery({
     networkMode: "always",
@@ -274,6 +291,22 @@ export function SelfImprovementSection({ projectId }: { projectId: string }) {
     mutationFn: () => client.selfImprovement.refresh(projectId),
     onSettled: reload,
   });
+  const addLesson = useMutation({
+    networkMode: "always",
+    mutationFn: (text: string) =>
+      client.selfImprovement.addLesson(projectId, { text, sourceRef: "manual" }),
+    onSuccess: async (result) => {
+      if (result.forgotten === true && result.relearned === false) {
+        setLessonNotice(t("improve.lesson.forgottenSkip"));
+        return;
+      }
+      setLessonDraft("");
+      setAddingLesson(false);
+      setLessonNotice(null);
+      toast.success(t("improve.lesson.saved"));
+      await reload();
+    },
+  });
   const forget = useMutation({
     networkMode: "always",
     mutationFn: (lessonId: string) => client.selfImprovement.forgetLesson(projectId, lessonId),
@@ -281,6 +314,16 @@ export function SelfImprovementSection({ projectId }: { projectId: string }) {
   });
   const data = state.data;
   const enabled = data?.settings.enabled === true;
+  const captureEnabled = data?.settings.captureReviewLessons === true;
+  const lessonBlockReason: MessageKey | null = archived
+    ? "improve.lesson.blocked.archived"
+    : readOnly
+      ? "improve.lesson.blocked.readOnly"
+      : data && !enabled
+        ? "improve.lesson.blocked.disabled"
+        : data && !captureEnabled
+          ? "improve.lesson.blocked.captureDisabled"
+          : null;
   const refreshSkipped = refresh.data?.status === "skipped";
   const stateSkipped = data?.status === "skipped";
   const isSkipped = refreshSkipped || stateSkipped;
@@ -295,6 +338,9 @@ export function SelfImprovementSection({ projectId }: { projectId: string }) {
       : (refreshSkipped ? refresh.data?.message : data?.message)?.trim() ||
         t("improve.skipped.generic")
     : null;
+  const trimmedLesson = lessonDraft.trim();
+  const canSaveLesson =
+    lessonBlockReason === null && !addLesson.isPending && trimmedLesson.length > 0;
 
   return (
     <SettingsSection
@@ -377,9 +423,93 @@ export function SelfImprovementSection({ projectId }: { projectId: string }) {
                   ))}
                 </ul>
               )}
-              <h3 className="p-[var(--s4u)] text-xs font-semibold text-fg">
-                {t("improve.lessons", { count: data.lessons.length })}
-              </h3>
+              <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)] p-[var(--s4u)]">
+                <h3 className="text-xs font-semibold text-fg">
+                  {t("improve.lessons", { count: data.lessons.length })}
+                </h3>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  data-testid="self-improvement-lesson-add-toggle"
+                  disabled={lessonBlockReason !== null || addLesson.isPending}
+                  onClick={() => {
+                    addLesson.reset();
+                    setLessonNotice(null);
+                    setAddingLesson((prev) => !prev);
+                  }}
+                >
+                  {t("improve.lesson.addOpen")}
+                </Button>
+              </div>
+              {lessonBlockReason !== null && (
+                <p
+                  role="status"
+                  data-testid="self-improvement-lesson-blocked"
+                  className="px-[var(--s4u)] pb-[var(--s3u)] text-xs text-fg2"
+                >
+                  {t(lessonBlockReason)}
+                </p>
+              )}
+              {addingLesson && (
+                <form
+                  data-testid="self-improvement-lesson-form"
+                  className="well mx-[var(--s4u)] mb-[var(--s3u)] space-y-[var(--s3u)] p-[var(--s3u)]"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (!canSaveLesson) return;
+                    setLessonNotice(null);
+                    addLesson.mutate(trimmedLesson);
+                  }}
+                >
+                  <div className="space-y-[var(--s1_5u)]">
+                    <Label htmlFor={lessonInputId}>{t("improve.lesson.inputLabel")}</Label>
+                    <Textarea
+                      id={lessonInputId}
+                      data-testid="self-improvement-lesson-input"
+                      placeholder={t("improve.lesson.placeholder")}
+                      value={lessonDraft}
+                      disabled={addLesson.isPending}
+                      onChange={(event) => {
+                        setLessonDraft(event.target.value);
+                        if (lessonNotice) setLessonNotice(null);
+                      }}
+                    />
+                  </div>
+                  <Failure error={addLesson.error} />
+                  {lessonNotice && (
+                    <p
+                      role="status"
+                      data-testid="self-improvement-lesson-forgotten"
+                      className="text-xs text-fg2"
+                    >
+                      {lessonNotice}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap gap-[var(--s2u)]">
+                    <Button
+                      size="sm"
+                      type="submit"
+                      data-testid="self-improvement-lesson-save"
+                      disabled={!canSaveLesson}
+                    >
+                      {t(addLesson.isPending ? "improve.lesson.saving" : "improve.lesson.submit")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      type="button"
+                      variant="outline"
+                      disabled={addLesson.isPending}
+                      onClick={() => {
+                        addLesson.reset();
+                        setLessonNotice(null);
+                        setAddingLesson(false);
+                      }}
+                    >
+                      {t("improve.lesson.cancel")}
+                    </Button>
+                  </div>
+                </form>
+              )}
               {data.lessons.length === 0 ? (
                 <p className="p-[var(--s4u)] text-xs text-fg3">{t("improve.noLessons")}</p>
               ) : (
@@ -390,7 +520,12 @@ export function SelfImprovementSection({ projectId }: { projectId: string }) {
                       className="flex flex-wrap items-start justify-between gap-[var(--s2u)] p-[var(--s4u)]"
                     >
                       <div className="min-w-0 flex-1">
-                        <p className="text-sm break-words text-fg">{lesson.text}</p>
+                        <div className="flex flex-wrap items-center gap-[var(--s1_5u)]">
+                          <p className="text-sm break-words text-fg">{lesson.text}</p>
+                          {lesson.sourceRef === "manual" && (
+                            <Chip>{t("improve.lesson.manualSource")}</Chip>
+                          )}
+                        </div>
                         <p className="t-2xs mt-[var(--s1u)] text-fg3">
                           {t(
                             lesson.occurrenceCountLowerBound
@@ -406,7 +541,7 @@ export function SelfImprovementSection({ projectId }: { projectId: string }) {
                       <Button
                         size="sm"
                         variant="ghost"
-                        disabled={forget.isPending}
+                        disabled={forget.isPending || readOnly || archived}
                         aria-label={t("improve.forgetNamed", { text: lesson.text })}
                         onClick={() => forget.mutate(lesson.id)}
                       >
@@ -417,6 +552,15 @@ export function SelfImprovementSection({ projectId }: { projectId: string }) {
                 </ul>
               )}
             </>
+          )}
+          {!enabled && lessonBlockReason !== null && (
+            <p
+              role="status"
+              data-testid="self-improvement-lesson-blocked"
+              className="px-[var(--s4u)] pb-[var(--s3u)] text-xs text-fg2"
+            >
+              {t(lessonBlockReason)}
+            </p>
           )}
         </>
       )}

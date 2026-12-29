@@ -1383,6 +1383,12 @@ pub enum BackendMsg {
         project_id: String,
         result: Result<SelfImprovementProposalExport, String>,
     },
+    SelfImprovementLessonAdded {
+        connection: u64,
+        request: u64,
+        project_id: String,
+        result: Result<SelfImprovementLessonAddOutcome, String>,
+    },
     ProviderFailoverToast(u64, ProviderFailoverEvent),
     PersonalAssistChanged {
         connection: u64,
@@ -2983,6 +2989,7 @@ pub struct BackendController {
     self_improvement_settings_gen: AtomicU64,
     self_improvement_project_gen: AtomicU64,
     self_improvement_export_gen: AtomicU64,
+    self_improvement_lesson_add_gen: AtomicU64,
     work_items_req_seq: AtomicU64,
     work_items_history_req_seq: AtomicU64,
     create_options_req_seq: AtomicU64,
@@ -3364,6 +3371,7 @@ impl BackendController {
             self_improvement_settings_gen: AtomicU64::new(0),
             self_improvement_project_gen: AtomicU64::new(0),
             self_improvement_export_gen: AtomicU64::new(0),
+            self_improvement_lesson_add_gen: AtomicU64::new(0),
             work_items_req_seq: AtomicU64::new(0),
             work_items_history_req_seq: AtomicU64::new(0),
             create_options_req_seq: AtomicU64::new(0),
@@ -3837,6 +3845,15 @@ impl BackendController {
     pub(crate) fn accepts_self_improvement_export(&self, connection: u64, request: u64) -> bool {
         connection == self.connection_generation()
             && request == self.self_improvement_export_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn accepts_self_improvement_lesson_add(
+        &self,
+        connection: u64,
+        request: u64,
+    ) -> bool {
+        connection == self.connection_generation()
+            && request == self.self_improvement_lesson_add_gen.load(Ordering::Acquire)
     }
 
     fn connection_fence(&self) -> ConnectionFence {
@@ -8208,6 +8225,50 @@ impl BackendController {
                 })
                 .await;
         });
+    }
+
+    pub fn add_self_improvement_lesson(
+        &self,
+        connection: u64,
+        project_id: String,
+        text: String,
+    ) -> bool {
+        if self.connection_generation() != connection {
+            return false;
+        }
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return false;
+        };
+        let request = self
+            .self_improvement_lesson_add_gen
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = match client
+                .add_self_improvement_lesson(&project_id, text.trim(), Some("manual"))
+                .await
+            {
+                Ok(raw) if is_forgotten_lesson_tombstone(&raw) => {
+                    Ok(SelfImprovementLessonAddOutcome::ForgottenNotRelearned)
+                }
+                Ok(_) => client
+                    .get_self_improvement_state(&project_id)
+                    .await
+                    .map(SelfImprovementLessonAddOutcome::Saved)
+                    .map_err(|err| format_self_improvement_lesson_error(&err)),
+                Err(err) => Err(format_self_improvement_lesson_error(&err)),
+            };
+            let _ = tx
+                .send(BackendMsg::SelfImprovementLessonAdded {
+                    connection,
+                    request,
+                    project_id,
+                    result: res,
+                })
+                .await;
+        });
+        true
     }
 
     pub fn forget_self_improvement_lesson(
@@ -15442,6 +15503,46 @@ pub(crate) fn build_work_item_op_error(err: &DeskError) -> WorkItemOpError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelfImprovementLessonAddOutcome {
+    Saved(SelfImprovementProjectState),
+    ForgottenNotRelearned,
+}
+
+fn is_forgotten_lesson_tombstone(raw: &serde_json::Value) -> bool {
+    let Some(lesson) = raw.get("lesson") else {
+        return false;
+    };
+    lesson.get("forgotten").and_then(serde_json::Value::as_bool) == Some(true)
+        && lesson.get("relearned").and_then(serde_json::Value::as_bool) == Some(false)
+}
+
+pub(crate) fn format_self_improvement_lesson_error(err: &DeskError) -> String {
+    if err.is_read_only_device() {
+        return "읽기 전용 상태라 배운 것을 적을 수 없습니다.".to_string();
+    }
+    if matches!(err, DeskError::SessionRevoked) {
+        return "세션이 만료되었습니다. 다시 연결한 뒤 시도해 주세요.".to_string();
+    }
+    match err.api_error_code().as_deref() {
+        Some("self_improvement_disabled") => {
+            "자기 개선이 꺼져 있어 배운 것을 적을 수 없습니다. 먼저 켜 주세요.".to_string()
+        }
+        Some("review_lessons_capture_disabled") => {
+            "리뷰 교훈 수집이 꺼져 있어 배운 것을 적을 수 없습니다. 먼저 켜 주세요.".to_string()
+        }
+        Some("project_archived") => "보관한 프로젝트라 배운 것을 적을 수 없습니다.".to_string(),
+        Some("class_b_disabled") => "이 서버에서는 교훈 저장 기능이 꺼져 있습니다.".to_string(),
+        Some("invalid_lesson") => "적은 내용을 확인한 뒤 다시 시도해 주세요.".to_string(),
+        _ => match err {
+            DeskError::Transport(_) => {
+                "서버와 통신하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요.".to_string()
+            }
+            _ => format!("배운 것을 저장하지 못했습니다: {err}"),
+        },
+    }
+}
+
 pub(crate) fn format_work_item_error_ko(err: &DeskError) -> String {
     if err.is_read_only_device() {
         return "이 기기는 읽기 전용이라 할 일을 넣거나 바꿀 수 없어요.".to_string();
@@ -21873,7 +21974,8 @@ Idle: 2
         let create_project = |port: u16, name: &str, path: &Path| -> String {
             let body = serde_json::json!({
                 "name": name,
-                "path": path.display().to_string()
+                "path": path.display().to_string(),
+                "projectMode": "coding"
             })
             .to_string();
             let req = format!(
@@ -22083,10 +22185,13 @@ Idle: 2
         )
         .expect("write retro fixture");
         let fake_af = af_bin_root.join("fake-af.sh");
+        let af_state_root = af_bin_root.join("state-root");
+        fs::create_dir_all(&af_state_root).expect("create af state root");
         fs::write(
             &fake_af,
             format!(
-                "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 2\n",
+                "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"state-root\" ]; then\n  printf '{{\"resolved\":\"{}\",\"source\":\"env\"}}\\n'\n  exit 0\nfi\nif [ \"${{1:-}}\" = \"retro\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nexit 2\n",
+                af_state_root.display(),
                 retro_json_path.display()
             ),
         )
@@ -22140,6 +22245,63 @@ Idle: 2
             } => panic!("expected Ok SelfImprovementProjectLoaded, got Err: {err}"),
             _ => panic!("expected SelfImprovementProjectLoaded"),
         }
+
+        assert!(backend.add_self_improvement_lesson(
+            conn_af,
+            pid_af.clone(),
+            "배포는 오전에만".to_string(),
+        ));
+        let add_msg = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), rx.recv()).await })
+            .expect("lesson add timeout")
+            .expect("lesson add msg");
+        match add_msg {
+            BackendMsg::SelfImprovementLessonAdded {
+                project_id,
+                result: Ok(SelfImprovementLessonAddOutcome::Saved(state)),
+                ..
+            } => {
+                assert_eq!(project_id, pid_af);
+                assert!(state.lessons.iter().any(|l| {
+                    l.text == "배포는 오전에만" && l.source_ref.as_deref() == Some("manual")
+                }));
+            }
+            BackendMsg::SelfImprovementLessonAdded { result, .. } => {
+                panic!("expected Saved SelfImprovementLessonAdded, got {result:?}")
+            }
+            _ => panic!("expected SelfImprovementLessonAdded"),
+        }
+    }
+
+    #[test]
+    fn self_improvement_lesson_error_and_tombstone_helpers() {
+        assert!(is_forgotten_lesson_tombstone(&serde_json::json!({
+            "lesson": { "id": "l-1", "forgotten": true, "relearned": false }
+        })));
+        assert!(!is_forgotten_lesson_tombstone(&serde_json::json!({
+            "lesson": { "id": "l-1", "forgotten": false }
+        })));
+        assert!(
+            format_self_improvement_lesson_error(&DeskError::HttpStatus {
+                status: 409,
+                message: r#"{"error":{"code":"review_lessons_capture_disabled"}}"#.to_string(),
+            })
+            .contains("리뷰 교훈 수집")
+        );
+        assert!(
+            format_self_improvement_lesson_error(&DeskError::HttpStatus {
+                status: 409,
+                message: r#"{"error":{"code":"project_archived"}}"#.to_string(),
+            })
+            .contains("보관한 프로젝트")
+        );
+        assert!(
+            format_self_improvement_lesson_error(&DeskError::HttpStatus {
+                status: 403,
+                message: r#"{"error":{"code":"forbidden","message":"This endpoint is not permitted for this mobile session."}}"#.to_string(),
+            })
+            .contains("읽기 전용")
+        );
     }
 
     #[test]

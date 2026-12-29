@@ -1012,6 +1012,26 @@ export const enPages = {
     "Changes to the permanent core, or to an unknown part, can only be handled as a bug, sent back, or rejected.",
   "improve.err.dismissed": "This draft is already hidden.",
   "improve.err.promotion": "Applying drafts automatically is blocked on this server.",
+  "improve.err.captureDisabled": "Lesson collection is off. Turn it on first.",
+  "improve.err.invalidLesson": "Check the lesson text and try again.",
+  "improve.err.projectArchived": "This project is archived, so changes can't be saved.",
+  "improve.err.classBDisabled": "Lesson saving is disabled on this server.",
+  "improve.lesson.addOpen": "Add lesson",
+  "improve.lesson.inputLabel": "Lesson",
+  "improve.lesson.placeholder": "e.g. Deploy only in the morning",
+  "improve.lesson.submit": "Save lesson",
+  "improve.lesson.saving": "Saving…",
+  "improve.lesson.cancel": "Cancel",
+  "improve.lesson.saved": "Lesson saved.",
+  "improve.lesson.manualSource": "Added by you",
+  "improve.lesson.forgottenSkip":
+    "This lesson was forgotten earlier, so it wasn't added again. Try different wording.",
+  "improve.lesson.blocked.disabled":
+    "Self-improvement is off, so you can't add lessons. Turn it on first.",
+  "improve.lesson.blocked.captureDisabled":
+    "Lesson collection is off, so you can't add lessons. Turn it on first.",
+  "improve.lesson.blocked.readOnly": "This view is read-only, so you can't add lessons.",
+  "improve.lesson.blocked.archived": "This project is archived, so you can't add lessons.",
   "improve.skipped.general_project": "Automatic code improvement is skipped for general projects.",
   "improve.skipped.mixed_scope_unenforceable":
     "Automatic code improvement is skipped because the mixed project code scope can't be enforced.",

@@ -20,6 +20,7 @@ pub struct FieldSubmitted;
 pub struct BrowserField {
     buffer: ComposerBuffer,
     focus: FocusHandle,
+    element_id: SharedString,
     placeholder: &'static str,
     theme: ThemeMode,
     layout: Option<FieldLayout>,
@@ -36,10 +37,16 @@ impl BrowserField {
         Self {
             buffer: ComposerBuffer::new(),
             focus: cx.focus_handle(),
+            element_id: "qa-browser-field".into(),
             placeholder,
             theme: ThemeMode::Dark,
             layout: None,
         }
+    }
+
+    pub fn with_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.element_id = id.into();
+        self
     }
 
     pub fn text(&self) -> &str {
@@ -63,6 +70,10 @@ impl BrowserField {
     pub fn set_theme(&mut self, theme: ThemeMode, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
+    }
+
+    pub fn sync_theme(&mut self, theme: ThemeMode) {
+        self.theme = theme;
     }
 
     pub fn set_placeholder(&mut self, placeholder: &'static str, cx: &mut Context<Self>) {
@@ -214,7 +225,7 @@ impl Render for BrowserField {
         let field = cx.entity();
         let measure_field = field.clone();
         div()
-            .id("qa-browser-field")
+            .id(self.element_id.clone())
             .track_focus(&self.focus)
             .tab_stop(true)
             .on_key_down(cx.listener(Self::on_key_down))

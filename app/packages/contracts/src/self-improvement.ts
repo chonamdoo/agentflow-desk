@@ -22,11 +22,36 @@ export type SelfImprovementProposal = z.infer<typeof SelfImprovementProposal>;
 export const SelfImprovementLesson = z.object({
   id: z.string().min(1),
   text: z.string(),
+  sourceRef: z.string().nullable().optional(),
   occurrenceCount: z.number().int().nonnegative(),
   occurrenceCountLowerBound: z.boolean(),
   lastSeenAt: z.string(),
 });
 export type SelfImprovementLesson = z.infer<typeof SelfImprovementLesson>;
+
+export const SelfImprovementAddLessonRequest = z.object({
+  text: z.string().trim().min(1),
+  sourceRef: z.string().optional(),
+});
+export type SelfImprovementAddLessonRequest = z.infer<typeof SelfImprovementAddLessonRequest>;
+
+export const SelfImprovementAddLessonResponse = z.object({
+  lesson: z.union([
+    z.object({
+      id: z.string().min(1),
+      projectId: z.string().optional(),
+      key: z.string().optional(),
+      forgotten: z.literal(true),
+      relearned: z.literal(false),
+    }),
+    SelfImprovementLesson.extend({
+      forgotten: z.boolean().optional(),
+      relearned: z.boolean().optional(),
+    }),
+  ]),
+});
+export type SelfImprovementAddLessonResponse = z.infer<typeof SelfImprovementAddLessonResponse>;
+export type SelfImprovementAddedLesson = SelfImprovementAddLessonResponse["lesson"];
 
 export const SelfImprovementSkipReason = z.enum([
   "general_project",

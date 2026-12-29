@@ -941,7 +941,11 @@ export function ProjectPage({
             </div>
             <ProjectSettings project={project} />
             <ProjectExecution project={project} />
-            <SelfImprovementSection projectId={project.id} />
+            <SelfImprovementSection
+              projectId={project.id}
+              readOnly={readOnly}
+              archived={Boolean(project.archivedAt)}
+            />
             <section id="automations">
               <div className="mb-2 flex items-center gap-2">
                 <SectionLabel>{t("project.schedules")}</SectionLabel>

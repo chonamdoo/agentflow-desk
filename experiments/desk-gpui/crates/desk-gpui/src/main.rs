@@ -3434,6 +3434,14 @@ pub struct DeskApp {
     self_improvement_settings_busy: bool,
     self_improvement_settings_error: Option<String>,
     self_improvement_project_state: Option<desk_protocol::SelfImprovementProjectState>,
+    self_improvement_lesson_input: Entity<features::qa::browser_field::BrowserField>,
+    _self_improvement_lesson_input_subscriptions: Vec<gpui::Subscription>,
+    self_improvement_lesson_editor_open: bool,
+    self_improvement_lesson_add_busy: bool,
+    self_improvement_lesson_add_error: Option<String>,
+    self_improvement_lesson_add_notice: Option<String>,
+    self_improvement_lesson_project_id: Option<String>,
+    self_improvement_lesson_clear_pending: bool,
     show_sidebar: bool,
     narrow_start_rail_expanded: bool,
     right_panel: RightPanelSlotState,
@@ -6825,6 +6833,23 @@ impl DeskApp {
         let settings_pane_subscription = cx.observe(&settings_pane, |this, _, cx| {
             this.sync_display_lang(cx);
         });
+        let self_improvement_lesson_input = cx.new(|cx| {
+            features::qa::browser_field::BrowserField::new("예: 배포는 오전에만", cx)
+                .with_id("si-lesson-input")
+        });
+        let self_improvement_lesson_input_subscriptions = vec![
+            cx.subscribe(
+                &self_improvement_lesson_input,
+                |this, _, _: &features::qa::browser_field::FieldSubmitted, cx| {
+                    this.submit_self_improvement_lesson(cx);
+                },
+            ),
+            cx.observe(&self_improvement_lesson_input, |this, _, cx| {
+                if this.self_improvement_lesson_editor_open {
+                    cx.notify();
+                }
+            }),
+        ];
         let cloud_registry_path = resolve_registry_path(args.home.as_deref());
         let (cloud_hosts_registry, cloud_hosts_load_error) =
             match cloud_registry_path.as_deref().map(load_registry_checked) {
@@ -7137,6 +7162,15 @@ impl DeskApp {
             self_improvement_settings_busy: false,
             self_improvement_settings_error: None,
             self_improvement_project_state: None,
+            self_improvement_lesson_input,
+            _self_improvement_lesson_input_subscriptions:
+                self_improvement_lesson_input_subscriptions,
+            self_improvement_lesson_editor_open: false,
+            self_improvement_lesson_add_busy: false,
+            self_improvement_lesson_add_error: None,
+            self_improvement_lesson_add_notice: None,
+            self_improvement_lesson_project_id: None,
+            self_improvement_lesson_clear_pending: false,
             show_sidebar: true,
             narrow_start_rail_expanded: false,
             right_panel: RightPanelSlotState::new(initial_show_diff),
@@ -12046,6 +12080,9 @@ impl DeskApp {
             self.self_improvement_settings_busy = false;
             self.self_improvement_settings_error = None;
             self.self_improvement_project_state = None;
+            self.self_improvement_lesson_add_busy = false;
+            self.self_improvement_lesson_add_error = None;
+            self.self_improvement_lesson_add_notice = None;
             self.sync_factory_stop(cx);
             self.replace_settings_pane_for_reconnect(generation, cx);
             self.refreshing_usage = false;
@@ -12182,6 +12219,9 @@ impl DeskApp {
                 self.self_improvement_settings_busy = false;
                 self.self_improvement_settings_error = None;
                 self.self_improvement_project_state = None;
+                self.self_improvement_lesson_add_busy = false;
+                self.self_improvement_lesson_add_error = None;
+                self.self_improvement_lesson_add_notice = None;
                 self.server_error = None;
                 self.remote_attach_progress = None;
                 self.is_standalone_server = matches!(
@@ -14448,6 +14488,9 @@ impl DeskApp {
                 self.self_improvement_settings_busy = false;
                 self.self_improvement_settings_error = None;
                 self.self_improvement_project_state = None;
+                self.self_improvement_lesson_add_busy = false;
+                self.self_improvement_lesson_add_error = None;
+                self.self_improvement_lesson_add_notice = None;
                 self.workflow_drawer = Default::default();
                 self.workflow_records = Default::default();
                 self.slash_commands_scope_key = None;
@@ -19869,6 +19912,50 @@ impl DeskApp {
                     }
                     Err(err) => {
                         self.self_improvement_settings_error = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::SelfImprovementLessonAdded {
+                connection,
+                request,
+                project_id,
+                result: res,
+            } => {
+                if !self
+                    .backend
+                    .accepts_self_improvement_lesson_add(connection, request)
+                {
+                    return;
+                }
+                if self.active_project_id.as_deref() != Some(project_id.as_str()) {
+                    return;
+                }
+                self.self_improvement_lesson_add_busy = false;
+                match res {
+                    Ok(crate::backend::SelfImprovementLessonAddOutcome::Saved(state)) => {
+                        if state.project_id == project_id {
+                            self.self_improvement_project_state = Some(state);
+                        }
+                        self.self_improvement_lesson_input
+                            .update(cx, |input, cx| input.clear_and_wipe(cx));
+                        self.self_improvement_lesson_editor_open = false;
+                        self.self_improvement_lesson_add_error = None;
+                        self.self_improvement_lesson_add_notice =
+                            Some("배운 것을 적었어요.".to_string());
+                    }
+                    Ok(crate::backend::SelfImprovementLessonAddOutcome::ForgottenNotRelearned) => {
+                        self.self_improvement_lesson_editor_open = true;
+                        self.self_improvement_lesson_add_error = None;
+                        self.self_improvement_lesson_add_notice = Some(
+                            "전에 잊은 내용이라 다시 넣지 않았어요. 다르게 적어 주세요."
+                                .to_string(),
+                        );
+                    }
+                    Err(err) => {
+                        self.self_improvement_lesson_editor_open = true;
+                        self.self_improvement_lesson_add_error = Some(err);
+                        self.self_improvement_lesson_add_notice = None;
                     }
                 }
                 cx.notify();
@@ -28138,6 +28225,74 @@ impl DeskApp {
         card
     }
 
+    fn self_improvement_lesson_block_reason(
+        &self,
+        project_id: &str,
+        cx: &App,
+    ) -> Option<crate::ui_components::self_improvement::LessonAddBlockReason> {
+        let archived = self.archived_project_ids.contains(project_id);
+        let read_only = !self.surface_state.can_mutate()
+            || self.bots_pane.read(cx).read_only_send_reason().is_some();
+        crate::ui_components::self_improvement::lesson_add_block_reason(
+            self.self_improvement_settings.as_ref(),
+            read_only,
+            archived,
+        )
+    }
+
+    fn reset_self_improvement_lesson_editor_for_project(&mut self, project_id: Option<&str>) {
+        if self.self_improvement_lesson_project_id.as_deref() == project_id {
+            return;
+        }
+        self.self_improvement_lesson_project_id = project_id.map(ToString::to_string);
+        self.self_improvement_lesson_editor_open = false;
+        self.self_improvement_lesson_add_busy = false;
+        self.self_improvement_lesson_add_error = None;
+        self.self_improvement_lesson_add_notice = None;
+        self.self_improvement_lesson_clear_pending = true;
+    }
+
+    fn submit_self_improvement_lesson(&mut self, cx: &mut Context<Self>) {
+        if self.self_improvement_lesson_add_busy {
+            return;
+        }
+        let Some(project_id) = self.active_project_id.clone() else {
+            return;
+        };
+        if self.self_improvement_lesson_clear_pending {
+            self.self_improvement_lesson_clear_pending = false;
+            self.self_improvement_lesson_input
+                .update(cx, |input, cx| input.clear_and_wipe(cx));
+            cx.notify();
+            return;
+        }
+        if let Some(reason) = self.self_improvement_lesson_block_reason(&project_id, cx) {
+            self.self_improvement_lesson_add_error = Some(reason.message().to_string());
+            cx.notify();
+            return;
+        }
+        let text = self
+            .self_improvement_lesson_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            return;
+        }
+        let view_generation = self.quota_connection_generation.load(Ordering::Acquire);
+        self.self_improvement_lesson_add_error = None;
+        self.self_improvement_lesson_add_notice = None;
+        self.self_improvement_lesson_add_busy =
+            self.backend
+                .add_self_improvement_lesson(view_generation, project_id, text);
+        if !self.self_improvement_lesson_add_busy {
+            self.self_improvement_lesson_add_error =
+                Some("서버와 연결되어 있지 않아 배운 것을 적을 수 없습니다.".to_string());
+        }
+        cx.notify();
+    }
+
     fn sync_self_improvement_project_scope(&mut self) {
         let matches_active = match (
             self.active_project_id.as_deref(),
@@ -28149,6 +28304,9 @@ impl DeskApp {
         if !matches_active {
             self.self_improvement_project_state = None;
         }
+        self.reset_self_improvement_lesson_editor_for_project(
+            self.active_project_id.clone().as_deref(),
+        );
         if self
             .self_improvement_settings
             .as_ref()
@@ -28211,6 +28369,21 @@ impl DeskApp {
                 .as_ref()
                 .filter(|state| state.project_id == active_pid)
         {
+            let lesson_block = self.self_improvement_lesson_block_reason(active_pid, cx);
+            let lesson_can_submit = !self.self_improvement_lesson_clear_pending
+                && !self
+                    .self_improvement_lesson_input
+                    .read(cx)
+                    .text()
+                    .trim()
+                    .is_empty();
+            self.self_improvement_lesson_input
+                .update(cx, |input, _| input.sync_theme(self.theme_mode));
+            let lesson_input_elem = self.self_improvement_lesson_editor_open.then(|| {
+                self.self_improvement_lesson_input
+                    .clone()
+                    .into_any_element()
+            });
             let backend_refresh = self.backend.clone();
             let backend_dismiss = self.backend.clone();
             let backend_copy = self.backend.clone();
@@ -28219,6 +28392,16 @@ impl DeskApp {
             let pid_dismiss = project_state.project_id.clone();
             let pid_copy = project_state.project_id.clone();
             let pid_forget = project_state.project_id.clone();
+            let forget_blocked = matches!(
+                lesson_block,
+                Some(
+                    crate::ui_components::self_improvement::LessonAddBlockReason::Archived
+                        | crate::ui_components::self_improvement::LessonAddBlockReason::ReadOnly
+                )
+            );
+            let weak_toggle = cx.entity().downgrade();
+            let weak_submit = cx.entity().downgrade();
+            let weak_cancel = cx.entity().downgrade();
             let actions = crate::ui_components::self_improvement::SelfImprovementSectionActions {
                 on_refresh: std::rc::Rc::new(move |_, _| {
                     backend_refresh
@@ -28239,18 +28422,87 @@ impl DeskApp {
                     );
                 }),
                 on_forget_lesson: std::rc::Rc::new(move |lesson_id, _, _| {
+                    if forget_blocked {
+                        return;
+                    }
                     backend_forget.forget_self_improvement_lesson(
                         view_generation,
                         pid_forget.clone(),
                         lesson_id,
                     );
                 }),
+                on_toggle_lesson_add: std::rc::Rc::new(move |window, cx| {
+                    let _ = weak_toggle.update(cx, |this, cx| {
+                        if this.self_improvement_lesson_add_busy {
+                            return;
+                        }
+                        let Some(active_id) = this.active_project_id.clone() else {
+                            return;
+                        };
+                        if this
+                            .self_improvement_lesson_block_reason(&active_id, cx)
+                            .is_some()
+                        {
+                            return;
+                        }
+                        this.self_improvement_lesson_add_error = None;
+                        this.self_improvement_lesson_add_notice = None;
+                        this.self_improvement_lesson_editor_open =
+                            !this.self_improvement_lesson_editor_open;
+                        if this.self_improvement_lesson_editor_open {
+                            let clear =
+                                std::mem::take(&mut this.self_improvement_lesson_clear_pending);
+                            let field = this.self_improvement_lesson_input.clone();
+                            field.update(cx, |input, cx| {
+                                if clear {
+                                    input.clear_and_wipe(cx);
+                                }
+                                input.set_theme(this.theme_mode, cx);
+                                input.focus(window);
+                            });
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_submit_lesson_add: std::rc::Rc::new(move |_, cx| {
+                    let _ = weak_submit.update(cx, |this, cx| {
+                        this.submit_self_improvement_lesson(cx);
+                    });
+                }),
+                on_cancel_lesson_add: std::rc::Rc::new(move |_, cx| {
+                    let _ = weak_cancel.update(cx, |this, cx| {
+                        if this.self_improvement_lesson_add_busy {
+                            return;
+                        }
+                        this.self_improvement_lesson_editor_open = false;
+                        this.self_improvement_lesson_add_error = None;
+                        this.self_improvement_lesson_add_notice = None;
+                        cx.notify();
+                    });
+                }),
             };
             wrapper = wrapper.child(
                 crate::ui_components::self_improvement::render_self_improvement_project_section(
                     project_state,
+                    crate::ui_components::self_improvement::SelfImprovementLessonAddView {
+                        open: self.self_improvement_lesson_editor_open,
+                        busy: self.self_improvement_lesson_add_busy,
+                        can_submit: lesson_can_submit,
+                        block_reason: lesson_block,
+                        error: self.self_improvement_lesson_add_error.as_deref(),
+                        notice: self.self_improvement_lesson_add_notice.as_deref(),
+                        input: lesson_input_elem,
+                    },
                     palette,
                     &actions,
+                ),
+            );
+        } else if let Some(active_pid) = self.active_project_id.as_deref()
+            && let Some(reason) = self.self_improvement_lesson_block_reason(active_pid, cx)
+        {
+            wrapper = wrapper.child(
+                crate::ui_components::self_improvement::render_self_improvement_lesson_blocked_notice(
+                    reason, palette,
                 ),
             );
         }

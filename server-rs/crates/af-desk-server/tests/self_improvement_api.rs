@@ -11498,3 +11498,80 @@ async fn improvement_r2_general_actions_and_guards_e2e() {
     handle.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn manual_lesson_post_rejects_archived_project() {
+    let root = unique_temp_dir("lesson-archived");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let project_dir = root.join("proj");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+    fs::create_dir_all(&project_dir).expect("proj dir");
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string(&json!({
+            "selfImprovement": {
+                "enabled": true,
+                "captureReviewLessons": true,
+                "proposalMode": "draft_only"
+            }
+        }))
+        .expect("serialize settings"),
+    )
+    .expect("write settings");
+
+    let handle = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = handle.port();
+
+    let (st_proj, created) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Archived Lesson Guard",
+            "path": project_dir.display().to_string(),
+            "projectMode": "coding"
+        })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED, "{created}");
+    let project_id = created["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st_arch, arch_body) = http_req(
+        port,
+        Method::DELETE,
+        &format!("/api/projects/{project_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_arch, StatusCode::OK, "{arch_body}");
+
+    let (st_post, post_body) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{project_id}/self-improvement/lessons"),
+        Some(json!({ "text": "Should fail on archived project", "sourceRef": "manual" })),
+    )
+    .await;
+    assert_eq!(st_post, StatusCode::CONFLICT, "{post_body}");
+    assert_eq!(post_body["error"]["code"], "project_archived");
+
+    let (st_list, list_body) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/projects/{project_id}/self-improvement/lessons"),
+        None,
+    )
+    .await;
+    assert_eq!(st_list, StatusCode::OK, "{list_body}");
+    assert_eq!(list_body["lessons"].as_array().expect("lessons").len(), 0);
+
+    handle.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
