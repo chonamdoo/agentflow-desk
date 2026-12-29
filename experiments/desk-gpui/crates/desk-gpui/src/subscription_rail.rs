@@ -376,6 +376,109 @@ impl Service {
     }
 }
 
+fn sidebar_usage_warning_badge(
+    groups: &[Service],
+    overlay: &crate::usage_overlay::UsageOverlayState,
+    warn_threshold: u8,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+) -> Option<(String, crate::theme::StatusTone)> {
+    let mut has_warning = false;
+    let mut inspected_raw = false;
+    for (_, limits) in overlay.limits_by_host.values() {
+        inspected_raw = true;
+        for win in &limits.windows {
+            if matches!(
+                win.quota_origin,
+                Some(desk_protocol::QuotaOrigin::Unknown | desk_protocol::QuotaOrigin::Stale)
+            ) && !matches!(win.status.as_str(), "limited" | "restricted")
+            {
+                continue;
+            }
+            if win.stale || matches!(win.status.as_str(), "stale" | "expired") {
+                continue;
+            }
+            let rem = crate::ui_components::nara::compute_remaining_percent(win.used_percent);
+            let is_sub_one = win.remaining_is_zero == Some(false)
+                && win.used_percent.is_some_and(|u| u > 99.0 && u < 100.0);
+            let is_exhausted = matches!(win.status.as_str(), "limited" | "restricted")
+                || win.remaining_is_zero == Some(true)
+                || win.quota_origin == Some(desk_protocol::QuotaOrigin::Zero)
+                || (rem == Some(0) && win.remaining_is_zero != Some(false));
+            if is_exhausted {
+                return Some((
+                    lang.text("소진", "Limit").to_string(),
+                    crate::theme::StatusTone::Failed,
+                ));
+            }
+            if win.status == "warning"
+                || is_sub_one
+                || crate::ui_components::nara::is_near_limit(rem, warn_threshold)
+            {
+                has_warning = true;
+            }
+        }
+        if let Some(summary) = limits.summary.as_ref() {
+            for entry in &summary.entries {
+                if matches!(entry.state.as_str(), "limited" | "restricted")
+                    || entry.quota_origin == Some(desk_protocol::QuotaOrigin::Zero)
+                    || entry.remaining_is_zero == Some(true)
+                {
+                    return Some((
+                        lang.text("소진", "Limit").to_string(),
+                        crate::theme::StatusTone::Failed,
+                    ));
+                }
+                if entry.state != "available" {
+                    continue;
+                }
+                if matches!(
+                    entry.quota_origin,
+                    Some(desk_protocol::QuotaOrigin::Unknown | desk_protocol::QuotaOrigin::Stale)
+                ) {
+                    continue;
+                }
+                if entry.remaining_percent == Some(0) && entry.remaining_is_zero == Some(false) {
+                    has_warning = true;
+                } else if crate::ui_components::nara::is_near_limit(
+                    entry.remaining_percent,
+                    warn_threshold,
+                ) {
+                    has_warning = true;
+                }
+            }
+        }
+    }
+    if !inspected_raw {
+        for group in groups {
+            for meter in &group.accounts {
+                let win = meter.primary_window.as_ref().or_else(|| primary(meter));
+                if let Some(w) = win {
+                    if w.is_limited || w.remaining_percent == Some(0) {
+                        return Some((
+                            lang.text("소진", "Limit").to_string(),
+                            crate::theme::StatusTone::Failed,
+                        ));
+                    }
+                    if w.is_warning
+                        || crate::ui_components::nara::is_near_limit(
+                            w.remaining_percent,
+                            warn_threshold,
+                        )
+                    {
+                        has_warning = true;
+                    }
+                }
+            }
+        }
+    }
+    has_warning.then(|| {
+        (
+            lang.text("임박", "Low").to_string(),
+            crate::theme::StatusTone::Needs,
+        )
+    })
+}
+
 impl DeskApp {
     pub(super) fn dismiss_subscription(&mut self, window: &mut Window) -> bool {
         let Some(Selection::All) = self.open_subscription.take() else {
@@ -650,19 +753,9 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> SubscriptionFooter {
         let lang = self.display_lang;
-        let remaining_badge = groups
-            .iter()
-            .filter_map(|group| {
-                let current = group.display_window(&self.provider_accounts_state)?;
-                current.remaining_percent
-            })
-            .min()
-            .map(|percent| {
-                (
-                    lang_format!(lang, "{percent}% 남음", "{percent}% left"),
-                    crate::theme::StatusTone::Idle,
-                )
-            });
+        let warn_threshold = self.usage_overlay.warn_remaining_threshold();
+        let remaining_badge =
+            sidebar_usage_warning_badge(groups, &self.usage_overlay, warn_threshold, lang);
         let usage = crate::task_pane::render_primary_sidebar_row(
             "sidebar-footer-usage",
             crate::icons::IconName::History,

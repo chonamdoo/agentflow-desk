@@ -2,6 +2,7 @@ import type { Session } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
+  AlertTriangle,
   BarChart2,
   ChevronDown,
   ChevronRight,
@@ -24,13 +25,13 @@ import { useAnsweringBotIds } from "@/components/bots/bot-chat-progress";
 import { useBotPauseConfirmation } from "@/components/bots/bot-pause-dialog";
 import type { BotApiSummaryRow } from "@/components/bots/bots-api";
 import { SectionLabel } from "@/components/common/bits";
+import { computeSidebarUsageAlert } from "@/components/nara/usage-overlay-model";
 import { Button } from "@/components/ui/button";
 import { DsContextMenu, type DsContextMenuEntry } from "@/components/ui/context-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useRateLimits } from "@/components/usage/api";
-import { currentLimit, remainingLimit } from "@/components/usage/format";
 import { serverOrigin, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { splitPinned } from "@/lib/project-order";
@@ -155,7 +156,7 @@ export function Sidebar({
 }) {
   const { data } = useSnapshot();
   const client = useClient();
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar);
@@ -273,24 +274,10 @@ export function Sidebar({
   const totalConfirmCount = useConfirmCount(enableLiveBots);
   const estopActive = useBotsStatus(enableLiveBots, 15_000).data?.estop ?? false;
   const rateLimits = useRateLimits(enableLiveBots);
-  const remainingPct = useMemo(() => {
-    const windows = rateLimits.data?.windows ?? [];
-    const now = Date.now();
-    const values = windows
-      .filter((w) => currentLimit(w, now))
-      .map((w) => remainingLimit(w))
-      .filter((v): v is number => v !== null && Number.isFinite(v));
-    if (values.length === 0) {
-      const entries = rateLimits.data?.summary?.entries ?? [];
-      const summaryValues = entries
-        .filter((e) => e.state === "available")
-        .map((e) => e.limitingRemainingPercent ?? e.remainingPercent)
-        .filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v));
-      if (summaryValues.length === 0) return null;
-      return Math.max(0, Math.min(100, Math.round(Math.min(...summaryValues))));
-    }
-    return Math.max(0, Math.min(100, Math.round(Math.min(...values))));
-  }, [rateLimits.data]);
+  const usageAlert = useMemo(
+    () => computeSidebarUsageAlert(rateLimits.data, Date.now()),
+    [rateLimits.data],
+  );
 
   const fixedOrder = Boolean(data?.af?.projects.length);
   const term = filter.trim().toLowerCase();
@@ -429,12 +416,25 @@ export function Sidebar({
         <BarChart2 className="size-4" aria-hidden="true" />
       </span>
       <span className="min-w-0 flex-1 truncate text-left">{t("nav.usage")}</span>
-      {remainingPct !== null && (
+      {usageAlert && (
         <span
-          data-testid="sidebar-usage-remaining"
-          className="shrink-0 text-[length:var(--t-ui)] font-normal text-[var(--fg3)] tabular-nums"
+          data-testid="sidebar-usage-warning"
+          data-state={usageAlert.kind}
+          className={cn(
+            "inline-flex shrink-0 items-center gap-1 text-[length:var(--t-2xs)] font-medium tabular-nums",
+            usageAlert.kind === "exhausted" ? "text-[var(--failed)]" : "text-[var(--amb)]",
+          )}
         >
-          {t("nav.remainingPct", { pct: remainingPct })}
+          <AlertTriangle className="size-3.5" aria-hidden="true" />
+          <span>
+            {usageAlert.kind === "exhausted"
+              ? lang === "ko"
+                ? "소진"
+                : "Limit"
+              : lang === "ko"
+                ? "임박"
+                : "Low"}
+          </span>
         </span>
       )}
     </button>

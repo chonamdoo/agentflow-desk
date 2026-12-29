@@ -82,6 +82,33 @@ impl UsageOverlayRange {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsageGroupMode {
+    #[default]
+    Provider,
+    Account,
+}
+
+impl UsageGroupMode {
+    pub const ALL: [Self; 2] = [Self::Provider, Self::Account];
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Provider => "provider",
+            Self::Account => "account",
+        }
+    }
+
+    pub const fn label(self, lang: NaraDisplayLang) -> &'static str {
+        match (self, lang) {
+            (Self::Provider, NaraDisplayLang::Ko) => "프로바이더별",
+            (Self::Provider, NaraDisplayLang::En) => "By provider",
+            (Self::Account, NaraDisplayLang::Ko) => "계정별",
+            (Self::Account, NaraDisplayLang::En) => "By account",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageFilterOption {
     pub id: String,
@@ -104,6 +131,10 @@ pub struct UsageLimitWindowInput {
     pub measured_at_label: Option<String>,
     pub stale: bool,
     pub expired: bool,
+    pub quota_origin: Option<String>,
+    pub quota_scope: Option<String>,
+    pub shared_pool_id: Option<String>,
+    pub remaining_is_zero: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -120,6 +151,11 @@ pub struct UsageLimitAccountInput {
     pub unavailable_reason: Option<String>,
     pub remaining_percent: Option<u8>,
     pub next_fetch_allowed_at_ms: Option<i64>,
+    pub quota_origin: Option<String>,
+    pub quota_scope: Option<String>,
+    pub shared_pool_id: Option<String>,
+    pub shared_account_count: Option<u64>,
+    pub remaining_is_zero: Option<bool>,
     pub windows: Vec<UsageLimitWindowInput>,
 }
 
@@ -129,18 +165,26 @@ pub struct UsageLimitWindowView {
     pub remaining_percent: Option<u8>,
     pub is_exhausted: bool,
     pub is_near_limit: bool,
+    pub is_sub_one_percent: bool,
     pub resets_countdown: Option<String>,
     pub pace_tick_ratio: Option<f32>,
     pub measured_at_label: Option<String>,
     pub stale: bool,
     pub expired: bool,
+    pub quota_origin: String,
+    pub quota_scope: String,
+    pub shared_pool_id: Option<String>,
+    pub remaining_is_zero: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageLimitAccountView {
     pub accordion_key: String,
+    pub provider: String,
+    pub provider_label: String,
     pub account_id: String,
     pub account_label: String,
+    pub display_suffix: Option<String>,
     pub host_id: String,
     pub host_label: String,
     pub host_disconnected: bool,
@@ -149,7 +193,13 @@ pub struct UsageLimitAccountView {
     pub is_auth_blocked: bool,
     pub is_near_limit: bool,
     pub is_exhausted: bool,
+    pub is_sub_one_percent: bool,
     pub lowest_remaining_percent: Option<u8>,
+    pub quota_origin: String,
+    pub quota_scope: String,
+    pub shared_pool_id: Option<String>,
+    pub shared_account_count: Option<u64>,
+    pub remaining_is_zero: Option<bool>,
     pub windows: Vec<UsageLimitWindowView>,
     pub has_stale_data: bool,
 }
@@ -179,12 +229,62 @@ pub struct UsageReportSeriesInput {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct UsageAccountReportSeriesInput {
+    pub host_id: String,
+    pub provider: String,
+    pub account_id: String,
+    pub label: String,
+    pub account_source: Option<String>,
+    pub tokens: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_tokens: i64,
+    pub turns: i64,
+    pub cost_usd: f64,
+    pub resolved_cost_usd: Option<f64>,
+    pub cost_status: String,
+    pub unpriced_turns: i64,
+    pub daily_tokens: Vec<i64>,
+    pub daily_cost_usd: Vec<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageAccountReportCardView {
+    pub key: String,
+    pub host_id: String,
+    pub provider: String,
+    pub provider_label: String,
+    pub account_id: String,
+    pub account_label: String,
+    pub is_unattributed: bool,
+    pub tokens: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_tokens: i64,
+    pub turns: i64,
+    pub value_text: String,
+    pub cost_text: String,
+    pub tokens_text: String,
+    pub bar_ratio: Option<f32>,
+    pub is_unpriced: bool,
+    pub daily_points: Vec<UsageDailyPointView>,
+    pub peak_caption: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageAccountReportView {
+    pub has_attribution: bool,
+    pub cards: Vec<UsageAccountReportCardView>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct UsageReportInput {
     pub host_id: String,
     pub host_label: String,
     pub scoped_provider: Option<String>,
     pub days: Vec<String>,
     pub provider_series: Vec<UsageReportSeriesInput>,
+    pub account_series: Vec<UsageAccountReportSeriesInput>,
     pub model_series: Vec<UsageReportSeriesInput>,
     pub model_provider_hints: BTreeMap<String, String>,
     pub total_tokens: i64,
@@ -326,6 +426,54 @@ pub fn is_internal_account_identifier(raw: &str) -> bool {
     trimmed.eq_ignore_ascii_case("default")
         || trimmed.starts_with("default:")
         || trimmed.starts_with("host:")
+}
+
+pub fn mask_account_id_hint(account_id: &str) -> Option<String> {
+    let trimmed = account_id.trim();
+    if trimmed.is_empty() || is_internal_account_identifier(trimmed) {
+        return None;
+    }
+    let char_count = trimmed.chars().count();
+    if char_count > 8 {
+        let tail: String = trimmed.chars().skip(char_count.saturating_sub(6)).collect();
+        Some(format!("…{tail}"))
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn quota_origin_label(origin: &str, lang: NaraDisplayLang) -> &'static str {
+    match origin {
+        "measured" => lang.text("실측 한도", "Measured"),
+        "shared" => lang.text("공유 한도", "Shared pool"),
+        "stale" => lang.text("오래된 값", "Stale"),
+        "zero" => lang.text("소진됨", "Exhausted"),
+        _ => lang.text("정보 없음", "Unknown"),
+    }
+}
+
+pub fn quota_scope_label(scope: &str, lang: NaraDisplayLang) -> &'static str {
+    match scope {
+        "account" => lang.text("단독 계정", "Single account"),
+        "shared_host" => lang.text("호스트 공유 풀", "Host shared pool"),
+        "shared_account_pool" => lang.text("동일 계정 공유 풀", "Shared account pool"),
+        _ => lang.text("범위 미확인", "Scope unknown"),
+    }
+}
+
+pub fn format_remaining_percent_label(
+    remaining_percent: Option<u8>,
+    is_sub_one_percent: bool,
+    lang: NaraDisplayLang,
+) -> String {
+    match remaining_percent {
+        Some(_) if is_sub_one_percent => lang.text("1% 미만 남음", "< 1% left").to_string(),
+        Some(pct) => match lang {
+            NaraDisplayLang::Ko => format!("{pct}% 남음"),
+            NaraDisplayLang::En => format!("{pct}% left"),
+        },
+        None => lang.text("아직 몰라요", "Not measured yet").to_string(),
+    }
 }
 
 pub fn mask_usage_account_label(
@@ -601,10 +749,23 @@ pub fn group_limit_accounts(
             let mut has_stale_data = false;
 
             for win in &acc.windows {
-                let remaining_percent = compute_remaining_percent(win.used_percent);
+                let remaining_percent = if win.remaining_is_zero == Some(false)
+                    && win.used_percent.is_some_and(|u| u > 99.0 && u < 100.0)
+                {
+                    Some(0)
+                } else if win.remaining_is_zero == Some(true) {
+                    Some(0)
+                } else {
+                    compute_remaining_percent(win.used_percent)
+                };
+                let is_sub_one_percent =
+                    remaining_percent == Some(0) && win.remaining_is_zero == Some(false);
                 let is_past_reset = win.resets_at_ms.is_some_and(|ms| ms <= now_ms);
+                let win_origin_stale = win.quota_origin.as_deref() == Some("stale");
+                let is_stale = win.stale || win_origin_stale;
                 let is_expired = win.expired || is_past_reset;
-                if !win.stale && !is_expired
+                if !is_stale
+                    && !is_expired
                     && let Some(pct) = remaining_percent
                 {
                     lowest = Some(lowest.map_or(pct, |cur| cur.min(pct)));
@@ -613,21 +774,44 @@ pub fn group_limit_accounts(
                     format_reset_countdown_from_ms(win.resets_at_ms, now_ms, lang);
                 let pace_tick_ratio =
                     compute_pace_tick_ratio(win.window_minutes, win.resets_at_ms, now_ms);
-                let is_exhausted = remaining_percent == Some(0);
-                let near = is_near_limit(remaining_percent, warn_remaining_threshold);
-                if win.stale {
+                let is_exhausted = win.remaining_is_zero == Some(true)
+                    || win.quota_origin.as_deref() == Some("zero")
+                    || (remaining_percent == Some(0) && !is_sub_one_percent);
+                let near = is_sub_one_percent
+                    || is_near_limit(remaining_percent, warn_remaining_threshold);
+                if is_stale {
                     has_stale_data = true;
                 }
+                let quota_origin = win.quota_origin.clone().unwrap_or_else(|| {
+                    if is_stale {
+                        "stale".to_string()
+                    } else if is_exhausted {
+                        "zero".to_string()
+                    } else if remaining_percent.is_some() {
+                        "measured".to_string()
+                    } else {
+                        "unknown".to_string()
+                    }
+                });
+                let quota_scope = win
+                    .quota_scope
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string());
                 window_views.push(UsageLimitWindowView {
                     label: win.label.clone(),
                     remaining_percent,
                     is_exhausted,
                     is_near_limit: near,
+                    is_sub_one_percent,
                     resets_countdown,
                     pace_tick_ratio,
                     measured_at_label: win.measured_at_label.clone(),
-                    stale: win.stale,
+                    stale: is_stale,
                     expired: is_expired,
+                    quota_origin,
+                    quota_scope,
+                    shared_pool_id: win.shared_pool_id.clone(),
+                    remaining_is_zero: win.remaining_is_zero,
                 });
             }
 
@@ -644,13 +828,45 @@ pub fn group_limit_accounts(
                 acc.state.trim().to_ascii_lowercase().as_str(),
                 "auth_failed" | "needs_login" | "not_connected"
             );
-            let is_exhausted = lowest == Some(0)
+            let is_sub_one_percent = window_views.iter().any(|w| w.is_sub_one_percent)
+                || (lowest == Some(0) && acc.remaining_is_zero == Some(false));
+            let is_exhausted = acc.remaining_is_zero == Some(true)
+                || acc.quota_origin.as_deref() == Some("zero")
+                || window_views.iter().any(|w| w.is_exhausted)
+                || (lowest == Some(0) && !is_sub_one_percent)
                 || acc
                     .unavailable_reason
                     .as_deref()
                     .is_some_and(|r| r.eq_ignore_ascii_case("limit_exhausted"))
                 || acc.state.eq_ignore_ascii_case("limited");
-            let near = is_near_limit(lowest, warn_remaining_threshold);
+            let near = is_sub_one_percent || is_near_limit(lowest, warn_remaining_threshold);
+            let quota_origin = acc.quota_origin.clone().unwrap_or_else(|| {
+                if window_views.iter().any(|w| w.quota_origin == "shared") {
+                    "shared".to_string()
+                } else if is_exhausted {
+                    "zero".to_string()
+                } else if has_stale_data || acc.state.eq_ignore_ascii_case("stale") {
+                    "stale".to_string()
+                } else if window_views.iter().any(|w| w.quota_origin == "measured") {
+                    "measured".to_string()
+                } else {
+                    "unknown".to_string()
+                }
+            });
+            let quota_scope = acc
+                .quota_scope
+                .clone()
+                .or_else(|| {
+                    window_views
+                        .iter()
+                        .find(|w| w.quota_scope != "unknown")
+                        .map(|w| w.quota_scope.clone())
+                })
+                .unwrap_or_else(|| "unknown".to_string());
+            let shared_pool_id = acc
+                .shared_pool_id
+                .clone()
+                .or_else(|| window_views.iter().find_map(|w| w.shared_pool_id.clone()));
 
             let status_label = if is_billing_inactive {
                 Some(lang.text("결제 중단", "Billing stopped").to_string())
@@ -685,8 +901,11 @@ pub fn group_limit_accounts(
             let accordion_key = format!("us_{}_{}_{}", acc.host_id, provider, acc.account_id);
             account_views.push(UsageLimitAccountView {
                 accordion_key,
+                provider: provider.clone(),
+                provider_label: provider_label.clone(),
                 account_id: acc.account_id.clone(),
                 account_label: acc.account_label.clone(),
+                display_suffix: None,
                 host_id: acc.host_id.clone(),
                 host_label: acc.host_label.clone(),
                 host_disconnected: acc.host_disconnected,
@@ -695,10 +914,33 @@ pub fn group_limit_accounts(
                 is_auth_blocked,
                 is_near_limit: near,
                 is_exhausted,
+                is_sub_one_percent,
                 lowest_remaining_percent: lowest,
-                windows: window_views,
+                quota_origin,
+                quota_scope,
+                shared_pool_id,
+                shared_account_count: acc.shared_account_count,
+                remaining_is_zero: acc.remaining_is_zero,
+                windows: row_views_or_moved(window_views),
                 has_stale_data,
             });
+        }
+
+        let mut label_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for view in &account_views {
+            *label_counts
+                .entry(view.account_label.trim().to_ascii_lowercase())
+                .or_insert(0) += 1;
+        }
+        for view in &mut account_views {
+            if label_counts
+                .get(&view.account_label.trim().to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1
+            {
+                view.display_suffix = mask_account_id_hint(&view.account_id);
+            }
         }
 
         groups.push(UsageProviderLimitGroup {
@@ -708,6 +950,24 @@ pub fn group_limit_accounts(
         });
     }
     groups
+}
+
+fn row_views_or_moved(views: Vec<UsageLimitWindowView>) -> Vec<UsageLimitWindowView> {
+    views
+}
+
+pub fn flatten_limit_accounts(groups: &[UsageProviderLimitGroup]) -> Vec<UsageLimitAccountView> {
+    let mut flat: Vec<UsageLimitAccountView> =
+        groups.iter().flat_map(|g| g.accounts.clone()).collect();
+    flat.sort_by(|a, b| {
+        b.is_exhausted
+            .cmp(&a.is_exhausted)
+            .then_with(|| b.is_near_limit.cmp(&a.is_near_limit))
+            .then_with(|| a.provider_label.cmp(&b.provider_label))
+            .then_with(|| a.account_label.cmp(&b.account_label))
+            .then_with(|| a.account_id.cmp(&b.account_id))
+    });
+    flat
 }
 
 const UNMAPPED_MODELS_KEY: &str = "__other_models__";
@@ -940,7 +1200,11 @@ pub fn aggregate_usage_report(
                     .copied()
                     .flatten()
                     .filter(|c| c.is_finite());
-                let d_known = ps.daily_cost_usd.get(idx).copied().filter(|c| c.is_finite());
+                let d_known = ps
+                    .daily_cost_usd
+                    .get(idx)
+                    .copied()
+                    .filter(|c| c.is_finite());
                 let d_entry = daily_map.entry(day.clone()).or_insert((0, 0.0, false));
                 d_entry.0 = d_entry.0.saturating_add(d_tok);
                 if let Some(c) = d_resolved {
@@ -1218,8 +1482,7 @@ pub fn aggregate_usage_report(
         let mut m_any_priced = false;
         let mut m_any_unpriced = false;
         let mut rows = Vec::with_capacity(unmapped_models.len());
-        for ((_, mkey), (mlabel, mtok, mcost, m_has_priced, m_unpriced_flag, _)) in
-            unmapped_models
+        for ((_, mkey), (mlabel, mtok, mcost, m_has_priced, m_unpriced_flag, _)) in unmapped_models
         {
             m_tok_sum = m_tok_sum.saturating_add(*mtok);
             if *m_has_priced {
@@ -1279,6 +1542,300 @@ pub fn aggregate_usage_report(
     }
 }
 
+pub fn aggregate_usage_account_report(
+    reports: &[UsageReportInput],
+    tab: UsageOverlayTab,
+    range: UsageOverlayRange,
+    host_filter: Option<&str>,
+    provider_filter: Option<&str>,
+    lang: NaraDisplayLang,
+) -> UsageAccountReportView {
+    let is_tokens = tab == UsageOverlayTab::Tokens;
+    let host_key = host_filter.map(str::trim).filter(|s| !s.is_empty());
+    let prov_key = provider_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let scoped: Vec<&UsageReportInput> = reports
+        .iter()
+        .filter(|r| host_key.is_none_or(|h| r.host_id == h))
+        .collect();
+
+    let mut provider_labels: BTreeMap<String, String> = BTreeMap::new();
+    let mut attributed_by_provider: BTreeMap<String, (i64, f64, i64)> = BTreeMap::new();
+    let mut provider_totals: BTreeMap<String, (String, i64, f64, i64)> = BTreeMap::new();
+    let mut cards: Vec<UsageAccountReportCardView> = Vec::new();
+    let mut raw_entries: Vec<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        bool,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        f64,
+        bool,
+        bool,
+        Vec<UsageDailyPointView>,
+        Option<String>,
+    )> = Vec::new();
+
+    for report in &scoped {
+        for ps in &report.provider_series {
+            let pkey = ps.key.trim().to_ascii_lowercase();
+            if pkey.is_empty() {
+                continue;
+            }
+            if let Some(filter) = prov_key.as_deref()
+                && pkey != filter
+            {
+                continue;
+            }
+            provider_labels
+                .entry(pkey.clone())
+                .or_insert_with(|| ps.label.clone());
+            let pt = provider_totals
+                .entry(pkey)
+                .or_insert_with(|| (report.host_id.clone(), 0, 0.0, 0));
+            pt.1 = pt.1.saturating_add(ps.tokens.max(0));
+            pt.2 += ps.cost_usd.max(0.0);
+        }
+
+        for acc in &report.account_series {
+            let pkey = acc.provider.trim().to_ascii_lowercase();
+            if let Some(filter) = prov_key.as_deref()
+                && pkey != filter
+            {
+                continue;
+            }
+            let effective_host = if acc.host_id.trim().is_empty() {
+                report.host_id.clone()
+            } else {
+                acc.host_id.clone()
+            };
+            let plabel = provider_labels
+                .get(&pkey)
+                .cloned()
+                .unwrap_or_else(|| pkey.clone());
+            let attr = attributed_by_provider
+                .entry(pkey.clone())
+                .or_insert((0, 0.0, 0));
+            attr.0 = attr.0.saturating_add(acc.tokens.max(0));
+            attr.1 += acc.cost_usd.max(0.0);
+            attr.2 = attr.2.saturating_add(acc.turns.max(0));
+
+            let status = acc.cost_status.trim().to_ascii_lowercase();
+            let is_unpriced = status == "unknown"
+                || (acc.resolved_cost_usd.is_none()
+                    && acc.cost_usd <= 0.0
+                    && acc.unpriced_turns > 0);
+            let known_cost = acc.resolved_cost_usd.unwrap_or(acc.cost_usd).max(0.0);
+
+            let mut daily_points: Vec<UsageDailyPointView> = Vec::new();
+            let mut peak_caption = None;
+            if !matches!(range, UsageOverlayRange::Day) && !report.days.is_empty() {
+                let mut max_val = 0.0_f64;
+                let mut peak_day = String::new();
+                for (idx, day) in report.days.iter().enumerate() {
+                    let d_tok = acc.daily_tokens.get(idx).copied().unwrap_or(0).max(0);
+                    let d_cost = acc.daily_cost_usd.get(idx).copied().unwrap_or(0.0).max(0.0);
+                    let val = if is_tokens { d_tok as f64 } else { d_cost };
+                    if val > max_val {
+                        max_val = val;
+                        peak_day = day.clone();
+                    }
+                    daily_points.push(UsageDailyPointView {
+                        day: day.clone(),
+                        label: short_day_label(day, range, lang),
+                        value: val,
+                        value_text: if is_tokens {
+                            format_tokens_display(d_tok, lang)
+                        } else {
+                            format_usd_display(d_cost)
+                        },
+                    });
+                }
+                if max_val > 0.0 {
+                    let peak_label = short_day_label(&peak_day, UsageOverlayRange::Month, lang);
+                    let peak_val_text = if is_tokens {
+                        format_tokens_display(max_val.round() as i64, lang)
+                    } else {
+                        format_usd_display(max_val)
+                    };
+                    peak_caption = Some(match lang {
+                        NaraDisplayLang::Ko => {
+                            format!("가장 많은 날은 {peak_label}, {peak_val_text}이에요.")
+                        }
+                        NaraDisplayLang::En => {
+                            format!("Peak day: {peak_label} ({peak_val_text}).")
+                        }
+                    });
+                }
+            }
+
+            raw_entries.push((
+                format!("us_{}_{}_{}", effective_host, pkey, acc.account_id),
+                effective_host,
+                pkey,
+                plabel,
+                acc.account_id.clone(),
+                mask_usage_account_label(Some(&acc.label), &acc.account_id, lang),
+                false,
+                acc.tokens.max(0),
+                acc.input_tokens.max(0),
+                acc.output_tokens.max(0),
+                acc.cache_tokens.max(0),
+                acc.turns.max(0),
+                known_cost,
+                !is_tokens && is_unpriced,
+                is_unpriced,
+                daily_points,
+                peak_caption,
+            ));
+        }
+    }
+
+    let has_attribution = !raw_entries.is_empty();
+    if has_attribution {
+        for (pkey, (host_id, p_tokens, p_cost, _)) in &provider_totals {
+            let (a_tokens, a_cost, _) = attributed_by_provider
+                .get(pkey)
+                .copied()
+                .unwrap_or((0, 0.0, 0));
+            let diff_tok = p_tokens.saturating_sub(a_tokens);
+            let diff_cost = (p_cost - a_cost).max(0.0);
+            if diff_tok > 0 {
+                let plabel = provider_labels
+                    .get(pkey)
+                    .cloned()
+                    .unwrap_or_else(|| pkey.clone());
+                raw_entries.push((
+                    format!("us_{host_id}_{pkey}___unattributed__"),
+                    host_id.clone(),
+                    pkey.clone(),
+                    plabel,
+                    "__unattributed__".to_string(),
+                    lang.text("계정 미확인", "Unattributed").to_string(),
+                    true,
+                    diff_tok,
+                    0,
+                    0,
+                    0,
+                    0,
+                    diff_cost,
+                    false,
+                    false,
+                    Vec::new(),
+                    None,
+                ));
+            }
+        }
+    }
+
+    let total_tokens: i64 = raw_entries.iter().map(|e| e.7).sum();
+    let total_cost: f64 = raw_entries.iter().filter(|e| !e.14).map(|e| e.12).sum();
+
+    for (
+        key,
+        host_id,
+        provider,
+        provider_label,
+        account_id,
+        account_label,
+        is_unattributed,
+        tokens,
+        input_tokens,
+        output_tokens,
+        cache_tokens,
+        turns,
+        known_cost,
+        hide_cost,
+        cost_unpriced,
+        daily_points,
+        peak_caption,
+    ) in raw_entries
+    {
+        let bar_ratio = if is_tokens {
+            if total_tokens > 0 {
+                Some((tokens as f64 / total_tokens as f64).clamp(0.0, 1.0) as f32)
+            } else {
+                Some(0.0)
+            }
+        } else if hide_cost {
+            None
+        } else if total_cost > 0.0 {
+            Some((known_cost / total_cost).clamp(0.0, 1.0) as f32)
+        } else {
+            None
+        };
+        let tokens_text = format_tokens_display(tokens, lang);
+        let cost_text = if cost_unpriced {
+            lang.text("가격 모름", "Price unknown").to_string()
+        } else {
+            format_usd_display(known_cost)
+        };
+        let value_text = if is_tokens {
+            tokens_text.clone()
+        } else if hide_cost {
+            lang.text("가격을 몰라요", "Price unknown").to_string()
+        } else {
+            cost_text.clone()
+        };
+        cards.push(UsageAccountReportCardView {
+            key,
+            host_id,
+            provider,
+            provider_label,
+            account_id,
+            account_label,
+            is_unattributed,
+            tokens,
+            input_tokens,
+            output_tokens,
+            cache_tokens,
+            turns,
+            value_text,
+            cost_text,
+            tokens_text,
+            bar_ratio,
+            is_unpriced: hide_cost,
+            daily_points,
+            peak_caption,
+        });
+    }
+
+    UsageAccountReportView {
+        has_attribution,
+        cards,
+    }
+}
+
+pub fn render_usage_quota_origin_badge(label: String, origin: &str, palette: &ThemePalette) -> Div {
+    let (bg, fg) = match origin {
+        "zero" => (Hsla::from(with_alpha(palette.failed, 0x22)), palette.failed),
+        "stale" => (Hsla::from(rgb(palette.ambs)), palette.amb),
+        _ => (Hsla::from(rgb(palette.s3)), palette.fg2),
+    };
+    div()
+        .flex_shrink_0()
+        .px(px(space::S1_5U))
+        .py(px(space::legacy::PX1))
+        .rounded(px(radius::SM))
+        .bg(bg)
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(rgb(fg))
+        .whitespace_nowrap()
+        .child(label)
+}
+
 pub fn render_usage_stale_banner(message: String, palette: &ThemePalette) -> Div {
     div()
         .w_full()
@@ -1329,9 +1886,8 @@ pub fn render_usage_limit_bar(
         palette.fg
     };
     let ratio = (f32::from(pct) / 100.0).clamp(0.0, 1.0);
-    let track_top = (nara_layout::USAGE_LIMIT_TICK_HEIGHT_PX
-        - nara_layout::USAGE_LIMIT_BAR_HEIGHT_PX)
-        * 0.5;
+    let track_top =
+        (nara_layout::USAGE_LIMIT_TICK_HEIGHT_PX - nara_layout::USAGE_LIMIT_BAR_HEIGHT_PX) * 0.5;
 
     let mut track = div()
         .relative()
@@ -1592,6 +2148,10 @@ mod tests {
             measured_at_label: Some("14:00에 잼".to_string()),
             stale: false,
             expired: false,
+            quota_origin: None,
+            quota_scope: None,
+            shared_pool_id: None,
+            remaining_is_zero: None,
         }
     }
 
@@ -1615,6 +2175,11 @@ mod tests {
             unavailable_reason: unavailable_reason.map(ToString::to_string),
             remaining_percent: None,
             next_fetch_allowed_at_ms: None,
+            quota_origin: None,
+            quota_scope: None,
+            shared_pool_id: None,
+            shared_account_count: None,
+            remaining_is_zero: None,
             windows,
         }
     }
@@ -1663,19 +2228,11 @@ mod tests {
     #[test]
     fn unmetered_precedes_not_supported_and_internal_ids_are_masked() {
         assert_eq!(
-            map_unavailable_status_label(
-                Some("not_supported"),
-                "unmetered",
-                NaraDisplayLang::Ko
-            ),
+            map_unavailable_status_label(Some("not_supported"), "unmetered", NaraDisplayLang::Ko),
             "한도가 없어요. 쓴 만큼만 잡혀요."
         );
         assert_eq!(
-            map_unavailable_status_label(
-                Some("not_supported"),
-                "unavailable",
-                NaraDisplayLang::Ko
-            ),
+            map_unavailable_status_label(Some("not_supported"), "unavailable", NaraDisplayLang::Ko),
             "한도 미제공"
         );
         assert_eq!(
@@ -1707,8 +2264,7 @@ mod tests {
         stale_win.stale = true;
         let expired_win =
             sample_window("a2", "expired", Some(99.0), Some(now_ms - 5_000), Some(300));
-        let fresh_win =
-            sample_window("a2", "fresh", Some(40.0), Some(now_ms + 60_000), Some(300));
+        let fresh_win = sample_window("a2", "fresh", Some(40.0), Some(now_ms + 60_000), Some(300));
 
         let mut billing_acc = base_account("a-bill", "결제 중단 계정", "ok", None, Vec::new());
         billing_acc.billing_inactive = true;
@@ -1717,7 +2273,13 @@ mod tests {
             "폴백 무시 계정",
             "billing_inactive",
             Some("billing_inactive"),
-            vec![sample_window("a-fallback", "5시간 세션", Some(20.0), None, None)],
+            vec![sample_window(
+                "a-fallback",
+                "5시간 세션",
+                Some(20.0),
+                None,
+                None,
+            )],
         );
         let accounts = vec![
             billing_acc,
@@ -1726,15 +2288,15 @@ mod tests {
                 "로그인 끊긴 계정",
                 "needs_login",
                 Some("auth_failed"),
-                vec![sample_window("a-auth", "5시간 세션", Some(10.0), None, None)],
+                vec![sample_window(
+                    "a-auth",
+                    "5시간 세션",
+                    Some(10.0),
+                    None,
+                    None,
+                )],
             ),
-            base_account(
-                "a-empty",
-                "창 없는 계정",
-                "unknown",
-                None,
-                Vec::new(),
-            ),
+            base_account("a-empty", "창 없는 계정", "unknown", None, Vec::new()),
             base_account(
                 "a2",
                 "정상 계정",
@@ -1779,13 +2341,23 @@ mod tests {
         let now_ms: i64 = 1_700_000_000_000;
         let mut stale_win = sample_window("a0", "stale", Some(50.0), None, Some(300));
         stale_win.stale = true;
-        let expired_win =
-            sample_window("a0", "expired", Some(80.0), Some(now_ms - 60_000), Some(300));
-        let fresh_win =
-            sample_window("a1", "fresh", Some(30.0), Some(now_ms + 60_000), Some(300));
+        let expired_win = sample_window(
+            "a0",
+            "expired",
+            Some(80.0),
+            Some(now_ms - 60_000),
+            Some(300),
+        );
+        let fresh_win = sample_window("a1", "fresh", Some(30.0), Some(now_ms + 60_000), Some(300));
 
         let accounts = vec![
-            base_account("a0", "낡은 창 계정", "ok", None, vec![stale_win, expired_win]),
+            base_account(
+                "a0",
+                "낡은 창 계정",
+                "ok",
+                None,
+                vec![stale_win, expired_win],
+            ),
             base_account("a1", "활성 창 계정", "ok", None, vec![fresh_win]),
         ];
 
@@ -1844,6 +2416,7 @@ mod tests {
                     daily_resolved_cost_usd: vec![None, None],
                 },
             ],
+            account_series: Vec::new(),
             model_series: vec![
                 UsageReportSeriesInput {
                     key: "claude-opus-4-6".to_string(),
@@ -1999,6 +2572,7 @@ mod tests {
                 daily_cost_usd: vec![cost],
                 daily_resolved_cost_usd: vec![Some(cost)],
             }],
+            account_series: Vec::new(),
             model_series: vec![UsageReportSeriesInput {
                 key: "shared-model".to_string(),
                 label: "shared-model".to_string(),
@@ -2079,6 +2653,7 @@ mod tests {
                 daily_cost_usd: vec![2.0],
                 daily_resolved_cost_usd: vec![Some(2.0)],
             }],
+            account_series: Vec::new(),
             model_series: Vec::new(),
             model_provider_hints: BTreeMap::new(),
             total_tokens: 1_000,
@@ -2162,5 +2737,126 @@ mod tests {
             usage_range_dates(UsageOverlayRange::Month, 2026, 12, 28),
             ("2026-12-01".to_string(), "2026-12-28".to_string())
         );
+    }
+
+    #[test]
+    fn sub_one_percent_is_warning_not_exhausted_and_duplicate_labels_get_id_hint() {
+        let now_ms: i64 = 1_700_000_000_000;
+        let mut sub_one_win = sample_window("acc-alpha-001", "5시간", Some(99.6), None, Some(300));
+        sub_one_win.remaining_is_zero = Some(false);
+        sub_one_win.quota_origin = Some("shared".to_string());
+        sub_one_win.quota_scope = Some("shared_account_pool".to_string());
+        sub_one_win.shared_pool_id = Some("host:claude:pool:xyz".to_string());
+
+        let mut zero_win = sample_window("acc-beta-002", "5시간", Some(100.0), None, Some(300));
+        zero_win.remaining_is_zero = Some(true);
+        zero_win.quota_origin = Some("zero".to_string());
+
+        let accounts = vec![
+            base_account("acc-alpha-001", "동일 이름", "ok", None, vec![sub_one_win]),
+            base_account("acc-beta-002", "동일 이름", "ok", None, vec![zero_win]),
+        ];
+        let grouped = group_limit_accounts(
+            &["claude".to_string()],
+            &accounts,
+            None,
+            None,
+            15,
+            now_ms,
+            NaraDisplayLang::Ko,
+        );
+        let accs = &grouped[0].accounts;
+        assert!(accs[0].is_sub_one_percent);
+        assert!(!accs[0].is_exhausted);
+        assert!(accs[0].is_near_limit);
+        assert_eq!(accs[0].quota_origin, "shared");
+        assert_eq!(accs[0].display_suffix.as_deref(), Some("…ha-001"));
+        assert!(!accs[1].is_sub_one_percent);
+        assert!(accs[1].is_exhausted);
+        assert_eq!(accs[1].display_suffix.as_deref(), Some("…ta-002"));
+        assert_eq!(
+            format_remaining_percent_label(Some(0), true, NaraDisplayLang::Ko),
+            "1% 미만 남음"
+        );
+        assert_eq!(
+            quota_origin_label("shared", NaraDisplayLang::Ko),
+            "공유 한도"
+        );
+        assert_eq!(
+            quota_scope_label("shared_account_pool", NaraDisplayLang::Ko),
+            "동일 계정 공유 풀"
+        );
+    }
+
+    #[test]
+    fn account_report_emits_unattributed_remainder_without_splitting() {
+        let report = UsageReportInput {
+            host_id: "mac-a".to_string(),
+            host_label: "Mac A".to_string(),
+            scoped_provider: None,
+            days: vec!["2026-12-27".to_string(), "2026-12-28".to_string()],
+            provider_series: vec![UsageReportSeriesInput {
+                key: "claude".to_string(),
+                label: "Claude".to_string(),
+                tokens: 1_000,
+                input_tokens: 500,
+                output_tokens: 500,
+                cache_tokens: 0,
+                cost_usd: 2.0,
+                resolved_cost_usd: Some(2.0),
+                cost_status: "reported".to_string(),
+                unpriced_turns: 0,
+                daily_tokens: vec![400, 600],
+                daily_cost_usd: vec![0.8, 1.2],
+                daily_resolved_cost_usd: vec![Some(0.8), Some(1.2)],
+            }],
+            account_series: vec![UsageAccountReportSeriesInput {
+                host_id: "mac-a".to_string(),
+                provider: "claude".to_string(),
+                account_id: "acc-1".to_string(),
+                label: "내 계정".to_string(),
+                account_source: None,
+                tokens: 600,
+                input_tokens: 300,
+                output_tokens: 300,
+                cache_tokens: 0,
+                turns: 2,
+                cost_usd: 1.2,
+                resolved_cost_usd: Some(1.2),
+                cost_status: "reported".to_string(),
+                unpriced_turns: 0,
+                daily_tokens: vec![200, 400],
+                daily_cost_usd: vec![0.4, 0.8],
+            }],
+            model_series: Vec::new(),
+            model_provider_hints: BTreeMap::new(),
+            total_tokens: 1_000,
+            input_tokens: 500,
+            output_tokens: 500,
+            cache_tokens: 0,
+            cost_usd: 2.0,
+            resolved_cost_usd: Some(2.0),
+            cost_status: "reported".to_string(),
+            unpriced_turns: 0,
+            previous_total_tokens: 0,
+            previous_cost_usd: 0.0,
+            previous_resolved_cost_usd: None,
+            previous_cost_status: "no_data".to_string(),
+            previous_unpriced_turns: 0,
+        };
+        let view = aggregate_usage_account_report(
+            &[report],
+            UsageOverlayTab::Tokens,
+            UsageOverlayRange::Week,
+            None,
+            None,
+            NaraDisplayLang::Ko,
+        );
+        assert!(view.has_attribution);
+        assert_eq!(view.cards.len(), 2);
+        assert_eq!(view.cards[0].account_id, "acc-1");
+        assert_eq!(view.cards[0].tokens, 600);
+        assert!(view.cards[1].is_unattributed);
+        assert_eq!(view.cards[1].tokens, 400);
     }
 }

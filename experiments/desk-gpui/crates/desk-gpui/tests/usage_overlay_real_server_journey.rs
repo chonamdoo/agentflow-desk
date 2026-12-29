@@ -451,14 +451,50 @@ pub fn run() {
                     .expect("assert loaded overlay state");
 
                 for tab in UsageOverlayTab::ALL {
-                    app.update(cx, |app, cx| {
-                        app.usage_overlay.active_tab = tab;
-                        cx.notify();
-                    })
-                    .expect("switch tab");
-                    cx.update_window(window, |_, window, cx| window.draw(cx).clear())
-                        .expect("draw overlay tab");
+                    for mode in [
+                        desk_ui_kit::nara::UsageGroupMode::Provider,
+                        desk_ui_kit::nara::UsageGroupMode::Account,
+                    ] {
+                        app.update(cx, |app, cx| {
+                            app.usage_overlay.active_tab = tab;
+                            app.usage_overlay.group_mode = mode;
+                            cx.notify();
+                        })
+                        .expect("switch tab and group mode");
+                        cx.update_window(window, |_, window, cx| window.draw(cx).clear())
+                            .expect("draw overlay tab and group mode");
+                    }
                 }
+
+                app.update(cx, |app, _| {
+                    let (_, raw_report) = app
+                        .usage_overlay
+                        .report_cache
+                        .get(&cur_key)
+                        .expect("cached week report");
+                    assert!(
+                        !raw_report.by_account.is_empty(),
+                        "real server report must populate byAccount"
+                    );
+                    assert!(
+                        !raw_report.daily_by_account.is_empty(),
+                        "real server report must populate dailyByAccount"
+                    );
+                    let registry = ProviderRegistry::default();
+                    let inputs = app.usage_overlay.build_report_inputs(&registry);
+                    let acc_view = desk_ui_kit::nara::aggregate_usage_account_report(
+                        &inputs,
+                        UsageOverlayTab::Tokens,
+                        UsageOverlayRange::Week,
+                        None,
+                        None,
+                        NaraDisplayLang::Ko,
+                    );
+                    assert!(acc_view.has_attribution);
+                    assert!(acc_view.cards.iter().any(|c| c.account_id == "acc-cl-1"));
+                    app.usage_overlay.group_mode = desk_ui_kit::nara::UsageGroupMode::Provider;
+                })
+                .expect("verify #4342 account report wiring");
 
                 let filtered_key = UsageReportCacheKey {
                     host_id: host_id.clone(),
