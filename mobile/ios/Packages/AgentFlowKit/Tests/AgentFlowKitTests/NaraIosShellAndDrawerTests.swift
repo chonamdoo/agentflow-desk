@@ -783,6 +783,19 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
         )
         XCTAssertTrue(bottomOfOverflow.showsTop)
         XCTAssertFalse(bottomOfOverflow.showsBottom)
+
+        let metrics = DrawerScrollMetricsBox()
+        metrics.viewportHeight = 320
+        metrics.contentFrame = CGRect(x: 0, y: 0, width: 280, height: 900)
+        let first = metrics.nextEdgeFades()
+        metrics.contentFrame = CGRect(x: 0, y: -1, width: 280, height: 900)
+        let stillTop = metrics.nextEdgeFades()
+        XCTAssertEqual(first.showsTop, stillTop.showsTop)
+        XCTAssertEqual(first.showsBottom, stillTop.showsBottom)
+        metrics.contentFrame = CGRect(x: 0, y: -40, width: 280, height: 900)
+        let scrolled = metrics.nextEdgeFades()
+        XCTAssertTrue(scrolled.showsTop)
+        XCTAssertTrue(scrolled.showsBottom)
     }
 
     @MainActor
@@ -796,6 +809,156 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
             AgentFlowTabBar.badgeHorizontalOffset(for: 3, isPhone: true),
             AgentFlowTabBar.badgeHorizontalOffset(for: 3, isPhone: false)
         )
+    }
+
+    @MainActor
+    func testUsageRowsFlowOntoMultipleLinesWithoutOverflowingNarrowCard() throws {
+        #if os(macOS)
+        let now = Date()
+        let lowWindow = UsageLimitWindow(
+            id: "codex-low",
+            label: "5시간 긴 한글 한도 창 이름 테스트",
+            status: .warning,
+            usedPercent: 88,
+            resetsAt: now.addingTimeInterval(3600),
+            windowMinutes: 300,
+            provider: "codex",
+            providerDisplayName: "Codex",
+            accountId: "a1",
+            accountLabel: "아주 긴 한국어 계정 이름 테스트",
+            rawLabel: "5시간 긴 한글 한도 창 이름 테스트"
+        )
+        let outAccount = NaraUsageAccountGroup(
+            id: "codex:a2",
+            accountId: "a2",
+            accountLabel: "두 번째 아주 긴 한국어 계정 이름",
+            hostLabel: "집에 있는 아주 긴 이름의 Mac Studio",
+            windows: [
+                UsageLimitWindow(
+                    id: "codex-out",
+                    label: "이번 주",
+                    status: .limited,
+                    usedPercent: 100,
+                    resetsAt: nil,
+                    provider: "codex",
+                    accountId: "a2"
+                )
+            ]
+        )
+
+        let wideLimit = HostedScreen(
+            NaraUsageLimitRow(window: lowWindow, warnRemainingPercent: 20, now: now)
+                .frame(width: 420),
+            width: 440,
+            height: 200
+        )
+        defer { wideLimit.close() }
+        let narrowLimit = HostedScreen(
+            NaraUsageLimitRow(window: lowWindow, warnRemainingPercent: 20, now: now)
+                .frame(width: 160),
+            width: 200,
+            height: 260
+        )
+        defer { narrowLimit.close() }
+
+        let wideLimitFrame = try XCTUnwrap(wideLimit.frame("nara-usage-limit-codex-low"))
+        let narrowLimitFrame = try XCTUnwrap(narrowLimit.frame("nara-usage-limit-codex-low"))
+        XCTAssertGreaterThan(narrowLimitFrame.height, wideLimitFrame.height)
+        XCTAssertLessThanOrEqual(narrowLimitFrame.width, 161)
+
+        let wideAccount = HostedScreen(
+            NaraUsageAccountAccordionRow(account: outAccount, warnRemainingPercent: 20, isExpanded: false) {}
+                .frame(width: 520),
+            width: 560,
+            height: 200
+        )
+        defer { wideAccount.close() }
+        let narrowAccount = HostedScreen(
+            NaraUsageAccountAccordionRow(account: outAccount, warnRemainingPercent: 20, isExpanded: false) {}
+                .frame(width: 160),
+            width: 200,
+            height: 260
+        )
+        defer { narrowAccount.close() }
+
+        let wideAccountFrame = try XCTUnwrap(wideAccount.frame("nara-usage-account-toggle-codex:a2"))
+        let narrowAccountFrame = try XCTUnwrap(narrowAccount.frame("nara-usage-account-toggle-codex:a2"))
+        XCTAssertGreaterThan(narrowAccountFrame.height, wideAccountFrame.height)
+        XCTAssertLessThanOrEqual(narrowAccountFrame.width, 161)
+        #endif
+    }
+
+    @MainActor
+    func testSettingsSearchBarHeightUnchangedWhenQueryEntered() throws {
+        #if os(macOS)
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        let settings = SettingsView(
+            connection: connection,
+            onOpenUsage: {},
+            onOpenIncidents: {},
+            onOpenCapabilities: {},
+            onOpenResultCodes: {},
+            onOpenDesignReference: { _ in },
+            onPair: {}
+        )
+        let router = AppRouter()
+        let emptyScreen = HostedScreen(
+            NavigationStack { SettingsHub(settings: settings, router: router) }
+                .frame(width: 390, height: 600),
+            width: 390,
+            height: 600
+        )
+        defer { emptyScreen.close() }
+        let queryScreen = HostedScreen(
+            NavigationStack { SettingsHub(settings: settings, router: router, initialQuery: "화면") }
+                .frame(width: 390, height: 600),
+            width: 390,
+            height: 600
+        )
+        defer { queryScreen.close() }
+
+        let windowClass: AnyClass? = NSClassFromString("NSWindow")
+        let valueSelector = NSSelectorFromString("accessibilityValue")
+        let titleSelector = NSSelectorFromString("accessibilityTitle")
+        func matchesText(_ object: AnyObject, _ expected: String) -> Bool {
+            if object.accessibilityLabel?() == expected { return true }
+            if object.responds(to: valueSelector),
+               (object.perform(valueSelector)?.takeUnretainedValue() as? String) == expected {
+                return true
+            }
+            if object.responds(to: titleSelector),
+               (object.perform(titleSelector)?.takeUnretainedValue() as? String) == expected {
+                return true
+            }
+            return false
+        }
+        func findElement(in screen: HostedScreen, matching predicate: (AnyObject) -> Bool) -> AnyObject? {
+            guard var root = screen.element("settings-header-title") as AnyObject? else { return nil }
+            while let parent = root.accessibilityParent?() {
+                if let windowClass, (root as? NSObject)?.isKind(of: windowClass) == true { break }
+                root = parent as AnyObject
+            }
+            var queue: [Any] = [root]
+            while !queue.isEmpty {
+                let next = queue.removeFirst() as AnyObject
+                if predicate(next) { return next }
+                queue += next.accessibilityChildren?() ?? []
+            }
+            return nil
+        }
+
+        XCTAssertNil(findElement(in: emptyScreen) { matchesText($0, "검색어 지우기") })
+        let beforeSection = try XCTUnwrap(findElement(in: emptyScreen) { matchesText($0, "나") })
+        let beforeMaxY = try XCTUnwrap(beforeSection.accessibilityFrame?().maxY)
+
+        let clearButton = try XCTUnwrap(findElement(in: queryScreen) { matchesText($0, "검색어 지우기") })
+        let clearFrame = try XCTUnwrap(clearButton.accessibilityFrame?())
+        XCTAssertEqual(clearFrame.height, AgentFlowComponentSize.controlMd, accuracy: 0.5)
+
+        let afterSection = try XCTUnwrap(findElement(in: queryScreen) { matchesText($0, "개인 설정") })
+        let afterMaxY = try XCTUnwrap(afterSection.accessibilityFrame?().maxY)
+        XCTAssertEqual(beforeMaxY, afterMaxY, accuracy: 0.5)
+        #endif
     }
 
     #if os(macOS)

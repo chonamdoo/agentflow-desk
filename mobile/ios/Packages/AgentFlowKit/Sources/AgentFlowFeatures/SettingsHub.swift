@@ -245,7 +245,7 @@ struct SettingsHub: View {
     let appUpdates: AppUpdateStore?
     let isOnline: Bool
     let hasHostCliUpdate: Bool
-    @State private var query = ""
+    @State private var query: String
     @State private var page: DeskPreference?
     @State private var secondaryPage: DeskPreference?
     @State private var loader = SettingsModelLoader()
@@ -262,7 +262,8 @@ struct SettingsHub: View {
         initialPage: DeskPreference? = nil,
         appUpdates: AppUpdateStore? = nil,
         isOnline: Bool = true,
-        hasHostCliUpdate: Bool = false
+        hasHostCliUpdate: Bool = false,
+        initialQuery: String = ""
     ) {
         self.settings = settings
         self.router = router
@@ -271,6 +272,7 @@ struct SettingsHub: View {
         self.hasHostCliUpdate = hasHostCliUpdate
         self.initialPage = initialPage
         _page = State(initialValue: initialPage)
+        _query = State(initialValue: initialQuery)
     }
 
     private var deviceUpdateDotLabel: String? {
@@ -348,6 +350,7 @@ struct SettingsHub: View {
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     #endif
+                    .padding(.vertical, AgentFlowSpace.u1)
                     .focused($searchFocused)
                     .submitLabel(.search)
                     .onSubmit {
@@ -371,7 +374,6 @@ struct SettingsHub: View {
             }
             .padding(.leading, AgentFlowSpace.u3)
             .padding(.trailing, query.isEmpty ? AgentFlowSpace.u3 : AgentFlowSpace.u1)
-            .padding(.vertical, AgentFlowSpace.u1)
             .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
             .background(palette.s1, in: Capsule(style: .continuous))
             .padding(.horizontal, AgentFlowSpace.u4)

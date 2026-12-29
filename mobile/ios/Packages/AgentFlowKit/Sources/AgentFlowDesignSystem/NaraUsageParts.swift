@@ -865,6 +865,20 @@ public struct NaraUsageLimitBar: View {
     }
 }
 
+private struct NaraUsageLowBadge: View {
+    let palette: AgentFlowPalette
+
+    var body: some View {
+        HStack(spacing: AgentFlowSpace.u1) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
+            Text("곧 차요")
+        }
+        .font(AgentFlowFont.xxs.weight(.medium))
+        .foregroundStyle(palette.fg2)
+    }
+}
+
 public struct NaraUsageLimitRow: View {
     @Environment(\.colorScheme) private var colorScheme
     private let window: UsageLimitWindow
@@ -912,33 +926,49 @@ public struct NaraUsageLimitRow: View {
             now: now
         )
 
+        let valueText = remaining.map { "\($0)% 남음" } ?? (isOut ? "한도 도달" : "아직 몰라요")
+        let valueColor: Color = isOut ? palette.failed : (remaining == nil ? palette.fg3 : palette.fg)
+
         VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-            HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
-                Text(verbatim: displayLabel)
-                    .font(AgentFlowFont.ui)
-                    .foregroundStyle(palette.fg)
-                    .multilineTextAlignment(.leading)
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: AgentFlowSpace.u1)
-                if isLow {
-                    HStack(spacing: AgentFlowSpace.u1) {
-                        Image(systemName: "exclamationmark.triangle")
-                            .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
-                        Text("곧 차요")
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
+                    Text(verbatim: displayLabel)
+                        .font(AgentFlowFont.ui)
+                        .foregroundStyle(palette.fg)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: AgentFlowSpace.u1)
+                    if isLow {
+                        NaraUsageLowBadge(palette: palette)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
-                    .font(AgentFlowFont.xxs.weight(.medium))
-                    .foregroundStyle(palette.fg2)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    Text(valueText)
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(valueColor)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                Text(remaining.map { "\($0)% 남음" } ?? (isOut ? "한도 도달" : "아직 몰라요"))
-                    .font(AgentFlowFont.ui.weight(.semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(isOut ? palette.failed : (remaining == nil ? palette.fg3 : palette.fg))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    Text(verbatim: displayLabel)
+                        .font(AgentFlowFont.ui)
+                        .foregroundStyle(palette.fg)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                    AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
+                        if isLow {
+                            NaraUsageLowBadge(palette: palette)
+                        }
+                        Text(valueText)
+                            .font(AgentFlowFont.ui.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(valueColor)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if let remaining {
@@ -1002,89 +1032,40 @@ public struct NaraUsageAccountAccordionRow: View {
         )
         let isUnavailableEmpty = account.windows.isEmpty && !account.billingInactive
         Button(action: onToggle) {
-            HStack(spacing: AgentFlowSpace.u2) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(verbatim: account.accountLabel)
-                        .font(AgentFlowFont.ui.weight(.medium))
-                        .foregroundStyle(palette.fg)
-                        .multilineTextAlignment(.leading)
-                        .lineLimit(2)
-                        .truncationMode(.tail)
-                    if let hostLabel = account.hostLabel, !hostLabel.isEmpty {
-                        Text(verbatim: hostLabel)
-                            .font(AgentFlowFont.xxxs)
-                            .foregroundStyle(palette.fg3)
-                            .multilineTextAlignment(.leading)
-                            .lineLimit(2)
-                            .truncationMode(.tail)
-                    }
-                    if !isExpanded && isUnavailableEmpty {
-                        Text(verbatim: NaraUsageGrouping.unavailableCopy(for: account.unavailableReason))
-                            .font(AgentFlowFont.xxxs)
-                            .foregroundStyle(palette.fg3)
-                            .lineLimit(2)
-                    }
-                }
-                Spacer(minLength: AgentFlowSpace.u1)
-                if !isExpanded {
-                    if account.billingInactive {
-                        Text("결제 중단")
-                            .font(AgentFlowFont.xxs.weight(.medium))
-                            .foregroundStyle(palette.fg2)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    } else if let lowest {
-                        if isOut {
-                            Text("한도 도달")
-                                .font(AgentFlowFont.xxs.weight(.medium))
-                                .foregroundStyle(palette.failed)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                        } else if isLow {
-                            HStack(spacing: AgentFlowSpace.u1) {
-                                Image(systemName: "exclamationmark.triangle")
-                                    .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
-                                Text("곧 차요")
+            HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
+                if isExpanded {
+                    accountHeaderStack(palette: palette, isUnavailableEmpty: isUnavailableEmpty, singleLine: false)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
+                            accountHeaderStack(palette: palette, isUnavailableEmpty: isUnavailableEmpty, singleLine: true)
+                            Spacer(minLength: AgentFlowSpace.u1)
+                            HStack(spacing: AgentFlowSpace.u1_5) {
+                                collapsedStatusViews(
+                                    palette: palette,
+                                    lowest: lowest,
+                                    isOut: isOut,
+                                    isLow: isLow,
+                                    isUnavailableEmpty: isUnavailableEmpty,
+                                    allowWrap: false
+                                )
                             }
-                            .font(AgentFlowFont.xxs.weight(.medium))
-                            .foregroundStyle(palette.fg2)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
                         }
-                        Text("\(lowest)% 남음")
-                            .font(AgentFlowFont.xxs)
-                            .monospacedDigit()
-                            .foregroundStyle(isOut ? palette.failed : palette.fg3)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    } else if isOut {
-                        Text("한도 도달")
-                            .font(AgentFlowFont.xxs.weight(.medium))
-                            .foregroundStyle(palette.failed)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    } else if isLow {
-                        HStack(spacing: AgentFlowSpace.u1) {
-                            Image(systemName: "exclamationmark.triangle")
-                                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .medium))
-                            Text("곧 차요")
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                            accountHeaderStack(palette: palette, isUnavailableEmpty: isUnavailableEmpty, singleLine: false)
+                            AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
+                                collapsedStatusViews(
+                                    palette: palette,
+                                    lowest: lowest,
+                                    isOut: isOut,
+                                    isLow: isLow,
+                                    isUnavailableEmpty: isUnavailableEmpty,
+                                    allowWrap: true
+                                )
+                            }
                         }
-                        .font(AgentFlowFont.xxs.weight(.medium))
-                        .foregroundStyle(palette.fg2)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                    } else if isUnavailableEmpty {
-                        Text(verbatim: NaraUsageGrouping.collapsedUnavailableLabel(for: account.unavailableReason))
-                            .font(AgentFlowFont.xxs.weight(.medium))
-                            .foregroundStyle(palette.fg3)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    } else {
-                        Text("아직 몰라요")
-                            .font(AgentFlowFont.xxs)
-                            .foregroundStyle(palette.fg3)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
                 Image(systemName: "chevron.down")
@@ -1099,6 +1080,98 @@ public struct NaraUsageAccountAccordionRow: View {
         .accessibilityAddTraits(.isButton)
         .accessibilityValue(isExpanded ? "펼쳐짐" : "접힘")
         .accessibilityIdentifier("nara-usage-account-toggle-\(account.id)")
+    }
+
+    @ViewBuilder
+    private func accountHeaderStack(
+        palette: AgentFlowPalette,
+        isUnavailableEmpty: Bool,
+        singleLine: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(verbatim: account.accountLabel)
+                .font(AgentFlowFont.ui.weight(.medium))
+                .foregroundStyle(palette.fg)
+                .multilineTextAlignment(.leading)
+                .lineLimit(singleLine ? 1 : 2)
+                .truncationMode(.tail)
+                .fixedSize(horizontal: singleLine, vertical: !singleLine)
+            if let hostLabel = account.hostLabel, !hostLabel.isEmpty {
+                Text(verbatim: hostLabel)
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(singleLine ? 1 : 2)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: singleLine, vertical: !singleLine)
+            }
+            if !isExpanded && isUnavailableEmpty {
+                Text(verbatim: NaraUsageGrouping.unavailableCopy(for: account.unavailableReason))
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+                    .lineLimit(singleLine ? 1 : 2)
+                    .fixedSize(horizontal: singleLine, vertical: !singleLine)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func collapsedStatusViews(
+        palette: AgentFlowPalette,
+        lowest: Int?,
+        isOut: Bool,
+        isLow: Bool,
+        isUnavailableEmpty: Bool,
+        allowWrap: Bool
+    ) -> some View {
+        let single = !allowWrap
+        if account.billingInactive {
+            Text("결제 중단")
+                .font(AgentFlowFont.xxs.weight(.medium))
+                .foregroundStyle(palette.fg2)
+                .lineLimit(single ? 1 : nil)
+                .fixedSize(horizontal: single, vertical: false)
+        } else if let lowest {
+            if isOut {
+                Text("한도 도달")
+                    .font(AgentFlowFont.xxs.weight(.medium))
+                    .foregroundStyle(palette.failed)
+                    .lineLimit(single ? 1 : nil)
+                    .fixedSize(horizontal: single, vertical: false)
+            } else if isLow {
+                NaraUsageLowBadge(palette: palette)
+                    .lineLimit(single ? 1 : nil)
+                    .fixedSize(horizontal: single, vertical: false)
+            }
+            Text("\(lowest)% 남음")
+                .font(AgentFlowFont.xxs)
+                .monospacedDigit()
+                .foregroundStyle(isOut ? palette.failed : palette.fg3)
+                .lineLimit(single ? 1 : nil)
+                .fixedSize(horizontal: single, vertical: false)
+        } else if isOut {
+            Text("한도 도달")
+                .font(AgentFlowFont.xxs.weight(.medium))
+                .foregroundStyle(palette.failed)
+                .lineLimit(single ? 1 : nil)
+                .fixedSize(horizontal: single, vertical: false)
+        } else if isLow {
+            NaraUsageLowBadge(palette: palette)
+                .lineLimit(single ? 1 : nil)
+                .fixedSize(horizontal: single, vertical: false)
+        } else if isUnavailableEmpty {
+            Text(verbatim: NaraUsageGrouping.collapsedUnavailableLabel(for: account.unavailableReason))
+                .font(AgentFlowFont.xxs.weight(.medium))
+                .foregroundStyle(palette.fg3)
+                .lineLimit(single ? 1 : nil)
+                .fixedSize(horizontal: single, vertical: false)
+        } else {
+            Text("아직 몰라요")
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
+                .lineLimit(single ? 1 : nil)
+                .fixedSize(horizontal: single, vertical: false)
+        }
     }
 }
 

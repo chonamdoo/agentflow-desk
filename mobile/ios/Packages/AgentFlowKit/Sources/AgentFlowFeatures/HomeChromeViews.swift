@@ -867,6 +867,19 @@ final class HomeDrawerGroupsCacheBox {
     }
 }
 
+final class DrawerScrollMetricsBox {
+    var viewportHeight: CGFloat = 0
+    var contentFrame: CGRect = .zero
+
+    @MainActor
+    func nextEdgeFades() -> (showsTop: Bool, showsBottom: Bool) {
+        HomeQuickAccessSheet.scrollEdgeFadeState(
+            viewportHeight: viewportHeight,
+            contentFrame: contentFrame
+        )
+    }
+}
+
 struct HomeQuickAccessSheet: View {
     enum Presentation: Equatable, Sendable {
         case modalDrawer
@@ -907,9 +920,20 @@ struct HomeQuickAccessSheet: View {
     @State private var pinnedExpanded = true
     @State private var seenPinnedIds: Set<String> = []
     @State private var groupsCache = HomeDrawerGroupsCacheBox()
-    @State private var drawerViewportHeight: CGFloat = 0
-    @State private var drawerContentFrame: CGRect = .zero
+    @State private var scrollMetrics = DrawerScrollMetricsBox()
+    @State private var showsDrawerTopFade = false
+    @State private var showsDrawerBottomFade = false
     @Environment(\.projectWorkspaceContext) private var workspaceContext
+
+    private func updateDrawerEdgeFades() {
+        let next = scrollMetrics.nextEdgeFades()
+        if showsDrawerTopFade != next.showsTop {
+            showsDrawerTopFade = next.showsTop
+        }
+        if showsDrawerBottomFade != next.showsBottom {
+            showsDrawerBottomFade = next.showsBottom
+        }
+    }
 
     static func scrollEdgeFadeState(viewportHeight: CGFloat, contentFrame: CGRect) -> (showsTop: Bool, showsBottom: Bool) {
         guard viewportHeight > 0, contentFrame.height > 0 else {
@@ -1242,21 +1266,23 @@ struct HomeQuickAccessSheet: View {
                 .onGeometryChange(for: CGRect.self) { proxy in
                     proxy.frame(in: .named("home-drawer-scroll-space"))
                 } action: { frame in
-                    drawerContentFrame = frame
+                    scrollMetrics.contentFrame = frame
+                    updateDrawerEdgeFades()
                 }
             }
             .coordinateSpace(name: "home-drawer-scroll-space")
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.size.height
             } action: { height in
-                drawerViewportHeight = height
+                scrollMetrics.viewportHeight = height
+                updateDrawerEdgeFades()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .scrollDismissesKeyboard(.interactively)
             .naraScrollEdgeFade(
                 surface: drawerSurface,
-                showsTop: Self.scrollEdgeFadeState(viewportHeight: drawerViewportHeight, contentFrame: drawerContentFrame).showsTop,
-                showsBottom: Self.scrollEdgeFadeState(viewportHeight: drawerViewportHeight, contentFrame: drawerContentFrame).showsBottom,
+                showsTop: showsDrawerTopFade,
+                showsBottom: showsDrawerBottomFade,
                 bottomHeight: AgentFlowSpace.u4
             )
             .accessibilityElement(children: .contain)
