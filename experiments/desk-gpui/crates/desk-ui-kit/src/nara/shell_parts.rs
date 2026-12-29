@@ -830,13 +830,92 @@ pub fn nara_host_notice_bar(
     lang: NaraDisplayLang,
     palette: &ThemePalette,
 ) -> Div {
-    div()
+    let action =
+        render_action_button(lang.text("보기", "View"), false, false, palette).into_any_element();
+    nara_host_notice_bar_with_actions(notice, Some(action), None, false, palette)
+}
+
+pub fn nara_host_notice_bar_with_actions(
+    notice: &HostResourceNotice,
+    trailing_action: Option<AnyElement>,
+    expanded_slot: Option<AnyElement>,
+    compact: bool,
+    palette: &ThemePalette,
+) -> Div {
+    let title_base = div()
+        .min_w(px(nara_layout::ZERO_PX))
+        .max_w_full()
+        .text_size(px(type_scale::UI))
+        .line_height(px(type_scale::LH_UI))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(palette.fg))
+        .child(notice.title.clone());
+    let title_el = if compact {
+        title_base.w_full()
+    } else {
+        title_base.truncate()
+    };
+    let has_metrics = !notice.metrics.trim().is_empty();
+    let metrics_el = has_metrics.then(|| {
+        if compact {
+            div()
+                .w_full()
+                .min_w(px(nara_layout::ZERO_PX))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(notice.metrics.clone())
+        } else {
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(notice.metrics.clone())
+        }
+    });
+    let text_group = if compact {
+        let mut col = div()
+            .flex_1()
+            .min_w(px(nara_layout::ZERO_PX))
+            .flex()
+            .flex_col()
+            .gap(px(space::S0_5U))
+            .child(title_el);
+        if let Some(metrics) = metrics_el {
+            col = col.child(metrics);
+        }
+        col
+    } else {
+        let mut row = div()
+            .flex_1()
+            .min_w(px(nara_layout::ZERO_PX))
+            .flex()
+            .items_center()
+            .gap(px(space::S2U))
+            .child(title_el);
+        if let Some(metrics) = metrics_el {
+            row = row.child(metrics);
+        }
+        row
+    };
+    let is_expanded = expanded_slot.is_some();
+    let header_min_h = if is_expanded {
+        nara_layout::ZERO_PX
+    } else {
+        nara_layout::HOST_BAR_HEIGHT_PX
+    };
+    let mut header = div()
         .w_full()
-        .max_w(px(nara_layout::HOST_BAR_MAX_WIDTH_PX))
-        .h(px(nara_layout::HOST_BAR_HEIGHT_PX))
-        .px(px(space::S4U))
-        .rounded(px(radius::LG))
-        .bg(rgba(palette.hov))
+        .min_w(px(nara_layout::ZERO_PX))
+        .min_h(px(header_min_h))
+        .pt(px(space::S1_5U))
+        .pb(px(if is_expanded {
+            space::S1U
+        } else {
+            space::S1_5U
+        }))
         .flex()
         .items_center()
         .justify_between()
@@ -848,35 +927,46 @@ pub fn nara_host_notice_bar(
                 .flex()
                 .items_center()
                 .gap(px(space::S2U))
-                .child(icon_svg(
-                    IconName::Alert,
-                    component_size::ICON_MD,
-                    Hsla::from(rgb(palette.fg3)),
-                ))
                 .child(
                     div()
-                        .truncate()
-                        .text_size(px(type_scale::UI))
-                        .line_height(px(type_scale::LH_UI))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(palette.fg))
-                        .child(notice.title.clone()),
+                        .size(px(component_size::ICON_MD))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_svg(
+                            IconName::Alert,
+                            component_size::ICON_MD,
+                            Hsla::from(rgb(palette.fg3)),
+                        )),
                 )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .text_color(rgb(palette.fg3))
-                        .child(notice.bar_metrics.clone()),
-                ),
-        )
-        .child(render_action_button(
-            lang.text("보기", "View"),
-            false,
-            false,
-            palette,
-        ))
+                .child(text_group),
+        );
+    if let Some(action) = trailing_action {
+        header = header.child(div().flex_shrink_0().child(action));
+    }
+    let mut bar = div()
+        .w_full()
+        .max_w(px(nara_layout::HOST_BAR_MAX_WIDTH_PX))
+        .min_h(px(nara_layout::HOST_BAR_HEIGHT_PX))
+        .px(px(space::S4U))
+        .rounded(px(radius::LG))
+        .bg(rgba(palette.hov))
+        .flex()
+        .flex_col()
+        .child(header);
+    if let Some(expanded) = expanded_slot {
+        bar = bar.pb(px(space::S1_5U)).child(
+            div()
+                .w_full()
+                .pl(px(space::S6U))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .child(expanded),
+        );
+    }
+    bar
 }
 
 pub type RunningServerToggleHandler = Arc<dyn Fn(&mut Window, &mut App) + 'static>;

@@ -5,6 +5,7 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.HostMode
@@ -19,8 +20,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
 class RoutinePreRunNoticeTest {
 
@@ -66,9 +69,21 @@ class RoutinePreRunNoticeTest {
             }
         }
 
-        composeRule.onNodeWithText("지금 실행").performClick()
-        composeRule.waitForIdle()
+        composeRule.onNodeWithText("지금 실행").assertDoesNotExist()
+        composeRule.onNodeWithText("다시 켜기").assertDoesNotExist()
+        composeRule.onNodeWithText("일시정지").assertDoesNotExist()
+        composeRule.onNodeWithText("편집").assertDoesNotExist()
+        composeRule.onNodeWithText("삭제").assertDoesNotExist()
 
+        composeRule.onNodeWithText("아침 브리핑").performClick()
+        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(500L)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("routine-detail-sheet").assertIsDisplayed()
+        composeRule.onNodeWithTag("routine-detail-run-now").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(500L)
+        composeRule.waitForIdle()
         assertTrue(triggeredRuns.isEmpty())
         composeRule.onNodeWithTag("routine-prerun-notice-dialog").assertIsDisplayed()
         composeRule.onNodeWithText("예약 스케줄 지금 실행").assertIsDisplayed()
@@ -81,7 +96,9 @@ class RoutinePreRunNoticeTest {
         assertTrue(triggeredRuns.isEmpty())
         composeRule.onNodeWithTag("routine-prerun-notice-dialog").assertDoesNotExist()
 
-        composeRule.onNodeWithText("지금 실행").performClick()
+        composeRule.onNodeWithTag("routine-detail-run-now").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(500L)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("routine-prerun-confirm").performClick()
         composeRule.waitForIdle()

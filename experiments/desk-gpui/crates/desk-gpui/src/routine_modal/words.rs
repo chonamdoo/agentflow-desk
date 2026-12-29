@@ -129,7 +129,7 @@ impl RoutineModalState {
         ) {
             ("daily", Some(time), _) => (SchedulePresetMode::Daily, time),
             ("weekdays", Some(time), _) => (SchedulePresetMode::Weekly, time),
-            ("monthly", Some(time), Some(day @ 1..=28)) => {
+            ("monthly", Some(time), Some(day @ 1..=31)) => {
                 (SchedulePresetMode::Monthly, format!("{day}:{time}"))
             }
             _ => (SchedulePresetMode::Custom, read.cron.ok_or(NOT_READ)?),

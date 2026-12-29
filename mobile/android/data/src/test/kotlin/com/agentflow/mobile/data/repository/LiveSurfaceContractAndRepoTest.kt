@@ -203,10 +203,37 @@ class LiveSurfaceContractAndRepoTest {
 
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(
-                    """{"devices":[{"platform":"android","deviceId":"emulator-5554","name":"Pixel 8","state":"device"},{"platform":"android","deviceId":"R3CN30","name":"내 휴대폰","state":"device"},{"platform":"android","deviceId":"avd:Tablet","name":"Tablet","state":"stopped"},{"platform":"android","deviceId":"emulator-5556","name":"Old","state":"offline"},{"platform":"ios","deviceId":"emulator-9","name":"iPhone","state":"device"}]}""",
+                    """{"devices":[{"platform":"android","deviceId":"avd:Tablet","name":"Tablet","state":"stopped","canBoot":false,"bootBlockedReason":"Project-scoped mobile sessions cannot boot or shut down shared host devices."},{"platform":"android","deviceId":"avd:Legacy","name":"Legacy","state":"stopped"},{"platform":"android","deviceId":"emulator-5554","name":"Pixel 8","state":"device"},{"platform":"android","deviceId":"R3CN30","name":"내 휴대폰","state":"device"},{"platform":"android","deviceId":"avd:","name":"Empty","state":"stopped"},{"platform":"android","deviceId":"avd:-flag","name":"Flag","state":"stopped"},{"platform":"android","deviceId":"avd:../x","name":"Traversal","state":"stopped"},{"platform":"android","deviceId":"avd:a b","name":"Space","state":"stopped"},{"platform":"android","deviceId":"emulator-5556","name":"Old","state":"offline"},{"platform":"ios","deviceId":"emulator-9","name":"iPhone","state":"device"}]}""",
                 ),
             )
-            assertEquals(listOf("emulator-5554"), repo.listAndroidTargets().getOrThrow().map { it.id })
+            val targets = repo.listAndroidTargets().getOrThrow()
+            assertEquals(listOf("emulator-5554", "avd:Tablet", "avd:Legacy"), targets.map { it.id })
+            assertEquals(listOf(false, true, true), targets.map { it.isStopped })
+            assertEquals(listOf(null, false, null), targets.map { it.canBoot })
+            assertEquals(listOf(false, true, false), targets.map { it.isBootBlocked })
+            assertEquals(
+                "Project-scoped mobile sessions cannot boot or shut down shared host devices.",
+                targets[1].bootBlockedReason,
+            )
+
+            assertTrue(repo.shutdownDevice(LiveSurfaceKind.ANDROID, "avd:Tablet").isFailure)
+            assertTrue(repo.shutdownDevice(LiveSurfaceKind.ANDROID, "R3CN30").isFailure)
+            assertTrue(repo.shutdownDevice(LiveSurfaceKind.CHROME, "chrome").isFailure)
+            server.takeRequest()
+            server.takeRequest()
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"ok":true}"""))
+            assertTrue(repo.shutdownDevice(LiveSurfaceKind.ANDROID, "emulator-5554").isSuccess)
+            val shutdownReq = server.takeRequest()
+            assertEquals("POST /api/qa/mobile/devices/android/emulator-5554/shutdown", "${shutdownReq.method} ${shutdownReq.path}")
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"devices":[{"platform":"ios","deviceId":"8010C576-41B5-4C64-BA6C-8D3CE304109B","name":"iPhone 17","state":"Booted"},{"platform":"ios","deviceId":"9010C576-41B5-4C64-BA6C-8D3CE304109B","name":"Old iPhone","state":"Shutdown"},{"platform":"ios","deviceId":"booted","name":"Alias","state":"Booted"},{"platform":"android","deviceId":"emulator-5554","name":"Pixel 8","state":"device"}]}""",
+                ),
+            )
+            val iosTargets = repo.listIosTargets().getOrThrow()
+            assertEquals(listOf("8010C576-41B5-4C64-BA6C-8D3CE304109B"), iosTargets.map { it.id })
+            assertEquals(listOf(false), iosTargets.map { it.isStopped })
         } finally {
             server.shutdown()
         }

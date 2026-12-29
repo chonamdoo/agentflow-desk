@@ -364,5 +364,23 @@ pub async fn try_handle_batch2(
     {
         return network_mobile_config::handle(method, trimmed, ctx).await;
     }
+    if trimmed == "/remote-work"
+        || trimmed.starts_with("/remote-work/")
+        || trimmed == "/workers"
+        || trimmed.starts_with("/workers/")
+        || trimmed == "/cloud-web"
+        || trimmed.starts_with("/cloud-web/")
+        || trimmed == "/qa-node/capabilities"
+        || trimmed == "/qa-node/status"
+        || trimmed == "/qa-node/leases"
+        || trimmed.starts_with("/qa-node/leases/")
+        || (trimmed == "/qa-node/heartbeat"
+            && matches!(
+                ctx.ingress_mode,
+                crate::auth::IngressMode::EncryptedRemote { .. }
+            ))
+    {
+        return crate::remote_work::handle(method, trimmed, ctx).await;
+    }
     automations_github_qa::handle(method, trimmed, ctx).await
 }

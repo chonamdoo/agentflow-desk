@@ -4,17 +4,19 @@ use desk_protocol::{
     ChannelCapabilities, ConnectionsCapabilitiesResponse, ExternalBotTokenPairResponse,
     ExternalConnectorKind, ExternalConnectorStatus, ExternalPairedBotView,
     IssuedExternalBotPairingCodeResponse, PairExternalBotRequest, PairedBotAvailability,
-    PairedBotGrantType, PairedBotToolPolicy, PairedBotWriteMode,
+    PairedBotGrantType, PairedBotToolPolicy, PairedBotWriteMode, secret_requests::wipe_string,
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, Div, Element, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    SharedString, Stateful, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, div,
-    prelude::*, px, rgb, rgba, size,
+    ShapedLine, SharedString, Stateful, Styled, TextRun, UTF16Selection, UnderlineStyle, Window,
+    div, prelude::*, px, rgb, rgba, size,
 };
 
-use crate::composer::ComposerBuffer;
+use crate::composer::{
+    ComposerBuffer, MAX_SINGLE_LINE_CANVAS_BYTES, clamp_single_line_canvas_text,
+};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemePalette, border, danger_pill_colors, dim, opacity, radius,
     space, status_pill, type_scale,
@@ -296,6 +298,13 @@ impl ExternalBotPairField {
         )
     }
 
+    const fn belongs_to_mode(self, mode: ExternalBotsActionMode) -> bool {
+        match mode {
+            ExternalBotsActionMode::IssueCode => matches!(self, Self::IssueTargetBotId),
+            ExternalBotsActionMode::RegisterWithCode => !matches!(self, Self::IssueTargetBotId),
+        }
+    }
+
     fn next_in_register_form(self, reverse: bool) -> Self {
         let Some(pos) = Self::REGISTER_ORDER.iter().position(|f| *f == self) else {
             return self;
@@ -310,7 +319,7 @@ impl ExternalBotPairField {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExternalBotPairFormDraft {
     pub issue_target_bot_id: String,
     pub code: String,
@@ -319,6 +328,31 @@ pub struct ExternalBotPairFormDraft {
     pub role: String,
     pub provider_id: String,
     pub endpoint_url: String,
+}
+
+impl std::fmt::Debug for ExternalBotPairFormDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let code_display = if self.code.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("ExternalBotPairFormDraft")
+            .field("issue_target_bot_id", &self.issue_target_bot_id)
+            .field("code", &code_display)
+            .field("bot_id", &self.bot_id)
+            .field("display_name", &self.display_name)
+            .field("role", &self.role)
+            .field("provider_id", &self.provider_id)
+            .field("endpoint_url", &self.endpoint_url)
+            .finish()
+    }
+}
+
+impl Drop for ExternalBotPairFormDraft {
+    fn drop(&mut self) {
+        wipe_string(&mut self.code);
+    }
 }
 
 impl Default for ExternalBotPairFormDraft {
@@ -354,12 +388,15 @@ impl ExternalBotPairFormDraft {
             ExternalBotPairField::PairDisplayName => self.display_name = value,
             ExternalBotPairField::PairRole => self.role = value,
             ExternalBotPairField::PairEndpointUrl => self.endpoint_url = value,
-            ExternalBotPairField::PairCode => self.code = value,
+            ExternalBotPairField::PairCode => {
+                wipe_string(&mut self.code);
+                self.code = value;
+            }
         }
     }
 
     pub fn clear_registration_fields(&mut self) {
-        self.code.clear();
+        wipe_string(&mut self.code);
         self.bot_id.clear();
         self.display_name.clear();
         self.role = DEFAULT_PAIR_ROLE.to_string();
@@ -378,6 +415,12 @@ pub struct ExternalBotPairConfirmation {
     pub endpoint_url: Option<String>,
     pub is_reconnect: bool,
     pub allowed_room_ids: Option<Vec<String>>,
+}
+
+impl Drop for ExternalBotPairConfirmation {
+    fn drop(&mut self) {
+        wipe_string(&mut self.code);
+    }
 }
 
 impl std::fmt::Debug for ExternalBotPairConfirmation {
@@ -533,6 +576,73 @@ fn validate_pairing_code_format(raw: &str) -> Result<String, &'static str> {
     Ok(trimmed.to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalBotPairedSummary {
+    pub bot_id: String,
+    pub pairing_epoch: u64,
+    pub locks_intact: bool,
+}
+
+impl ExternalBotPairedSummary {
+    pub fn from_response_and_wipe(mut resp: ExternalBotTokenPairResponse) -> Self {
+        let locks_intact = verify_read_only_security_locks(&resp);
+        let summary = Self {
+            bot_id: resp.bot_id.clone(),
+            pairing_epoch: resp.pairing_epoch,
+            locks_intact,
+        };
+        wipe_string(&mut resp.access_token);
+        wipe_string(&mut resp.refresh_token);
+        wipe_string(&mut resp.token_family_id);
+        summary
+    }
+}
+
+#[derive(Clone, Default)]
+struct RedactedSecret(Option<String>);
+
+impl std::fmt::Debug for RedactedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(_) => f.write_str("Some(\"[REDACTED]\")"),
+            None => f.write_str("None"),
+        }
+    }
+}
+
+impl Drop for RedactedSecret {
+    fn drop(&mut self) {
+        if let Some(mut secret) = self.0.take() {
+            wipe_string(&mut secret);
+        }
+    }
+}
+
+impl RedactedSecret {
+    fn set(&mut self, value: String) {
+        if let Some(mut prev) = self.0.take() {
+            wipe_string(&mut prev);
+        }
+        self.0 = Some(value);
+    }
+
+    fn take_and_wipe_eq(&mut self, expected: &str) -> bool {
+        if let Some(mut secret) = self.0.take() {
+            let matched = secret == expected;
+            wipe_string(&mut secret);
+            matched
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self) {
+        if let Some(mut prev) = self.0.take() {
+            wipe_string(&mut prev);
+        }
+    }
+}
+
 fn verify_read_only_security_locks(resp: &ExternalBotTokenPairResponse) -> bool {
     let host_safe = resp.host_access.is_empty() || resp.host_access == "no_host_access";
     let lock_host_safe = resp.security_locks.host_access.is_empty()
@@ -558,6 +668,8 @@ pub struct ExternalBotsHubState {
     pub code_copied: bool,
     pub pair_form: ExternalBotPairFormDraft,
     pub confirm_pair: Option<ExternalBotPairConfirmation>,
+    in_flight_pair_code: RedactedSecret,
+    in_flight_pair_display_name: Option<String>,
     pub pairing_busy: bool,
     pub pair_busy: bool,
     pub revoking_bot_id: Option<String>,
@@ -573,12 +685,24 @@ pub struct ExternalBotsHubState {
 }
 
 impl ExternalBotsHubState {
+    pub fn clear_issued_code(&mut self) {
+        if let Some(mut issued) = self.issued_code.take() {
+            wipe_string(&mut issued.code);
+        }
+        self.code_copied = false;
+    }
+
     pub fn reset(&mut self) {
         let next_caps_seq = self.capabilities_req_seq.wrapping_add(1);
         let next_bots_seq = self.external_bots_req_seq.wrapping_add(1);
         let next_pairing_seq = self.pairing_issue_req_seq.wrapping_add(1);
         let next_pair_seq = self.pair_req_seq.wrapping_add(1);
         let next_revoke_seq = self.revoke_req_seq.wrapping_add(1);
+        self.clear_issued_code();
+        self.in_flight_pair_code.clear();
+        self.in_flight_pair_display_name = None;
+        self.pair_form.clear_registration_fields();
+        self.pair_form.issue_target_bot_id.clear();
         *self = Self::default();
         self.capabilities_req_seq = next_caps_seq;
         self.external_bots_req_seq = next_bots_seq;
@@ -915,6 +1039,8 @@ impl ExternalBotsHubState {
             }
         };
         let req = verified.to_request();
+        self.in_flight_pair_code.set(verified.code.clone());
+        self.in_flight_pair_display_name = Some(verified.display_name.clone());
         self.confirm_pair = None;
         self.pair_busy = true;
         self.action_error = None;
@@ -926,43 +1052,43 @@ impl ExternalBotsHubState {
     pub fn apply_paired_bot_with_seq(
         &mut self,
         seq: u64,
-        result: Result<ExternalBotTokenPairResponse, String>,
+        result: Result<ExternalBotPairedSummary, String>,
     ) -> (bool, bool) {
         if seq != self.pair_req_seq {
             return (false, false);
         }
         self.pair_busy = false;
         self.confirm_pair = None;
+        let matches_issued = self
+            .issued_code
+            .as_ref()
+            .is_some_and(|issued| self.in_flight_pair_code.take_and_wipe_eq(&issued.code));
+        self.in_flight_pair_code.clear();
+        let in_flight_name = self.in_flight_pair_display_name.take();
         match result {
-            Ok(resp) => {
-                let locks_intact = verify_read_only_security_locks(&resp);
-                let paired_bot_id = resp.bot_id.clone();
-                let pairing_epoch = resp.pairing_epoch;
-                drop(resp);
-                if self
-                    .issued_code
-                    .as_ref()
-                    .is_some_and(|issued| issued.code == self.pair_form.code.trim())
-                {
-                    self.issued_code = None;
-                    self.code_copied = false;
+            Ok(summary) => {
+                if matches_issued {
+                    self.clear_issued_code();
                 }
-                let display_name = if self.pair_form.display_name.trim().is_empty() {
-                    paired_bot_id.clone()
-                } else {
-                    self.pair_form.display_name.trim().to_string()
-                };
+                let display_name = in_flight_name
+                    .filter(|n| !n.trim().is_empty())
+                    .or_else(|| {
+                        let draft_name = self.pair_form.display_name.trim();
+                        (!draft_name.is_empty()).then(|| draft_name.to_string())
+                    })
+                    .unwrap_or_else(|| summary.bot_id.clone());
                 self.pair_form.clear_registration_fields();
                 self.pair_form.issue_target_bot_id.clear();
-                if locks_intact {
+                if summary.locks_intact {
                     self.action_error = None;
-                    let verb = if pairing_epoch > 1 {
+                    let verb = if summary.pairing_epoch > 1 {
                         "다시 연결했습니다"
                     } else {
                         "등록했습니다"
                     };
                     self.action_notice = Some(format!(
-                        "{display_name} ({paired_bot_id}) 외부 봇을 {verb}. ({EXTERNAL_BOT_SECURITY_CONTRACT})"
+                        "{display_name} ({}) 외부 봇을 {verb}. ({EXTERNAL_BOT_SECURITY_CONTRACT})",
+                        summary.bot_id
                     ));
                 } else {
                     self.action_notice = None;
@@ -976,7 +1102,7 @@ impl ExternalBotsHubState {
             Err(err) => {
                 self.action_error = Some(err);
                 self.action_notice = None;
-                (true, false)
+                (true, true)
             }
         }
     }
@@ -1099,14 +1225,12 @@ impl ExternalBotsHubState {
                 self.bots_state = ExternalBotsLoadState::Loaded(bots);
             }
             Err(ExternalBotsLoadError::Disabled) => {
-                self.issued_code = None;
-                self.code_copied = false;
+                self.clear_issued_code();
                 self.confirm_pair = None;
                 self.bots_state = ExternalBotsLoadState::Disabled;
             }
             Err(ExternalBotsLoadError::LocalOnly) => {
-                self.issued_code = None;
-                self.code_copied = false;
+                self.clear_issued_code();
                 self.confirm_pair = None;
                 self.bots_state = ExternalBotsLoadState::LocalOnly;
             }
@@ -1133,6 +1257,7 @@ impl ExternalBotsHubState {
         self.code_copied = false;
         match result {
             Ok(issued) => {
+                self.clear_issued_code();
                 self.issued_code = Some(issued);
                 self.action_error = None;
                 self.action_notice =
@@ -1515,7 +1640,7 @@ pub fn render_connections_hub_header(
         .child(tab_strip)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ExternalBotFormEvent {
     FieldChanged {
         field: ExternalBotPairField,
@@ -1523,10 +1648,38 @@ pub enum ExternalBotFormEvent {
     },
 }
 
+impl std::fmt::Debug for ExternalBotFormEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FieldChanged { field, value } => {
+                let display_value = if *field == ExternalBotPairField::PairCode && !value.is_empty()
+                {
+                    "[REDACTED]"
+                } else {
+                    value.as_str()
+                };
+                f.debug_struct("FieldChanged")
+                    .field("field", field)
+                    .field("value", &display_value)
+                    .finish()
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ExternalBotFieldLayout {
+    line: ShapedLine,
+    origin: Point<Pixels>,
+}
+
 pub struct ExternalBotFormInputs {
     pub focus_handle: FocusHandle,
     active_field: Option<ExternalBotPairField>,
+    action_mode: ExternalBotsActionMode,
+    input_enabled: bool,
     buffers: [ComposerBuffer; 6],
+    layouts: [Option<ExternalBotFieldLayout>; 6],
     bounds: [Option<Bounds<Pixels>>; 6],
     caret_x: [Option<Pixels>; 6],
 }
@@ -1546,6 +1699,8 @@ impl ExternalBotFormInputs {
         Self {
             focus_handle: cx.focus_handle(),
             active_field: None,
+            action_mode: ExternalBotsActionMode::IssueCode,
+            input_enabled: true,
             buffers: [
                 ComposerBuffer::new(),
                 ComposerBuffer::new(),
@@ -1554,23 +1709,50 @@ impl ExternalBotFormInputs {
                 ComposerBuffer::new(),
                 ComposerBuffer::new(),
             ],
+            layouts: [None, None, None, None, None, None],
             bounds: [None, None, None, None, None, None],
             caret_x: [None, None, None, None, None, None],
         }
     }
 
-    pub fn focus_field(
+    pub fn set_interaction_gate(&mut self, mode: ExternalBotsActionMode, enabled: bool) {
+        self.action_mode = mode;
+        self.input_enabled = enabled;
+        if !enabled
+            || self
+                .active_field
+                .is_some_and(|field| !field.belongs_to_mode(mode))
+        {
+            self.active_field = None;
+        }
+    }
+
+    pub fn focus_field_at(
         &mut self,
         field: ExternalBotPairField,
+        mode: ExternalBotsActionMode,
+        enabled: bool,
+        click_x: Option<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.set_interaction_gate(mode, enabled);
+        if !enabled || !field.belongs_to_mode(mode) {
+            return;
+        }
         self.active_field = Some(field);
         self.focus_handle.focus(window);
+        if let Some(x) = click_x
+            && let Some(layout) = &self.layouts[field.index()]
+        {
+            let index = layout.line.closest_index_for_x(x - layout.origin.x);
+            self.buffers[field.index()].set_cursor_utf8(index);
+        }
         cx.notify();
     }
 
     pub fn sync_from_draft(&mut self, draft: &ExternalBotPairFormDraft, cx: &mut Context<Self>) {
+        self.active_field = None;
         let all_fields = [
             ExternalBotPairField::IssueTargetBotId,
             ExternalBotPairField::PairBotId,
@@ -1587,6 +1769,7 @@ impl ExternalBotFormInputs {
                 if !target.is_empty() {
                     buf.replace_text_in_range(None, target);
                 }
+                self.layouts[field.index()] = None;
             }
         }
         cx.notify();
@@ -1597,8 +1780,17 @@ impl ExternalBotFormInputs {
         cx.emit(ExternalBotFormEvent::FieldChanged { field, value });
     }
 
+    fn active_editable_field(&self) -> Option<ExternalBotPairField> {
+        if !self.input_enabled {
+            return None;
+        }
+        self.active_field
+            .filter(|field| field.belongs_to_mode(self.action_mode))
+    }
+
     fn active_index(&self) -> Option<usize> {
-        self.active_field.map(ExternalBotPairField::index)
+        self.active_editable_field()
+            .map(ExternalBotPairField::index)
     }
 
     pub fn handle_key_down(
@@ -1607,7 +1799,7 @@ impl ExternalBotFormInputs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(field) = self.active_field else {
+        let Some(field) = self.active_editable_field() else {
             return;
         };
         let key = event.keystroke.key.as_str();
@@ -1622,8 +1814,9 @@ impl ExternalBotFormInputs {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
             {
-                let single = text.replace(['\r', '\n'], "");
+                let mut single = text.replace(['\r', '\n'], "");
                 self.buffers[field.index()].replace_text_in_range(None, &single);
+                wipe_string(&mut single);
                 self.emit_field_change(field, cx);
                 cx.notify();
             }
@@ -1637,16 +1830,18 @@ impl ExternalBotFormInputs {
             return;
         }
         if primary && key.eq_ignore_ascii_case("c") {
-            let text = self.buffers[field.index()]
+            let mut text = self.buffers[field.index()]
                 .selected_text()
                 .unwrap_or_else(|| self.buffers[field.index()].text().to_string());
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            wipe_string(&mut text);
             cx.stop_propagation();
             return;
         }
         if primary && key.eq_ignore_ascii_case("x") {
-            if let Some(cut) = self.buffers[field.index()].cut_selected() {
-                cx.write_to_clipboard(ClipboardItem::new_string(cut));
+            if let Some(mut cut) = self.buffers[field.index()].cut_selected() {
+                cx.write_to_clipboard(ClipboardItem::new_string(cut.clone()));
+                wipe_string(&mut cut);
                 self.emit_field_change(field, cx);
                 cx.notify();
             }
@@ -1708,20 +1903,7 @@ impl ExternalBotFormInputs {
             "enter" | "return" => {
                 cx.stop_propagation();
             }
-            _ => {
-                if let Some(ch) = &event.keystroke.key_char
-                    && !mods.control
-                    && !mods.platform
-                    && !mods.alt
-                    && !ch.chars().all(char::is_control)
-                {
-                    let clean = ch.replace(['\r', '\n'], "");
-                    self.buffers[field.index()].replace_text_in_range(None, &clean);
-                    self.emit_field_change(field, cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                }
-            }
+            _ => {}
         }
     }
 }
@@ -1761,7 +1943,7 @@ impl EntityInputHandler for ExternalBotFormInputs {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(field) = self.active_field {
+        if let Some(field) = self.active_editable_field() {
             self.buffers[field.index()].unmark_text();
             self.emit_field_change(field, cx);
             cx.notify();
@@ -1775,9 +1957,10 @@ impl EntityInputHandler for ExternalBotFormInputs {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(field) = self.active_field {
-            let single = new_text.replace(['\r', '\n'], "");
+        if let Some(field) = self.active_editable_field() {
+            let mut single = new_text.replace(['\r', '\n'], "");
             self.buffers[field.index()].replace_text_in_range(range_utf16, &single);
+            wipe_string(&mut single);
             self.emit_field_change(field, cx);
             cx.notify();
         }
@@ -1791,13 +1974,14 @@ impl EntityInputHandler for ExternalBotFormInputs {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(field) = self.active_field {
-            let single = new_text.replace(['\r', '\n'], "");
+        if let Some(field) = self.active_editable_field() {
+            let mut single = new_text.replace(['\r', '\n'], "");
             self.buffers[field.index()].replace_and_mark_text_in_range(
                 range_utf16,
                 &single,
                 new_selected_range_utf16,
             );
+            wipe_string(&mut single);
             self.emit_field_change(field, cx);
             cx.notify();
         }
@@ -1811,6 +1995,16 @@ impl EntityInputHandler for ExternalBotFormInputs {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let idx = self.active_index()?;
+        if let Some(layout) = &self.layouts[idx] {
+            let x = layout.origin.x
+                + layout
+                    .line
+                    .x_for_index(self.buffers[idx].selected_range().end);
+            return Some(Bounds::new(
+                Point::new(x, layout.origin.y + px(space::S1U)),
+                size(px(space::S0_5U), px(space::S4U)),
+            ));
+        }
         let base = self.bounds[idx].unwrap_or(element_bounds);
         let x = self.caret_x[idx].unwrap_or_else(|| base.left() + px(space::S2U));
         Some(Bounds::new(
@@ -1821,11 +2015,19 @@ impl EntityInputHandler for ExternalBotFormInputs {
 
     fn character_index_for_point(
         &mut self,
-        _point: Point<Pixels>,
+        point: Point<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        None
+        let idx = self.active_index()?;
+        let layout = self.layouts[idx].as_ref()?;
+        let index = layout.line.closest_index_for_x(point.x - layout.origin.x);
+        let text = self.buffers[idx].text();
+        Some(
+            text[..text.floor_char_boundary(index.min(text.len()))]
+                .encode_utf16()
+                .count(),
+        )
     }
 }
 
@@ -1851,7 +2053,7 @@ impl IntoElement for ExternalBotInputElement {
 
 impl Element for ExternalBotInputElement {
     type RequestLayoutState = ();
-    type PrepaintState = Option<gpui::ShapedLine>;
+    type PrepaintState = Option<(ExternalBotFieldLayout, Range<usize>)>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -1883,24 +2085,31 @@ impl Element for ExternalBotInputElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let display: SharedString = if self.text.is_empty() {
+        let clamped = clamp_single_line_canvas_text(
+            &self.text,
+            self.selected.clone(),
+            self.marked.clone(),
+            MAX_SINGLE_LINE_CANVAS_BYTES,
+        );
+        let is_placeholder = self.text.is_empty();
+        let display: SharedString = if is_placeholder {
             self.placeholder.into()
         } else {
-            self.text.clone().into()
+            clamped.text.as_ref().to_string().into()
         };
-        let color = rgb(if self.text.is_empty() {
+        let color = rgb(if is_placeholder {
             self.palette.fg3
         } else {
             self.palette.fg
         });
-        let font = if self.field.is_monospace() && !self.text.is_empty() {
+        let font = if self.field.is_monospace() && !is_placeholder {
             gpui::font(MONO_FONT_FAMILY)
         } else {
             gpui::font(".SystemUIFont")
         };
-        let runs = if !self.text.is_empty()
+        let runs = if !is_placeholder
             && self.is_active
-            && let Some(marked) = &self.marked
+            && let Some(marked) = &clamped.marked
         {
             let m_start = marked.start.min(display.len());
             let m_end = marked.end.min(display.len());
@@ -1953,18 +2162,30 @@ impl Element for ExternalBotInputElement {
         let shaped = window
             .text_system()
             .shape_line(display, px(type_scale::XS2), &runs, None);
-        let cursor_utf8 = if self.text.is_empty() {
+        let cursor_utf8 = if is_placeholder {
             0
         } else {
-            self.selected.end.min(self.text.len())
+            clamped.selected.end.min(shaped.len())
         };
-        let caret_x = bounds.left() + shaped.x_for_index(cursor_utf8);
+        let caret_rel_x = shaped.x_for_index(cursor_utf8);
+        let scroll_offset = if self.is_active && self.focused {
+            (caret_rel_x - bounds.size.width + px(space::S2U)).max(px(0.0))
+        } else {
+            px(0.0)
+        };
+        let origin = Point::new(bounds.left() - scroll_offset, bounds.top());
+        let caret_x = origin.x + caret_rel_x;
+        let layout = ExternalBotFieldLayout {
+            line: shaped,
+            origin,
+        };
         let field_idx = self.field.index();
         self.entity.update(cx, |inputs, _| {
+            inputs.layouts[field_idx] = Some(layout.clone());
             inputs.bounds[field_idx] = Some(bounds);
             inputs.caret_x[field_idx] = Some(caret_x);
         });
-        Some(shaped)
+        Some((layout, clamped.selected))
     }
 
     fn paint(
@@ -1985,36 +2206,38 @@ impl Element for ExternalBotInputElement {
                 cx,
             );
         }
-        if let Some(line) = prepaint.take() {
+        if let Some((layout, selected)) = prepaint.take() {
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                 if self.is_active
                     && self.focused
                     && !self.text.is_empty()
-                    && self.selected.start < self.selected.end
+                    && selected.start < selected.end
                 {
-                    let start = self.selected.start.min(line.len());
-                    let end = self.selected.end.min(line.len());
-                    let x0 = bounds.left() + line.x_for_index(start);
-                    let x1 = bounds.left() + line.x_for_index(end);
+                    let start = selected.start.min(layout.line.len());
+                    let end = selected.end.min(layout.line.len());
+                    let x0 = layout.origin.x + layout.line.x_for_index(start);
+                    let x1 = layout.origin.x + layout.line.x_for_index(end);
                     window.paint_quad(gpui::fill(
                         Bounds::new(
-                            Point::new(x0, bounds.top()),
+                            Point::new(x0, layout.origin.y),
                             size((x1 - x0).max(px(border::HAIRLINE)), px(type_scale::LH_XS2)),
                         ),
                         rgba(self.palette.ime_bg),
                     ));
                 }
-                let _ = line.paint(bounds.origin, px(type_scale::LH_XS2), window, cx);
+                let _ = layout
+                    .line
+                    .paint(layout.origin, px(type_scale::LH_XS2), window, cx);
                 if self.is_active && self.focused {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
                     } else {
-                        self.selected.end.min(line.len())
+                        selected.end.min(layout.line.len())
                     };
-                    let caret_x = bounds.left() + line.x_for_index(cursor_utf8);
+                    let caret_x = layout.origin.x + layout.line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
                         Bounds::new(
-                            Point::new(caret_x, bounds.top() + px(border::THICK)),
+                            Point::new(caret_x, layout.origin.y + px(border::THICK)),
                             size(px(space::legacy::PX1_5), px(space::S3_5U)),
                         ),
                         rgb(self.palette.term_cursor),
@@ -2028,6 +2251,7 @@ impl Element for ExternalBotInputElement {
 fn render_external_bot_input_field(
     form_inputs: &Entity<ExternalBotFormInputs>,
     field: ExternalBotPairField,
+    action_mode: ExternalBotsActionMode,
     label: &'static str,
     placeholder: &'static str,
     enabled: bool,
@@ -2037,7 +2261,8 @@ fn render_external_bot_input_field(
 ) -> Div {
     let inputs_ref = form_inputs.read(cx);
     let focused = inputs_ref.focus_handle.is_focused(window) && window.is_window_active();
-    let is_active = inputs_ref.active_field == Some(field);
+    let is_active =
+        enabled && field.belongs_to_mode(action_mode) && inputs_ref.active_field == Some(field);
     let buf = &inputs_ref.buffers[field.index()];
     let text = buf.text().to_string();
     let selected = buf.selected_range();
@@ -2077,9 +2302,16 @@ fn render_external_bot_input_field(
                 .when(enabled, |d| {
                     d.cursor_text().on_mouse_down(
                         MouseButton::Left,
-                        move |_: &MouseDownEvent, window, cx| {
+                        move |event: &MouseDownEvent, window, cx| {
                             inputs_for_click.update(cx, |inputs, cx| {
-                                inputs.focus_field(field, window, cx);
+                                inputs.focus_field_at(
+                                    field,
+                                    action_mode,
+                                    enabled,
+                                    Some(event.position.x),
+                                    window,
+                                    cx,
+                                );
                             });
                             cx.stop_propagation();
                         },
@@ -2150,9 +2382,33 @@ fn render_hub_primary_button(
     }
 }
 
+fn format_confirm_room_labels(
+    allowed_room_ids: Option<&[String]>,
+    available_rooms: &[(String, String)],
+) -> String {
+    match allowed_room_ids {
+        Some(rooms) if !rooms.is_empty() => rooms
+            .iter()
+            .map(|room_id| {
+                available_rooms
+                    .iter()
+                    .find(|(id, _)| id == room_id)
+                    .map(|(_, name)| name.trim())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(room_id.as_str())
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        Some(_) => "지정된 대화방 없음".to_string(),
+        None => "발급된 참여 코드의 허용 대화방 규칙 적용".to_string(),
+    }
+}
+
 fn render_pair_confirm_card(
     confirm: &ExternalBotPairConfirmation,
     state: &ExternalBotsHubState,
+    available_rooms: &[(String, String)],
     now_ms: u64,
     gate_blocked: bool,
     palette: &'static ThemePalette,
@@ -2167,11 +2423,8 @@ fn render_pair_confirm_card(
     } else {
         "등록할 대상 확인"
     };
-    let rooms_label = match &confirm.allowed_room_ids {
-        Some(rooms) if !rooms.is_empty() => rooms.join(", "),
-        Some(_) => "지정된 대화방 없음".to_string(),
-        None => "발급된 참여 코드의 허용 대화방 규칙 적용".to_string(),
-    };
+    let rooms_label =
+        format_confirm_room_labels(confirm.allowed_room_ids.as_deref(), available_rooms);
     let mut rows = div()
         .w_full()
         .flex()
@@ -2461,6 +2714,8 @@ pub fn render_external_bots_tab(
         );
     }
 
+    let action_mode = state.action_mode;
+    let form_input_enabled = !state.is_busy() && state.pairing_supported();
     let mut action_panel = div()
         .id("external-bots-action-panel")
         .w_full()
@@ -2468,6 +2723,7 @@ pub fn render_external_bots_tab(
         .track_focus(&inputs_focus)
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
             inputs_for_keys.update(cx, |inputs, cx| {
+                inputs.set_interaction_gate(action_mode, form_input_enabled);
                 inputs.handle_key_down(event, window, cx);
             });
         })
@@ -2646,6 +2902,7 @@ pub fn render_external_bots_tab(
                     .child(render_external_bot_input_field(
                         form_inputs,
                         ExternalBotPairField::IssueTargetBotId,
+                        action_mode,
                         "다시 연결할 봇 ID (선택)",
                         "기존에 연결이 해제된 봇을 다시 연결할 때만 입력해요",
                         !state.is_busy() && state.pairing_supported(),
@@ -2769,6 +3026,7 @@ pub fn render_external_bots_tab(
                             render_external_bot_input_field(
                                 form_inputs,
                                 ExternalBotPairField::PairBotId,
+                                action_mode,
                                 "봇 ID",
                                 "예: muse-helper",
                                 form_enabled,
@@ -2781,6 +3039,7 @@ pub fn render_external_bots_tab(
                             render_external_bot_input_field(
                                 form_inputs,
                                 ExternalBotPairField::PairDisplayName,
+                                action_mode,
                                 "봇 이름",
                                 "예: 뮤즈봇",
                                 form_enabled,
@@ -2800,6 +3059,7 @@ pub fn render_external_bots_tab(
                             render_external_bot_input_field(
                                 form_inputs,
                                 ExternalBotPairField::PairRole,
+                                action_mode,
                                 "역할",
                                 "예: 글쓰기 보조",
                                 form_enabled,
@@ -2829,6 +3089,7 @@ pub fn render_external_bots_tab(
                 .child(render_external_bot_input_field(
                     form_inputs,
                     ExternalBotPairField::PairEndpointUrl,
+                    action_mode,
                     "연결 주소 (선택)",
                     "https://example.com/bot",
                     form_enabled,
@@ -2839,6 +3100,7 @@ pub fn render_external_bots_tab(
                 .child(render_external_bot_input_field(
                     form_inputs,
                     ExternalBotPairField::PairCode,
+                    action_mode,
                     "1회용 연결 코드",
                     "발급받은 코드를 붙여 넣어 주세요",
                     form_enabled,
@@ -2898,6 +3160,7 @@ pub fn render_external_bots_tab(
                 register_card = register_card.child(render_pair_confirm_card(
                     confirm,
                     state,
+                    available_rooms,
                     now_ms,
                     gate_blocked,
                     palette,
@@ -4456,14 +4719,18 @@ mod tests {
 
         let (applied_stale, _) = state.apply_paired_bot_with_seq(
             pair_seq.wrapping_sub(1),
-            Ok(token_pair_response("muse-old", 2, true, true, true)),
+            Ok(ExternalBotPairedSummary::from_response_and_wipe(
+                token_pair_response("muse-old", 2, true, true, true),
+            )),
         );
         assert!(!applied_stale);
         assert!(state.pair_busy);
 
         let (applied, should_refresh) = state.apply_paired_bot_with_seq(
             pair_seq,
-            Ok(token_pair_response("muse-old", 2, true, false, true)),
+            Ok(ExternalBotPairedSummary::from_response_and_wipe(
+                token_pair_response("muse-old", 2, true, false, true),
+            )),
         );
         assert!(applied);
         assert!(should_refresh);
@@ -4488,6 +4755,92 @@ mod tests {
         assert_eq!(
             format_external_bot_error_ko("tool_policy_escalation"),
             Some("외부 봇은 읽기 전용 · 도구 실행 꺼짐 · 호스트 접근 차단으로만 연결할 수 있어요.")
+        );
+    }
+
+    #[test]
+    fn external_bot_secrets_are_redacted_in_debug_and_failed_pair_refreshes_list() {
+        let secret_code = "pb_super_secret_code_12345";
+        let mut state = setup_loaded_hub_with_bots(vec![]);
+        let issued = IssuedExternalBotPairingCodeResponse {
+            code_id: "code-sec".to_string(),
+            code: secret_code.to_string(),
+            grant_type: PairedBotGrantType::Pairing,
+            target_bot_id: None,
+            code_challenge_s256: None,
+            allowed_room_ids: vec!["room-alpha".to_string()],
+            issued_at_ms: 1_000,
+            expires_at_ms: 50_000,
+        };
+        let issue_seq = state.begin_pairing_code_issue();
+        assert!(state.apply_issued_code_with_seq(issue_seq, Ok(issued)));
+        assert!(state.use_issued_code_for_registration(2_000));
+        state.update_pair_field(ExternalBotPairField::PairBotId, "muse-sec".to_string());
+        state.update_pair_field(
+            ExternalBotPairField::PairDisplayName,
+            "뮤즈 보안".to_string(),
+        );
+
+        let event = ExternalBotFormEvent::FieldChanged {
+            field: ExternalBotPairField::PairCode,
+            value: secret_code.to_string(),
+        };
+        assert!(!format!("{event:?}").contains(secret_code));
+        assert!(format!("{event:?}").contains("[REDACTED]"));
+        assert!(!format!("{:?}", state.pair_form).contains(secret_code));
+        assert!(!format!("{state:?}").contains(secret_code));
+
+        assert!(state.request_pair_confirm(2_000, false));
+        let (pair_seq, _) = state
+            .begin_confirmed_pair(2_000, false)
+            .expect("confirmed pair");
+        assert!(!format!("{state:?}").contains(secret_code));
+
+        state.update_pair_field(ExternalBotPairField::PairCode, "changed".to_string());
+        let (applied_err, refresh_on_err) =
+            state.apply_paired_bot_with_seq(pair_seq, Err("timeout".to_string()));
+        assert!(applied_err);
+        assert!(refresh_on_err);
+        assert_eq!(state.action_error.as_deref(), Some("timeout"));
+
+        assert!(state.request_pair_confirm(2_000, false));
+        state.update_pair_field(ExternalBotPairField::PairCode, secret_code.to_string());
+        assert!(state.request_pair_confirm(2_000, false));
+        let (pair_seq_2, _) = state
+            .begin_confirmed_pair(2_000, false)
+            .expect("second confirmed pair");
+        state.update_pair_field(ExternalBotPairField::PairCode, "mutated".to_string());
+        let (applied_ok, refresh_on_ok) = state.apply_paired_bot_with_seq(
+            pair_seq_2,
+            Ok(ExternalBotPairedSummary::from_response_and_wipe(
+                token_pair_response("muse-sec", 1, true, true, true),
+            )),
+        );
+        assert!(applied_ok);
+        assert!(refresh_on_ok);
+        assert!(state.issued_code.is_none());
+
+        assert!(
+            ExternalBotPairField::IssueTargetBotId
+                .belongs_to_mode(ExternalBotsActionMode::IssueCode)
+        );
+        assert!(
+            !ExternalBotPairField::IssueTargetBotId
+                .belongs_to_mode(ExternalBotsActionMode::RegisterWithCode)
+        );
+        assert!(
+            ExternalBotPairField::PairCode
+                .belongs_to_mode(ExternalBotsActionMode::RegisterWithCode)
+        );
+        assert!(!ExternalBotPairField::PairCode.belongs_to_mode(ExternalBotsActionMode::IssueCode));
+
+        let rooms = vec![("room-alpha".to_string(), "기획 대화방".to_string())];
+        assert_eq!(
+            format_confirm_room_labels(
+                Some(&["room-alpha".to_string(), "room-beta".to_string()]),
+                &rooms
+            ),
+            "기획 대화방, room-beta"
         );
     }
 }

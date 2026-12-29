@@ -25,9 +25,9 @@ use desk_protocol::{
     CommitRoomCardRequest, ComputerStatusDto, ConnectionState, ConnectionsCapabilitiesResponse,
     CreateBotRequest, CreateBotRoutineRequest, CreateBotWorkflowRequest,
     CreateProviderAccountRequest, CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig,
-    DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk, ExternalBotTokenPairResponse,
-    ExternalConnectorKind, ExternalConnectorStatus, ExternalPairedBotView, FactorySettings,
-    GenUiBlock, GitHubConnectionResponse, HostMode, HostResumeResponse, HostStatusResponse,
+    DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind,
+    ExternalConnectorStatus, ExternalPairedBotView, FactorySettings, GenUiBlock,
+    GitHubConnectionResponse, HostMode, HostResumeResponse, HostStatusResponse,
     ImageEnginesResponse, ImageTestResponse, ImportBotSkillZipRequest, ImportBundleFile,
     InstallIntentPreview, IssueExternalBotPairingCodeRequest, IssuedExternalBotPairingCodeResponse,
     Item, ItemStatus, KillSwitchResponse, McpCatalogEntry, McpCustomInstallRequest,
@@ -584,7 +584,7 @@ pub enum BackendMsg {
     ExternalBotPaired {
         seq: u64,
         bot_id: String,
-        result: Result<ExternalBotTokenPairResponse, String>,
+        result: Result<crate::connections_hub::ExternalBotPairedSummary, String>,
     },
     ExternalBotRevoked {
         seq: u64,
@@ -11092,10 +11092,13 @@ impl BackendController {
         });
     }
 
-    pub fn pair_external_bot(&self, seq: u64, req: PairExternalBotRequest) {
+    pub fn pair_external_bot(&self, seq: u64, mut req: PairExternalBotRequest) {
         let bot_id = req.bot_id.clone();
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
+            if let Some(mut code) = req.code.take() {
+                desk_protocol::secret_requests::wipe_string(&mut code);
+            }
             let _ = tx.try_send(BackendMsg::ExternalBotPaired {
                 seq,
                 bot_id,
@@ -11107,7 +11110,11 @@ impl BackendController {
             let result = client
                 .pair_external_bot(&req)
                 .await
+                .map(crate::connections_hub::ExternalBotPairedSummary::from_response_and_wipe)
                 .map_err(|e| format_external_bot_desk_error(&e, "외부 봇을 등록하지 못했습니다"));
+            if let Some(mut code) = req.code.take() {
+                desk_protocol::secret_requests::wipe_string(&mut code);
+            }
             let _ = tx
                 .send(BackendMsg::ExternalBotPaired {
                     seq,

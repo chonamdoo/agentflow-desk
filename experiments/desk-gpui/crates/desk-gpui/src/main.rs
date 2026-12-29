@@ -101,6 +101,7 @@ pub(crate) mod selectable_text;
 pub(crate) mod server_host;
 pub(crate) mod session_question_card;
 pub(crate) mod settings_code_review;
+pub(crate) mod settings_overlay;
 pub(crate) mod settings_pane;
 mod setup_recovery;
 pub(crate) mod setup_view;
@@ -226,9 +227,12 @@ use crate::mcp_marketplace_pane::{
     McpMarketplaceCallbacks, McpMarketplacePane, McpMarketplaceSearchPaste,
 };
 use crate::media_preview::{
-    ActiveRightPanel, IMAGE_PREVIEW_PANE_WIDTH_PX, ImagePreviewPanelCallbacks, RightDrawerLayout,
-    RightPanelSlotState, available_workspace_width, render_image_preview_panel,
-    resolve_right_drawer_layout, right_drawer_container,
+    ActiveRightPanel, IMAGE_PREVIEW_PANE_WIDTH_PX, ImagePreviewPanelCallbacks,
+    LIVE_SURFACE_DEFAULT_WIDTH_PX, LIVE_SURFACE_MAX_WIDTH_PX, LIVE_SURFACE_MIN_WIDTH_PX,
+    LIVE_SURFACE_RESIZE_STEP_PX, RightDrawerLayout, RightPanelSlotState, available_workspace_width,
+    clamp_right_drawer_width, live_surface_effective_sidebar_width, max_side_right_drawer_width,
+    render_image_preview_panel, resolve_resizable_right_drawer_layout, resolve_right_drawer_layout,
+    right_drawer_container, step_right_drawer_width,
 };
 use crate::mobile_pairing_view::{MobilePairingCallbacks, MobilePairingView, RevokeDeviceUpdate};
 use crate::model_picker::{
@@ -377,6 +381,7 @@ enum SettingsPage {
     Usage,
     Bots,
     Connections,
+    Devices,
 }
 
 struct SettingsLink {
@@ -396,6 +401,10 @@ impl SettingsLink {
     fn group_label(&self, lang: ui_components::nara::NaraDisplayLang) -> &'static str {
         use ui_components::nara::UiCopyKey;
         match self.group {
+            "나" => UiCopyKey::SettingsGroupMe.text(lang),
+            "일하기" => UiCopyKey::SettingsGroupWork.text(lang),
+            "연결" => UiCopyKey::SettingsGroupConnections.text(lang),
+            "기타" => UiCopyKey::SettingsGroupOther.text(lang),
             "개인 설정" => UiCopyKey::SettingsGroupPersonal.text(lang),
             "작업 공간" => UiCopyKey::SettingsGroupWorkspace.text(lang),
             "시스템" => UiCopyKey::SettingsGroupSystem.text(lang),
@@ -429,6 +438,7 @@ impl SettingsLink {
             SettingsPage::Flow => UiCopyKey::SettingsLinkFlowTitle.text(lang),
             SettingsPage::Connections => UiCopyKey::SettingsLinkConnectionsTitle.text(lang),
             SettingsPage::Usage => UiCopyKey::SettingsLinkUsageTitle.text(lang),
+            SettingsPage::Devices => UiCopyKey::SettingsLinkDevicesTitle.text(lang),
             SettingsPage::Native(SettingsTab::UpdatesNetwork) => {
                 UiCopyKey::SettingsLinkUpdatesTitle.text(lang)
             }
@@ -461,6 +471,7 @@ impl SettingsLink {
             SettingsPage::Flow => UiCopyKey::SettingsLinkFlowDetail.text(lang),
             SettingsPage::Connections => UiCopyKey::SettingsLinkConnectionsDetail.text(lang),
             SettingsPage::Usage => UiCopyKey::SettingsLinkUsageDetail.text(lang),
+            SettingsPage::Devices => UiCopyKey::SettingsLinkDevicesDetail.text(lang),
             SettingsPage::Native(SettingsTab::UpdatesNetwork) => {
                 UiCopyKey::SettingsLinkUpdatesDetail.text(lang)
             }
@@ -500,6 +511,7 @@ impl SettingsLink {
             SettingsPage::Usage => IconName::Calendar,
             SettingsPage::Bots => IconName::Bots,
             SettingsPage::Connections => IconName::Link,
+            SettingsPage::Devices => IconName::Globe,
         }
     }
 
@@ -517,63 +529,68 @@ impl SettingsLink {
 
 const SETTINGS_LINKS: &[SettingsLink] = &[
     SettingsLink {
-        group: "개인 설정",
+        group: "나",
         title: "일반",
         page: SettingsPage::Native(SettingsTab::General),
     },
     SettingsLink {
-        group: "개인 설정",
+        group: "나",
         title: "알림과 음성",
         page: SettingsPage::Native(SettingsTab::Media),
     },
     SettingsLink {
-        group: "개인 설정",
+        group: "나",
         title: "단축키",
         page: SettingsPage::Native(SettingsTab::Shortcuts),
     },
     SettingsLink {
-        group: "작업 공간",
+        group: "일하기",
         title: "모델 · 계정",
         page: SettingsPage::Native(SettingsTab::Models),
     },
     SettingsLink {
-        group: "작업 공간",
-        title: "코드 리뷰",
-        page: SettingsPage::Native(SettingsTab::CodeReview),
-    },
-    SettingsLink {
-        group: "작업 공간",
-        title: "코드 리뷰 평가",
-        page: SettingsPage::ReviewOutcomes,
-    },
-    SettingsLink {
-        group: "작업 공간",
+        group: "일하기",
         title: "권한과 프로젝트",
         page: SettingsPage::Native(SettingsTab::Environment),
     },
     SettingsLink {
-        group: "작업 공간",
-        title: "봇 관리",
-        page: SettingsPage::Bots,
-    },
-    SettingsLink {
-        group: "작업 공간",
+        group: "일하기",
         title: "작업 흐름과 에이전트",
         page: SettingsPage::Flow,
     },
     SettingsLink {
-        group: "작업 공간",
-        title: "연결",
-        page: SettingsPage::Connections,
+        group: "일하기",
+        title: "코드 리뷰",
+        page: SettingsPage::Native(SettingsTab::CodeReview),
     },
     SettingsLink {
-        group: "시스템",
+        group: "일하기",
+        title: "코드 리뷰 평가",
+        page: SettingsPage::ReviewOutcomes,
+    },
+    SettingsLink {
+        group: "일하기",
         title: "사용량과 예산",
         page: SettingsPage::Usage,
     },
     SettingsLink {
-        group: "시스템",
-        title: "기기와 업데이트",
+        group: "연결",
+        title: "연결",
+        page: SettingsPage::Connections,
+    },
+    SettingsLink {
+        group: "연결",
+        title: "봇 관리",
+        page: SettingsPage::Bots,
+    },
+    SettingsLink {
+        group: "연결",
+        title: "휴대폰과 기기",
+        page: SettingsPage::Devices,
+    },
+    SettingsLink {
+        group: "기타",
+        title: "서버와 업데이트",
         page: SettingsPage::Native(SettingsTab::UpdatesNetwork),
     },
 ];
@@ -1066,20 +1083,23 @@ fn resolve_qa_result_updated_scope(
 }
 
 impl SecondaryHydrationTracker {
-    fn should_hydrate_connections_now(center_mode: CenterMode, show_connect_wizard: bool) -> bool {
+    fn should_hydrate_connections_now(
+        center_mode: CenterMode,
+        settings_open: bool,
+        show_connect_wizard: bool,
+    ) -> bool {
         show_connect_wizard
-            || matches!(
-                center_mode,
-                CenterMode::Connections | CenterMode::Settings | CenterMode::Bots
-            )
+            || settings_open
+            || matches!(center_mode, CenterMode::Connections | CenterMode::Bots)
     }
 
     fn should_hydrate_mcp_marketplace_now(
         center_mode: CenterMode,
+        settings_open: bool,
         settings_page: SettingsPage,
     ) -> bool {
         center_mode == CenterMode::Connections
-            || (center_mode == CenterMode::Settings && settings_page == SettingsPage::Connections)
+            || (settings_open && settings_page == SettingsPage::Connections)
     }
 
     fn should_hydrate_diff_now(diff_open: bool, bench_enabled: bool) -> bool {
@@ -3326,7 +3346,13 @@ pub struct DeskApp {
     show_global_search_modal: bool,
     pending_global_search_focus: bool,
     search_return_focus: Option<FocusHandle>,
+    settings_open: bool,
     settings_page: SettingsPage,
+    settings_search_query: String,
+    settings_search_input: Entity<settings_overlay::SettingsSearchInput>,
+    settings_return_focus: Option<FocusHandle>,
+    pending_settings_return_focus: bool,
+    pending_settings_search_focus: bool,
     connections_hub_tab: connections_hub::ConnectionsHubTab,
     connections_hub_tab_focus: [FocusHandle; 3],
     external_bots_hub: connections_hub::ExternalBotsHubState,
@@ -3395,6 +3421,7 @@ pub struct DeskApp {
     _draft_owner_subscriptions: Vec<gpui::Subscription>,
     _question_tab_entry_subscription: gpui::Subscription,
     _settings_pane_subscription: gpui::Subscription,
+    _settings_search_subscription: gpui::Subscription,
     pre_send_readiness_slot: Arc<Mutex<project_home_confirm::PreSendReadiness>>,
     pre_send_blocked_requests: Arc<Mutex<HashSet<u64>>>,
     pending_starter_prompt: Option<project_home_starters::PendingStarterPrompt>,
@@ -3443,6 +3470,9 @@ pub struct DeskApp {
     media_lightbox_focus: FocusHandle,
     pending_media_lightbox_focus: bool,
     live_surface_panel: Entity<features::live_surface::panel::LiveSurfacePanel>,
+    live_surface_width_px: f32,
+    live_surface_resize_drag: Option<(f32, f32)>,
+    live_surface_resize_focus: FocusHandle,
     last_viewport_width: f32,
     last_viewport_height: f32,
     display_lang: ui_components::nara::NaraDisplayLang,
@@ -5322,7 +5352,6 @@ impl DeskApp {
         let backend_for_bot_browser_caps = backend.clone();
         let backend_for_bot_browser_wall = backend.clone();
         let bot_delete_tx = backend.ui_tx.clone();
-        let backend_for_rt_toggle = backend.clone();
         let backend_for_rt_del = backend.clone();
         let backend_for_rt_dry = backend.clone();
         let backend_for_wf_dry = backend.clone();
@@ -5422,17 +5451,6 @@ impl DeskApp {
                             routine,
                             workflows: None,
                         });
-                    }),
-                    on_toggle_routine_paused: Arc::new(move |bot_id, routine_id, paused| {
-                        backend_for_rt_toggle.patch_bot_routine(
-                            bot_id,
-                            routine_id,
-                            desk_protocol::PatchBotRoutineRequest {
-                                paused: Some(paused),
-                                ..Default::default()
-                            },
-                            false,
-                        );
                     }),
                     on_delete_routine: Arc::new(move |bot_id, routine_id| {
                         backend_for_rt_del.delete_bot_routine(bot_id, routine_id, false);
@@ -6376,9 +6394,27 @@ impl DeskApp {
             )
         });
         let words_backend = backend.clone();
+        let workflows_backend = backend.clone();
         routine_modal.update(cx, |modal, _| {
             modal.read_words =
                 Arc::new(move |text, done| words_backend.read_schedule_words(text, done));
+            modal.load_workflows = Arc::new(move |bot_id, done| {
+                let conn_gen = workflows_backend.connection_generation();
+                let (Some(client), _) = workflows_backend.scoped_client() else {
+                    let _ = done.try_send(Err("Nara 서버에 연결되지 않았습니다.".to_string()));
+                    return;
+                };
+                let live = workflows_backend.realtime_gen.clone();
+                workflows_backend.runtime.spawn(async move {
+                    let res = client
+                        .list_bot_workflows(&bot_id)
+                        .await
+                        .map_err(|err| backend::format_automation_api_error_ko(&err));
+                    if live.load(std::sync::atomic::Ordering::Acquire) == conn_gen {
+                        let _ = done.send(res).await;
+                    }
+                });
+            });
         });
         let backend_for_workflow_save = backend.clone();
         let workflow_close_tx = backend.ui_tx.clone();
@@ -6551,7 +6587,6 @@ impl DeskApp {
         let backend_sched_reload = backend.clone();
         let backend_sched_edit = backend.clone();
         let backend_sched_run = backend.clone();
-        let backend_sched_pause = backend.clone();
         let backend_sched_delete = backend.clone();
         let backend_hs_refresh = backend.clone();
         let hs_client_slot = client_slot.clone();
@@ -6613,17 +6648,6 @@ impl DeskApp {
                     on_run_routine: Arc::new(move |bot_id, routine_id| {
                         backend_sched_run.run_bot_routine(bot_id, routine_id);
                     }),
-                    on_toggle_pause: Arc::new(move |bot_id, routine_id, paused| {
-                        backend_sched_pause.patch_bot_routine(
-                            bot_id,
-                            routine_id,
-                            desk_protocol::PatchBotRoutineRequest {
-                                paused: Some(paused),
-                                ..Default::default()
-                            },
-                            false,
-                        );
-                    }),
                     on_delete_routine: Arc::new(move |bot_id, routine_id| {
                         backend_sched_delete.delete_bot_routine(bot_id, routine_id, false);
                     }),
@@ -6684,6 +6708,9 @@ impl DeskApp {
             factory_stop.clone(),
             cx,
         );
+        let settings_search_input = cx.new(|cx| {
+            settings_overlay::SettingsSearchInput::new(ThemePalette::for_mode(ThemeMode::Dark), cx)
+        });
 
         let backend_search = backend.clone();
         let search_jump_tx = backend.ui_tx.clone();
@@ -6837,6 +6864,10 @@ impl DeskApp {
             });
         let settings_pane_subscription = cx.observe(&settings_pane, |this, _, cx| {
             this.sync_display_lang(cx);
+        });
+        let settings_search_subscription = cx.observe(&settings_search_input, |this, input, cx| {
+            this.settings_search_query = input.read(cx).query().to_string();
+            cx.notify();
         });
         let cloud_registry_path = resolve_registry_path(args.home.as_deref());
         let (cloud_hosts_registry, cloud_hosts_load_error) =
@@ -7029,7 +7060,13 @@ impl DeskApp {
             show_global_search_modal: false,
             pending_global_search_focus: false,
             search_return_focus: None,
+            settings_open: false,
             settings_page: SettingsPage::Native(SettingsTab::General),
+            settings_search_query: String::new(),
+            settings_search_input,
+            settings_return_focus: None,
+            pending_settings_return_focus: false,
+            pending_settings_search_focus: false,
             connections_hub_tab: connections_hub::ConnectionsHubTab::Mcp,
             connections_hub_tab_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             external_bots_hub: connections_hub::ExternalBotsHubState::default(),
@@ -7108,6 +7145,7 @@ impl DeskApp {
             _draft_owner_subscriptions: Vec::new(),
             _question_tab_entry_subscription: question_tab_entry_subscription,
             _settings_pane_subscription: settings_pane_subscription,
+            _settings_search_subscription: settings_search_subscription,
             pre_send_readiness_slot,
             pre_send_blocked_requests,
             pending_starter_prompt: None,
@@ -7159,6 +7197,9 @@ impl DeskApp {
             media_lightbox_focus: cx.focus_handle(),
             pending_media_lightbox_focus: false,
             live_surface_panel,
+            live_surface_width_px: LIVE_SURFACE_DEFAULT_WIDTH_PX,
+            live_surface_resize_drag: None,
+            live_surface_resize_focus: cx.focus_handle().tab_stop(true),
             last_viewport_width: dim::legacy::D1440,
             last_viewport_height: dim::legacy::D800,
             display_lang: ui_components::nara::NaraDisplayLang::Ko,
@@ -7455,6 +7496,7 @@ impl DeskApp {
             cx.notify();
             return false;
         }
+        self.dismiss_settings_for_navigation(cx);
         let target_pid = resolve_new_task_target_project(
             project_id,
             self.active_project_id.as_deref(),
@@ -9170,6 +9212,7 @@ impl DeskApp {
     ) {
         self.media_lightbox.close();
         self.pending_media_lightbox_focus = false;
+        self.live_surface_resize_drag = None;
         let conn_gen = self.backend.connection_generation();
         self.right_panel.close_live_surface();
         self.sync_live_surface_slot_collapsed(cx);
@@ -10285,6 +10328,7 @@ impl DeskApp {
             let setup_unready =
                 provider_id.trim().is_empty() || self.setup_unready_for_provider(&provider_id);
             if setup_unready {
+                self.dismiss_settings_for_navigation(cx);
                 open_setup_view(&mut self.setup_state, &mut self.center_mode);
                 let req = self
                     .backend
@@ -10438,6 +10482,7 @@ impl DeskApp {
     fn is_connections_surface_active(&self) -> bool {
         SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(
             self.center_mode,
+            self.settings_open,
             self.settings_page,
         )
     }
@@ -10447,9 +10492,23 @@ impl DeskApp {
         self.reset_external_bots_on_disconnect(cx);
     }
 
+    fn sync_external_bot_input_gate(&self, cx: &mut Context<Self>) {
+        let mode = self.external_bots_hub.action_mode;
+        let enabled =
+            !self.external_bots_hub.is_busy() && self.external_bots_hub.pairing_supported();
+        self.external_bot_inputs.update(cx, |inputs, cx| {
+            inputs.set_interaction_gate(mode, enabled);
+            cx.notify();
+        });
+    }
+
     fn sync_external_bot_inputs(&self, cx: &mut Context<Self>) {
         let draft = self.external_bots_hub.pair_form.clone();
+        let mode = self.external_bots_hub.action_mode;
+        let enabled =
+            !self.external_bots_hub.is_busy() && self.external_bots_hub.pairing_supported();
         self.external_bot_inputs.update(cx, |inputs, cx| {
+            inputs.set_interaction_gate(mode, enabled);
             inputs.sync_from_draft(&draft, cx);
         });
     }
@@ -10911,6 +10970,7 @@ impl DeskApp {
     }
 
     fn navigate_home(&mut self, session_slot: &Arc<Mutex<Option<String>>>, cx: &mut Context<Self>) {
+        self.dismiss_settings_for_navigation(cx);
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
         clear_side_chat_action_notice(&mut self.action_notice);
@@ -11313,7 +11373,7 @@ impl DeskApp {
         self.settings_scroll.set_offset(Point::default());
         self.pending_settings_focus = true;
         self.settings_pane.update(cx, |pane, cx| {
-            pane.active_field = None;
+            pane.end_field_editing(cx);
             pane.app_update.close_install_guide();
             if let SettingsPage::Native(tab) = page {
                 pane.active_tab = tab;
@@ -11329,16 +11389,119 @@ impl DeskApp {
             self.backend.refresh_provider_accounts();
             self.backend.refresh_usage_limits();
         }
-        if page == SettingsPage::Native(SettingsTab::UpdatesNetwork) {
+        if page == SettingsPage::Native(SettingsTab::UpdatesNetwork)
+            || page == SettingsPage::Devices
+        {
             self.backend.refresh_network_status();
         }
         cx.notify();
     }
 
     fn show_settings_index(&self) -> bool {
-        self.center_mode == CenterMode::Settings
-            && self.settings_single_column
-            && !self.settings_detail_open
+        self.settings_open && self.settings_single_column && !self.settings_detail_open
+    }
+
+    fn open_settings_overlay(&mut self, page: Option<SettingsPage>, cx: &mut Context<Self>) {
+        self.usage_overlay.close();
+        self.settings_open = true;
+        self.settings_search_query.clear();
+        self.settings_search_input.update(cx, |input, cx| {
+            input.clear(cx);
+        });
+        let target = page.unwrap_or(self.settings_page);
+        self.choose_settings_page(target, cx);
+        self.settings_detail_open = page.is_some();
+        self.factory_stop
+            .update(cx, |control, cx| control.refresh(cx));
+        self.backend.refresh_settings_document();
+        cx.notify();
+    }
+
+    fn dismiss_settings_for_navigation(&mut self, cx: &mut Context<Self>) {
+        self.settings_return_focus = None;
+        self.pending_settings_return_focus = false;
+        self.close_settings_overlay(None, cx);
+    }
+
+    fn settings_has_active_editor(&self, window: &Window, cx: &App) -> bool {
+        self.settings_pane.read(cx).is_editing_focused(window)
+    }
+
+    fn end_settings_editing(&mut self, cx: &mut Context<Self>) {
+        self.settings_pane.update(cx, |pane, cx| {
+            pane.end_field_editing(cx);
+        });
+        self.settings_search_input.update(cx, |input, cx| {
+            input.finalize_composition(cx);
+        });
+    }
+
+    fn is_focus_inside_settings(&self, window: &Window, cx: &App) -> bool {
+        self.settings_focus.contains_focused(window, cx)
+            || self
+                .settings_search_input
+                .read(cx)
+                .focus_handle
+                .is_focused(window)
+            || self
+                .settings_pane
+                .read(cx)
+                .focus_handle
+                .contains_focused(window, cx)
+    }
+
+    fn cycle_settings_focus(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_settings_editing(cx);
+        if shift {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        if !self.is_focus_inside_settings(window, cx) {
+            let start = window.focused(cx);
+            let mut steps = 0usize;
+            while !self.is_focus_inside_settings(window, cx) && steps < 1024 {
+                if shift {
+                    window.focus_prev();
+                } else {
+                    window.focus_next();
+                }
+                steps += 1;
+                if window.focused(cx) == start {
+                    break;
+                }
+            }
+            if !self.is_focus_inside_settings(window, cx) {
+                self.settings_focus.focus(window);
+            }
+        }
+    }
+
+    fn close_settings_overlay(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            return;
+        }
+        self.settings_open = false;
+        self.pending_settings_focus = false;
+        self.pending_settings_search_focus = false;
+        self.end_settings_editing(cx);
+        self.settings_search_query.clear();
+        self.settings_search_input.update(cx, |input, cx| {
+            input.clear(cx);
+        });
+        self.settings_pane.update(cx, |pane, cx| {
+            pane.app_update.close_install_guide();
+            cx.notify();
+        });
+        if let Some(win) = window {
+            self.pending_settings_return_focus = false;
+            if let Some(focus) = self.settings_return_focus.take() {
+                focus.focus(win);
+            }
+        } else {
+            self.pending_settings_return_focus = true;
+        }
+        cx.notify();
     }
 
     fn back_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -11347,37 +11510,21 @@ impl DeskApp {
             self.pending_settings_focus = true;
             cx.notify();
         } else {
-            self.switch_session_submode(self.last_workspace_mode, window, cx);
+            self.close_settings_overlay(Some(window), cx);
         }
     }
 
     fn find_settings(&mut self, cx: &mut Context<Self>) {
-        let lang = self.display_lang;
-        let parallel_review_ok = desk_protocol::is_capability_available(
-            self.capabilities.as_ref(),
-            desk_protocol::CapabilityId::AfParallelReview,
-        );
-        let entries = SETTINGS_LINKS
-            .iter()
-            .filter(|link| {
-                parallel_review_ok || link.page != SettingsPage::Native(SettingsTab::CodeReview)
-            })
-            .map(|link| DirectoryEntry {
-                id: link.title.into(),
-                title: link.title_label(lang).into(),
-                detail: format!("{} · {}", link.group_label(lang), link.detail_label(lang)),
-            })
-            .collect();
-        self.open_directory(
-            ui_components::nara::UiCopyKey::ShellSettingsSearch.text(lang),
-            entries,
-            |this, id, _, cx| {
-                if let Some(link) = SETTINGS_LINKS.iter().find(|link| link.title == id) {
-                    this.choose_settings_page(link.page, cx);
-                }
-            },
-            cx,
-        );
+        if !self.settings_open {
+            self.open_settings_overlay(None, cx);
+        }
+        self.end_settings_editing(cx);
+        if self.settings_single_column {
+            self.settings_detail_open = false;
+        }
+        self.pending_settings_focus = false;
+        self.pending_settings_search_focus = true;
+        cx.notify();
     }
 
     fn open_settings_connections(
@@ -11386,13 +11533,7 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) {
         self.connections_hub_tab = tab;
-        self.center_mode = CenterMode::Settings;
-        self.choose_settings_page(SettingsPage::Connections, cx);
-        self.factory_stop
-            .update(cx, |control, cx| control.refresh(cx));
-        self.backend.refresh_settings_document();
-        self.sync_sidebar_selection(cx);
-        cx.notify();
+        self.open_settings_overlay(Some(SettingsPage::Connections), cx);
     }
 
     fn navigate_to_settings(
@@ -11400,14 +11541,7 @@ impl DeskApp {
         target_tab: Option<crate::settings_pane::SettingsTab>,
         cx: &mut Context<Self>,
     ) {
-        self.center_mode = CenterMode::Settings;
-        self.choose_settings_page(SettingsPage::Native(target_tab.unwrap_or_default()), cx);
-        self.settings_detail_open = target_tab.is_some();
-        self.factory_stop
-            .update(cx, |control, cx| control.refresh(cx));
-        self.backend.refresh_settings_document();
-        self.sync_sidebar_selection(cx);
-        cx.notify();
+        self.open_settings_overlay(target_tab.map(SettingsPage::Native), cx);
     }
 
     fn sync_factory_stop(&self, cx: &mut Context<Self>) {
@@ -11595,8 +11729,7 @@ impl DeskApp {
             pane
         });
         cx.observe(&pane, |this, _, cx| {
-            if this.center_mode == CenterMode::Settings
-                && this.settings_page == SettingsPage::Native(SettingsTab::Models)
+            if this.settings_open && this.settings_page == SettingsPage::Native(SettingsTab::Models)
             {
                 cx.notify();
             }
@@ -11800,6 +11933,16 @@ impl DeskApp {
                 self.ensure_qa_hydrated(self.active_project_id.clone(), self.active_qa_run.clone());
             }
             _ => {}
+        }
+        if self.settings_open {
+            self.backend.refresh_settings_document();
+            if self.is_connections_surface_active() {
+                self.ensure_connections_hydrated(true, cx);
+                self.ensure_mcp_marketplace_hydrated(true);
+                self.connections_pane.update(cx, |pane, cx| {
+                    pane.reload_ops(cx);
+                });
+            }
         }
         if self.center_mode == CenterMode::Bots {
             let active_room = self.bots_pane.read(cx).active_room_id().map(str::to_string);
@@ -12287,6 +12430,7 @@ impl DeskApp {
                 }
                 if SecondaryHydrationTracker::should_hydrate_connections_now(
                     self.center_mode,
+                    self.settings_open,
                     self.show_connect_wizard,
                 ) {
                     self.ensure_connections_hydrated(true, cx);
@@ -12313,6 +12457,7 @@ impl DeskApp {
                 }
                 if SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(
                     self.center_mode,
+                    self.settings_open,
                     self.settings_page,
                 ) {
                     self.ensure_mcp_marketplace_hydrated(true);
@@ -12559,6 +12704,9 @@ impl DeskApp {
                     self.backend.refresh_snapshot();
                 }
                 self.surface_state.on_heartbeat_ok(clock_now());
+                if was_disconnected && self.usage_overlay.open {
+                    self.refresh_usage_overlay(cx);
+                }
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = true;
                     cx.notify();
@@ -12638,6 +12786,9 @@ impl DeskApp {
                             cx.notify();
                         });
                         self.surface_state.on_heartbeat_ok(clock_now());
+                        if was_disconnected && self.usage_overlay.open {
+                            self.refresh_usage_overlay(cx);
+                        }
                         self.sync_factory_stop(cx);
                         self.factory_stop
                             .update(cx, |control, cx| control.refresh(cx));
@@ -13060,6 +13211,7 @@ impl DeskApp {
                 }
             }
             BackendMsg::OpenTaskQa(af_run) => {
+                self.dismiss_settings_for_navigation(cx);
                 self.active_qa_run = Some(af_run.clone());
                 self.center_mode = CenterMode::Project;
                 self.last_workspace_mode = CenterMode::Project;
@@ -13134,9 +13286,7 @@ impl DeskApp {
                 self.handle_realtime_resynced(generation, true, cx);
             }
             BackendMsg::ProvidersUpdated { reason, .. } => {
-                if reason.as_deref() == Some("account_changed")
-                    || self.center_mode == CenterMode::Settings
-                {
+                if reason.as_deref() == Some("account_changed") || self.settings_open {
                     self.backend.refresh_provider_accounts();
                     self.backend.refresh_usage_limits();
                 }
@@ -13916,6 +14066,7 @@ impl DeskApp {
                 self.active_project_id = Some(project_id.clone());
                 self.sync_swarm_active_project(Some(project_id.clone()));
                 self.sync_self_improvement_project_scope();
+                self.dismiss_settings_for_navigation(cx);
                 self.center_mode = CenterMode::Project;
                 self.last_workspace_mode = CenterMode::Project;
                 self.project_tab = ProjectTab::Chat;
@@ -14060,6 +14211,7 @@ impl DeskApp {
                 self.sync_swarm_submit_guard();
             }
             BackendMsg::NavigateConfirm => {
+                self.dismiss_settings_for_navigation(cx);
                 self.center_mode = CenterMode::Confirm;
                 self.sync_swarm_submit_guard();
                 self.sync_sidebar_selection(cx);
@@ -14089,6 +14241,7 @@ impl DeskApp {
                 self.open_settings_connections(connections_hub::ConnectionsHubTab::Channels, cx);
             }
             BackendMsg::NavigateAutomations => {
+                self.dismiss_settings_for_navigation(cx);
                 self.center_mode = CenterMode::Automations;
                 let client = self.backend.current_desk_client();
                 let pid = self.active_project_id.clone();
@@ -14100,6 +14253,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SelectSchedule => {
+                self.dismiss_settings_for_navigation(cx);
                 self.center_mode = CenterMode::Schedule;
                 let has_bots = self.bots_count > 0;
                 self.schedule_pane.update(cx, |pane, cx| {
@@ -14110,6 +14264,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SelectHealthStudio => {
+                self.dismiss_settings_for_navigation(cx);
                 self.center_mode = CenterMode::HealthStudio;
                 let days = self.health_studio_pane.read(cx).window_days();
                 let request_gen = self
@@ -14253,6 +14408,7 @@ impl DeskApp {
                     .external_bots_hub
                     .apply_issued_code_with_seq(seq, result)
                 {
+                    self.sync_external_bot_input_gate(cx);
                     cx.notify();
                 }
             }
@@ -14283,6 +14439,7 @@ impl DeskApp {
                     .external_bots_hub
                     .apply_revoked_bot_with_seq(seq, &bot_id, result)
                 {
+                    self.sync_external_bot_input_gate(cx);
                     if should_refresh {
                         let bots_seq = self.external_bots_hub.next_external_bots_req_seq();
                         self.backend.refresh_external_paired_bots(bots_seq);
@@ -14476,7 +14633,14 @@ impl DeskApp {
             }
             BackendMsg::CloseMobilePairing => {
                 self.show_mobile_pairing_modal = false;
-                self.schedule_workspace_focus();
+                self.mobile_pairing_view.update(cx, |view, cx| {
+                    view.cancel_tailscale_opt_in(cx);
+                });
+                if self.settings_open {
+                    self.pending_settings_focus = true;
+                } else {
+                    self.schedule_workspace_focus();
+                }
                 cx.notify();
             }
             BackendMsg::ConnectionGenerationChanged => {
@@ -15287,6 +15451,7 @@ impl DeskApp {
                     cx.notify();
                 });
                 self.active_project_id = Some(project_id.clone());
+                self.dismiss_settings_for_navigation(cx);
                 self.center_mode = CenterMode::FactoryIncidents;
                 self.sync_pre_send_readiness_slot(cx);
                 self.sync_swarm_submit_guard();
@@ -17042,6 +17207,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SelectBot(bot_id) => {
+                self.dismiss_settings_for_navigation(cx);
                 self.pending_starter_prompt = None;
                 self.pending_target_suggestion = None;
                 self.active_bot_id = Some(bot_id.clone());
@@ -17069,6 +17235,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SelectRoom(room_id) => {
+                self.dismiss_settings_for_navigation(cx);
                 self.pending_starter_prompt = None;
                 self.pending_target_suggestion = None;
                 self.center_mode = CenterMode::Bots;
@@ -18519,22 +18686,52 @@ impl DeskApp {
                 routine,
                 workflows,
             } => {
-                let workflows =
-                    workflows.unwrap_or_else(|| self.bots_pane.read(cx).workflows_for_bot(&bot_id));
+                let explicit_workflows = workflows;
+                let initial_workflows = explicit_workflows
+                    .clone()
+                    .unwrap_or_else(|| self.bots_pane.read(cx).workflows_for_bot(&bot_id));
                 let host_mode = self.surface_state.host_mode.mode;
                 let estop_active = self.bots_pane.read(cx).estop_active();
+                let (bot_options, mut workflows_by_bot) = {
+                    let bots_pane = self.bots_pane.read(cx);
+                    let mut opts = Vec::new();
+                    let mut wf_map = std::collections::BTreeMap::new();
+                    for bot in bots_pane.bots() {
+                        if bot.state.trim().eq_ignore_ascii_case("archived") {
+                            continue;
+                        }
+                        opts.push((bot.bot_id.clone(), display_bot_title(bot).to_string()));
+                        let cached = bots_pane.workflows_for_bot(&bot.bot_id);
+                        if !cached.is_empty() {
+                            wf_map.insert(
+                                bot.bot_id.clone(),
+                                crate::routine_modal::BotWorkflowsLoadState::Loaded(cached),
+                            );
+                        }
+                    }
+                    (opts, wf_map)
+                };
+                if let Some(loaded) = explicit_workflows {
+                    workflows_by_bot.insert(
+                        bot_id.clone(),
+                        crate::routine_modal::BotWorkflowsLoadState::Loaded(loaded),
+                    );
+                }
                 self.show_routine_modal = true;
                 self.pending_routine_focus = true;
                 self.pending_thread_focus = false;
                 self.pending_bot_focus = false;
                 self.routine_modal.update(cx, |modal, cx| {
+                    modal.state.set_bot_options(bot_options);
+                    modal.state.set_workflows_by_bot(workflows_by_bot);
                     modal.state.reset_for_bot(
                         bot_id,
                         routine.as_ref(),
-                        workflows,
+                        initial_workflows,
                         host_mode,
                         estop_active,
                     );
+                    modal.ensure_initial_workflows_loaded(cx);
                     cx.notify();
                 });
                 cx.notify();
@@ -20350,6 +20547,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenSetupView => {
+                self.dismiss_settings_for_navigation(cx);
                 open_setup_view(&mut self.setup_state, &mut self.center_mode);
                 self.sync_setup_model_preview();
                 self.backend.fetch_setup_status(generation, true);
@@ -20452,6 +20650,7 @@ impl DeskApp {
                             self.backend.load_usage_server_limits();
                         }
                         if should_enter {
+                            self.dismiss_settings_for_navigation(cx);
                             self.center_mode = CenterMode::Setup;
                             self.sync_sidebar_selection(cx);
                         }
@@ -23729,6 +23928,13 @@ impl DeskApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if target == CenterMode::Settings {
+            self.open_settings_overlay(None, cx);
+            return;
+        }
+        if self.settings_open {
+            self.close_settings_overlay(Some(window), cx);
+        }
         self.center_mode = target;
         if matches!(
             target,
@@ -23854,7 +24060,7 @@ impl DeskApp {
         )
     }
 
-    fn root_modal_open(&self) -> bool {
+    fn non_settings_modal_open(&self) -> bool {
         self.show_new_session_modal
             || self.show_add_bot_modal
             || self.show_add_project_modal
@@ -23877,6 +24083,10 @@ impl DeskApp {
             || self.remote_access.is_modal_open()
     }
 
+    fn root_modal_open(&self) -> bool {
+        self.non_settings_modal_open() || self.settings_open
+    }
+
     fn toggle_diff_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.right_panel.diff_open && self.is_active_context_general() {
             return;
@@ -23897,6 +24107,7 @@ impl DeskApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_settings_for_navigation(cx);
         self.active_project_id = Some(project_id.clone());
         self.sync_swarm_active_project(Some(project_id));
         self.sync_self_improvement_project_scope();
@@ -23918,6 +24129,7 @@ impl DeskApp {
     }
 
     fn focus_bots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_settings_for_navigation(cx);
         self.center_mode = CenterMode::Bots;
         self.sync_sidebar_selection(cx);
         self.bots_pane
@@ -24406,6 +24618,10 @@ impl DeskApp {
             self.thread_pane.update(cx, |pane, cx| {
                 pane.set_display_lang(resolved, cx);
             });
+            self.mobile_pairing_view.update(cx, |view, cx| {
+                view.display_lang = resolved;
+                cx.notify();
+            });
             cx.notify();
         }
     }
@@ -24466,7 +24682,11 @@ impl DeskApp {
             }
         }
         if collapse_overview {
-            self.overview_override = Some((self.center_mode, false));
+            if live_surface_changed && preserve_for_restore {
+                self.overview_override = None;
+            } else {
+                self.overview_override = Some((self.center_mode, false));
+            }
         } else if matches!(self.overview_override, Some((_, true))) {
             self.overview_override = None;
         }
@@ -24526,13 +24746,15 @@ impl DeskApp {
                         }
                     }
                     FoldableRightPanel::LiveSurface => {
-                        self.right_panel.open_live_surface();
-                        let app = cx.weak_entity();
-                        cx.defer(move |cx| {
-                            let _ = app.update(cx, |this, cx| {
-                                this.sync_live_surface_slot_collapsed(cx);
+                        if !self.live_surface_panel.read(cx).state.dismissed {
+                            self.right_panel.open_live_surface();
+                            let app = cx.weak_entity();
+                            cx.defer(move |cx| {
+                                let _ = app.update(cx, |this, cx| {
+                                    this.sync_live_surface_slot_collapsed(cx);
+                                });
                             });
-                        });
+                        }
                     }
                     FoldableRightPanel::Workflow => {
                         if let Some(drawer) = self.saved_fold_workflow_drawer.take() {
@@ -24589,22 +24811,74 @@ impl DeskApp {
             )
     }
 
+    fn sidebar_auto_collapsed_for_live_surface(
+        &self,
+        viewport_width: f32,
+        viewport_height: f32,
+    ) -> bool {
+        use theme::nara_layout::sidebar_width_for_viewport;
+        use ui_components::nara::NaraDesktopTier;
+        if self.settings_open
+            || !self.show_sidebar
+            || NaraDesktopTier::from_viewport(viewport_width, viewport_height)
+                != NaraDesktopTier::Wide
+            || self.active_right_panel() != ActiveRightPanel::LiveSurface
+        {
+            return false;
+        }
+        let base_sidebar = sidebar_width_for_viewport(viewport_width, viewport_height);
+        let overview_w = if overview_rail::overview_placement(
+            self.overview_open(viewport_width, viewport_height),
+            viewport_width,
+            viewport_height,
+        ) == overview_rail::OverviewPlacement::Side
+        {
+            theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+        } else {
+            theme::nara_layout::ZERO_PX
+        };
+        live_surface_effective_sidebar_width(
+            viewport_width,
+            base_sidebar,
+            overview_w,
+            self.live_surface_width_px,
+        ) == theme::nara_layout::ZERO_PX
+            && base_sidebar > theme::nara_layout::ZERO_PX
+    }
+
     fn workspace_rail_width_for_viewport(&self, viewport_width: f32, viewport_height: f32) -> f32 {
         use theme::nara_layout::sidebar_width_for_viewport;
         use ui_components::nara::NaraDesktopTier;
-        if self.center_mode == CenterMode::Settings {
-            settings_rail_width(
-                viewport_width,
-                self.show_sidebar,
-                self.settings_single_column,
-                self.settings_detail_open,
-            )
-        } else if NaraDesktopTier::from_viewport(viewport_width, viewport_height)
+        if NaraDesktopTier::from_viewport(viewport_width, viewport_height)
             == NaraDesktopTier::Narrow
         {
             theme::nara_layout::ZERO_PX
         } else if self.show_sidebar {
-            sidebar_width_for_viewport(viewport_width, viewport_height)
+            let base_sidebar = sidebar_width_for_viewport(viewport_width, viewport_height);
+            if !self.settings_open
+                && self.active_right_panel() == ActiveRightPanel::LiveSurface
+                && NaraDesktopTier::from_viewport(viewport_width, viewport_height)
+                    == NaraDesktopTier::Wide
+            {
+                let overview_w = if overview_rail::overview_placement(
+                    self.overview_open(viewport_width, viewport_height),
+                    viewport_width,
+                    viewport_height,
+                ) == overview_rail::OverviewPlacement::Side
+                {
+                    theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+                } else {
+                    theme::nara_layout::ZERO_PX
+                };
+                live_surface_effective_sidebar_width(
+                    viewport_width,
+                    base_sidebar,
+                    overview_w,
+                    self.live_surface_width_px,
+                )
+            } else {
+                base_sidebar
+            }
         } else {
             theme::nara_layout::ZERO_PX
         }
@@ -24616,13 +24890,13 @@ impl DeskApp {
 
     fn toggle_workspace_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let viewport = window.viewport_size();
-        if self.center_mode == CenterMode::Settings && self.settings_single_column {
+        let vw = f32::from(viewport.width);
+        let vh = f32::from(viewport.height);
+        if self.settings_open && self.settings_single_column {
             self.settings_detail_open = !self.settings_detail_open;
             self.pending_settings_focus = true;
-        } else if ui_components::nara::NaraDesktopTier::from_viewport(
-            f32::from(viewport.width),
-            f32::from(viewport.height),
-        ) == ui_components::nara::NaraDesktopTier::Narrow
+        } else if ui_components::nara::NaraDesktopTier::from_viewport(vw, vh)
+            == ui_components::nara::NaraDesktopTier::Narrow
         {
             self.narrow_start_rail_expanded = !self.narrow_start_rail_expanded;
             self.nara_fold
@@ -24631,6 +24905,16 @@ impl DeskApp {
                 self.close_right_drawers(cx);
                 self.overview_override = Some((self.center_mode, false));
             }
+        } else if self.sidebar_auto_collapsed_for_live_surface(vw, vh) {
+            self.action_notice = Some((
+                self.display_lang
+                    .text(
+                        "실행 화면이 열려 있어 왼쪽 메뉴를 자동으로 접어 두었어요.",
+                        "The left menu is auto-folded to fit the open live screen.",
+                    )
+                    .to_owned(),
+                false,
+            ));
         } else {
             self.show_sidebar = !self.show_sidebar;
         }
@@ -24697,11 +24981,7 @@ impl DeskApp {
         } else {
             crate::theme::TRAFFIC_LIGHT_INSET_PX + space::S1U
         };
-        let header_height = if self.center_mode == CenterMode::Settings {
-            crate::theme::SHELL_METRICS.top_bar_height(viewport_width)
-        } else {
-            theme::nara_layout::HEADER_HEIGHT_PX
-        };
+        let header_height = theme::nara_layout::HEADER_HEIGHT_PX;
         let header = div()
             .id("workspace-top-header")
             .h(px(header_height))
@@ -24713,8 +24993,7 @@ impl DeskApp {
             .gap(px(space::S3U))
             .pl(px(header_pad_left))
             .pr(px(space::S3U))
-            .bg(palette.workspace_header_bg(self.center_mode == CenterMode::Settings));
-        let settings = SettingsLink::current(self.settings_page);
+            .bg(palette.workspace_header_bg(false));
         let sidebar_toggle = ui_components::render_toolbar_icon_button(
             "header-toggle-sidebar-btn",
             IconName::Sessions,
@@ -24722,59 +25001,6 @@ impl DeskApp {
             palette,
         )
         .on_click(cx.listener(|this, _, window, cx| this.toggle_workspace_rail(window, cx)));
-        if self.center_mode == CenterMode::Settings && settings.replaces_workspace_toolbar() {
-            let close = ui_components::render_toolbar_icon_button(
-                "settings-header-close",
-                IconName::Close,
-                ui_components::nara::UiCopyKey::ShellSettingsClose.text(lang),
-                palette,
-            )
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.back_from_settings(window, cx);
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.back_from_settings(window, cx);
-                    cx.stop_propagation();
-                }
-            }));
-            return header
-                .when(sidebar_open, |row| {
-                    row.h(px(
-                        theme::SHELL_METRICS.top_bar_height(viewport_width) - space::S0_5U
-                    ))
-                    .mb(px(space::S0_5U))
-                    .pl(px(space::S6U))
-                    .pr(px(space::S3U))
-                })
-                .when(!sidebar_open, |row| {
-                    row.child(self.settings_back_button(palette, cx))
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2U))
-                        .overflow_hidden()
-                        .child(sidebar_toggle)
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(type_scale::BODY))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg))
-                                .child(settings.group_label(lang)),
-                        )
-                        .children(status_indicator),
-                )
-                .when(!sidebar_open, |row| {
-                    row.child(self.settings_find_button(palette, cx))
-                })
-                .when(sidebar_open, |row| row.child(close));
-        }
         let left = div()
             .flex()
             .items_center()
@@ -25970,6 +26196,9 @@ impl DeskApp {
         explicit_project_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        if persist {
+            self.dismiss_settings_for_navigation(cx);
+        }
         self.hide_new_session_modal(cx);
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
@@ -26140,6 +26369,7 @@ impl DeskApp {
 
     fn host_came_back(&mut self) {
         let _ = self.surface_state.host_reconnected();
+        self.usage_overlay.clear_transient_errors();
         self.backend.fetch_host_status();
         self.action_notice.take_if(|(text, _)| {
             [true, false]
@@ -28301,63 +28531,50 @@ impl DeskApp {
     fn render_settings_navigation(
         &self,
         palette: &'static ThemePalette,
+        show_close_in_nav: bool,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> gpui::Stateful<gpui::Div> {
         let lang = self.display_lang;
         let page = self.settings_page;
+        let mut title_row = div()
+            .w_full()
+            .h(px(theme::nara_layout::SETTINGS_OVERLAY_HEADER_HEIGHT_PX))
+            .px(px(space::S2U))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(type_scale::H2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(ui_components::nara::UiCopyKey::ShellSettings.text(lang)),
+            );
+        if show_close_in_nav {
+            title_row = title_row.child(self.settings_close_button(palette, cx));
+        }
         let head = div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(space::S1U))
-            .p(px(space::S3U))
+            .gap(px(space::S2U))
+            .px(px(space::S3U))
+            .pb(px(space::S2U))
             .flex_shrink_0()
-            .child(
-                ui_components::render_navigation_item(
-                    "settings-workspace",
-                    ui_components::nara::UiCopyKey::ShellSettingsBack.text(lang),
-                    IconName::Home,
-                    false,
-                    palette,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.switch_session_submode(this.last_workspace_mode, window, cx);
-                }))
-                .on_key_down(cx.listener(
-                    |this, event: &KeyDownEvent, window, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.switch_session_submode(this.last_workspace_mode, window, cx);
-                            cx.stop_propagation();
-                        }
-                    },
-                )),
-            )
-            .child(
-                div()
-                    .pb(px(space::S2U))
-                    .px(px(space::S2U))
-                    .text_size(px(type_scale::H2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(ui_components::nara::UiCopyKey::ShellSettings.text(lang)),
-            )
-            .child(
-                ui_components::render_navigation_item(
-                    "settings-rail-find",
-                    ui_components::nara::UiCopyKey::ShellSettingsSearch.text(lang),
-                    IconName::Search,
-                    false,
-                    palette,
-                )
-                .bg(rgb(palette.s1))
-                .shadow(palette.settings_outline(rgba(palette.line2).into()))
-                .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx)))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        this.find_settings(cx);
-                        cx.stop_propagation();
-                    }
-                })),
-            );
+            .child(title_row)
+            .child(self.settings_search_input.clone());
+        let parallel_review_ok = desk_protocol::is_capability_available(
+            self.capabilities.as_ref(),
+            desk_protocol::CapabilityId::AfParallelReview,
+        );
+        let groups = settings_overlay::filter_settings_groups(
+            SETTINGS_LINKS,
+            &self.settings_search_query,
+            lang,
+            parallel_review_ok,
+            page,
+        );
         let mut nav = div()
             .w_full()
             .flex()
@@ -28365,55 +28582,59 @@ impl DeskApp {
             .gap(px(space::S1U))
             .px(px(space::S3U))
             .pb(px(space::S3U));
-        let parallel_review_ok = desk_protocol::is_capability_available(
-            self.capabilities.as_ref(),
-            desk_protocol::CapabilityId::AfParallelReview,
-        );
-        let mut group = "";
-        for link in SETTINGS_LINKS {
-            if !parallel_review_ok
-                && link.page == SettingsPage::Native(SettingsTab::CodeReview)
-                && page != link.page
-            {
-                continue;
-            }
-            if group != link.group {
-                group = link.group;
+        if groups.is_empty() {
+            nav = nav.child(
+                div()
+                    .px(px(space::S2U))
+                    .py(px(space::S4U))
+                    .text_size(px(type_scale::UI))
+                    .text_color(rgb(palette.fg3))
+                    .child(ui_components::nara::UiCopyKey::SettingsSearchEmpty.text(lang)),
+            );
+        } else {
+            for (group_label, links) in groups {
                 nav = nav.child(
                     div()
-                        .pt(px(space::S4U))
+                        .pt(px(space::S3U))
                         .pb(px(space::S1U))
                         .px(px(space::S2U))
-                        .text_size(px(type_scale::UI))
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.text_secondary))
-                        .child(link.group_label(lang)),
+                        .child(group_label),
                 );
+                for link in links {
+                    nav = nav.child(
+                        ui_components::render_navigation_item(
+                            link.title,
+                            link.title_label(lang),
+                            link.icon(),
+                            page == link.page,
+                            palette,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.choose_settings_page(link.page, cx)
+                        }))
+                        .on_key_down(cx.listener(
+                            move |this, e: &KeyDownEvent, _, cx| {
+                                if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                                    this.choose_settings_page(link.page, cx);
+                                    cx.stop_propagation();
+                                }
+                            },
+                        )),
+                    );
+                }
             }
-            nav = nav.child(
-                ui_components::render_navigation_item(
-                    link.title,
-                    link.title_label(lang),
-                    link.icon(),
-                    page == link.page,
-                    palette,
-                )
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.choose_settings_page(link.page, cx)),
-                )
-                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-                    if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                        this.choose_settings_page(link.page, cx);
-                        cx.stop_propagation();
-                    }
-                })),
-            );
         }
         div()
+            .id("settings-sidebar")
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .w_full()
+            .bg(rgb(palette.s1))
             .child(head)
             .child(ui_components::render_block_scroll_viewport(
                 "settings-navigation",
@@ -28422,13 +28643,37 @@ impl DeskApp {
             ))
     }
 
+    fn settings_close_button(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        ui_components::render_toolbar_icon_button(
+            "settings-overlay-close",
+            IconName::Close,
+            ui_components::nara::UiCopyKey::ShellSettingsClose.text(self.display_lang),
+            palette,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.close_settings_overlay(Some(window), cx);
+        }))
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                this.close_settings_overlay(Some(window), cx);
+                cx.stop_propagation();
+            }
+        }))
+    }
+
     fn settings_keyboard_scope(&self, panel: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         let show_index = self.show_settings_index();
         panel
             .track_focus(&self.settings_focus)
             .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
                 if this.show_global_search_modal
-                    || (!show_index && this.settings_pane.read(cx).active_field.is_some())
+                    || this.show_mobile_pairing_modal
+                    || this.show_add_account_modal
+                    || (!show_index && this.settings_has_active_editor(window, cx))
                 {
                     return;
                 }
@@ -28438,6 +28683,16 @@ impl DeskApp {
                     } else if !show_index && this.settings_pane.read(cx).app_update.guide_open {
                         this.settings_pane
                             .update(cx, |pane, cx| pane.close_app_update_guide(cx));
+                    } else if this
+                        .settings_search_input
+                        .read(cx)
+                        .focus_handle
+                        .is_focused(window)
+                        && !this.settings_search_query.is_empty()
+                    {
+                        this.settings_search_input.update(cx, |input, cx| {
+                            input.clear(cx);
+                        });
                     } else {
                         this.back_from_settings(window, cx);
                     }
@@ -28451,32 +28706,162 @@ impl DeskApp {
             }))
     }
 
-    fn settings_find_button(
-        &self,
+    fn render_settings_overlay(
+        &mut self,
         palette: &'static ThemePalette,
+        viewport_width: f32,
+        viewport_height: f32,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        ui_components::render_settings_button(
-            "settings-find",
-            ui_components::nara::UiCopyKey::ShellSettingsSearch.text(self.display_lang),
-            palette,
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx)))
-    }
+    ) -> Option<gpui::AnyElement> {
+        if !self.settings_open {
+            return None;
+        }
+        let lang = self.display_lang;
+        self.settings_search_input.update(cx, |input, _| {
+            input.set_appearance(palette, lang);
+        });
+        let layout =
+            settings_overlay::compute_settings_overlay_layout(viewport_width, viewport_height);
+        self.settings_single_column = layout.single_column;
+        let show_index = self.show_settings_index();
+        let show_nav = !layout.single_column || show_index;
+        let show_detail = !layout.single_column || !show_index;
 
-    fn settings_back_button(
-        &self,
-        palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        ui_components::render_settings_button(
-            "settings-back",
-            self.display_lang.text("돌아가기", "Back"),
-            palette,
+        if self.settings_page == SettingsPage::ReviewOutcomes && show_detail {
+            self.sync_review_outcomes(cx);
+        }
+
+        let mut content = div()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_row()
+            .overflow_hidden();
+
+        if show_nav {
+            let nav_pane =
+                self.render_settings_navigation(palette, layout.single_column && show_index, cx);
+            content = content.child(
+                div()
+                    .w(px(layout.nav_width_px))
+                    .h_full()
+                    .min_h_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .when(!layout.single_column, |d| {
+                        d.border_r_1().border_color(rgba(palette.line))
+                    })
+                    .child(nav_pane),
+            );
+        }
+
+        if show_detail {
+            let current = SettingsLink::current(self.settings_page);
+            let detail_header = div()
+                .id("settings-modal-header")
+                .w_full()
+                .h(px(theme::nara_layout::SETTINGS_OVERLAY_HEADER_HEIGHT_PX))
+                .px(px(space::S5U))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .when(layout.single_column, |row| {
+                            row.child(
+                                ui_components::render_settings_button(
+                                    "settings-back",
+                                    ui_components::nara::UiCopyKey::SettingsBackToList.text(lang),
+                                    palette,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.back_from_settings(window, cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(type_scale::H2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(current.title_label(lang)),
+                        ),
+                )
+                .child(self.settings_close_button(palette, cx));
+
+            let body = self.render_settings_body(palette, layout.width_px, window, cx);
+            let mut detail_col = div()
+                .id("settings-detail-pane")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(detail_header);
+            if self.connection_mode.is_remote() {
+                detail_col = detail_col.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(space::S5U))
+                        .py(px(space::legacy::PX7))
+                        .bg(rgb(palette.s2))
+                        .border_b_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg2))
+                                .child(
+                                    ui_components::nara::UiCopyKey::SettingsRemoteLocalOnlyNotice
+                                        .text(lang),
+                                ),
+                        )
+                        .child(render_remote_local_only_badge(palette)),
+                );
+            }
+            detail_col = detail_col.child(body);
+            content = content.child(detail_col);
+        }
+
+        let scoped = self.settings_keyboard_scope(content, cx);
+        let weak = cx.weak_entity();
+        Some(
+            settings_overlay::render_settings_overlay_shell(
+                scoped.into_any_element(),
+                layout,
+                palette,
+                move |app| {
+                    let _ = weak.update(app, |this, cx| {
+                        this.close_settings_overlay(None, cx);
+                    });
+                },
+            )
+            .into_any_element(),
         )
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.back_from_settings(window, cx);
-        }))
     }
 
     fn render_connections_hub(
@@ -28570,6 +28955,12 @@ impl DeskApp {
                     on_select_action_mode: std::rc::Rc::new(move |mode, _, cx| {
                         let _ = weak_mode.update(cx, |this, cx| {
                             this.external_bots_hub.set_action_mode(mode);
+                            let enabled = !this.external_bots_hub.is_busy()
+                                && this.external_bots_hub.pairing_supported();
+                            this.external_bot_inputs.update(cx, |inputs, cx| {
+                                inputs.set_interaction_gate(mode, enabled);
+                                cx.notify();
+                            });
                             cx.notify();
                         });
                     }),
@@ -28612,6 +29003,11 @@ impl DeskApp {
                                     }
                                 };
                             let seq = this.external_bots_hub.begin_pairing_code_issue();
+                            let mode = this.external_bots_hub.action_mode;
+                            this.external_bot_inputs.update(cx, |inputs, cx| {
+                                inputs.set_interaction_gate(mode, false);
+                                cx.notify();
+                            });
                             this.backend.issue_external_bot_pairing_code(
                                 seq,
                                 allowed_room_ids,
@@ -28631,7 +29027,7 @@ impl DeskApp {
                             cx.notify();
                         });
                     }),
-                    on_copy_code: std::rc::Rc::new(move |code, _, cx| {
+                    on_copy_code: std::rc::Rc::new(move |mut code, _, cx| {
                         let _ = weak_copy.update(cx, |this, cx| {
                             let expired =
                                 this.external_bots_hub
@@ -28644,10 +29040,12 @@ impl DeskApp {
                                         )
                                     });
                             if expired {
+                                desk_protocol::secret_requests::wipe_string(&mut code);
                                 cx.notify();
                                 return;
                             }
-                            cx.write_to_clipboard(ClipboardItem::new_string(code));
+                            cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                            desk_protocol::secret_requests::wipe_string(&mut code);
                             this.external_bots_hub.code_copied = true;
                             this.external_bots_hub.action_notice =
                                 Some("참여 키를 클립보드에 복사했습니다.".to_string());
@@ -28657,8 +29055,7 @@ impl DeskApp {
                     }),
                     on_dismiss_code: std::rc::Rc::new(move |_, cx| {
                         let _ = weak_dismiss.update(cx, |this, cx| {
-                            this.external_bots_hub.issued_code = None;
-                            this.external_bots_hub.code_copied = false;
+                            this.external_bots_hub.clear_issued_code();
                             cx.notify();
                         });
                     }),
@@ -28687,6 +29084,11 @@ impl DeskApp {
                                 .external_bots_hub
                                 .begin_confirmed_pair(now_epoch_ms(), blocked)
                             {
+                                let mode = this.external_bots_hub.action_mode;
+                                this.external_bot_inputs.update(cx, |inputs, cx| {
+                                    inputs.set_interaction_gate(mode, false);
+                                    cx.notify();
+                                });
                                 this.backend.pair_external_bot(seq, req);
                             }
                             cx.notify();
@@ -28800,11 +29202,16 @@ impl DeskApp {
             .flex()
             .flex_col()
             .overflow_hidden();
-        let body = self.settings_keyboard_scope(body, cx);
         let page = self.settings_page;
         let current = SettingsLink::current(page);
-        let wide_content =
-            current.uses_wide_content(viewport_width, self.workspace_rail_width(viewport_width));
+        let wide_content = current.uses_wide_content(
+            viewport_width,
+            if self.settings_single_column {
+                0.0
+            } else {
+                theme::nara_layout::SETTINGS_OVERLAY_NAV_WIDTH_PX
+            },
+        );
         if page == SettingsPage::Connections {
             return body.child(self.render_connections_hub(palette, wide_content, window, cx));
         }
@@ -29294,9 +29701,10 @@ impl DeskApp {
                 )
         });
 
-        let mobile_pairing_card = (page == SettingsPage::Native(SettingsTab::UpdatesNetwork)).then(|| {
+        let devices_section = (page == SettingsPage::Devices).then(|| {
             let mobile_state = self.mobile_pairing_view.read(cx);
-            let device_count = mobile_state.network.devices.len();
+            let devices = mobile_state.network.devices.clone();
+            let device_count = devices.len();
             let ts_enabled = mobile_state.tailscale.as_ref().is_some_and(|t| t.enabled);
             let status_badge = if device_count > 0 {
                 status_pill(
@@ -29306,12 +29714,23 @@ impl DeskApp {
                     StatusTone::Done,
                 )
             } else if ts_enabled {
-                status_pill(palette, "●", lang.text("Tailscale 활성", "Tailscale on"), StatusTone::Done)
+                status_pill(
+                    palette,
+                    "●",
+                    lang.text("Tailscale 활성", "Tailscale on"),
+                    StatusTone::Done,
+                )
             } else {
-                status_pill(palette, "●", lang.text("QR 페어링 대기", "Waiting for QR pairing"), StatusTone::Idle)
+                status_pill(
+                    palette,
+                    "●",
+                    lang.text("QR 페어링 대기", "Waiting for QR pairing"),
+                    StatusTone::Idle,
+                )
             };
             let (pair_bg, pair_fg) = primary_action_style(palette, true);
-            div()
+            let mut card = div()
+                .id("settings-devices-card")
                 .relative()
                 .w_full()
                 .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
@@ -29323,61 +29742,119 @@ impl DeskApp {
                 .border_color(rgba(palette.border_subtle))
                 .shadow(palette.lift_1())
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
+                .flex_col()
                 .gap(px(space::S3U))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(dim::legacy::D220))
+                        .w_full()
                         .flex()
-                        .flex_col()
-                        .gap(px(space::legacy::PX3))
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S3U))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(dim::legacy::D220))
                                 .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(space::S2U))
+                                .flex_col()
+                                .gap(px(space::legacy::PX3))
                                 .child(
                                     div()
-                                        .text_size(px(type_scale::legacy::T13))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.text_primary))
-                                        .child(lang.text("모바일 기기 연결", "Connect mobile device")),
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(space::S2U))
+                                        .child(
+                                            div()
+                                                .text_size(px(type_scale::legacy::T13))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette.text_primary))
+                                                .child(lang.text("연결한 기기", "Paired devices")),
+                                        )
+                                        .child(status_badge),
                                 )
-                                .child(status_badge),
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::legacy::T11_5))
+                                        .text_color(rgb(palette.text_tertiary))
+                                        .child(lang.text(
+                                            "원격 접속(Tailscale HTTPS)은 직접 켜기 전까지 꺼져 있습니다.",
+                                            "Remote access (Tailscale HTTPS) stays off until you turn it on.",
+                                        )),
+                                ),
                         )
                         .child(
                             div()
+                                .id("settings-open-mobile-pairing")
+                                .flex_shrink_0()
+                                .px(px(space::S3U))
+                                .py(px(space::legacy::PX6_5))
+                                .rounded(px(radius::MD))
+                                .bg(pair_bg)
+                                .hover(|s| s.shadow(palette.lift_2()))
+                                .active(|s| s.shadow(palette.lift_1()))
+                                .shadow(palette.lift_1())
                                 .text_size(px(type_scale::legacy::T11_5))
-                                .text_color(rgb(palette.text_tertiary))
-                                .child(lang.text("QR 코드 스캔, Tailscale HTTPS 원격 접속, 페어링된 모바일 기기 관리를 엽니다.", "Opens QR scanning, Tailscale HTTPS remote access, and paired device management.")),
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pair_fg)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, _cx| {
+                                    let _ = this.backend.ui_tx.try_send(BackendMsg::OpenMobilePairing);
+                                }))
+                                .child(lang.text("휴대폰 연결", "Connect phone")),
                         ),
-                )
-                .child(
-                    div()
-                        .id("settings-open-mobile-pairing")
-                        .flex_shrink_0()
-                        .px(px(space::S3U))
-                        .py(px(space::legacy::PX6_5))
-                        .rounded(px(radius::MD))
-                        .bg(pair_bg)
-                        .hover(|s| s.shadow(palette.lift_2()))
-                        .active(|s| s.shadow(palette.lift_1()))
-                        .shadow(palette.lift_1())
-                        .text_size(px(type_scale::legacy::T11_5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pair_fg)
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, _cx| {
-                            let _ = this.backend.ui_tx.try_send(BackendMsg::OpenMobilePairing);
-                        }))
-                        .child(lang.text("모바일 기기 연결", "Connect mobile device")),
-                )
+                );
+            if !devices.is_empty() {
+                let mut list = div().w_full().flex().flex_col().gap(px(space::S1_5U));
+                for device in devices {
+                    let name = ui_components::format_remote_device_name(&device.label, lang);
+                    let scope = ui_components::render_device_scope_pill(
+                        palette,
+                        device.scope.as_deref(),
+                        lang,
+                    );
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .px(px(space::S3U))
+                            .py(px(space::S2U))
+                            .rounded(px(radius::LG))
+                            .bg(rgb(palette.s2))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(type_scale::UI))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg))
+                                    .child(name),
+                            )
+                            .child(scope),
+                    );
+                }
+                card = card.child(list);
+            }
+            card
         });
+
+        let mobile_pairing_card =
+            (page == SettingsPage::Native(SettingsTab::UpdatesNetwork)).then(|| {
+                ui_components::render_secondary_button(
+                    "settings-go-devices",
+                    lang.text("휴대폰과 기기 연결 열기 →", "Open phone & device pairing →"),
+                    palette,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.choose_settings_page(SettingsPage::Devices, cx);
+                }))
+            });
 
         let reports_card = (page == SettingsPage::Usage).then(|| {
             let (rep_bg, rep_fg) = primary_action_style(palette, true);
@@ -29480,14 +29957,6 @@ impl DeskApp {
             .flex()
             .flex_col()
             .gap(px(space::S3_5U))
-            .when(!self.surface_state.connection.connected, |body| {
-                body.child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg2))
-                        .child(lang.text("오프라인 · 다시 연결한 뒤 최신 설정을 확인하세요.", "Offline · Reconnect, then check the latest settings.")),
-                )
-            })
             .children(coding_workflow_card)
             .children(reports_card)
             .when(page == SettingsPage::ReviewOutcomes, |body| {
@@ -29495,6 +29964,7 @@ impl DeskApp {
             })
             .children(agent_config_card)
             .children(provider_accounts_section)
+            .children(devices_section)
             .children(mobile_pairing_card)
             .when(page == SettingsPage::Bots, |body| {
                 body.child(
@@ -29585,14 +30055,31 @@ impl DeskApp {
                 body.child(self.render_factory_settings_card(palette, cx))
                     .child(self.render_self_improvement_settings_card(palette, cx))
                     .child(
-                        ui_components::render_secondary_button(
-                            "settings-automations",
-                            lang.text("자동화와 예약 작업", "Automations and schedules"),
-                            palette,
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_session_submode(CenterMode::Automations, window, cx);
-                        })),
+                        ui_components::render_wrap_row_tight()
+                            .child(
+                                ui_components::render_secondary_button(
+                                    "settings-schedule",
+                                    lang.text("예약 일정 열기", "Open schedules"),
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_session_submode(CenterMode::Schedule, window, cx);
+                                })),
+                            )
+                            .child(
+                                ui_components::render_secondary_button(
+                                    "settings-automations",
+                                    lang.text("자동화와 예약 작업", "Automations and schedules"),
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.switch_session_submode(
+                                        CenterMode::Automations,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                            ),
                     )
             })
             .when(
@@ -29741,13 +30228,270 @@ impl DeskApp {
         cx.notify();
     }
 
+    pub(crate) fn is_host_notice_bar_compact(center_width: f32) -> bool {
+        center_width < theme::nara_layout::HOST_BAR_MAX_WIDTH_PX + space::S8U
+    }
+
+    pub(crate) fn resolve_host_notice_center_width(
+        workspace_width: f32,
+        fold_tier: ui_components::nara::NaraDesktopTier,
+        workflow_drawer_open: bool,
+        show_diff_drawer: bool,
+        show_wide_media_drawer: bool,
+        overview_side: bool,
+    ) -> f32 {
+        if fold_tier != ui_components::nara::NaraDesktopTier::Wide {
+            return workspace_width;
+        }
+        if workflow_drawer_open {
+            if workspace_width < 760.0 {
+                return workspace_width;
+            }
+            return (workspace_width - dim::legacy::D288).max(theme::nara_layout::ZERO_PX);
+        }
+        if show_diff_drawer {
+            return match resolve_right_drawer_layout(workspace_width, DIFF_PANE_WIDTH_PX) {
+                media_preview::RightDrawerLayout::Side { width_px } => {
+                    (workspace_width - width_px).max(theme::nara_layout::ZERO_PX)
+                }
+                media_preview::RightDrawerLayout::Stacked { .. } => workspace_width,
+            };
+        }
+        if show_wide_media_drawer {
+            return match resolve_right_drawer_layout(workspace_width, IMAGE_PREVIEW_PANE_WIDTH_PX) {
+                media_preview::RightDrawerLayout::Side { width_px } => {
+                    (workspace_width - width_px).max(theme::nara_layout::ZERO_PX)
+                }
+                media_preview::RightDrawerLayout::Stacked { .. } => workspace_width,
+            };
+        }
+        if overview_side {
+            return (workspace_width - theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX)
+                .max(theme::nara_layout::ZERO_PX);
+        }
+        workspace_width
+    }
+
+    pub(crate) fn render_host_notice_banner(
+        &self,
+        center_width: f32,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let host_device_id = self.host_alert_device_id();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let notice = self
+            .surface_state
+            .visible_host_resource_notice(&host_device_id, now_ms)?;
+        let menu_open = self.surface_state.host_alert_menu_open;
+        let can_expand = notice.can_snooze || notice.reason.is_some();
+        let host_bar_compact = Self::is_host_notice_bar_compact(center_width);
+        let host_probe = self.thread_pane.read(cx).layout_probe.clone();
+        let mut action_items: Vec<gpui::AnyElement> = Vec::new();
+        if notice.can_free_disk {
+            action_items.push(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(self.display_lang.text("공간 비우기", "Free space"))
+                    .into_any_element(),
+            );
+        }
+        if can_expand {
+            action_items.push(
+                div()
+                    .id("host-alert-more")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.surface_state.host_alert_menu_open =
+                            !this.surface_state.host_alert_menu_open;
+                        cx.notify();
+                    }))
+                    .child(if menu_open {
+                        self.display_lang.text("접기", "Less")
+                    } else {
+                        self.display_lang.text("더 보기", "More")
+                    })
+                    .into_any_element(),
+            );
+        }
+        let trailing_action = (!action_items.is_empty()).then(|| {
+            div()
+                .flex_shrink_0()
+                .when_some(host_probe.clone(), |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let (Ok(mut map), Some(bounds)) =
+                            (probe.lock(), children.first().copied())
+                        {
+                            map.insert("host-notice-action", bounds);
+                        }
+                    })
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .children(action_items),
+                )
+                .into_any_element()
+        });
+        let expanded_slot = (can_expand && menu_open).then(|| {
+            let reason_el = notice.reason.as_ref().map(|reason| {
+                let el = div()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(reason.clone());
+                if host_bar_compact {
+                    el.w_full()
+                } else {
+                    el.flex_1().min_w_0()
+                }
+            });
+            let snooze_el = notice.can_snooze.then(|| {
+                let device_clear = host_device_id.clone();
+                let device_hour = host_device_id.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .when(host_bar_compact, |row| row.flex_wrap())
+                    .when(!host_bar_compact, |row| row.flex_shrink_0())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(
+                                self.display_lang
+                                    .text("이 기기에서 숨기기", "Hide on this device"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("host-alert-snooze-clear")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s3))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.surface_state
+                                    .snooze_host_alert_until_clear(&device_clear);
+                                cx.notify();
+                            }))
+                            .child(self.display_lang.text("풀릴 때까지", "Until it clears")),
+                    )
+                    .child(
+                        div()
+                            .id("host-alert-snooze-hour")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s3))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let now_ms = chrono::Utc::now().timestamp_millis();
+                                if this
+                                    .surface_state
+                                    .snooze_host_alert_for_hour(&device_hour, now_ms)
+                                {
+                                    this.schedule_host_alert_expiry(cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(self.display_lang.text("1시간", "1 hour")),
+                    )
+            });
+            let content = if host_bar_compact {
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1U))
+                    .children(reason_el)
+                    .children(snooze_el)
+            } else {
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .children(reason_el)
+                    .children(snooze_el)
+            };
+            div()
+                .w_full()
+                .when_some(host_probe.clone(), |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let (Ok(mut map), Some(bounds)) =
+                            (probe.lock(), children.first().copied())
+                        {
+                            map.insert("host-notice-expanded", bounds);
+                        }
+                    })
+                })
+                .child(content)
+                .into_any_element()
+        });
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(space::S4U))
+                .flex()
+                .justify_center()
+                .when_some(host_probe, |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let (Ok(mut map), Some(bounds)) =
+                            (probe.lock(), children.first().copied())
+                        {
+                            map.insert("host-notice-banner", bounds);
+                        }
+                    })
+                })
+                .child(ui_components::nara::nara_host_notice_bar_with_actions(
+                    &notice,
+                    trailing_action,
+                    expanded_slot,
+                    host_bar_compact,
+                    palette,
+                ))
+                .into_any_element(),
+        )
+    }
+
     fn render_mode_body(
         &mut self,
         palette: &'static ThemePalette,
         confirm_count: usize,
         viewport_width: f32,
         viewport_height: f32,
-        host_notice_banner: Option<gpui::AnyElement>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -29807,13 +30551,7 @@ impl DeskApp {
             }
             CenterMode::StudiosThink => render_fill_clip().child(self.studios_think_pane.clone()),
             CenterMode::AgentConfig => render_fill_clip().child(self.agent_config_pane.clone()),
-            CenterMode::Settings if self.show_settings_index() => render_fill_clip(),
-            CenterMode::Settings => {
-                if self.settings_page == SettingsPage::ReviewOutcomes {
-                    self.sync_review_outcomes(cx);
-                }
-                self.render_settings_body(palette, viewport_width, window, cx)
-            }
+            CenterMode::Settings => self.render_home_body(palette, viewport_height, cx),
         };
 
         let is_chat_workspace = matches!(
@@ -29886,8 +30624,26 @@ impl DeskApp {
         });
         let unavailable = matches!(&self.workflow_drawer, WorkflowDrawer::Unavailable(sid)
             if self.is_workflow_chat() && sid == &self.active_session_id && progress.is_none());
+        let workspace_width =
+            available_workspace_width(viewport_width, self.workspace_rail_width(viewport_width));
+        let fold_tier =
+            ui_components::nara::NaraDesktopTier::from_viewport(viewport_width, viewport_height);
+        let workflow_drawer_open = (progress.is_some() && detail.is_some())
+            || session_flow_detail_open
+            || session_artifacts_detail_open;
+        let show_wide_media_drawer = (active_right_panel == ActiveRightPanel::ImagePreview
+            && self.right_panel.image_preview.is_some())
+            || active_right_panel == ActiveRightPanel::LiveSurface;
+        let host_center_width = Self::resolve_host_notice_center_width(
+            workspace_width,
+            fold_tier,
+            workflow_drawer_open,
+            show_diff_drawer,
+            show_wide_media_drawer,
+            overview == overview_rail::OverviewPlacement::Side,
+        );
         let mut center = center;
-        if let Some(banner) = host_notice_banner {
+        if let Some(banner) = self.render_host_notice_banner(host_center_width, palette, cx) {
             center = render_fill_column().child(banner).child(center);
         }
         if let Some(progress) = progress {
@@ -30072,25 +30828,240 @@ impl DeskApp {
                 .live_surface_panel
                 .update(cx, |p, cx| p.render_right_panel(palette, cx))
                 .into_any_element();
-            if fold_tier != ui_components::nara::NaraDesktopTier::Wide {
-                return Self::render_overlay_right_drawer(
-                    center,
-                    panel,
-                    fold_tier,
-                    viewport_width,
-                    palette,
-                );
-            }
-            let layout = resolve_right_drawer_layout(workspace_width, IMAGE_PREVIEW_PANE_WIDTH_PX);
-            return wrap_animated_right_drawer(
-                center,
-                panel,
-                layout,
-                palette,
-                "live-surface-drawer-slide",
-                "live-surface-drawer-stacked-fade",
-                motion::legacy::RATIO0_76,
+            let overview_w = if overview == overview_rail::OverviewPlacement::Side {
+                theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+            } else {
+                theme::nara_layout::ZERO_PX
+            };
+            let mirror_workspace_width = available_workspace_width(
+                viewport_width,
+                self.workspace_rail_width_for_viewport(viewport_width, viewport_height)
+                    + overview_w,
             );
+            let with_mirror = if fold_tier != ui_components::nara::NaraDesktopTier::Wide {
+                self.live_surface_resize_drag = None;
+                Self::render_overlay_right_drawer(center, panel, fold_tier, viewport_width, palette)
+            } else {
+                let layout = resolve_resizable_right_drawer_layout(
+                    mirror_workspace_width,
+                    self.live_surface_width_px,
+                    LIVE_SURFACE_MIN_WIDTH_PX,
+                    LIVE_SURFACE_MAX_WIDTH_PX,
+                );
+                if let RightDrawerLayout::Side { width_px } = layout {
+                    let is_dragging = self.live_surface_resize_drag.is_some();
+                    let focus_handle = self.live_surface_resize_focus.clone();
+                    let resize_handle = div()
+                        .id("live-surface-resize-handle")
+                        .track_focus(&focus_handle)
+                        .absolute()
+                        .top(px(theme::nara_layout::ZERO_PX))
+                        .bottom(px(theme::nara_layout::ZERO_PX))
+                        .left(px(theme::nara_layout::ZERO_PX))
+                        .w(px(space::S1_5U))
+                        .cursor(gpui::CursorStyle::ResizeLeftRight)
+                        .hover(|s| s.bg(rgba(palette.hov)))
+                        .focus(|s| s.bg(palette.active_border()))
+                        .when(is_dragging, |s| s.bg(palette.active_border()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                this.live_surface_resize_drag =
+                                    Some((f32::from(event.position.x), width_px));
+                                this.live_surface_resize_focus.focus(window);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .on_key_down(cx.listener(
+                            move |this, event: &gpui::KeyDownEvent, _, cx| {
+                                let step = if event.keystroke.modifiers.shift {
+                                    LIVE_SURFACE_RESIZE_STEP_PX + LIVE_SURFACE_RESIZE_STEP_PX
+                                } else {
+                                    LIVE_SURFACE_RESIZE_STEP_PX
+                                };
+                                let key = event.keystroke.key.as_str();
+                                let base_sidebar = if this.show_sidebar {
+                                    theme::nara_layout::sidebar_width_for_viewport(
+                                        viewport_width,
+                                        viewport_height,
+                                    )
+                                } else {
+                                    theme::nara_layout::ZERO_PX
+                                };
+                                let max_avail = available_workspace_width(
+                                    viewport_width,
+                                    live_surface_effective_sidebar_width(
+                                        viewport_width,
+                                        base_sidebar,
+                                        overview_w,
+                                        LIVE_SURFACE_MAX_WIDTH_PX,
+                                    ) + overview_w,
+                                );
+                                match key {
+                                    "left" => {
+                                        let desired = width_px + step;
+                                        let eff_avail = available_workspace_width(
+                                            viewport_width,
+                                            live_surface_effective_sidebar_width(
+                                                viewport_width,
+                                                base_sidebar,
+                                                overview_w,
+                                                desired,
+                                            ) + overview_w,
+                                        );
+                                        this.live_surface_width_px = step_right_drawer_width(
+                                            width_px,
+                                            step,
+                                            eff_avail,
+                                            LIVE_SURFACE_MIN_WIDTH_PX,
+                                            LIVE_SURFACE_MAX_WIDTH_PX,
+                                        );
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                    "right" => {
+                                        let desired = width_px - step;
+                                        let eff_avail = available_workspace_width(
+                                            viewport_width,
+                                            live_surface_effective_sidebar_width(
+                                                viewport_width,
+                                                base_sidebar,
+                                                overview_w,
+                                                desired,
+                                            ) + overview_w,
+                                        );
+                                        this.live_surface_width_px = step_right_drawer_width(
+                                            width_px,
+                                            -step,
+                                            eff_avail,
+                                            LIVE_SURFACE_MIN_WIDTH_PX,
+                                            LIVE_SURFACE_MAX_WIDTH_PX,
+                                        );
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                    "home" => {
+                                        this.live_surface_width_px = clamp_right_drawer_width(
+                                            max_avail,
+                                            max_side_right_drawer_width(
+                                                max_avail,
+                                                LIVE_SURFACE_MAX_WIDTH_PX,
+                                            ),
+                                            LIVE_SURFACE_MIN_WIDTH_PX,
+                                            LIVE_SURFACE_MAX_WIDTH_PX,
+                                        );
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                    "end" => {
+                                        this.live_surface_width_px = clamp_right_drawer_width(
+                                            mirror_workspace_width,
+                                            LIVE_SURFACE_MIN_WIDTH_PX,
+                                            LIVE_SURFACE_MIN_WIDTH_PX,
+                                            LIVE_SURFACE_MAX_WIDTH_PX,
+                                        );
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                    "enter" | "space" => {
+                                        let eff_avail = available_workspace_width(
+                                            viewport_width,
+                                            live_surface_effective_sidebar_width(
+                                                viewport_width,
+                                                base_sidebar,
+                                                overview_w,
+                                                LIVE_SURFACE_DEFAULT_WIDTH_PX,
+                                            ) + overview_w,
+                                        );
+                                        this.live_surface_width_px = clamp_right_drawer_width(
+                                            eff_avail,
+                                            LIVE_SURFACE_DEFAULT_WIDTH_PX,
+                                            LIVE_SURFACE_MIN_WIDTH_PX,
+                                            LIVE_SURFACE_MAX_WIDTH_PX,
+                                        );
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                    "escape" => {
+                                        if let Some((_, start_w)) =
+                                            this.live_surface_resize_drag.take()
+                                        {
+                                            this.live_surface_width_px = start_w;
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            },
+                        ));
+                    let resizable_panel = div()
+                        .relative()
+                        .size_full()
+                        .min_h_0()
+                        .child(panel)
+                        .child(resize_handle)
+                        .into_any_element();
+                    if is_dragging {
+                        let drawer_slot = div()
+                            .h_full()
+                            .min_h_0()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .w(px(width_px))
+                            .child(resizable_panel)
+                            .into_any_element();
+                        right_drawer_container(center, drawer_slot, layout)
+                    } else {
+                        wrap_animated_right_drawer(
+                            center,
+                            resizable_panel,
+                            layout,
+                            palette,
+                            "live-surface-drawer-slide",
+                            "live-surface-drawer-stacked-fade",
+                            motion::legacy::RATIO0_76,
+                        )
+                    }
+                } else {
+                    self.live_surface_resize_drag = None;
+                    wrap_animated_right_drawer(
+                        center,
+                        panel,
+                        layout,
+                        palette,
+                        "live-surface-drawer-slide",
+                        "live-surface-drawer-stacked-fade",
+                        motion::legacy::RATIO0_76,
+                    )
+                }
+            };
+            let stack_height =
+                (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
+                    .max(theme::nara_layout::ZERO_PX);
+            let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
+            let overview_card = self.render_overview(
+                confirm_count,
+                viewport_height,
+                None,
+                pip_collapsed,
+                palette,
+                cx,
+            );
+            let mirror_overview_placement =
+                if fold_tier == ui_components::nara::NaraDesktopTier::Wide {
+                    overview
+                } else {
+                    overview_rail::OverviewPlacement::Hidden
+                };
+            return render_fill_row_clip()
+                .relative()
+                .child(Self::place_overview(
+                    with_mirror,
+                    overview_card,
+                    mirror_overview_placement,
+                ));
         }
 
         let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
@@ -30213,22 +31184,21 @@ impl DeskApp {
     fn shell_footer_layout(&self, viewport_width: f32, confirm_count: usize) -> ShellFooterLayout {
         let mut meters = self.provider_accounts_state.status_bar_meters();
         let rail_width = self.workspace_rail_width(viewport_width);
-        let models_open = self.center_mode == CenterMode::Settings
+        let models_open = self.settings_open
             && !self.show_settings_index()
             && self.settings_page == SettingsPage::Native(SettingsTab::Models);
-        let subscriptions =
-            if (rail_width > 0. && self.center_mode != CenterMode::Settings) || models_open {
-                subscription_rail::groups(
-                    &self.provider_accounts_state,
-                    &mut meters,
-                    self.active_session_id
-                        .as_ref()
-                        .and_then(|id| self.sessions_meta.get(id))
-                        .and_then(|s| s.account_id.as_deref().map(|id| (s.provider.as_str(), id))),
-                )
-            } else {
-                Vec::new()
-            };
+        let subscriptions = if rail_width > 0. || models_open {
+            subscription_rail::groups(
+                &self.provider_accounts_state,
+                &mut meters,
+                self.active_session_id
+                    .as_ref()
+                    .and_then(|id| self.sessions_meta.get(id))
+                    .and_then(|s| s.account_id.as_deref().map(|id| (s.provider.as_str(), id))),
+            )
+        } else {
+            Vec::new()
+        };
         let footer_height = status_bar_height(
             self.reconnecting()
                 || self.connection_mode.is_remote()
@@ -30250,6 +31220,7 @@ impl DeskApp {
     }
 }
 
+#[cfg(test)]
 fn is_settings_sidebar_active(mode: CenterMode) -> bool {
     mode == CenterMode::Settings
 }
@@ -30729,6 +31700,28 @@ fn status_bar_connection_copy(has_error: bool) -> &'static str {
     } else {
         ""
     }
+}
+
+const DISCONNECTED_NEW_TASK_ERROR: &str = "연결이 끊겨 새 작업을 시작할 수 없습니다.";
+
+fn should_render_server_error_banner(
+    disconnect_banner_shown: bool,
+    server_error: &str,
+    disconnect_reason: Option<&str>,
+    cloud_hosts_load_error: Option<&str>,
+) -> bool {
+    if !disconnect_banner_shown {
+        return true;
+    }
+    if cloud_hosts_load_error.is_some_and(|reg_err| reg_err == server_error) {
+        return true;
+    }
+    if disconnect_reason.is_some_and(|reason| reason == server_error) {
+        return false;
+    }
+    server_error != DISCONNECTED_NEW_TASK_ERROR
+        && server_error
+            != crate::banners::format_connection_error_ko("Not connected to Nara server")
 }
 
 fn status_bar_height(
@@ -31372,9 +32365,46 @@ impl Render for DeskApp {
         {
             focus.focus(window);
         }
-        if self.pending_settings_focus && self.center_mode == CenterMode::Settings {
+        if self.pending_settings_search_focus && self.settings_open {
+            self.pending_settings_search_focus = false;
             self.pending_settings_focus = false;
+            if self.settings_return_focus.is_none() {
+                let current_focus = window.focused(cx);
+                let inside_settings = self.settings_focus.contains_focused(window, cx)
+                    || self
+                        .settings_search_input
+                        .read(cx)
+                        .focus_handle
+                        .is_focused(window);
+                if !inside_settings {
+                    self.settings_return_focus = current_focus;
+                }
+            }
+            self.settings_search_input
+                .read(cx)
+                .focus_handle
+                .focus(window);
+        } else if self.pending_settings_focus && self.settings_open {
+            self.pending_settings_focus = false;
+            if self.settings_return_focus.is_none() {
+                let current_focus = window.focused(cx);
+                let inside_settings = self.settings_focus.contains_focused(window, cx)
+                    || self
+                        .settings_search_input
+                        .read(cx)
+                        .focus_handle
+                        .is_focused(window);
+                if !inside_settings {
+                    self.settings_return_focus = current_focus;
+                }
+            }
             self.settings_focus.focus(window);
+        }
+        if !self.settings_open && self.pending_settings_return_focus {
+            self.pending_settings_return_focus = false;
+            if let Some(focus) = self.settings_return_focus.take() {
+                focus.focus(window);
+            }
         }
         if self.pending_global_search_focus {
             self.pending_global_search_focus = false;
@@ -31450,8 +32480,16 @@ impl Render for DeskApp {
         let viewport_width: f32 = window.viewport_size().width.into();
         let viewport_height: f32 = window.viewport_size().height.into();
         self.sync_nara_fold(viewport_width, viewport_height, cx);
-        self.settings_single_column =
-            viewport_width <= dim::legacy::D720 || viewport_height <= dim::legacy::D540;
+        let next_single_column =
+            settings_overlay::compute_settings_overlay_layout(viewport_width, viewport_height)
+                .single_column;
+        if self.settings_single_column != next_single_column {
+            self.settings_single_column = next_single_column;
+            if self.settings_open && !self.non_settings_modal_open() {
+                self.end_settings_editing(cx);
+                self.settings_focus.focus(window);
+            }
+        }
 
         let mut workspace_col = div()
             .relative()
@@ -31462,18 +32500,20 @@ impl Render for DeskApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .when(!self.show_settings_index(), |column| {
-                column.child(self.render_top_header(viewport_width, palette, confirm_count, cx))
-            });
+            .child(self.render_top_header(viewport_width, palette, confirm_count, cx));
 
-        if let Some(banner) = render_disconnect_banner(&self.surface_state.connection, palette, {
-            let ui_tx = self.backend.ui_tx.clone();
-            move || {
-                let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
-            }
-        }) {
+        let disconnect_banner_shown = if let Some(banner) =
+            render_disconnect_banner(&self.surface_state.connection, palette, {
+                let ui_tx = self.backend.ui_tx.clone();
+                move || {
+                    let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
+                }
+            }) {
             workspace_col = workspace_col.child(banner);
-        }
+            true
+        } else {
+            false
+        };
 
         if let Some(host_banner) = render_host_mode_banner(
             &self.surface_state.host_mode,
@@ -31574,108 +32614,12 @@ impl Render for DeskApp {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.surface_state
             .observe_host_resources(&host_device_id, now_ms);
-        let mut host_notice_banner: Option<gpui::AnyElement> = None;
-        if let Some(notice) = self
-            .surface_state
-            .visible_host_resource_notice(&host_device_id, now_ms)
-        {
-            let menu_open = self.surface_state.host_alert_menu_open;
-            let snooze_slot = notice.can_snooze.then(|| {
-                let device_clear = host_device_id.clone();
-                let device_hour = host_device_id.clone();
-                let mut row = div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .child(
-                        div()
-                            .id("host-alert-more")
-                            .px(px(space::S2U))
-                            .py(px(space::S0_5U))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s2))
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg2))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.surface_state.host_alert_menu_open =
-                                    !this.surface_state.host_alert_menu_open;
-                                cx.notify();
-                            }))
-                            .child(if menu_open { "접기" } else { "더 보기" }),
-                    );
-                if menu_open {
-                    row = row
-                        .child(
-                            div()
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg3))
-                                .child("이 기기에서 숨기기"),
-                        )
-                        .child(
-                            div()
-                                .id("host-alert-snooze-clear")
-                                .px(px(space::S2U))
-                                .py(px(space::S0_5U))
-                                .rounded(px(radius::SM))
-                                .bg(rgb(palette.s3))
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.surface_state
-                                        .snooze_host_alert_until_clear(&device_clear);
-                                    cx.notify();
-                                }))
-                                .child("풀릴 때까지"),
-                        )
-                        .child(
-                            div()
-                                .id("host-alert-snooze-hour")
-                                .px(px(space::S2U))
-                                .py(px(space::S0_5U))
-                                .rounded(px(radius::SM))
-                                .bg(rgb(palette.s3))
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let now_ms = chrono::Utc::now().timestamp_millis();
-                                    if this
-                                        .surface_state
-                                        .snooze_host_alert_for_hour(&device_hour, now_ms)
-                                    {
-                                        this.schedule_host_alert_expiry(cx);
-                                    }
-                                    cx.notify();
-                                }))
-                                .child("1시간"),
-                        );
-                }
-                row.into_any_element()
-            });
-            host_notice_banner = Some(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px(px(space::S4U))
-                    .child(ui_components::nara::nara_host_notice_box_with_snooze(
-                        &notice,
-                        self.display_lang,
-                        menu_open,
-                        snooze_slot,
-                        palette,
-                    ))
-                    .into_any_element(),
-            );
-        }
 
         let unavailable_caps = collect_unavailable_capabilities(
             self.capabilities.as_ref(),
             workspace_capabilities(
                 self.center_mode,
+                self.settings_open,
                 self.settings_page,
                 self.project_tab,
                 self.bots_pane.read(cx).viewing_pages(),
@@ -31688,7 +32632,14 @@ impl Render for DeskApp {
             workspace_col = workspace_col.child(cap_banner);
         }
 
-        if let Some(err) = self.server_error.clone() {
+        if let Some(err) = self.server_error.clone()
+            && should_render_server_error_banner(
+                disconnect_banner_shown,
+                &err,
+                self.surface_state.connection.disconnect_reason.as_deref(),
+                self.cloud_hosts_load_error.as_deref(),
+            )
+        {
             workspace_col = workspace_col.child(self.render_server_error_banner(&err, palette, cx));
         }
 
@@ -31791,7 +32742,7 @@ impl Render for DeskApp {
             workspace_col = workspace_col.child(strip);
         }
 
-        if self.connection_mode.is_remote() && self.center_mode == CenterMode::Settings {
+        if self.connection_mode.is_remote() && self.center_mode == CenterMode::Connections {
             workspace_col = workspace_col.child(
                 div()
                     .w_full()
@@ -31832,6 +32783,7 @@ impl Render for DeskApp {
                 move |cx| {
                     let pid = view_pid.clone();
                     app_view.update(cx, |this, cx| {
+                        this.dismiss_settings_for_navigation(cx);
                         this.active_project_id = Some(pid.clone());
                         this.center_mode = CenterMode::Project;
                         this.last_workspace_mode = CenterMode::Project;
@@ -31874,7 +32826,6 @@ impl Render for DeskApp {
             confirm_count,
             viewport_width,
             viewport_height,
-            host_notice_banner,
             window,
             cx,
         ));
@@ -31889,8 +32840,8 @@ impl Render for DeskApp {
             subscriptions,
             footer_height,
         } = self.shell_footer_layout(viewport_width, confirm_count);
-        if self.root_modal_open()
-            || (self.center_mode == CenterMode::Settings
+        if self.non_settings_modal_open()
+            || (self.settings_open
                 && self.open_subscription != Some(subscription_rail::Selection::All))
             || (!models_open && self.open_subscription == Some(subscription_rail::Selection::All))
             || (self.open_subscription.is_some() && subscriptions.is_empty())
@@ -32047,24 +32998,25 @@ impl Render for DeskApp {
                 let tab_mods = event.keystroke.modifiers;
                 if event.keystroke.key == "tab"
                     && !(tab_mods.control || tab_mods.alt || tab_mods.platform)
-                    && !this.root_modal_open()
+                    && !this.non_settings_modal_open()
                 {
                     if this.open_subscription.is_some() {
                         this.subscription_focus.cycle(window, tab_mods.shift);
                         cx.stop_propagation();
                         return;
                     }
-                    let settings = this.center_mode == CenterMode::Settings
-                        && (this.settings_single_column
-                            || this.settings_page == SettingsPage::Native(SettingsTab::Models))
-                        && this.settings_focus.contains_focused(window, cx)
-                        && (this.show_settings_index()
-                            || this.settings_pane.read(cx).active_field.is_none());
-                    if !settings
-                        && !this.starter_surface_visible(cx)
+                    if this.settings_open {
+                        this.cycle_settings_focus(tab_mods.shift, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let live_surface_resize_tab =
+                        this.active_right_panel() == ActiveRightPanel::LiveSurface;
+                    if !this.starter_surface_visible(cx)
                         && !this.thread_question_dock_visible()
                         && !this.inbox_detail_question_card_visible(cx)
                         && !this.subscription_focus.rail_focused(window)
+                        && !live_surface_resize_tab
                     {
                         return;
                     }
@@ -32072,6 +33024,33 @@ impl Render for DeskApp {
                         window.focus_prev();
                     } else {
                         window.focus_next();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "escape"
+                    && this.settings_open
+                    && !this.non_settings_modal_open()
+                {
+                    let show_index = this.show_settings_index();
+                    if !show_index && this.settings_has_active_editor(window, cx) {
+                        return;
+                    }
+                    if !show_index && this.settings_pane.read(cx).app_update.guide_open {
+                        this.settings_pane
+                            .update(cx, |pane, cx| pane.close_app_update_guide(cx));
+                    } else if this
+                        .settings_search_input
+                        .read(cx)
+                        .focus_handle
+                        .is_focused(window)
+                        && !this.settings_search_query.is_empty()
+                    {
+                        this.settings_search_input.update(cx, |input, cx| {
+                            input.clear(cx);
+                        });
+                    } else {
+                        this.back_from_settings(window, cx);
                     }
                     cx.stop_propagation();
                     return;
@@ -32098,6 +33077,12 @@ impl Render for DeskApp {
                     {
                         this.narrow_start_rail_expanded = false;
                         this.nara_fold.set_left_drawer_open(false);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if let Some((_, start_w)) = this.live_surface_resize_drag.take() {
+                        this.live_surface_width_px = start_w;
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -32134,7 +33119,7 @@ impl Render for DeskApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusTasks, window, cx| {
-                if this.center_mode == CenterMode::Settings {
+                if this.settings_open {
                     this.find_settings(cx);
                     return;
                 }
@@ -32176,6 +33161,7 @@ impl Render for DeskApp {
                 if this.is_active_context_general() {
                     return;
                 }
+                this.dismiss_settings_for_navigation(cx);
                 if !matches!(
                     this.center_mode,
                     CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
@@ -32251,6 +33237,69 @@ impl Render for DeskApp {
             .size_full()
             .bg(rgb(palette.bg))
             .text_color(rgb(palette.fg))
+            .when(self.live_surface_resize_drag.is_some(), |root| {
+                root.on_mouse_move(
+                    cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                        let Some((start_x, start_w)) = this.live_surface_resize_drag else {
+                            return;
+                        };
+                        let delta_x = start_x - f32::from(event.position.x);
+                        let desired_w = start_w + delta_x;
+                        let overview_w = if overview_rail::overview_placement(
+                            this.overview_open(viewport_width, this.last_viewport_height),
+                            viewport_width,
+                            this.last_viewport_height,
+                        ) == overview_rail::OverviewPlacement::Side
+                        {
+                            theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+                        } else {
+                            theme::nara_layout::ZERO_PX
+                        };
+                        let base_sidebar = if this.show_sidebar {
+                            theme::nara_layout::sidebar_width_for_viewport(
+                                viewport_width,
+                                this.last_viewport_height,
+                            )
+                        } else {
+                            theme::nara_layout::ZERO_PX
+                        };
+                        let eff_sidebar = live_surface_effective_sidebar_width(
+                            viewport_width,
+                            base_sidebar,
+                            overview_w,
+                            desired_w,
+                        );
+                        let avail =
+                            available_workspace_width(viewport_width, eff_sidebar + overview_w);
+                        let next_w = clamp_right_drawer_width(
+                            avail,
+                            desired_w,
+                            LIVE_SURFACE_MIN_WIDTH_PX,
+                            LIVE_SURFACE_MAX_WIDTH_PX,
+                        );
+                        if (next_w - this.live_surface_width_px).abs() >= f32::EPSILON {
+                            this.live_surface_width_px = next_w;
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.live_surface_resize_drag.take().is_some() {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.live_surface_resize_drag.take().is_some() {
+                            cx.notify();
+                        }
+                    }),
+                )
+            })
             .child({
                 let fold_tier = ui_components::nara::NaraDesktopTier::from_viewport(
                     viewport_width,
@@ -32258,29 +33307,18 @@ impl Render for DeskApp {
                 );
                 let show_narrow_sidebar_overlay = fold_tier
                     == ui_components::nara::NaraDesktopTier::Narrow
-                    && self.narrow_start_rail_expanded
-                    && self.center_mode != CenterMode::Settings;
+                    && self.narrow_start_rail_expanded;
                 let build_sidebar =
                     |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                        if is_settings_sidebar_active(this.center_mode) {
-                            let navigation = this.render_settings_navigation(palette, cx);
-                            this.task_pane
-                                .read(cx)
-                                .sidebar_shell()
-                                .id("settings-sidebar")
-                                .child(navigation)
+                        let strip = this.subscription_strip(&subscriptions, palette, cx);
+                        let connected = this.surface_state.connection.connected;
+                        let all_stopped = this.bots_estop;
+                        this.task_pane.update(cx, |pane, cx| {
+                            pane.connected = connected;
+                            pane.all_stopped = all_stopped;
+                            pane.render_sidebar(window, cx, Some(strip))
                                 .into_any_element()
-                        } else {
-                            let strip = this.subscription_strip(&subscriptions, palette, cx);
-                            let connected = this.surface_state.connection.connected;
-                            let all_stopped = this.bots_estop;
-                            this.task_pane.update(cx, |pane, cx| {
-                                pane.connected = connected;
-                                pane.all_stopped = all_stopped;
-                                pane.render_sidebar(window, cx, Some(strip))
-                                    .into_any_element()
-                            })
-                        }
+                        })
                     };
                 render_fill_row_clip()
                     .relative()
@@ -32292,9 +33330,6 @@ impl Render for DeskApp {
                                 .h_full()
                                 .min_h_0()
                                 .flex_shrink_0()
-                                .when(self.show_settings_index(), |panel| {
-                                    self.settings_keyboard_scope(panel, cx)
-                                })
                                 .child(sidebar),
                         )
                     })
@@ -32331,6 +33366,11 @@ impl Render for DeskApp {
                     cx,
                 ))
             });
+        if let Some(overlay) =
+            self.render_settings_overlay(palette, viewport_width, viewport_height, window, cx)
+        {
+            root = root.child(overlay);
+        }
         if self.open_subscription.is_some() {
             root = root.child(self.subscription_popup(
                 &subscriptions,
@@ -32340,7 +33380,6 @@ impl Render for DeskApp {
                 cx,
             ));
         }
-
         if self.show_new_session_modal {
             root = root.child(
                 render_modal_scrim(palette, self.new_session_modal.clone()).on_mouse_down(
@@ -32538,7 +33577,7 @@ impl Render for DeskApp {
             ));
         }
 
-        if self.center_mode == CenterMode::Settings && !self.show_settings_index() {
+        if self.settings_open && !self.show_settings_index() {
             let guide_state = self.settings_pane.read(cx);
             if guide_state.app_update.guide_open
                 && let Some(target_version) = guide_state.app_update.available_version()
@@ -32579,13 +33618,18 @@ pub fn should_auto_ensure_orchestrator(
 
 fn workspace_capabilities(
     mode: CenterMode,
+    settings_open: bool,
     settings_page: SettingsPage,
     project_tab: ProjectTab,
     viewing_pages: bool,
 ) -> &'static [desk_protocol::CapabilityId] {
     if mode == CenterMode::Bots && viewing_pages {
         &[]
-    } else if SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(mode, settings_page) {
+    } else if SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(
+        mode,
+        settings_open,
+        settings_page,
+    ) {
         surface_capabilities_for_mode(CenterMode::Connections, project_tab)
     } else {
         surface_capabilities_for_mode(mode, project_tab)
@@ -34689,6 +35733,31 @@ mod tests {
     fn status_bar_releases_idle_space_and_preserves_actionable_states() {
         assert_eq!(status_bar_connection_copy(false), "");
         assert_eq!(status_bar_connection_copy(true), "다시 연결 중…");
+        assert!(should_render_server_error_banner(false, "err", None, None));
+        assert!(should_render_server_error_banner(
+            true,
+            "로컬 브라우저 열기: 원격 VM 모드에서 비활성 (로컬 전용)",
+            Some("realtime disconnected"),
+            None
+        ));
+        assert!(!should_render_server_error_banner(
+            true,
+            "realtime disconnected",
+            Some("realtime disconnected"),
+            None
+        ));
+        assert!(!should_render_server_error_banner(
+            true,
+            DISCONNECTED_NEW_TASK_ERROR,
+            None,
+            None
+        ));
+        assert!(should_render_server_error_banner(
+            true,
+            "registry-err",
+            Some("registry-err"),
+            Some("registry-err")
+        ));
         assert_eq!(status_bar_height(false, 0, 0, false), 0.);
         for (notice, inbox, working, meters) in [
             (true, 0, 0, false),
@@ -36637,38 +37706,50 @@ mod tests {
 
         assert!(!SecondaryHydrationTracker::should_hydrate_connections_now(
             CenterMode::Home,
+            false,
             false
         ));
         assert!(SecondaryHydrationTracker::should_hydrate_connections_now(
             CenterMode::Connections,
+            false,
             false
         ));
         assert!(SecondaryHydrationTracker::should_hydrate_connections_now(
             CenterMode::Home,
+            true,
+            false
+        ));
+        assert!(SecondaryHydrationTracker::should_hydrate_connections_now(
+            CenterMode::Home,
+            false,
             true
         ));
 
         assert!(
             !SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(
                 CenterMode::Home,
+                false,
                 SettingsPage::Native(SettingsTab::General),
             )
         );
         assert!(
             !SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(
-                CenterMode::Settings,
+                CenterMode::Home,
+                true,
                 SettingsPage::Native(SettingsTab::General),
             )
         );
         assert!(
             SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(
-                CenterMode::Settings,
+                CenterMode::Home,
+                true,
                 SettingsPage::Connections,
             )
         );
         assert!(
             SecondaryHydrationTracker::should_hydrate_mcp_marketplace_now(
                 CenterMode::Connections,
+                false,
                 SettingsPage::Native(SettingsTab::General),
             )
         );
@@ -38253,7 +39334,7 @@ mod tests {
         assert!(!models.uses_wide_content(split - space::S1U, rail));
         assert!(!models.uses_wide_content(split, 0.));
         assert!(SettingsLink::current(SettingsPage::Usage).uses_wide_content(split, rail));
-        assert_eq!(models.heading(), "설정 / 작업 공간");
+        assert_eq!(models.heading(), "설정 / 일하기");
     }
 
     #[test]
@@ -38324,6 +39405,7 @@ mod tests {
         assert!(
             workspace_capabilities(
                 CenterMode::Bots,
+                false,
                 SettingsPage::Native(SettingsTab::General),
                 ProjectTab::Chat,
                 true
@@ -38333,6 +39415,7 @@ mod tests {
         assert!(
             workspace_capabilities(
                 CenterMode::Bots,
+                false,
                 SettingsPage::Native(SettingsTab::General),
                 ProjectTab::Chat,
                 false
@@ -38342,6 +39425,7 @@ mod tests {
         assert!(
             workspace_capabilities(
                 CenterMode::Project,
+                false,
                 SettingsPage::Native(SettingsTab::General),
                 ProjectTab::Qa,
                 true
@@ -38350,7 +39434,8 @@ mod tests {
         );
         assert_eq!(
             workspace_capabilities(
-                CenterMode::Settings,
+                CenterMode::Home,
+                true,
                 SettingsPage::Connections,
                 ProjectTab::Chat,
                 false
@@ -38362,7 +39447,8 @@ mod tests {
         );
         assert!(
             workspace_capabilities(
-                CenterMode::Settings,
+                CenterMode::Home,
+                true,
                 SettingsPage::Native(SettingsTab::General),
                 ProjectTab::Chat,
                 false

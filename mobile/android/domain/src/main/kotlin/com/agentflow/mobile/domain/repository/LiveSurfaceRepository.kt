@@ -71,6 +71,9 @@ interface LiveSurfaceRepository {
     suspend fun createSurface(sessionId: String, kind: LiveSurfaceKind, targetId: String?): Result<LiveSurfaceSummary>
     suspend fun deleteSurface(surfaceId: String): Result<Unit>
     suspend fun listAndroidTargets(): Result<List<LiveSurfaceTarget>>
+    suspend fun listIosTargets(): Result<List<LiveSurfaceTarget>> = Result.success(emptyList())
+    suspend fun shutdownDevice(kind: LiveSurfaceKind, targetId: String): Result<Unit> =
+        Result.failure(UnsupportedOperationException("shutdown not configured"))
     suspend fun issueTicket(surfaceId: String): Result<LiveSurfaceTicket>
     fun openStream(
         ticket: LiveSurfaceTicket,

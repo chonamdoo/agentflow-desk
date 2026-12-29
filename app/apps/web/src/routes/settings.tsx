@@ -5,6 +5,7 @@ import {
   Bell,
   BookmarkCheck,
   Bot,
+  Calendar,
   ChartColumnBig,
   ChevronRight,
   Cpu,
@@ -48,6 +49,7 @@ import { CodeReviewSettings } from "@/components/settings/code-review-settings";
 import { McpRemoteRegistryHostsSettings } from "@/components/settings/mcp-remote-registry-hosts-settings";
 import { RealtimeDiagnosticsSection } from "@/components/settings/realtime-diagnostics";
 import { RunnerDiagnosticsSection } from "@/components/settings/runner-diagnostics";
+import { SchedulesSettings } from "@/components/settings/schedules-settings";
 import {
   GeneralSettings,
   ProviderSettings,
@@ -207,6 +209,8 @@ interface SettingsSectionDef {
     onConnectionsTabChange?: (tab: ConnectionsTab) => void,
     bots?: readonly BotOptionItem[],
     onOpenExternalBotRoom?: (roomId: string) => void,
+    scheduleSelection?: { readonly botId?: string; readonly routineId?: string },
+    onClearScheduleSelection?: () => void,
   ) => ReactNode;
 }
 
@@ -315,6 +319,31 @@ const SECTIONS: SettingsSectionDef[] = [
       "프로바이더 모델 계정 CLI 업데이트 자동 업데이트 claude codex antigravity providers models accounts cli updates",
     icon: Bot,
     render: (_section, providerTab) => <ProviderSettings initialTab={providerTab} />,
+  },
+  {
+    id: "schedules",
+    group: "workspace",
+    labelKey: "settings.nav.schedules",
+    descKey: "settings.desc.schedules",
+    keywords: "예약 일정 스케줄 루틴 반복 자동화 schedule routine cron",
+    icon: Calendar,
+    render: (
+      _section,
+      _providerTab,
+      _connectionsTab,
+      _onConnectionsTabChange,
+      _bots,
+      _onOpenExternalBotRoom,
+      scheduleSelection,
+      onClearScheduleSelection,
+    ) => (
+      <SchedulesSettings
+        key={`${scheduleSelection?.botId ?? ""}:${scheduleSelection?.routineId ?? ""}`}
+        initialBotId={scheduleSelection?.botId}
+        initialRoutineId={scheduleSelection?.routineId}
+        onClearSelection={onClearScheduleSelection}
+      />
+    ),
   },
   {
     id: "autonomy",
@@ -529,11 +558,15 @@ export function SettingsPage({
   section,
   providerTab,
   connectionsTab,
+  scheduleBotId,
+  scheduleRoutineId,
   isIndexRoute = false,
 }: {
   section: string;
   providerTab?: ProviderSettingsTab;
   connectionsTab?: ConnectionsTab;
+  scheduleBotId?: string;
+  scheduleRoutineId?: string;
   isIndexRoute?: boolean;
 }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
@@ -578,6 +611,15 @@ export function SettingsPage({
       search: { room: trimmed },
     });
   };
+  const handleClearScheduleSelection = () => {
+    if (!scheduleBotId && !scheduleRoutineId) return;
+    void navigate({
+      to: "/settings/$section",
+      params: { section: "schedules" },
+      search: {},
+      replace: true,
+    });
+  };
   const { t } = useI18n();
   const { viewportRef, innerRef, selectedRef } = useVisibleSelection<HTMLAnchorElement>();
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -589,6 +631,8 @@ export function SettingsPage({
   const backRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
   const compactNav = useCompactNav();
+  const showMobileIndexBanner = compactNav && indexOpen;
+  const showWorkspaceBanner = !showMobileIndexBanner;
   const handleBack = useCallback(() => {
     if (router?.history?.canGoBack()) {
       router.history.back();
@@ -746,6 +790,7 @@ export function SettingsPage({
               )}
               <h2 className="set-index-title">{t("settings.title")}</h2>
             </div>
+            {showMobileIndexBanner ? <HostDisconnectBanner /> : null}
             <div
               ref={innerRef}
               className="set-index scroll-thin"
@@ -891,7 +936,7 @@ export function SettingsPage({
               </Button>
             )}
           </header>
-          <HostDisconnectBanner />
+          {showWorkspaceBanner ? <HostDisconnectBanner /> : null}
           <div className="set-body scroll-thin" key={active?.id}>
             <div className={cn("set-detail", active?.id === "connections" && "max-w-5xl")}>
               {active?.render(
@@ -901,6 +946,8 @@ export function SettingsPage({
                 handleConnectionsTabChange,
                 botOptions,
                 handleOpenExternalBotRoom,
+                { botId: scheduleBotId, routineId: scheduleRoutineId },
+                handleClearScheduleSelection,
               )}
             </div>
           </div>

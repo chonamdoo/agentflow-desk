@@ -619,7 +619,11 @@ export interface BotWorkspaceProps {
     upload?: BotUpload,
     modelSelection?: BotModelSelection | null,
   ) => unknown;
-  readonly onToggleRoutine?: (botId: string, routineId: string, paused: boolean) => void;
+  readonly onToggleRoutine?: (
+    botId: string,
+    routineId: string,
+    paused: boolean,
+  ) => void | Promise<string | null | undefined>;
   readonly onOpenCreateBot?: () => void;
   readonly boardSnapshot?: WorkBoardSnapshot | null;
   readonly boardStreamMessage?: WorkBoardStreamMessage | null;
