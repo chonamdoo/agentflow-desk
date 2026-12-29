@@ -2042,6 +2042,41 @@ async fn encrypted_remote_qa_node_enforces_lifecycle_routes_and_scope_boundaries
             .exists()
     );
 
+    let atomic_expired = db.record_qa_artifact_if_authorized(
+        af_desk_db::write::QaArtifactInput {
+            request_id: "req-enc-a-2",
+            platform: "android",
+            attempt: 1,
+            artifact_id: "atomic-late.png",
+            rel_path: "req-enc-a-2/android/1/atomic-late.png",
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            bytes: 1,
+        },
+        &af_desk_db::qa_nodes_leases::QaNodeAttemptAccess {
+            request_id: "req-enc-a-2",
+            platform: "android",
+            attempt: 1,
+            node_id: "node-enc-a-peer",
+            session_id: "sess-enc-a-peer",
+            allowed_project_ids: &[pid_a.clone()],
+            allowed_platforms: &["android".to_string()],
+            require_current_lease_owner: true,
+            expected_lease_id: Some(&lease_peer),
+        },
+    );
+    assert!(matches!(
+        atomic_expired,
+        Err(af_desk_db::DbError::Conflict {
+            code: "qa_request_not_active",
+            ..
+        })
+    ));
+    assert!(
+        db.get_qa_artifact_meta("req-enc-a-2", "android", 1, "atomic-late.png")
+            .expect("meta")
+            .is_none()
+    );
+
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE qa_requests SET discarded_at = NULL WHERE request_id = 'req-enc-a-2'",
@@ -2151,6 +2186,21 @@ async fn encrypted_remote_qa_node_enforces_lifecycle_routes_and_scope_boundaries
             .revoke_device("node-enc-b", now_ms + 10)
             .expect("revoke hub device");
     }
+    let repair_target = data_dir.join("qa-artifacts/req-enc-a-1/android/1/shot-1.png");
+    let _ = fs::remove_file(&repair_target);
+    let (st, revoked_repair_resp) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::PUT,
+        "/api/qa-node/jobs/req-enc-a-1/android/1/artifacts/shot-1.png",
+        Some("image/png"),
+        HeaderMap::new(),
+        VALID_PNG_A.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{revoked_repair_resp}");
+    assert!(!repair_target.exists());
+
     let (st, revoked_dev_resp) = send_encrypted(
         &state,
         &sess_b,

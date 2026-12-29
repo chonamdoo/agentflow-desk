@@ -3288,9 +3288,8 @@ impl crate::DeliveryDb<'_> {
     ) -> Result<(), DbError> {
         validate_qa_platform(access.platform)?;
         validate_qa_attempt_number(access.attempt)?;
-        let now_mono = now_mono_ms();
         self.with_conn(|conn| {
-            verify_qa_node_attempt_scope_and_owner_on_conn(conn, access, now_mono)
+            verify_qa_node_attempt_scope_and_owner_on_conn(conn, access, now_mono_ms())
         })
     }
 
@@ -3301,10 +3300,10 @@ impl crate::DeliveryDb<'_> {
     ) -> Result<Value, DbError> {
         validate_qa_platform(access.platform)?;
         validate_qa_attempt_number(access.attempt)?;
-        let now = now_iso();
-        let now_mono = now_mono_ms();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let now_mono = now_mono_ms();
+                let now = now_iso();
                 verify_qa_node_attempt_scope_and_owner_on_conn(tx, access, now_mono)?;
                 record_qa_artifact_idempotent_on_tx(tx, &input, &now)
             })

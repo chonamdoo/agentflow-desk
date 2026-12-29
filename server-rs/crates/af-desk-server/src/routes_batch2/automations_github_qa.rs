@@ -100,6 +100,23 @@ enum QaNodeCaller {
     LocalInstallToken,
 }
 
+async fn remove_uncommitted_qa_artifact_file(
+    db: &Arc<DeskDb>,
+    target: &Path,
+    request_id: String,
+    platform: String,
+    attempt: i64,
+    artifact_id: String,
+) {
+    let meta = run_db(db, move |d| {
+        d.get_qa_artifact_meta(&request_id, &platform, attempt, &artifact_id)
+    })
+    .await;
+    if matches!(meta, Ok(None)) {
+        let _ = fs::remove_file(target);
+    }
+}
+
 fn verify_encrypted_remote_hub_session(
     session: &crate::encrypted_remote_ingress::VerifiedRemoteSession,
     method: &Method,
@@ -4542,6 +4559,48 @@ async fn handle_qa(
                 if let Some((prev_rel, prev_sha, prev_bytes)) = existing_meta {
                     if prev_sha.eq_ignore_ascii_case(&sha) && prev_bytes == bytes_len {
                         if !target.exists() {
+                            if let QaNodeCaller::BoundSession {
+                                ref session_id,
+                                ref node_id,
+                                ref allowed_project_ids,
+                                ref allowed_platforms,
+                                require_current_lease_owner: true,
+                                ..
+                            } = caller
+                            {
+                                if let IngressMode::EncryptedRemote { session } = ctx.ingress_mode
+                                    && let Err(resp) =
+                                        verify_encrypted_remote_hub_session(session, method, ctx)
+                                {
+                                    return Some(*resp);
+                                }
+                                let rid_r = rid.clone();
+                                let plat_r = plat.clone();
+                                let nid_r = node_id.clone();
+                                let sid_r = session_id.clone();
+                                let projs_r = allowed_project_ids.clone();
+                                let plats_r = allowed_platforms.clone();
+                                let lid_r = expected_lease_id.clone();
+                                if let Err(err) = run_db(ctx.db, move |db| {
+                                    db.verify_qa_node_attempt_scope_and_owner(
+                                        &af_desk_db::qa_nodes_leases::QaNodeAttemptAccess {
+                                            request_id: &rid_r,
+                                            platform: &plat_r,
+                                            attempt: att,
+                                            node_id: &nid_r,
+                                            session_id: &sid_r,
+                                            allowed_project_ids: &projs_r,
+                                            allowed_platforms: &plats_r,
+                                            require_current_lease_owner: true,
+                                            expected_lease_id: lid_r.as_deref(),
+                                        },
+                                    )
+                                })
+                                .await
+                                {
+                                    return Some(db_error_response(err, &b1));
+                                }
+                            }
                             let target_repair = target.clone();
                             let payload_repair = ctx.body.to_vec();
                             let sha_repair = sha.clone();
@@ -4708,10 +4767,14 @@ async fn handle_qa(
                     && let Err(resp) = verify_encrypted_remote_hub_session(session, method, ctx)
                 {
                     if created_new_file {
-                        let _ = fs::remove_file(&target);
+                        remove_uncommitted_qa_artifact_file(ctx.db, &target, rid, plat, att, aid)
+                            .await;
                     }
                     return Some(*resp);
                 }
+                let rid_cleanup = rid.clone();
+                let plat_cleanup = plat.clone();
+                let aid_cleanup = aid.clone();
                 let res = run_db(ctx.db, move |db| {
                     let input = QaArtifactInput {
                         request_id: &rid,
@@ -4746,7 +4809,15 @@ async fn handle_qa(
                     Ok(rec) => json_response_opts(StatusCode::OK, &rec, ctx.csp_host, ctx.skip_csp),
                     Err(err) => {
                         if created_new_file {
-                            let _ = fs::remove_file(&target);
+                            remove_uncommitted_qa_artifact_file(
+                                ctx.db,
+                                &target,
+                                rid_cleanup,
+                                plat_cleanup,
+                                att,
+                                aid_cleanup,
+                            )
+                            .await;
                         }
                         db_error_response(err, &b1)
                     }
