@@ -20,6 +20,7 @@ import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.viewmodel.AccountManagementViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
+import com.agentflow.mobile.viewmodel.SessionCompactionPhase
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -33,6 +34,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -343,7 +345,9 @@ class MobileAccountCompactServerTest : WiringServerCase() {
 
         viewModel.editInput("/compact 결정사항초점만")
         viewModel.sendMessage(providers)
-        await { viewModel.state.value.composerNotice == CompactCommand.REQUESTED_NOTICE }
+        await { viewModel.state.value.compaction.phase == SessionCompactionPhase.DONE }
+        assertEquals("결정사항초점만", viewModel.state.value.compaction.focus)
+        assertNull(viewModel.state.value.composerNotice)
         assertEquals("", viewModel.state.value.inputText)
         runBlocking { phone.sessions.sendMessage(sessionId, "이어서 해 주세요").getOrThrow() }
         val prompts = File(root, "prompts.log")
