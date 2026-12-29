@@ -539,6 +539,7 @@ function TurnJumpRailInner({
   const desktopFallbackMobile =
     !disableDesktopFallback &&
     !mobileViewport &&
+    metrics.width > 0 &&
     items.length >= 2 &&
     geometry.gap < MIN_RAIL_GAP &&
     metrics.fallbackHeight >= MIN_RAIL_HEIGHT;

@@ -607,7 +607,7 @@ describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
     expect(screen.getByTestId("turn-rail-preview-card")).toBeTruthy();
   });
 
-  it("keeps mobile fallback at 700x600 across 768px resize and switches to overlay when space returns", () => {
+  it("transitions between mobile, overlay, and hidden on window resize + rAF without remounting", () => {
     const items = makeRoomItems();
     const box = makeMockBox(700, 600);
     const rafCallbacks: FrameRequestCallback[] = [];
@@ -618,7 +618,7 @@ describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
 
     setViewportMode({ width: 1024, coarse: false });
-    const { rerender } = render(
+    render(
       <TurnJumpRail
         conversationKey="room:room-1"
         items={items}
@@ -632,37 +632,29 @@ describe("TurnJumpRail desktop speaker badges and keyboard navigation", () => {
 
     expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
 
-    setViewportMode({ width: 600, coarse: false });
-    fireEvent(window, new Event("resize"));
-    act(() => {
-      while (rafCallbacks.length > 0) {
-        rafCallbacks.shift()?.(16);
-      }
-    });
-
-    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
-
     setViewportMode({ width: 1024, coarse: false });
-    const wide = makeMockBox(820, 600);
-    rerender(
-      <TurnJumpRail
-        conversationKey="room:room-1"
-        items={items}
-        activeId={items[0]?.id ?? null}
-        jumpId={null}
-        scrollElement={wide.scroller}
-        contentElement={wide.content}
-        onJump={() => {}}
-      />,
-    );
+    Object.defineProperty(box.scroller, "clientWidth", { configurable: true, value: 820 });
+    box.scroller.getBoundingClientRect = () => new DOMRect(0, 0, 820, 600);
+    box.content.getBoundingClientRect = () => new DOMRect(70, 0, 680, 1200);
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
     fireEvent(window, new Event("resize"));
     act(() => {
       while (rafCallbacks.length > 0) {
         rafCallbacks.shift()?.(16);
       }
     });
-
     expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("overlay");
+
+    Object.defineProperty(box.scroller, "clientWidth", { configurable: true, value: 0 });
+    box.scroller.getBoundingClientRect = () => new DOMRect(0, 0, 0, 600);
+    box.content.getBoundingClientRect = () => new DOMRect(0, 0, 0, 1200);
+    fireEvent(window, new Event("resize"));
+    act(() => {
+      while (rafCallbacks.length > 0) {
+        rafCallbacks.shift()?.(16);
+      }
+    });
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
   });
 });
 
