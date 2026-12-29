@@ -67,7 +67,7 @@ export function HostDisconnectBanner() {
       data-testid="host-disconnect-banner"
       data-m="off"
       data-state={hostOriginExpired ? "reauth-required" : failed ? "failed" : "reconnecting"}
-      className="rm-mode shrink-0 gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s1u)] text-[var(--fg3)] md:px-[var(--s4u)]"
+      className="rm-mode shrink-0 gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s1u)] leading-[var(--lh-2xs)] text-[var(--fg3)] md:px-[var(--s4u)] [@media(max-height:380px)]:py-[var(--s0_5u)]"
     >
       <span className="g">
         {failed ? (

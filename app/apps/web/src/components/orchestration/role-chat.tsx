@@ -928,7 +928,7 @@ export function RoleChat({
   }
   return (
     <div
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto scroll-thin overscroll-y-contain"
       data-testid="role-chat-start"
       onCompositionStart={() => setComposingState({ key: activeDraftKey, active: true })}
       onCompositionEnd={() => setComposingState({ key: activeDraftKey, active: false })}

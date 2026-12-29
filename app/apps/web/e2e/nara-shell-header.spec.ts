@@ -444,5 +444,63 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
       expect(await part.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
     }
   }
+  const shortSizes = [
+    { width: 320, height: 290 },
+    { width: 320, height: 320 },
+    { width: 320, height: 380 },
+    { width: 320, height: 413 },
+    { width: 344, height: 330 },
+    { width: 667, height: 200 },
+    { width: 667, height: 320 },
+    { width: 1024, height: 300 },
+  ] as const;
+  const input = page.locator(".message-body");
+  const attach = page.locator(".message-attach");
+  const send = page.locator("[data-composer-submit]");
+  for (const theme of ["light", "dark"] as const) {
+    await page.evaluate((nextTheme) => {
+      document.documentElement.classList.toggle("dark", nextTheme === "dark");
+      document.documentElement.setAttribute("data-theme", nextTheme);
+    }, theme);
+    for (const size of shortSizes) {
+      await page.setViewportSize(size);
+      await page.evaluate(
+        () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+      );
+      const bannerBox = await banner.boundingBox();
+      const headerBox = await header.boundingBox();
+      expect(bannerBox, `banner box at ${size.width}x${size.height} ${theme}`).not.toBeNull();
+      expect(headerBox, `header box at ${size.width}x${size.height} ${theme}`).not.toBeNull();
+      if (bannerBox && headerBox) {
+        expect(bannerBox.y + bannerBox.height).toBeLessThanOrEqual(headerBox.y + 0.5);
+      }
+      for (const [name, locator] of [
+        ["input", input],
+        ["attach", attach],
+        ["send", send],
+      ] as const) {
+        const box = await locator.boundingBox();
+        expect(box, `${name} box at ${size.width}x${size.height} ${theme}`).not.toBeNull();
+        if (box) {
+          expect(box.y, `${name} top at ${size.width}x${size.height} ${theme}`).toBeGreaterThanOrEqual(-0.5);
+          expect(
+            box.y + box.height,
+            `${name} bottom at ${size.width}x${size.height} ${theme}`,
+          ).toBeLessThanOrEqual(size.height + 0.5);
+        }
+      }
+      if (size.height <= 380) {
+        const htmlOverscrollY = await page.evaluate(
+          () => getComputedStyle(document.documentElement).overscrollBehaviorY,
+        );
+        expect(htmlOverscrollY, `html overscroll-y at ${size.width}x${size.height}`).toBe("none");
+      }
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+        `overflowX at ${size.width}x${size.height} ${theme}`,
+      ).toBeLessThanOrEqual(0);
+    }
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.context().setOffline(false);
 });

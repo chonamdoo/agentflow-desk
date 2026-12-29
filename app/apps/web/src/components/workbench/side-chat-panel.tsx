@@ -65,13 +65,15 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
 
       <div className="flex min-h-0 flex-1 flex-col">
         {error ? (
-          <EmptyState
-            icon={<MessageSquareText />}
-            title={t("sideChat.loadError")}
-            className="flex-1"
-          >
-            {error.message}
-          </EmptyState>
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
+            <EmptyState
+              icon={<MessageSquareText />}
+              title={t("sideChat.loadError")}
+              className="my-auto shrink-0"
+            >
+              {error.message}
+            </EmptyState>
+          </div>
         ) : hasItems && transcript && threadId ? (
           <Transcript
             transcript={transcript}
@@ -89,15 +91,21 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
             }
           />
         ) : loading || isLoading ? (
-          <div className="space-y-3 p-4">
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 scroll-thin">
             <Skeleton className="ml-auto h-8 w-2/3 rounded-xl" />
             <Skeleton className="h-4 w-3/4" />
             <Skeleton className="h-4 w-1/2" />
           </div>
         ) : (
-          <EmptyState icon={<MessageSquareText />} title={t("sideChat.title")} className="flex-1">
-            {t("sideChat.emptyBody")}
-          </EmptyState>
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
+            <EmptyState
+              icon={<MessageSquareText />}
+              title={t("sideChat.title")}
+              className="my-auto shrink-0"
+            >
+              {t("sideChat.emptyBody")}
+            </EmptyState>
+          </div>
         )}
       </div>
 
