@@ -7,10 +7,20 @@ import {
   PairExternalBotResponseSchema,
   RevokeExternalBotResponseSchema,
 } from "@codeden/contracts";
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  checkExternalBotRoomAccess,
   ConnectionsApiError,
+  externalBotRoomNamesQuery,
   issueExternalBotPairingCode,
   pairExternalBot,
 } from "@/components/connections/connections-api";
@@ -18,9 +28,16 @@ import { ConnectionsHub } from "@/components/connections/connections-hub";
 import {
   channelDefinitionById,
   formatExternalBotErrorKo,
+  mapExternalPairedBotToEntry,
   resolveEffectiveChannelDef,
 } from "@/components/connections/connections-model";
+import { ExternalBotsTab } from "@/components/connections/external-bots-tab";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
+import { createAppRouter } from "@/router";
+import { ChannelsPage } from "@/routes/channels";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -235,6 +252,13 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    act(() => {
+      useConnectionStore.setState({
+        socket: "connecting",
+        auth: "unknown",
+        disconnected: false,
+      });
+    });
   });
 
   it("parses exact server JSON fixtures strictly and rejects unknown keys or escalated permissions", () => {
@@ -1882,5 +1906,392 @@ describe("P1-05 live connections capabilities & external paired bots wiring", ()
       expect(extClient.mcpMarketplace.installs).toHaveBeenCalledTimes(1);
     });
     extView.unmount();
+  });
+
+  it("blocks archived, 401 unauthorized, 403 forbidden, 404 missing, and disconnected rooms while deduplicating rooms and aborting stale checks", async () => {
+    act(() => {
+      useConnectionStore.setState({ socket: "open", auth: "ok", disconnected: false });
+    });
+
+    const mapped = mapExternalPairedBotToEntry(
+      makeBotFixture({
+        botId: "muse-dedup",
+        allowedRoomIds: ["room-dup", " room-dup ", "", "room-named"],
+      }) as never,
+      new Map([["room-named", "디자인 회의"]]),
+    );
+    expect(mapped.rooms.map((room) => [room.roomId, room.name])).toEqual([
+      ["room-dup", "room-dup"],
+      ["room-named", "디자인 회의"],
+    ]);
+
+    let statusCode = 200;
+    let payload: unknown = { roomId: "room-arch", state: "ARCHIVED", archivedAt: 1700000002000 };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/api/bots/rooms")) {
+          if (statusCode === 0) throw new TypeError("Failed to fetch");
+          return jsonResponse(payload, statusCode);
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    expect(await checkExternalBotRoomAccess("room-arch")).toEqual({
+      kind: "archived",
+      message: "끝난 대화라 열 수 없어요.",
+    });
+
+    statusCode = 403;
+    payload = { error: { code: "forbidden" } };
+    expect((await checkExternalBotRoomAccess("room-sec")).kind).toBe("forbidden");
+    expect(useConnectionStore.getState().auth).toBe("ok");
+
+    statusCode = 404;
+    payload = { error: { code: "room_not_found" } };
+    expect((await checkExternalBotRoomAccess("room-gone")).kind).toBe("not_found");
+
+    statusCode = 0;
+    expect((await checkExternalBotRoomAccess("room-net")).kind).toBe("disconnected");
+
+    statusCode = 401;
+    payload = { error: { code: "sign_in_required" } };
+    expect((await checkExternalBotRoomAccess("room-auth")).kind).toBe("unauthorized");
+    expect(useConnectionStore.getState().auth).toBe("unauthorized");
+
+    const namesQueryFn = externalBotRoomNamesQuery.queryFn!;
+    await expect(namesQueryFn({} as never)).rejects.toMatchObject({ status: 401 });
+    act(() => {
+      useConnectionStore.setState({ auth: "ok", disconnected: false });
+    });
+    statusCode = 500;
+    await expect(namesQueryFn({} as never)).rejects.toMatchObject({ status: 500 });
+    statusCode = 401;
+    await expect(namesQueryFn({} as never)).rejects.toMatchObject({ status: 401 });
+    expect(useConnectionStore.getState().auth).toBe("unauthorized");
+
+    act(() => {
+      useConnectionStore.setState({ auth: "ok", disconnected: false });
+    });
+
+    const onOpenRoom = vi.fn();
+    let resolvePending: ((value: { kind: "accessible"; roomId: string }) => void) | null = null;
+    let pendingSignal: AbortSignal | undefined;
+    const onCheckRoomAccess = vi.fn(
+      (_roomId: string, signal?: AbortSignal) =>
+        new Promise<{ kind: "accessible"; roomId: string }>((resolve) => {
+          pendingSignal = signal;
+          resolvePending = resolve;
+        }),
+    );
+    const botA = {
+      botId: "bot-a",
+      displayName: "봇 A",
+      providerLabel: "뮤즈 스튜디오",
+      summary: "보조",
+      status: "connected" as const,
+      lastActiveLabel: null,
+      rooms: [{ roomId: "room-a", name: "방 A", kind: "group" as const, active: true }],
+    };
+    const botB = {
+      botId: "bot-b",
+      displayName: "봇 B",
+      providerLabel: "뮤즈 스튜디오",
+      summary: "보조",
+      status: "connected" as const,
+      lastActiveLabel: null,
+      rooms: [{ roomId: "room-b", name: "방 B", kind: "group" as const, active: true }],
+    };
+    const botEmpty = { ...botB, botId: "bot-empty", displayName: "빈 봇", rooms: [] };
+    const caps = {
+      pairingSupported: true,
+      optInDefaultOff: false,
+      fixedSecurityLocks: ["read_only", "no_tools", "no_host_access"] as (
+        | "read_only"
+        | "no_tools"
+        | "no_host_access"
+      )[],
+      oneClickRevoke: true,
+      catalog: [{ id: "muse_ai", status: "available" as const }],
+    };
+
+    const view = render(
+      <ExternalBotsTab
+        search=""
+        pairedBots={[botA, botB]}
+        loadState="ok"
+        capabilities={caps}
+        onDisconnectBot={vi.fn()}
+        onCheckRoomAccess={onCheckRoomAccess}
+        onOpenRoom={onOpenRoom}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("external-bot-open-room-btn"));
+    expect((screen.getByTestId("external-bot-open-room-btn") as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect((screen.getByTestId("external-bot-disconnect-btn") as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+
+    fireEvent.click(screen.getByTestId("external-bot-disconnect-btn"));
+    expect(pendingSignal?.aborted).toBe(true);
+    await act(async () => {
+      resolvePending?.({ kind: "accessible", roomId: "room-a" });
+    });
+    expect(onOpenRoom).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "취소" }));
+
+    fireEvent.click(screen.getByTestId("external-bot-open-room-btn"));
+    view.rerender(
+      <ExternalBotsTab
+        search=""
+        pairedBots={[botA, botB]}
+        loadState="ok"
+        capabilities={caps}
+        serverDisconnected
+        onDisconnectBot={vi.fn()}
+        onCheckRoomAccess={onCheckRoomAccess}
+        onOpenRoom={onOpenRoom}
+      />,
+    );
+    expect(pendingSignal?.aborted).toBe(true);
+    await act(async () => {
+      resolvePending?.({ kind: "accessible", roomId: "room-a" });
+    });
+    expect(onOpenRoom).not.toHaveBeenCalled();
+    expect(screen.getByTestId("external-bot-open-room-reason").textContent).toContain(
+      "서버 연결이 끊겨",
+    );
+
+    view.rerender(
+      <ExternalBotsTab
+        search=""
+        pairedBots={[botA, botB]}
+        loadState="ok"
+        capabilities={caps}
+        onDisconnectBot={vi.fn()}
+        onCheckRoomAccess={onCheckRoomAccess}
+        onOpenRoom={onOpenRoom}
+      />,
+    );
+    expect((screen.getByTestId("external-bot-open-room-btn") as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+    expect(screen.getByTestId("external-bot-open-room-btn").textContent).toBe("대화 열기");
+    expect((screen.getByTestId("external-bot-disconnect-btn") as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+
+    const onCheckUnauthorized = vi.fn(async () => ({
+      kind: "unauthorized" as const,
+      message: "다시 로그인한 뒤 대화를 열 수 있어요.",
+    }));
+    view.rerender(
+      <ExternalBotsTab
+        search=""
+        pairedBots={[botA, botB]}
+        loadState="ok"
+        capabilities={caps}
+        onDisconnectBot={vi.fn()}
+        onCheckRoomAccess={onCheckUnauthorized}
+        onOpenRoom={onOpenRoom}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("external-bot-open-room-btn"));
+    expect((await screen.findByTestId("external-bot-open-room-error")).textContent).toContain(
+      "다시 로그인",
+    );
+    view.rerender(
+      <ExternalBotsTab
+        search=""
+        pairedBots={[botA, botB]}
+        loadState="ok"
+        capabilities={caps}
+        roomAuthRequired
+        onDisconnectBot={vi.fn()}
+        onCheckRoomAccess={onCheckUnauthorized}
+        onOpenRoom={onOpenRoom}
+      />,
+    );
+    view.rerender(
+      <ExternalBotsTab
+        search=""
+        pairedBots={[botA, botB]}
+        loadState="ok"
+        capabilities={caps}
+        onDisconnectBot={vi.fn()}
+        onCheckRoomAccess={onCheckUnauthorized}
+        onOpenRoom={onOpenRoom}
+      />,
+    );
+    expect(screen.queryByTestId("external-bot-open-room-error")).toBeNull();
+    expect((screen.getByTestId("external-bot-open-room-btn") as HTMLButtonElement).disabled).toBe(
+      false,
+    );
+
+    const botDupNames = {
+      ...botA,
+      rooms: [
+        { roomId: "room-same-1", name: "디자인 회의", kind: "group" as const, active: true },
+        { roomId: "room-same-2", name: "디자인 회의", kind: "group" as const, active: true },
+      ],
+    };
+    view.rerender(
+      <ExternalBotsTab
+        search=""
+        pairedBots={[botDupNames]}
+        loadState="ok"
+        capabilities={caps}
+        onDisconnectBot={vi.fn()}
+        onCheckRoomAccess={onCheckRoomAccess}
+        onOpenRoom={onOpenRoom}
+      />,
+    );
+    const sameBtn1 = screen.getByTestId("external-bot-room-option-room-same-1");
+    const sameBtn2 = screen.getByTestId("external-bot-room-option-room-same-2");
+    expect(sameBtn1.textContent).toContain("room-same-1");
+    expect(sameBtn1.getAttribute("aria-label")).toContain("room-same-1");
+    expect(sameBtn2.textContent).toContain("room-same-2");
+    expect(sameBtn2.getAttribute("aria-label")).toContain("room-same-2");
+
+    view.rerender(
+      <ExternalBotsTab
+        search=""
+        pairedBots={[botEmpty]}
+        loadState="ok"
+        capabilities={caps}
+        onDisconnectBot={vi.fn()}
+        onCheckRoomAccess={onCheckRoomAccess}
+        onOpenRoom={onOpenRoom}
+      />,
+    );
+    expect(screen.getByTestId("external-bot-open-room-reason").textContent).toContain(
+      "연결된 대화가 없어",
+    );
+    view.unmount();
+  });
+
+  it("redirects /channels to settings, navigates to /bots?room= with zero writes, and supports ChannelsPage open room", async () => {
+    act(() => {
+      useConnectionStore.setState({ socket: "open", auth: "ok", disconnected: false });
+    });
+    const requests: Array<{ method: string; url: string }> = [];
+    const bot = makeBotFixture({
+      botId: "muse-nav",
+      displayName: "뮤즈봇",
+      allowedRoomIds: ["room-secret", "room-design", "room-design"],
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        requests.push({ method: (init?.method ?? "GET").toUpperCase(), url });
+        if (url.includes("/api/connections/capabilities")) {
+          return jsonResponse(SERVER_CAPABILITIES_FIXTURE);
+        }
+        if (url.endsWith("/api/external-bots")) {
+          return jsonResponse({ bots: [bot] });
+        }
+        if (url.endsWith("/api/bots/rooms/room-secret")) {
+          return jsonResponse({ error: { code: "forbidden" } }, 403);
+        }
+        if (url.endsWith("/api/bots/rooms/room-design")) {
+          return jsonResponse({ roomId: "room-design", name: "디자인방", state: "IDLE" });
+        }
+        if (url.endsWith("/api/bots/rooms")) {
+          return jsonResponse({
+            rooms: [{ roomId: "room-design", name: "디자인방", state: "IDLE" }],
+          });
+        }
+        if (url.includes("/api/connectors")) {
+          return jsonResponse({
+            connectors: [],
+            mcpConnectors: [],
+            oauthConfiguredProviders: [],
+            gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+          });
+        }
+        if (url.includes("/api/channels/connectors")) {
+          return jsonResponse({ connectors: [], recentEvents: [] });
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createAppRouter(createMemoryHistory({ initialEntries: ["/channels"] }));
+    const appView = render(
+      <ClientProvider client={makeClient()}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/settings/connections");
+      expect(router.state.location.search).toEqual({ tab: "channels" });
+    });
+    fireEvent.click(await screen.findByTestId("connections-tab-external-bots"));
+    const designOptions = await screen.findAllByTestId("external-bot-room-option-room-design");
+    expect(designOptions).toHaveLength(1);
+    expect(designOptions[0]?.textContent).toContain("디자인방");
+
+    fireEvent.click(screen.getByTestId("external-bot-room-option-room-secret"));
+    fireEvent.click(screen.getByTestId("external-bot-open-room-btn"));
+    expect((await screen.findByTestId("external-bot-open-room-error")).textContent).toContain(
+      "권한",
+    );
+    expect(router.state.location.pathname).toBe("/settings/connections");
+
+    fireEvent.click(designOptions[0]!);
+    fireEvent.click(screen.getByTestId("external-bot-open-room-btn"));
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/bots");
+      expect(router.state.location.search).toEqual({ room: "room-design" });
+    });
+    await waitFor(() => expect(screen.queryByTestId("settings-shell")).toBeNull());
+    expect(requests.filter((r) => r.method !== "GET")).toEqual([]);
+    appView.unmount();
+
+    const root = createRootRoute();
+    const channelsRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/channels",
+      component: () => <ChannelsPage />,
+    });
+    const botsRoute = createRoute({
+      getParentRoute: () => root,
+      path: "/bots",
+      validateSearch: (s: Record<string, unknown>): { room?: string } =>
+        typeof s.room === "string" ? { room: s.room } : {},
+      component: () => <div data-testid="channels-opened-bots" />,
+    });
+    const chRouter = createRouter({
+      routeTree: root.addChildren([channelsRoute, botsRoute]),
+      history: createMemoryHistory({ initialEntries: ["/channels"] }),
+    });
+    const chQueryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <ClientProvider client={makeClient()}>
+        <QueryClientProvider client={chQueryClient}>
+          <TooltipProvider>
+            <RouterProvider router={chRouter} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    fireEvent.click(await screen.findByTestId("connections-tab-external-bots"));
+    fireEvent.click(await screen.findByTestId("external-bot-room-option-room-design"));
+    fireEvent.click(screen.getByTestId("external-bot-open-room-btn"));
+    expect(await screen.findByTestId("channels-opened-bots")).toBeTruthy();
+    expect(chRouter.state.location.pathname).toBe("/bots");
+    expect(chRouter.state.location.search).toEqual({ room: "room-design" });
   });
 });

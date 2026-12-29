@@ -15,6 +15,7 @@ import {
 } from "@codeden/contracts";
 import { queryOptions } from "@tanstack/react-query";
 import { serverOrigin } from "@/lib/api";
+import { useConnectionStore } from "@/stores/connection";
 
 export class ConnectionsApiError extends Error {
   readonly status: number;
@@ -33,6 +34,15 @@ export type ExternalPairedBotsLoadResult =
   | { readonly kind: "feature_disabled"; readonly message: string }
   | { readonly kind: "owner_required"; readonly message: string }
   | { readonly kind: "unavailable"; readonly message: string };
+
+export type ExternalBotRoomAccessResult =
+  | { readonly kind: "accessible"; readonly roomId: string }
+  | { readonly kind: "archived"; readonly message: string }
+  | { readonly kind: "not_found"; readonly message: string }
+  | { readonly kind: "forbidden"; readonly message: string }
+  | { readonly kind: "unauthorized"; readonly message: string }
+  | { readonly kind: "disconnected"; readonly message: string }
+  | { readonly kind: "error"; readonly message: string };
 
 export interface PairExternalBotSummary {
   readonly botId: string;
@@ -250,6 +260,160 @@ export async function revokeExternalBot(botId: string): Promise<ExternalPairedBo
   }
   return parsed.data.bot;
 }
+
+async function fetchExternalBotRoomNames(
+  signal?: AbortSignal,
+): Promise<ReadonlyMap<string, string>> {
+  const names = new Map<string, string>();
+  if (useConnectionStore.getState().auth === "unauthorized") {
+    throw new ConnectionsApiError(401, "unauthorized", "Sign in required");
+  }
+  const res = await fetch(`${serverOrigin}/api/bots/rooms`, {
+    credentials: "include",
+    cache: "no-store",
+    ...(signal ? { signal } : {}),
+  });
+  if (res.status === 401) {
+    useConnectionStore.getState().setAuth("unauthorized");
+    throw new ConnectionsApiError(401, "unauthorized", "Sign in required");
+  }
+  if (!res.ok) {
+    throw new ConnectionsApiError(
+      res.status,
+      `http_${res.status}`,
+      `Room list request failed (${res.status})`,
+    );
+  }
+  const raw = await readJsonOrThrow(res);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ConnectionsApiError(res.status, "invalid_response", "Invalid rooms payload");
+  }
+  const rooms = (raw as { rooms?: unknown }).rooms;
+  if (!Array.isArray(rooms)) {
+    return names;
+  }
+  for (const entry of rooms) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as { roomId?: unknown; name?: unknown };
+    const id = typeof record.roomId === "string" ? record.roomId.trim() : "";
+    const name = typeof record.name === "string" ? record.name.trim() : "";
+    if (id && name) {
+      names.set(id, name);
+    }
+  }
+  return names;
+}
+
+export async function checkExternalBotRoomAccess(
+  roomId: string,
+  signal?: AbortSignal,
+): Promise<ExternalBotRoomAccessResult> {
+  const trimmed = roomId.trim();
+  if (!trimmed) {
+    return {
+      kind: "not_found",
+      message: "연결된 대화가 없어 열 수 없어요.",
+    };
+  }
+  if (useConnectionStore.getState().auth === "unauthorized") {
+    return {
+      kind: "unauthorized",
+      message: "다시 로그인한 뒤 대화를 열 수 있어요.",
+    };
+  }
+  let res: Response;
+  try {
+    res = await fetch(`${serverOrigin}/api/bots/rooms/${encodeURIComponent(trimmed)}`, {
+      credentials: "include",
+      cache: "no-store",
+      ...(signal ? { signal } : {}),
+    });
+  } catch (err) {
+    if ((err instanceof DOMException || err instanceof Error) && err.name === "AbortError") {
+      throw err;
+    }
+    return {
+      kind: "disconnected",
+      message: "서버 연결이 끊겨 대화를 열 수 없어요. 다시 연결한 뒤 시도해 주세요.",
+    };
+  }
+  if (res.status === 401) {
+    useConnectionStore.getState().setAuth("unauthorized");
+    return {
+      kind: "unauthorized",
+      message: "다시 로그인한 뒤 대화를 열 수 있어요.",
+    };
+  }
+  if (res.status === 403) {
+    return {
+      kind: "forbidden",
+      message: "이 대화에 접근할 권한이 없어요.",
+    };
+  }
+  if (res.status === 404) {
+    return {
+      kind: "not_found",
+      message: "연결된 대화를 찾을 수 없어요. 삭제됐거나 이동했을 수 있어요.",
+    };
+  }
+  if (!res.ok) {
+    return {
+      kind: "error",
+      message: "대화 정보를 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+    };
+  }
+  let raw: unknown;
+  try {
+    raw = await readJsonOrThrow(res);
+  } catch {
+    return {
+      kind: "error",
+      message: "대화 정보를 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+    };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      kind: "error",
+      message: "대화 정보를 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+    };
+  }
+  const record = raw as Record<string, unknown>;
+  const room =
+    record.room && typeof record.room === "object" && !Array.isArray(record.room)
+      ? (record.room as Record<string, unknown>)
+      : record;
+  const resolvedRoomId = typeof room.roomId === "string" ? room.roomId.trim() : "";
+  if (!resolvedRoomId) {
+    return {
+      kind: "error",
+      message: "대화 정보를 확인하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+    };
+  }
+  if (resolvedRoomId !== trimmed) {
+    return {
+      kind: "not_found",
+      message: "연결된 대화를 찾을 수 없어요. 삭제됐거나 이동했을 수 있어요.",
+    };
+  }
+  const roomState = typeof room.state === "string" ? room.state.trim().toUpperCase() : "";
+  const isArchived =
+    roomState === "ARCHIVED" ||
+    (typeof room.archivedAt === "number" && room.archivedAt > 0) ||
+    (typeof room.archivedAt === "string" && room.archivedAt.trim().length > 0);
+  if (isArchived) {
+    return {
+      kind: "archived",
+      message: "끝난 대화라 열 수 없어요.",
+    };
+  }
+  return { kind: "accessible", roomId: resolvedRoomId };
+}
+
+export const externalBotRoomNamesQuery = queryOptions({
+  queryKey: ["external-bots", "room-names"],
+  queryFn: ({ signal }) => fetchExternalBotRoomNames(signal),
+  retry: false,
+});
 
 export const connectionsCapabilitiesQuery = queryOptions({
   queryKey: ["connections", "capabilities"],

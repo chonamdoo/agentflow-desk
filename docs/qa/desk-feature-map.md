@@ -931,7 +931,7 @@
 | 실행 정보 | `testid:exec-cancel-btn`, `testid:exec-view-source-btn` | 산출물 실행 | 출처를 보거나 실행을 취소한다. |
 | 외부 봇 연결 코드 | `testid:external-bot-cancel-pairing-btn`, `testid:external-bot-close-pairing-btn`, `testid:external-bot-copy-code-btn`, `testid:external-bot-mint-code-btn`, `testid:external-bot-open-pairing-btn` | 외부 봇 설정 | 창을 열어 코드를 발급하고 복사한다. 취소와 닫기를 확인한다. |
 | 외부 봇 등록 | `testid:external-bot-pair-code-input`, `testid:external-bot-pair-endpoint-input`, `testid:external-bot-pair-id-input`, `testid:external-bot-pair-name-input`, `testid:external-bot-pair-provider-select`, `testid:external-bot-pair-role-input`, `testid:external-bot-pair-submit-btn` | 연결 코드 발급 후 | 대상 주소와 식별자, 이름, 역할, 프로바이더, 코드를 입력하고 연결한다. |
-| 외부 봇 관리 | `testid:external-bot-disconnect-btn`, `testid:external-bot-disconnect-confirm`, `testid:external-bot-reconnect-btn`, `testid:external-bot-room-ids-input`, `testid:external-bot-target-id-input`, `testid:external-bots-retry-btn` | 등록한 봇 | 대상과 방을 확인한다. 재조회, 재연결, 해제 확인을 구분한다. |
+| 외부 봇 관리 | `testid:external-bot-disconnect-btn`, `testid:external-bot-disconnect-confirm`, `testid:external-bot-open-room-btn`, `testid:external-bot-reconnect-btn`, `testid:external-bot-room-ids-input`, `testid:external-bot-target-id-input`, `testid:external-bots-retry-btn` | 등록한 봇 | 대상과 방을 확인한다. 접근 가능한 대화로 이동하고 재조회, 재연결, 해제 확인을 구분한다. |
 | 파일 보기 | `testid:file-viewer-download`, `testid:file-viewer-find-input`, `testid:file-viewer-mode-preview`, `testid:file-viewer-mode-source`, `testid:file-viewer-open-lightbox` | 자료 열기 | 미리보기와 원문을 전환한다. 찾기, 내려받기와 이미지 확대를 확인한다. |
 | 개요 흐름 | `testid:flow-detail-save`, `testid:overview-flow-details` | 개요에서 흐름 선택 | 세부 내용을 확인하고 변경한 내용을 저장한다. |
 | 자료 목록 | `testid:gallery-grid-tile`, `testid:gallery-list-row` | 산출물 있음 | 격자와 목록에서 같은 자료를 연다. |
@@ -969,4 +969,4 @@
 | 기기별 배정 | #4291 · #4292 · 제안 | 원본 서버에 실행 기기 연결 | 승인 전 대상, 작업과 공유 범위를 확인한다. 업무별로 실행 가능한 기기만 고른다. |
 | 진행과 결과 회수 | #4291 · #4292 · 제안 | 승인한 작업 2건 | 기기별 진행을 확인한다. 한 기기의 응답이 늦어도 재실행하지 않는다. 부분 결과와 전체 완료를 구분한다. |
 | 기기 간 이어보기 | #4293 · #4294 · 제안 | 같은 원본 서버와 프로젝트 | 접근 가능한 기기와 권한이 필요한 기기를 나눈다. 다른 서버의 같은 이름 대화와 합치지 않는다. |
-| 외부 봇 등록과 대화 열기 | #4301 · #4302 · 제안 | 외부 봇 사용 허용 | 참여 코드를 확인하고 등록한다. 연결된 대화로 이동한다. 메시지 전송이나 도구 실행 권한은 별도다. |
+| 외부 봇 등록과 대화 열기 | `testid:external-bot-open-room-btn` (#4301) · #4302 · 제안 | 외부 봇 사용 허용 | 참여 코드를 확인하고 등록한다. 연결된 대화로 이동한다. 메시지 전송이나 도구 실행 권한은 별도다. |
