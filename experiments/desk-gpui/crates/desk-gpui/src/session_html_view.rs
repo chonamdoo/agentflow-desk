@@ -25,6 +25,7 @@ pub(crate) struct HtmlResultCardActions {
     pub(crate) on_show_preview: HtmlCardActionHandler,
     pub(crate) on_show_raw: HtmlCardActionHandler,
     pub(crate) on_toggle_expand: HtmlCardActionHandler,
+    pub(crate) button_focuses: Option<[gpui::FocusHandle; 3]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -180,6 +181,9 @@ pub(crate) fn render_html_result_card(
     if !show_raw {
         preview_btn = preview_btn.bg(p.selected_surface()).text_color(rgb(p.fg));
     }
+    if let Some(focuses) = &actions.button_focuses {
+        preview_btn = preview_btn.track_focus(&focuses[0]);
+    }
     let on_show_preview = actions.on_show_preview;
     preview_btn = preview_btn.on_click(move |_, window, cx| on_show_preview(window, cx));
 
@@ -187,16 +191,22 @@ pub(crate) fn render_html_result_card(
     if show_raw {
         raw_btn = raw_btn.bg(p.selected_surface()).text_color(rgb(p.fg));
     }
+    if let Some(focuses) = &actions.button_focuses {
+        raw_btn = raw_btn.track_focus(&focuses[1]);
+    }
     let on_show_raw = actions.on_show_raw;
     raw_btn = raw_btn.on_click(move |_, window, cx| on_show_raw(window, cx));
 
     let on_toggle_expand = actions.on_toggle_expand;
-    let zoom_btn = html_card_button(
+    let mut zoom_btn = html_card_button(
         ids.zoom_id(expanded),
         if expanded { "닫기" } else { "확대" },
         p,
-    )
-    .on_click(move |_, window, cx| on_toggle_expand(window, cx));
+    );
+    if let Some(focuses) = &actions.button_focuses {
+        zoom_btn = zoom_btn.track_focus(&focuses[2]);
+    }
+    zoom_btn = zoom_btn.on_click(move |_, window, cx| on_toggle_expand(window, cx));
 
     let header = div()
         .w_full()
@@ -359,10 +369,24 @@ pub(crate) fn render_html_result_expanded_overlay(
         .bg(rgb(p.bg))
         .p(px(space::S4U))
         .occlude();
+    let mouse_left_focus = focus_handle.clone();
+    let mouse_right_focus = focus_handle.clone();
     if let Some(handle) = focus_handle {
         overlay = overlay.track_focus(&handle);
     }
     overlay
+        .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+            if let Some(handle) = mouse_left_focus.as_ref() {
+                handle.focus(window);
+            }
+            cx.stop_propagation();
+        })
+        .on_mouse_down(gpui::MouseButton::Right, move |_, window, cx| {
+            if let Some(handle) = mouse_right_focus.as_ref() {
+                handle.focus(window);
+            }
+            cx.stop_propagation();
+        })
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
             if event.keystroke.key == "escape" {
                 cx.stop_propagation();
@@ -526,22 +550,63 @@ pub(crate) fn render_html_preview_node(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExpandedOverlayKeyAction {
     Close,
+    CycleFocus { reverse: bool },
+    ActivateFocused,
     Block,
     Pass,
 }
 
 pub(crate) fn expanded_overlay_key_action(
     key: &str,
+    shift: bool,
     platform: bool,
     control: bool,
 ) -> ExpandedOverlayKeyAction {
     if key == "escape" {
         return ExpandedOverlayKeyAction::Close;
     }
-    if matches!(key, "enter" | "return" | "backspace" | "delete") || (!platform && !control) {
+    if key == "tab" && !platform && !control {
+        return ExpandedOverlayKeyAction::CycleFocus { reverse: shift };
+    }
+    if matches!(key, "enter" | "return" | "space") {
+        return ExpandedOverlayKeyAction::ActivateFocused;
+    }
+    if matches!(key, "backspace" | "delete") {
         return ExpandedOverlayKeyAction::Block;
     }
-    ExpandedOverlayKeyAction::Pass
+    if platform || control {
+        let lower = key.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "a" | "c"
+                | "v"
+                | "x"
+                | "z"
+                | "y"
+                | "u"
+                | "f"
+                | "k"
+                | "up"
+                | "down"
+                | "left"
+                | "right"
+                | "home"
+                | "end"
+        ) {
+            return ExpandedOverlayKeyAction::Block;
+        }
+        return ExpandedOverlayKeyAction::Pass;
+    }
+    ExpandedOverlayKeyAction::Block
+}
+
+pub(crate) fn cycle_expanded_button_index(current: Option<usize>, reverse: bool) -> usize {
+    match (current, reverse) {
+        (Some(ix), false) => (ix + 1) % 3,
+        (Some(ix), true) => (ix + 2) % 3,
+        (None, false) => 0,
+        (None, true) => 2,
+    }
 }
 
 pub(crate) fn session_html_error_message(status: Option<u16>) -> &'static str {
@@ -653,42 +718,43 @@ impl SessionHtmlPreviewState {
         changed_items
     }
 
-    pub(crate) fn wipe_if_connection_scope_changed(&mut self, next: Option<&str>) -> bool {
+    pub(crate) fn wipe_if_connection_scope_changed(
+        &mut self,
+        next: Option<&str>,
+    ) -> (bool, Vec<String>) {
         let Some(next_scope) = next else {
             let had_state = self.scope.is_some()
                 || !self.raw_artifacts.is_empty()
                 || !self.cards.is_empty()
                 || self.expanded_artifact_id.is_some();
-            self.wipe();
-            return had_state;
+            let changed_items = self.wipe();
+            return (had_state, changed_items);
         };
         let Some(current) = &self.scope else {
-            return false;
+            return (false, Vec::new());
         };
         if current.connection_scope == next_scope {
-            return false;
+            return (false, Vec::new());
         }
-        self.wipe();
-        true
+        (true, self.wipe())
     }
 
-    pub(crate) fn wipe_if_session_changed(&mut self, next: Option<&str>) -> bool {
+    pub(crate) fn wipe_if_session_changed(&mut self, next: Option<&str>) -> (bool, Vec<String>) {
         let Some(next_session) = next else {
             let had_state = self.scope.is_some()
                 || !self.raw_artifacts.is_empty()
                 || !self.cards.is_empty()
                 || self.expanded_artifact_id.is_some();
-            self.wipe();
-            return had_state;
+            let changed_items = self.wipe();
+            return (had_state, changed_items);
         };
         let Some(current) = &self.scope else {
-            return false;
+            return (false, Vec::new());
         };
         if current.session_id == next_session {
-            return false;
+            return (false, Vec::new());
         }
-        self.wipe();
-        true
+        (true, self.wipe())
     }
 
     pub(crate) fn apply_artifact_list(
@@ -1293,7 +1359,7 @@ mod tests {
                 .is_empty()
         );
         assert!(state.set_expanded(&aid, true));
-        assert!(state.wipe_if_connection_scope_changed(Some("host-b")));
+        assert!(state.wipe_if_connection_scope_changed(Some("host-b")).0);
         assert!(state.card(&aid).is_none());
         assert!(state.expanded_artifact_id().is_none());
         assert!(
@@ -1322,8 +1388,8 @@ mod tests {
         let _ = state.wipe();
         let captured_epoch = state.epoch();
 
-        assert!(!state.wipe_if_session_changed(Some("s1")));
-        assert!(!state.wipe_if_connection_scope_changed(Some("host-a")));
+        assert!(!state.wipe_if_session_changed(Some("s1")).0);
+        assert!(!state.wipe_if_connection_scope_changed(Some("host-a")).0);
         assert_eq!(state.epoch(), captured_epoch);
 
         let (reqs, changed_items) = state.apply_artifact_list(
@@ -1345,10 +1411,12 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         assert_eq!(changed_items, vec!["a1".to_owned()]);
         assert_eq!(reqs[0].artifact_id, aid);
-        assert!(state.wipe_if_session_changed(Some("s2")));
+        let (session_wiped, session_items) = state.wipe_if_session_changed(Some("s2"));
+        assert!(session_wiped);
+        assert_eq!(session_items, vec!["a1".to_owned()]);
         assert_ne!(state.epoch(), captured_epoch);
         let epoch_before_none = state.epoch();
-        assert!(!state.wipe_if_connection_scope_changed(None));
+        assert!(!state.wipe_if_connection_scope_changed(None).0);
         assert_ne!(state.epoch(), epoch_before_none);
     }
 
@@ -1434,35 +1502,60 @@ mod tests {
     #[test]
     fn expanded_overlay_key_action_blocks_send_and_edit_keys_until_escape() {
         assert_eq!(
-            expanded_overlay_key_action("escape", false, false),
+            expanded_overlay_key_action("escape", false, false, false),
             ExpandedOverlayKeyAction::Close
         );
         assert_eq!(
-            expanded_overlay_key_action("enter", false, false),
+            expanded_overlay_key_action("tab", false, false, false),
+            ExpandedOverlayKeyAction::CycleFocus { reverse: false }
+        );
+        assert_eq!(
+            expanded_overlay_key_action("tab", true, false, false),
+            ExpandedOverlayKeyAction::CycleFocus { reverse: true }
+        );
+        assert_eq!(cycle_expanded_button_index(None, false), 0);
+        assert_eq!(cycle_expanded_button_index(Some(0), false), 1);
+        assert_eq!(cycle_expanded_button_index(Some(1), false), 2);
+        assert_eq!(cycle_expanded_button_index(Some(2), false), 0);
+        assert_eq!(cycle_expanded_button_index(None, true), 2);
+        assert_eq!(cycle_expanded_button_index(Some(0), true), 2);
+        assert_eq!(
+            expanded_overlay_key_action("enter", false, false, false),
+            ExpandedOverlayKeyAction::ActivateFocused
+        );
+        assert_eq!(
+            expanded_overlay_key_action("enter", false, true, false),
+            ExpandedOverlayKeyAction::ActivateFocused
+        );
+        assert_eq!(
+            expanded_overlay_key_action("return", false, false, true),
+            ExpandedOverlayKeyAction::ActivateFocused
+        );
+        assert_eq!(
+            expanded_overlay_key_action("space", false, false, false),
+            ExpandedOverlayKeyAction::ActivateFocused
+        );
+        assert_eq!(
+            expanded_overlay_key_action("backspace", false, false, false),
             ExpandedOverlayKeyAction::Block
         );
         assert_eq!(
-            expanded_overlay_key_action("enter", true, false),
+            expanded_overlay_key_action("delete", false, false, false),
             ExpandedOverlayKeyAction::Block
         );
         assert_eq!(
-            expanded_overlay_key_action("return", false, true),
+            expanded_overlay_key_action("a", false, false, false),
             ExpandedOverlayKeyAction::Block
         );
+        for cmd_key in ["a", "v", "x", "z", "u", "f"] {
+            assert_eq!(
+                expanded_overlay_key_action(cmd_key, false, true, false),
+                ExpandedOverlayKeyAction::Block,
+                "cmd+{cmd_key}"
+            );
+        }
         assert_eq!(
-            expanded_overlay_key_action("backspace", false, false),
-            ExpandedOverlayKeyAction::Block
-        );
-        assert_eq!(
-            expanded_overlay_key_action("delete", false, false),
-            ExpandedOverlayKeyAction::Block
-        );
-        assert_eq!(
-            expanded_overlay_key_action("a", false, false),
-            ExpandedOverlayKeyAction::Block
-        );
-        assert_eq!(
-            expanded_overlay_key_action("q", true, false),
+            expanded_overlay_key_action("q", false, true, false),
             ExpandedOverlayKeyAction::Pass
         );
     }
@@ -1486,6 +1579,7 @@ mod tests {
                             on_show_preview: Box::new(|_, _| {}),
                             on_show_raw: Box::new(|_, _| {}),
                             on_toggle_expand: Box::new(|_, _| {}),
+                            button_focuses: None,
                         },
                     );
                     if expanded {

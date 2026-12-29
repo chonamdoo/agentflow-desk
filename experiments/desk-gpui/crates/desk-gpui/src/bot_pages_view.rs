@@ -1068,6 +1068,7 @@ impl BotsPane {
                         expanded,
                         p,
                         HtmlResultCardActions {
+                            button_focuses: None,
                             on_show_preview: Box::new(move |_, cx| {
                                 let _ = preview_entity.update(cx, |this, cx| {
                                     if let Some(viewer) = this.page_viewer.as_mut() {

@@ -2661,6 +2661,7 @@ pub struct ThreadPane {
     pub question_dock_focus_handle: FocusHandle,
     pub question_dock_input_focus_handle: FocusHandle,
     pub session_html_expanded_focus: FocusHandle,
+    pub session_html_expanded_button_focuses: [FocusHandle; 3],
     pub question_dock_composer: ComposerBuffer,
     question_dock_input_focused: bool,
     question_dock_focus_bound: bool,
@@ -2983,6 +2984,11 @@ impl ThreadPane {
         let question_dock_focus_handle = cx.focus_handle().tab_stop(true);
         let question_dock_input_focus_handle = cx.focus_handle().tab_stop(true);
         let session_html_expanded_focus = cx.focus_handle().tab_stop(true);
+        let session_html_expanded_button_focuses = [
+            cx.focus_handle().tab_stop(true),
+            cx.focus_handle().tab_stop(true),
+            cx.focus_handle().tab_stop(true),
+        ];
         let secret_requests = {
             let return_focus = focus_handle.clone();
             cx.new(|cx| SecretRequestCard::new(return_focus, cx))
@@ -3025,6 +3031,7 @@ impl ThreadPane {
             question_dock_focus_handle,
             question_dock_input_focus_handle,
             session_html_expanded_focus,
+            session_html_expanded_button_focuses,
             question_dock_composer: ComposerBuffer::new(),
             question_dock_input_focused: false,
             question_dock_focus_bound: false,
@@ -5921,8 +5928,7 @@ impl ThreadPane {
         {
             self.suspend_send();
         }
-        self.session_html
-            .wipe_if_connection_scope_changed(Some(server.as_ref()));
+        self.wipe_session_html_if_connection_scope_changed(Some(server.as_ref()));
         self.send_ready = true;
         if self.outbox.generation != generation {
             self.dictation = None;
@@ -9380,8 +9386,8 @@ impl ThreadPane {
         if !was_same_session {
             self.expanded_file_records.clear();
             self.collapsed_inline_reports.clear();
-            self.session_html
-                .wipe_if_session_changed(Some(sid.as_str()));
+            let (_, wiped_items) = self.session_html.wipe_if_session_changed(Some(sid.as_str()));
+            self.invalidate_session_html_rows(&wiped_items);
             self.unread_message_id = None;
             self.rail_highlight_item_id = None;
             self.rail_highlight_task = None;
@@ -9547,6 +9553,29 @@ impl ThreadPane {
         self.invalidate_session_html_rows(&changed);
     }
 
+    pub(crate) fn wipe_session_html_if_connection_scope_changed(
+        &mut self,
+        next: Option<&str>,
+    ) -> bool {
+        let (changed, items) = self.session_html.wipe_if_connection_scope_changed(next);
+        self.invalidate_session_html_rows(&items);
+        changed
+    }
+
+    fn has_session_html_expanded_focus(&self, window: &Window) -> bool {
+        self.session_html_expanded_focus.is_focused(window)
+            || self
+                .session_html_expanded_button_focuses
+                .iter()
+                .any(|h| h.is_focused(window))
+    }
+
+    fn focused_session_html_expanded_button(&self, window: &Window) -> Option<usize> {
+        self.session_html_expanded_button_focuses
+            .iter()
+            .position(|h| h.is_focused(window))
+    }
+
     pub(crate) fn reconcile_session_html(&mut self) {
         let (reqs, changed_items) = self
             .session_html
@@ -9585,11 +9614,6 @@ impl ThreadPane {
             self.list_state.splice(visible_ix..visible_ix + 1, 1);
             if scroll_top.item_ix == visible_ix {
                 self.list_state.scroll_to(scroll_top);
-            } else if scroll_top.item_ix > visible_ix {
-                self.list_state.scroll_to(gpui::ListOffset {
-                    item_ix: visible_ix,
-                    offset_in_item: px(0.0),
-                });
             }
         }
     }
@@ -9675,6 +9699,7 @@ impl ThreadPane {
                         false,
                         palette,
                         crate::session_html_view::HtmlResultCardActions {
+                            button_focuses: None,
                             on_show_preview: Box::new(move |_, cx| {
                                 t_preview.update(cx, |pane, cx| {
                                     if pane.session_html.set_show_raw(&aid_preview, false) {
@@ -9748,8 +9773,10 @@ impl ThreadPane {
             true,
             palette,
             crate::session_html_view::HtmlResultCardActions {
-                on_show_preview: Box::new(move |_, cx| {
+                button_focuses: Some(self.session_html_expanded_button_focuses.clone()),
+                on_show_preview: Box::new(move |window, cx| {
                     let _ = e_preview.update(cx, |pane, cx| {
+                        pane.session_html_expanded_button_focuses[0].focus(window);
                         if pane.session_html.set_show_raw(&aid_preview, false) {
                             if let Some(item_id) = pane
                                 .session_html
@@ -9762,8 +9789,9 @@ impl ThreadPane {
                         }
                     });
                 }),
-                on_show_raw: Box::new(move |_, cx| {
+                on_show_raw: Box::new(move |window, cx| {
                     let _ = e_raw.update(cx, |pane, cx| {
+                        pane.session_html_expanded_button_focuses[1].focus(window);
                         if pane.session_html.set_show_raw(&aid_raw, true) {
                             if let Some(item_id) =
                                 pane.session_html.card(&aid_raw).map(|c| c.item_id.clone())
@@ -10445,6 +10473,9 @@ impl ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session_html.has_expanded() {
+            return;
+        }
         let qdock_focused = self.question_dock_input_focus_handle.is_focused(window)
             && self.question_dock.active_payload.is_some()
             && !self.is_question_dock_collapsed();
@@ -10547,6 +10578,9 @@ impl ThreadPane {
     }
 
     fn on_select_all(&mut self, _: &ThreadSelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_html.has_expanded() {
+            return;
+        }
         let qdock_focused = self.question_dock_input_focus_handle.is_focused(window)
             && self.question_dock.active_payload.is_some()
             && !self.is_question_dock_collapsed();
@@ -10575,6 +10609,9 @@ impl ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session_html.has_expanded() {
+            return;
+        }
         self.open_search(window, cx);
     }
 
@@ -10902,12 +10939,54 @@ impl ThreadPane {
         if self.session_html.has_expanded() {
             match crate::session_html_view::expanded_overlay_key_action(
                 event.keystroke.key.as_str(),
+                event.keystroke.modifiers.shift,
                 event.keystroke.modifiers.platform,
                 event.keystroke.modifiers.control,
             ) {
                 crate::session_html_view::ExpandedOverlayKeyAction::Close => {
                     if self.session_html.dismiss_expanded_on_escape() {
                         self.focus_handle.focus(window);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                crate::session_html_view::ExpandedOverlayKeyAction::CycleFocus { reverse } => {
+                    let current = self.focused_session_html_expanded_button(window);
+                    let next =
+                        crate::session_html_view::cycle_expanded_button_index(current, reverse);
+                    self.session_html_expanded_button_focuses[next].focus(window);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                crate::session_html_view::ExpandedOverlayKeyAction::ActivateFocused => {
+                    if let Some((aid, _)) = self.session_html.expanded_card() {
+                        let aid = aid.to_owned();
+                        match self.focused_session_html_expanded_button(window) {
+                            Some(0) => {
+                                if self.session_html.set_show_raw(&aid, false)
+                                    && let Some(item_id) =
+                                        self.session_html.card(&aid).map(|c| c.item_id.clone())
+                                {
+                                    self.invalidate_session_html_rows(&[item_id]);
+                                }
+                            }
+                            Some(1) => {
+                                if self.session_html.set_show_raw(&aid, true)
+                                    && let Some(item_id) =
+                                        self.session_html.card(&aid).map(|c| c.item_id.clone())
+                                {
+                                    self.invalidate_session_html_rows(&[item_id]);
+                                }
+                            }
+                            Some(2) => {
+                                if self.session_html.set_expanded(&aid, false) {
+                                    self.focus_handle.focus(window);
+                                }
+                            }
+                            _ => {}
+                        }
                         cx.notify();
                     }
                     cx.stop_propagation();
@@ -11672,6 +11751,9 @@ impl ThreadPane {
     }
 
     fn on_paste(&mut self, _: &ComposerPaste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_html.has_expanded() {
+            return;
+        }
         let qdock_focused = self.question_dock_input_focus_handle.is_focused(window)
             && self.question_dock.active_payload.is_some()
             && !self.is_question_dock_collapsed();
@@ -11786,6 +11868,13 @@ impl ThreadPane {
     }
 
     fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_html.has_expanded() {
+            if !self.has_session_html_expanded_focus(window) {
+                self.session_html_expanded_focus.focus(window);
+            }
+            cx.stop_propagation();
+            return;
+        }
         self.context_menu = None;
         self.work_item_menu = None;
         self.model_picker.close();
@@ -16475,7 +16564,7 @@ impl Render for ThreadPane {
 
         if let Some(overlay) = self.render_session_html_expanded_overlay(palette, cx) {
             out = out.child(div().absolute().inset_0().child(overlay));
-        } else if self.session_html_expanded_focus.is_focused(window) {
+        } else if self.has_session_html_expanded_focus(window) {
             self.focus_handle.focus(window);
         }
 

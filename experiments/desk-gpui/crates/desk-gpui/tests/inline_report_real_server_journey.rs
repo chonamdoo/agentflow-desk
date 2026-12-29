@@ -26,10 +26,11 @@ use serde_json::Value;
 use crate::inline_report_view::render_inline_report_group;
 use crate::session_html_view::{
     ExpandedOverlayKeyAction, HtmlResultCardActions, HtmlResultCardIds, SessionHtmlPreviewState,
-    expanded_overlay_key_action, render_html_result_card, render_html_result_expanded_overlay,
+    cycle_expanded_button_index, expanded_overlay_key_action, render_html_result_card,
+    render_html_result_expanded_overlay,
 };
 use crate::theme::{ThemeMode, ThemePalette};
-use crate::thread_pane::{ThreadItemView, ThreadRoleKind};
+use crate::thread_pane::{ThreadItemView, ThreadPane, ThreadRoleKind};
 
 struct RealServer {
     child: Child,
@@ -245,6 +246,8 @@ struct ProbeRoot {
     done: Rc<RefCell<bool>>,
     groups: Arc<Vec<Vec<ParsedInlineReportEntry>>>,
     html_preview: Arc<ArtifactHtmlPreviewResponse>,
+    html_artifact: Arc<desk_protocol::SessionArtifactRecord>,
+    html_sid: Arc<String>,
     server: Arc<Mutex<Option<RealServer>>>,
     html_server: Arc<Mutex<Option<RealServer>>>,
 }
@@ -254,6 +257,8 @@ impl Render for ProbeRoot {
         let done = Rc::clone(&self.done);
         let groups = Arc::clone(&self.groups);
         let html_preview = Arc::clone(&self.html_preview);
+        let html_artifact = Arc::clone(&self.html_artifact);
+        let html_sid = Arc::clone(&self.html_sid);
         let server = Arc::clone(&self.server);
         let html_server = Arc::clone(&self.html_server);
         canvas(
@@ -289,6 +294,13 @@ impl Render for ProbeRoot {
                             }
                         }
                     }
+                    verify_real_thread_pane_html_paths(
+                        win,
+                        cx,
+                        &html_sid,
+                        &html_artifact,
+                        &html_preview,
+                    );
                 }));
                 if let Ok(mut slot) = server.lock() {
                     drop(slot.take());
@@ -391,6 +403,7 @@ fn measure_html_coexistence_render(
         expanded,
         palette,
         HtmlResultCardActions {
+            button_focuses: None,
             on_show_preview: Box::new(|_, _| {}),
             on_show_raw: Box::new(|_, _| {}),
             on_toggle_expand: Box::new(|_, _| {}),
@@ -503,9 +516,156 @@ fn create_project_http(url: &str, token: &str, id: &str, name: &str, path: &Path
         .to_string()
 }
 
+fn verify_real_thread_pane_html_paths(
+    win: &mut Window,
+    cx: &mut App,
+    sid: &str,
+    artifact: &desk_protocol::SessionArtifactRecord,
+    preview: &ArtifactHtmlPreviewResponse,
+) {
+    let send_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let send_count_cb = Arc::clone(&send_count);
+    let captured_reqs = Arc::new(Mutex::new(Vec::new()));
+    let reqs_cb = Arc::clone(&captured_reqs);
+
+    let pane = cx.new(|cx| {
+        let mut p = ThreadPane::new(
+            cx,
+            Arc::new(move |_| {
+                send_count_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+        );
+        p.on_load_session_html_preview = Some(Arc::new(move |reqs| {
+            reqs_cb.lock().expect("reqs lock").extend(reqs);
+        }));
+        p
+    });
+
+    let item_id = artifact.item_id.clone().expect("item_id");
+    let thread_id = artifact.thread_id.clone().expect("thread_id");
+    let items = vec![
+        ThreadItemView {
+            id: item_id.clone(),
+            badge: String::new(),
+            role_kind: ThreadRoleKind::Assistant,
+            body: "REPORT_BASE_READY".to_owned(),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        },
+        ThreadItemView {
+            id: "item-tail-1".to_owned(),
+            badge: String::new(),
+            role_kind: ThreadRoleKind::Assistant,
+            body: "tail 1".to_owned(),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        },
+        ThreadItemView {
+            id: "item-tail-2".to_owned(),
+            badge: String::new(),
+            role_kind: ThreadRoleKind::Assistant,
+            body: "tail 2".to_owned(),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        },
+    ];
+
+    let captured_epoch = pane.update(cx, |p, _| {
+        p.begin_session_load(sid);
+        let epoch = p.session_html.epoch();
+        p.set_item_thread_ids(HashMap::from([(item_id.clone(), thread_id.clone())]));
+        p.set_items(sid.to_owned(), items.clone());
+        p.transcript_probe().0.scroll_to(gpui::ListOffset {
+            item_ix: items.len(),
+            offset_in_item: px(0.0),
+        });
+        p.composer.replace_text_in_range(None, "preserved draft");
+        epoch
+    });
+
+    pane.update(cx, |p, _| {
+        p.apply_session_html_artifacts(
+            "host-a",
+            sid,
+            captured_epoch,
+            1,
+            Ok(vec![artifact.clone()]),
+        );
+    });
+    let req = captured_reqs
+        .lock()
+        .expect("reqs")
+        .first()
+        .cloned()
+        .expect("html preview request dispatched");
+    let scroll_after_list = pane.read(cx).transcript_probe().0.logical_scroll_top();
+    assert!(
+        scroll_after_list.item_ix >= items.len(),
+        "list scroll jumped to HTML row on artifact list arrival: {:?}",
+        scroll_after_list
+    );
+
+    pane.update(cx, |p, _| {
+        assert!(p.apply_session_html_preview_result(&req, Ok(preview.clone())));
+    });
+    let scroll_after_preview = pane.read(cx).transcript_probe().0.logical_scroll_top();
+    assert!(
+        scroll_after_preview.item_ix >= items.len(),
+        "list scroll jumped to HTML row on preview arrival: {:?}",
+        scroll_after_preview
+    );
+
+    pane.update(cx, |p, _| {
+        assert!(p.session_html.set_expanded(&preview.artifact_id, true));
+        p.session_html_expanded_button_focuses[0].focus(win);
+        assert_eq!(p.composer.text(), "preserved draft");
+    });
+    let first_focus = pane.read(cx).session_html_expanded_button_focuses[0].is_focused(win);
+    assert!(first_focus, "expanded preview button should take focus");
+
+    assert_eq!(cycle_expanded_button_index(Some(0), false), 1);
+    assert_eq!(cycle_expanded_button_index(Some(1), false), 2);
+    assert_eq!(cycle_expanded_button_index(Some(2), false), 0);
+    assert_eq!(cycle_expanded_button_index(Some(0), true), 2);
+    assert_eq!(
+        send_count.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "hidden composer must never send while expanded"
+    );
+
+    pane.update(cx, |p, _| {
+        p.wipe_session_html();
+        assert!(p.session_html.card(&preview.artifact_id).is_none());
+        let reconnect_epoch = p.session_html.epoch();
+        p.apply_session_html_artifacts(
+            "host-a",
+            sid,
+            reconnect_epoch,
+            2,
+            Ok(vec![artifact.clone()]),
+        );
+        assert!(p.session_html.card(&preview.artifact_id).is_some());
+        assert!(p.wipe_session_html_if_connection_scope_changed(Some("host-b")));
+        assert!(p.session_html.card(&preview.artifact_id).is_none());
+    });
+}
+
 fn run_html_result_coexistence_check(
     rt: &tokio::runtime::Runtime,
-) -> (RealServer, ArtifactHtmlPreviewResponse) {
+) -> (
+    RealServer,
+    String,
+    desk_protocol::SessionArtifactRecord,
+    ArtifactHtmlPreviewResponse,
+) {
     let server = start_server_with_turn_results(true);
     let repo_dir = server.root.join("repo-html");
     init_git_repo(&repo_dir);
@@ -632,8 +792,8 @@ fn run_html_result_coexistence_check(
     let mut state = SessionHtmlPreviewState::default();
     let _ = state.wipe();
     let initial_epoch = state.epoch();
-    assert!(!state.wipe_if_session_changed(Some(&sid)));
-    assert!(!state.wipe_if_connection_scope_changed(Some("host-a")));
+    assert!(!state.wipe_if_session_changed(Some(&sid)).0);
+    assert!(!state.wipe_if_connection_scope_changed(Some("host-a")).0);
     assert_eq!(state.epoch(), initial_epoch);
 
     let (reqs_b, _) = state.apply_artifact_list(
@@ -641,7 +801,7 @@ fn run_html_result_coexistence_check(
         &sid,
         initial_epoch,
         2,
-        Ok(vec![html_artifact]),
+        Ok(vec![html_artifact.clone()]),
         &items,
         &thread_ids,
     );
@@ -675,15 +835,27 @@ fn run_html_result_coexistence_check(
     assert!(state.set_show_raw(&preview.artifact_id, true));
     assert!(state.set_expanded(&preview.artifact_id, true));
     assert_eq!(
-        expanded_overlay_key_action("enter", false, false),
+        expanded_overlay_key_action("enter", false, false, false),
+        ExpandedOverlayKeyAction::ActivateFocused
+    );
+    assert_eq!(
+        expanded_overlay_key_action("tab", false, false, false),
+        ExpandedOverlayKeyAction::CycleFocus { reverse: false }
+    );
+    assert_eq!(
+        expanded_overlay_key_action("backspace", false, false, false),
         ExpandedOverlayKeyAction::Block
     );
     assert_eq!(
-        expanded_overlay_key_action("backspace", false, false),
+        expanded_overlay_key_action("f", false, true, false),
         ExpandedOverlayKeyAction::Block
     );
     assert_eq!(
-        expanded_overlay_key_action("escape", false, false),
+        expanded_overlay_key_action("v", false, true, false),
+        ExpandedOverlayKeyAction::Block
+    );
+    assert_eq!(
+        expanded_overlay_key_action("escape", false, false, false),
         ExpandedOverlayKeyAction::Close
     );
     assert!(state.dismiss_expanded_on_escape());
@@ -706,7 +878,7 @@ fn run_html_result_coexistence_check(
     let (reqs_s2, _) =
         state.apply_artifact_list("host-a", &sid, e2, 1, Ok(vec![]), &items, &thread_ids);
     assert!(reqs_s2.is_empty());
-    (server, preview)
+    (server, sid, html_artifact, preview)
 }
 
 pub fn run() {
@@ -840,13 +1012,18 @@ pub fn run() {
         "missing unknown role fallback item-rep-009b"
     );
 
-    let (html_server, html_preview) = run_html_result_coexistence_check(&rt);
+    let (html_server, html_sid, html_artifact, html_preview) =
+        run_html_result_coexistence_check(&rt);
     let groups = Arc::new(report_groups);
     let html_preview_arc = Arc::new(html_preview);
+    let html_artifact_arc = Arc::new(html_artifact);
+    let html_sid_arc = Arc::new(html_sid);
     let server_slot: Arc<Mutex<Option<RealServer>>> = Arc::new(Mutex::new(Some(server)));
     let html_server_slot: Arc<Mutex<Option<RealServer>>> = Arc::new(Mutex::new(Some(html_server)));
     let groups_for_app = Arc::clone(&groups);
     let html_for_app = Arc::clone(&html_preview_arc);
+    let html_art_for_app = Arc::clone(&html_artifact_arc);
+    let html_sid_for_app = Arc::clone(&html_sid_arc);
     let server_for_app = Arc::clone(&server_slot);
     let html_server_for_app = Arc::clone(&html_server_slot);
     Application::new().run(move |cx: &mut App| {
@@ -856,6 +1033,8 @@ pub fn run() {
         );
         let groups_inner = Arc::clone(&groups_for_app);
         let html_inner = Arc::clone(&html_for_app);
+        let html_art_inner = Arc::clone(&html_art_for_app);
+        let html_sid_inner = Arc::clone(&html_sid_for_app);
         let server_inner = Arc::clone(&server_for_app);
         let html_server_inner = Arc::clone(&html_server_for_app);
         cx.open_window(
@@ -870,6 +1049,8 @@ pub fn run() {
                     done: Rc::new(RefCell::new(false)),
                     groups: groups_inner,
                     html_preview: html_inner,
+                    html_artifact: html_art_inner,
+                    html_sid: html_sid_inner,
                     server: server_inner,
                     html_server: html_server_inner,
                 })

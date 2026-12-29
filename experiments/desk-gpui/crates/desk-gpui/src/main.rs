@@ -12965,6 +12965,7 @@ impl DeskApp {
                                 if plan.refresh_diff_inspector {
                                     self.refresh_active_workspace_inspector(&active_sid, cx);
                                 }
+                                self.refresh_overview_session_data_in_place(&active_sid, cx);
                             }
                             if let Some(active_rid) =
                                 self.bots_pane.read(cx).active_room_id().map(str::to_string)
@@ -25552,8 +25553,7 @@ impl DeskApp {
             let mut drafts = std::mem::take(&mut self.project_home_drafts);
             let cleared = self.thread_pane.update(cx, |pane, cx| {
                 if pane
-                    .session_html
-                    .wipe_if_connection_scope_changed(Some(scope_id.as_ref()))
+                    .wipe_session_html_if_connection_scope_changed(Some(scope_id.as_ref()))
                 {
                     cx.notify();
                 }
