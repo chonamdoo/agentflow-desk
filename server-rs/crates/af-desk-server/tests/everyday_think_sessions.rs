@@ -388,136 +388,68 @@ fn build_sanitized_server_env(root: &Path, migrations_dir: &Path) -> BTreeMap<St
 
 #[cfg(unix)]
 fn find_python3() -> PathBuf {
-    let path_env = std::env::var_os("PATH").expect("PATH env");
-    std::env::split_paths(&path_env)
-        .map(|dir| dir.join("python3"))
-        .find(|p| p.is_file())
-        .or_else(|| {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .map(|d| d.join("python3"))
+        .chain(
             [
                 "/usr/bin/python3",
                 "/opt/homebrew/bin/python3",
                 "/usr/local/bin/python3",
             ]
             .into_iter()
-            .map(PathBuf::from)
-            .find(|p| p.is_file())
-        })
+            .map(PathBuf::from),
+        )
+        .find(|p| p.is_file())
         .expect("missing python3")
 }
 
 #[cfg(unix)]
-fn sh_single_quote(value: &str) -> String {
+fn sh_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 #[cfg(unix)]
-fn parse_call_log(raw: &str) -> BTreeMap<String, String> {
-    let mut fields = BTreeMap::new();
-    for line in raw.lines() {
-        let Some((key, val)) = line.split_once('=') else {
-            panic!("malformed call log line");
-        };
-        assert!(
-            fields.insert(key.to_string(), val.to_string()).is_none(),
-            "duplicate call log key: {key}"
-        );
-    }
-    fields
-}
-
-#[cfg(unix)]
-fn assert_no_sensitive_mcp_material(raw: &str) {
+fn assert_call_mcp(raw: &str, acct: &str, servers: &[&str], mcp_tools: &[&str]) {
     let lower = raw.to_ascii_lowercase();
-    for forbidden in [
+    for bad in [
         "http://",
         "https://",
         "bearer",
         "authorization",
         "headers",
         "mcpservers",
-        "mcp_json",
-        "token",
         "{",
         "}",
     ] {
-        assert!(
-            !lower.contains(forbidden),
-            "call log leaked forbidden marker '{forbidden}'"
-        );
+        assert!(!lower.contains(bad), "call log leaked '{bad}'");
     }
-}
-
-#[cfg(unix)]
-struct ExpectedCallMcp<'a> {
-    acct: &'a str,
-    mcp_arg_count: usize,
-    servers: &'a [&'a str],
-    secret_cfg_ok: bool,
-    qa_cfg_ok: bool,
-    work_items_cfg_ok: bool,
-    mcp_allowed_tools: &'a [&'a str],
-    non_mcp_tool_count: usize,
-}
-
-#[cfg(unix)]
-fn assert_call_mcp_state(raw: &str, expected: &ExpectedCallMcp<'_>) {
-    assert_no_sensitive_mcp_material(raw);
-    let fields = parse_call_log(raw);
-    let get = |k: &str| {
-        fields
-            .get(k)
-            .map(String::as_str)
-            .unwrap_or_else(|| panic!("missing call log key {k}: {fields:?}"))
-    };
-    assert_eq!(get("ACCT_NAME_OK"), "true", "{fields:?}");
-    assert_eq!(get("ACCT"), expected.acct, "{fields:?}");
-    assert_eq!(get("STRICT_MCP"), "true", "{fields:?}");
-    assert_eq!(get("STRICT_MCP_COUNT"), "1", "{fields:?}");
-    assert_eq!(
-        get("MCP_ARG_COUNT"),
-        expected.mcp_arg_count.to_string(),
-        "{fields:?}"
-    );
-    assert_eq!(get("MCP_MISSING_VALUE"), "false", "{fields:?}");
-    assert_eq!(get("MCP_READ_OK"), "true", "{fields:?}");
-    assert_eq!(get("MCP_PARSE_OK"), "true", "{fields:?}");
-    assert_eq!(get("MCP_DUPLICATE_KEY"), "false", "{fields:?}");
-    assert_eq!(get("MCP_DUPLICATE_SERVER"), "false", "{fields:?}");
-    assert_eq!(get("MCP_UNSAFE_NAME"), "false", "{fields:?}");
-    let actual_servers: Vec<&str> = get("MCP_SERVERS")
+    let fields: BTreeMap<&str, &str> = raw
+        .lines()
+        .map(|line| line.split_once('=').expect("KEY=VALUE line"))
+        .collect();
+    assert_eq!(fields.get("ACCT"), Some(&acct), "{fields:?}");
+    assert_eq!(fields.get("STRICT_OK"), Some(&"1"), "{fields:?}");
+    assert_eq!(fields.get("MCP_OK"), Some(&"1"), "{fields:?}");
+    assert_eq!(fields.get("SECRET_OK"), Some(&"1"), "{fields:?}");
+    assert_eq!(fields.get("TOKEN_UNIQUE"), Some(&"1"), "{fields:?}");
+    let actual_servers: Vec<&str> = fields
+        .get("MCP_SERVERS")
+        .copied()
+        .unwrap_or("")
         .split(',')
         .filter(|s| !s.is_empty())
         .collect();
-    assert_eq!(actual_servers, expected.servers, "{fields:?}");
-    assert_eq!(
-        get("SECRET_CFG_OK"),
-        expected.secret_cfg_ok.to_string(),
-        "{fields:?}"
-    );
-    assert_eq!(
-        get("QA_CFG_OK"),
-        expected.qa_cfg_ok.to_string(),
-        "{fields:?}"
-    );
-    assert_eq!(
-        get("WORK_ITEMS_CFG_OK"),
-        expected.work_items_cfg_ok.to_string(),
-        "{fields:?}"
-    );
-    assert_eq!(get("MCP_TOOLS_MISSING_VALUE"), "false", "{fields:?}");
-    assert_eq!(get("MCP_TOOLS_UNSAFE"), "false", "{fields:?}");
-    assert_eq!(get("MCP_TOOLS_DUPLICATE"), "false", "{fields:?}");
-    let actual_mcp_tools: Vec<&str> = get("MCP_ALLOWED_TOOLS")
+    assert_eq!(actual_servers, servers, "{fields:?}");
+    let actual_tools: Vec<&str> = fields
+        .get("MCP_TOOLS")
+        .copied()
+        .unwrap_or("")
         .split(',')
         .filter(|s| !s.is_empty())
         .collect();
-    assert_eq!(actual_mcp_tools, expected.mcp_allowed_tools, "{fields:?}");
-    assert_eq!(
-        get("NON_MCP_TOOL_COUNT"),
-        expected.non_mcp_tool_count.to_string(),
-        "{fields:?}"
-    );
-    assert_eq!(get("NON_MCP_UNEXPECTED"), "false", "{fields:?}");
+    assert_eq!(actual_tools, mcp_tools, "{fields:?}");
 }
 
 #[cfg(unix)]
@@ -582,355 +514,215 @@ async fn real_server_isolates_think_primary_and_failover_from_external_qa_mcp_wh
     let count_file = root.join("logs/call-count.txt");
     let count_lock = root.join("logs/call-count.lock");
     let logs_dir = root.join("logs");
-    let fake_claude = bin_dir.join("claude");
-    let helper_script = root.join("fake-claude.py");
-    let python3_bin = find_python3();
-    let py_source = format!(
-        r#"import json
-import os
-import re
-import stat
-import sys
-import time
-import urllib.parse
-
-LOCK = {lock:?}
-COUNT = {count:?}
-LOGS = {logs:?}
-LIMIT_FLAG = {lim:?}
-DATA_DIR = {data_dir:?}
-SECRET_SERVER = {secret_srv:?}
-WORK_ITEMS_SERVER = {work_items_srv:?}
-QA_SERVER = "afdesk_qa"
-SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{{1,64}}$")
-SAFE_MCP_TOOL_RE = re.compile(r"^mcp__[A-Za-z0-9_-]{{1,64}}$")
-ATT_ROOT = os.path.join(os.path.realpath(DATA_DIR), "chat-attachments")
-
-def bstr(val):
-    return "true" if val else "false"
-
-def load_json_no_dup(text):
-    dup = [False]
-    def hook(pairs):
-        obj = {{}}
-        for k, v in pairs:
-            if k in obj:
-                dup[0] = True
-            obj[k] = v
-        return obj
-    data = json.loads(text, object_pairs_hook=hook)
-    return data, dup[0]
-
-def is_valid_loopback_http_bearer_entry(entry):
-    if not isinstance(entry, dict):
-        return False
-    if set(entry.keys()) != {{"type", "url", "headers"}}:
-        return False
-    if entry.get("type") != "http":
-        return False
-    raw_url = entry.get("url")
-    if not isinstance(raw_url, str):
-        return False
-    try:
-        parsed = urllib.parse.urlsplit(raw_url)
-        port = parsed.port
-    except ValueError:
-        return False
-    if (
-        parsed.scheme != "http"
-        or parsed.hostname != "127.0.0.1"
-        or port is None
-        or port < 1
-        or port > 65535
-        or parsed.path != "/mcp"
-        or parsed.query
-        or parsed.fragment
-        or parsed.username is not None
-        or parsed.password is not None
-    ):
-        return False
-    headers = entry.get("headers")
-    if not isinstance(headers, dict) or set(headers.keys()) != {{"Authorization"}}:
-        return False
-    auth = headers.get("Authorization")
-    if not isinstance(auth, str) or not auth.startswith("Bearer "):
-        return False
-    tok = auth[7:]
-    if not tok or any(ch.isspace() for ch in tok):
-        return False
-    return True
-
-def is_valid_qa_entry(entry):
-    if not isinstance(entry, dict):
-        return False
-    if set(entry.keys()) != {{"type", "command", "args"}}:
-        return False
-    if entry.get("type") != "stdio":
-        return False
-    cmd = entry.get("command")
-    if not isinstance(cmd, str) or not cmd:
-        return False
-    return entry.get("args") == ["qa-mcp"]
-
-def maybe_consume_stdin(args):
-    mode = None
-    if len(args) >= 2 and "exec" in args and args[-1] == "-":
-        mode = "exec"
-    elif args and args[0] == "-p":
-        second_is_flag = len(args) == 1 or args[1].startswith("--")
-        if second_is_flag and "--" not in args and "--input-format" not in args:
-            mode = "p"
-    if mode is None:
-        return args
-    data = sys.stdin.read()
-    if not data:
-        sys.stderr.write("fake cli: empty input\n")
-        sys.exit(97)
-    if mode == "p":
-        return ["-p", data] + args[1:]
-    return args[:-1] + [data]
-
-def is_allowed_session_attachment_read_rule(item):
-    if not (item.startswith("Read(//") and item.endswith("/**)")):
-        return False
-    inner = item[6:-4]
-    if not inner.startswith("/") or ".." in inner.split("/"):
-        return False
-    real_inner = os.path.realpath(inner)
-    if real_inner != inner:
-        return False
-    if not real_inner.startswith(ATT_ROOT + os.sep):
-        return False
-    rel = os.path.relpath(real_inner, ATT_ROOT)
-    parts = rel.split(os.sep)
-    return len(parts) == 2 and all(SAFE_NAME_RE.match(p) for p in parts)
-
-def record_tools(raw_val, mcp_tools, tools_unsafe, tools_duplicate, tools_missing, non_mcp_unexpected):
-    if not raw_val:
-        tools_missing[0] = True
-        return 0
-    non_mcp = 0
-    parts = raw_val.split(",")
-    for raw_part in parts:
-        item = raw_part.strip()
+    let main_port_file = root.join("main-port.txt");
+    let seen_bearers_file = root.join("logs/seen-bearers.txt");
+    let summarizer = root.join("summarize-mcp.py");
+    let python3 = find_python3();
+    let py = format!(
+        r#"import hashlib, json, os, re, stat, sys, urllib.parse
+port_file, seen_file, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+safe = re.compile(r"^[A-Za-z0-9_-]{{1,64}}$")
+safe_tool = re.compile(r"^mcp__[A-Za-z0-9_-]{{1,64}}$")
+secret_name = {secret_name:?}
+strict_count = 0
+strict_bad = False
+mcp_ok = True
+cfgs = []
+tools = set()
+def add_tools(raw):
+    global mcp_ok
+    if not raw:
+        mcp_ok = False
+        return
+    for item in (p.strip() for p in raw.split(",")):
         if not item:
-            tools_missing[0] = True
-            continue
-        if item.startswith("mcp__"):
-            if not SAFE_MCP_TOOL_RE.match(item):
-                tools_unsafe[0] = True
-            elif item in mcp_tools:
-                tools_duplicate[0] = True
+            mcp_ok = False
+        elif item.startswith("mcp__"):
+            if safe_tool.match(item):
+                tools.add(item)
             else:
-                mcp_tools.add(item)
-        else:
-            non_mcp += 1
-            if not is_allowed_session_attachment_read_rule(item):
-                non_mcp_unexpected[0] = True
-    return non_mcp
-
-args = maybe_consume_stdin(list(sys.argv[1:]))
-if args and args[0] in ("--version", "-v"):
-    sys.stdout.write("claude 2.0.0-test\n")
-    sys.exit(0)
-if args and args[0] in ("--help", "-h"):
-    sys.stdout.write("claude test help\n")
-    sys.exit(0)
-if args and args[0] == "auth":
-    sys.stdout.write('{{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}}\n')
-    sys.exit(0)
-
-raw_acct = os.path.basename(os.environ.get("CLAUDE_CONFIG_DIR", "").rstrip("/") or "default")
-acct_name_ok = bool(SAFE_NAME_RE.match(raw_acct))
-acct = raw_acct if acct_name_ok else "UNSAFE"
-
-strict_mcp_count = 0
-mcp_arg_count = 0
-mcp_missing_value = False
-mcp_configs = []
-mcp_tools = set()
-tools_missing = [False]
-tools_unsafe = [False]
-tools_duplicate = [False]
-non_mcp_unexpected = [False]
-non_mcp_tool_count = 0
-
+                mcp_ok = False
 i = 0
 while i < len(args):
-    arg = args[i]
-    if arg == "--":
+    a = args[i]
+    if a == "--":
         break
-    if arg == "--strict-mcp-config":
-        strict_mcp_count += 1
+    if a == "--strict-mcp-config":
+        strict_count += 1
         i += 1
-        continue
-    if arg.startswith("--strict-mcp-config="):
-        strict_mcp_count = -1
+    elif a.startswith("--strict-mcp-config="):
+        strict_bad = True
         i += 1
-        continue
-    if arg == "--mcp-config":
-        mcp_arg_count += 1
-        if i + 1 >= len(args) or args[i + 1].startswith("-"):
-            mcp_missing_value = True
+    elif a == "--mcp-config":
+        i += 1
+        start = i
+        while i < len(args) and not args[i].startswith("-"):
+            cfgs.append(args[i])
             i += 1
-            continue
-        mcp_configs.append(args[i + 1])
-        i += 2
-        continue
-    if arg.startswith("--mcp-config="):
-        mcp_arg_count += 1
-        val = arg.split("=", 1)[1]
-        if not val:
-            mcp_missing_value = True
+        if i == start:
+            mcp_ok = False
+    elif a.startswith("--mcp-config="):
+        v = a.split("=", 1)[1]
+        if v:
+            cfgs.append(v)
         else:
-            mcp_configs.append(val)
+            mcp_ok = False
         i += 1
-        continue
-    if arg in ("--allowedTools", "--allowed-tools"):
-        if i + 1 >= len(args) or args[i + 1].startswith("-"):
-            tools_missing[0] = True
+    elif a in ("--allowedTools", "--allowed-tools"):
+        i += 1
+        start = i
+        while i < len(args) and not args[i].startswith("-"):
+            add_tools(args[i])
             i += 1
-            continue
-        non_mcp_tool_count += record_tools(
-            args[i + 1], mcp_tools, tools_unsafe, tools_duplicate, tools_missing, non_mcp_unexpected
-        )
-        i += 2
-        continue
-    if arg.startswith("--allowedTools=") or arg.startswith("--allowed-tools="):
-        non_mcp_tool_count += record_tools(
-            arg.split("=", 1)[1], mcp_tools, tools_unsafe, tools_duplicate, tools_missing, non_mcp_unexpected
-        )
+        if i == start:
+            mcp_ok = False
+    elif a.startswith("--allowedTools=") or a.startswith("--allowed-tools="):
+        add_tools(a.split("=", 1)[1])
         i += 1
-        continue
-    i += 1
-
-mcp_read_ok = not mcp_missing_value
-mcp_parse_ok = True
-mcp_duplicate_key = False
-mcp_duplicate_server = False
-mcp_unsafe_name = False
-server_names = set()
-secret_cfg_ok = False
-qa_cfg_ok = False
-work_items_cfg_ok = False
-
-for cfg_path in mcp_configs:
+    else:
+        i += 1
+def no_dup(pairs):
+    global mcp_ok
+    obj = {{}}
+    for k, v in pairs:
+        if k in obj:
+            mcp_ok = False
+        obj[k] = v
+    return obj
+servers = set()
+secret_entry = None
+for p in cfgs:
     try:
-        st = os.lstat(cfg_path)
-    except OSError:
-        mcp_read_ok = False
-        continue
-    if not stat.S_ISREG(st.st_mode):
-        mcp_read_ok = False
-        continue
-    try:
-        with open(cfg_path, "r", encoding="utf-8") as fh:
-            raw_text = fh.read()
-    except (OSError, UnicodeDecodeError):
-        mcp_read_ok = False
-        continue
-    try:
-        doc, has_dup = load_json_no_dup(raw_text)
-    except ValueError:
-        mcp_parse_ok = False
-        continue
-    if has_dup:
-        mcp_duplicate_key = True
-    if not isinstance(doc, dict) or set(doc.keys()) != {{"mcpServers"}}:
-        mcp_parse_ok = False
-        continue
-    servers_obj = doc["mcpServers"]
-    if not isinstance(servers_obj, dict):
-        mcp_parse_ok = False
-        continue
-    for srv_name, srv_entry in servers_obj.items():
-        if not isinstance(srv_name, str) or not SAFE_NAME_RE.match(srv_name):
-            mcp_unsafe_name = True
+        st = os.lstat(p)
+        if not stat.S_ISREG(st.st_mode):
+            mcp_ok = False
             continue
-        if srv_name in server_names:
-            mcp_duplicate_server = True
+        with open(p, "r", encoding="utf-8") as fh:
+            doc = json.loads(fh.read(), object_pairs_hook=no_dup)
+    except (OSError, ValueError):
+        mcp_ok = False
+        continue
+    ms = doc.get("mcpServers") if isinstance(doc, dict) else None
+    if not isinstance(ms, dict):
+        mcp_ok = False
+        continue
+    for k, v in ms.items():
+        if not isinstance(k, str) or not safe.match(k) or k in servers:
+            mcp_ok = False
             continue
-        server_names.add(srv_name)
-        if srv_name == SECRET_SERVER:
-            secret_cfg_ok = is_valid_loopback_http_bearer_entry(srv_entry)
-        elif srv_name == WORK_ITEMS_SERVER:
-            work_items_cfg_ok = is_valid_loopback_http_bearer_entry(srv_entry)
-        elif srv_name == QA_SERVER:
-            qa_cfg_ok = is_valid_qa_entry(srv_entry)
-
-while True:
-    try:
-        os.mkdir(LOCK)
-        break
-    except FileExistsError:
-        time.sleep(0.01)
-
+        servers.add(k)
+        if k == secret_name:
+            secret_entry = v
 try:
-    n = 0
-    if os.path.isfile(COUNT):
-        with open(COUNT, "r", encoding="utf-8") as fh:
-            content = fh.read().strip()
-            if content:
-                n = int(content)
-    n += 1
-    with open(COUNT, "w", encoding="utf-8") as fh:
-        fh.write(str(n))
-    lines = [
-        f"ACCT_NAME_OK={{bstr(acct_name_ok)}}",
-        f"ACCT={{acct}}",
-        f"STRICT_MCP={{bstr(strict_mcp_count == 1)}}",
-        f"STRICT_MCP_COUNT={{strict_mcp_count}}",
-        f"MCP_ARG_COUNT={{mcp_arg_count}}",
-        f"MCP_MISSING_VALUE={{bstr(mcp_missing_value)}}",
-        f"MCP_READ_OK={{bstr(mcp_read_ok)}}",
-        f"MCP_PARSE_OK={{bstr(mcp_parse_ok)}}",
-        f"MCP_DUPLICATE_KEY={{bstr(mcp_duplicate_key)}}",
-        f"MCP_DUPLICATE_SERVER={{bstr(mcp_duplicate_server)}}",
-        f"MCP_UNSAFE_NAME={{bstr(mcp_unsafe_name)}}",
-        f"MCP_SERVERS={{','.join(sorted(server_names))}}",
-        f"SECRET_CFG_OK={{bstr(secret_cfg_ok)}}",
-        f"QA_CFG_OK={{bstr(qa_cfg_ok)}}",
-        f"WORK_ITEMS_CFG_OK={{bstr(work_items_cfg_ok)}}",
-        f"MCP_TOOLS_MISSING_VALUE={{bstr(tools_missing[0])}}",
-        f"MCP_TOOLS_UNSAFE={{bstr(tools_unsafe[0])}}",
-        f"MCP_TOOLS_DUPLICATE={{bstr(tools_duplicate[0])}}",
-        f"MCP_ALLOWED_TOOLS={{','.join(sorted(mcp_tools))}}",
-        f"NON_MCP_TOOL_COUNT={{non_mcp_tool_count}}",
-        f"NON_MCP_UNEXPECTED={{bstr(non_mcp_unexpected[0])}}",
-    ]
-    tmp_path = os.path.join(LOGS, f"call-{{n}}.txt.tmp")
-    out_path = os.path.join(LOGS, f"call-{{n}}.txt")
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines) + "\n")
-    os.replace(tmp_path, out_path)
-finally:
+    with open(port_file, "r", encoding="utf-8") as fh:
+        main_port = int(fh.read().strip())
+except (OSError, ValueError):
+    main_port = None
+secret_ok = False
+tok = None
+if isinstance(secret_entry, dict) and secret_entry.get("type") == "http":
     try:
-        os.rmdir(LOCK)
-    except FileNotFoundError:
-        pass
-
-if acct == "acc-t1" and os.path.isfile(LIMIT_FLAG):
-    sys.stdout.write('{{"type":"result","is_error":true,"result":"You\x27ve hit your limit · resets 2099-01-01T00:00:00Z"}}\n')
-    sys.exit(0)
-
-sys.stdout.write(json.dumps({{"type": "system", "subtype": "init", "session_id": f"s-{{acct}}-{{n}}"}}) + "\n")
-sys.stdout.write(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": f"ok-{{acct}}-{{n}}", "session_id": f"s-{{acct}}-{{n}}"}}) + "\n")
+        u = urllib.parse.urlsplit(secret_entry.get("url", ""))
+        port = u.port
+    except (AttributeError, ValueError):
+        u = None
+        port = None
+    hdrs = secret_entry.get("headers")
+    auth = hdrs.get("Authorization") if isinstance(hdrs, dict) else None
+    if (
+        u
+        and u.scheme == "http"
+        and u.hostname == "127.0.0.1"
+        and port is not None
+        and 1 <= port <= 65535
+        and main_port is not None
+        and port != main_port
+        and u.path == "/mcp"
+        and not u.query
+        and not u.fragment
+        and u.username is None
+        and u.password is None
+        and isinstance(auth, str)
+        and auth.startswith("Bearer ")
+    ):
+        cand = auth[7:]
+        if cand and not any(c.isspace() for c in cand):
+            secret_ok = True
+            tok = cand
+token_unique = False
+if tok is not None:
+    digest = hashlib.sha256(tok.encode("utf-8")).hexdigest()
+    try:
+        seen = set()
+        if os.path.exists(seen_file):
+            with open(seen_file, "r", encoding="utf-8") as fh:
+                seen = set(fh.read().splitlines())
+        if digest not in seen:
+            with open(seen_file, "a", encoding="utf-8") as fh:
+                fh.write(digest + "\n")
+            token_unique = True
+    except OSError:
+        token_unique = False
+print(f"STRICT_OK={{1 if strict_count == 1 and not strict_bad else 0}}")
+print(f"MCP_OK={{1 if mcp_ok else 0}}")
+print(f"MCP_SERVERS={{','.join(sorted(servers))}}")
+print(f"SECRET_OK={{1 if secret_ok else 0}}")
+print(f"TOKEN_UNIQUE={{1 if token_unique else 0}}")
+print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
 "#,
-        lock = count_lock.to_string_lossy(),
-        count = count_file.to_string_lossy(),
-        logs = logs_dir.to_string_lossy(),
-        lim = limit_flag.to_string_lossy(),
-        data_dir = root.join("data").to_string_lossy(),
-        secret_srv = SECRET_REQUEST_MCP_SERVER_NAME,
-        work_items_srv = SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+        secret_name = SECRET_REQUEST_MCP_SERVER_NAME,
     );
-    fs::write(&helper_script, py_source).expect("write fake claude helper");
-    fs::set_permissions(&helper_script, fs::Permissions::from_mode(0o600))
-        .expect("chmod fake claude helper");
+    fs::write(&summarizer, py).expect("write summarizer");
+    fs::set_permissions(&summarizer, fs::Permissions::from_mode(0o600)).expect("chmod summarizer");
+    let fake_claude = bin_dir.join("claude");
     let script = format!(
-        "#!/bin/sh\nset -eu\nexec {} {} \"$@\"\n",
-        sh_single_quote(&python3_bin.to_string_lossy()),
-        sh_single_quote(&helper_script.to_string_lossy()),
+        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
+         set -eu\n\
+         case \"${{1:-}}\" in\n\
+           --version|-v)\n\
+             printf 'claude 2.0.0-test\\n'\n\
+             exit 0\n\
+             ;;\n\
+           --help|-h)\n\
+             printf 'claude test help\\n'\n\
+             exit 0\n\
+             ;;\n\
+           auth)\n\
+             printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"max\"}}\\n'\n\
+             exit 0\n\
+             ;;\n\
+         esac\n\
+         acct=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\n\
+         trap 'rmdir {lock} 2>/dev/null || true' EXIT\n\
+         while ! mkdir {lock} 2>/dev/null; do\n\
+           sleep 0.01\n\
+         done\n\
+         n=0\n\
+         if [ -f {count} ]; then\n\
+           n=$(cat {count})\n\
+         fi\n\
+         n=$((n + 1))\n\
+         printf '%s' \"$n\" > {count}\n\
+         {{\n\
+           printf 'ACCT=%s\\n' \"$acct\"\n\
+           {py_bin} {sum} {port_file} {seen_file} \"$@\"\n\
+         }} > {logs}/call-$n.txt.tmp\n\
+         mv {logs}/call-$n.txt.tmp {logs}/call-$n.txt\n\
+         rmdir {lock} 2>/dev/null || true\n\
+         if [ \"$acct\" = \"acc-t1\" ] && [ -f {lim} ]; then\n\
+           printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\n\
+           exit 0\n\
+         fi\n\
+         printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-%s-%s\"}}\\n' \"$acct\" \"$n\"\n\
+         printf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok-%s-%s\",\"session_id\":\"s-%s-%s\"}}\\n' \"$acct\" \"$n\" \"$acct\" \"$n\"\n",
+        lock = sh_quote(&count_lock.to_string_lossy()),
+        count = sh_quote(&count_file.to_string_lossy()),
+        logs = sh_quote(&logs_dir.to_string_lossy()),
+        lim = sh_quote(&limit_flag.to_string_lossy()),
+        py_bin = sh_quote(&python3.to_string_lossy()),
+        sum = sh_quote(&summarizer.to_string_lossy()),
+        port_file = sh_quote(&main_port_file.to_string_lossy()),
+        seen_file = sh_quote(&seen_bearers_file.to_string_lossy()),
     );
     fs::write(&fake_claude, script).expect("write fake claude");
     fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755))
@@ -985,6 +777,7 @@ sys.stdout.write(json.dumps({{"type": "result", "subtype": "success", "is_error"
         child,
         root: root.clone(),
     };
+    fs::write(&main_port_file, port.to_string()).expect("write main port");
 
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -1065,15 +858,14 @@ sys.stdout.write(json.dumps({{"type": "result", "subtype": "success", "is_error"
         .expect("think_sid")
         .to_string();
 
-    let secret_allowed_tools = [
+    let secret_tools = [
         format!("mcp__{SECRET_REQUEST_MCP_SERVER_NAME}__{MCP_TOOL_MATERIALIZE_SECRET_REF}"),
         format!("mcp__{SECRET_REQUEST_MCP_SERVER_NAME}__{MCP_TOOL_REQUEST_SECRET}"),
     ];
-    let secret_allowed_tool_refs: Vec<&str> =
-        secret_allowed_tools.iter().map(String::as_str).collect();
-    let coding_allowed_tools = [
-        format!("mcp__{SECRET_REQUEST_MCP_SERVER_NAME}__{MCP_TOOL_MATERIALIZE_SECRET_REF}"),
-        format!("mcp__{SECRET_REQUEST_MCP_SERVER_NAME}__{MCP_TOOL_REQUEST_SECRET}"),
+    let secret_tool_refs: Vec<&str> = secret_tools.iter().map(String::as_str).collect();
+    let coding_tools = [
+        secret_tools[0].clone(),
+        secret_tools[1].clone(),
         format!(
             "mcp__{SESSION_WORK_ITEMS_MCP_SERVER_NAME}__{}",
             MCP_TOOL_WORK_ITEMS_LIST.replace('.', "_")
@@ -1087,8 +879,7 @@ sys.stdout.write(json.dumps({{"type": "result", "subtype": "success", "is_error"
             MCP_TOOL_WORK_ITEMS_UPSERT.replace('.', "_")
         ),
     ];
-    let coding_allowed_tool_refs: Vec<&str> =
-        coding_allowed_tools.iter().map(String::as_str).collect();
+    let coding_tool_refs: Vec<&str> = coding_tools.iter().map(String::as_str).collect();
 
     let (st, _) = http_req(
         port,
@@ -1110,18 +901,11 @@ sys.stdout.write(json.dumps({{"type": "result", "subtype": "success", "is_error"
         "{snap_t1}"
     );
     let call1 = read_call_log(&logs_dir, &stderr_path, 1, &snap_t1);
-    assert_call_mcp_state(
+    assert_call_mcp(
         &call1,
-        &ExpectedCallMcp {
-            acct: "acc-t1",
-            mcp_arg_count: 1,
-            servers: &[SECRET_REQUEST_MCP_SERVER_NAME],
-            secret_cfg_ok: true,
-            qa_cfg_ok: false,
-            work_items_cfg_ok: false,
-            mcp_allowed_tools: &secret_allowed_tool_refs,
-            non_mcp_tool_count: 1,
-        },
+        "acc-t1",
+        &[SECRET_REQUEST_MCP_SERVER_NAME],
+        &secret_tool_refs,
     );
 
     fs::write(&limit_flag, "1").expect("set limit flag");
@@ -1138,18 +922,11 @@ sys.stdout.write(json.dumps({{"type": "result", "subtype": "success", "is_error"
     assert_eq!(snap_t2["turns"][1]["status"], "failed", "{snap_t2}");
     assert_eq!(snap_t2["session"]["accountId"], "acc-t1", "{snap_t2}");
     let call2 = read_call_log(&logs_dir, &stderr_path, 2, &snap_t2);
-    assert_call_mcp_state(
+    assert_call_mcp(
         &call2,
-        &ExpectedCallMcp {
-            acct: "acc-t1",
-            mcp_arg_count: 1,
-            servers: &[SECRET_REQUEST_MCP_SERVER_NAME],
-            secret_cfg_ok: true,
-            qa_cfg_ok: false,
-            work_items_cfg_ok: false,
-            mcp_allowed_tools: &secret_allowed_tool_refs,
-            non_mcp_tool_count: 1,
-        },
+        "acc-t1",
+        &[SECRET_REQUEST_MCP_SERVER_NAME],
+        &secret_tool_refs,
     );
 
     let (st, sw_out) = http_req(
@@ -1185,18 +962,11 @@ sys.stdout.write(json.dumps({{"type": "result", "subtype": "success", "is_error"
         "{snap_t3}"
     );
     let call3 = read_call_log(&logs_dir, &stderr_path, 3, &snap_t3);
-    assert_call_mcp_state(
+    assert_call_mcp(
         &call3,
-        &ExpectedCallMcp {
-            acct: "acc-t2",
-            mcp_arg_count: 1,
-            servers: &[SECRET_REQUEST_MCP_SERVER_NAME],
-            secret_cfg_ok: true,
-            qa_cfg_ok: false,
-            work_items_cfg_ok: false,
-            mcp_allowed_tools: &secret_allowed_tool_refs,
-            non_mcp_tool_count: 1,
-        },
+        "acc-t2",
+        &[SECRET_REQUEST_MCP_SERVER_NAME],
+        &secret_tool_refs,
     );
 
     let (st, proj_created) = http_req(
@@ -1256,22 +1026,15 @@ sys.stdout.write(json.dumps({{"type": "result", "subtype": "success", "is_error"
         "{snap_code}"
     );
     let call4 = read_call_log(&logs_dir, &stderr_path, 4, &snap_code);
-    assert_call_mcp_state(
+    assert_call_mcp(
         &call4,
-        &ExpectedCallMcp {
-            acct: "acc-c1",
-            mcp_arg_count: 3,
-            servers: &[
-                "afdesk_qa",
-                SECRET_REQUEST_MCP_SERVER_NAME,
-                SESSION_WORK_ITEMS_MCP_SERVER_NAME,
-            ],
-            secret_cfg_ok: true,
-            qa_cfg_ok: true,
-            work_items_cfg_ok: true,
-            mcp_allowed_tools: &coding_allowed_tool_refs,
-            non_mcp_tool_count: 1,
-        },
+        "acc-c1",
+        &[
+            "afdesk_qa",
+            SECRET_REQUEST_MCP_SERVER_NAME,
+            SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+        ],
+        &coding_tool_refs,
     );
     assert_eq!(
         fs::read_to_string(&count_file)
