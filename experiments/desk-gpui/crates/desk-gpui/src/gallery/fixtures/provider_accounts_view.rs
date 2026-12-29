@@ -199,6 +199,19 @@ fn cli_update_tab_in(fx: &mut FixtureCx, lang: NaraDisplayLang) -> GalleryView {
             }),
         },
     );
+    let account_capabilities_by_provider = BTreeMap::from([(
+        "codex".to_string(),
+        ProviderAccountCapabilities {
+            official_login: true,
+            identity_verification: true,
+            isolated_multi_profile: true,
+            individual_logout: true,
+            concurrent_multi_account: true,
+            per_account_usage_source: true,
+            latest_version_check: true,
+            opt_in_auto_update: true,
+        },
+    )]);
     let state = ProviderAccountsViewState {
         registry: sample_registry(),
         installed_providers: installed(),
@@ -207,6 +220,7 @@ fn cli_update_tab_in(fx: &mut FixtureCx, lang: NaraDisplayLang) -> GalleryView {
         cli_update_available: true,
         cli_auto_update_available: true,
         cli_updates,
+        account_capabilities_by_provider,
         ..Default::default()
     };
     view_from_state(fx, state, "")
