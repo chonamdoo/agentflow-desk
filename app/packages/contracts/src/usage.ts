@@ -113,8 +113,10 @@ export const UsageQuery = z.object({
   from: z.iso.date(),
   to: z.iso.date(),
   tzOffsetMinutes: z.int().min(-840).max(840).optional(),
+  hostId: z.string().min(1).optional(),
   projectId: Id.optional(),
   provider: ProviderId.optional(),
+  accountId: z.string().min(1).max(80).optional(),
   model: z.string().optional(),
   role: Role.optional(),
   source: UsageSource.optional(),
@@ -176,15 +178,44 @@ export type UsageDimension = z.infer<typeof UsageDimension>;
 export const UsageSeries = z.object({
   key: z.string(),
   label: z.string(),
+  provider: z.string().optional(),
+  accountId: z.string().optional(),
+  accountSource: z.string().optional(),
   costUsd: z.number().nonnegative(),
+  resolvedCostUsd: z.number().nonnegative().nullable().optional(),
+  costStatus: UsageCostStatus.optional(),
+  unpricedTurns: z.int().nonnegative().optional(),
   estimatedCostUsd: z.number().nonnegative(),
   tokens: z.int().nonnegative(),
   turns: z.int().nonnegative(),
   sessions: z.int().nonnegative(),
   dailyCostUsd: z.array(z.number().nonnegative()),
+  dailyResolvedCostUsd: z.array(z.number().nonnegative().nullable()).optional(),
   dailyTokens: z.array(z.int().nonnegative()),
 });
 export type UsageSeries = z.infer<typeof UsageSeries>;
+
+export const UsageAccountBucket = z.object({
+  key: z.string(),
+  hostId: z.string().optional(),
+  provider: z.string(),
+  accountId: z.string(),
+  label: z.string(),
+  accountSource: z.string().optional(),
+  totals: UsageTotals,
+});
+export type UsageAccountBucket = z.infer<typeof UsageAccountBucket>;
+
+export const UsageDailyAccountRow = z.object({
+  date: z.iso.date(),
+  hostId: z.string().optional(),
+  provider: z.string(),
+  accountId: z.string(),
+  label: z.string(),
+  accountSource: z.string().optional(),
+  totals: UsageTotals,
+});
+export type UsageDailyAccountRow = z.infer<typeof UsageDailyAccountRow>;
 
 /** A session ranked by cost. */
 export const UsageSessionRow = z.object({
@@ -193,6 +224,7 @@ export const UsageSessionRow = z.object({
   projectId: Id.nullable(),
   projectName: z.string().nullable(),
   provider: ProviderId,
+  accountId: z.string().optional(),
   model: z.string(),
   role: Role,
   source: UsageSource,
@@ -234,6 +266,7 @@ export type UsageInitiatorBucket = z.infer<typeof UsageInitiatorBucket>;
 /** `GET /api/usage/report`. */
 export const UsageReport = z.object({
   query: UsageQuery,
+  hostId: z.string().optional(),
   timezone: z.string(),
   /** Local days in the range, oldest first. */
   days: z.array(z.iso.date()),
@@ -241,6 +274,9 @@ export const UsageReport = z.object({
   /** The same totals for the equally long range just before (for trend arrows). */
   previousTotals: UsageTotals,
   series: z.record(UsageDimension, z.array(UsageSeries)),
+  accountSeries: z.array(UsageSeries).default([]).optional(),
+  byAccount: z.array(UsageAccountBucket).default([]).optional(),
+  dailyByAccount: z.array(UsageDailyAccountRow).default([]).optional(),
   topSessions: z.array(UsageSessionRow),
   automations: z.object({
     manualCostUsd: z.number().nonnegative(),
@@ -493,6 +529,12 @@ export const RateLimitWindowStatus = z.enum([
   "unknown",
 ]);
 export type RateLimitWindowStatus = z.infer<typeof RateLimitWindowStatus>;
+
+export const QuotaOrigin = z.enum(["measured", "shared", "stale", "zero", "unknown"]);
+export type QuotaOrigin = z.infer<typeof QuotaOrigin>;
+
+export const QuotaScope = z.enum(["account", "shared_host", "shared_account_pool", "unknown"]);
+export type QuotaScope = z.infer<typeof QuotaScope>;
 
 export const RateLimitObservationSource = z.enum([
   "official_cli",
@@ -774,6 +816,7 @@ export type NewTaskHeadroomSelection = z.infer<typeof NewTaskHeadroomSelection>;
 
 /** A provider rate-limit window as last reported. */
 export const RateLimitWindow = z.object({
+  hostId: z.string().optional(),
   provider: ProviderId,
   accountId: z.string().min(1).max(80).optional(),
   accountLabel: z.string().optional(),
@@ -796,11 +839,16 @@ export const RateLimitWindow = z.object({
   stale: z.boolean(),
   authGeneration: z.int().nonnegative().nullable().optional(),
   observationSource: RateLimitObservationSource.nullable().optional(),
+  quotaOrigin: QuotaOrigin.catch("unknown").optional(),
+  quotaScope: QuotaScope.catch("unknown").optional(),
+  sharedPoolId: z.string().nullable().optional(),
+  remainingIsZero: z.boolean().nullable().optional(),
 });
 export type RateLimitWindow = z.infer<typeof RateLimitWindow>;
 
 export const RateLimitSummaryEntry = z
   .object({
+    hostId: z.string().optional(),
     provider: z.string().min(1),
     accountId: z.string().min(1),
     displayName: z.string().min(1),
@@ -817,7 +865,11 @@ export const RateLimitSummaryEntry = z
     validity: z.string().nullable().optional(),
     unavailableReason: z.string().nullable().optional(),
     manualRefreshAllowed: z.boolean().optional(),
+    quotaOrigin: QuotaOrigin.catch("unknown").optional(),
+    quotaScope: QuotaScope.catch("unknown").optional(),
     sharedPoolId: z.string().min(1).nullable().optional(),
+    sharedAccountCount: z.int().nonnegative().nullable().optional(),
+    remainingIsZero: z.boolean().nullable().optional(),
     ...OptionalLimitingWindowSummaryShape,
   })
   .superRefine((value, ctx) => {
@@ -827,6 +879,7 @@ export type RateLimitSummaryEntry = z.infer<typeof RateLimitSummaryEntry>;
 
 /** `GET /api/usage/limits`. */
 export const RateLimitsResponse = z.object({
+  hostId: z.string().optional(),
   summary: z
     .object({
       refreshAfterSeconds: z.int().positive().max(86400),
@@ -927,6 +980,10 @@ export const UsageBreakdownGroupBy = z.enum([
   "model",
   "project",
   "day",
+  "account",
+  "by_account",
+  "account_day",
+  "by_account_day",
   "af_run",
   "af_task",
   "initiator_kind",
@@ -937,8 +994,10 @@ export const UsageBreakdownQuery = z.object({
   groupBy: UsageBreakdownGroupBy.optional(),
   from: z.iso.date(),
   to: z.iso.date(),
+  hostId: z.string().min(1).optional(),
   projectId: Id.optional(),
   provider: ProviderId.optional(),
+  accountId: z.string().min(1).max(80).optional(),
   model: z.string().optional(),
   role: Role.optional(),
   source: UsageSource.optional(),

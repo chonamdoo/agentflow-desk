@@ -560,14 +560,14 @@ pub use types::{
     is_projects_modes_available, resolve_capability_state,
 };
 pub use usage::{
-    AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, ServerTranscriptSearchHit,
-    ServerTranscriptSearchQuery, ServerTranscriptSearchResponse, SessionCheckUsageSummary,
-    SessionCompactionPolicySummary, SessionContextUsageSummary, TokenCountsSummary,
-    UsageBreakdownDimension, UsageBreakdownRequest, UsageBreakdownResponse, UsageBucket,
-    UsageBudget, UsageBudgetEntry, UsageBudgetsResponse, UsageLimitsResponse, UsageModelPrice,
-    UsageProjectSummary, UsageRateLimitWindowRecord, UsageReportQuery, UsageReportResponse,
-    UsageSeriesRecord, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
-    highlight_snippet_parts,
+    AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, QuotaOrigin, QuotaScope,
+    ServerTranscriptSearchHit, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
+    SessionCheckUsageSummary, SessionCompactionPolicySummary, SessionContextUsageSummary,
+    TokenCountsSummary, UsageAccountBucket, UsageBreakdownDimension, UsageBreakdownRequest,
+    UsageBreakdownResponse, UsageBucket, UsageBudget, UsageBudgetEntry, UsageBudgetsResponse,
+    UsageDailyAccountRow, UsageLimitsResponse, UsageModelPrice, UsageProjectSummary,
+    UsageRateLimitWindowRecord, UsageReportQuery, UsageReportResponse, UsageSeriesRecord,
+    UsageSessionSummary, UsageSettings, UsageSettingsResponse, highlight_snippet_parts,
 };
 pub use workflows::{
     CreateBotWorkflowRequest, PatchBotWorkflowRequest, WorkflowDefinitionBody,

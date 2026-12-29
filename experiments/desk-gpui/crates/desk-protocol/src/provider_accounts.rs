@@ -5,8 +5,38 @@ pub use af_protocol::provider_login::{
     ProviderAccountCapabilities, ProviderLoginAttemptState, ProviderLoginCommandRequest,
     ProviderLoginInteraction, ProviderLoginSessionResponse, ProviderLoginVerificationState,
 };
+pub use af_protocol::{QuotaOrigin, QuotaScope};
 use reqwest::Method;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn deserialize_optional_quota_origin<'de, D>(
+    deserializer: D,
+) -> Result<Option<QuotaOrigin>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw.as_deref().map(|value| match value {
+        "measured" => QuotaOrigin::Measured,
+        "shared" => QuotaOrigin::Shared,
+        "stale" => QuotaOrigin::Stale,
+        "zero" => QuotaOrigin::Zero,
+        _ => QuotaOrigin::Unknown,
+    }))
+}
+
+fn deserialize_optional_quota_scope<'de, D>(deserializer: D) -> Result<Option<QuotaScope>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw.as_deref().map(|value| match value {
+        "account" => QuotaScope::Account,
+        "shared_host" => QuotaScope::SharedHost,
+        "shared_account_pool" => QuotaScope::SharedAccountPool,
+        _ => QuotaScope::Unknown,
+    }))
+}
 use serde_json::Value;
 use url::Url;
 
@@ -232,9 +262,11 @@ pub struct ProviderAccount {
     pub archived_at: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitWindow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub provider: String,
     #[serde(default)]
     pub account_id: Option<String>,
@@ -255,6 +287,22 @@ pub struct RateLimitWindow {
     pub label: String,
     #[serde(default)]
     pub stale: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_quota_origin"
+    )]
+    pub quota_origin: Option<QuotaOrigin>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_quota_scope"
+    )]
+    pub quota_scope: Option<QuotaScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_pool_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_is_zero: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -264,9 +312,11 @@ pub struct SubscriptionSummary {
     pub entries: Vec<SubscriptionEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscriptionEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub provider: String,
     pub account_id: String,
     pub display_name: String,
@@ -287,11 +337,31 @@ pub struct SubscriptionEntry {
     pub manual_refresh_allowed: Option<bool>,
     #[serde(default)]
     pub min_interval_seconds: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_quota_origin"
+    )]
+    pub quota_origin: Option<QuotaOrigin>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_quota_scope"
+    )]
+    pub quota_scope: Option<QuotaScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_pool_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_account_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_is_zero: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitsResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<SubscriptionSummary>,
     #[serde(default)]

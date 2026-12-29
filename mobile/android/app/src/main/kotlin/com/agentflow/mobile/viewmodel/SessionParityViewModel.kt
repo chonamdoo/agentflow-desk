@@ -77,6 +77,7 @@ class SessionParityViewModel @Inject constructor(
     private var boundSessionId: String? = null
     private var generation: Long = 0L
     private var refreshGeneration: Long = 0L
+    private var compactRequestSeq: Long = 0L
     private var refreshJob: Job? = null
     private val decidedHere = mutableSetOf<String>()
     private val unconfirmedHere = mutableSetOf<String>()
@@ -357,11 +358,12 @@ class SessionParityViewModel @Inject constructor(
         val sessionId = boundSessionId ?: return
         if (!_state.value.writable || _state.value.isCompacting) return
         val expectedGen = generation
+        val expectedSeq = ++compactRequestSeq
         _state.update { it.copy(isCompacting = true, compactError = null, noticeMessage = null) }
         viewModelScope.launch {
             try {
                 repository.compactSession(host, sessionId).onSuccess { receipt ->
-                    if (isCurrent(expectedGen, host, sessionId)) {
+                    if (isCurrent(expectedGen, host, sessionId) && compactRequestSeq == expectedSeq) {
                         _state.update {
                             it.copy(
                                 lastCompactReceipt = receipt,
@@ -372,12 +374,12 @@ class SessionParityViewModel @Inject constructor(
                         onSuccess?.invoke()
                     }
                 }.onFailure { err ->
-                    if (isCurrent(expectedGen, host, sessionId)) {
+                    if (isCurrent(expectedGen, host, sessionId) && compactRequestSeq == expectedSeq) {
                         _state.update { it.copy(compactError = err.message) }
                     }
                 }
             } finally {
-                if (isCurrent(expectedGen, host, sessionId)) {
+                if (isCurrent(expectedGen, host, sessionId) && compactRequestSeq == expectedSeq) {
                     _state.update { it.copy(isCompacting = false) }
                 }
             }

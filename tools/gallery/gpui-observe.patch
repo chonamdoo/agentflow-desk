@@ -61,7 +61,7 @@ diff --git a/gpui-0.2.2/src/gpui.rs b/gpui-0.2.2/src/gpui.rs
 diff --git a/gpui-0.2.2/src/observe.rs b/gpui-0.2.2/src/observe.rs
 --- /dev/null
 +++ b/gpui-0.2.2/src/observe.rs
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,285 @@
 +use crate::color::BackgroundTag;
 +use crate::{AbsoluteLength, Bounds, ElementId, Hsla, Pixels, Rgba, Style, Window, px};
 +use std::cell::RefCell;
@@ -318,6 +318,31 @@ diff --git a/gpui-0.2.2/src/observe.rs b/gpui-0.2.2/src/observe.rs
 +        RECORDER.with(|r| r.borrow_mut().take().map(|rec| rec.nodes).unwrap_or_default())
 +    }
 +
++    pub fn observe_deferred_count(&self) -> usize {
++        self.next_frame.deferred_draws.len()
++    }
++
++    pub fn observe_prepaint_deferred_from(&mut self, start: usize, cx: &mut crate::App) {
++        if start >= self.next_frame.deferred_draws.len() {
++            return;
++        }
++        let saved_ids = std::mem::take(&mut self.element_id_stack);
++        let saved_text = std::mem::take(&mut self.text_style_stack);
++        let saved_dispatch = self.next_frame.dispatch_tree.active_node_id();
++        let ours = self.next_frame.deferred_draws.split_off(start);
++        let saved_deferred = std::mem::take(&mut self.next_frame.deferred_draws);
++        let mut indices: Vec<usize> = (0..ours.len()).collect();
++        indices.sort_by_key(|ix| ours[*ix].priority);
++        self.next_frame.deferred_draws = ours;
++        self.prepaint_deferred_draws(&indices, cx);
++        self.next_frame.deferred_draws = saved_deferred;
++        if let Some(node_id) = saved_dispatch {
++            self.next_frame.dispatch_tree.set_active_node(node_id);
++        }
++        self.element_id_stack = saved_ids;
++        self.text_style_stack = saved_text;
++    }
++
 +    pub fn observe_dispatch_event(&mut self, event: crate::PlatformInput, cx: &mut crate::App) {
 +        self.dispatch_event(event, cx);
 +    }
@@ -473,6 +498,24 @@ diff --git a/gpui-0.2.2/src/platform.rs b/gpui-0.2.2/src/platform.rs
 diff --git a/gpui-0.2.2/src/window.rs b/gpui-0.2.2/src/window.rs
 --- a/gpui-0.2.2/src/window.rs
 +++ b/gpui-0.2.2/src/window.rs
+@@ -654,7 +654,7 @@
+ 
+ pub(crate) struct DeferredDraw {
+     current_view: EntityId,
+-    priority: usize,
++    pub(crate) priority: usize,
+     parent_node: DispatchNodeId,
+     element_id_stack: SmallVec<[ElementId; 32]>,
+     text_style_stack: Vec<TextStyleRefinement>,
+@@ -2154,7 +2154,7 @@
+         None
+     }
+ 
+-    fn prepaint_deferred_draws(&mut self, deferred_draw_indices: &[usize], cx: &mut App) {
++    pub(crate) fn prepaint_deferred_draws(&mut self, deferred_draw_indices: &[usize], cx: &mut App) {
+         assert_eq!(self.element_id_stack.len(), 0);
+ 
+         let mut deferred_draws = mem::take(&mut self.next_frame.deferred_draws);
 @@ -2388,6 +2388,7 @@
      ) -> R {
          self.invalidator.debug_assert_paint_or_prepaint();

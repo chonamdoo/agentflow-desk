@@ -488,6 +488,7 @@ pub fn render_view(
                 .child(render_modal_scrim(palette, view()).on_children_prepainted(measure)),
         };
         let observed = pass + 1 == SETTLE_PASSES;
+        let deferred_start = tree::deferred_count(window);
         if observed {
             tree::begin(window);
         }
@@ -500,6 +501,7 @@ pub fn render_view(
             window,
             cx,
         );
+        tree::prepaint_deferred_from(window, deferred_start, cx);
         if observed {
             nodes = tree::take(window);
         }

@@ -879,8 +879,8 @@ impl ReportsPane {
             from: Some(self.from_date.clone()),
             to: Some(self.to_date.clone()),
             project_id: self.selected_project_id.clone(),
-            provider: None,
             tz_offset_minutes: Some(self.tz_offset_minutes),
+            ..Default::default()
         }
     }
 
@@ -890,9 +890,8 @@ impl ReportsPane {
         UsageReportQuery {
             from: Some(from.to_string()),
             to: Some(to.to_string()),
-            project_id: None,
-            provider: None,
             tz_offset_minutes: Some(self.tz_offset_minutes),
+            ..Default::default()
         }
     }
 

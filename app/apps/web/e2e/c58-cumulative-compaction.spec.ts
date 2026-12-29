@@ -1235,7 +1235,11 @@ test("surfaces visible cumulative tokens on 390px and 1280px, offers compact-now
       await openDetailsTab(page, false);
       await page.getByTestId("compact-now").click();
       await page.getByRole("button", { name: "지금 압축" }).click();
-      await expect(page.getByText("문맥 압축을 요청했습니다"), target.id).toBeVisible();
+      await expect(page.getByTestId("compaction-status-bar"), target.id).toBeVisible();
+      await expect(page.getByTestId("compaction-status-bar"), target.id).toHaveAttribute(
+        "data-phase",
+        /^(busy|done)$/,
+      );
     }
 
     await lcCtx.close();

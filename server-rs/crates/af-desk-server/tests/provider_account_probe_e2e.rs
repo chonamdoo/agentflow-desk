@@ -352,6 +352,9 @@ exit 1
     .await;
     assert_eq!(st_a_need, StatusCode::OK);
     assert_eq!(agy_need["status"]["authState"], "needs_login");
+    assert_eq!(agy_need["status"]["isolationStatus"], "unsupported");
+    assert_eq!(agy_need["status"]["verificationState"], "unsupported");
+    assert_eq!(agy_need["status"]["identitySource"], "none");
     assert_eq!(agy_need["status"]["quotaSnapshot"]["status"], "manual_only");
     assert!(!agy_marker.exists());
 
@@ -430,6 +433,9 @@ exit 1
     .await;
     assert_eq!(st_a_ok, StatusCode::OK);
     assert_eq!(agy_ok["status"]["authState"], "unknown");
+    assert_eq!(agy_ok["status"]["isolationStatus"], "unsupported");
+    assert_eq!(agy_ok["status"]["verificationState"], "unsupported");
+    assert_eq!(agy_ok["status"]["identitySource"], "none");
     assert_eq!(agy_ok["status"]["quotaSnapshot"]["status"], "manual_only");
     assert!(!agy_marker.exists());
 
@@ -448,10 +454,10 @@ exit 1
         accts2.iter().find(|a| a["id"] == "acc-ollama").unwrap()["status"]["authState"],
         "ready"
     );
-    assert_eq!(
-        accts2.iter().find(|a| a["id"] == "acc-agy").unwrap()["status"]["authState"],
-        "unknown"
-    );
+    let agy_after = accts2.iter().find(|a| a["id"] == "acc-agy").unwrap();
+    assert_eq!(agy_after["status"]["authState"], "unknown");
+    assert_eq!(agy_after["status"]["isolationStatus"], "unsupported");
+    assert_eq!(agy_after["status"]["verificationState"], "unsupported");
 
     let (st_copy, copy_body) = http_req(
         port_2,

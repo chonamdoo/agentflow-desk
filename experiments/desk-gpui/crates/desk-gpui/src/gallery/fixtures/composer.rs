@@ -19,7 +19,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ComposerAttachments, SOURC
     "dense", Dense, dense, || sv(&["메시지 첨부 영역", "IMG", "CODE", "DOC", "ZIP"]), None;
     "blocked", Blocked, blocked, || sv(&["메시지 첨부 영역", "응답 생성 중에는 첨부를 변경할 수 없습니다."]), None;
     "long-text", LongText, long_text, || sv(&["메시지 첨부 영역", LONG_PROMPT]), None;
-    "long-attachments", LongText, long_attachments, || sv(&["메시지 첨부 영역", "architec….markdown", "에이전트플로….pdf", ".github-enterpris…"]), None;
+    "long-attachments", LongText, long_attachments, || sv(&["메시지 첨부 영역", "architecture-release-checklist-documentation-2026.markdown", "에이전트플로우_데스크_통합검증_리포트_최종본_20261207.pdf", ".github-enterprise-workflow-secret-rotation-config"]), None;
 );
 
 fn atts(items: &[(&str, u64, bool, &str)]) -> Vec<ComposerAttachment> {
