@@ -16,7 +16,7 @@ use http::header::{
     AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, SET_COOKIE,
     TRANSFER_ENCODING,
 };
-use http::{HeaderValue, Method, Request, Response, StatusCode, Version};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, Version};
 use http_body_util::{BodyStream, Full, StreamBody};
 use hyper::body::{Body, Incoming};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -170,6 +170,8 @@ pub struct ServerState {
     pub publish_credential: Option<Arc<PublishCredentialHandle>>,
     pub vault: Arc<crate::vault::ServerVault>,
     pub ssh_attach: Arc<SshAttachManager>,
+    pub encrypted_remote_hub:
+        Arc<std::sync::Mutex<crate::encrypted_remote_ingress::EncryptedRemoteSessionHub>>,
     #[cfg(feature = "skills-sync")]
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     pub af_attach: Option<Arc<AfAttachSupervisor>>,
@@ -1294,6 +1296,19 @@ impl ServerState {
         ));
         host_resources.set_data_dir(data_dir.clone());
         host_resources.set_own_port(auth.port);
+        let encrypted_remote_host_id =
+            if af_protocol::validate_remote_identifier(&config.instance_id, "hostId").is_ok() {
+                config.instance_id.as_str()
+            } else {
+                "host-disabled"
+            };
+        let encrypted_remote_hub = Arc::new(std::sync::Mutex::new(
+            crate::encrypted_remote_ingress::EncryptedRemoteSessionHub::disabled(
+                encrypted_remote_host_id,
+                1,
+            )
+            .map_err(|err| std::io::Error::other(err.to_string()))?,
+        ));
         Ok(Self {
             config,
             auth,
@@ -1315,6 +1330,7 @@ impl ServerState {
             publish_credential,
             vault,
             ssh_attach,
+            encrypted_remote_hub,
             #[cfg(feature = "skills-sync")]
             skills_sync,
             af_attach: None,
@@ -3797,7 +3813,8 @@ fn dispatch_service_request(
     req_id: u64,
     ctx: ConnCtx,
 ) -> Pin<Box<dyn Future<Output = Result<Response<BoxBody>, std::io::Error>> + Send>> {
-    if req.method() != Method::POST
+    if matches!(ctx.ingress_mode, IngressMode::EncryptedRemote { .. })
+        || req.method() != Method::POST
         || is_websocket_upgrade(req.headers())
         || has_unsupported_transfer_encoding(req.headers())
     {
@@ -3909,6 +3926,13 @@ fn dispatch_service_request(
     })
 }
 
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 fn bearer_token(parts: &http::request::Parts) -> Option<&str> {
     parts
         .headers
@@ -3951,13 +3975,15 @@ async fn block_project_removal_if_held(
     } else {
         return None;
     };
-    let scope =
-        match crate::approved_recall::recall_scope_for_bearer(ctx.actor, ctx.bearer_token, |tok| {
-            ctx.b2.verify_cds_token(tok)
-        }) {
-            Ok(scope) => scope,
-            Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
-        };
+    let scope = match crate::mobile_project_guard::ingress_session_scope(
+        ctx.ingress_mode,
+        ctx.actor,
+        ctx.bearer_token,
+        |tok| ctx.b2.verify_cds_token(tok),
+    ) {
+        Ok(scope) => scope,
+        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+    };
     let target_for_err = target.clone();
     let check = crate::routes_batch1::run_db(ctx.db, move |db| {
         let Some(project_id) =
@@ -3991,6 +4017,162 @@ async fn block_project_removal_if_held(
     }
 }
 
+pub async fn dispatch_encrypted_remote_http_request(
+    state: Arc<ServerState>,
+    session: crate::encrypted_remote_ingress::VerifiedRemoteSession,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response<BoxBody>, std::io::Error> {
+    let mut req = Request::new(());
+    *req.method_mut() = method;
+    *req.uri_mut() = uri;
+    *req.headers_mut() = headers;
+    let (parts, _) = req.into_parts();
+    let is_head = parts.method == Method::HEAD;
+    let skip_csp = has_upgrade_header(&parts);
+
+    if has_unsupported_transfer_encoding(&parts.headers) {
+        let resp = json_error_opts(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            "Unsupported Transfer-Encoding",
+            None,
+            skip_csp,
+        );
+        return Ok(finalize_local_response(resp, is_head));
+    }
+
+    if let Err(err) = crate::encrypted_remote_ingress::check_host_mode_for_tunnel_request(
+        state.host_state.current_mode(),
+        &parts.method,
+    ) {
+        return Ok(finalize_local_response(
+            err.into_response(skip_csp),
+            is_head,
+        ));
+    }
+
+    let peer_ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let ingress_mode = IngressMode::EncryptedRemote { session };
+    let encrypted_remote_check =
+        |session: &crate::encrypted_remote_ingress::VerifiedRemoteSession,
+         method: &Method|
+         -> Result<(), crate::encrypted_remote_ingress::RemoteIngressError> {
+            let hub = state
+                .encrypted_remote_hub
+                .lock()
+                .map_err(|_| crate::encrypted_remote_ingress::RemoteIngressError::SessionClosed)?;
+            hub.verify_live_http_session(session, method, current_unix_ms())
+        };
+    let verifiers = AuthVerifiers {
+        encrypted_remote_check: Some(&encrypted_remote_check),
+        ..AuthVerifiers::default()
+    };
+    let auth_parts = match authorize_request_with_verifiers_and_mode(
+        &parts,
+        peer_ip,
+        &state.auth,
+        state.upstream.is_some(),
+        verifiers,
+        &ingress_mode,
+    ) {
+        AuthDecision::Allow {
+            set_cookie,
+            strip_query_token,
+            resolved_path,
+            decoded_path,
+            attach_session,
+            actor,
+        } => AuthParts {
+            set_cookie,
+            strip_query_token,
+            resolved_path,
+            decoded_path,
+            proxy_only: false,
+            attach_session,
+            actor,
+        },
+        AuthDecision::ProxyOnly { .. } => {
+            let resp = empty_status_response(StatusCode::FORBIDDEN);
+            return Ok(if is_head {
+                empty_boxed_response(resp)
+            } else {
+                resp
+            });
+        }
+        AuthDecision::Respond(resp) => {
+            return Ok(finalize_local_response(resp, is_head));
+        }
+    };
+
+    if crate::personal_connections::reject_path(
+        &parts.method,
+        parts.uri.path(),
+        &auth_parts.decoded_path,
+    ) {
+        return Ok(empty_status_response(StatusCode::NOT_FOUND));
+    }
+
+    let max_body_bytes =
+        resolve_max_body_bytes(&parts.method, &auth_parts, state.upstream.is_some());
+    let is_qa_artifact_put = is_qa_artifact_upload_route(&parts.method, &auth_parts.resolved_path);
+    let ignore_get_head_body_limit = matches!(parts.method, Method::GET | Method::HEAD);
+    if ignore_get_head_body_limit && !body.is_empty() {
+        return Ok(finalize_local_response(
+            crate::encrypted_remote_ingress::RemoteIngressError::InvalidFrame(
+                "body_not_allowed".to_owned(),
+            )
+            .into_response(skip_csp),
+            is_head,
+        ));
+    }
+    if !ignore_get_head_body_limit && body.len() > max_body_bytes {
+        let err_resp = if is_qa_artifact_put {
+            qa_artifact_too_large_response(max_body_bytes, None, skip_csp)
+        } else {
+            payload_too_large_response(max_body_bytes, None, skip_csp)
+        };
+        return Ok(if is_head {
+            empty_boxed_response(err_resp)
+        } else {
+            err_resp
+        });
+    }
+
+    if let IngressMode::EncryptedRemote { session } = &ingress_mode
+        && let Err(err) =
+            crate::encrypted_remote_ingress::enforce_body_project_scope(session, &body)
+    {
+        return Ok(finalize_local_response(
+            err.into_response(skip_csp),
+            is_head,
+        ));
+    }
+
+    let args = OwnedDispatchArgs {
+        parts,
+        body_bytes: body,
+        peer_ip,
+        decoded_path: auth_parts.decoded_path,
+        set_cookie: auth_parts.set_cookie,
+        strip_query_token: auth_parts.strip_query_token,
+        proxy_only: false,
+        csp_host: None,
+        skip_csp,
+        ingress_mode,
+        tailscale_authenticated: false,
+        attach_session: auth_parts.attach_session,
+        actor: auth_parts.actor,
+        is_resume_call: false,
+        is_shutdown_call: false,
+        peer_closed: None,
+    };
+
+    dispatch_and_apply_lifecycle(args, &state).await
+}
+
 async fn handle_http_request(
     mut req: Request<Incoming>,
     req_id: u64,
@@ -4002,13 +4184,16 @@ async fn handle_http_request(
     let on_upgrade = is_ws_upgrade.then(|| hyper::upgrade::on(&mut req));
     let (mut parts, body) = req.into_parts();
 
-    if !has_valid_host_headers(&parts, is_ws_upgrade) {
+    let is_encrypted_remote = matches!(ctx.ingress_mode, IngressMode::EncryptedRemote { .. });
+    if !is_encrypted_remote && !has_valid_host_headers(&parts, is_ws_upgrade) {
         return Ok(with_close_header(empty_status_response(
             StatusCode::BAD_REQUEST,
         )));
     }
 
-    let raw_host = if is_ws_upgrade {
+    let raw_host = if is_encrypted_remote {
+        None
+    } else if is_ws_upgrade {
         first_host_header(&parts.headers)
     } else {
         joined_host_header(&parts.headers)
@@ -4049,6 +4234,9 @@ async fn handle_http_request(
                 crate::live_surface_sessions::TicketBinding::SshAttach {
                     bound_origin: request_origin?.to_owned(),
                 }
+            }
+            IngressMode::EncryptedRemote { .. } => {
+                return None;
             }
         };
         let verified = state.batch3_state.live_surfaces.take_ticket_for_ingress(
@@ -4100,7 +4288,7 @@ async fn handle_http_request(
                     })
                     .is_some_and(|subscription| ticket_subscription.set(subscription).is_ok())
         }
-        IngressMode::SshAttach { .. } => false,
+        IngressMode::SshAttach { .. } | IngressMode::EncryptedRemote { .. } => false,
     };
     let cds_check = |token: &str, host: &str| -> Option<String> {
         state.batch2_state.verify_cds_token_for_host(token, host)
@@ -4112,6 +4300,16 @@ async fn handle_http_request(
             .is_some_and(af_desk_db::read_mobile_allow_account_management_from_dir)
     };
     let attach_check = |token: &str| state.ssh_attach.verify_cookie_token(token);
+    let encrypted_remote_check =
+        |session: &crate::encrypted_remote_ingress::VerifiedRemoteSession,
+         method: &Method|
+         -> Result<(), crate::encrypted_remote_ingress::RemoteIngressError> {
+            let hub = state
+                .encrypted_remote_hub
+                .lock()
+                .map_err(|_| crate::encrypted_remote_ingress::RemoteIngressError::SessionClosed)?;
+            hub.verify_live_http_session(session, method, current_unix_ms())
+        };
     let verifiers = if state.upstream.is_none() && state.db.is_some() {
         AuthVerifiers {
             ws_ticket: Some(&ticket_check),
@@ -4119,6 +4317,7 @@ async fn handle_http_request(
             cds_bearer: Some(&cds_check),
             attach_cookie: Some(&attach_check),
             mobile_account_management: Some(&mobile_account_mgmt_check),
+            encrypted_remote_check: Some(&encrypted_remote_check),
         }
     } else if state.upstream.is_none() {
         AuthVerifiers {
@@ -4127,9 +4326,13 @@ async fn handle_http_request(
             cds_bearer: None,
             attach_cookie: Some(&attach_check),
             mobile_account_management: None,
+            encrypted_remote_check: Some(&encrypted_remote_check),
         }
     } else {
-        AuthVerifiers::default()
+        AuthVerifiers {
+            encrypted_remote_check: Some(&encrypted_remote_check),
+            ..AuthVerifiers::default()
+        }
     };
     let tailscale_authenticated = match &ingress_mode {
         IngressMode::TailscaleServe { host } if state.upstream.is_none() && state.db.is_some() => {
@@ -4137,6 +4340,21 @@ async fn handle_http_request(
         }
         _ => false,
     };
+    if matches!(ingress_mode, IngressMode::EncryptedRemote { .. })
+        && let Err(err) = crate::encrypted_remote_ingress::check_host_mode_for_tunnel_request(
+            state.host_state.current_mode(),
+            &parts.method,
+        )
+    {
+        drain_early_body(&parts.headers, body).await;
+        ctx.chunk_watch.prune_before(req_id + 1);
+        let resp = err.into_response(skip_csp);
+        return Ok(if is_ws_upgrade {
+            ws_capability_rejected_response(boxed_response(resp), is_head)
+        } else {
+            finalize_local_response(resp, is_head)
+        });
+    }
     let auth_parts = match authorize_request_with_verifiers_and_mode(
         &parts,
         peer_ip,
@@ -4214,7 +4432,8 @@ async fn handle_http_request(
                     && let Some(parent) =
                         crate::routes_batch3::subagent_stop::parent_id(&parts.method, &decoded_path)
                 {
-                    let scope = crate::approved_recall::recall_scope_for_bearer(
+                    let scope = crate::mobile_project_guard::ingress_session_scope(
+                        &ingress_mode,
                         crate::routes_batch2::SCOPE_MOBILE_READONLY,
                         bearer_token(&parts),
                         |token| state.batch2_state.verify_cds_token(token),
@@ -4361,6 +4580,7 @@ async fn handle_http_request(
         )
         && !crate::mobile_project_guard::is_project_scoped(
             &parts,
+            &ingress_mode,
             &auth_parts.actor,
             state.batch2_state.as_ref(),
         )
@@ -4558,7 +4778,29 @@ async fn handle_http_request(
         let mobile_ticket = ticket_subscription.get().map(|(id, _)| id.clone());
         let mobile_bearer =
             live_surface_verified.is_none() && auth_parts.actor.starts_with("mobile:");
-        let ws_subscription = if let Some(ref ls_ticket) = live_surface_verified {
+        let ws_subscription = if let IngressMode::EncryptedRemote { session } = &ingress_mode {
+            let Some(subscription) = state
+                .encrypted_remote_hub
+                .lock()
+                .ok()
+                .and_then(|mut hub| {
+                    hub.register_session_subscription(
+                        session,
+                        crate::encrypted_remote_ingress::ChannelKind::WebSocket,
+                        format!("ws-{}", session.connection_id()),
+                        current_unix_ms(),
+                    )
+                    .ok()
+                })
+                .filter(crate::auth::SessionSubscription::is_active)
+            else {
+                return Ok(ws_rejected_response(
+                    empty_status_response(StatusCode::UNAUTHORIZED),
+                    is_head,
+                ));
+            };
+            Some(subscription)
+        } else if let Some(ref ls_ticket) = live_surface_verified {
             if let Some(mobile_sid) = ls_ticket.mobile_session_id.as_deref() {
                 let Some(session) = state
                     .batch2_state
@@ -4625,11 +4867,32 @@ async fn handle_http_request(
                 None => None,
             }
         };
-        let (ws_project_scope, ws_mobile_readonly) = if let Some(ref ls_ticket) =
-            live_surface_verified
-        {
-            if let Some(mobile_sid) = ls_ticket.mobile_session_id.as_deref() {
-                let Some(verified) = state.batch2_state.verified_mobile_session_by_id(mobile_sid)
+        let (ws_project_scope, ws_mobile_readonly) =
+            if let IngressMode::EncryptedRemote { session } = &ingress_mode {
+                (
+                    session.recall_project_scope(),
+                    session.role() == af_protocol::RemoteRole::MobileReadonly,
+                )
+            } else if let Some(ref ls_ticket) = live_surface_verified {
+                if let Some(mobile_sid) = ls_ticket.mobile_session_id.as_deref() {
+                    let Some(verified) =
+                        state.batch2_state.verified_mobile_session_by_id(mobile_sid)
+                    else {
+                        return Ok(ws_rejected_response(
+                            empty_status_response(StatusCode::UNAUTHORIZED),
+                            is_head,
+                        ));
+                    };
+                    let readonly = verified.scope == crate::http_primitives::SCOPE_MOBILE_READONLY;
+                    (verified.project_scope(), readonly)
+                } else {
+                    (
+                        crate::approved_recall::RecallProjectScope::Unrestricted,
+                        false,
+                    )
+                }
+            } else if let Some(session_id) = mobile_ticket.as_deref() {
+                let Some(verified) = state.batch2_state.verified_mobile_session_by_id(session_id)
                 else {
                     return Ok(ws_rejected_response(
                         empty_status_response(StatusCode::UNAUTHORIZED),
@@ -4639,39 +4902,23 @@ async fn handle_http_request(
                 let readonly = verified.scope == crate::http_primitives::SCOPE_MOBILE_READONLY;
                 (verified.project_scope(), readonly)
             } else {
-                (
-                    crate::approved_recall::RecallProjectScope::Unrestricted,
-                    false,
-                )
-            }
-        } else if let Some(session_id) = mobile_ticket.as_deref() {
-            let Some(verified) = state.batch2_state.verified_mobile_session_by_id(session_id)
-            else {
-                return Ok(ws_rejected_response(
-                    empty_status_response(StatusCode::UNAUTHORIZED),
-                    is_head,
-                ));
-            };
-            let readonly = verified.scope == crate::http_primitives::SCOPE_MOBILE_READONLY;
-            (verified.project_scope(), readonly)
-        } else {
-            match crate::mobile_project_guard::mobile_session_scope(
-                &auth_parts.actor,
-                bearer_token(&parts),
-                |token| state.batch2_state.verify_cds_token(token),
-            ) {
-                Ok(scope) => (
-                    scope,
-                    auth_parts.actor == crate::http_primitives::SCOPE_MOBILE_READONLY,
-                ),
-                Err(_) => {
-                    return Ok(ws_rejected_response(
-                        empty_status_response(StatusCode::UNAUTHORIZED),
-                        is_head,
-                    ));
+                match crate::mobile_project_guard::mobile_session_scope(
+                    &auth_parts.actor,
+                    bearer_token(&parts),
+                    |token| state.batch2_state.verify_cds_token(token),
+                ) {
+                    Ok(scope) => (
+                        scope,
+                        auth_parts.actor == crate::http_primitives::SCOPE_MOBILE_READONLY,
+                    ),
+                    Err(_) => {
+                        return Ok(ws_rejected_response(
+                            empty_status_response(StatusCode::UNAUTHORIZED),
+                            is_head,
+                        ));
+                    }
                 }
-            }
-        };
+            };
         let ws_owner = crate::oncall_repro::is_owner_approval_actor(&auth_parts.actor)
             || (matches!(ingress_mode, IngressMode::Local)
                 && auth_parts.actor == "ws_ticket:authenticated"
@@ -4991,6 +5238,7 @@ async fn dispatch_authenticated(
             parts: &args.parts,
             path: &args.decoded_path,
             body: &args.body_bytes,
+            ingress_mode: &args.ingress_mode,
             actor: &args.actor,
             handler_bearer: bearer_token(&args.parts),
             db: state.db.as_ref(),
@@ -5102,7 +5350,9 @@ async fn dispatch_in_request_scope(
     let csp_host_ref = csp_host.as_deref();
     let tailscale_ingress_host = match &ingress_mode {
         IngressMode::TailscaleServe { host } => Some(host.as_str()),
-        IngressMode::Local | IngressMode::SshAttach { .. } => None,
+        IngressMode::Local
+        | IngressMode::SshAttach { .. }
+        | IngressMode::EncryptedRemote { .. } => None,
     };
 
     if is_boot_hold_blocked(state, &parts.method, &decoded_path, &body_bytes, proxy_only) {
@@ -5155,7 +5405,10 @@ async fn dispatch_in_request_scope(
         && actor != "anonymous"
         && actor != "proxy"
     {
-        let scope = crate::mobile_project_guard::actor_read_scope(&actor);
+        let scope = match &ingress_mode {
+            IngressMode::EncryptedRemote { session } => session.recall_project_scope(),
+            _ => crate::mobile_project_guard::actor_read_scope(&actor),
+        };
         Some(
             state
                 .host_resources
@@ -5352,7 +5605,30 @@ async fn dispatch_in_request_scope(
                         ));
                     }
                     Batch4HttpOutcome::Streaming(resp) => {
-                        let subscription = if actor.starts_with("mobile:") {
+                        let subscription = if let IngressMode::EncryptedRemote { session } =
+                            &ingress_mode
+                        {
+                            match state
+                                .encrypted_remote_hub
+                                .lock()
+                                .ok()
+                                .and_then(|mut hub| {
+                                    hub.register_session_subscription(
+                                        session,
+                                        crate::encrypted_remote_ingress::ChannelKind::Sse,
+                                        format!("sse-{}", session.connection_id()),
+                                        current_unix_ms(),
+                                    )
+                                    .ok()
+                                })
+                                .filter(crate::auth::SessionSubscription::is_active)
+                            {
+                                Some(session) => Some(session),
+                                None => {
+                                    return Ok(empty_status_response(StatusCode::UNAUTHORIZED));
+                                }
+                            }
+                        } else if actor.starts_with("mobile:") {
                             match bearer_token(&parts)
                                 .and_then(|token| state.batch2_state.mobile_subscription(token))
                                 .filter(crate::auth::SessionSubscription::is_active)
@@ -5383,7 +5659,8 @@ async fn dispatch_in_request_scope(
                 }
             }
         }
-        let batch1_recall_scope = crate::approved_recall::recall_scope_for_bearer(
+        let batch1_recall_scope = crate::mobile_project_guard::ingress_session_scope(
+            &ingress_mode,
             &actor,
             bearer_token(&parts),
             |token| state.batch2_state.verify_cds_token(token),
@@ -5651,6 +5928,9 @@ fn build_http_subagent_control(
     let Ok(scope) = recall_scope.as_ref() else {
         return None;
     };
+    if matches!(ingress_mode, IngressMode::EncryptedRemote { .. }) {
+        return None;
+    }
     let (principal, writable) = if actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD {
         let verified = bearer
             .and_then(|token| state.batch2_state.verify_cds_token(token))
@@ -5705,6 +5985,9 @@ fn build_ws_subagent_control(
     mobile_ticket: Option<&str>,
     attach_session: Option<&crate::auth::VerifiedAttachSession>,
 ) -> Option<Arc<crate::subagent_control::WsSubagentControl>> {
+    if matches!(ingress_mode, IngressMode::EncryptedRemote { .. }) {
+        return None;
+    }
     let coordinator = Arc::clone(&state.batch3_state.session.subagent_control);
     if let Some(session_id) = mobile_ticket {
         let verified = state
@@ -6056,6 +6339,222 @@ mod tests {
         assert_eq!(
             allowed_body["error"]["code"], "browser_operation_failed",
             "{allowed_body}"
+        );
+
+        server.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn dispatch_encrypted_remote_http_request_works_without_host_header_and_enforces_guards()
+    {
+        use crate::encrypted_remote_ingress::{
+            ENCRYPTED_REMOTE_FORBIDDEN_HEADER_CODE, ENCRYPTED_REMOTE_FORBIDDEN_ROUTE_CODE,
+            ENCRYPTED_REMOTE_HOST_ADOPTING_CODE, ENCRYPTED_REMOTE_HOST_QUARANTINED_CODE,
+            ENCRYPTED_REMOTE_INVALID_FRAME_CODE, ENCRYPTED_REMOTE_PROJECT_SCOPE_DENIED_CODE,
+            ENCRYPTED_REMOTE_SESSION_CLOSED_CODE, REMOTE_SCOPE_MOBILE_STANDARD,
+            handshake_hub_and_session_for_test,
+        };
+        use http_body_util::BodyExt;
+
+        async fn read_json(resp: Response<BoxBody>) -> serde_json::Value {
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "af-desk-encrypted-dispatch-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = root.join("data");
+        let lock_home = root.join("lock");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&lock_home).expect("mkdir lock");
+        let cfg = Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            attach_port: None,
+            token: "dispatch-test-token-0123456789abcdef".to_string(),
+            version: "0.0.0-test".to_string(),
+            instance_id: "dispatch-test".to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            resume_cmd: None,
+            lock_home,
+            data_dir: Some(data_dir),
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+            web_dir: None,
+            host_mode: HostMode::Normal,
+            headless_host: false,
+            enable_ssh_attach: false,
+        };
+        let server = spawn_server(cfg, None).await.expect("spawn server");
+        let state = server.state();
+        let (hub, handle, session) = handshake_hub_and_session_for_test(
+            REMOTE_SCOPE_MOBILE_STANDARD,
+            vec!["proj-a".to_owned()],
+            current_unix_ms(),
+        );
+        *state.encrypted_remote_hub.lock().unwrap() = hub;
+
+        let ok_resp = dispatch_encrypted_remote_http_request(
+            Arc::clone(&state),
+            session.clone(),
+            Method::GET,
+            "/api/health".parse().unwrap(),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        let get_with_body_resp = dispatch_encrypted_remote_http_request(
+            Arc::clone(&state),
+            session.clone(),
+            Method::GET,
+            "/api/health".parse().unwrap(),
+            HeaderMap::new(),
+            Bytes::from_static(b"unexpected"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(get_with_body_resp.status(), StatusCode::BAD_REQUEST);
+        let get_with_body_json = read_json(get_with_body_resp).await;
+        assert_eq!(
+            get_with_body_json["error"]["code"],
+            ENCRYPTED_REMOTE_INVALID_FRAME_CODE
+        );
+        assert!(
+            get_with_body_json["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("body_not_allowed"))
+        );
+
+        let head_with_body_resp = dispatch_encrypted_remote_http_request(
+            Arc::clone(&state),
+            session.clone(),
+            Method::HEAD,
+            "/api/health".parse().unwrap(),
+            HeaderMap::new(),
+            Bytes::from_static(b"unexpected"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(head_with_body_resp.status(), StatusCode::BAD_REQUEST);
+        let head_with_body_bytes = head_with_body_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(head_with_body_bytes.is_empty());
+
+        let mut with_host = HeaderMap::new();
+        with_host.insert(HOST, HeaderValue::from_static("127.0.0.1:4317"));
+        let host_resp = dispatch_encrypted_remote_http_request(
+            Arc::clone(&state),
+            session.clone(),
+            Method::GET,
+            "/api/health".parse().unwrap(),
+            with_host,
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(host_resp.status(), StatusCode::FORBIDDEN);
+        let host_json = read_json(host_resp).await;
+        assert_eq!(
+            host_json["error"]["code"],
+            ENCRYPTED_REMOTE_FORBIDDEN_HEADER_CODE
+        );
+
+        let switch_resp = dispatch_encrypted_remote_http_request(
+            Arc::clone(&state),
+            session.clone(),
+            Method::POST,
+            "/api/sessions/s1/switch-account".parse().unwrap(),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(switch_resp.status(), StatusCode::FORBIDDEN);
+        let switch_json = read_json(switch_resp).await;
+        assert_eq!(
+            switch_json["error"]["code"],
+            ENCRYPTED_REMOTE_FORBIDDEN_ROUTE_CODE
+        );
+
+        let scope_resp = dispatch_encrypted_remote_http_request(
+            Arc::clone(&state),
+            session.clone(),
+            Method::POST,
+            "/api/sessions".parse().unwrap(),
+            HeaderMap::new(),
+            Bytes::from_static(br#"{"project":{"projectId":"proj-b"}}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(scope_resp.status(), StatusCode::FORBIDDEN);
+        let scope_json = read_json(scope_resp).await;
+        assert_eq!(
+            scope_json["error"]["code"],
+            ENCRYPTED_REMOTE_PROJECT_SCOPE_DENIED_CODE
+        );
+
+        state.host_state.mark_resumed(HostMode::Quarantine);
+        let q_resp = dispatch_encrypted_remote_http_request(
+            Arc::clone(&state),
+            session.clone(),
+            Method::GET,
+            "/api/health".parse().unwrap(),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(q_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let q_json = read_json(q_resp).await;
+        assert_eq!(
+            q_json["error"]["code"],
+            ENCRYPTED_REMOTE_HOST_QUARANTINED_CODE
+        );
+
+        state.host_state.mark_resumed(HostMode::Adopting);
+        let a_resp = dispatch_encrypted_remote_http_request(
+            Arc::clone(&state),
+            session.clone(),
+            Method::GET,
+            "/api/health".parse().unwrap(),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(a_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let a_json = read_json(a_resp).await;
+        assert_eq!(a_json["error"]["code"], ENCRYPTED_REMOTE_HOST_ADOPTING_CODE);
+
+        state.host_state.mark_resumed(HostMode::Normal);
+        assert!(handle.close());
+        let closed_resp = dispatch_encrypted_remote_http_request(
+            Arc::clone(&state),
+            session,
+            Method::GET,
+            "/api/health".parse().unwrap(),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(closed_resp.status(), StatusCode::UNAUTHORIZED);
+        let closed_json = read_json(closed_resp).await;
+        assert_eq!(
+            closed_json["error"]["code"],
+            ENCRYPTED_REMOTE_SESSION_CLOSED_CODE
         );
 
         server.shutdown().await;

@@ -46,6 +46,18 @@ pub fn mobile_session_scope(
     recall_scope_for_bearer(actor, bearer, verify)
 }
 
+pub fn ingress_session_scope(
+    ingress_mode: &crate::auth::IngressMode,
+    actor: &str,
+    bearer: Option<&str>,
+    verify: impl Fn(&str) -> Option<VerifiedMobileSession>,
+) -> RecallScope {
+    if let crate::auth::IngressMode::EncryptedRemote { session } = ingress_mode {
+        return Ok(session.recall_project_scope());
+    }
+    mobile_session_scope(actor, bearer, verify)
+}
+
 pub fn actor_read_scope(actor: &str) -> RecallProjectScope {
     read_scope(&mobile_session_scope(actor, None, |_| None))
 }
@@ -58,6 +70,7 @@ pub struct GuardedRequest<'a> {
     pub parts: &'a Parts,
     pub path: &'a str,
     pub body: &'a Bytes,
+    pub ingress_mode: &'a crate::auth::IngressMode,
     pub actor: &'a str,
     pub handler_bearer: Option<&'a str>,
     pub db: Option<&'a Arc<DeskDb>>,
@@ -116,21 +129,33 @@ fn pass(
     })
 }
 
-pub fn is_project_scoped(parts: &Parts, actor: &str, b2: &dyn DeviceTokens) -> bool {
+pub fn is_project_scoped(
+    parts: &Parts,
+    ingress_mode: &crate::auth::IngressMode,
+    actor: &str,
+    b2: &dyn DeviceTokens,
+) -> bool {
     let presented = crate::auth::presented_bearer(parts);
-    mobile_session_scope(actor, presented.as_deref(), |token| {
+    ingress_session_scope(ingress_mode, actor, presented.as_deref(), |token| {
         b2.verify_cds_token(token)
     })
     .is_ok_and(|scope| scope.is_restricted())
 }
 
 pub async fn authorize(req: GuardedRequest<'_>) -> Result<Authorized, Box<Response<Full<Bytes>>>> {
+    let is_encrypted_remote = matches!(
+        req.ingress_mode,
+        crate::auth::IngressMode::EncryptedRemote { .. }
+    );
     let presented = crate::auth::presented_bearer(req.parts);
-    let scope = mobile_session_scope(req.actor, presented.as_deref(), |token| {
+    let scope = ingress_session_scope(req.ingress_mode, req.actor, presented.as_deref(), |token| {
         req.b2.verify_cds_token(token)
     })
     .and_then(|scope| {
-        if scope.is_restricted() && presented.as_deref() != req.handler_bearer {
+        if !is_encrypted_remote
+            && scope.is_restricted()
+            && presented.as_deref() != req.handler_bearer
+        {
             recall_scope_unverified()
         } else {
             Ok(scope)
@@ -141,6 +166,13 @@ pub async fn authorize(req: GuardedRequest<'_>) -> Result<Authorized, Box<Respon
         return pass(scope, false);
     }
     let is_read = matches!(req.parts.method, Method::GET | Method::HEAD);
+    if !is_read
+        && let crate::auth::IngressMode::EncryptedRemote { session } = req.ingress_mode
+        && let Err(err) =
+            crate::encrypted_remote_ingress::enforce_body_project_scope(session, req.body)
+    {
+        return Err(Box::new(err.into_response(req.skip_csp)));
+    }
     let policy = classify_mobile_read_route(req.path).map(|entry| entry.policy);
     let denied = (!is_read
         && crate::mobile_project_writes::is_denied_when_project_scoped(
@@ -692,6 +724,7 @@ mod tests {
                     parts: &parts,
                     path,
                     body: empty,
+                    ingress_mode: &crate::auth::IngressMode::Local,
                     actor: "mobile:standard",
                     handler_bearer: Some("cds_scoped"),
                     db: Some(&db),
@@ -843,6 +876,7 @@ mod tests {
                     parts: &parts,
                     path,
                     body: &body_bytes,
+                    ingress_mode: &crate::auth::IngressMode::Local,
                     actor: "mobile:standard",
                     handler_bearer: Some("cds_scoped"),
                     db: Some(&db),
@@ -1049,6 +1083,7 @@ mod tests {
                 parts: &parts,
                 path,
                 body: &empty,
+                ingress_mode: &crate::auth::IngressMode::Local,
                 actor: "mobile:standard",
                 handler_bearer: Some("cds_scoped"),
                 db: Some(&db),
@@ -1123,6 +1158,7 @@ mod tests {
                     parts: &parts,
                     path: "/api/bots/tickets/issue",
                     body: &body,
+                    ingress_mode: &crate::auth::IngressMode::Local,
                     actor: "mobile:standard",
                     handler_bearer: Some("cds_scoped"),
                     db: Some(&db),
@@ -1150,5 +1186,27 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&foreign_raw).expect("json");
         assert_eq!(parsed["error"]["code"], "approval_not_found");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn ingress_session_scope_propagates_encrypted_remote_without_bearer_for_mobile_and_desktop() {
+        for scope in [
+            crate::encrypted_remote_ingress::REMOTE_SCOPE_MOBILE_READONLY,
+            crate::encrypted_remote_ingress::REMOTE_SCOPE_DESKTOP_ATTACH,
+        ] {
+            let session = crate::encrypted_remote_ingress::handshake_session_for_test(
+                scope,
+                vec!["proj-a".to_owned()],
+            );
+            let mode = crate::auth::IngressMode::EncryptedRemote {
+                session: session.clone(),
+            };
+            let resolved = ingress_session_scope(&mode, &session.actor(), None, |_| None).unwrap();
+            assert_eq!(
+                resolved,
+                RecallProjectScope::Projects(vec!["proj-a".to_owned()])
+            );
+        }
     }
 }

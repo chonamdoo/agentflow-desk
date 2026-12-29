@@ -21,6 +21,7 @@ pub mod conversation_grounding;
 pub mod decision_grounding_scalars;
 pub mod disk_guard;
 pub mod durable_json;
+pub mod encrypted_remote_ingress;
 pub mod event_hub;
 pub mod features {
     pub mod browser_core;

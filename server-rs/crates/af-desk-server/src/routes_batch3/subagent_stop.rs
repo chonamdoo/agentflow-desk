@@ -8,7 +8,7 @@ use http_body_util::Full;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::approved_recall::{RecallProjectScope, RecallScope, recall_scope_for_bearer};
+use crate::approved_recall::{RecallProjectScope, RecallScope};
 use crate::auth::IngressMode;
 use crate::batch2_state::Batch2State;
 use crate::features::read_api::registry::Registry;
@@ -212,17 +212,19 @@ struct CallerCredentials {
 
 impl CallerCredentials {
     pub fn resolve(&self) -> Result<LiveCallerAuth, Box<Response<Full<Bytes>>>> {
-        let scope =
-            match recall_scope_for_bearer(&self.actor, self.bearer_token.as_deref(), |token| {
-                self.b2.verify_cds_token(token)
-            }) {
-                Ok(scope) => scope,
-                Err(err) => {
-                    return Err(Box::new(
-                        err.into_response(self.csp_host.as_deref(), self.skip_csp),
-                    ));
-                }
-            };
+        let scope = match crate::mobile_project_guard::ingress_session_scope(
+            &self.ingress_mode,
+            &self.actor,
+            self.bearer_token.as_deref(),
+            |token| self.b2.verify_cds_token(token),
+        ) {
+            Ok(scope) => scope,
+            Err(err) => {
+                return Err(Box::new(
+                    err.into_response(self.csp_host.as_deref(), self.skip_csp),
+                ));
+            }
+        };
         if self.actor == crate::http_primitives::SCOPE_MOBILE_STANDARD {
             let Some(verified) = self
                 .bearer_token

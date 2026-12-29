@@ -5380,7 +5380,9 @@ fn is_remote_network_caller(ctx: &Batch2Context<'_>) -> bool {
         || ctx.tailscale_ingress_host.is_some()
         || matches!(
             ctx.ingress_mode,
-            IngressMode::SshAttach { .. } | IngressMode::TailscaleServe { .. }
+            IngressMode::SshAttach { .. }
+                | IngressMode::TailscaleServe { .. }
+                | IngressMode::EncryptedRemote { .. }
         )
         || ctx.peer_ip.is_some_and(|ip| !ip.is_loopback())
 }

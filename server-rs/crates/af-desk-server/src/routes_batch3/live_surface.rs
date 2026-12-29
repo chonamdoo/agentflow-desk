@@ -575,6 +575,13 @@ async fn handle_issue_ticket(
             }
         }
         IngressMode::Local => TicketBinding::Local,
+        IngressMode::EncryptedRemote { .. } => {
+            return ctx.err(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Encrypted remote live surface tickets require the E2EE tunnel.",
+            );
+        }
     };
     let can_control = caller_can_control(ctx.actor);
     match ctx.state.live_surfaces.issue_ticket(

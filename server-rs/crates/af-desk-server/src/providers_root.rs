@@ -20,6 +20,7 @@ pub use af_desk_core::capability;
 pub use af_desk_core::capability_status;
 pub use af_desk_core::chain_summary;
 pub use af_desk_core::chat_attachments;
+pub use af_desk_core::encrypted_remote_ingress;
 pub mod cli_output;
 pub mod cli_turn_types;
 pub use af_desk_core::comment_policy;

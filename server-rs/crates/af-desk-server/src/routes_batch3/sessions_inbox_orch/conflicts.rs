@@ -349,6 +349,7 @@ mod tests {
                 cds_bearer: None,
                 attach_cookie: Some(&verifier),
                 mobile_account_management: None,
+                encrypted_remote_check: None,
             },
             &IngressMode::SshAttach { attach_port },
         );

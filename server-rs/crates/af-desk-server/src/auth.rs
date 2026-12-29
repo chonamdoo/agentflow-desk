@@ -420,6 +420,11 @@ pub type LiveSurfaceTicketVerifier<'a> =
 pub type CdsBearerVerifier<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
 pub type AttachCookieVerifier<'a> = &'a dyn Fn(&str) -> Option<VerifiedAttachSession>;
 pub type MobileAccountManagementVerifier<'a> = &'a dyn Fn() -> bool;
+pub type EncryptedRemoteCheckVerifier<'a> =
+    &'a dyn Fn(
+        &crate::encrypted_remote_ingress::VerifiedRemoteSession,
+        &Method,
+    ) -> Result<(), crate::encrypted_remote_ingress::RemoteIngressError>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum IngressMode {
@@ -431,6 +436,9 @@ pub enum IngressMode {
     TailscaleServe {
         host: String,
     },
+    EncryptedRemote {
+        session: crate::encrypted_remote_ingress::VerifiedRemoteSession,
+    },
 }
 
 #[derive(Default, Clone, Copy)]
@@ -440,6 +448,7 @@ pub struct AuthVerifiers<'a> {
     pub cds_bearer: Option<CdsBearerVerifier<'a>>,
     pub attach_cookie: Option<AttachCookieVerifier<'a>>,
     pub mobile_account_management: Option<MobileAccountManagementVerifier<'a>>,
+    pub encrypted_remote_check: Option<EncryptedRemoteCheckVerifier<'a>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -477,6 +486,16 @@ pub fn authorize_request_with_verifiers_and_mode(
     verifiers: AuthVerifiers<'_>,
     ingress_mode: &IngressMode,
 ) -> AuthDecision {
+    let skip_csp = has_upgrade_header(parts);
+    if let IngressMode::EncryptedRemote { session } = ingress_mode {
+        return crate::encrypted_remote_ingress::authorize_encrypted_remote_http_request(
+            parts,
+            session,
+            verifiers.encrypted_remote_check,
+            skip_csp,
+        );
+    }
+
     let is_ws_upgrade = crate::proxy::is_websocket_upgrade(&parts.headers);
     let raw_host_owned = if is_ws_upgrade {
         first_host_header(&parts.headers)
@@ -484,7 +503,6 @@ pub fn authorize_request_with_verifiers_and_mode(
         joined_host_header(&parts.headers)
     };
     let raw_host_header = raw_host_owned.as_deref();
-    let skip_csp = has_upgrade_header(parts);
 
     if !is_loopback_ip(peer_ip) {
         return AuthDecision::Respond(text_response(
@@ -506,6 +524,7 @@ pub fn authorize_request_with_verifiers_and_mode(
                 *attach_port,
             );
         }
+        IngressMode::EncryptedRemote { .. } => unreachable!(),
         IngressMode::Local => StandardIngress::Local,
         IngressMode::TailscaleServe { host } => StandardIngress::TailscaleServe { host },
     };
@@ -1546,7 +1565,7 @@ fn is_provider_account_login_command_path(path: &str) -> bool {
         && parts.next().is_none()
 }
 
-fn is_provider_update_path(path: &str) -> bool {
+pub(crate) fn is_provider_update_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/providers/") else {
         return false;
     };
@@ -1566,7 +1585,7 @@ fn is_bot_result_checklist_mutation_path(method: &Method, path: &str) -> bool {
         && matches!(parts.next(), Some("result-checklists"))
 }
 
-fn matches_path_prefix(path: &str, prefix: &str) -> bool {
+pub(crate) fn matches_path_prefix(path: &str, prefix: &str) -> bool {
     path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
@@ -2336,6 +2355,7 @@ mod cds_denied_path_tests {
                 cds_bearer: Some(&verify),
                 attach_cookie: None,
                 mobile_account_management: None,
+                encrypted_remote_check: None,
             };
             let decision = super::authorize_request_with_verifiers_and_mode(
                 &parts,

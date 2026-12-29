@@ -706,9 +706,12 @@ impl crate::orchestration::pm_work::WorkTaskActions for RouteWorkTaskActions {
 pub(crate) fn recall_scope_for_request(
     ctx: &Batch3Context<'_>,
 ) -> crate::approved_recall::RecallScope {
-    crate::approved_recall::recall_scope_for_bearer(ctx.actor, ctx.bearer_token, |tok| {
-        ctx.b2.verify_cds_token(tok)
-    })
+    crate::mobile_project_guard::ingress_session_scope(
+        ctx.ingress_mode,
+        ctx.actor,
+        ctx.bearer_token,
+        |tok| ctx.b2.verify_cds_token(tok),
+    )
 }
 
 pub(crate) fn request_read_scope(

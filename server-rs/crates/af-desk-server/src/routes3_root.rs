@@ -17,6 +17,7 @@ pub use af_desk_bots::automation_engine;
 pub use af_desk_bots::automation_scope;
 pub use af_desk_bots::automations_catalog;
 pub use af_desk_bots::batch1_context;
+pub use af_desk_bots::encrypted_remote_ingress;
 pub mod batch2_state;
 pub use af_desk_bots::body_limit;
 pub use af_desk_bots::boot_hold;

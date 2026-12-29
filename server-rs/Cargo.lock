@@ -95,6 +95,7 @@ dependencies = [
  "af-desk-db",
  "af-protocol",
  "af-redact",
+ "af-remote-secure",
  "af-vault",
  "bytes",
  "chrono",

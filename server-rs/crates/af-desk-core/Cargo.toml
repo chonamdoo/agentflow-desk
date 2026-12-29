@@ -21,6 +21,7 @@ af-adr-lint = { path = "../af-adr-lint" }
 af-desk-db = { path = "../af-desk-db" }
 af-protocol = { path = "../af-protocol" }
 af-redact = { path = "../af-redact" }
+af-remote-secure = { path = "../af-remote-secure" }
 af-vault = { path = "../af-vault" }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }

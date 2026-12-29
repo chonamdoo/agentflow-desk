@@ -2676,6 +2676,7 @@ mod tests {
             db: &db,
             actor: "desktop_owner:local-human",
             bearer_token: None,
+            recall_scope_override: None,
             data_dir: &data_dir,
             version: "0.1.0",
             install_token: "tok",
