@@ -86,7 +86,8 @@ try {
       for (const theme of themes) {
         const url = new URL(target);
         const screen = platform !== "phone" && layout === "a" ? "accounts" : "answerLong";
-        url.search = new URLSearchParams({ platform, layout, theme, screen, size: "280x280" });
+        const initialSize = platform === "phone" ? "280x280" : "1440x900";
+        url.search = new URLSearchParams({ platform, layout, theme, screen, size: initialSize });
         if (device) url.searchParams.set("device", device);
         await index.goto(url.href);
         const body = index.frameLocator("iframe").locator("body");
@@ -97,12 +98,20 @@ try {
         assert.equal(params.get("mode"), layout === "a" ? "full" : "overlay", variant);
         assert.equal(params.has("web"), platform === "web", variant);
         assert.equal(params.get("phone"), platform === "phone" ? device || (layout === "a" ? "android" : "ios") : null, variant);
-        assert.equal(await index.locator("#size").inputValue(), "280x280");
+        assert.equal(await index.locator("#size").inputValue(), initialSize);
         const supported = new Set(await index.locator("#screen option").evaluateAll(options => options.map(o => o.value)));
         assert.deepEqual([...screens].filter(id => !supported.has(id)), [], variant);
         if (screen === "answerLong") {
+          await index.locator("#size").selectOption("667x200");
+          await body.getByRole("radio").first().click();
+          await body.locator(".replyCard > [role=status]").waitFor();
+          await body.locator(".replyCard").evaluate(card => {
+            const answer = card.querySelector("textarea").getBoundingClientRect();
+            const actions = card.querySelector(".replyActions").getBoundingClientRect();
+            if (answer.bottom > actions.top + 1) throw Error("답변과 다음 버튼 겹침 " + location.href);
+          });
           await body.locator(".replyContinue").click();
-          await body.getByRole("checkbox").first().waitFor();
+          await body.getByRole("checkbox").first().click();
           await body.locator(".replyWrite textarea").fill("직접 쓴 답\n두 번째 줄");
           await body.getByLabel("메시지", { exact: true }).fill("우선순위가 궁금합니다.");
         }
@@ -117,10 +126,24 @@ try {
               throw Error(location.href + " " + node.outerHTML.slice(0, 120));
             }
           };
-          for (const option of [...size.options].slice(1)) {
-            size.value = option.value;
+          const resize = async value => {
+            size.value = value;
             size.dispatchEvent(new Event("change"));
             await new Promise(requestAnimationFrame);
+            await new Promise(requestAnimationFrame);
+          };
+          const actions = card => {
+            const bounds = card.getBoundingClientRect();
+            for (const button of card.querySelectorAll(".replyActions button")) {
+              const r = button.getBoundingClientRect();
+              if (r.bottom > bounds.bottom + 1 || r.top < bounds.top - 1 || r.left < bounds.left - 1 || r.right > bounds.right + 1 ||
+                !button.contains(doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))) {
+                throw Error(location.href + " " + button.innerText);
+              }
+            }
+          };
+          for (const option of [...size.options].slice(1)) {
+            await resize(option.value);
             const view = frame.contentWindow;
             if (frame.getBoundingClientRect().width <= 0 || !view.document.body.innerText.trim()) throw Error(location.href);
             if (question) {
@@ -134,14 +157,30 @@ try {
               const entry = composer.getBoundingClientRect();
               if (entry.top - bounds.bottom < 4 || attach.getBoundingClientRect().left > entry.left + 26
                 || message.value !== "우선순위가 궁금합니다." || answer.value !== "직접 쓴 답\n두 번째 줄") throw Error(location.href);
-              for (const button of card.querySelectorAll(".replyActions button")) {
-                const r = button.getBoundingClientRect();
-                if (r.bottom > bounds.bottom + 1 || r.top < bounds.top - 1) throw Error(location.href + " " + button.innerText);
-              }
+              if (choices[0].getAttribute("aria-checked") !== "true") throw Error(location.href);
+              actions(card);
               [attach, message, card.querySelector(".replyHead button"), choices[0], choices[choices.length - 1],
                 answer, card.querySelector(".replyContinue")].forEach(reachable);
             }
             results.push([new URL(location.href).searchParams.get("size"), view.innerWidth + "x" + view.innerHeight]);
+          }
+          if (question) {
+            await resize("1440x900");
+            await resize("667x200");
+            doc.querySelector(".replyContinue").click();
+            await new Promise(requestAnimationFrame);
+            if (doc.querySelector(".replyContinue").innerText !== "답변 보내기") throw Error(location.href);
+            actions(doc.querySelector(".replyCard"));
+            await resize("280x280");
+            actions(doc.querySelector(".replyCard"));
+            doc.querySelector(".replyActions button").click();
+            await resize("667x200");
+            if (doc.querySelector(".replyWrite textarea").value !== "직접 쓴 답\n두 번째 줄") throw Error(location.href);
+            frame.contentWindow.dispatchEvent(new Event("nara-drop"));
+            await new Promise(requestAnimationFrame);
+            await new Promise(requestAnimationFrame);
+            if (!doc.querySelector(".netline")) throw Error(location.href);
+            actions(doc.querySelector(".replyCard"));
           }
           return results;
         }, screen === "answerLong");

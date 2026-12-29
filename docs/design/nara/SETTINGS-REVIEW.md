@@ -98,7 +98,7 @@
 | [키보드를 연 높이 667×200](Nara-설정-비교.html?platform=phone&device=web&layout=b&screen=answerMany&size=667x200&theme=light) | 질문을 펼치면 위쪽 제목을 숨겨 이전과 다음의 높이를 확보한다. 질문을 접으면 제목이 돌아온다. |
 | [Mac 1440×900](Nara-설정-비교.html?platform=mac&layout=b&screen=answerLong&size=1440x900) · [웹 960×720](Nara-설정-비교.html?platform=web&layout=b&screen=answerLong&size=960x720) | 질문을 접고 일반 메시지를 작성한다. 다시 펴서 답변을 보내도 일반 입력창의 글이 남는지 확인한다. |
 
-[피처맵에서 크기 선택](Nara-피처맵.html?size=500x400&theme=light)으로 다른 화면을 연다. 크기 선택은 시안의 가용 공간을 바꾼다. 실제 기기의 키보드나 운영체제의 최소 창 크기는 별도 검증 대상이다.
+[피처맵에서 크기 선택](Nara-피처맵.html?size=500x400&theme=light)으로 다른 화면을 연다. 작은 창에서는 질문 본문을 스크롤해 선택지와 답변 칸에 닿는지 확인한다. 1440×900에서 280×280으로 줄이면 열려 있던 스레드가 질문을 가리지 않아야 한다. 667×200에서 연결이 끊겨도 이전과 다음은 카드 안에 보여야 한다. 실제 기기의 키보드와 운영체제의 최소 창 크기는 별도로 확인한다.
 
 ## 설정의 업데이트 알림
 
