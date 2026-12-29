@@ -24,6 +24,7 @@ export interface McpInstallDrawerProps {
   readonly existingInstall?: McpMarketplaceInstallView | null;
   readonly projectId?: string | null;
   readonly bots?: readonly BotOptionItem[];
+  readonly initialBotScopeMode?: "all" | "selected";
   readonly onClose: () => void;
   readonly onInstalled: (install: McpMarketplaceInstallView) => void;
 }
@@ -59,14 +60,17 @@ export function McpInstallDrawer({
   existingInstall = null,
   projectId = null,
   bots = [],
+  initialBotScopeMode,
   onClose,
   onInstalled,
 }: McpInstallDrawerProps) {
   const client = useClient();
   const providerChoices = useProviderChoices({});
   const titleId = useId();
+  const resolvedInitialScopeMode: "all" | "selected" =
+    initialBotScopeMode ?? ((existingInstall?.targetBotIds.length ?? 0) > 0 ? "selected" : "all");
   const drawerSessionKey = entry
-    ? `${entry.id}:${existingInstall?.installId ?? "new"}:${existingInstall?.updatedAt ?? 0}`
+    ? `${entry.id}:${existingInstall?.installId ?? "new"}:${existingInstall?.updatedAt ?? 0}:${resolvedInitialScopeMode}`
     : "closed";
   const [syncedSessionKey, setSyncedSessionKey] = useState(drawerSessionKey);
   const [step, setStep] = useState<"configure" | "confirm">("configure");
@@ -84,6 +88,7 @@ export function McpInstallDrawer({
   const [targetBotIds, setTargetBotIds] = useState<string[]>(
     () => existingInstall?.targetBotIds ?? [],
   );
+  const [botScopeMode, setBotScopeMode] = useState<"all" | "selected">(resolvedInitialScopeMode);
   const [preview, setPreview] = useState<McpMarketplacePreviewResponse | null>(null);
   const [testResult, setTestResult] = useState<McpServerTestResult | null>(null);
   const [previewTestErrored, setPreviewTestErrored] = useState(false);
@@ -101,6 +106,7 @@ export function McpInstallDrawer({
     setSecrets({});
     setPickedProviders(existingInstall?.targetProviders ?? null);
     setTargetBotIds(existingInstall?.targetBotIds ?? []);
+    setBotScopeMode(resolvedInitialScopeMode);
     setPreview(null);
     setTestResult(null);
     setPreviewTestErrored(false);
@@ -117,6 +123,9 @@ export function McpInstallDrawer({
     if (targetProviders.length === 0) {
       return "연결할 코딩 에이전트를 1개 이상 선택해 주세요.";
     }
+    if (botScopeMode === "selected" && targetBotIds.length === 0) {
+      return "사용할 봇을 1개 이상 선택하거나 '모든 허용된 봇'을 선택해 주세요.";
+    }
     for (const field of entry.configFields) {
       if (field.required && !(configValues[field.key] ?? "").trim()) {
         return `필수 설정을 입력해 주세요: ${field.labelKo}`;
@@ -129,7 +138,7 @@ export function McpInstallDrawer({
       }
     }
     return null;
-  }, [entry, configValues, secrets, existingInstall, targetProviders]);
+  }, [entry, configValues, secrets, existingInstall, targetProviders, botScopeMode, targetBotIds]);
 
   if (!entry) {
     return null;
@@ -171,12 +180,17 @@ export function McpInstallDrawer({
     setBusyPreview(true);
     setError(null);
     try {
+      const effectiveTargetBotIds = botScopeMode === "all" ? [] : targetBotIds;
+      if (botScopeMode === "selected" && effectiveTargetBotIds.length === 0) {
+        setError("사용할 봇을 1개 이상 선택하거나 '모든 허용된 봇'을 선택해 주세요.");
+        return;
+      }
       const res = await client.mcpMarketplace.preview({
         catalogId: entry.id,
         installId: existingInstall?.installId,
         configValues: trimmedConfig,
         targetProviders,
-        targetBotIds,
+        targetBotIds: effectiveTargetBotIds,
       });
       if (gen !== sessionGenRef.current) return;
       setPreview(res);
@@ -245,6 +259,11 @@ export function McpInstallDrawer({
     setBusyInstall(true);
     setError(null);
     try {
+      const effectiveTargetBotIds = botScopeMode === "all" ? [] : targetBotIds;
+      if (botScopeMode === "selected" && effectiveTargetBotIds.length === 0) {
+        setError("사용할 봇을 1개 이상 선택하거나 '모든 허용된 봇'을 선택해 주세요.");
+        return;
+      }
       const res = await client.mcpMarketplace.install({
         intentId: preview.intentId,
         expectedIntentHash: preview.intentHash,
@@ -252,7 +271,7 @@ export function McpInstallDrawer({
         secrets: trimmedSecrets,
         syncNativeFiles: false,
         targetProviders,
-        targetBotIds,
+        targetBotIds: effectiveTargetBotIds,
         configValues: trimmedConfig,
       });
       if (gen !== sessionGenRef.current) return;
@@ -442,37 +461,114 @@ export function McpInstallDrawer({
               </div>
             </div>
 
-            {bots.length > 0 ? (
-              <div className="flex flex-col gap-2">
-                <span className="text-xs font-semibold text-fg2">봇 연결</span>
-                <div className="flex flex-wrap gap-2">
-                  {bots.map((bot) => {
-                    const active = targetBotIds.includes(bot.botId);
-                    return (
-                      <button
-                        key={bot.botId}
-                        type="button"
-                        className={
-                          active
-                            ? "chip border-fg/30 bg-s3 font-semibold text-fg"
-                            : "chip bg-s2 text-fg3"
-                        }
-                        onClick={() => {
-                          invalidateApprovalState();
-                          setTargetBotIds((prev) =>
-                            prev.includes(bot.botId)
-                              ? prev.filter((id) => id !== bot.botId)
-                              : [...prev, bot.botId],
-                          );
-                        }}
-                      >
-                        이 봇에 연결 · {bot.name}
-                      </button>
-                    );
-                  })}
-                </div>
+            <div className="flex flex-col gap-2" data-testid="mcp-bot-scope-section">
+              <span className="text-xs font-semibold text-fg2">쓸 수 있는 봇</span>
+              <div
+                role="radiogroup"
+                aria-label="쓸 수 있는 봇 범위"
+                className="flex flex-col gap-1.5"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={botScopeMode === "all"}
+                  data-testid="mcp-bot-scope-all"
+                  onClick={() => {
+                    invalidateApprovalState();
+                    setBotScopeMode("all");
+                    setTargetBotIds([]);
+                  }}
+                  className={
+                    botScopeMode === "all"
+                      ? "flex items-start gap-2.5 rounded-[var(--r-md)] bg-s2 px-3 py-2 text-left text-fg"
+                      : "flex items-start gap-2.5 rounded-[var(--r-md)] bg-s1 px-3 py-2 text-left text-fg3"
+                  }
+                >
+                  <span
+                    className={
+                      botScopeMode === "all"
+                        ? "mt-0.5 size-3.5 shrink-0 rounded-[var(--r-pill)] bg-[var(--action)]"
+                        : "mt-0.5 size-3.5 shrink-0 rounded-[var(--r-pill)] border border-line2"
+                    }
+                  />
+                  <span className="min-w-0">
+                    <span className="block text-xs font-semibold text-fg">모든 허용된 봇</span>
+                    <span className="block text-2xs text-fg3">
+                      권한이 있는 봇이라면 바로 쓸 수 있어요
+                    </span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={botScopeMode === "selected"}
+                  data-testid="mcp-bot-scope-selected"
+                  onClick={() => {
+                    invalidateApprovalState();
+                    setBotScopeMode("selected");
+                  }}
+                  className={
+                    botScopeMode === "selected"
+                      ? "flex items-start gap-2.5 rounded-[var(--r-md)] bg-s2 px-3 py-2 text-left text-fg"
+                      : "flex items-start gap-2.5 rounded-[var(--r-md)] bg-s1 px-3 py-2 text-left text-fg3"
+                  }
+                >
+                  <span
+                    className={
+                      botScopeMode === "selected"
+                        ? "mt-0.5 size-3.5 shrink-0 rounded-[var(--r-pill)] bg-[var(--action)]"
+                        : "mt-0.5 size-3.5 shrink-0 rounded-[var(--r-pill)] border border-line2"
+                    }
+                  />
+                  <span className="min-w-0">
+                    <span className="block text-xs font-semibold text-fg">선택한 봇만</span>
+                    <span className="block text-2xs text-fg3">
+                      지정한 봇에게만 이 도구를 열어요
+                    </span>
+                  </span>
+                </button>
               </div>
-            ) : null}
+              {botScopeMode === "selected" ? (
+                <div className="flex flex-col gap-1.5 pt-1">
+                  {bots.length > 0 ? (
+                    <div className="flex flex-wrap gap-2">
+                      {bots.map((bot) => {
+                        const active = targetBotIds.includes(bot.botId);
+                        return (
+                          <button
+                            key={bot.botId}
+                            type="button"
+                            className={
+                              active
+                                ? "chip border-fg/30 bg-s3 font-semibold text-fg"
+                                : "chip bg-s2 text-fg3"
+                            }
+                            onClick={() => {
+                              invalidateApprovalState();
+                              setError(null);
+                              setTargetBotIds((prev) =>
+                                prev.includes(bot.botId)
+                                  ? prev.filter((id) => id !== bot.botId)
+                                  : [...prev, bot.botId],
+                              );
+                            }}
+                          >
+                            {bot.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-2xs text-fg3">아직 만들었거나 고를 수 있는 봇이 없어요.</p>
+                  )}
+                  {targetBotIds.length === 0 ? (
+                    <p className="text-2xs text-[var(--amb)]" data-testid="mcp-bot-scope-error">
+                      봇을 1개 이상 선택하거나 ‘모든 허용된 봇’으로 바꿔야 저장할 수 있어요.
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
           </div>
         ) : (
           <div className="flex flex-col gap-4">
@@ -618,7 +714,7 @@ export function McpInstallDrawer({
               <button
                 type="button"
                 className="btn action"
-                disabled={busyPreview}
+                disabled={busyPreview || (botScopeMode === "selected" && targetBotIds.length === 0)}
                 data-testid="mcp-install-preview-btn"
                 onClick={() => void handlePreview()}
               >

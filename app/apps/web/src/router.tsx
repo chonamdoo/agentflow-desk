@@ -19,6 +19,7 @@ import { AppToaster } from "@/components/shell/app-toaster";
 import { UnauthorizedScreen } from "@/components/shell/unauthorized";
 import type { StudioHubTab } from "@/components/studios/studio-hub";
 import { isChunkLoadError } from "@/lib/chunk-error";
+import { type ConnectionsTab, isConnectionsTab } from "@/components/connections/connections-model";
 import { AGENT_TABS, type AgentTab } from "@/routes/agent-tabs";
 import type { AutomationsTab } from "@/routes/automations";
 import type { HealthStudioTab } from "@/routes/health-studio";
@@ -40,7 +41,6 @@ const NewAutomationPage = lazyRouteComponent(
 );
 const AutomationsPage = lazyRouteComponent(() => import("@/routes/automations"), "AutomationsPage");
 const BotsPage = lazyRouteComponent(() => import("@/routes/bots"), "BotsPage");
-const ChannelsPage = lazyRouteComponent(() => import("@/routes/channels"), "ChannelsPage");
 const FactoryItemPage = lazyRouteComponent(
   () => import("@/routes/factory-item"),
   "FactoryItemPage",
@@ -338,12 +338,24 @@ const visionRoute = createRoute({
 const settingsSectionRoute = createRoute({
   getParentRoute: () => shell,
   path: "/settings/$section",
-  validateSearch: (s: Record<string, unknown>): { tab?: "accounts" | "cli-updates" } =>
-    s.tab === "cli-updates" || s.tab === "accounts" ? { tab: s.tab } : {},
+  validateSearch: (
+    s: Record<string, unknown>,
+  ): { tab?: "accounts" | "cli-updates" | ConnectionsTab } => {
+    if (s.tab === "cli-updates" || s.tab === "accounts" || isConnectionsTab(s.tab)) {
+      return { tab: s.tab };
+    }
+    return {};
+  },
   component: withPage(SettingsPage, function Settings() {
     const { section } = settingsSectionRoute.useParams();
     const { tab } = settingsSectionRoute.useSearch();
-    return <SettingsPage section={section} providerTab={tab} />;
+    return (
+      <SettingsPage
+        section={section}
+        providerTab={tab === "accounts" || tab === "cli-updates" ? tab : undefined}
+        connectionsTab={isConnectionsTab(tab) ? tab : undefined}
+      />
+    );
   }),
 });
 
@@ -488,15 +500,19 @@ const routeTree = rootRoute.addChildren([
     botDetailRoute,
     studiosRoute,
     healthStudioRoute,
-    createRoute({ getParentRoute: () => shell, path: "/channels", component: ChannelsPage }),
-    createRoute({ getParentRoute: () => shell, path: "/schedules", component: SchedulesPage }),
     createRoute({
       getParentRoute: () => shell,
-      path: "/settings/connections",
+      path: "/channels",
       beforeLoad: () => {
-        throw redirect({ to: "/channels" });
+        throw redirect({
+          to: "/settings/$section",
+          params: { section: "connections" },
+          search: { tab: "channels" },
+          replace: true,
+        });
       },
     }),
+    createRoute({ getParentRoute: () => shell, path: "/schedules", component: SchedulesPage }),
   ]),
   createRoute({ getParentRoute: () => rootRoute, path: "/setup", component: SetupPage }),
   factoryViewRoute,

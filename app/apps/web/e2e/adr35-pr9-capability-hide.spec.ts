@@ -231,6 +231,7 @@ test("ADR-0035 PR9: real af-desk-server capability flags decide which surfaces t
 
     await test.step("Channels catalog shows the webhook ingress card and the inbound email card", async () => {
       await page.goto(`${server.url}/channels`);
+      await page.getByTestId("channels-advanced-toggle").click();
       await page.getByTestId("channels-tab-catalog").click();
       await expect(page.getByTestId("catalog-inbound-email-card")).toBeVisible();
       await expect(page.getByTestId("catalog-webhook-ingress-card")).toBeVisible();

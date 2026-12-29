@@ -245,7 +245,7 @@ describe("Telegram receive switch", () => {
     delete (absent as { autoReceive?: boolean | null }).autoReceive;
     serve([absent, connector("gm", { kind: "gmail", autoReceive: null })]);
     renderPage();
-    await screen.findByTestId("unified-disconnect-btn-gmail");
+    await screen.findByTestId("connections-channel-row-gm");
     expect(screen.queryByTestId("telegram-receive-section")).toBeNull();
     expect(screen.queryByRole("switch")).toBeNull();
   });
@@ -253,9 +253,9 @@ describe("Telegram receive switch", () => {
   it("shows no switch for a webhook connection, which the server receives either way", async () => {
     serve([connector("tg-hook", { transportMode: "webhook" })]);
     renderPage();
-    await screen.findByTestId("channels-refresh-btn");
+    await screen.findByTestId("connections-refresh-btn");
     await waitFor(() =>
-      expect(screen.getByTestId("channels-refresh-btn").hasAttribute("disabled")).toBe(false),
+      expect(screen.getByTestId("connections-refresh-btn").hasAttribute("disabled")).toBe(false),
     );
     expect(screen.queryByRole("switch")).toBeNull();
   });

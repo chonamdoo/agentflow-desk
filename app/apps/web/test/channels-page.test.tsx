@@ -8,7 +8,6 @@ import type {
   PendingPairingRequest,
 } from "@/components/channels/channels-api";
 import { ChannelsPage } from "@/routes/channels";
-import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -153,6 +152,14 @@ describe("ChannelsPage Web UI", () => {
       const parsedBody =
         typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
 
+      if (url.endsWith("/api/connectors") && method === "GET") {
+        return jsonResponse({
+          connectors: [],
+          gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+          mcpConnectors: [],
+          oauthConfiguredProviders: [],
+        });
+      }
       if (url.endsWith("/api/channels/connectors") && method === "GET") {
         return jsonResponse({ connectors: state.connectors, recentEvents: state.recentEvents });
       }
@@ -264,6 +271,8 @@ describe("ChannelsPage Web UI", () => {
 
     renderWithClient(<ChannelsPage />, undefined, { withRouter: true });
 
+    fireEvent.click(await screen.findByTestId("channels-advanced-toggle"));
+    fireEvent.click(screen.getByTestId("channels-tab-connectors"));
     expect(await screen.findByTestId("connector-card-telegram")).toBeTruthy();
     expect(screen.getByTestId("connector-card-slack")).toBeTruthy();
     expect(screen.getByTestId("connector-card-discord")).toBeTruthy();
@@ -407,6 +416,14 @@ describe("ChannelsPage Web UI", () => {
       const body =
         typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
 
+      if (url.endsWith("/api/connectors") && method === "GET") {
+        return jsonResponse({
+          connectors: [],
+          gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+          mcpConnectors: [],
+          oauthConfiguredProviders: [],
+        });
+      }
       if (url.endsWith("/api/channels/connectors") && method === "GET") {
         return jsonResponse({ connectors: [makeSlack(activeSlackId)], recentEvents: [] });
       }
@@ -436,20 +453,14 @@ describe("ChannelsPage Web UI", () => {
       if (url.endsWith("/api/channels/tickets") && method === "GET") {
         return jsonResponse({ tickets: [] });
       }
-      if (url.endsWith("/api/connectors") && method === "GET") {
-        return jsonResponse({
-          connectors: [],
-          gate: { blocked: false, code: null, hostMode: "normal", estop: false },
-          mcpConnectors: [],
-          oauthConfiguredProviders: [],
-        });
-      }
       return jsonResponse({ error: { message: `Unhandled ${method} ${url}` } }, 404);
     });
     vi.stubGlobal("fetch", fetchMock);
 
     renderWithClient(<ChannelsPage />, undefined, { withRouter: true });
 
+    fireEvent.click(await screen.findByTestId("channels-advanced-toggle"));
+    fireEvent.click(screen.getByTestId("channels-tab-connectors"));
     expect(await screen.findByTestId("connector-card-slack")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("connector-configure-btn-slack"));
@@ -464,7 +475,11 @@ describe("ChannelsPage Web UI", () => {
     expect(putCalls[0]?.body.connectorId).toBe("slack-team-ops");
     expect(putCalls[0]?.body.botToken).toBe("xoxb-scoped-reconf");
 
-    fireEvent.click(screen.getByTestId("connector-disconnect-btn-slack"));
+    const firstDisconnectBtn = screen.getByTestId(
+      "connector-disconnect-btn-slack",
+    ) as HTMLButtonElement;
+    await waitFor(() => expect(firstDisconnectBtn.disabled).toBe(false));
+    fireEvent.click(firstDisconnectBtn);
     expect(screen.getByTestId("connector-disconnect-target").textContent).toContain(
       "slack-team-ops",
     );
@@ -496,6 +511,7 @@ describe("ChannelsPage Web UI", () => {
 
   it("ignores slower stale reload responses when a newer reload finishes first", async () => {
     let connectorsCall = 0;
+    let firstAborted = false;
     let resolveFirst!: (res: Response) => void;
     const firstPromise = new Promise<Response>((resolve) => {
       resolveFirst = resolve;
@@ -509,12 +525,17 @@ describe("ChannelsPage Web UI", () => {
 
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (rawUrl: string | URL | Request) => {
+      vi.fn(async (rawUrl: string | URL | Request, init?: RequestInit) => {
         const url =
           typeof rawUrl === "string" ? rawUrl : rawUrl instanceof URL ? rawUrl.href : rawUrl.url;
         if (url.endsWith("/api/channels/connectors")) {
           connectorsCall += 1;
-          if (connectorsCall === 1) return firstPromise;
+          if (connectorsCall === 1) {
+            init?.signal?.addEventListener("abort", () => {
+              firstAborted = true;
+            });
+            return firstPromise;
+          }
           return jsonResponse(makeConnectorsBody("sha256:fresh-latest"));
         }
         if (url.endsWith("/api/channels/pairings")) {
@@ -536,12 +557,14 @@ describe("ChannelsPage Web UI", () => {
     );
 
     renderWithClient(<ChannelsPage />, undefined, { withRouter: true });
+    fireEvent.click(await screen.findByTestId("channels-advanced-toggle"));
+    fireEvent.click(screen.getByTestId("channels-tab-connectors"));
     await waitFor(() => expect(connectorsCall).toBe(1));
 
-    useConnectionStore.setState({ disconnected: true });
-    useConnectionStore.setState({ disconnected: false });
+    fireEvent.click(screen.getByTestId("connections-refresh-btn"));
 
     await waitFor(() => {
+      expect(firstAborted).toBe(true);
       expect(screen.getByTestId("connector-card-slack").textContent).toContain(
         "sha256:fresh-latest",
       );

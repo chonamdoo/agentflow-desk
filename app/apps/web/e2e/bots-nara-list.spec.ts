@@ -303,8 +303,8 @@ test("T-07 personal assistant one-stop onboarding flow: gallery steps, create mo
   );
 
   await guidance.getByTestId("bot-onboarding-connect-btn").click();
-  await expect(page).toHaveURL(/\/channels$/);
-  await expect(page.getByTestId("channels-page")).toBeVisible();
+  await expect(page).toHaveURL(/\/settings\/connections\?tab=channels$/);
+  await expect(page.getByTestId("connections-hub")).toBeVisible();
 
   await page.goto(botUrl, { waitUntil: "networkidle" });
   const returnedGuidance = page.getByTestId("bot-setup-guidance");
