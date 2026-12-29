@@ -535,7 +535,6 @@ private fun HtmlPreviewTable(node: HtmlPreviewNode.Table) {
     val firstColStyle = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium)
     val cellStyle = MaterialTheme.typography.bodySmall
     val cellHorizontalPadding = AgentFlowSpacing.s2u
-    val cellPaddingTotal = cellHorizontalPadding * 2
     val minColWidth = AgentFlowSpacing.s9u
     val maxColWidth = AgentFlowSpacing.s9u * 3
     val colCount = resolveTableColumnCount(node.headers.size, 0, node.rows)
@@ -551,6 +550,9 @@ private fun HtmlPreviewTable(node: HtmlPreviewNode.Table) {
         }
         if (colCount == 0) return@Column
         val density = LocalDensity.current
+        val cellPaddingTotal = remember(density, cellHorizontalPadding) {
+            with(density) { (cellHorizontalPadding.roundToPx() * 2).toDp() }
+        }
         val textMeasurer = rememberTextMeasurer()
         val columnWidths = remember(
             node.headers,
@@ -578,7 +580,9 @@ private fun HtmlPreviewTable(node: HtmlPreviewNode.Table) {
                         textMeasurer.measure(text, style = firstColStyle, softWrap = false).size.width.toDp()
                     }
                 },
-            ).widths
+            ).widths.map { width ->
+                with(density) { width.roundToPx().toDp() }
+            }
         }
         val naturalTableWidth = remember(columnWidths) {
             computeTotalTableWidth(
@@ -629,7 +633,9 @@ private fun HtmlPreviewTable(node: HtmlPreviewNode.Table) {
                                 )
                             }
                         }
-                        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+                        if (node.rows.isNotEmpty()) {
+                            HorizontalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+                        }
                     }
                     node.rows.forEachIndexed { rowIdx, row ->
                         Row(modifier = Modifier.fillMaxWidth()) {

@@ -9,12 +9,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.performSemanticsAction
 import com.agentflow.mobile.ui.screens.HtmlResultCard
 import kotlin.math.abs
+import kotlin.math.ceil
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -23,6 +26,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ArtifactHtmlPreview
@@ -1069,5 +1073,130 @@ class SessionHtmlArtifactsTest {
         val noHeaderCol1Row0 = composeRule.onNodeWithText("1").getUnclippedBoundsInRoot()
         val noHeaderCol1Row1 = composeRule.onNodeWithText("2").getUnclippedBoundsInRoot()
         assertTrue(abs((noHeaderCol1Row0.left - noHeaderCol1Row1.left).value) <= 1f)
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w360dp-h740dp-450dpi")
+    fun htmlTableAt450dpiAvoidsLastCharWrapAndHeaderOnlyDoubleDivider() {
+        val headerOnlyPreview = HtmlResultPreview(
+            schema = SessionHtmlArtifacts.SCHEMA_VERSION,
+            supported = true,
+            strippedCount = 0,
+            truncated = false,
+            nodes = listOf(
+                HtmlPreviewNode.Table(
+                    caption = "머리글 전용",
+                    headers = listOf("종류", "수량"),
+                    rows = emptyList(),
+                ),
+            ),
+        )
+        val denseWidePreview = HtmlResultPreview(
+            schema = SessionHtmlArtifacts.SCHEMA_VERSION,
+            supported = true,
+            strippedCount = 0,
+            truncated = false,
+            nodes = listOf(
+                HtmlPreviewNode.Table(
+                    caption = "450dpi 혼합 표",
+                    headers = listOf("구분", "English_" + "E".repeat(232), "한글_" + "가".repeat(237), "합계"),
+                    rows = listOf(
+                        listOf("프로젝트", "BuildCheck", "긴 한국어 셀 너비 점검", "42"),
+                        emptyList(),
+                        listOf("문서", "PaddingExact", "영문 한글 혼합 결과", "1"),
+                    ),
+                ),
+            ),
+        )
+        var measuredDensity = 0f
+        var showDense by mutableStateOf(false)
+        composeRule.setContent {
+            measuredDensity = LocalDensity.current.density
+            AgentFlowTheme {
+                Box(Modifier.width(328.dp)) {
+                    HtmlResultCard(
+                        pageId = if (showDense) "tbl-450-dense" else "tbl-450-hdr",
+                        title = "measure.html",
+                        rawSource = rawHtml,
+                        htmlPreview = if (showDense) denseWidePreview else headerOnlyPreview,
+                    )
+                }
+            }
+        }
+
+        assertEquals(2.8125f, measuredDensity, 0.001f)
+
+        val narrowScroll = composeRule.onNodeWithTag("html-result-table-scroll").getBoundsInRoot()
+        val narrowHeader = composeRule.onNodeWithTag("html-result-table-header").getUnclippedBoundsInRoot()
+        val narrowGap = abs((narrowScroll.height - narrowHeader.height).value)
+
+        composeRule.onNodeWithTag("html-result-expand-btn").performClick()
+        val expScroll = composeRule.onAllNodesWithTag("html-result-table-scroll")[1].getBoundsInRoot()
+        val expHeader = composeRule.onAllNodesWithTag("html-result-table-header")[1].getUnclippedBoundsInRoot()
+        val expGap = abs((expScroll.height - expHeader.height).value)
+        composeRule.onNodeWithTag("html-result-expanded-close").performClick()
+
+        composeRule.runOnIdle { showDense = true }
+        composeRule.waitForIdle()
+
+        val enHeader = "English_" + "E".repeat(232)
+        val koHeader = "한글_" + "가".repeat(237)
+        val singleLineTexts = listOf(
+            "구분",
+            enHeader,
+            koHeader,
+            "합계",
+            "BuildCheck",
+            "PaddingExact",
+            "긴 한국어 셀 너비 점검",
+            "영문 한글 혼합 결과",
+        )
+        assertTrue(
+            "narrow header-only divider gap: scroll=${narrowScroll.height} header=${narrowHeader.height}",
+            narrowGap <= 0.1f,
+        )
+        assertTrue(
+            "expanded header-only divider gap: scroll=${expScroll.height} header=${expHeader.height}",
+            expGap <= 0.1f,
+        )
+        val colMaxWidths = mutableMapOf<String, Int>()
+        singleLineTexts.forEach { label ->
+            val layouts = mutableListOf<TextLayoutResult>()
+            composeRule.onNodeWithText(label)
+                .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+            val result = layouts.single()
+            assertEquals("Expected single line for $label at 450dpi", 1, result.lineCount)
+            val maxW = result.layoutInput.constraints.maxWidth
+            val neededW = ceil(result.getLineRight(0)).toInt()
+            assertTrue(
+                "Short by ${neededW - maxW}px for $label at 450dpi (maxW=$maxW, needed=$neededW)",
+                maxW >= neededW,
+            )
+            colMaxWidths[label] = maxW
+        }
+        assertEquals(colMaxWidths.getValue("구분"), colMaxWidths.getValue("합계"))
+
+        val h0 = composeRule.onNodeWithText("구분").getUnclippedBoundsInRoot()
+        val r0c0 = composeRule.onNodeWithText("프로젝트").getUnclippedBoundsInRoot()
+        val r2c0 = composeRule.onNodeWithText("문서").getUnclippedBoundsInRoot()
+        assertTrue(abs((h0.left - r0c0.left).value) <= 1f)
+        assertTrue(abs((h0.left - r2c0.left).value) <= 1f)
+
+        val h1 = composeRule.onNodeWithText(enHeader).getUnclippedBoundsInRoot()
+        val r0c1 = composeRule.onNodeWithText("BuildCheck").getUnclippedBoundsInRoot()
+        val r2c1 = composeRule.onNodeWithText("PaddingExact").getUnclippedBoundsInRoot()
+        assertTrue(abs((h1.left - r0c1.left).value) <= 1f)
+        assertTrue(abs((h1.left - r2c1.left).value) <= 1f)
+
+        val scrollNode = composeRule.onNodeWithTag("html-result-table-scroll")
+        val maxScrollPx = scrollNode.fetchSemanticsNode().config[SemanticsProperties.HorizontalScrollAxisRange].maxValue()
+        assertTrue(maxScrollPx > 0f)
+        scrollNode.performSemanticsAction(SemanticsActions.ScrollBy) { it(maxScrollPx, 0f) }
+        composeRule.waitForIdle()
+        val viewportAfter = scrollNode.getBoundsInRoot()
+        val lastHeader = composeRule.onNodeWithText("합계").getUnclippedBoundsInRoot()
+        val lastCell = composeRule.onNodeWithText("42").getUnclippedBoundsInRoot()
+        assertTrue(lastHeader.right <= viewportAfter.right + 1.dp)
+        assertTrue(lastCell.right <= viewportAfter.right + 1.dp)
     }
 }
