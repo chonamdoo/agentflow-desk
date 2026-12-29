@@ -1907,6 +1907,10 @@ pub fn run() {
 
                 let (stage_models_available, high_req, manual_req, reset_req) = app_entity
                     .update(cx, |app, cx| {
+                        let stage_models_available = is_capability_available(
+                            app.capabilities.as_ref(),
+                            CapabilityId::AfStageModels,
+                        );
                         app.af_start_modal.update(cx, |modal, cx| {
                             let core_default = modal
                                 .state
@@ -1924,7 +1928,11 @@ pub fn run() {
                             assert_eq!(work_step.effort.as_deref(), Some("medium"));
 
                             modal.state.select_composition("core-stage1".to_string());
-                            let stage_models_available = modal.state.stage_models_available();
+                            assert_eq!(
+                                modal.state.stage_models_available(),
+                                stage_models_available,
+                                "start modal and app disagree on af.stage_models"
+                            );
                             let preview = modal.state.resolve_execution_preview();
                             let preview_diag = af_start_diag(&modal.state, &preview);
                             assert_eq!(
