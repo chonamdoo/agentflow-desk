@@ -15,9 +15,9 @@ class CheckFailure extends Error {}
 const failCheck = (msg) => {
   throw new CheckFailure(msg);
 };
+class SmokeFailure extends Error {}
 const failSmoke = (msg) => {
-  console.error("FAIL: " + msg);
-  process.exit(1);
+  throw new SmokeFailure(msg);
 };
 
 const requiredAnchors = [
@@ -317,6 +317,13 @@ try {
   );
 
   console.log("g6-docs-smoke PASS (positive + 4 isolated disable-to-fail cases)");
+} catch (err) {
+  if (err instanceof SmokeFailure) {
+    console.error("FAIL: " + err.message);
+    process.exitCode = 1;
+  } else {
+    throw err;
+  }
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
