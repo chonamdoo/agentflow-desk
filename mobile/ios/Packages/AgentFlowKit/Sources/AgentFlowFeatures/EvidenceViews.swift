@@ -386,7 +386,9 @@ public struct EvidenceListView: View {
                             .onTapGesture { searchFocused = true }
                         }
 
-                        if (activeSelection == nil ? projectItems.isEmpty && trimmedQuery.isEmpty : selectedProject == nil) && visibleRuns.isEmpty {
+                        if projects?.state.errorMessage == nil
+                            && (activeSelection == nil ? projectItems.isEmpty && trimmedQuery.isEmpty : selectedProject == nil)
+                            && visibleRuns.isEmpty {
                             Text("+로 프로젝트를 추가하세요.")
                                 .font(AgentFlowFont.ui)
                                 .foregroundStyle(palette.fg3)

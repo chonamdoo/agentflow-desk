@@ -41,6 +41,7 @@ public struct NaraUsageSheetView: View {
     private let onOpenBudgetSettings: (() -> Void)?
     private let onPair: (() -> Void)?
     private let onReconnect: (() -> Void)?
+    private let onRetryConnection: (() -> Void)?
     private let onClose: () -> Void
 
     @State private var selectedTab: NaraUsageTab = .limits
@@ -56,6 +57,7 @@ public struct NaraUsageSheetView: View {
         onOpenBudgetSettings: (() -> Void)? = nil,
         onPair: (() -> Void)? = nil,
         onReconnect: (() -> Void)? = nil,
+        onRetryConnection: (() -> Void)? = nil,
         onClose: @escaping () -> Void
     ) {
         self.store = store
@@ -64,6 +66,7 @@ public struct NaraUsageSheetView: View {
         self.onOpenBudgetSettings = onOpenBudgetSettings
         self.onPair = onPair
         self.onReconnect = onReconnect
+        self.onRetryConnection = onRetryConnection
         self.onClose = onClose
     }
 
@@ -119,9 +122,10 @@ public struct NaraUsageSheetView: View {
                         selectedHostId: $selectedHostId,
                         selectedProvider: $selectedProvider,
                         showsEmbeddedTabBar: false,
-                        showsConnectionStatus: true,
+                        hasShellConnectionBanner: false,
                         onPair: onPair,
-                        onReconnect: onReconnect
+                        onReconnect: onReconnect,
+                        onRetryConnection: onRetryConnection
                     )
                     if let onOpenBudgetSettings {
                         Button(action: onOpenBudgetSettings) {
@@ -327,9 +331,10 @@ public struct NaraUsageContentView: View {
     @Binding private var selectedHostId: String?
     @Binding private var selectedProvider: String?
     private let showsEmbeddedTabBar: Bool
-    private let showsConnectionStatus: Bool
+    private let hasShellConnectionBanner: Bool
     private let onPair: (() -> Void)?
     private let onReconnect: (() -> Void)?
+    private let onRetryConnection: (() -> Void)?
 
     @State private var expandedAccountIds: Set<String> = []
     @State private var cooldownUntil: Date?
@@ -343,9 +348,10 @@ public struct NaraUsageContentView: View {
         selectedHostId: Binding<String?>,
         selectedProvider: Binding<String?>,
         showsEmbeddedTabBar: Bool = true,
-        showsConnectionStatus: Bool = true,
+        hasShellConnectionBanner: Bool = false,
         onPair: (() -> Void)? = nil,
-        onReconnect: (() -> Void)? = nil
+        onReconnect: (() -> Void)? = nil,
+        onRetryConnection: (() -> Void)? = nil
     ) {
         self.store = store
         self.connection = connection
@@ -355,9 +361,10 @@ public struct NaraUsageContentView: View {
         self._selectedHostId = selectedHostId
         self._selectedProvider = selectedProvider
         self.showsEmbeddedTabBar = showsEmbeddedTabBar
-        self.showsConnectionStatus = showsConnectionStatus
+        self.hasShellConnectionBanner = hasShellConnectionBanner
         self.onPair = onPair
         self.onReconnect = onReconnect
+        self.onRetryConnection = onRetryConnection
     }
 
     public var body: some View {
@@ -373,19 +380,19 @@ public struct NaraUsageContentView: View {
             if showsEmbeddedTabBar {
                 NaraUsageTabs(selection: $selectedTab)
             }
-            if showsConnectionStatus {
-                if isUnpaired {
-                    NaraNote(
-                        message: "연결된 Nara가 없습니다",
-                        reason: "기기를 연결하면 사용량을 볼 수 있어요.",
-                        tone: .neutral,
-                        actionTitle: onPair != nil ? "기기 연결" : nil,
-                        actionIdentifier: "nara-usage-pair-button",
-                        onAction: onPair
-                    )
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("nara-usage-unpaired-note")
-                } else if requiresRepair {
+            if isUnpaired {
+                NaraNote(
+                    message: "연결된 Nara가 없습니다",
+                    reason: "기기를 연결하면 사용량을 볼 수 있어요.",
+                    tone: .neutral,
+                    actionTitle: onPair != nil ? "기기 연결" : nil,
+                    actionIdentifier: "nara-usage-pair-button",
+                    onAction: onPair
+                )
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("nara-usage-unpaired-note")
+            } else if !hasShellConnectionBanner {
+                if requiresRepair {
                     NaraNote(
                         message: NaraCopy.connectionExpired,
                         tone: .failed,
@@ -396,13 +403,22 @@ public struct NaraUsageContentView: View {
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("nara-usage-connection-expired")
                 } else if !isOnline {
+                    let hasCachedOverview = state.overview != nil
+                    let retryAction: () -> Void = {
+                        onRetryConnection?()
+                        store.send(.load)
+                    }
                     NaraNote(
-                        message: "연결이 끊겨서 마지막으로 받은 값을 보여 줘요.",
-                        reason: "연결되면 다시 잴 수 있어요.",
+                        message: hasCachedOverview
+                            ? "연결이 끊겨서 마지막으로 받은 값을 보여 줘요."
+                            : "연결이 끊겨서 사용량을 불러오지 못했어요.",
+                        reason: hasCachedOverview
+                            ? "연결되면 다시 잴 수 있어요."
+                            : "연결을 확인한 뒤 다시 시도해 주세요.",
                         tone: .offline,
-                        actionTitle: state.overview == nil ? NaraCopy.retryAction : nil,
-                        actionIdentifier: state.overview == nil ? "usage-retry-button" : nil,
-                        onAction: state.overview == nil ? { store.send(.load) } : nil
+                        actionTitle: NaraCopy.retryAction,
+                        actionIdentifier: "usage-retry-button",
+                        onAction: retryAction
                     )
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("nara-usage-offline-note")
@@ -412,7 +428,7 @@ public struct NaraUsageContentView: View {
                 ProgressView()
                     .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg * 2)
             } else if state.overview == nil, let error = state.errorMessage {
-                if !isUnpaired && !requiresRepair && isOnline && showsConnectionStatus {
+                if !isUnpaired && !requiresRepair && isOnline && !hasShellConnectionBanner {
                     NaraNote(
                         message: "사용량을 불러오지 못했어요",
                         reason: error,
@@ -423,13 +439,14 @@ public struct NaraUsageContentView: View {
                     )
                 }
             } else if let overview = state.overview, !isUnpaired {
+                let showRefreshError = state.errorMessage != nil && !requiresRepair && isOnline && !hasShellConnectionBanner
                 switch selectedTab {
                 case .limits:
                     limitsContent(
                         overview: overview,
                         hostLabel: activeHostLabel,
                         hostMatchesFilter: hostMatchesFilter,
-                        hasRefreshError: state.errorMessage != nil && !requiresRepair && showsConnectionStatus
+                        hasRefreshError: showRefreshError
                     )
                 case .cost:
                     metricsContent(
@@ -437,7 +454,7 @@ public struct NaraUsageContentView: View {
                         isTokens: false,
                         hostLabel: activeHostLabel,
                         hostMatchesFilter: hostMatchesFilter,
-                        hasRefreshError: state.errorMessage != nil && !requiresRepair && showsConnectionStatus
+                        hasRefreshError: showRefreshError
                     )
                 case .tokens:
                     metricsContent(
@@ -445,11 +462,11 @@ public struct NaraUsageContentView: View {
                         isTokens: true,
                         hostLabel: activeHostLabel,
                         hostMatchesFilter: hostMatchesFilter,
-                        hasRefreshError: state.errorMessage != nil && !requiresRepair && showsConnectionStatus
+                        hasRefreshError: showRefreshError
                     )
                 }
                 refreshRow(overview: overview, isLoading: state.isLoading, canRefresh: canRefresh)
-            } else if !isUnpaired && !requiresRepair && isOnline && showsConnectionStatus {
+            } else if !isUnpaired && !requiresRepair && isOnline && !hasShellConnectionBanner {
                 NaraNote(
                     message: "아직 확인된 사용량이 없어요",
                     reason: "연결된 컴퓨터에서 사용량 정보를 받으면 여기에 보여 줘요.",
@@ -1055,6 +1072,7 @@ public struct UsageSheetHostView: View {
     private let store: UsageStore
     private let connection: ConnectionStore
     private let isOnline: Bool
+    private let onRetryConnection: (() -> Void)?
     @State private var presentsSheet = false
     @State private var pendingOpenBudgetSettings = false
     @State private var pendingOpenPairing = false
@@ -1063,12 +1081,14 @@ public struct UsageSheetHostView: View {
         router: AppRouter,
         store: UsageStore,
         connection: ConnectionStore,
-        isOnline: Bool
+        isOnline: Bool,
+        onRetryConnection: (() -> Void)? = nil
     ) {
         self.router = router
         self.store = store
         self.connection = connection
         self.isOnline = isOnline
+        self.onRetryConnection = onRetryConnection
     }
 
     private func openPairingAfterDismiss() {
@@ -1136,6 +1156,7 @@ public struct UsageSheetHostView: View {
                     },
                     onPair: openPairingAfterDismiss,
                     onReconnect: openPairingAfterDismiss,
+                    onRetryConnection: onRetryConnection,
                     onClose: {
                         pendingOpenBudgetSettings = false
                         pendingOpenPairing = false
@@ -1160,6 +1181,7 @@ public struct UsageSheetHostView: View {
                     },
                     onPair: openPairingAfterDismiss,
                     onReconnect: openPairingAfterDismiss,
+                    onRetryConnection: onRetryConnection,
                     onClose: {
                         pendingOpenBudgetSettings = false
                         pendingOpenPairing = false

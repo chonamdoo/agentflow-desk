@@ -361,16 +361,12 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
         XCTAssertTrue(reconnectTapped)
 
         let pushedUsageScreen = HostedScreen(
-            NaraUsageContentView(
+            UsageView(
                 store: cachedUsage,
                 connection: expiredConnection,
                 isOnline: false,
-                selectedTab: .constant(.limits),
-                selectedRange: .constant(.week),
-                selectedHostId: .constant(nil),
-                selectedProvider: .constant(nil),
-                showsEmbeddedTabBar: true,
-                showsConnectionStatus: false
+                hasShellConnectionBanner: true,
+                onPair: {}
             )
             .frame(width: 390, height: 700)
         )
@@ -379,15 +375,93 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
         XCTAssertNil(pushedUsageScreen.element("nara-usage-offline-note"))
         XCTAssertFalse(pushedUsageScreen.isEnabled("nara-usage-refresh"))
 
+        let pushedUsageServerError = HostedScreen(
+            UsageView(
+                store: failedUsage,
+                connection: onlineConnection,
+                isOnline: true,
+                hasShellConnectionBanner: false,
+                onPair: {}
+            )
+            .frame(width: 390, height: 700)
+        )
+        defer { pushedUsageServerError.close() }
+        XCTAssertTrue(pushedUsageServerError.shows("사용량을 불러오지 못했어요"))
+        XCTAssertNotNil(pushedUsageServerError.element("usage-retry-button"))
+
+        let emptyUsage = UsageStore(
+            initialState: UsageState(overview: nil, isLoading: false, errorMessage: nil),
+            reducer: UsageReducer()
+        ) { _, _ in }
+        let pushedUsageEmpty = HostedScreen(
+            UsageView(
+                store: emptyUsage,
+                connection: onlineConnection,
+                isOnline: true,
+                hasShellConnectionBanner: false,
+                onPair: {}
+            )
+            .frame(width: 390, height: 700)
+        )
+        defer { pushedUsageEmpty.close() }
+        XCTAssertTrue(pushedUsageEmpty.shows("아직 확인된 사용량이 없어요"))
+
+        var pushedPairTapped = false
+        let pushedUsageUnpaired = HostedScreen(
+            UsageView(
+                store: failedUsage,
+                connection: unpairedConnection,
+                isOnline: true,
+                hasShellConnectionBanner: true,
+                onPair: { pushedPairTapped = true }
+            )
+            .frame(width: 390, height: 700)
+        )
+        defer { pushedUsageUnpaired.close() }
+        XCTAssertNotNil(pushedUsageUnpaired.element("nara-usage-unpaired-note"))
+        XCTAssertNotNil(pushedUsageUnpaired.element("nara-usage-pair-button"))
+        XCTAssertTrue(pushedUsageUnpaired.press("nara-usage-pair-button"))
+        XCTAssertTrue(pushedPairTapped)
+
+        var offlineRetryTapped = false
         let offlineScreen = HostedScreen(
-            NaraUsageSheetView(store: failedUsage, connection: onlineConnection, isOnline: false, onClose: {})
-                .frame(width: 390, height: 700)
+            NaraUsageSheetView(
+                store: failedUsage,
+                connection: onlineConnection,
+                isOnline: false,
+                onRetryConnection: { offlineRetryTapped = true },
+                onClose: {}
+            )
+            .frame(width: 390, height: 700)
         )
         defer { offlineScreen.close() }
         XCTAssertNil(offlineScreen.element("nara-usage-connection-expired"))
         XCTAssertNotNil(offlineScreen.element("nara-usage-offline-note"))
+        XCTAssertTrue(offlineScreen.shows("연결이 끊겨서 사용량을 불러오지 못했어요."))
+        XCTAssertFalse(offlineScreen.shows("마지막으로 받은 값을 보여 줘요."))
         XCTAssertNotNil(offlineScreen.element("usage-retry-button"))
         XCTAssertFalse(offlineScreen.shows("사용량을 불러오지 못했어요"))
+        XCTAssertTrue(offlineScreen.press("usage-retry-button"))
+        XCTAssertTrue(offlineRetryTapped)
+
+        var cachedOfflineRetryTapped = false
+        let cachedOfflineScreen = HostedScreen(
+            NaraUsageSheetView(
+                store: cachedUsage,
+                connection: onlineConnection,
+                isOnline: false,
+                onRetryConnection: { cachedOfflineRetryTapped = true },
+                onClose: {}
+            )
+            .frame(width: 390, height: 700)
+        )
+        defer { cachedOfflineScreen.close() }
+        XCTAssertNotNil(cachedOfflineScreen.element("nara-usage-offline-note"))
+        XCTAssertTrue(cachedOfflineScreen.shows("연결이 끊겨서 마지막으로 받은 값을 보여 줘요."))
+        XCTAssertNotNil(cachedOfflineScreen.element("usage-retry-button"))
+        XCTAssertFalse(cachedOfflineScreen.isEnabled("nara-usage-refresh"))
+        XCTAssertTrue(cachedOfflineScreen.press("usage-retry-button"))
+        XCTAssertTrue(cachedOfflineRetryTapped)
 
         let landscapeScreen = HostedScreen(
             NaraUsageSheetView(store: failedUsage, connection: onlineConnection, isOnline: true, onClose: {})
@@ -443,6 +517,8 @@ final class NaraIosShellAndDrawerTests: XCTestCase {
         )
         defer { evidenceSuppressed.close() }
         XCTAssertFalse(evidenceSuppressed.shows("프로젝트를 불러오지 못했습니다"))
+        XCTAssertNil(evidenceSuppressed.element("projects-empty-message"))
+        XCTAssertFalse(evidenceSuppressed.shows("+로 프로젝트를 추가하세요."))
 
         let evidenceStandalone = HostedScreen(
             EvidenceListView(

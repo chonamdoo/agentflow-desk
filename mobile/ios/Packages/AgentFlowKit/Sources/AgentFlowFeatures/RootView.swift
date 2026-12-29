@@ -1480,7 +1480,8 @@ public struct RootView: View {
             router: router,
             store: stores.usage,
             connection: stores.connection,
-            isOnline: stores.networkReachability.isOnline
+            isOnline: stores.networkReachability.isOnline,
+            onRetryConnection: retryHostLink
         )
     }
 
@@ -2042,7 +2043,15 @@ public struct RootView: View {
             case .tokens: TokensReferenceView()
             }
         case .usage:
-            UsageView(store: stores.usage, connection: stores.connection).onAppear { stores.usage.send(.load) }
+            UsageView(
+                store: stores.usage,
+                connection: stores.connection,
+                isOnline: stores.networkReachability.isOnline,
+                hasShellConnectionBanner: stores.connection.state.requiresRepair || isHostLinkLineVisible,
+                onPair: { router.isPairingPresented = true },
+                onRetryConnection: retryHostLink
+            )
+            .onAppear { stores.usage.send(.load) }
         case .incidents:
             IncidentsView(store: stores.incidents).onAppear { stores.incidents.send(.load) }
         case .halt:
