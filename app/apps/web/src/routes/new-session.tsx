@@ -123,7 +123,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const { lang, t } = useI18n();
   const { drawerNav, phone } = useViewport();
   const viewportWidth = useWindowWidth();
-  const showRightHost = !phone && viewportWidth >= 1180;
+  const rightOpen = useLayoutStore((s) => s.rightOpen);
+  const showRightHost = !phone && viewportWidth >= 1180 && rightOpen;
   const starterCopy = useMemo(() => getStarterCopy(lang), [lang]);
   const draftKey = newSessionDraftKey(projectId);
   const draftEffortGuardRef = useRef(createEffortCycleGuard(draftKey));

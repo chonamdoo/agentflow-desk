@@ -91,6 +91,7 @@ function measureViewport({
     return {
       width: 0,
       height: 0,
+      mobileHeight: 0,
       topInset: 0,
       bottomInset: 0,
       columnLeft: undefined as number | undefined,
@@ -110,6 +111,15 @@ function measureViewport({
         : undefined;
   const width = scrollElement?.clientWidth || parentEl?.clientWidth || baseRect?.width || 0;
   const rawHeight = scrollElement?.clientHeight || parentEl?.clientHeight || baseRect?.height || 0;
+  let mobileHeight =
+    parentRect && parentRect.height > 0
+      ? parentRect.height
+      : parentEl?.clientHeight || rawHeight;
+  if (typeof window !== "undefined" && window.innerHeight > 0 && baseRect && baseRect.height > 0) {
+    const clampedTop = Math.max(baseRect.top, 0);
+    const clampedBottom = Math.min(baseRect.bottom, window.innerHeight);
+    mobileHeight = Math.max(0, Math.min(mobileHeight, clampedBottom - clampedTop));
+  }
   let height = rawHeight;
   let topInset = 0;
   let bottomInset = 0;
@@ -176,6 +186,7 @@ function measureViewport({
   return {
     width,
     height,
+    mobileHeight,
     topInset,
     bottomInset,
     columnLeft,
@@ -243,6 +254,7 @@ function TurnJumpRailInner({
   const [metrics, setMetrics] = useState<{
     width: number;
     height: number;
+    mobileHeight: number;
     topInset: number;
     bottomInset: number;
     columnLeft?: number;
@@ -250,6 +262,7 @@ function TurnJumpRailInner({
   }>(() => ({
     width: 0,
     height: 0,
+    mobileHeight: 0,
     topInset: 0,
     bottomInset: 0,
     columnLeft: undefined,
@@ -315,6 +328,7 @@ function TurnJumpRailInner({
       setMetrics((prev) =>
         prev.width === next.width &&
         prev.height === next.height &&
+        prev.mobileHeight === next.mobileHeight &&
         prev.topInset === next.topInset &&
         prev.bottomInset === next.bottomInset &&
         prev.columnLeft === next.columnLeft &&
@@ -492,7 +506,8 @@ function TurnJumpRailInner({
     );
   }, [exploreGlobalIndex, exploreState, slots]);
 
-  const mobileVisible = mobileViewport && items.length >= 2 && metrics.height >= MIN_RAIL_HEIGHT;
+  const mobileVisible =
+    mobileViewport && items.length >= 2 && metrics.mobileHeight >= MIN_RAIL_HEIGHT;
   const desktopVisible =
     !mobileViewport && items.length >= 2 && geometry.mode !== "hidden" && vertical.visible;
   const isVisible = desktopVisible;

@@ -142,7 +142,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "turnRail.valueText": "불러온 {total}턴 중 {index}번째",
   "turnRail.rangeText": "{start}–{end} · {rep}",
   "turnRail.rangeAria": "불러온 {total}턴 중 {start}–{end}번째",
-  "turnRail.mobileOpen": "대화 턴 목록 열기 ({index}/{total})",
+  "turnRail.mobileOpen": "바로가기 ({index} / {total})",
   "turnRail.mobileLabel": "바로가기",
   "turnRail.close": "대화 턴 목록 닫기",
   "turnRail.filterBookmarked": "책갈피만",

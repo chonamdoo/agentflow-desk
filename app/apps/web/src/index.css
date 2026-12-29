@@ -5721,7 +5721,6 @@
   --turn-rail-tick-opacity: var(--op-scrim);
   --turn-rail-dur: var(--dur-1);
   --turn-rail-exit: var(--dur-exit);
-  --turn-rail-mobile-bottom: var(--s3u);
   --turn-rail-mobile-sheet-max: 68dvh;
   --z-turn-rail: 2;
   --z-turn-preview: 3;
