@@ -1575,7 +1575,7 @@ async fn encrypted_remote_qa_node_enforces_lifecycle_routes_and_scope_boundaries
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{empty_reg_err}");
-    assert_eq!(empty_reg_err["error"]["code"], "qa_node_scope_mismatch");
+    assert_eq!(empty_reg_err["error"]["code"], "project_scope_denied");
 
     let (st, empty_reg_default_err) = send_encrypted(
         &state,

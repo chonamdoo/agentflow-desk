@@ -21,11 +21,12 @@ use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::icons::DeskAssets;
 use crate::session_question_card::{
-    SessionQuestionDraftKey, SessionQuestionDraftStore, SessionQuestionMeta,
-    SessionQuestionRespondError, session_question_cancel_id, session_question_card_id,
-    session_question_custom_input_id, session_question_custom_toggle_id, session_question_error_id,
-    session_question_option_id, session_question_submit_id,
+    SessionQuestionDraftStore, SessionQuestionMeta, SessionQuestionRespondError,
+    session_question_cancel_id, session_question_card_id, session_question_custom_input_id,
+    session_question_custom_toggle_id, session_question_error_id, session_question_option_id,
+    session_question_submit_id,
 };
+use crate::ui_components::nara::QuestionDockKey;
 use crate::{CenterMode, DeskApp, ProjectTab, build_app_keybindings, platform_titlebar_options};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1060,81 +1061,6 @@ fn select_option_via_keyboard(
         .map_err(|e| format!("select option via keyboard: {e}"))?
 }
 
-fn toggle_custom_via_keyboard(
-    window: AnyWindowHandle,
-    app_entity: &Entity<DeskApp>,
-    surface: &str,
-    meta: &SessionQuestionMeta,
-    question_index: usize,
-    trigger_key: &str,
-    cx: &mut AsyncApp,
-) -> Result<FocusHandle, String> {
-    let q = meta.questions.get(question_index).ok_or_else(|| {
-        format!(
-            "missing question_index {question_index} for {surface}/{}",
-            meta.request_id
-        )
-    })?;
-    let q_id = q.id.clone();
-    let draft_key = meta.draft_key();
-    let label = format!("question-custom-toggle-{question_index}");
-    let trigger = trigger_key.to_string();
-
-    window
-        .update(cx, |_, win, cx| -> Result<FocusHandle, String> {
-            win.refresh();
-            win.draw(cx).clear();
-            let target = {
-                let app = app_entity.read(cx);
-                let store = question_store(app, surface, cx)?;
-                store
-                    .custom_toggle_focus_handle(&draft_key, question_index)
-                    .ok_or_else(|| {
-                        format!(
-                            "missing registered focus handle for {label} on {surface}/{}",
-                            meta.request_id
-                        )
-                    })?
-            };
-            win.blur();
-            focus_handle_via_tab(win, app_entity, &target, &label, cx)?;
-            if !target.is_focused(win) {
-                return Err(format!(
-                    "{label} lost focus before {trigger} on {surface}/{}",
-                    meta.request_id
-                ));
-            }
-            win.dispatch_keystroke(keystroke(&trigger, false), cx);
-            win.refresh();
-            win.draw(cx).clear();
-
-            let (in_flight, opened) = {
-                let app = app_entity.read(cx);
-                let store = question_store(app, surface, cx)?;
-                let in_flight = store.is_in_flight(&meta.session_id, &meta.request_id);
-                let opened = store
-                    .draft_for(&draft_key)
-                    .and_then(|d| d.per_question.get(&q_id))
-                    .is_some_and(|qd| qd.custom_open);
-                (in_flight, opened)
-            };
-            if in_flight {
-                return Err(format!(
-                    "{label} triggered unexpected submit on {surface}/{}",
-                    meta.request_id
-                ));
-            }
-            if !opened {
-                return Err(format!(
-                    "keyboard dispatch ({trigger}) did not open custom input for {label} ({q_id}) on {surface}/{}",
-                    meta.request_id
-                ));
-            }
-            Ok(target)
-        })
-        .map_err(|e| format!("toggle custom via keyboard: {e}"))?
-}
-
 #[derive(Clone, Copy)]
 enum QuestionCardAction {
     Cancel,
@@ -1188,41 +1114,6 @@ fn activate_card_action_via_keyboard(
             Ok(target)
         })
         .map_err(|e| format!("activate card action via keyboard: {e}"))?
-}
-
-fn focus_custom_input_via_tab_traversal(
-    window: AnyWindowHandle,
-    app_entity: &Entity<DeskApp>,
-    surface: &str,
-    draft_key: &SessionQuestionDraftKey,
-    question_id: &str,
-    cx: &mut AsyncApp,
-) -> Result<(), String> {
-    window
-        .update(cx, |_, win, cx| -> Result<(), String> {
-            win.refresh();
-            win.draw(cx).clear();
-            let target_handle = {
-                let app = app_entity.read(cx);
-                let store = question_store(app, surface, cx)?;
-                store
-                    .custom_input_focus_handle(draft_key, question_id)
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!(
-                            "missing registered custom input focus handle for {surface}/{}/{question_id}",
-                            draft_key.request_id
-                        )
-                    })?
-            };
-            win.blur();
-            let label = format!(
-                "custom input for {surface}/{}/{question_id}",
-                draft_key.request_id
-            );
-            focus_handle_via_tab(win, app_entity, &target_handle, &label, cx)
-        })
-        .map_err(|e| format!("focus custom input via tab traversal: {e}"))?
 }
 
 fn find_inbox_question_meta(
@@ -1376,6 +1267,297 @@ fn text_keystroke(ch: char) -> Keystroke {
         key: s.clone(),
         key_char: Some(s),
     }
+}
+
+fn keystroke_with_shift(key: &str) -> Keystroke {
+    Keystroke {
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+        key: key.to_string(),
+        key_char: None,
+    }
+}
+
+fn dock_key_for(meta: &SessionQuestionMeta) -> QuestionDockKey {
+    QuestionDockKey::Respond {
+        session_id: meta.session_id.clone(),
+        request_id: meta.request_id.clone(),
+    }
+}
+
+fn dock_is_active_for(app: &DeskApp, request_id: &str, cx: &App) -> bool {
+    matches!(
+        &app.thread_pane.read(cx).question_dock.active_payload,
+        Some(payload) if matches!(
+            &payload.key,
+            QuestionDockKey::Respond { request_id: rid, .. } if rid == request_id
+        )
+    )
+}
+
+async fn wait_for_dock_question_active(
+    cx: &mut AsyncApp,
+    app_entity: &Entity<DeskApp>,
+    sid: &str,
+    request_id: &str,
+) -> Result<(), String> {
+    wait_for(
+        cx,
+        &format!("question dock active for {sid}/{request_id}"),
+        WAIT_TIMEOUT,
+        |cx| {
+            app_entity
+                .read_with(cx, |app, cx| {
+                    app.active_session_id.as_deref() == Some(sid)
+                        && dock_is_active_for(app, request_id, cx)
+                })
+                .map_err(|e| e.to_string())
+        },
+    )
+    .await
+}
+
+fn verify_question_dock_rendered(
+    window: AnyWindowHandle,
+    app_entity: &Entity<DeskApp>,
+    meta: &SessionQuestionMeta,
+    question_index: usize,
+    expect_well: bool,
+    expect_error: bool,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    let q = meta.questions.get(question_index).ok_or_else(|| {
+        format!(
+            "missing question_index {question_index} for dock/{}",
+            meta.request_id
+        )
+    })?;
+    let slug = dock_key_for(meta).dom_slug();
+    let active_ok = app_entity
+        .read_with(cx, |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            let draft = pane.question_dock.draft_for(&dock_key_for(meta));
+            dock_is_active_for(app, &meta.request_id, cx)
+                && draft.current_index == question_index
+                && !draft.collapsed
+                && draft.inline_error.is_some() == expect_error
+        })
+        .map_err(|e| format!("read dock render state: {e}"))?;
+    if !active_ok {
+        return Err(format!(
+            "question dock state mismatch for {}/step={question_index}/expect_error={expect_error}",
+            meta.request_id
+        ));
+    }
+    #[cfg(feature = "gallery-observe")]
+    {
+        let mut expected_ids = vec![
+            "qdock-slot".to_string(),
+            format!("qdock-card-{slug}"),
+            format!("qdock-header-{slug}"),
+            format!("qdock-body-{slug}"),
+            format!("qdock-footer-{slug}"),
+            format!("qdock-submit-{slug}"),
+        ];
+        for opt_ix in 0..q.options.len() {
+            expected_ids.push(format!("qdock-opt-{slug}-{opt_ix}"));
+        }
+        if question_index > 0 {
+            expected_ids.push(format!("qdock-prev-{slug}"));
+        }
+        let well_id = format!("qdock-well-{slug}");
+        if expect_well {
+            expected_ids.push(well_id.clone());
+            expected_ids.push("qdock-composer-well-hit".to_string());
+        }
+        let error_id = format!("qdock-error-{slug}");
+        if expect_error {
+            expected_ids.push(error_id.clone());
+        }
+        window
+            .update(cx, |_, win, cx| -> Result<(), String> {
+                win.refresh();
+                win.observe_begin();
+                win.draw(cx).clear();
+                let nodes = win.observe_take();
+                let missing: Vec<&str> = expected_ids
+                    .iter()
+                    .filter(|id| {
+                        !nodes.iter().any(|n| {
+                            n.id.as_deref() == Some(id.as_str())
+                                && n.bounds.size.width > px(0.0)
+                                && n.bounds.size.height > px(0.0)
+                        })
+                    })
+                    .map(String::as_str)
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(format!(
+                        "missing rendered question dock selectors for {}: {}",
+                        meta.request_id,
+                        missing.join(",")
+                    ));
+                }
+                if !expect_well
+                    && nodes
+                        .iter()
+                        .any(|n| n.id.as_deref() == Some(well_id.as_str()))
+                {
+                    return Err(format!(
+                        "unexpected free-text well {well_id} rendered when allow_free_text=false"
+                    ));
+                }
+                if !expect_error
+                    && nodes
+                        .iter()
+                        .any(|n| n.id.as_deref() == Some(error_id.as_str()))
+                {
+                    return Err(format!(
+                        "unexpected dock error {error_id} rendered when expect_error=false"
+                    ));
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("observe question dock: {e}"))?
+    }
+    #[cfg(not(feature = "gallery-observe"))]
+    {
+        let _ = (q, slug, expect_well, expect_error);
+        draw_window(window, cx)
+    }
+}
+
+fn select_dock_option_via_keyboard(
+    window: AnyWindowHandle,
+    app_entity: &Entity<DeskApp>,
+    meta: &SessionQuestionMeta,
+    question_index: usize,
+    option_index: usize,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    let q = meta.questions.get(question_index).ok_or_else(|| {
+        format!(
+            "missing question_index {question_index} for dock/{}",
+            meta.request_id
+        )
+    })?;
+    let opt = q.options.get(option_index).ok_or_else(|| {
+        format!(
+            "missing option_index {option_index} for dock/{}/{}",
+            meta.request_id, q.id
+        )
+    })?;
+    let shortcut = (option_index + 1).to_string();
+    let dock_key = dock_key_for(meta);
+    window
+        .update(cx, |_, win, cx| -> Result<(), String> {
+            win.refresh();
+            win.draw(cx).clear();
+            let target = app_entity
+                .read(cx)
+                .thread_pane
+                .read(cx)
+                .question_dock_focus_handle
+                .clone();
+            win.blur();
+            focus_handle_via_tab(win, app_entity, &target, "qdock-card", cx)?;
+            win.dispatch_keystroke(keystroke(&shortcut, false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+
+            let app = app_entity.read(cx);
+            let pane = app.thread_pane.read(cx);
+            if pane.question_dock.is_submitting()
+                || app
+                    .thread_question_drafts
+                    .is_in_flight(&meta.session_id, &meta.request_id)
+            {
+                return Err(format!(
+                    "dock option shortcut {shortcut} triggered unexpected submit on {}",
+                    meta.request_id
+                ));
+            }
+            let selected = pane.question_dock.draft_for(&dock_key);
+            if !selected.selected_ids(&q.id).iter().any(|id| id == &opt.id) {
+                return Err(format!(
+                    "dock numeric shortcut ({shortcut}) did not select {}/{} on {}",
+                    q.id, opt.id, meta.request_id
+                ));
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("select dock option via keyboard: {e}"))?
+}
+
+fn focus_dock_card_via_tab(
+    window: AnyWindowHandle,
+    app_entity: &Entity<DeskApp>,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    window
+        .update(cx, |_, win, cx| -> Result<(), String> {
+            win.refresh();
+            win.draw(cx).clear();
+            let target = app_entity
+                .read(cx)
+                .thread_pane
+                .read(cx)
+                .question_dock_focus_handle
+                .clone();
+            win.blur();
+            focus_handle_via_tab(win, app_entity, &target, "qdock-card", cx)
+        })
+        .map_err(|e| format!("focus dock card via tab: {e}"))?
+}
+
+fn focus_dock_input_via_tab(
+    window: AnyWindowHandle,
+    app_entity: &Entity<DeskApp>,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    window
+        .update(cx, |_, win, cx| -> Result<(), String> {
+            win.refresh();
+            win.draw(cx).clear();
+            let target = app_entity
+                .read(cx)
+                .thread_pane
+                .read(cx)
+                .question_dock_input_focus_handle
+                .clone();
+            win.blur();
+            focus_handle_via_tab(win, app_entity, &target, "qdock-input", cx)
+        })
+        .map_err(|e| format!("focus dock input via tab: {e}"))?
+}
+
+fn verify_normal_composer_draft(
+    app_entity: &Entity<DeskApp>,
+    expected: &str,
+    stage: &str,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    let (actual, inline_actual, qdock_focused, normal_focused, outbox_active) = app_entity
+        .read_with(cx, |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            (
+                pane.composer.text().to_string(),
+                pane.inline_composer.serialize_text(),
+                pane.question_dock_composer.text().to_string(),
+                pane.session_id.clone(),
+                format!("{:?}", pane.draft_origin()),
+            )
+        })
+        .map_err(|e| e.to_string())?;
+    if actual != expected || inline_actual != expected {
+        return Err(format!(
+            "normal composer draft changed at {stage}: expected {expected:?}, got composer={actual:?} inline={inline_actual:?} \
+             (qdock={qdock_focused:?}, sid={normal_focused:?}, origin={outbox_active})"
+        ));
+    }
+    Ok(())
 }
 
 #[path = "support/mcp_install_names.rs"]
@@ -1726,19 +1908,24 @@ async fn run_journey(
     )
     .await?;
     wait_for_thread_surface(cx, window, app_entity, &sid_two, "req-q-change-1").await?;
+    wait_for_dock_question_active(cx, app_entity, &sid_two, "req-q-change-1").await?;
 
     let change_meta = find_thread_question_meta(app_entity, "req-q-change-1", cx)?
         .ok_or_else(|| "missing req-q-change-1 in thread_pane".to_string())?;
-    verify_question_card_rendered(
-        window,
+    verify_question_dock_rendered(window, app_entity, &change_meta, 0, false, false, cx)?;
+
+    let two_normal_draft = "연속 질문 중 보존할 일반 초안";
+    app_entity
+        .update(cx, |app, cx| {
+            app.thread_pane.update(cx, |pane, cx| {
+                pane.set_composer_prefill(two_normal_draft, cx);
+            });
+        })
+        .map_err(|e| e.to_string())?;
+    verify_normal_composer_draft(
         app_entity,
-        &QuestionCardRenderCheck {
-            surface: "thread",
-            meta: &change_meta,
-            custom_open_qid: None,
-            expect_error: false,
-            bounds_target_id: None,
-        },
+        two_normal_draft,
+        "before two-question submit",
         cx,
     )?;
 
@@ -1760,36 +1947,23 @@ async fn run_journey(
         })
         .map_err(|e| e.to_string())??;
 
-    let _ = select_option_via_keyboard(
-        window,
-        app_entity,
-        "thread",
-        &change_meta,
-        (0, 1),
-        "enter",
-        cx,
-    )?;
-    let _ = activate_card_action_via_keyboard(
-        window,
-        app_entity,
-        "thread",
-        &change_meta,
-        QuestionCardAction::Submit,
-        "enter",
-        cx,
-    )?;
-    let change_dispatched = app_entity
-        .read_with(cx, |app, _| {
-            app.thread_question_drafts
-                .is_in_flight(&change_meta.session_id, &change_meta.request_id)
-                || !app
-                    .thread_pending_questions
-                    .iter()
-                    .any(|m| m.request_id == "req-q-change-1")
+    select_dock_option_via_keyboard(window, app_entity, &change_meta, 0, 1, cx)?;
+    focus_dock_card_via_tab(window, app_entity, cx)?;
+    let change_dispatched = window
+        .update(cx, |_, win, cx| {
+            win.dispatch_keystroke(keystroke("enter", false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            let app = app_entity.read(cx);
+            app.thread_pane.read(cx).question_dock.is_submitting()
+                || app
+                    .thread_question_drafts
+                    .is_in_flight(&change_meta.session_id, &change_meta.request_id)
+                || !dock_is_active_for(app, "req-q-change-1", cx)
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("submit req-q-change-1 via dock keyboard: {e}"))?;
     if !change_dispatched {
-        return Err("question-submit did not dispatch req-q-change-1".to_string());
+        return Err("question dock Enter did not dispatch req-q-change-1".to_string());
     }
 
     wait_for_question_sync(
@@ -1805,51 +1979,28 @@ async fn run_journey(
     )
     .await?;
     wait_for_thread_surface(cx, window, app_entity, &sid_two, "req-q-second-2").await?;
+    wait_for_dock_question_active(cx, app_entity, &sid_two, "req-q-second-2").await?;
 
     let second_meta = find_thread_question_meta(app_entity, "req-q-second-2", cx)?
         .ok_or_else(|| "missing req-q-second-2 in thread_pane".to_string())?;
-    verify_question_card_rendered(
-        window,
-        app_entity,
-        &QuestionCardRenderCheck {
-            surface: "thread",
-            meta: &second_meta,
-            custom_open_qid: None,
-            expect_error: false,
-            bounds_target_id: None,
-        },
-        cx,
-    )?;
-    let _ = select_option_via_keyboard(
-        window,
-        app_entity,
-        "thread",
-        &second_meta,
-        (0, 0),
-        "space",
-        cx,
-    )?;
-    let _ = activate_card_action_via_keyboard(
-        window,
-        app_entity,
-        "thread",
-        &second_meta,
-        QuestionCardAction::Submit,
-        "space",
-        cx,
-    )?;
-    let second_dispatched = app_entity
-        .read_with(cx, |app, _| {
-            app.thread_question_drafts
-                .is_in_flight(&second_meta.session_id, &second_meta.request_id)
-                || !app
-                    .thread_pending_questions
-                    .iter()
-                    .any(|m| m.request_id == "req-q-second-2")
+    verify_question_dock_rendered(window, app_entity, &second_meta, 0, false, false, cx)?;
+    select_dock_option_via_keyboard(window, app_entity, &second_meta, 0, 0, cx)?;
+    focus_dock_card_via_tab(window, app_entity, cx)?;
+    let second_dispatched = window
+        .update(cx, |_, win, cx| {
+            win.dispatch_keystroke(keystroke("enter", false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            let app = app_entity.read(cx);
+            app.thread_pane.read(cx).question_dock.is_submitting()
+                || app
+                    .thread_question_drafts
+                    .is_in_flight(&second_meta.session_id, &second_meta.request_id)
+                || !dock_is_active_for(app, "req-q-second-2", cx)
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("submit req-q-second-2 via dock keyboard: {e}"))?;
     if !second_dispatched {
-        return Err("question-submit did not dispatch req-q-second-2".to_string());
+        return Err("question dock Enter did not dispatch req-q-second-2".to_string());
     }
 
     wait_for(
@@ -1859,10 +2010,19 @@ async fn run_journey(
         |cx| {
             let in_inbox = find_inbox_question_meta(app_entity, "req-q-second-2", cx)?.is_some();
             let in_thread = find_thread_question_meta(app_entity, "req-q-second-2", cx)?.is_some();
-            Ok(!in_inbox && !in_thread)
+            let in_dock = app_entity
+                .read_with(cx, |app, cx| dock_is_active_for(app, "req-q-second-2", cx))
+                .map_err(|e| e.to_string())?;
+            Ok(!in_inbox && !in_thread && !in_dock)
         },
     )
     .await?;
+    verify_normal_composer_draft(
+        app_entity,
+        two_normal_draft,
+        "after two-question answers completed",
+        cx,
+    )?;
 
     let two_snap = wait_turn_completed(cx, base_url, &sid_two).await?;
     let two_turns = two_snap["turns"]
@@ -1912,6 +2072,7 @@ async fn run_journey(
     )
     .await?;
     wait_for_thread_surface(cx, window, app_entity, &sid_custom, "req-q-custom-1").await?;
+    wait_for_dock_question_active(cx, app_entity, &sid_custom, "req-q-custom-1").await?;
 
     let (st_bad_free, bad_free_resp) = http_json(
         base_url,
@@ -1945,114 +2106,204 @@ async fn run_journey(
             "unexpected custom question allow_free_text schema: {custom_meta:?}"
         ));
     }
-    let custom_key = custom_meta.draft_key();
-
-    let _ = toggle_custom_via_keyboard(window, app_entity, "thread", &custom_meta, 1, "space", cx)?;
-    let _ = select_option_via_keyboard(
-        window,
-        app_entity,
-        "thread",
-        &custom_meta,
-        (0, 0),
-        "space",
-        cx,
-    )?;
-    let _ = activate_card_action_via_keyboard(
-        window,
-        app_entity,
-        "thread",
-        &custom_meta,
-        QuestionCardAction::Submit,
-        "enter",
-        cx,
-    )?;
-
+    let custom_dock_key = dock_key_for(&custom_meta);
+    let normal_composer_draft = "질문과 분리된 일반 입력 초안";
     app_entity
-        .read_with(cx, |app, _| -> Result<(), String> {
-            if app
-                .thread_question_drafts
-                .is_in_flight(&custom_meta.session_id, &custom_meta.request_id)
-            {
-                return Err("empty custom input must not submit".to_string());
-            }
-            if app
-                .thread_question_drafts
-                .inline_error(&custom_meta.session_id, &custom_meta.request_id)
-                .is_none()
-            {
-                return Err("empty custom input must record inline error".to_string());
+        .update(cx, |app, cx| {
+            app.thread_pane.update(cx, |pane, cx| {
+                pane.set_composer_prefill(normal_composer_draft, cx);
+            });
+        })
+        .map_err(|e| e.to_string())?;
+    verify_normal_composer_draft(app_entity, normal_composer_draft, "before dock edit", cx)?;
+
+    verify_question_dock_rendered(window, app_entity, &custom_meta, 0, false, false, cx)?;
+    select_dock_option_via_keyboard(window, app_entity, &custom_meta, 0, 0, cx)?;
+    focus_dock_card_via_tab(window, app_entity, cx)?;
+    window
+        .update(cx, |_, win, cx| -> Result<(), String> {
+            win.dispatch_keystroke(keystroke("enter", false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            let app = app_entity.read(cx);
+            let pane = app.thread_pane.read(cx);
+            if pane.question_dock.draft_for(&custom_dock_key).current_index != 1 {
+                return Err("Enter on step 0 did not advance question dock to step 1".to_string());
             }
             Ok(())
         })
-        .map_err(|e| e.to_string())??;
+        .map_err(|e| format!("advance dock to step 1: {e}"))??;
 
-    let custom_input_selector = element_id_name(session_question_custom_input_id(
-        "thread",
-        &custom_meta.request_id,
-        "q1",
-    ));
-    let custom_input_bounds = verify_question_card_rendered(
-        window,
+    verify_question_dock_rendered(window, app_entity, &custom_meta, 1, true, false, cx)?;
+    focus_dock_card_via_tab(window, app_entity, cx)?;
+    window
+        .update(cx, |_, win, cx| -> Result<(), String> {
+            win.dispatch_keystroke(keystroke("enter", false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            let app = app_entity.read(cx);
+            let pane = app.thread_pane.read(cx);
+            if pane.question_dock.is_submitting()
+                || app
+                    .thread_question_drafts
+                    .is_in_flight(&custom_meta.session_id, &custom_meta.request_id)
+            {
+                return Err("empty custom input must not submit".to_string());
+            }
+            if pane.question_dock.draft_for(&custom_dock_key).current_index != 1 {
+                return Err("empty custom input submit must stay on step 1".to_string());
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("verify empty dock step 1 blocked: {e}"))??;
+
+    focus_dock_input_via_tab(window, app_entity, cx)?;
+    window
+        .update(cx, |_, win, cx| -> Result<(), String> {
+            let pane_card = app_entity
+                .read(cx)
+                .thread_pane
+                .read(cx)
+                .question_dock_focus_handle
+                .clone();
+            let pane_input = app_entity
+                .read(cx)
+                .thread_pane
+                .read(cx)
+                .question_dock_input_focus_handle
+                .clone();
+            let pane_composer = app_entity
+                .read(cx)
+                .thread_pane
+                .read(cx)
+                .focus_handle
+                .clone();
+            if !pane_input.is_focused(win) {
+                return Err("expected qdock-input focused before Shift+Tab exit".to_string());
+            }
+            win.dispatch_keystroke(keystroke_with_shift("tab"), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            if !pane_card.is_focused(win) {
+                return Err("Shift+Tab from qdock-input must focus qdock-card".to_string());
+            }
+            if app_entity.read(cx).thread_pane.read(cx).in_question_dock_input() {
+                return Err(
+                    "Shift+Tab from qdock-input must clear question_dock_input_focused".to_string(),
+                );
+            }
+            win.dispatch_keystroke(keystroke("1", false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            let selected = app_entity
+                .read(cx)
+                .thread_pane
+                .read(cx)
+                .question_dock
+                .draft_for(&custom_dock_key)
+                .selected_ids("q1")
+                .to_vec();
+            if selected != vec!["q1_o0".to_string()] {
+                return Err(format!(
+                    "numeric shortcut 1 must work after Shift+Tab from qdock-input, got {selected:?}"
+                ));
+            }
+            win.dispatch_keystroke(keystroke("tab", false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            if !pane_input.is_focused(win) {
+                return Err("Tab from qdock-card must return focus to qdock-input".to_string());
+            }
+            win.dispatch_keystroke(keystroke("tab", false), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            if pane_input.is_focused(win) {
+                return Err("Tab from qdock-input must leave qdock-input".to_string());
+            }
+            if app_entity.read(cx).thread_pane.read(cx).in_question_dock_input() {
+                return Err(
+                    "Tab from qdock-input must clear question_dock_input_focused".to_string(),
+                );
+            }
+            focus_handle_via_tab(win, app_entity, &pane_composer, "normal-composer", cx)?;
+            if app_entity.read(cx).thread_pane.read(cx).in_question_dock_input() {
+                return Err(
+                    "normal composer focus must keep question_dock_input_focused false".to_string(),
+                );
+            }
+            win.dispatch_keystroke(keystroke("a", true), cx);
+            win.refresh();
+            win.draw(cx).clear();
+            let app = app_entity.read(cx);
+            let pane = app.thread_pane.read(cx);
+            if pane.composer.selected_text().as_deref() != Some(normal_composer_draft) {
+                return Err(format!(
+                    "Cmd+A after Tab to normal composer must select normal draft, got {:?}",
+                    pane.composer.selected_text()
+                ));
+            }
+            if pane.question_dock_composer.selected_text().is_some() {
+                return Err(
+                    "Cmd+A in normal composer must not select question dock composer".to_string(),
+                );
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("verify qdock-input Tab/Shift+Tab exit: {e}"))??;
+    verify_normal_composer_draft(
         app_entity,
-        &QuestionCardRenderCheck {
-            surface: "thread",
-            meta: &custom_meta,
-            custom_open_qid: Some("q1"),
-            expect_error: true,
-            bounds_target_id: Some(&custom_input_selector),
-        },
+        normal_composer_draft,
+        "after qdock-input Tab/Shift+Tab exit",
         cx,
     )?;
-    #[cfg(feature = "gallery-observe")]
-    if custom_input_bounds.is_none() {
-        return Err(format!(
-            "missing rendered bounds for {custom_input_selector}"
-        ));
-    }
-    #[cfg(not(feature = "gallery-observe"))]
-    let _ = custom_input_bounds;
 
     let line_one = "포트만 8080 유지";
     let line_two = "로그 레벨은 유지";
     let expected_custom = format!("{line_one}\n{line_two}");
 
-    if let Err(err) =
-        focus_custom_input_via_tab_traversal(window, app_entity, "thread", &custom_key, "q1", cx)
-    {
-        let diag = format_surface_diag(window, app_entity, &sid_custom, "req-q-custom-1", cx)
-            .unwrap_or_else(|e| format!("diag_err={e}"));
-        return Err(format!("{err}: {diag}"));
-    }
-
+    focus_dock_input_via_tab(window, app_entity, cx)?;
     window
         .update(cx, |_, win, cx| {
             for ch in line_one.chars() {
                 win.dispatch_keystroke(text_keystroke(ch), cx);
             }
             win.draw(cx).clear();
-            win.dispatch_keystroke(keystroke("enter", false), cx);
+            win.dispatch_keystroke(keystroke_with_shift("enter"), cx);
             win.draw(cx).clear();
             for ch in line_two.chars() {
                 win.dispatch_keystroke(text_keystroke(ch), cx);
             }
             win.draw(cx).clear();
         })
-        .map_err(|e| format!("type multiline custom answer: {e}"))?;
+        .map_err(|e| format!("type multiline custom answer in dock: {e}"))?;
 
-    let drafted_custom = app_entity
-        .read_with(cx, |app, _| {
-            app.thread_question_drafts
-                .draft_for(&custom_key)
-                .and_then(|d| d.per_question.get("q1"))
-                .map(|q| q.custom_text.clone())
+    let (drafted_custom, composer_custom) = app_entity
+        .read_with(cx, |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            (
+                pane.question_dock
+                    .draft_for(&custom_dock_key)
+                    .free_text("q1")
+                    .to_string(),
+                pane.question_dock_composer.text().to_string(),
+            )
         })
         .map_err(|e| e.to_string())?;
-    if drafted_custom.as_deref() != Some(expected_custom.as_str()) {
+    if drafted_custom != expected_custom || composer_custom != expected_custom {
         return Err(format!(
-            "multiline custom draft mismatch: expected {expected_custom:?}, got {drafted_custom:?}"
+            "multiline custom draft mismatch: expected {expected_custom:?}, draft={drafted_custom:?} composer={composer_custom:?}"
         ));
     }
+    verify_normal_composer_draft(
+        app_entity,
+        normal_composer_draft,
+        "after typing multiline dock answer",
+        cx,
+    )?;
 
+    let valid_origin = app_entity
+        .read_with(cx, |app, cx| app.thread_pane.read(cx).draft_origin())
+        .map_err(|e| e.to_string())?;
     let valid_client = backend
         .client_slot
         .lock()
@@ -2066,10 +2317,16 @@ async fn run_journey(
 
     window
         .update(cx, |_, win, cx| {
-            win.dispatch_keystroke(keystroke("enter", true), cx);
+            win.dispatch_keystroke(keystroke("enter", false), cx);
             win.draw(cx).clear();
         })
-        .map_err(|e| format!("dispatch failing Cmd+Enter submit: {e}"))?;
+        .map_err(|e| format!("dispatch failing dock Enter submit: {e}"))?;
+    verify_normal_composer_draft(
+        app_entity,
+        normal_composer_draft,
+        "immediately after failing dock Enter",
+        cx,
+    )?;
 
     wait_for(
         cx,
@@ -2077,12 +2334,15 @@ async fn run_journey(
         WAIT_TIMEOUT,
         |cx| {
             app_entity
-                .read_with(cx, |app, _| {
+                .read_with(cx, |app, cx| {
+                    let pane = app.thread_pane.read(cx);
                     !app.thread_question_drafts
                         .is_in_flight(&sid_custom, "req-q-custom-1")
-                        && app
-                            .thread_question_drafts
-                            .inline_error(&sid_custom, "req-q-custom-1")
+                        && !pane.question_dock.is_submitting()
+                        && pane
+                            .question_dock
+                            .draft_for(&custom_dock_key)
+                            .inline_error
                             .is_some()
                 })
                 .map_err(|e| e.to_string())
@@ -2094,24 +2354,17 @@ async fn run_journey(
         .read_with(cx, |app, cx| {
             let inbox = app.inbox_pane.read(cx);
             let thread = app.thread_pane.read(cx);
+            let dock_draft = thread.question_dock.draft_for(&custom_dock_key);
             FailedDirectEntrySnapshot {
-                still_in_thread: app
-                    .thread_pending_questions
-                    .iter()
-                    .any(|m| m.request_id == "req-q-custom-1"),
+                still_in_thread: dock_is_active_for(app, "req-q-custom-1", cx),
                 still_in_inbox: inbox
                     .question_metas
                     .values()
                     .any(|m| m.request_id == "req-q-custom-1"),
-                preserved_text: app
-                    .thread_question_drafts
-                    .draft_for(&custom_key)
-                    .and_then(|d| d.per_question.get("q1"))
-                    .map(|q| q.custom_text.clone()),
-                thread_inline_error: app
-                    .thread_question_drafts
-                    .inline_error(&sid_custom, "req-q-custom-1")
-                    .map(str::to_owned),
+                preserved_text: (dock_draft.free_text("q1") == expected_custom
+                    && thread.question_dock_composer.text() == expected_custom)
+                    .then(|| thread.question_dock_composer.text().to_string()),
+                thread_inline_error: dock_draft.inline_error.clone(),
                 inbox_inline_error: inbox
                     .question_drafts
                     .inline_error(&sid_custom, "req-q-custom-1")
@@ -2128,7 +2381,7 @@ async fn run_journey(
         || failed_snapshot.preserved_text.as_deref() != Some(expected_custom.as_str())
     {
         return Err(format!(
-            "error must preserve card and multiline draft: thread={} inbox={} text={:?}",
+            "error must preserve dock card and multiline draft: thread={} inbox={} text={:?}",
             failed_snapshot.still_in_thread,
             failed_snapshot.still_in_inbox,
             failed_snapshot.preserved_text
@@ -2149,9 +2402,9 @@ async fn run_journey(
     });
     let auth_retry_error = failed_snapshot
         .thread_inline_error
-        .ok_or_else(|| "missing thread inline error after 401 submit".to_string())?;
+        .ok_or_else(|| "missing dock inline error after 401 submit".to_string())?;
     verify_failed_direct_entry_status(
-        "thread_inline_error",
+        "dock_inline_error",
         &auth_retry_error,
         &conflict_reference.message,
         BAD_RETRY_TOKEN,
@@ -2181,51 +2434,53 @@ async fn run_journey(
     }
 
     *backend.client_slot.lock().expect("client_slot") = Some(valid_client);
-    let retry_input_bounds = verify_question_card_rendered(
-        window,
-        app_entity,
-        &QuestionCardRenderCheck {
-            surface: "thread",
-            meta: &custom_meta,
-            custom_open_qid: Some("q1"),
-            expect_error: true,
-            bounds_target_id: Some(&custom_input_selector),
+    verify_question_dock_rendered(window, app_entity, &custom_meta, 1, true, true, cx)?;
+    backend.refresh_snapshot();
+    wait_for(
+        cx,
+        "valid client draft origin restored before retry",
+        WAIT_TIMEOUT,
+        |cx| {
+            app_entity
+                .read_with(cx, |app, cx| {
+                    app.thread_pane.read(cx).draft_origin() == valid_origin
+                })
+                .map_err(|e| e.to_string())
         },
+    )
+    .await?;
+    let retry_normal_draft = "재시도 후에도 보존할 일반 초안";
+    app_entity
+        .update(cx, |app, cx| {
+            app.thread_pane.update(cx, |pane, cx| {
+                pane.set_composer_prefill(retry_normal_draft, cx);
+            });
+        })
+        .map_err(|e| e.to_string())?;
+    verify_normal_composer_draft(
+        app_entity,
+        retry_normal_draft,
+        "before retry dock submit",
         cx,
     )?;
-    #[cfg(feature = "gallery-observe")]
-    if retry_input_bounds.is_none() {
-        return Err(format!(
-            "missing rendered bounds for retry {custom_input_selector}"
-        ));
-    }
-    #[cfg(not(feature = "gallery-observe"))]
-    let _ = retry_input_bounds;
-    if let Err(err) =
-        focus_custom_input_via_tab_traversal(window, app_entity, "thread", &custom_key, "q1", cx)
-    {
-        let diag = format_surface_diag(window, app_entity, &sid_custom, "req-q-custom-1", cx)
-            .unwrap_or_else(|e| format!("diag_err={e}"));
-        return Err(format!("retry {err}: {diag}"));
-    }
+    focus_dock_input_via_tab(window, app_entity, cx)?;
 
     let retried_submit = window
         .update(cx, |_, win, cx| -> bool {
-            win.dispatch_keystroke(keystroke("enter", true), cx);
+            win.dispatch_keystroke(keystroke("enter", false), cx);
             win.draw(cx).clear();
             let app = app_entity.read(cx);
-            app.thread_question_drafts
-                .is_in_flight(&sid_custom, "req-q-custom-1")
-                || !app
-                    .thread_pending_questions
-                    .iter()
-                    .any(|m| m.request_id == "req-q-custom-1")
+            app.thread_pane.read(cx).question_dock.is_submitting()
+                || app
+                    .thread_question_drafts
+                    .is_in_flight(&sid_custom, "req-q-custom-1")
+                || !dock_is_active_for(app, "req-q-custom-1", cx)
         })
-        .map_err(|e| format!("dispatch retry Cmd+Enter submit: {e}"))?;
+        .map_err(|e| format!("dispatch retry dock Enter submit: {e}"))?;
     if !retried_submit {
         let diag = format_surface_diag(window, app_entity, &sid_custom, "req-q-custom-1", cx)?;
         return Err(format!(
-            "failed to trigger retry Cmd+Enter on SessionQuestionTextInput: {diag}"
+            "failed to trigger retry Enter on question dock input: {diag}"
         ));
     }
 
@@ -2236,10 +2491,19 @@ async fn run_journey(
         |cx| {
             let in_inbox = find_inbox_question_meta(app_entity, "req-q-custom-1", cx)?.is_some();
             let in_thread = find_thread_question_meta(app_entity, "req-q-custom-1", cx)?.is_some();
-            Ok(!in_inbox && !in_thread)
+            let in_dock = app_entity
+                .read_with(cx, |app, cx| dock_is_active_for(app, "req-q-custom-1", cx))
+                .map_err(|e| e.to_string())?;
+            Ok(!in_inbox && !in_thread && !in_dock)
         },
     )
     .await?;
+    verify_normal_composer_draft(
+        app_entity,
+        retry_normal_draft,
+        "after retry dock submit success",
+        cx,
+    )?;
 
     let custom_snap = wait_turn_completed(cx, base_url, &sid_custom).await?;
     let custom_turns = custom_snap["turns"]

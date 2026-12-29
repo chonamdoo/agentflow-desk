@@ -2662,6 +2662,7 @@ pub struct ThreadPane {
     pub question_dock_input_focus_handle: FocusHandle,
     pub question_dock_composer: ComposerBuffer,
     question_dock_input_focused: bool,
+    question_dock_focus_bound: bool,
     question_dock_bounds: Option<Bounds<Pixels>>,
     question_dock_caret_pos: Option<Point<Pixels>>,
     question_dock_lines: Rc<Vec<WrappedLine>>,
@@ -3020,6 +3021,7 @@ impl ThreadPane {
             question_dock_input_focus_handle,
             question_dock_composer: ComposerBuffer::new(),
             question_dock_input_focused: false,
+            question_dock_focus_bound: false,
             question_dock_bounds: None,
             question_dock_caret_pos: None,
             question_dock_lines: Rc::new(Vec::new()),
@@ -3478,7 +3480,7 @@ impl ThreadPane {
             && self.work_item_active_field.is_some()
     }
 
-    fn in_question_dock_input(&self) -> bool {
+    pub(crate) fn in_question_dock_input(&self) -> bool {
         self.question_dock.active_payload.is_some()
             && !self.is_question_dock_collapsed()
             && self.question_dock_input_focused
@@ -10100,12 +10102,17 @@ impl ThreadPane {
             cx.write_to_clipboard(ClipboardItem::new_string(selected));
             return;
         }
-        let qdock_focused = self.question_dock_input_focus_handle.is_focused(window);
+        let qdock_focused = self.question_dock_input_focus_handle.is_focused(window)
+            && self.question_dock.active_payload.is_some()
+            && !self.is_question_dock_collapsed();
+        if self.question_dock_input_focused != qdock_focused {
+            self.question_dock_input_focused = qdock_focused;
+        }
         if !self.focus_handle.is_focused(window) && !qdock_focused {
             cx.propagate();
             return;
         }
-        if qdock_focused && self.question_dock.active_payload.is_some() {
+        if qdock_focused {
             if let Some(selected) = self.question_dock_composer.selected_text() {
                 cx.write_to_clipboard(ClipboardItem::new_string(selected));
             }
@@ -10125,6 +10132,9 @@ impl ThreadPane {
         let qdock_focused = self.question_dock_input_focus_handle.is_focused(window)
             && self.question_dock.active_payload.is_some()
             && !self.is_question_dock_collapsed();
+        if self.question_dock_input_focused != qdock_focused {
+            self.question_dock_input_focused = qdock_focused;
+        }
         if !self.focus_handle.is_focused(window) && !qdock_focused {
             cx.propagate();
             return;
@@ -10224,6 +10234,9 @@ impl ThreadPane {
         let qdock_focused = self.question_dock_input_focus_handle.is_focused(window)
             && self.question_dock.active_payload.is_some()
             && !self.is_question_dock_collapsed();
+        if self.question_dock_input_focused != qdock_focused {
+            self.question_dock_input_focused = qdock_focused;
+        }
         if !self.focus_handle.is_focused(window) && !qdock_focused {
             cx.propagate();
             return;
@@ -10598,6 +10611,9 @@ impl ThreadPane {
             && self.question_dock.active_payload.is_some()
             && !self.is_question_dock_collapsed();
         let qdock_card_focused = self.question_dock_focus_handle.is_focused(window);
+        if self.question_dock_input_focused != qdock_input_focused {
+            self.question_dock_input_focused = qdock_input_focused;
+        }
         if !self.focus_handle.is_focused(window)
             && !qdock_card_focused
             && !qdock_input_focused
@@ -10615,12 +10631,14 @@ impl ThreadPane {
                 && !ks.modifiers.alt
                 && !ks.modifiers.platform
             {
+                self.question_dock_input_focused = false;
                 if ks.modifiers.shift {
                     window.focus_prev();
                 } else {
                     window.focus_next();
                 }
                 cx.stop_propagation();
+                cx.notify();
                 return;
             }
             if ks.key == "escape" {
@@ -11320,6 +11338,9 @@ impl ThreadPane {
         let qdock_focused = self.question_dock_input_focus_handle.is_focused(window)
             && self.question_dock.active_payload.is_some()
             && !self.is_question_dock_collapsed();
+        if self.question_dock_input_focused != qdock_focused {
+            self.question_dock_input_focused = qdock_focused;
+        }
         if !self.focus_handle.is_focused(window) && !qdock_focused {
             cx.propagate();
             return;
@@ -11497,10 +11518,13 @@ impl EntityInputHandler for ThreadPane {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let comp = if self.question_dock.active_payload.is_some()
+        let qdock_focused = self.question_dock.active_payload.is_some()
             && !self.is_question_dock_collapsed()
-            && self.question_dock_input_focus_handle.is_focused(window)
-        {
+            && self.question_dock_input_focus_handle.is_focused(window);
+        if self.question_dock_input_focused != qdock_focused {
+            self.question_dock_input_focused = qdock_focused;
+        }
+        let comp = if qdock_focused {
             &self.question_dock_composer
         } else {
             self.active_composer()
@@ -11541,6 +11565,7 @@ impl EntityInputHandler for ThreadPane {
             cx.notify();
             return;
         }
+        self.question_dock_input_focused = false;
         let was_composing = self.composer.is_composing();
         self.active_composer_mut().unmark_text();
         if !self.in_secondary_input() {
@@ -13113,6 +13138,25 @@ impl ComposerToolHost for ThreadPane {
 
 impl Render for ThreadPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.question_dock_focus_bound {
+            self.question_dock_focus_bound = true;
+            let qdock_input_handle = self.question_dock_input_focus_handle.clone();
+            cx.on_focus(&qdock_input_handle, window, |this, _, cx| {
+                if this.question_dock.active_payload.is_some() && !this.is_question_dock_collapsed()
+                {
+                    this.question_dock_input_focused = true;
+                    cx.notify();
+                }
+            })
+            .detach();
+            cx.on_blur(&qdock_input_handle, window, |this, _, cx| {
+                if this.question_dock_input_focused {
+                    this.question_dock_input_focused = false;
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         self.text_selection.borrow_mut().begin_frame();
         let is_focused = self.focus_handle.is_focused(window);
         let composer_focused = is_focused && !self.search_focused && !self.in_work_item_form();

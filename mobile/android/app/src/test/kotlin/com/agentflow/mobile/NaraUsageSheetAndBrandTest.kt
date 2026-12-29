@@ -12,6 +12,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -19,6 +20,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
@@ -31,7 +33,10 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import com.agentflow.mobile.core.designsystem.components.BrandLogo
 import com.agentflow.mobile.core.designsystem.components.nara.NaraPaceStatus
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
@@ -1219,6 +1224,86 @@ class NaraUsageSheetAndBrandTest {
         compose.onAllNodesWithText("예산 알림").assertCountEquals(0)
         compose.onNodeWithText("다시 시도").performClick()
         compose.runOnIdle { assertEquals(1, retryClicks) }
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w320dp-h568dp-xhdpi")
+    fun usageLimitRowsWrapWithoutCollisionAndTabsMeet48dpAt320dpLargeFont() {
+        val snapshot = multiAccountSnapshot()
+        compose.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, fontScale = 2.0f)) {
+                AgentFlowTheme(darkTheme = true) {
+                    Box(Modifier.width(320.dp).height(568.dp)) {
+                        NaraUsageSheet(
+                            state = Loadable.Loaded(snapshot),
+                            activeHost = testHost(),
+                            providers = ProviderDirectory(),
+                            nowEpochMs = baseNowMs,
+                            isRefreshing = false,
+                            isOffline = false,
+                            authExpired = false,
+                            onOpenPairing = {},
+                            onRefresh = {},
+                            onOpenSettings = {},
+                            onDismiss = {},
+                            asFullScreen = true,
+                        )
+                    }
+                }
+            }
+        }
+        val tabLimits = compose.onNodeWithTag("nara-usage-tab-한도").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val tabCost = compose.onNodeWithTag("nara-usage-tab-비용").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val tabTokens = compose.onNodeWithTag("nara-usage-tab-토큰").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue("한도 tab height >= 48dp", (tabLimits.bottom - tabLimits.top).value >= 48f)
+        assertTrue("비용 tab height >= 48dp", (tabCost.bottom - tabCost.top).value >= 48f)
+        assertTrue("토큰 tab height >= 48dp", (tabTokens.bottom - tabTokens.top).value >= 48f)
+
+        val rowBounds = compose.onNodeWithTag("nara-usage-limit-row-claude:acc-1:5h").getUnclippedBoundsInRoot()
+        val labelBounds = compose.onNodeWithText("5시간 세션").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val remainingBounds = compose.onNodeWithText("71% 남음").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val resetBounds = compose.onNodeWithText("2시간 30분 뒤 초기화").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val paceBounds = compose.onNodeWithText("여유 있음").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue("label must stay inside row", labelBounds.right <= rowBounds.right + 0.5.dp)
+        assertTrue("remaining must stay inside row", remainingBounds.right <= rowBounds.right + 0.5.dp)
+        assertTrue(
+            "label and remaining must not collide horizontally or vertically",
+            labelBounds.right <= remainingBounds.left - 4.dp || labelBounds.bottom <= remainingBounds.top + 0.5.dp,
+        )
+        assertTrue("reset text must stay inside row", resetBounds.right <= rowBounds.right + 0.5.dp)
+        assertTrue("pace text must stay inside row", paceBounds.right <= rowBounds.right + 0.5.dp)
+        assertTrue(
+            "reset and pace must not collide horizontally or vertically",
+            resetBounds.right <= paceBounds.left - 4.dp || resetBounds.bottom <= paceBounds.top + 0.5.dp,
+        )
+
+        compose.onNode(hasScrollAction()).performScrollToNode(hasTestTag("nara-usage-accordion-claude:acc-2:1"))
+        val accordionRow = compose.onNodeWithTag("nara-usage-accordion-claude:acc-2:1").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val accountLabel = compose.onNodeWithText("사무실 계정", useUnmergedTree = true).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val accountStatus = compose.onNodeWithText("12% 남음", useUnmergedTree = true).assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue("collapsed account label must keep readable width", (accountLabel.right - accountLabel.left) >= 60.dp)
+        assertTrue("collapsed account label must stay inside row", accountLabel.right <= accordionRow.right + 0.5.dp)
+        assertTrue(
+            "collapsed account label and status must not collide",
+            accountLabel.right <= accountStatus.left - 4.dp || accountLabel.bottom <= accountStatus.top + 0.5.dp,
+        )
+    }
+
+    @Test
+    fun usageScreenOmitsDuplicateTitleWhenShownInsideSettingsHeader() {
+        compose.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                UsageScreen(
+                    state = Loadable.Loaded(multiAccountSnapshot()),
+                    nowMs = baseNowMs,
+                    onRetry = {},
+                    onBack = {},
+                    onCloseSettings = {},
+                )
+            }
+        }
+        compose.onAllNodesWithText("사용량").assertCountEquals(1)
     }
 
     private fun captureView(view: View): Bitmap {

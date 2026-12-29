@@ -174,6 +174,7 @@ pub struct VerifiedRemoteSession {
     connection_id: String,
     connection_generation: u64,
     permission_scope: String,
+    project_scope_restricted: bool,
     allowed_project_ids: Vec<String>,
     noise_handshake_hash: [u8; REMOTE_HANDSHAKE_HASH_LEN],
     role: RemoteRole,
@@ -189,6 +190,7 @@ impl fmt::Debug for VerifiedRemoteSession {
             .field("connection_id", &self.connection_id)
             .field("connection_generation", &self.connection_generation)
             .field("permission_scope", &self.permission_scope)
+            .field("project_scope_restricted", &self.project_scope_restricted)
             .field("allowed_project_ids", &self.allowed_project_ids)
             .field("noise_handshake_hash_len", &self.noise_handshake_hash.len())
             .field("role", &self.role)
@@ -204,6 +206,7 @@ struct VerifiedHandshakeParams {
     connection_id: String,
     connection_generation: u64,
     permission_scope: String,
+    project_scope_restricted: bool,
     allowed_project_ids: Vec<String>,
     noise_handshake_hash: [u8; REMOTE_HANDSHAKE_HASH_LEN],
     role: RemoteRole,
@@ -219,6 +222,7 @@ impl VerifiedRemoteSession {
             connection_id: params.connection_id,
             connection_generation: params.connection_generation,
             permission_scope: params.permission_scope,
+            project_scope_restricted: params.project_scope_restricted,
             allowed_project_ids: params.allowed_project_ids,
             noise_handshake_hash: params.noise_handshake_hash,
             role: params.role,
@@ -253,6 +257,10 @@ impl VerifiedRemoteSession {
         &self.permission_scope
     }
 
+    pub const fn project_scope_restricted(&self) -> bool {
+        self.project_scope_restricted
+    }
+
     pub fn allowed_project_ids(&self) -> &[String] {
         &self.allowed_project_ids
     }
@@ -273,7 +281,7 @@ impl VerifiedRemoteSession {
         if project_id.trim().is_empty() {
             return false;
         }
-        if self.allowed_project_ids.is_empty() {
+        if !self.project_scope_restricted && self.allowed_project_ids.is_empty() {
             return true;
         }
         self.allowed_project_ids
@@ -282,7 +290,11 @@ impl VerifiedRemoteSession {
     }
 
     pub fn recall_project_scope(&self) -> RecallProjectScope {
-        RecallProjectScope::from_allowed(Some(self.allowed_project_ids.clone()))
+        if self.project_scope_restricted && self.allowed_project_ids.is_empty() {
+            RecallProjectScope::nothing()
+        } else {
+            RecallProjectScope::from_allowed(Some(self.allowed_project_ids.clone()))
+        }
     }
 }
 
@@ -1090,7 +1102,9 @@ pub fn enforce_body_project_scope(
     session: &VerifiedRemoteSession,
     body: &[u8],
 ) -> Result<(), RemoteIngressError> {
-    if session.allowed_project_ids.is_empty() || body.is_empty() {
+    if (!session.project_scope_restricted && session.allowed_project_ids.is_empty())
+        || body.is_empty()
+    {
         return Ok(());
     }
     let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -2015,6 +2029,7 @@ impl EncryptedRemoteSessionHub {
             connection_id: pending.connection_id.clone(),
             connection_generation: session_generation,
             permission_scope: record.permission_scope,
+            project_scope_restricted: record.project_scope_restricted,
             allowed_project_ids: record.allowed_project_ids,
             noise_handshake_hash: pending.handshake_hash,
             role,
@@ -2179,6 +2194,7 @@ impl EncryptedRemoteSessionHub {
             connection_id: pending.connection_id,
             connection_generation: candidate_generation,
             permission_scope: record.permission_scope,
+            project_scope_restricted: record.project_scope_restricted,
             allowed_project_ids: record.allowed_project_ids,
             noise_handshake_hash: pending.handshake_hash,
             role,
@@ -2565,6 +2581,7 @@ impl EncryptedRemoteSessionHub {
             .sessions
             .get_mut(connection_id)
             .expect("active session");
+        entry.session.project_scope_restricted = true;
         entry.session.allowed_project_ids = allowed_project_ids;
         entry.session.clone()
     }
@@ -7437,5 +7454,32 @@ mod tests {
                 .state,
             "cancelled"
         );
+    }
+
+    #[test]
+    fn restricted_empty_project_scope_fails_closed() {
+        let now_ms = 1_000u64;
+        let (hub, sessions) = handshake_hub_and_sessions_for_test(
+            &[
+                ("dev-empty-restricted", REMOTE_SCOPE_CLOUD_WEB_CHECK, vec![]),
+                (
+                    "dev-allowed",
+                    REMOTE_SCOPE_CLOUD_WEB_CHECK,
+                    vec!["proj-a".to_owned()],
+                ),
+            ],
+            now_ms,
+        );
+        let empty_sess = &sessions[0].1;
+        let allowed_sess = &sessions[1].1;
+        assert!(!empty_sess.allows_project("proj-a"));
+        assert!(empty_sess.recall_project_scope().is_restricted());
+        assert_eq!(
+            enforce_body_project_scope(empty_sess, br#"{"projectId":"proj-a"}"#),
+            Err(RemoteIngressError::ProjectScopeDenied)
+        );
+        assert!(allowed_sess.allows_project("proj-a"));
+        assert!(!allowed_sess.allows_project("proj-b"));
+        let _ = hub;
     }
 }

@@ -1,7 +1,5 @@
 use super::*;
 
-const TARGETS: [&str; 3] = ["claude", "codex", "agy"];
-
 pub(super) async fn verify(
     cx: &mut AsyncApp,
     window: AnyWindowHandle,
@@ -17,6 +15,7 @@ pub(super) async fn verify(
         existing: None,
     })
     .map_err(|e| e.to_string())?;
+    let mut last_state = String::new();
     wait_for(
         cx,
         "the install window is open with the server names",
@@ -25,14 +24,19 @@ pub(super) async fn verify(
             draw_window(window, cx)?;
             app.read_with(cx, |app, cx| {
                 let modal = app.mcp_install_modal.read(cx);
-                app.show_mcp_install_modal
-                    && modal.state.entry.is_some()
-                    && modal.state.native_sync_label() == wanted
+                let label = modal.state.native_sync_label();
+                last_state = format!(
+                    "open={} has_entry={} wanted={wanted:?} actual={label:?}",
+                    app.show_mcp_install_modal,
+                    modal.state.entry.is_some()
+                );
+                app.show_mcp_install_modal && modal.state.entry.is_some() && label == wanted
             })
             .map_err(|e| e.to_string())
         },
     )
-    .await?;
+    .await
+    .map_err(|err| format!("{err} ({last_state})"))?;
     ui.try_send(BackendMsg::CloseMcpMarketplaceInstall)
         .map_err(|e| e.to_string())?;
     wait_for(cx, "the install window is closed", WAIT_TIMEOUT, |cx| {
@@ -50,18 +54,20 @@ fn server_names(base_url: &str) -> Result<Vec<String>, String> {
         .as_array()
         .filter(|_| status == 200)
         .ok_or_else(|| format!("GET /api/snapshot HTTP {status} has no providers"))?;
-    let names = TARGETS
+    let names = providers
         .iter()
-        .map(|id| {
-            providers
-                .iter()
-                .find(|provider| provider["id"] == *id)
-                .and_then(|provider| provider["displayName"].as_str())
+        .map(|provider| {
+            let id = provider["id"].as_str().unwrap_or("<missing>");
+            provider["displayName"]
+                .as_str()
                 .filter(|name| !name.trim().is_empty())
                 .map(str::to_string)
                 .ok_or_else(|| format!("the server did not name {id}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if names.is_empty() {
+        return Err("GET /api/snapshot returned empty providers".to_string());
+    }
     Ok(names)
 }
 

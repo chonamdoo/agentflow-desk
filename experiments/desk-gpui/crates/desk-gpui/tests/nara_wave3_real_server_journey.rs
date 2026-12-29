@@ -1792,6 +1792,19 @@ pub fn run() {
                     pinned_title_w > 40.0,
                     "real-server pinned row title collapsed to w={pinned_title_w:.1}"
                 );
+                app.read_with(cx, |app, cx| {
+                    let tp = app.task_pane.read(cx);
+                    let entry_matches = tp
+                        .filtered_entries()
+                        .iter()
+                        .filter(|e| matches!(e, crate::task_pane::TaskEntry::Session(s) if s.id == sid_for_ui))
+                        .count();
+                    assert_eq!(
+                        entry_matches, 1,
+                        "expected pinned session {sid_for_ui} to appear once in sidebar entries, got {entry_matches}"
+                    );
+                })
+                .expect("verify no duplicate pinned sidebar entry");
                 app.update(cx, |app, cx| {
                     app.task_pane.update(cx, |pane, _| {
                         pane.layout_probe = None;
@@ -2578,6 +2591,162 @@ pub fn run() {
                     std::cmp::Ordering::Less
                 );
 
+                let (second_st, second_resp) = http_json(
+                    &server_url,
+                    "POST",
+                    "/api/sessions",
+                    &server_token,
+                    Some(&json!({
+                        "projectId": project_id_for_pin,
+                        "provider": "claude",
+                        "model": "claude-sonnet-4-6",
+                        "role": "worker",
+                        "autonomy": "supervised",
+                        "title": "Second Pin Order Session",
+                        "cwd": cwd_for_pin,
+                    })),
+                );
+                assert!(matches!(second_st, 200 | 201));
+                let second_sid = second_resp["sessionId"]
+                    .as_str()
+                    .or_else(|| second_resp["session"]["id"].as_str())
+                    .expect("second session id")
+                    .to_string();
+                wait_until(cx, &app, "second session in project tasks", |app| {
+                    app.projects
+                        .iter()
+                        .find(|p| p.id == project_id_for_pin)
+                        .is_some_and(|p| {
+                            let has_first = p
+                                .tasks
+                                .iter()
+                                .any(|t| t.session_id.as_deref() == Some(sid_for_ui.as_str()));
+                            let has_second = p
+                                .tasks
+                                .iter()
+                                .any(|t| t.session_id.as_deref() == Some(second_sid.as_str()));
+                            has_first && has_second
+                        })
+                })
+                .await;
+                let before_pin_order: Vec<String> = app
+                    .read_with(cx, |app, _| {
+                        app.projects
+                            .iter()
+                            .find(|p| p.id == project_id_for_pin)
+                            .expect("project for pin order")
+                            .tasks
+                            .iter()
+                            .map(|t| t.id.clone())
+                            .collect()
+                    })
+                    .expect("read before_pin_order");
+                assert!(before_pin_order.len() >= 2);
+                let lower_sid = before_pin_order.last().expect("lower session").clone();
+                assert_ne!(lower_sid, before_pin_order[0]);
+
+                let pin_order_draft = "고정 해제 순서 확인 초안";
+                app.update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, cx| {
+                        pane.composer.clear();
+                        pane.composer.replace_text_in_range(None, pin_order_draft);
+                        cx.notify();
+                    });
+                    let slot = app.session_slot.clone();
+                    app.handle_backend_msg(
+                        crate::backend::BackendMsg::RequestToggleSessionPin {
+                            session_id: lower_sid.clone(),
+                            pinned: true,
+                        },
+                        &slot,
+                        cx,
+                    );
+                    let pinned_order: Vec<String> = app
+                        .projects
+                        .iter()
+                        .find(|p| p.id == project_id_for_pin)
+                        .expect("project after pin")
+                        .tasks
+                        .iter()
+                        .map(|t| t.id.clone())
+                        .collect();
+                    assert_eq!(pinned_order[0], lower_sid);
+                    assert_eq!(
+                        pinned_order.iter().filter(|id| *id == &lower_sid).count(),
+                        1
+                    );
+                    let tp = app.task_pane.read(cx);
+                    assert_eq!(
+                        tp.filtered_entries()
+                            .iter()
+                            .filter(|e| matches!(e, crate::task_pane::TaskEntry::Session(s) if s.id == lower_sid))
+                            .count(),
+                        1
+                    );
+                    assert_eq!(
+                        app.thread_pane.read(cx).composer.text(),
+                        pin_order_draft
+                    );
+                    app.handle_backend_msg(
+                        crate::backend::BackendMsg::RequestToggleSessionPin {
+                            session_id: lower_sid.clone(),
+                            pinned: false,
+                        },
+                        &slot,
+                        cx,
+                    );
+                    let immediate_unpinned_order: Vec<String> = app
+                        .projects
+                        .iter()
+                        .find(|p| p.id == project_id_for_pin)
+                        .expect("project immediately after unpin")
+                        .tasks
+                        .iter()
+                        .map(|t| t.id.clone())
+                        .collect();
+                    assert_eq!(
+                        immediate_unpinned_order, before_pin_order,
+                        "local unpin must immediately restore project task order"
+                    );
+                })
+                .expect("dispatch real pin/unpin sequence on lower session");
+                wait_until(cx, &app, "real pin/unpin settled on lower session", |app| {
+                    !app.pending_pin_states.contains_key(&lower_sid)
+                })
+                .await;
+                let lower_unpinned_after_settle = app
+                    .read_with(cx, |app, cx| {
+                        app.task_pane
+                            .read(cx)
+                            .sessions
+                            .iter()
+                            .find(|s| s.id == lower_sid)
+                            .is_some_and(|s| s.pinned_at.is_none())
+                    })
+                    .expect("verify lower_sid unpinned after settle");
+                assert!(lower_unpinned_after_settle);
+                let draft_after_settle = app
+                    .read_with(cx, |app, cx| {
+                        app.thread_pane.read(cx).composer.text().to_string()
+                    })
+                    .expect("read draft after pin/unpin settle");
+                assert_eq!(draft_after_settle, pin_order_draft);
+                let order_after_settle: Vec<String> = app
+                    .read_with(cx, |app, _| {
+                        app.projects
+                            .iter()
+                            .find(|p| p.id == project_id_for_pin)
+                            .expect("project after pin/unpin settle")
+                            .tasks
+                            .iter()
+                            .map(|t| t.id.clone())
+                            .collect()
+                    })
+                    .expect("read order_after_settle");
+                println!(
+                    "[pin_order] before={before_pin_order:?} after_server_settle={order_after_settle:?} lower_sid={lower_sid}"
+                );
+
                 let (arch_create_st, arch_create_resp) = http_json(
                     &server_url,
                     "POST",
@@ -2600,19 +2769,29 @@ pub fn run() {
                     .expect("archived session id")
                     .to_string();
                 let arch_appear_start = Instant::now();
-                let stale_archived_item = loop {
+                let (stale_archived_item, stale_archived_task) = loop {
                     let found = app
                         .read_with(cx, |app, cx| {
-                            app.task_pane
+                            let item = app
+                                .task_pane
                                 .read(cx)
                                 .sessions
                                 .iter()
                                 .find(|s| s.id == archived_sid)
-                                .cloned()
+                                .cloned()?;
+                            let task = app
+                                .projects
+                                .iter()
+                                .find(|p| p.id == project_id_for_pin)?
+                                .tasks
+                                .iter()
+                                .find(|t| t.id == archived_sid)
+                                .cloned()?;
+                            Some((item, task))
                         })
                         .expect("read archived session item");
-                    if let Some(item) = found {
-                        break item;
+                    if let Some(pair) = found {
+                        break pair;
                     }
                     assert!(
                         arch_appear_start.elapsed() < StdDuration::from_secs(10),
@@ -2648,7 +2827,14 @@ pub fn run() {
                         .await;
                 }
 
+                let pin_draft_text = "고정 토글 중 초안 유지";
+                let mut expected_rollback_order = Vec::new();
                 app.update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, cx| {
+                        pane.composer.clear();
+                        pane.composer.replace_text_in_range(None, pin_draft_text);
+                        cx.notify();
+                    });
                     app.action_notice = None;
                     app.task_pane.update(cx, |pane, cx| {
                         let mut next = pane.sessions.clone();
@@ -2657,12 +2843,44 @@ pub fn run() {
                         pane.sync_sessions(next, active);
                         cx.notify();
                     });
-                    let _ = app.backend.ui_tx.try_send(
+                    let project = app
+                        .projects
+                        .iter_mut()
+                        .find(|p| p.id == project_id_for_pin)
+                        .expect("project for rollback");
+                    project.tasks.push(stale_archived_task.clone());
+                    let next_base = app
+                        .project_task_base_orders
+                        .get(&project_id_for_pin)
+                        .and_then(|m| m.values().copied().max())
+                        .map_or(0, |m| m + 1);
+                    app.project_task_base_orders
+                        .entry(project_id_for_pin.clone())
+                        .or_default()
+                        .insert(archived_sid.clone(), next_base);
+                    expected_rollback_order = project.tasks.iter().map(|t| t.id.clone()).collect();
+                    assert_eq!(expected_rollback_order.last(), Some(&archived_sid));
+                    assert_ne!(expected_rollback_order[0], archived_sid);
+
+                    let slot = app.session_slot.clone();
+                    app.handle_backend_msg(
                         crate::backend::BackendMsg::RequestToggleSessionPin {
                             session_id: archived_sid.clone(),
                             pinned: true,
                         },
+                        &slot,
+                        cx,
                     );
+                    let optimistic_order: Vec<String> = app
+                        .projects
+                        .iter()
+                        .find(|p| p.id == project_id_for_pin)
+                        .expect("project after optimistic archived pin")
+                        .tasks
+                        .iter()
+                        .map(|t| t.id.clone())
+                        .collect();
+                    assert_eq!(optimistic_order[0], archived_sid);
                 })
                 .expect("dispatch real toggle pin on archived session");
                 wait_until(cx, &app, "real 409 session_archived pin rollback", |app| {
@@ -2683,6 +2901,24 @@ pub fn run() {
                     assert!(
                         rolled_back.is_none(),
                         "expected pin rollback to baseline None on archived session {archived_sid}, got {rolled_back:?}"
+                    );
+                    let after_rollback_order: Vec<String> = app
+                        .projects
+                        .iter()
+                        .find(|p| p.id == project_id_for_pin)
+                        .expect("project after rollback")
+                        .tasks
+                        .iter()
+                        .map(|t| t.id.clone())
+                        .collect();
+                    assert_eq!(
+                        after_rollback_order, expected_rollback_order,
+                        "expected project task order restored after 409 session_archived rollback"
+                    );
+                    assert_eq!(
+                        app.thread_pane.read(cx).composer.text(),
+                        pin_draft_text,
+                        "expected composer draft preserved across failed pin toggle"
                     );
                 })
                 .expect("verify pin rollback state");

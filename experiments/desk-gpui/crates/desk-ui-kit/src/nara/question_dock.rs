@@ -1246,6 +1246,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
             if let Some(err) = &draft.inline_error {
                 body_col = body_col.child(
                     div()
+                        .id(ElementId::Name(format!("qdock-error-{slug}").into()))
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_XS2))
                         .text_color(rgb(palette.failed))
@@ -1346,10 +1347,14 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                             .px(px(space::S3U))
                             .py(px(space::S2U))
                             .when_some(fh_well, |w, fh| {
-                                w.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    fh.focus(window);
-                                })
+                                let fh_click = fh.clone();
+                                w.track_focus(&fh).on_mouse_down(
+                                    MouseButton::Left,
+                                    move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        fh_click.focus(window);
+                                    },
+                                )
                             })
                             .child(props.composer_input_slot),
                     )

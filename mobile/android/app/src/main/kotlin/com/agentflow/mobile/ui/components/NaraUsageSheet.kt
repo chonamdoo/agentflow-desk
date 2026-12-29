@@ -909,7 +909,7 @@ internal fun NaraUsageSheet(
                     modifier = Modifier.weight(1f),
                     optionTagPrefix = "nara-usage-tab",
                     outerPadding = AgentFlowSpacing.s1u,
-                    itemMinHeight = 44.dp,
+                    itemMinHeight = NaraTouchMetrics.touchTarget,
                     compactTypography = true,
                 )
                 NaraUsageFilterToggleButton(
@@ -1059,6 +1059,7 @@ internal fun NaraUsageSheet(
                         selectedOption = selectedRange,
                         onSelect = { selectedRange = it },
                         modifier = Modifier.fillMaxWidth(),
+                        itemMinHeight = NaraTouchMetrics.touchTarget,
                         optionTagPrefix = "nara-usage-range",
                     )
 
