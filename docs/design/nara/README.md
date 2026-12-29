@@ -10,7 +10,7 @@
 
 | 파일 | 내용 |
 | --- | --- |
-| [index.html](index.html) | 최신 시안 764개, 피처맵 548행, 세부 동작 471개, 후속 지시와 이슈, [동작 대조 589개](Nara-피처맵.html#동작%20대조) |
+| [index.html](index.html) | 최신 시안 764개, 피처맵 552행, 세부 동작 471개, 후속 지시와 이슈, [동작 대조 589개](Nara-피처맵.html#동작%20대조) |
 | `components.html` | 부품·시나리오 회귀 검사 전용 진입점. 아래 부품 시험과 코드 예시에서 사용한다. |
 | [PARTS.md](PARTS.md) | 공통 부품 21개의 규칙과 상태 |
 | [parts.js](parts.js), [kit.js](kit.js), [states.js](states.js) | 부품을 그리는 코드 |

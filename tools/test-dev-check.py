@@ -360,7 +360,7 @@ for fd in os.listdir("/dev/fd"):
             self.assertEqual(len(lines), 1)
             self.assertNotIn("private-argument", lines[0])
             saved = json.loads(lines[0])
-            self.assertEqual((saved["task"], saved["exit"], saved["scope"]), ("server", 23, "full"))
+            self.assertEqual((saved["task"], saved["exit"], saved["scope"]), ("server", 23, "targeted"))
             with patch.dict(os.environ, AF_DESK_CHECK_ACTIVE="client"), self.assertRaises(ValueError):
                 RUN("server", [], 0, True, self.folder)
 
@@ -2749,8 +2749,244 @@ class MetricsTests(unittest.TestCase):
         ), contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(OSError):
                 API["run_changed_full"]([], 60, False)
-        self.assertEqual(len(full_aborted), 1)
-        self.assertEqual(full_aborted[0]["exit"], 1)
+        self.assertEqual(len(full_aborted), 2)
+        self.assertEqual([(item["task"], item["exit"], item["cached"]) for item in full_aborted], [
+            ("server", 0, False),
+            ("gpui", 1, False),
+        ])
+        self.assertEqual(full_aborted[0]["wait_s"], 0.0)
+        self.assertEqual(full_aborted[0]["run_s"], 5.0)
+        self.assertNotIn("wait_s", full_aborted[1])
+        self.assertNotIn("run_s", full_aborted[1])
+
+    def test_scope_classification_and_test_filters(self):
+        self.assertEqual(API["test_filters"](["my_filter"]), ["my_filter"])
+        self.assertEqual(API["test_filters"](["-p", "x", "my_filter"]), ["my_filter"])
+        self.assertEqual(API["test_filters"](["--color", "never"]), [])
+        self.assertEqual(API["test_filters"](["--", "--test-threads", "1"]), [])
+        self.assertEqual(API["test_filters"](["--", "--color", "never"]), [])
+        self.assertEqual(API["test_filters"](["--", "--test-threads", "1", "my_filter"]), ["my_filter"])
+        self.assertEqual(API["test_filters"](["my_filter", "--", "--color", "never"]), ["my_filter"])
+        self.assertEqual(API["_infer_scope"]("gpui", ["my_filter"]), "targeted")
+        self.assertEqual(API["_infer_scope"]("server", ["my_filter"]), "targeted")
+        self.assertEqual(API["_infer_scope"]("server", ["--", "--test-threads", "1"]), "full")
+        self.assertEqual(API["_infer_scope"]("server", ["--", "--color", "never"]), "full")
+        self.assertEqual(API["_infer_scope"]("gpui", ["--", "--test-threads", "1"]), "full")
+        self.assertEqual(API["_infer_scope"]("server", ["--color", "never"]), "full")
+        self.assertEqual(API["_infer_scope"]("server", ["-m", "Cargo.toml"]), "full")
+        self.assertEqual(API["_infer_scope"]("server", ["--", "--test-threads", "1", "my_filter"]), "targeted")
+        self.assertEqual(API["_infer_scope"]("server", ["my_filter", "--", "--color", "never"]), "targeted")
+        self.assertEqual(API["_infer_scope"]("server-check", ["my_filter"]), "full")
+        self.assertEqual(API["_infer_scope"]("server", ["--workspace", "my_filter"]), "full")
+
+    def test_abort_preserves_layer_status_avoids_cached_fail_dup_and_handles_write_errors(self):
+        changed_aborted = []
+
+        def interrupt_gpui(task, args, wait, parallel, force=False, spent=None, require_passed=False):
+            if task == "server":
+                API["report"](task=task, lane="rust", cached=False, exit=0, wait_s=1.0, run_s=5.0)
+                return 0
+            raise KeyboardInterrupt()
+
+        with patch.dict(
+            API,
+            changed_files=lambda base: ["server-rs/crates/x/src/lib.rs", "experiments/desk-gpui/src/main.rs"],
+            select_changed=lambda files: (
+                [("server", ["-p", "x", "--lib"]), ("gpui", [])],
+                {"check_only": False, "unmatched": [], "full_reasons": [], "tool_tests": []},
+            ),
+            run=interrupt_gpui,
+            record_metric=lambda entry: changed_aborted.append(entry) or True,
+        ), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                API["run_changed"]([], 60, False)
+        self.assertEqual([(item["task"], item["exit"], item["cached"]) for item in changed_aborted], [
+            ("server", 0, False),
+            ("gpui", 130, False),
+        ])
+        self.assertEqual((changed_aborted[0]["wait_s"], changed_aborted[0]["run_s"]), (1.0, 5.0))
+        self.assertNotIn("wait_s", changed_aborted[1])
+        self.assertNotIn("run_s", changed_aborted[1])
+
+        cached_then_abort = []
+
+        def cached_then_interrupt(task, args, wait, parallel, force=False, spent=None, require_passed=False):
+            if task == "server-check":
+                API["report"](task=task, lane="rust", cached=True, exit=0, wait_s=0.1)
+                return 0
+            raise KeyboardInterrupt()
+
+        with patch.dict(
+            API,
+            changed_files=lambda base: ["server-rs/crates/x/src/lib.rs"],
+            select_changed=lambda files: (
+                [("server-check", ["-p", "x"]), ("server", ["-p", "x", "--lib"])],
+                {"check_only": False, "unmatched": [], "full_reasons": [], "tool_tests": []},
+            ),
+            run=cached_then_interrupt,
+            record_metric=lambda entry: cached_then_abort.append(entry) or True,
+        ), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                API["run_changed"]([], 60, False)
+        self.assertEqual(len(cached_then_abort), 1)
+        self.assertEqual(cached_then_abort[0]["task"], "server")
+        self.assertEqual(cached_then_abort[0]["exit"], 130)
+        self.assertFalse(cached_then_abort[0]["cached"])
+        self.assertNotIn("wait_s", cached_then_abort[0])
+
+        first_step_abort = []
+
+        def abort_first(task, args, wait, parallel, force=False, spent=None, require_passed=False):
+            raise SystemExit(2)
+
+        with patch.dict(
+            API,
+            changed_files=lambda base: ["experiments/desk-gpui/src/main.rs"],
+            select_changed=lambda files: (
+                [("gpui", [])],
+                {"check_only": False, "unmatched": [], "full_reasons": [], "tool_tests": []},
+            ),
+            run=abort_first,
+            record_metric=lambda entry: first_step_abort.append(entry) or True,
+        ), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                API["run_changed"]([], 60, False)
+        self.assertEqual(caught.exception.code, 2)
+        self.assertEqual([(item["task"], item["exit"], item["cached"]) for item in first_step_abort], [
+            ("gpui", 2, False),
+        ])
+
+        def boom_record(entry):
+            raise RuntimeError("disk full")
+
+        def ok_step(task, args, wait, parallel, force=False, spent=None, require_passed=False):
+            API["report"](task=task, lane="rust", cached=False, exit=0, wait_s=0.0, run_s=1.0)
+            return 0
+
+        with patch.dict(
+            API,
+            changed_files=lambda base: ["experiments/desk-gpui/src/main.rs"],
+            select_changed=lambda files: (
+                [("gpui", [])],
+                {"check_only": False, "unmatched": [], "full_reasons": [], "tool_tests": []},
+            ),
+            run=ok_step,
+            record_metric=boom_record,
+        ), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(API["run_changed"]([], 60, False), 0)
+
+        with patch.dict(
+            API,
+            changed_files=lambda base: ["experiments/desk-gpui/src/main.rs"],
+            select_changed=lambda files: (
+                [("gpui", [])],
+                {"check_only": False, "unmatched": [], "full_reasons": [], "tool_tests": []},
+            ),
+            run=abort_first,
+            record_metric=boom_record,
+        ), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                API["run_changed"]([], 60, False)
+        self.assertEqual(caught.exception.code, 2)
+
+        with patch.dict(API, record_metric=boom_record), contextlib.redirect_stderr(io.StringIO()):
+            API["report"](task="server", lane="rust", cached=True, exit=0, wait_s=0.1)
+
+        real_run_aborted = []
+        clock = iter([10.0, 11.5, 14.0])
+        with patch.dict(
+            API,
+            toolchain=lambda *a, **kw: [],
+            reserve=lambda *a, **kw: (None, None),
+            gpui_observe_required=lambda *a, **kw: False,
+            configure_sccache=lambda *a, **kw: False,
+            leaf_incremental_args=lambda *a, **kw: [],
+            configure_nightly=lambda task, cmd, args, env: cmd,
+            admit=lambda *a, **kw: (0, False),
+            execute=lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt()),
+            record_metric=lambda entry: real_run_aborted.append(entry) or True,
+        ), patch.object(API["time"], "monotonic", side_effect=lambda: next(clock)), \
+                patch.dict(os.environ, AF_DESK_CHECK_ACTIVE="", clear=False), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                API["run"]("gpui", [], 60, False)
+        self.assertEqual(len(real_run_aborted), 1)
+        self.assertEqual(real_run_aborted[0]["task"], "gpui")
+        self.assertEqual(real_run_aborted[0]["exit"], 130)
+        self.assertFalse(real_run_aborted[0]["cached"])
+        self.assertEqual(real_run_aborted[0]["wait_s"], 1.5)
+        self.assertEqual(real_run_aborted[0]["run_s"], 2.5)
+
+        pre_admit_aborted = []
+        pre_clock = iter([10.0, 12.25])
+        with patch.dict(
+            API,
+            toolchain=lambda *a, **kw: [],
+            reserve=lambda *a, **kw: (None, None),
+            gpui_observe_required=lambda *a, **kw: False,
+            configure_sccache=lambda *a, **kw: False,
+            leaf_incremental_args=lambda *a, **kw: [],
+            configure_nightly=lambda task, cmd, args, env: cmd,
+            admit=lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt()),
+            record_metric=lambda entry: pre_admit_aborted.append(entry) or True,
+        ), patch.object(API["time"], "monotonic", side_effect=lambda: next(pre_clock)), \
+                patch.dict(os.environ, AF_DESK_CHECK_ACTIVE="", clear=False), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                API["run"]("gpui", [], 60, False)
+        self.assertEqual(len(pre_admit_aborted), 1)
+        self.assertEqual(pre_admit_aborted[0]["task"], "gpui")
+        self.assertEqual(pre_admit_aborted[0]["exit"], 130)
+        self.assertFalse(pre_admit_aborted[0]["cached"])
+        self.assertEqual(pre_admit_aborted[0]["wait_s"], 2.25)
+        self.assertNotIn("run_s", pre_admit_aborted[0])
+
+        sanitized = []
+        with patch.dict(API, record_metric=lambda entry: sanitized.append(entry) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            API["_flush_call_metrics"]({
+                "scope": "targeted",
+                "start": 0.0,
+                "aborted_layers": {"server": 130},
+                "steps": [{
+                    "event": "af-dev-check",
+                    "timestamp": self._ts("2026-12-30"),
+                    "task": "server-check",
+                    "lane": "rust",
+                    "cached": True,
+                    "exit": 0,
+                    "wait_s": 0.1,
+                    "args": ["secret"],
+                    "prompt": "secret",
+                }],
+            })
+        self.assertEqual(len(sanitized), 1)
+        self.assertFalse(sanitized[0]["cached"])
+        self.assertEqual(sanitized[0]["exit"], 130)
+        self.assertNotIn("args", sanitized[0])
+        self.assertNotIn("prompt", sanitized[0])
+
+        sanitized_timeout = []
+        with patch.dict(API, record_metric=lambda entry: sanitized_timeout.append(entry) or True), \
+                contextlib.redirect_stderr(io.StringIO()):
+            API["_flush_call_metrics"]({
+                "scope": "targeted",
+                "start": 0.0,
+                "aborted_layers": {},
+                "steps": [{
+                    "event": "af-dev-check",
+                    "timestamp": self._ts("2026-12-30"),
+                    "task": "server",
+                    "lane": "rust",
+                    "cached": False,
+                    "exit": 75,
+                    "wait_s": 60.0,
+                    "waiting_for": "/Users/secret/path",
+                    "env": {"API_KEY": "sk-secret"},
+                }],
+            })
+        self.assertEqual(sanitized_timeout[0]["waiting_for"], "other")
+        self.assertNotIn("env", sanitized_timeout[0])
 
     def test_summary_separates_scope_excludes_cached_waits_prints_over60_and_fills_gaps(self):
         self.metrics.mkdir(parents=True, mode=0o700)

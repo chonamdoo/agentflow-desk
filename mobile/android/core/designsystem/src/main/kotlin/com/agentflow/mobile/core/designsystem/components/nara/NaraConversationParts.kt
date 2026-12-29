@@ -387,7 +387,8 @@ fun NaraComposerContainer(
             .fillMaxWidth()
             .heightIn(min = minHeight)
             .clip(shape)
-            .background(tokens.lift, shape),
+            .background(tokens.lift, shape)
+            .border(AgentFlowBorder.hairline, tokens.line, shape),
         content = content,
     )
 }

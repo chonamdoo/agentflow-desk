@@ -1937,11 +1937,13 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     let lock_home = root.join("lock");
     let data_dir = root.join("data");
     let home_dir = root.join("home");
+    let tmp_dir = root.join("tmp");
     let bin_dir = root.join("bin");
     let repo_dir = root.join("repo");
     fs::create_dir_all(&lock_home).expect("lock");
     fs::create_dir_all(&data_dir).expect("data");
     fs::create_dir_all(&home_dir).expect("home");
+    fs::create_dir_all(&tmp_dir).expect("tmp");
     fs::create_dir_all(&bin_dir).expect("bin");
     fs::create_dir_all(&repo_dir).expect("repo");
 
@@ -1949,54 +1951,79 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
         &bin_dir.join("claude"),
         "#!/bin/sh\nif [ \"$1\" = auth ]; then echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"free\"}'; exit 0; fi\nread -r line\necho '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"req_1\",\"response\":{\"models\":[{\"value\":\"default\",\"resolvedModel\":\"claude-live-1\",\"displayName\":\"Default (recommended)\",\"supportedEffortLevels\":[\"low\",\"medium\",\"high\"]}]}}}'\n",
     );
-    write_executable(
-        &bin_dir.join("codex"),
-        "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *\"\\\"initialize\\\"\"*) printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex-mock\",\"codexHome\":\"%s\"}}\\n' \"$CODEX_HOME\" ;;\n    *account/read*) plan=plus; [ -f \"$HOME/free-plan\" ] && plan=free; case \"$CODEX_HOME\" in */free) plan=free ;; esac; echo '{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"account\":{\"type\":\"chatgpt\", \"planType\":\"'\"$plan\"'\"}}}' ;;\n    *\"\\\"id\\\":2\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"data\":[{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"medium\"},{\"reasoningEffort\":\"high\"}],\"defaultReasoningEffort\":\"medium\",\"isDefault\":true}],\"nextCursor\":null}}' ; break ;;\n  esac\ndone\n",
+    let calls_log = root.join("calls.log");
+    let codex_script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"app-server\" ]; then\n\
+           while IFS= read -r line; do\n\
+             case \"$line\" in\n\
+               *\"\\\"initialize\\\"\"*) printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"userAgent\":\"codex-mock\",\"codexHome\":\"%s\"}}}}\\n' \"$CODEX_HOME\" ;;\n\
+               *account/read*) plan=plus; [ -f \"$HOME/free-plan\" ] && plan=free; case \"$CODEX_HOME\" in */free) plan=free ;; esac; echo '{{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{{\"account\":{{\"type\":\"chatgpt\", \"planType\":\"'\"$plan\"'\"}}}}}}' ;;\n\
+               *\"\\\"id\\\":2\"*) echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"data\":[{{\"model\":\"gpt-5.4\",\"displayName\":\"GPT-5.4\",\"supportedReasoningEfforts\":[{{\"reasoningEffort\":\"low\"}},{{\"reasoningEffort\":\"medium\"}},{{\"reasoningEffort\":\"high\"}}],\"defaultReasoningEffort\":\"medium\",\"isDefault\":true}}],\"nextCursor\":null}}}}' ; break ;;\n\
+             esac\n\
+           done\n\
+           exit 0\n\
+         fi\n\
+         case \" $* \" in\n\
+           *\" exec \"*)\n\
+             afm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
+             echo \"profile=${{CODEX_HOME##*/}} apiKey=${{OPENAI_API_KEY:+present}} $@\" >> \"{log}\"\n\
+             echo '{{\"type\":\"thread.started\",\"thread_id\":\"codex-e2e-1\"}}'\n\
+             echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Codex 모델 응답\"}}}}'\n\
+             exit 0\n\
+             ;;\n\
+         esac\n\
+         exit 1\n",
+        log = calls_log.display()
     );
+    write_executable(&bin_dir.join("codex"), &codex_script);
     write_executable(
         &bin_dir.join("agy"),
         "#!/bin/sh\necho 'Fetching available models...'\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n",
     );
-
-    let calls_log = root.join("calls.log");
-    let fake_cli = root.join("fake-codex-logger");
-    let script = format!(
-        "#!/bin/sh\nafm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
-         echo \"profile=${{CODEX_HOME##*/}} apiKey=${{OPENAI_API_KEY:+present}} $@\" >> \"{}\"\n\
-         echo '{{\"type\":\"thread.started\",\"thread_id\":\"codex-e2e-1\"}}'\n\
-         echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"Codex 모델 응답\"}}}}'\n",
-        calls_log.display()
+    write_executable(
+        &bin_dir.join("grok"),
+        "#!/bin/sh\necho 'unexpected grok invocation' >&2\nexit 1\n",
     );
-    write_executable(&fake_cli, &script);
 
     let token_path = root.join("token.txt");
     fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
 
-    let mut child =
-        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"))
-            .env("AFDESK_TEST_PROVIDER_BIN", &fake_cli)
-            .env("OPENAI_API_KEY", "synthetic-api-key")
-            .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
-            .env("HOME", &home_dir)
-            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
-            .args([
-                "--host",
-                "127.0.0.1",
-                "--port",
-                "0",
-                "--token-file",
-                token_path.to_str().expect("utf8 token path"),
-                "--lock-home",
-                lock_home.to_str().expect("utf8 lock path"),
-                "--data-dir",
-                data_dir.to_str().expect("utf8 data path"),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn af-desk-server subprocess");
+    let mut cmd =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
+    cmd.env_clear()
+        .env("AFDESK_TEST", "1")
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "0")
+        .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", bin_dir.join("claude"))
+        .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", bin_dir.join("codex"))
+        .env("AFDESK_TEST_DISCOVERY_BIN_AGY", bin_dir.join("agy"))
+        .env("AFDESK_TEST_DISCOVERY_BIN_GROK", root.join("missing-grok"))
+        .env("OPENAI_API_KEY", "synthetic-api-key")
+        .env("HOME", &home_dir)
+        .env("TMPDIR", &tmp_dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .env("NO_PROXY", "127.0.0.1,localhost,::1")
+        .env("no_proxy", "127.0.0.1,localhost,::1");
+    let mut child = cmd
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().expect("utf8 token path"),
+            "--lock-home",
+            lock_home.to_str().expect("utf8 lock path"),
+            "--data-dir",
+            data_dir.to_str().expect("utf8 data path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn af-desk-server subprocess");
 
     let stdout = child.stdout.take().expect("stdout pipe");
     let mut srv = ChildServer { child, port: 0 };
@@ -2141,6 +2168,10 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     assert!(first_line.contains("--skip-git-repo-check"));
     assert!(first_line.contains("-m gpt-5.4"));
     assert!(first_line.contains("-c model_reasoning_effort=high"));
+    assert!(
+        first_line.contains("apiKey=present"),
+        "expected synthetic OPENAI_API_KEY on host turn, got: {first_line}"
+    );
 
     let (status, bot) = http_req(
         port,
@@ -2224,19 +2255,26 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error["error"]["code"], "model_unavailable");
     let mut subscription_id = String::new();
-    for mode in ["api_key", "subscription_cli"] {
+    for (mode, profile_dir) in [
+        ("api_key", "profiles/api-key"),
+        ("subscription_cli", "profiles/paid"),
+    ] {
         let (status, response) = http_req(
             port,
             Method::POST,
             "/api/provider-accounts",
             Some(json!({
                 "label": mode, "providerKind": "codex", "authMode": mode,
-                "profileIsolation": "isolated_dir", "profileDir": "profiles/paid"
+                "profileIsolation": "isolated_dir", "profileDir": profile_dir
             })),
         )
         .await
         .unwrap();
-        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "create provider account ({mode}) failed: {response}"
+        );
         if mode == "subscription_cli" {
             subscription_id = response["id"].as_str().unwrap().to_owned();
         }

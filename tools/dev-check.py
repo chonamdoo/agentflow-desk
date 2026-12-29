@@ -1831,15 +1831,33 @@ def passed_test_count(output):
     return sum(int(count) for count in TEST_RESULT_RE.findall(output))
 
 
+CARGO_VALUE_FLAGS = frozenset({
+    "-p", "--package", "--exclude", "-m", "--manifest-path", "--bin", "--example",
+    "--bench", "--test", "-F", "--features", "--target", "--profile",
+    "--config", "-j", "--jobs", "--message-format", "--color",
+    "--target-dir", "-Z",
+})
+
+
 def test_filters(args):
-    if "--" not in args:
-        return []
-    tail = iter(args[args.index("--") + 1:])
+    if "--" in args:
+        sep = args.index("--")
+        before, after = args[:sep], args[sep + 1:]
+    else:
+        before, after = args, []
     filters = []
+    head = iter(before)
+    for arg in head:
+        if arg in CARGO_VALUE_FLAGS:
+            next(head, None)
+        elif arg and not arg.startswith("-"):
+            filters.append(arg)
+            break
+    tail = iter(after)
     for arg in tail:
         if arg in ("--test-threads", "--format", "--color", "--skip", "--logfile"):
             next(tail, None)
-        elif not arg.startswith("-"):
+        elif arg and not arg.startswith("-"):
             filters.append(arg)
     return filters
 
@@ -1965,7 +1983,7 @@ def _infer_scope(task, args):
         return "targeted"
     if extract_leaf_packages(args):
         return "targeted"
-    if "--" in args and any(arg and not arg.startswith("-") for arg in args[args.index("--") + 1:]):
+    if task in ("server", "gpui") and test_filters(args):
         return "targeted"
     return "full"
 
@@ -2088,6 +2106,7 @@ def _flush_call_metrics(call):
     if not steps:
         return
     scope = call["scope"]
+    aborted_layers = call.get("aborted_layers") or {}
     call_wall_s = round(max(0.0, time.monotonic() - call["start"]), 3)
     by_layer = {}
     for step in steps:
@@ -2097,7 +2116,11 @@ def _flush_call_metrics(call):
         by_layer.setdefault(layer, []).append(step)
     if not by_layer:
         return
-    single_layer = len(by_layer) == 1 and len(steps) == len(next(iter(by_layer.values())))
+    single_layer = (
+        len(by_layer) == 1
+        and len(steps) == len(next(iter(by_layer.values())))
+        and not aborted_layers
+    )
     for layer, items in by_layer.items():
         all_cached = all(item.get("cached") is True for item in items)
         timed_out_item = next((item for item in items if item.get("exit") == 75), None)
@@ -2105,7 +2128,7 @@ def _flush_call_metrics(call):
             (item for item in items if _is_plain_int(item.get("exit")) and item["exit"] not in (0, 75)),
             None,
         )
-        aborted_exit = call.get("aborted_exit")
+        aborted_exit = aborted_layers.get(layer)
         if timed_out_item is not None:
             exit_code = 75
         elif failed_item is not None:
@@ -2116,6 +2139,7 @@ def _flush_call_metrics(call):
             exit_code = 0
         else:
             exit_code = None
+        is_cached = all_cached and (exit_code is None or exit_code == 0)
         relevant = items if all_cached else [item for item in items if item.get("cached") is not True]
         waits = [_finite_nonneg(item.get("wait_s")) for item in relevant]
         wait_s = round(sum(waits), 3) if waits and all(val is not None for val in waits) else None
@@ -2133,7 +2157,7 @@ def _flush_call_metrics(call):
             "task": layer,
             "lane": TASKS[layer][0],
             "scope": scope,
-            "cached": all_cached,
+            "cached": is_cached,
         }
         if exit_code is not None:
             agg["exit"] = exit_code
@@ -2146,7 +2170,13 @@ def _flush_call_metrics(call):
             agg["pressure"] = max(pressures)
         if timed_out_item is not None and "waiting_for" in timed_out_item:
             agg["waiting_for"] = timed_out_item["waiting_for"]
-        record_metric(agg)
+        cleaned = sanitize_metric(agg)
+        if cleaned is None:
+            continue
+        try:
+            record_metric(cleaned)
+        except Exception:
+            pass
 
 
 def _empty_layer_bucket():
@@ -2352,14 +2382,22 @@ def print_metrics_summary(days=None, target_dir=None, stream=None):
 
 def report(**fields):
     entry = {"event": "af-dev-check", "timestamp": int(time.time()), **fields}
-    print(json.dumps(entry), file=sys.stderr, flush=True)
+    try:
+        print(json.dumps(entry), file=sys.stderr, flush=True)
+    except OSError:
+        pass
     metric = entry
     if "scope" not in metric and _CURRENT_SCOPE in METRICS_SCOPES:
         metric = {**metric, "scope": _CURRENT_SCOPE}
     if _ACTIVE_CALL is not None:
         _ACTIVE_CALL["steps"].append(metric)
     else:
-        record_metric(metric)
+        cleaned = sanitize_metric(metric)
+        if cleaned is not None:
+            try:
+                record_metric(cleaned)
+            except Exception:
+                pass
 
 
 def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None, require_passed=False):
@@ -2378,8 +2416,10 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
         command = configure_nightly(task, command, args, env)
     prev_scope = _CURRENT_SCOPE
     _CURRENT_SCOPE = _infer_scope(task, args) if _ACTIVE_CALL is None else _ACTIVE_CALL["scope"]
+    start = time.monotonic()
+    admitted = None
+    reported = False
     try:
-        start = time.monotonic()
         tools = toolchain(task, env, args) if cacheable(task, args) else None
         with ExitStack() as stack:
             try:
@@ -2390,6 +2430,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                     waited = round(time.monotonic() - start, 3)
                     if spent is not None:
                         spent.append(waited)
+                    reported = True
                     report(task=task, lane=lane, cached=True, exit=0, wait_s=waited)
                     return 0
                 observe_dest = None
@@ -2400,6 +2441,7 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
                 scope = client_scope(task) if lane == "client" else rust_target_scope(task, env)
                 level, shared = admit(stack, folder, lane, parallel, start + wait, scope=scope)
             except TimeoutError as exc:
+                reported = True
                 report(task=task, waiting_for=str(exc), wait_s=round(time.monotonic() - start, 3), exit=75)
                 return 75
             admitted = time.monotonic()
@@ -2424,12 +2466,32 @@ def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None
             if record and code == 0 and fingerprint(task, args, tools, require_passed=require_passed) == key:
                 mark(record)
         extra_report = {"sccache": sccache_enabled} if lane == "rust" else {}
+        reported = True
         report(task=task, lane=lane, cached=False, shared=shared, pressure=level, exit=code,
                wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
                cpu_s=cpu, max_rss_bytes=rss, **extra_report)
         if lane == "rust":
             start_sweep()
         return code
+    except BaseException as exc:
+        if not reported:
+            now = time.monotonic()
+            abort_fields = {
+                "task": task,
+                "lane": lane,
+                "cached": False,
+                "exit": _abort_exit_code(exc),
+            }
+            if admitted is None:
+                abort_fields["wait_s"] = round(max(0.0, now - start), 3)
+            else:
+                abort_fields["wait_s"] = round(max(0.0, admitted - start), 3)
+                abort_fields["run_s"] = round(max(0.0, now - admitted), 3)
+            try:
+                report(**abort_fields)
+            except BaseException:
+                pass
+        raise
     finally:
         _CURRENT_SCOPE = prev_scope
 
@@ -2440,6 +2502,25 @@ def _abort_exit_code(exc):
     if isinstance(exc, SystemExit) and _is_plain_int(exc.code) and exc.code != 0:
         return exc.code
     return 1
+
+
+def _record_call_abort(call, task, step_start_len, exc):
+    layer = METRICS_LAYERS.get(task)
+    if layer is None:
+        return
+    aborted_exit = _abort_exit_code(exc)
+    if len(call["steps"]) == step_start_len:
+        call["steps"].append({
+            "event": "af-dev-check",
+            "timestamp": int(time.time()),
+            "task": task,
+            "lane": TASKS[task][0],
+            "scope": call["scope"],
+            "cached": False,
+            "exit": aborted_exit,
+        })
+    else:
+        call["aborted_layers"][layer] = aborted_exit
 
 
 def run_changed(args, wait, force):
@@ -2468,20 +2549,22 @@ def run_changed(args, wait, force):
               file=sys.stderr, flush=True)
         return 1
     spent = []
-    call = {"scope": "targeted", "start": time.monotonic(), "steps": [], "aborted_exit": None}
+    call = {"scope": "targeted", "start": time.monotonic(), "steps": [], "aborted_layers": {}}
     prev_call = _ACTIVE_CALL
     _ACTIVE_CALL = call
     try:
         for task, step_args in steps:
-            extra = {"require_passed": True} if task == "server" else {}
-            parallel = parallel_eligible(task, step_args, in_changed=True)
-            code = run(task, step_args, max(0, wait - sum(spent)), parallel, force=force, spent=spent, **extra)
+            step_start_len = len(call["steps"])
+            try:
+                extra = {"require_passed": True} if task == "server" else {}
+                parallel = parallel_eligible(task, step_args, in_changed=True)
+                code = run(task, step_args, max(0, wait - sum(spent)), parallel, force=force, spent=spent, **extra)
+            except BaseException as exc:
+                _record_call_abort(call, task, step_start_len, exc)
+                raise
             if code:
                 return code
         return 0
-    except BaseException as exc:
-        call["aborted_exit"] = _abort_exit_code(exc)
-        raise
     finally:
         _ACTIVE_CALL = prev_call
         _flush_call_metrics(call)
@@ -2501,18 +2584,20 @@ def run_changed_full(args, wait, force):
         "skipped_full_server": False,
     }), file=sys.stderr, flush=True)
     spent = []
-    call = {"scope": "full", "start": time.monotonic(), "steps": [], "aborted_exit": None}
+    call = {"scope": "full", "start": time.monotonic(), "steps": [], "aborted_layers": {}}
     prev_call = _ACTIVE_CALL
     _ACTIVE_CALL = call
     try:
         for task in plan:
-            code = run(task, CHANGED_ARGS.get(task, []), max(0, wait - sum(spent)), False, force=force, spent=spent)
+            step_start_len = len(call["steps"])
+            try:
+                code = run(task, CHANGED_ARGS.get(task, []), max(0, wait - sum(spent)), False, force=force, spent=spent)
+            except BaseException as exc:
+                _record_call_abort(call, task, step_start_len, exc)
+                raise
             if code:
                 return code
         return 0
-    except BaseException as exc:
-        call["aborted_exit"] = _abort_exit_code(exc)
-        raise
     finally:
         _ACTIVE_CALL = prev_call
         _flush_call_metrics(call)

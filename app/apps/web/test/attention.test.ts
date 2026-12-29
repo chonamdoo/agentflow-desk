@@ -11,7 +11,7 @@ import {
   nativeNotificationContent,
   toolApprovalInboxId,
 } from "@/lib/attention/blocking";
-import { fakeEffects, snapshot } from "./attention-fixtures";
+import { created, fakeEffects, inboxItem, snapshot } from "./attention-fixtures";
 
 /**
  * Drive the attention logic the way the app does: apply each live event to the snapshot, hand
@@ -404,5 +404,81 @@ describe("session tool approval attention", () => {
     expect(effects.showToast).toHaveBeenCalledTimes(1);
     expect(effects.setFavicon).toHaveBeenLastCalledWith(false);
     expect(effects.setBadge).toHaveBeenLastCalledWith(0);
+  });
+});
+
+describe("visible question toast suppression", () => {
+  it("suppresses and dismisses only the matching sessionId and requestId", () => {
+    const effects = toolEffects();
+    const attention = createAttention(effects);
+    const matching = inboxItem("inb-q-match", "question", {
+      sessionId: "s1",
+      requestId: "req-1",
+    });
+    const pmWorkQuestion = inboxItem("inb-q-wreq", "question", {
+      sessionId: "s1",
+      requestId: "wreq-1",
+    });
+    const otherSession = inboxItem("inb-q-other", "question", {
+      sessionId: "s2",
+      requestId: "req-1",
+    });
+
+    attention.sync(snapshot(1, []), true);
+    attention.onEvent(created(2, pmWorkQuestion), snapshot(2, [pmWorkQuestion]));
+    attention.onEvent(created(3, otherSession), snapshot(3, [pmWorkQuestion, otherSession]));
+    attention.onEvent(created(4, matching), snapshot(4, [pmWorkQuestion, otherSession, matching]));
+    expect(effects.showToast).toHaveBeenCalledTimes(3);
+
+    attention.setVisibleQuestion({ sessionId: "s1", requestId: "req-1" });
+    expect(effects.dismissToast).toHaveBeenCalledTimes(1);
+    expect(effects.dismissToast).toHaveBeenCalledWith("inb-q-match");
+
+    const laterMatching = inboxItem("inb-q-match-2", "question", {
+      sessionId: "s1",
+      requestId: "req-1",
+    });
+    attention.onEvent(created(5, laterMatching), snapshot(5, [pmWorkQuestion, otherSession, matching, laterMatching]));
+    expect(effects.showToast).toHaveBeenCalledTimes(3);
+
+    const laterPm = inboxItem("inb-q-wreq-2", "question", {
+      sessionId: "s1",
+      requestId: "wreq-2",
+    });
+    attention.onEvent(created(6, laterPm), snapshot(6, [pmWorkQuestion, otherSession, matching, laterMatching, laterPm]));
+    expect(effects.showToast).toHaveBeenCalledTimes(4);
+    expect(effects.showToast).toHaveBeenLastCalledWith(laterPm, { offerNotifications: false });
+  });
+
+  it("keeps question toast when no question card is rendered on the session", () => {
+    const effects = toolEffects();
+    const attention = createAttention(effects);
+    const historyHidden = inboxItem("inb-q-history", "question", {
+      sessionId: "s1",
+      requestId: "req-1",
+    });
+
+    attention.sync(snapshot(1, []), true);
+    attention.setVisibleQuestion(null);
+    attention.onEvent(created(2, historyHidden), snapshot(2, [historyHidden]));
+    expect(effects.showToast).toHaveBeenCalledTimes(1);
+    expect(effects.showToast).toHaveBeenCalledWith(historyHidden, { offerNotifications: false });
+    expect(effects.dismissToast).not.toHaveBeenCalled();
+  });
+
+  it("preserves question toast for a different session even with the same requestId", () => {
+    const effects = toolEffects();
+    const attention = createAttention(effects);
+    const other = inboxItem("inb-q-s2", "question", {
+      sessionId: "s2",
+      requestId: "req-shared",
+    });
+
+    attention.sync(snapshot(1, []), true);
+    attention.setVisibleQuestion({ sessionId: "s1", requestId: "req-shared" });
+    attention.onEvent(created(2, other), snapshot(2, [other]));
+    expect(effects.showToast).toHaveBeenCalledTimes(1);
+    expect(effects.showToast).toHaveBeenCalledWith(other, { offerNotifications: false });
+    expect(effects.dismissToast).not.toHaveBeenCalled();
   });
 });

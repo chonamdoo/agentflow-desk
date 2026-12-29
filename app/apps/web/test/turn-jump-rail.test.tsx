@@ -336,6 +336,203 @@ describe("turn extraction", () => {
     });
   });
 
+  it("updates cached turn text when labels change or an item is replaced", () => {
+    const ts = "2026-12-29T00:00:00.000Z";
+    const enLabels: TurnRailLabels = {
+      streaming: "Writing reply…",
+      working: "Working…",
+      failed: "Reply failed",
+      interrupted: "Interrupted",
+      noReply: "No reply",
+      toolOnlyTitle: "Tool work",
+      replyFallbackTitle: "Reply",
+      attachmentOnly: (name, count) => `${name} +${count}`,
+      attachmentCount: (count) => `${count} attachments`,
+    };
+    const userNormal = {
+      kind: "user_message",
+      id: "u1",
+      status: "completed",
+      input: { text: "  첫   질문\n입니다  ", attachments: [] },
+    } as Item;
+    const assistantNormal = {
+      kind: "assistant_message",
+      id: "a1",
+      status: "completed",
+      text: "  첫   답변\n내용  ",
+    } as Item;
+    const wakeUser = {
+      kind: "user_message",
+      id: "u2",
+      status: "completed",
+      input: { text: "Automatic wake-up for the updates above.", attachments: [] },
+    } as Item;
+    const emptyWithAttachment = {
+      kind: "user_message",
+      id: "u3",
+      status: "completed",
+      input: {
+        text: "   ",
+        attachments: [
+          {
+            type: "file",
+            name: "a.md",
+            source: { type: "artifact", artifactId: "art-a" },
+          },
+          {
+            type: "file",
+            name: "b.md",
+            source: { type: "artifact", artifactId: "art-b" },
+          },
+        ],
+      },
+    } as Item;
+    const makeSnapshot = (u1: Item, a1: Item): SessionSnapshot => ({
+      session: makeSession({
+        id: "s-cache",
+        projectId: "p1",
+        purpose: "turn rail cache test",
+        workKey: "test:turn-rail-cache",
+        title: "Cache Test",
+        role: "worker",
+        status: "running",
+        rootThreadId: "th1",
+        model: "m1",
+        provider: "codex",
+        createdAt: ts,
+        updatedAt: ts,
+      }),
+      seq: 1,
+      earlierTurns: 0,
+      hasMoreTurns: false,
+      threads: [
+        {
+          id: "th1",
+          sessionId: "s-cache",
+          parentThreadId: null,
+          parentItemId: null,
+          title: null,
+          agentType: null,
+          createdAt: ts,
+        },
+      ],
+      turns: [
+        {
+          id: "t1",
+          sessionId: "s-cache",
+          threadId: "th1",
+          status: "completed",
+          startedAt: ts,
+          completedAt: ts,
+          error: null,
+        },
+        {
+          id: "t2",
+          sessionId: "s-cache",
+          threadId: "th1",
+          status: "completed",
+          startedAt: ts,
+          completedAt: ts,
+          error: null,
+        },
+        {
+          id: "t3",
+          sessionId: "s-cache",
+          threadId: "th1",
+          status: "completed",
+          startedAt: ts,
+          completedAt: ts,
+          error: null,
+        },
+      ],
+      items: [
+        {
+          sessionId: "s-cache",
+          position: 1,
+          turnId: "t1",
+          threadId: "th1",
+          createdAt: ts,
+          updatedAt: ts,
+          item: u1,
+        },
+        {
+          sessionId: "s-cache",
+          position: 2,
+          turnId: "t1",
+          threadId: "th1",
+          createdAt: ts,
+          updatedAt: ts,
+          item: a1,
+        },
+        {
+          sessionId: "s-cache",
+          position: 3,
+          turnId: "t2",
+          threadId: "th1",
+          createdAt: ts,
+          updatedAt: ts,
+          item: wakeUser,
+        },
+        {
+          sessionId: "s-cache",
+          position: 4,
+          turnId: "t3",
+          threadId: "th1",
+          createdAt: ts,
+          updatedAt: ts,
+          item: emptyWithAttachment,
+        },
+      ],
+    });
+
+    const firstTranscript = transcriptFromSnapshot(makeSnapshot(userNormal, assistantNormal));
+    const firstRows = buildTimeline(firstTranscript, "th1");
+    const first = extractSessionTurnItems({
+      rows: firstRows,
+      transcript: firstTranscript,
+      sessionId: "s-cache",
+      threadId: "th1",
+      labels: LABELS,
+    });
+    expect(first[0]).toMatchObject({ title: "첫 질문 입니다", preview: "첫 답변 내용" });
+    expect(first[1]).toMatchObject({ title: "a.md 외 1개", preview: "표시할 답변 없음" });
+
+    const relabeled = extractSessionTurnItems({
+      rows: firstRows,
+      transcript: firstTranscript,
+      sessionId: "s-cache",
+      threadId: "th1",
+      labels: enLabels,
+    });
+    expect(relabeled[1]).toMatchObject({ title: "a.md +1", preview: "No reply" });
+
+    const replacedTranscript = transcriptFromSnapshot(
+      makeSnapshot(
+        {
+          kind: "user_message",
+          id: "u1",
+          status: "completed",
+          input: { text: "교체된 질문", attachments: [] },
+        } as Item,
+        {
+          kind: "assistant_message",
+          id: "a1",
+          status: "completed",
+          text: "교체된 답변",
+        } as Item,
+      ),
+    );
+    const replaced = extractSessionTurnItems({
+      rows: buildTimeline(replacedTranscript, "th1"),
+      transcript: replacedTranscript,
+      sessionId: "s-cache",
+      threadId: "th1",
+      labels: enLabels,
+    });
+    expect(replaced[0]).toMatchObject({ title: "교체된 질문", preview: "교체된 답변" });
+    expect(replaced[1]).toMatchObject({ title: "a.md +1", preview: "No reply" });
+  });
+
   it("extracts 1:1 bot turns and excludes orphan replies, other conversations, and temp IDs", () => {
     const items = extractBotTurnItems({
       messages: [
@@ -766,7 +963,7 @@ describe("TurnJumpRail component", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("switches to beside mode at W >= 1224 and hides below W = 792", () => {
+  it("switches to beside mode at W >= 1224 and falls back to mobile drawer below W = 792", () => {
     const items = makeItems(3);
     const wide = makeMockBox(1400, 600);
     const { rerender } = render(
@@ -792,7 +989,9 @@ describe("TurnJumpRail component", () => {
         onJump={() => {}}
       />,
     );
-    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("hidden");
+    expect(screen.getByTestId("turn-jump-rail").getAttribute("data-mode")).toBe("mobile");
+    expect(screen.queryByTestId("turn-rail-slider")).toBeNull();
+    expect(screen.getByTestId("turn-rail-mobile-trigger")).toBeTruthy();
   });
 
   it("drills down into buckets for >120 turns and returns via Previous range button", () => {

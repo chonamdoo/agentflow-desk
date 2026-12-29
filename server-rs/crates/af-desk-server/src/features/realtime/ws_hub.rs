@@ -261,12 +261,14 @@ where
             let mut events = d.list_events_in_range(since, target, EVENT_DRAIN_PAGE_SIZE)?;
             let page_len = events.len();
             let last_raw_seq = events.last().map(|ev| ev.seq);
-            let aliases = crate::features::read_api::registry::Registry::aliases(d)?;
+            let aliases = std::cell::OnceCell::new();
             if drain_viewer.needs_event_filter(&drain_scope) {
+                let view =
+                    crate::features::read_api::registry::Registry::cached_aliases(d, &aliases)?;
                 events.retain_mut(|ev| {
                     crate::mobile_project_scope::filter_persisted_ws_event_for_viewer(
                         d,
-                        &aliases,
+                        view,
                         &drain_scope,
                         drain_viewer,
                         ev,
@@ -322,7 +324,7 @@ where
                 &mut events,
                 drain_subagent_control.as_deref(),
                 is_replay,
-            );
+            )?;
             if let Some(dir) = drain_data_dir.as_deref() {
                 crate::policy_shadow::enrich_session_events_effective_autonomy(
                     d,
@@ -331,7 +333,11 @@ where
                     is_replay,
                 );
             }
-            crate::features::read_api::registry::Registry::events(d, &mut events)?;
+            crate::features::read_api::registry::Registry::events_with_aliases(
+                d,
+                &mut events,
+                &aliases,
+            )?;
             Ok((events, last_raw_seq, page_len))
         })
         .await

@@ -18,7 +18,7 @@ const READING_COLUMN_WIDTH = 680;
 const RAIL_OUTER_MARGIN = 8;
 export const RAIL_HIT_WIDTH = 40;
 const RAIL_BRIDGE_WIDTH = 8;
-const MIN_RAIL_GAP = RAIL_OUTER_MARGIN + RAIL_HIT_WIDTH + RAIL_BRIDGE_WIDTH;
+export const MIN_RAIL_GAP = RAIL_OUTER_MARGIN + RAIL_HIT_WIDTH + RAIL_BRIDGE_WIDTH;
 const MIN_CARD_WIDTH = 208;
 const MAX_CARD_WIDTH = 288;
 const MIN_BESIDE_GAP =
@@ -385,29 +385,49 @@ function rowThreadId(row: TimelineRow, transcript: TranscriptState, fallback: st
   return (firstEntry && transcript.items[firstEntry.id]?.threadId) || fallback;
 }
 
+type UserItem = Extract<TimelineRow, { type: "user" }>["item"];
+type AssistantItem = Extract<TimelineRow, { type: "assistant" }>["item"];
+
+const userTitleTextCache = new WeakMap<UserItem, string | null>();
+const assistantPreviewCache = new WeakMap<AssistantItem, string>();
+
 function extractUserTitle(
   row: Extract<TimelineRow, { type: "user" }>,
   labels: TurnRailLabels,
 ): string | null {
-  const folded = foldDigest(row.item.input.text);
-  const attachments = row.item.input.attachments;
-  if (folded.wake && attachments.length === 0) return null;
-  const sender = splitSender(folded.text, row.item.input.from);
-  const raw = row.item.sideChatDelivery ? folded.text.replace(SIDE_CHAT_HEADER, "") : sender.text;
-  const clean = normalizeInlineText(raw);
-  if (clean.length > 0) return truncateGraphemes(clean, TITLE_MAX_GRAPHEMES);
-  const attachmentLabel = formatAttachmentTitle(attachments, labels);
+  const { item } = row;
+  let cached = userTitleTextCache.get(item);
+  if (cached === undefined) {
+    const folded = foldDigest(item.input.text);
+    if (folded.wake && item.input.attachments.length === 0) {
+      cached = null;
+    } else {
+      const sender = splitSender(folded.text, item.input.from);
+      const raw = item.sideChatDelivery ? folded.text.replace(SIDE_CHAT_HEADER, "") : sender.text;
+      const clean = normalizeInlineText(raw);
+      cached = clean.length > 0 ? truncateGraphemes(clean, TITLE_MAX_GRAPHEMES) : "";
+    }
+    userTitleTextCache.set(item, cached);
+  }
+  if (cached === null) return null;
+  if (cached.length > 0) return cached;
+  const attachmentLabel = formatAttachmentTitle(item.input.attachments, labels);
   if (attachmentLabel) return truncateGraphemes(attachmentLabel, TITLE_MAX_GRAPHEMES);
   return null;
 }
 
 function extractAssistantPreview(row: Extract<TimelineRow, { type: "assistant" }>): string {
-  const { genuiBlocks, text } = row.item;
+  const { item } = row;
+  const cached = assistantPreviewCache.get(item);
+  if (cached !== undefined) return cached;
+  const { genuiBlocks, text } = item;
   const decisionBlocks = (genuiBlocks ?? []).filter((block) => block.block.kind !== "report");
   const rendered = decisionBlocks.length > 0 ? renderableDecisionEntries(decisionBlocks) : [];
   const stripped = rendered.length > 0 ? stripRenderedA2UiFences(text, rendered) : text;
   const clean = normalizeInlineText(stripped);
-  return truncateGraphemes(clean, PREVIEW_MAX_GRAPHEMES);
+  const preview = truncateGraphemes(clean, PREVIEW_MAX_GRAPHEMES);
+  assistantPreviewCache.set(item, preview);
+  return preview;
 }
 
 export function extractSessionTurnItems({
@@ -517,19 +537,25 @@ export function extractSessionTurnItems({
     const isStreaming = draft.streaming || draft.turnStatus === "running";
     const title =
       draft.userTitle ||
-      (draft.assistantPreview ? labels.replyFallbackTitle : labels.toolOnlyTitle);
+      truncateGraphemes(
+        draft.assistantPreview ? labels.replyFallbackTitle : labels.toolOnlyTitle,
+        TITLE_MAX_GRAPHEMES,
+      );
     const preview =
       draft.assistantPreview ||
-      (isStreaming
-        ? isWorking
-          ? labels.working
-          : labels.streaming
-        : draft.toolSummary ||
-          (draft.turnStatus === "failed"
-            ? labels.failed
-            : draft.turnStatus === "interrupted"
-              ? labels.interrupted
-              : labels.noReply));
+      truncateGraphemes(
+        isStreaming
+          ? isWorking
+            ? labels.working
+            : labels.streaming
+          : draft.toolSummary ||
+              (draft.turnStatus === "failed"
+                ? labels.failed
+                : draft.turnStatus === "interrupted"
+                  ? labels.interrupted
+                  : labels.noReply),
+        PREVIEW_MAX_GRAPHEMES,
+      );
     items.push({
       id: `${sessionId}:${threadId}:${draft.turnId}`,
       scope: "session",
@@ -539,8 +565,8 @@ export function extractSessionTurnItems({
       rowKey: draft.anchorRow.rowKey,
       firstRowIndex: draft.firstRowIndex,
       lastRowIndex: draft.lastRowIndex,
-      title: truncateGraphemes(title, TITLE_MAX_GRAPHEMES),
-      preview: truncateGraphemes(preview, PREVIEW_MAX_GRAPHEMES),
+      title,
+      preview,
       streaming: isStreaming || isWorking,
       workingOnly: isWorking,
       bookmarkRef: isConfirmedId(draft.turnId)

@@ -4102,6 +4102,10 @@ this.spawn_computer_action(cx, async move {
                     false,
                     palette,
                     |this, _, cx| {
+                        if !this.is_capability_available(CapabilityId::BotsComputerControl) {
+                            cx.notify();
+                            return;
+                        }
                         if let Some((client, _)) = this.backend_client_and_runtime() {
                             let lang = this.display_lang;
 this.spawn_computer_action(cx, async move {
@@ -4135,6 +4139,10 @@ this.spawn_computer_action(cx, async move {
                     false,
                     palette,
                     |this, _, cx| {
+                        if !this.is_capability_available(CapabilityId::BotsComputerControl) {
+                            cx.notify();
+                            return;
+                        }
                         if let Some((client, _)) = this.backend_client_and_runtime() {
                             let lang = this.display_lang;
 this.spawn_computer_action(cx, async move {

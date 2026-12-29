@@ -3367,6 +3367,7 @@ pub struct DeskApp {
     project_archive_focus: FocusHandle,
     settings_focus: FocusHandle,
     pending_settings_focus: bool,
+    settings_focus_deferred: bool,
     automations_pane: Entity<AutomationsPane>,
     factory_incidents_pane: Entity<FactoryIncidentsPane>,
     studios_think_pane: Entity<StudiosThinkPane>,
@@ -7107,6 +7108,7 @@ impl DeskApp {
             project_archive_focus: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
             pending_settings_focus: false,
+            settings_focus_deferred: false,
             automations_pane,
             factory_incidents_pane,
             studios_think_pane,
@@ -11445,7 +11447,14 @@ impl DeskApp {
 
     fn open_settings_overlay(&mut self, page: Option<SettingsPage>, cx: &mut Context<Self>) {
         self.usage_overlay.close();
+        if self.show_target_switcher_menu {
+            self.show_target_switcher_menu = false;
+            self.remote_access.keeps_new_draft = false;
+        }
         self.settings_open = true;
+        if self.non_settings_modal_open() {
+            self.settings_focus_deferred = true;
+        }
         self.settings_search_query.clear();
         self.settings_search_input.update(cx, |input, cx| {
             input.clear(cx);
@@ -11476,6 +11485,47 @@ impl DeskApp {
         self.settings_search_input.update(cx, |input, cx| {
             input.finalize_composition(cx);
         });
+    }
+
+    fn workspace_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+        match self.center_mode {
+            CenterMode::Home | CenterMode::Project => {
+                Some(self.thread_pane.read(cx).focus_handle.clone())
+            }
+            CenterMode::Confirm => Some(self.inbox_pane.read(cx).focus_handle.clone()),
+            CenterMode::Bots => Some(self.bots_pane.read(cx).focus_handle.clone()),
+            CenterMode::Connections => Some(self.connections_pane.read(cx).focus_handle.clone()),
+            CenterMode::AgentConfig => Some(self.agent_config_pane.read(cx).focus_handle.clone()),
+            CenterMode::Schedule => Some(self.schedule_pane.read(cx).focus_handle.clone()),
+            CenterMode::HealthStudio => Some(self.health_studio_pane.read(cx).focus_handle.clone()),
+            CenterMode::Reports => Some(self.reports_pane.read(cx).focus_handle.clone()),
+            CenterMode::Automations => Some(self.automations_pane.read(cx).focus_handle.clone()),
+            CenterMode::FactoryIncidents => {
+                Some(self.factory_incidents_pane.read(cx).focus_handle.clone())
+            }
+            CenterMode::StudiosThink => Some(self.studios_think_pane.read(cx).focus_handle.clone()),
+            CenterMode::Settings | CenterMode::WorkspaceEmpty | CenterMode::Setup => None,
+        }
+    }
+
+    fn capture_settings_return_focus(&mut self, window: &Window, cx: &App) {
+        if self.settings_return_focus.is_some() {
+            return;
+        }
+        if self.settings_focus_deferred {
+            self.settings_return_focus = self.workspace_focus_handle(cx);
+            return;
+        }
+        let current_focus = window.focused(cx);
+        let inside_settings = self.settings_focus.contains_focused(window, cx)
+            || self
+                .settings_search_input
+                .read(cx)
+                .focus_handle
+                .is_focused(window);
+        if !inside_settings {
+            self.settings_return_focus = current_focus;
+        }
     }
 
     fn is_focus_inside_settings(&self, window: &Window, cx: &App) -> bool {
@@ -11526,6 +11576,7 @@ impl DeskApp {
         self.settings_open = false;
         self.pending_settings_focus = false;
         self.pending_settings_search_focus = false;
+        self.settings_focus_deferred = false;
         self.end_settings_editing(cx);
         self.settings_search_query.clear();
         self.settings_search_input.update(cx, |input, cx| {
@@ -21569,8 +21620,7 @@ impl DeskApp {
                         cx.notify();
                     });
                     self.bots_pane.update(cx, |p, cx| {
-                        p.model_favorites = favorites.clone();
-                        cx.notify();
+                        p.set_model_favorites(favorites.clone(), cx);
                     });
                     self.new_session_modal.update(cx, |m, cx| {
                         m.model_favorites = favorites.clone();
@@ -22883,8 +22933,7 @@ impl DeskApp {
                 cx.notify();
             });
             self.bots_pane.update(cx, |p, cx| {
-                p.model_favorites = snap_favorites.clone();
-                cx.notify();
+                p.set_model_favorites(snap_favorites.clone(), cx);
             });
             self.new_session_modal.update(cx, |m, cx| {
                 m.owner_autonomy_cap = snap_cap;
@@ -32760,40 +32809,26 @@ impl Render for DeskApp {
         {
             focus.focus(window);
         }
-        if self.pending_settings_search_focus && self.settings_open {
-            self.pending_settings_search_focus = false;
-            self.pending_settings_focus = false;
-            if self.settings_return_focus.is_none() {
-                let current_focus = window.focused(cx);
-                let inside_settings = self.settings_focus.contains_focused(window, cx)
-                    || self
-                        .settings_search_input
-                        .read(cx)
-                        .focus_handle
-                        .is_focused(window);
-                if !inside_settings {
-                    self.settings_return_focus = current_focus;
-                }
+        if self.settings_open && self.non_settings_modal_open() {
+            if self.pending_settings_search_focus || self.pending_settings_focus {
+                self.settings_focus_deferred = true;
             }
-            self.settings_search_input
-                .read(cx)
-                .focus_handle
-                .focus(window);
-        } else if self.pending_settings_focus && self.settings_open {
-            self.pending_settings_focus = false;
-            if self.settings_return_focus.is_none() {
-                let current_focus = window.focused(cx);
-                let inside_settings = self.settings_focus.contains_focused(window, cx)
-                    || self
-                        .settings_search_input
-                        .read(cx)
-                        .focus_handle
-                        .is_focused(window);
-                if !inside_settings {
-                    self.settings_return_focus = current_focus;
-                }
+        } else if self.settings_open {
+            if self.pending_settings_search_focus {
+                self.pending_settings_search_focus = false;
+                self.pending_settings_focus = false;
+                self.capture_settings_return_focus(window, cx);
+                self.settings_focus_deferred = false;
+                self.settings_search_input
+                    .read(cx)
+                    .focus_handle
+                    .focus(window);
+            } else if self.pending_settings_focus {
+                self.pending_settings_focus = false;
+                self.capture_settings_return_focus(window, cx);
+                self.settings_focus_deferred = false;
+                self.settings_focus.focus(window);
             }
-            self.settings_focus.focus(window);
         }
         if !self.settings_open && self.pending_settings_return_focus {
             self.pending_settings_return_focus = false;
@@ -32834,8 +32869,10 @@ impl Render for DeskApp {
         });
         if self.pending_bot_focus && !starter_modal_open {
             self.pending_bot_focus = false;
-            self.bots_pane
-                .update(cx, |pane, cx| pane.focus_composer(window, cx));
+            if !self.settings_open {
+                self.bots_pane
+                    .update(cx, |pane, cx| pane.focus_composer(window, cx));
+            }
         }
         if self.pending_media_lightbox_focus {
             self.pending_media_lightbox_focus = false;
@@ -32845,8 +32882,10 @@ impl Render for DeskApp {
         }
         if self.pending_thread_focus && !starter_modal_open {
             self.pending_thread_focus = false;
-            self.thread_pane
-                .update(cx, |pane, cx| pane.focus_composer(window, cx));
+            if !self.settings_open {
+                self.thread_pane
+                    .update(cx, |pane, cx| pane.focus_composer(window, cx));
+            }
         }
         if let Some(seq) = self.pending_task_ready_seq.take() {
             let bench_ref = self.bench.clone();

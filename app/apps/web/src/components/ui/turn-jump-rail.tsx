@@ -18,6 +18,7 @@ import {
   EARLIER_SLOT_HEIGHT,
   fisheyeOpacity,
   fisheyeWidth,
+  MIN_RAIL_GAP,
   MIN_RAIL_HEIGHT,
   MOBILE_RAIL_BREAKPOINT,
   pickBucketRepresentativeIndex,
@@ -92,6 +93,7 @@ function measureViewport({
       width: 0,
       height: 0,
       mobileHeight: 0,
+      fallbackHeight: 0,
       topInset: 0,
       bottomInset: 0,
       columnLeft: undefined as number | undefined,
@@ -120,6 +122,7 @@ function measureViewport({
     const clampedBottom = Math.min(baseRect.bottom, window.innerHeight);
     mobileHeight = Math.max(0, Math.min(mobileHeight, clampedBottom - clampedTop));
   }
+  let fallbackHeight = mobileHeight;
   let height = rawHeight;
   let topInset = 0;
   let bottomInset = 0;
@@ -133,6 +136,8 @@ function measureViewport({
   if (baseRect && baseRect.height > 0) {
     let visibleTop = baseRect.top;
     let visibleBottom = baseRect.bottom;
+    let fallbackTop = baseRect.top;
+    let fallbackBottom = baseRect.bottom;
     if (scrollRect && scrollRect.height > 0) {
       visibleTop = Math.max(visibleTop, scrollRect.top);
       visibleBottom = Math.min(visibleBottom, scrollRect.bottom);
@@ -140,6 +145,8 @@ function measureViewport({
     if (typeof window !== "undefined" && window.innerHeight > 0) {
       visibleTop = Math.max(visibleTop, 0);
       visibleBottom = Math.min(visibleBottom, window.innerHeight);
+      fallbackTop = Math.max(fallbackTop, 0);
+      fallbackBottom = Math.min(fallbackBottom, window.innerHeight);
     }
     if (parentEl && typeof window !== "undefined") {
       const { railX } = computeRailLayout({
@@ -166,6 +173,21 @@ function measureViewport({
         if (style.position !== "fixed" && style.position !== "sticky") continue;
         const rect = sibling.getBoundingClientRect();
         if (rect.height <= 0 || rect.width <= 0) continue;
+        if (rect.right > baseRect.left && rect.left < baseRect.right) {
+          if (
+            rect.top <= fallbackTop + 1 &&
+            rect.bottom > fallbackTop &&
+            rect.bottom < fallbackBottom
+          ) {
+            fallbackTop = rect.bottom;
+          } else if (
+            rect.bottom >= fallbackBottom - 1 &&
+            rect.top < fallbackBottom &&
+            rect.top > fallbackTop
+          ) {
+            fallbackBottom = rect.top;
+          }
+        }
         if (rect.right <= railBandLeft || rect.left >= railBandRight) continue;
         if (rect.top <= visibleTop + 1 && rect.bottom > visibleTop && rect.bottom < visibleBottom) {
           visibleTop = rect.bottom;
@@ -179,7 +201,9 @@ function measureViewport({
       }
     }
     visibleBottom = Math.max(visibleTop, visibleBottom);
+    fallbackBottom = Math.max(fallbackTop, fallbackBottom);
     height = Math.max(0, Math.min(rawHeight, visibleBottom - visibleTop));
+    fallbackHeight = Math.max(0, Math.min(mobileHeight, fallbackBottom - fallbackTop));
     topInset = Math.max(0, visibleTop - baseRect.top);
     bottomInset = Math.max(0, baseRect.bottom - visibleBottom);
   }
@@ -187,6 +211,7 @@ function measureViewport({
     width,
     height,
     mobileHeight,
+    fallbackHeight,
     topInset,
     bottomInset,
     columnLeft,
@@ -207,6 +232,7 @@ export interface TurnJumpRailProps {
   readonly onJump: (item: TurnRailItem) => void;
   readonly announcement?: string;
   readonly className?: string;
+  readonly disableDesktopFallback?: boolean;
 }
 
 export function TurnJumpRail(props: TurnJumpRailProps) {
@@ -227,6 +253,7 @@ function TurnJumpRailInner({
   onJump,
   announcement: externalAnnouncement,
   className,
+  disableDesktopFallback = false,
 }: TurnJumpRailProps) {
   const { t } = useI18n();
   const helpId = useId();
@@ -255,6 +282,7 @@ function TurnJumpRailInner({
     width: number;
     height: number;
     mobileHeight: number;
+    fallbackHeight: number;
     topInset: number;
     bottomInset: number;
     columnLeft?: number;
@@ -263,6 +291,7 @@ function TurnJumpRailInner({
     width: 0,
     height: 0,
     mobileHeight: 0,
+    fallbackHeight: 0,
     topInset: 0,
     bottomInset: 0,
     columnLeft: undefined,
@@ -329,6 +358,7 @@ function TurnJumpRailInner({
         prev.width === next.width &&
         prev.height === next.height &&
         prev.mobileHeight === next.mobileHeight &&
+        prev.fallbackHeight === next.fallbackHeight &&
         prev.topInset === next.topInset &&
         prev.bottomInset === next.bottomInset &&
         prev.columnLeft === next.columnLeft &&
@@ -506,13 +536,22 @@ function TurnJumpRailInner({
     );
   }, [exploreGlobalIndex, exploreState, slots]);
 
+  const desktopFallbackMobile =
+    !disableDesktopFallback &&
+    !mobileViewport &&
+    metrics.width > 0 &&
+    items.length >= 2 &&
+    geometry.gap < MIN_RAIL_GAP &&
+    metrics.fallbackHeight >= MIN_RAIL_HEIGHT;
+  const useMobileChrome = mobileViewport || desktopFallbackMobile;
   const mobileVisible =
-    mobileViewport && items.length >= 2 && metrics.mobileHeight >= MIN_RAIL_HEIGHT;
+    (mobileViewport && items.length >= 2 && metrics.mobileHeight >= MIN_RAIL_HEIGHT) ||
+    desktopFallbackMobile;
   const desktopVisible =
-    !mobileViewport && items.length >= 2 && geometry.mode !== "hidden" && vertical.visible;
+    !useMobileChrome && items.length >= 2 && geometry.mode !== "hidden" && vertical.visible;
   const isVisible = desktopVisible;
   const renderedMode = mobileVisible ? "mobile" : desktopVisible ? geometry.mode : "hidden";
-  const hardHidden = mobileViewport || items.length < 2 || geometry.mode === "hidden";
+  const hardHidden = useMobileChrome || items.length < 2 || geometry.mode === "hidden";
 
   if (exploreState?.open && (exploreGlobalIndex < 0 || !desktopVisible)) {
     setExploreState(null);

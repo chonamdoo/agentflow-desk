@@ -270,7 +270,7 @@ public struct EvidenceListView: View {
                         }
                         .padding(.leading, AgentFlowSpace.u3)
                         .padding(.trailing, searchQuery.isEmpty ? AgentFlowSpace.u3 : AgentFlowSpace.u1)
-                        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, maxHeight: AgentFlowComponentSize.composerButton)
+                        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
                         .background(Capsule(style: .continuous).fill(palette.s1))
                         .contentShape(Capsule(style: .continuous))
                         .onTapGesture { searchFocused = true }
@@ -695,10 +695,11 @@ public struct EvidenceListView: View {
                                     .frame(width: AgentFlowComponentSize.iconLg, height: AgentFlowComponentSize.iconLg)
                                 VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                                     Text(project.name)
-                                        .font(.system(size: AgentFlowLegacySpace.v15, weight: .medium))
+                                        .font(AgentFlowFont.ui.weight(.medium))
                                         .foregroundStyle(palette.fg)
                                         .multilineTextAlignment(.leading)
-                                        .lineLimit(1)
+                                        .lineLimit(2)
+                                        .truncationMode(.tail)
                                     Text(
                                         project.needsYouCount > 0
                                             ? "대화 \(project.sessions.count)개 · 확인 필요 \(project.needsYouCount)개"

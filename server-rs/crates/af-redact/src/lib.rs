@@ -25,24 +25,163 @@ pub use spans::{
 };
 pub use unicode::{is_bidi_or_invisible_control, strip_untrusted_control_and_bidi_chars};
 
-pub const KNOWN_PLAINTEXT_SECRET_PREFIXES: &[&str] = &[
-    "sk-ant-",
-    "sk-proj-",
-    "sk-live-",
-    "sk-test-",
-    "sk_live_",
-    "sk_test_",
-    "sk-",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "xoxb-",
-    "xoxp-",
-    "AIza",
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaintextSecretPrefixRule {
+    pub prefix: &'static str,
+    pub runtime_value: bool,
+    pub hyphen_min_tail: usize,
+}
+
+pub const ANTHROPIC_KEY_PREFIX: &str = "sk-ant-";
+
+pub const KNOWN_PLAINTEXT_SECRET_PREFIX_RULES: &[PlaintextSecretPrefixRule] = &[
+    PlaintextSecretPrefixRule {
+        prefix: ANTHROPIC_KEY_PREFIX,
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "sk-proj-",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "sk-live-",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "sk-test-",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "sk_live_",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "sk_test_",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "sk-",
+        runtime_value: true,
+        hyphen_min_tail: 12,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "ghp_",
+        runtime_value: true,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "gho_",
+        runtime_value: true,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "ghu_",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "ghs_",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "ghr_",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "github_pat_",
+        runtime_value: true,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "xoxb-",
+        runtime_value: true,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "xoxp-",
+        runtime_value: true,
+        hyphen_min_tail: 6,
+    },
+    PlaintextSecretPrefixRule {
+        prefix: "AIza",
+        runtime_value: true,
+        hyphen_min_tail: 6,
+    },
 ];
+
+pub const RUNTIME_EXTRA_SECRET_VALUE_PREFIXES: &[&str] = &["-----begin ", "bearer ", "xai-"];
+
+pub const HYPHEN_EXTRA_SECRET_PREFIX_RULES: &[PlaintextSecretPrefixRule] =
+    &[PlaintextSecretPrefixRule {
+        prefix: "cds_",
+        runtime_value: false,
+        hyphen_min_tail: 6,
+    }];
+
+const KNOWN_PLAINTEXT_SECRET_PREFIX_COUNT: usize = KNOWN_PLAINTEXT_SECRET_PREFIX_RULES.len();
+
+const KNOWN_PLAINTEXT_SECRET_PREFIX_ARRAY: [&str; KNOWN_PLAINTEXT_SECRET_PREFIX_COUNT] = {
+    let mut out = [""; KNOWN_PLAINTEXT_SECRET_PREFIX_COUNT];
+    let mut i = 0;
+    while i < KNOWN_PLAINTEXT_SECRET_PREFIX_COUNT {
+        out[i] = KNOWN_PLAINTEXT_SECRET_PREFIX_RULES[i].prefix;
+        i += 1;
+    }
+    out
+};
+
+pub const KNOWN_PLAINTEXT_SECRET_PREFIXES: &[&str] = &KNOWN_PLAINTEXT_SECRET_PREFIX_ARRAY;
+
+fn starts_with_prefix_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn has_prefix_at_start_or_after_space_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    if starts_with_prefix_ignore_ascii_case(text, prefix) {
+        return true;
+    }
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find(' ') {
+        let after_space = offset + rel + 1;
+        if starts_with_prefix_ignore_ascii_case(&text[after_space..], prefix) {
+            return true;
+        }
+        offset = after_space;
+    }
+    false
+}
+
+pub fn has_runtime_secret_value_prefix(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    KNOWN_PLAINTEXT_SECRET_PREFIX_RULES
+        .iter()
+        .filter(|rule| rule.runtime_value)
+        .map(|rule| rule.prefix)
+        .chain(RUNTIME_EXTRA_SECRET_VALUE_PREFIXES.iter().copied())
+        .any(|prefix| has_prefix_at_start_or_after_space_ignore_ascii_case(trimmed, prefix))
+}
+
+pub fn match_hyphen_joined_secret_prefix(text: &str) -> Option<(&'static str, usize)> {
+    KNOWN_PLAINTEXT_SECRET_PREFIX_RULES
+        .iter()
+        .chain(HYPHEN_EXTRA_SECRET_PREFIX_RULES.iter())
+        .filter(|rule| text.starts_with(rule.prefix))
+        .max_by_key(|rule| rule.prefix.len())
+        .map(|rule| (rule.prefix, rule.hyphen_min_tail))
+}
 
 fn has_prefix_at_boundary(text: &str, prefix: &str) -> bool {
     let bytes = text.as_bytes();
@@ -4221,5 +4360,52 @@ mod tests {
                 safe.as_str()
             );
         }
+    }
+
+    #[test]
+    fn runtime_and_hyphen_prefix_rules_preserve_scope_and_longest_match() {
+        for rule in KNOWN_PLAINTEXT_SECRET_PREFIX_RULES {
+            let short = format!("note {}ab", rule.prefix);
+            let covered_by_runtime_prefix = KNOWN_PLAINTEXT_SECRET_PREFIX_RULES
+                .iter()
+                .any(|other| other.runtime_value && rule.prefix.starts_with(other.prefix));
+            assert_eq!(
+                has_runtime_secret_value_prefix(&short),
+                covered_by_runtime_prefix,
+                "prefix={}",
+                rule.prefix
+            );
+            if rule.runtime_value {
+                assert!(has_runtime_secret_value_prefix(&format!(
+                    "{}ab",
+                    rule.prefix
+                )));
+                assert!(has_runtime_secret_value_prefix(&format!(
+                    "note {}ab",
+                    rule.prefix.to_ascii_lowercase()
+                )));
+                assert!(has_runtime_secret_value_prefix(&format!(
+                    "note {}ab",
+                    rule.prefix.to_ascii_uppercase()
+                )));
+            }
+        }
+        assert!(!has_runtime_secret_value_prefix("note ghs_ab"));
+        assert!(!has_runtime_secret_value_prefix("enabled"));
+        assert!(has_runtime_secret_value_prefix("-----BEGIN key"));
+        assert!(has_runtime_secret_value_prefix("note bearer tok"));
+        assert!(has_runtime_secret_value_prefix("note XAI-ab"));
+        assert_eq!(
+            match_hyphen_joined_secret_prefix(&format!("{ANTHROPIC_KEY_PREFIX}123456")),
+            Some((ANTHROPIC_KEY_PREFIX, 6))
+        );
+        assert_eq!(
+            match_hyphen_joined_secret_prefix("sk-123456789012"),
+            Some(("sk-", 12))
+        );
+        assert_eq!(
+            match_hyphen_joined_secret_prefix("cds_123456"),
+            Some(("cds_", 6))
+        );
     }
 }

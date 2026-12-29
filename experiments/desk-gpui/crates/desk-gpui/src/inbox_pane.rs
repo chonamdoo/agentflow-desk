@@ -2361,6 +2361,8 @@ fn render_inbox_row(
         "세부 내용을 확인하려면 카드를 클릭하세요.".to_string()
     } else {
         humanize_approval_reason_ko(&item.body)
+            .replace("\r\n", " ")
+            .replace(['\n', '\r'], " ")
     };
 
     div()

@@ -2477,15 +2477,26 @@ async fn usage_report_labels_match_provider_names_and_keep_stored_ids() {
     fx.finish().await;
 }
 
-fn reseed_provider_model(provider: SupportedProvider) -> (&'static str, i64, i64, i64) {
+fn reseed_provider_model(
+    provider: SupportedProvider,
+) -> (&'static str, &'static str, i64, i64, i64) {
     use af_desk_server::providers::{StreamDialect, TurnOutput};
-    match provider.descriptor().turn.output {
+    let (reported_model, high1, high2, low) = match provider.descriptor().turn.output {
         TurnOutput::Stream(StreamDialect::ClaudeStreamJson) => {
             ("claude-sonnet-4-6", 120_000, 121_000, 20_000)
         }
         TurnOutput::Stream(StreamDialect::CodexJsonl) => ("gpt-5.4", 240_000, 242_000, 20_000),
         TurnOutput::AcpEvents => ("gemini-2.5-pro", 600_000, 605_000, 20_000),
-    }
+    };
+    let session_model = if af_desk_db::read::bundled_price_models_for_provider(provider.id())
+        .iter()
+        .any(|allowed| allowed == reported_model)
+    {
+        reported_model
+    } else {
+        "default"
+    };
+    (session_model, reported_model, high1, high2, low)
 }
 
 fn write_reseed_cli(
@@ -2664,13 +2675,20 @@ async fn threshold_reseed_is_counted_once() {
 
     for provider in SupportedProvider::ALL {
         let id = provider.id();
-        let (model, high1, high2, low) = reseed_provider_model(provider);
+        let (session_model, reported_model, high1, high2, low) = reseed_provider_model(provider);
         let fake_cli = fx.root.join(format!("issue-2689-reseed-{id}-cli.sh"));
         let args_log = fx.root.join(format!("issue-2689-reseed-{id}-args.log"));
-        write_reseed_cli(&fake_cli, &args_log, model, (high1, high2, low, low), false);
+        write_reseed_cli(
+            &fake_cli,
+            &args_log,
+            reported_model,
+            (high1, high2, low, low),
+            false,
+        );
         fx.server.set_test_provider_bin(Some(fake_cli));
 
-        let sid = create_reseed_session(&fx, &format!("reseed-{id}"), provider, model).await;
+        let sid =
+            create_reseed_session(&fx, &format!("reseed-{id}"), provider, session_model).await;
         c58_send_turn(&fx, &sid, "turn 1", 1).await;
         c58_send_turn(&fx, &sid, "turn 2", 2).await;
         c58_send_turn(&fx, &sid, "turn 3", 3).await;
@@ -2707,13 +2725,20 @@ async fn failed_turn_after_a_reseed_is_counted_once() {
 
     for provider in SupportedProvider::ALL {
         let id = provider.id();
-        let (model, high1, high2, low) = reseed_provider_model(provider);
+        let (session_model, reported_model, high1, high2, low) = reseed_provider_model(provider);
         let fake_cli = fx.root.join(format!("issue-2689-failed-{id}-cli.sh"));
         let args_log = fx.root.join(format!("issue-2689-failed-{id}-args.log"));
-        write_reseed_cli(&fake_cli, &args_log, model, (high1, high2, low, low), true);
+        write_reseed_cli(
+            &fake_cli,
+            &args_log,
+            reported_model,
+            (high1, high2, low, low),
+            true,
+        );
         fx.server.set_test_provider_bin(Some(fake_cli));
 
-        let sid = create_reseed_session(&fx, &format!("failed-{id}"), provider, model).await;
+        let sid =
+            create_reseed_session(&fx, &format!("failed-{id}"), provider, session_model).await;
         c58_send_turn(&fx, &sid, "turn 1", 1).await;
 
         let (st, msg2) = fx

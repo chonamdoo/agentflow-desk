@@ -375,14 +375,24 @@ public struct AgentFlowTabBar: View {
     public static let outerHorizontalMargin: CGFloat = AgentFlowLayout.tabBarOuterHorizontalMargin
     public static let trackHeight: CGFloat = activePillHeight + trackInset * 2
 
+    public static func badgeHorizontalOffset(for badgeCount: Int, isPhone: Bool) -> CGFloat {
+        let base: CGFloat = isPhone ? 11 : 13
+        if badgeCount > 99 {
+            return base + AgentFlowSpace.u3
+        }
+        if badgeCount > 9 {
+            return base + AgentFlowSpace.u1_5
+        }
+        return base
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isPhone = layoutTier == .phone && layout == .phone
         let iconSize = isPhone ? Self.phoneIconSize : Self.regularIconSize
-        let badgeOffsetX: CGFloat = isPhone ? 11 : 13
         let badgeOffsetY: CGFloat = isPhone ? -7 : -9
         let pillVerticalInset: CGFloat = isPhone ? Self.selectedPillVerticalInset : 0
-        let trackShape = Capsule(style: .continuous)
+        let trackShape = Capsule(style: .circular)
         let trackFill = palette.tabBarTrack
         let activePillFill = palette.tabBarActivePill
 
@@ -391,6 +401,7 @@ public struct AgentFlowTabBar: View {
                 let title = tab.navigationTitle
                 let selected = tab == selection
                 let badgeCount = tab == .confirmations ? confirmationsBadgeCount : 0
+                let badgeOffsetX = Self.badgeHorizontalOffset(for: badgeCount, isPhone: isPhone)
                 Button {
                     withAnimation(reduceMotion ? nil : AgentFlowMotion.spring) {
                         onSelect(tab)
