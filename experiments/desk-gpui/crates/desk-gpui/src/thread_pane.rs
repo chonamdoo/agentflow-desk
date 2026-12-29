@@ -2719,6 +2719,7 @@ pub struct ThreadPane {
     expanded_file_records: HashSet<String>,
     collapsed_inline_reports: HashSet<String>,
     pub(crate) session_html: crate::session_html_view::SessionHtmlPreviewState,
+    suppress_session_html_close_enter_repeat: bool,
     pub on_load_session_html_preview:
         Option<crate::session_html_view::SessionHtmlPreviewRequestHandler>,
     pub composer: ComposerBuffer,
@@ -3089,6 +3090,7 @@ impl ThreadPane {
             expanded_file_records: HashSet::new(),
             collapsed_inline_reports: HashSet::new(),
             session_html: crate::session_html_view::SessionHtmlPreviewState::default(),
+            suppress_session_html_close_enter_repeat: false,
             on_load_session_html_preview: None,
             composer: ComposerBuffer::new(),
             inline_composer: crate::composer_ux::ComposerInlineState::new(),
@@ -9380,6 +9382,24 @@ impl ThreadPane {
         (self.active_list_state(), self.unread_message_id.as_deref())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn dispatch_key_down_for_test(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_key_down(event, window, cx);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn dispatch_key_up_for_test(&mut self, event: &gpui::KeyUpEvent) {
+        if matches!(event.keystroke.key.as_str(), "enter" | "return") {
+            self.suppress_session_html_close_enter_repeat = false;
+        }
+        self.effort_cycle.on_key_up(event.keystroke.key.as_str());
+    }
+
     pub fn set_items(&mut self, sid: String, items: Vec<ThreadItemView>) {
         let was_same_session = self.displayed_session_id.as_deref() == Some(sid.as_str());
         let items_changed = self.items != items;
@@ -10442,6 +10462,9 @@ impl ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.session_html.has_expanded() {
+            return;
+        }
         if let Some(selected) = self.text_selection.borrow().selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(selected));
             return;
@@ -10961,6 +10984,10 @@ impl ThreadPane {
                     return;
                 }
                 crate::session_html_view::ExpandedOverlayKeyAction::ActivateFocused => {
+                    if event.is_held {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if let Some((aid, _)) = self.session_html.expanded_card() {
                         let aid = aid.to_owned();
                         match self.focused_session_html_expanded_button(window) {
@@ -10982,6 +11009,9 @@ impl ThreadPane {
                             }
                             Some(2) => {
                                 if self.session_html.set_expanded(&aid, false) {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "return") {
+                                        self.suppress_session_html_close_enter_repeat = true;
+                                    }
                                     self.focus_handle.focus(window);
                                 }
                             }
@@ -10998,6 +11028,14 @@ impl ThreadPane {
                 }
                 crate::session_html_view::ExpandedOverlayKeyAction::Pass => {}
             }
+        }
+        if self.suppress_session_html_close_enter_repeat {
+            let is_enter = matches!(event.keystroke.key.as_str(), "enter" | "return");
+            if is_enter && event.is_held {
+                cx.stop_propagation();
+                return;
+            }
+            self.suppress_session_html_close_enter_repeat = false;
         }
         if event.keystroke.key == "escape"
             && self.composer_tools_open
@@ -13640,8 +13678,17 @@ impl Render for ThreadPane {
             .on_action(cx.listener(Self::on_cut_selection))
             .on_action(cx.listener(Self::on_select_all))
             .on_action(cx.listener(Self::on_find_in_chat))
+            .on_action(cx.listener(|this, _: &crate::FocusSearch, _, cx| {
+                if this.session_html.has_expanded() {
+                    return;
+                }
+                cx.propagate();
+            }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, _| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "return") {
+                    this.suppress_session_html_close_enter_repeat = false;
+                }
                 this.effort_cycle.on_key_up(event.keystroke.key.as_str());
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))

@@ -17,9 +17,9 @@ use desk_protocol::{
     message_has_decision_inline_block,
 };
 use gpui::{
-    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement,
-    ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point,
-    px, size,
+    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions,
+    canvas, div, point, px, size,
 };
 use serde_json::Value;
 
@@ -30,7 +30,10 @@ use crate::session_html_view::{
     render_html_result_expanded_overlay,
 };
 use crate::theme::{ThemeMode, ThemePalette};
-use crate::thread_pane::{ThreadItemView, ThreadPane, ThreadRoleKind};
+use crate::thread_pane::{
+    ComposerPaste, ThreadCopySelection, ThreadFindInChat, ThreadItemView, ThreadPane,
+    ThreadRoleKind,
+};
 
 struct RealServer {
     child: Child,
@@ -311,7 +314,7 @@ impl Render for ProbeRoot {
                 match res {
                     Ok(()) => {
                         println!(
-                            "inline_report_real_server_journey: PASS (groups={}, html_coexist=true, Dark+Light x 360/900px)",
+                            "inline_report_real_server_journey: PASS (groups={}, html_coexist=true, key_repeat=blocked, fresh_enter=sent, cmd_k=blocked, cmd_c=blocked, cmd_f=blocked, cmd_v=blocked, Dark+Light x 360/900px)",
                             groups.len()
                         );
                         std::process::exit(0);
@@ -514,6 +517,230 @@ fn create_project_http(url: &str, token: &str, id: &str, name: &str, path: &Path
         .as_str()
         .expect("project id")
         .to_string()
+}
+
+struct KeyProbeView {
+    pane: gpui::Entity<ThreadPane>,
+    focus_search_leaks: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Render for KeyProbeView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let leaks = Arc::clone(&self.focus_search_leaks);
+        div()
+            .size_full()
+            .on_action(cx.listener(move |_, _: &crate::FocusSearch, _, _| {
+                leaks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }))
+            .child(self.pane.clone())
+    }
+}
+
+fn verify_real_thread_pane_key_dispatch(
+    cx: &mut App,
+    sid: &str,
+    artifact: &desk_protocol::SessionArtifactRecord,
+    preview: &ArtifactHtmlPreviewResponse,
+) {
+    let send_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let send_count_cb = Arc::clone(&send_count);
+    let focus_search_leaks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let captured_reqs = Arc::new(Mutex::new(Vec::new()));
+    let reqs_cb = Arc::clone(&captured_reqs);
+
+    let item_id = artifact.item_id.clone().expect("item_id");
+    let thread_id = artifact.thread_id.clone().expect("thread_id");
+    let items = vec![
+        ThreadItemView {
+            id: item_id.clone(),
+            badge: String::new(),
+            role_kind: ThreadRoleKind::Assistant,
+            body: "REPORT_BASE_READY".to_owned(),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        },
+        ThreadItemView {
+            id: "item-tail-1".to_owned(),
+            badge: String::new(),
+            role_kind: ThreadRoleKind::Assistant,
+            body: "tail 1".to_owned(),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        },
+    ];
+
+    let pane_slot: Arc<Mutex<Option<gpui::Entity<ThreadPane>>>> = Arc::new(Mutex::new(None));
+    let pane_slot_open = Arc::clone(&pane_slot);
+    let leaks_open = Arc::clone(&focus_search_leaks);
+    let bounds = Bounds::new(
+        point(px(-20000.0), px(-20000.0)),
+        size(px(1200.0), px(900.0)),
+    );
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            move |_win, cx| {
+                let pane = cx.new(|cx| {
+                    let mut p = ThreadPane::new(
+                        cx,
+                        Arc::new(move |_| {
+                            send_count_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }),
+                        Arc::new(|| {}),
+                        Arc::new(|| {}),
+                    );
+                    p.on_load_session_html_preview = Some(Arc::new(move |reqs| {
+                        reqs_cb.lock().expect("reqs lock").extend(reqs);
+                    }));
+                    p
+                });
+                *pane_slot_open.lock().expect("pane slot") = Some(pane.clone());
+                cx.new(|_| KeyProbeView {
+                    pane,
+                    focus_search_leaks: leaks_open,
+                })
+            },
+        )
+        .expect("open key probe window");
+
+    let pane = pane_slot
+        .lock()
+        .expect("pane slot")
+        .take()
+        .expect("pane created");
+
+    let captured_epoch = pane.update(cx, |p, _| {
+        p.begin_session_load(sid);
+        p.set_send_connection(1, Arc::from("host-a"));
+        let epoch = p.session_html.epoch();
+        p.set_item_thread_ids(HashMap::from([(item_id.clone(), thread_id.clone())]));
+        p.set_items(sid.to_owned(), items.clone());
+        p.composer.replace_text_in_range(None, "preserved draft");
+        p.composer.select_all();
+        epoch
+    });
+    pane.update(cx, |p, _| {
+        p.apply_session_html_artifacts(
+            "host-a",
+            sid,
+            captured_epoch,
+            1,
+            Ok(vec![artifact.clone()]),
+        );
+    });
+    let req = captured_reqs
+        .lock()
+        .expect("reqs")
+        .first()
+        .cloned()
+        .expect("html preview request");
+    pane.update(cx, |p, _| {
+        assert!(p.apply_session_html_preview_result(&req, Ok(preview.clone())));
+        assert!(p.session_html.set_expanded(&preview.artifact_id, true));
+    });
+
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("CLIP_SENTINEL".to_owned()));
+    cx.update_window(handle.into(), |_, win, cx| {
+        pane.read(cx).session_html_expanded_button_focuses[0].focus(win);
+        win.draw(cx).clear();
+        win.dispatch_keystroke(gpui::Keystroke::parse("tab").expect("tab"), cx);
+        assert!(
+            pane.read(cx).session_html_expanded_button_focuses[1].is_focused(win),
+            "tab must move focus from preview to raw button"
+        );
+        win.dispatch_keystroke(gpui::Keystroke::parse("tab").expect("tab"), cx);
+        assert!(
+            pane.read(cx).session_html_expanded_button_focuses[2].is_focused(win),
+            "tab must move focus from raw to close button"
+        );
+        win.draw(cx).clear();
+
+        win.dispatch_keystroke(gpui::Keystroke::parse("cmd-k").expect("cmd-k"), cx);
+        win.dispatch_action(Box::new(crate::FocusSearch), cx);
+        assert_eq!(
+            focus_search_leaks.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "Cmd+K FocusSearch leaked past expanded HTML overlay"
+        );
+        win.dispatch_keystroke(gpui::Keystroke::parse("cmd-c").expect("cmd-c"), cx);
+        win.dispatch_action(Box::new(ThreadCopySelection), cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("CLIP_SENTINEL"),
+            "Cmd+C ThreadCopySelection overwrote clipboard while expanded"
+        );
+        win.dispatch_keystroke(gpui::Keystroke::parse("cmd-f").expect("cmd-f"), cx);
+        win.dispatch_action(Box::new(ThreadFindInChat), cx);
+        assert!(
+            !pane.read(cx).search_open,
+            "Cmd+F opened chat search while expanded"
+        );
+        win.dispatch_keystroke(gpui::Keystroke::parse("cmd-v").expect("cmd-v"), cx);
+        win.dispatch_action(Box::new(ComposerPaste), cx);
+        assert_eq!(
+            pane.read(cx).composer.text(),
+            "preserved draft",
+            "Cmd+V modified hidden composer draft while expanded"
+        );
+
+        win.dispatch_keystroke(gpui::Keystroke::parse("enter").expect("enter"), cx);
+        assert!(
+            !pane.read(cx).session_html.has_expanded(),
+            "enter on close button must close expanded overlay"
+        );
+        assert_eq!(
+            send_count.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "closing overlay with enter must not send draft"
+        );
+        assert_eq!(pane.read(cx).composer.text(), "preserved draft");
+
+        win.draw(cx).clear();
+        let enter_ks = gpui::Keystroke::parse("enter").expect("enter");
+        pane.update(cx, |p, cx| {
+            for _ in 0..2 {
+                p.dispatch_key_down_for_test(
+                    &gpui::KeyDownEvent {
+                        keystroke: enter_ks.clone(),
+                        is_held: true,
+                    },
+                    win,
+                    cx,
+                );
+            }
+        });
+        assert_eq!(
+            send_count.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "held enter repeat after closing overlay must not send draft"
+        );
+        assert_eq!(pane.read(cx).composer.text(), "preserved draft");
+
+        pane.update(cx, |p, _| {
+            p.dispatch_key_up_for_test(&gpui::KeyUpEvent {
+                keystroke: enter_ks.clone(),
+            });
+        });
+        win.dispatch_keystroke(enter_ks, cx);
+        assert_eq!(
+            send_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "fresh enter after releasing close key must send normally"
+        );
+    })
+    .expect("update key probe window");
+    let _ = handle.update(cx, |_, win, _| win.remove_window());
 }
 
 fn verify_real_thread_pane_html_paths(
@@ -1027,6 +1254,13 @@ pub fn run() {
     let server_for_app = Arc::clone(&server_slot);
     let html_server_for_app = Arc::clone(&html_server_slot);
     Application::new().run(move |cx: &mut App| {
+        cx.bind_keys(crate::build_app_keybindings());
+        verify_real_thread_pane_key_dispatch(
+            cx,
+            &html_sid_for_app,
+            &html_art_for_app,
+            &html_for_app,
+        );
         let bounds = Bounds::new(
             point(px(-20000.0), px(-20000.0)),
             size(px(1200.0), px(900.0)),

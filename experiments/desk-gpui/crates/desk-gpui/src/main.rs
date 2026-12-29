@@ -14387,7 +14387,9 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenGlobalSearch => {
-                if self.show_global_search_modal {
+                if self.show_global_search_modal
+                    || self.thread_pane.read(cx).session_html.has_expanded()
+                {
                     return;
                 }
                 self.show_global_search_modal = true;
@@ -33720,8 +33722,10 @@ impl Render for DeskApp {
                     this.pick_project(ProjectPicker::Recipient, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &FocusSearch, _, _| {
-                if !this.show_global_search_modal {
+            .on_action(cx.listener(|this, _: &FocusSearch, _, cx| {
+                if !this.show_global_search_modal
+                    && !this.thread_pane.read(cx).session_html.has_expanded()
+                {
                     let _ = this.backend.ui_tx.try_send(BackendMsg::OpenGlobalSearch);
                 }
             }))
