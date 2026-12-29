@@ -14,8 +14,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.performTouchInput
@@ -23,6 +25,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -433,8 +436,10 @@ class NaraWave3QuestionAndResponsiveUiTest {
             sourceKey = "bounds-1",
             blockId = "bounds-1",
         )!!
+        lateinit var focus: FocusManager
         var darkTheme by mutableStateOf(false)
         compose.setContent {
+            focus = LocalFocusManager.current
             AgentFlowTheme(darkTheme = darkTheme) {
                 var dockState by remember { mutableStateOf(NaraQuestionDockState(multiSource)) }
                 Box(Modifier.size(width = 390.dp, height = 844.dp)) {
@@ -462,11 +467,15 @@ class NaraWave3QuestionAndResponsiveUiTest {
             assertTrue("submit touch width >= 84dp (actual=${submitBounds.width})", submitBounds.width >= 84.dp)
             assertEquals(80f, submitBgBounds.width.value, 0.5f)
             assertEquals(40f, submitBgBounds.height.value, 0.5f)
+            compose.runOnIdle { focus.clearFocus(force = true) }
+            textField.assertIsNotFocused()
             textField.performTouchInput { click(Offset(width / 2f, 4f)) }
             compose.waitForIdle()
             textField.assertIsFocused()
             compose.onNodeWithTag("nara-question-option-bounds-1-a1").performClick()
             compose.waitForIdle()
+            compose.runOnIdle { focus.clearFocus(force = true) }
+            textField.assertIsNotFocused()
             textField.performTouchInput { click(Offset(4f, height / 2f)) }
             compose.waitForIdle()
             textField.assertIsFocused()
