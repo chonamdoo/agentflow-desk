@@ -94,8 +94,19 @@ enum QaNodeCaller {
         node_id: String,
         allowed_project_ids: Vec<String>,
         allowed_platforms: Vec<String>,
+        require_current_lease_owner: bool,
     },
     LocalInstallToken,
+}
+
+fn intersect_unique_strings(left: &[String], right: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in left {
+        if right.iter().any(|r| r == item) && !out.iter().any(|existing| existing == item) {
+            out.push(item.clone());
+        }
+    }
+    out
 }
 
 enum ArtifactWriteError {
@@ -167,6 +178,7 @@ fn is_safe_qa_path_segment(seg: &str) -> bool {
 }
 
 async fn resolve_qa_node_caller(
+    method: &Method,
     ctx: &Batch2Context<'_>,
 ) -> Result<QaNodeCaller, Box<Response<Full<Bytes>>>> {
     if ctx.attach_session.is_some() || matches!(ctx.ingress_mode, IngressMode::SshAttach { .. }) {
@@ -177,6 +189,59 @@ async fn resolve_qa_node_caller(
             ctx.csp_host,
             ctx.skip_csp,
         )));
+    }
+    if let IngressMode::EncryptedRemote { session } = ctx.ingress_mode {
+        if ctx.bearer_token.is_some()
+            || session.role() != af_protocol::RemoteRole::QaNode
+            || session.permission_scope() != SCOPE_QA_NODE
+        {
+            return Err(Box::new(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Encrypted remote caller does not have qa:node scope.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        }
+        let Some(server_state) = ctx.server_state.as_ref() else {
+            return Err(Box::new(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Encrypted remote QA node session cannot be verified.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            )));
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let live_res = match server_state.encrypted_remote_hub.lock() {
+            Ok(hub) => hub.verify_live_http_session(session, method, now_ms),
+            Err(_) => Err(crate::encrypted_remote_ingress::RemoteIngressError::SessionClosed),
+        };
+        if let Err(err) = live_res {
+            return Err(Box::new(err.into_response(ctx.skip_csp)));
+        }
+        let b1 = ctx.as_batch1();
+        let device_id = session.device_id().to_string();
+        let binding = match run_db(ctx.db, move |db| {
+            db.resolve_active_qa_node_by_node_id(&device_id)
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => return Err(Box::new(db_error_response(err, &b1))),
+        };
+        let allowed_project_ids =
+            intersect_unique_strings(&binding.project_ids, session.allowed_project_ids());
+        return Ok(QaNodeCaller::BoundSession {
+            session_id: binding.session_id,
+            node_id: binding.node_id,
+            allowed_project_ids,
+            allowed_platforms: binding.platforms,
+            require_current_lease_owner: true,
+        });
     }
     if let Some(bearer) = ctx.bearer_token
         && bearer.starts_with("cds_")
@@ -223,6 +288,7 @@ async fn resolve_qa_node_caller(
             node_id,
             allowed_project_ids: verified.allowed_project_ids,
             allowed_platforms: verified.allowed_platforms,
+            require_current_lease_owner: false,
         });
     }
     if matches!(ctx.ingress_mode, IngressMode::TailscaleServe { .. }) {
@@ -434,17 +500,20 @@ async fn require_bound_session_lease_and_ownership(
     let QaNodeCaller::BoundSession {
         session_id,
         node_id,
+        allowed_project_ids,
+        allowed_platforms,
         ..
     } = caller
     else {
         return Ok(());
     };
-    let has_lease = body
+    let Some(lease_id) = body
         .get("leaseId")
         .and_then(Value::as_str)
         .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    if !has_lease {
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
         return Err(Box::new(json_error_opts(
             StatusCode::FORBIDDEN,
             "lease_owner_mismatch",
@@ -452,15 +521,41 @@ async fn require_bound_session_lease_and_ownership(
             ctx.csp_host,
             ctx.skip_csp,
         )));
-    }
+    };
+    let b1 = ctx.as_batch1();
     if let (Some(rid), Some(plat), Some(att)) = (request_id, platform, attempt) {
         let rid_s = rid.to_string();
         let plat_s = plat.to_string();
         let nid_s = node_id.clone();
         let sid_s = session_id.clone();
-        let b1 = ctx.as_batch1();
+        let projs_s = allowed_project_ids.clone();
+        let plats_s = allowed_platforms.clone();
         if let Err(err) = run_db(ctx.db, move |db| {
-            db.verify_qa_node_owns_attempt(&rid_s, &plat_s, att, &nid_s, &sid_s)
+            db.verify_qa_node_attempt_scope_and_owner(
+                &af_desk_db::qa_nodes_leases::QaNodeAttemptAccess {
+                    request_id: &rid_s,
+                    platform: &plat_s,
+                    attempt: att,
+                    node_id: &nid_s,
+                    session_id: &sid_s,
+                    allowed_project_ids: &projs_s,
+                    allowed_platforms: &plats_s,
+                    require_current_lease_owner: false,
+                    expected_lease_id: None,
+                },
+            )
+        })
+        .await
+        {
+            return Err(Box::new(db_error_response(err, &b1)));
+        }
+    } else {
+        let nid_s = node_id.clone();
+        let sid_s = session_id.clone();
+        let projs_s = allowed_project_ids.clone();
+        let plats_s = allowed_platforms.clone();
+        if let Err(err) = run_db(ctx.db, move |db| {
+            db.verify_qa_node_lease_scope(&lease_id, &nid_s, &sid_s, &projs_s, &plats_s)
         })
         .await
         {
@@ -4256,7 +4351,7 @@ async fn handle_qa(
     }
 
     if let Some(rest) = path.strip_prefix("/qa-node/") {
-        let caller = match resolve_qa_node_caller(ctx).await {
+        let caller = match resolve_qa_node_caller(method, ctx).await {
             Ok(c) => c,
             Err(resp) => return Some(*resp),
         };
@@ -4297,15 +4392,31 @@ async fn handle_qa(
                 if let QaNodeCaller::BoundSession {
                     ref session_id,
                     ref node_id,
-                    ..
+                    ref allowed_project_ids,
+                    ref allowed_platforms,
+                    require_current_lease_owner,
                 } = caller
                 {
                     let rid_own = rid.clone();
                     let plat_own = plat.clone();
                     let nid_own = node_id.clone();
                     let sid_own = session_id.clone();
+                    let projs_own = allowed_project_ids.clone();
+                    let plats_own = allowed_platforms.clone();
                     if let Err(err) = run_db(ctx.db, move |db| {
-                        db.verify_qa_node_owns_attempt(&rid_own, &plat_own, att, &nid_own, &sid_own)
+                        db.verify_qa_node_attempt_scope_and_owner(
+                            &af_desk_db::qa_nodes_leases::QaNodeAttemptAccess {
+                                request_id: &rid_own,
+                                platform: &plat_own,
+                                attempt: att,
+                                node_id: &nid_own,
+                                session_id: &sid_own,
+                                allowed_project_ids: &projs_own,
+                                allowed_platforms: &plats_own,
+                                require_current_lease_owner,
+                                expected_lease_id: None,
+                            },
+                        )
                     })
                     .await
                     {
@@ -4530,7 +4641,37 @@ async fn handle_qa(
                         ));
                     }
                 };
+                let commit_guard = match &caller {
+                    QaNodeCaller::BoundSession {
+                        session_id,
+                        node_id,
+                        allowed_project_ids,
+                        allowed_platforms,
+                        require_current_lease_owner: true,
+                    } => Some((
+                        node_id.clone(),
+                        session_id.clone(),
+                        allowed_project_ids.clone(),
+                        allowed_platforms.clone(),
+                    )),
+                    _ => None,
+                };
                 let res = run_db(ctx.db, move |db| {
+                    if let Some((nid_c, sid_c, projs_c, plats_c)) = commit_guard {
+                        db.verify_qa_node_attempt_scope_and_owner(
+                            &af_desk_db::qa_nodes_leases::QaNodeAttemptAccess {
+                                request_id: &rid,
+                                platform: &plat,
+                                attempt: att,
+                                node_id: &nid_c,
+                                session_id: &sid_c,
+                                allowed_project_ids: &projs_c,
+                                allowed_platforms: &plats_c,
+                                require_current_lease_owner: true,
+                                expected_lease_id: None,
+                            },
+                        )?;
+                    }
                     db.record_qa_artifact_idempotent(QaArtifactInput {
                         request_id: &rid,
                         platform: &plat,
