@@ -26,6 +26,7 @@ pub mod bots;
 pub mod client;
 pub mod computer;
 pub mod config;
+pub mod connections;
 pub mod connectors;
 pub mod decision_evidence;
 pub mod diff;
@@ -200,6 +201,14 @@ pub use computer::{
     ResetComputerPermissionsRequest, ResetComputerPermissionsResponse,
 };
 pub use config::{AuthCredential, DeskConfig, SessionGate};
+pub use connections::{
+    ChannelCapabilities, ConnectionsCapabilitiesResponse, ExternalBotCapabilityCatalogEntry,
+    ExternalBotSecurityLocks, ExternalBotTokenPairResponse, ExternalBotsCapabilities,
+    ExternalPairedBotView, ExternalPairedBotsResponse, IssueExternalBotPairingCodeRequest,
+    IssuedExternalBotPairingCodeResponse, McpConnectionsCapabilities, PairExternalBotRequest,
+    PairedBotAvailability, PairedBotGrantType, PairedBotToolPolicy, PairedBotWriteMode,
+    RevokeExternalBotResponse,
+};
 pub use connectors::{
     BotChannelBinding, BotChannelBindingMode, ChannelAllowlistRule, ConnectorGateState,
     ConnectorTestResult, ConnectorTransportMode, ExternalConnectorKind, ExternalConnectorState,
