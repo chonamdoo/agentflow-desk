@@ -281,25 +281,6 @@ fn check_genui_ws(
     }
 }
 
-async fn wait_ws(ws: &mut WsConn, wanted: &str) -> Value {
-    tokio::time::timeout(TIMEOUT, async {
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Ok(txt) = msg.into_text()
-                && let Ok(v) = serde_json::from_str::<Value>(&txt)
-                && let Some(ev) = v
-                    .get("event")
-                    .filter(|e| e["type"] == wanted)
-                    .or_else(|| v["events"].as_array()?.iter().find(|e| e["type"] == wanted))
-            {
-                return ev.clone();
-            }
-        }
-        panic!("ws closed before {wanted}");
-    })
-    .await
-    .expect("ws timeout")
-}
-
 fn write_fake_cli(path: &Path) {
     fs::write(
         path,
@@ -403,7 +384,7 @@ async fn room_auto_triangulation_split_quota_fail_closed_and_proposer_non_voting
         fx.post(u, json!({ "content": "PROPOSE_HIGH_STAKES_AUTO" }))
             .await,
     );
-    let ev = wait_ws(&mut ws, "room.card_updated").await;
+    let ev = next_ws(&mut ws, &mut VecDeque::new(), "room.card_updated").await;
     assert_eq!(ev["payload"]["card"]["status"], "pending");
     let ev_raw = ev["payload"]["card"]["evidenceJson"].as_str().expect("ev");
     let t = &pj(ev_raw)["triangulation"];
@@ -560,6 +541,16 @@ async fn manual_genui_single_sub_unknown_proposer_abstain_and_owner_guards_e2e()
     fx.set_mode("fail");
     let at = &ok_json(fx.tri_genui("bot-g", "blk-n").await)["triangulation"];
     assert!(at["outcome"] == "abstain" && vlen(at) == Some(1));
+    let aw = next_ws(&mut ws, &mut ws_buf, "bot.genui_block").await;
+    check_genui_ws(
+        &aw,
+        "bot-g",
+        "blk-n",
+        "choice_list",
+        Some("Nested"),
+        None,
+        Some(("/payload/triangulation/outcome", "abstain")),
+    );
 
     let sub = json!({ "values": { "choice": "opt-1" } });
     assert_eq!(
