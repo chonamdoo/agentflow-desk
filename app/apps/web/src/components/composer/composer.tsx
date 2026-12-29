@@ -41,7 +41,7 @@ import { sendToSession } from "@/lib/send-to-session";
 import { useSessionActions } from "@/lib/session-actions";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { useOpenSideChat, useSideChatEntry } from "@/lib/side-chat";
-import { useCompactionStatusStore } from "@/stores/compaction-status";
+import { latestTurnIdOf, useCompactionStatusStore } from "@/stores/compaction-status";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
@@ -966,7 +966,12 @@ export function SessionComposer({
       setCompactPending(true);
       const compactFocus = compactDraft.focus ?? null;
       const body = compactFocus ? { focus: compactFocus } : undefined;
-      const requestSeq = useCompactionStatusStore.getState().begin(targetSessionId, compactFocus);
+      const initialTranscript = useTranscriptsStore.getState().byId[targetSessionId];
+      const initialThreadId = initialTranscript?.rootThreadId ?? session.rootThreadId;
+      const initialAnchorTurnId = latestTurnIdOf(initialTranscript, initialThreadId);
+      const requestSeq = useCompactionStatusStore
+        .getState()
+        .begin(targetSessionId, compactFocus, initialAnchorTurnId);
       void client
         .compactSession(targetSessionId, body)
         .then(() => {
@@ -976,9 +981,7 @@ export function SessionComposer({
           }
           const transcript = useTranscriptsStore.getState().byId[targetSessionId];
           const threadId = transcript?.rootThreadId ?? session.rootThreadId;
-          const turnIds = threadId ? transcript?.threads[threadId]?.turnIds : undefined;
-          const anchorTurnId =
-            turnIds && turnIds.length > 0 ? (turnIds[turnIds.length - 1] ?? null) : null;
+          const anchorTurnId = latestTurnIdOf(transcript, threadId);
           useCompactionStatusStore.getState().succeed(targetSessionId, requestSeq, anchorTurnId);
           void queryClient.invalidateQueries({ queryKey: usageKeys.session(targetSessionId) });
           onMessageSent?.();

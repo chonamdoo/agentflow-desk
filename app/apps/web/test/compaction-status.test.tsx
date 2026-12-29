@@ -1,18 +1,32 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import type { Session } from "@codeden/contracts";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CompactionStatusBar, LiveActivityPill } from "@/components/nara";
 import { ScrollToEndPill } from "@/components/ui/scroll-to-end-pill";
 import { createMockClient } from "@/lib/api/mock";
+import { useCompactSession } from "@/lib/compact-session";
+import { snapshotKey } from "@/lib/queries";
 import { observeScrollEnd } from "@/lib/scroll-to-end";
 import {
   isCompactionRetryAllowed,
   resolveEffectiveCompactionStatus,
   useCompactionStatusStore,
 } from "@/stores/compaction-status";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
+
+function CompactHarness({ session }: { session: Session }) {
+  const action = useCompactSession(session);
+  return (
+    <button type="button" data-testid="trigger-compact" onClick={() => action.compact()}>
+      compact
+    </button>
+  );
+}
 
 afterEach(() => {
   useCompactionStatusStore.getState().resetAll();
+  useTranscriptsStore.getState().clearAll();
 });
 
 describe("compaction status store and bar", () => {
@@ -276,5 +290,175 @@ describe("compaction status store and bar", () => {
     scroller.dispatchEvent(new Event("scroll"));
     expect(changes).toEqual([true, false]);
     stop();
+  });
+
+  it("anchors compaction at request start so in-flight replies and transcript eviction clear stale done notices", async () => {
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    const sessionA = snapshot.sessions.find((s) => s.role === "agent" && s.resumeToken);
+    if (!sessionA) throw new Error("Missing resumable agent session");
+    const compactProvider = snapshot.runner.providers.find((p) => p.id === sessionA.provider);
+    if (!compactProvider) throw new Error("Missing provider for session A");
+    const seededSnapshot = {
+      ...snapshot,
+      runner: {
+        ...snapshot.runner,
+        providers: snapshot.runner.providers.map((p) =>
+          p.id === sessionA.provider
+            ? { ...p, capabilities: { ...p.capabilities, compact: true } }
+            : p,
+        ),
+      },
+    };
+    const baseSnap = await client.getSessionSnapshot(sessionA.id);
+    const threadId = baseSnap.session.rootThreadId ?? `th-${sessionA.id}`;
+    const snapWithTurn = (seq: number, turnIds: string[]) => ({
+      ...baseSnap,
+      seq,
+      session: { ...baseSnap.session, rootThreadId: threadId, status: "idle" as const },
+      threads: [
+        {
+          id: threadId,
+          sessionId: sessionA.id,
+          parentThreadId: null,
+          parentItemId: null,
+          title: null,
+          agentType: null,
+          createdAt: "2026-12-29T00:00:00Z",
+        },
+      ],
+      turns: turnIds.map((id, idx) => ({
+        id,
+        sessionId: sessionA.id,
+        threadId,
+        status: "completed" as const,
+        startedAt: `2026-12-29T00:0${idx}:00Z`,
+        completedAt: `2026-12-29T00:0${idx}:10Z`,
+        error: null,
+      })),
+      items: [],
+    });
+
+    useTranscriptsStore.getState().load(snapWithTurn(1, ["turn-1"]), { replace: true });
+
+    let resolveFirst!: (val: { status: "idle" }) => void;
+    const compactSpy = vi.spyOn(client, "compactSession").mockImplementationOnce(
+      () =>
+        new Promise<{ status: "idle" }>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+
+    const { queryClient } = renderWithClient(
+      <CompactHarness session={{ ...sessionA, rootThreadId: threadId, status: "idle" }} />,
+      client,
+    );
+    queryClient.setQueryData(snapshotKey, seededSnapshot);
+
+    fireEvent.click(screen.getByTestId("trigger-compact"));
+    await waitFor(() => expect(compactSpy).toHaveBeenCalledTimes(1));
+    expect(useCompactionStatusStore.getState().bySession[sessionA.id]).toMatchObject({
+      phase: "busy",
+      anchorTurnId: "turn-1",
+    });
+
+    useTranscriptsStore.getState().load(snapWithTurn(2, ["turn-1", "turn-2"]), { replace: true });
+    await act(async () => {
+      resolveFirst({ status: "idle" });
+    });
+    await waitFor(() =>
+      expect(useCompactionStatusStore.getState().bySession[sessionA.id]?.phase).toBe("done"),
+    );
+    expect(useCompactionStatusStore.getState().bySession[sessionA.id]?.anchorTurnId).toBe("turn-1");
+    expect(
+      resolveEffectiveCompactionStatus(
+        useCompactionStatusStore.getState().bySession[sessionA.id],
+        useTranscriptsStore.getState().byId[sessionA.id],
+        threadId,
+      ).phase,
+    ).toBe("idle");
+
+    let resolveSecond!: (val: { status: "idle" }) => void;
+    compactSpy.mockImplementationOnce(
+      () =>
+        new Promise<{ status: "idle" }>((resolve) => {
+          resolveSecond = resolve;
+        }),
+    );
+    fireEvent.click(screen.getByTestId("trigger-compact"));
+    await waitFor(() => expect(compactSpy).toHaveBeenCalledTimes(2));
+    useTranscriptsStore.getState().removeSession(sessionA.id);
+    await act(async () => {
+      resolveSecond({ status: "idle" });
+    });
+    await waitFor(() =>
+      expect(useCompactionStatusStore.getState().bySession[sessionA.id]?.phase).toBe("done"),
+    );
+    expect(useCompactionStatusStore.getState().bySession[sessionA.id]?.anchorTurnId).toBe("turn-2");
+
+    useTranscriptsStore
+      .getState()
+      .load(snapWithTurn(3, ["turn-1", "turn-2", "turn-3"]), { replace: true });
+    expect(
+      resolveEffectiveCompactionStatus(
+        useCompactionStatusStore.getState().bySession[sessionA.id],
+        useTranscriptsStore.getState().byId[sessionA.id],
+        threadId,
+      ).phase,
+    ).toBe("idle");
+
+    const store = useCompactionStatusStore.getState();
+    const keepSeq = store.begin(sessionA.id, null, "turn-3");
+    store.succeed(sessionA.id, keepSeq, "turn-3");
+    const otherSessionId = "unrelated-sess-b";
+    useTranscriptsStore.getState().load(
+      {
+        ...snapWithTurn(4, ["turn-b1"]),
+        session: { ...baseSnap.session, id: otherSessionId, rootThreadId: `th-${otherSessionId}` },
+        threads: [
+          {
+            id: `th-${otherSessionId}`,
+            sessionId: otherSessionId,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: "2026-12-29T00:04:00Z",
+          },
+        ],
+        turns: [
+          {
+            id: "turn-b1",
+            sessionId: otherSessionId,
+            threadId: `th-${otherSessionId}`,
+            status: "completed",
+            startedAt: "2026-12-29T00:04:00Z",
+            completedAt: "2026-12-29T00:04:10Z",
+            error: null,
+          },
+        ],
+      },
+      { replace: true },
+    );
+    expect(
+      resolveEffectiveCompactionStatus(
+        useCompactionStatusStore.getState().bySession[sessionA.id],
+        useTranscriptsStore.getState().byId[sessionA.id],
+        threadId,
+      ).phase,
+    ).toBe("done");
+
+    const failSeq = store.begin(sessionA.id, "keep auth", "turn-3");
+    store.fail(sessionA.id, failSeq, "temporary 503");
+    useTranscriptsStore
+      .getState()
+      .load(snapWithTurn(5, ["turn-1", "turn-2", "turn-3", "turn-4"]), { replace: true });
+    expect(
+      resolveEffectiveCompactionStatus(
+        useCompactionStatusStore.getState().bySession[sessionA.id],
+        useTranscriptsStore.getState().byId[sessionA.id],
+        threadId,
+      ),
+    ).toMatchObject({ phase: "failed", error: "temporary 503", focus: "keep auth" });
   });
 });
