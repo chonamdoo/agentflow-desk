@@ -235,9 +235,9 @@ describe("question uncertain outcome helpers", () => {
     const snap = makeSessionSnapshot("s1", "th-1", [q]);
     expect(findUserQuestionInSnapshots([snap], "q-item-1", "req-q-1")?.id).toBe("q-item-1");
 
-  const parsed = parseA2UiExpressQuestionCard(EXPRESS_CARD);
-  expect(parsed).not.toBeNull();
-  if (!parsed) throw new Error("Expected parsed Express card");
+    const parsed = parseA2UiExpressQuestionCard(EXPRESS_CARD);
+    expect(parsed).not.toBeNull();
+    if (!parsed) throw new Error("Expected parsed Express card");
     const openSnap = makeSessionSnapshot("s1", "th-1", [
       {
         id: "a-1",
@@ -509,6 +509,71 @@ describe("QuestionCard uncertain outcome check-first flow", () => {
         ],
       },
     };
+    const activeFocusedOnOldTurn = {
+      ...makeSessionSnapshot("s-exp-win", "th-ew", []),
+      focused: {
+        threads: activeWithReply.threads,
+        turns: activeWithReply.turns,
+        items: [
+          {
+            sessionId: "s-exp-win",
+            threadId: "th-ew",
+            turnId: "t-0",
+            position: 0,
+            createdAt: "2026-12-29T04:00:00.000Z",
+            updatedAt: "2026-12-29T04:00:00.000Z",
+            item: {
+              id: "u-older-duplicate",
+              kind: "user_message" as const,
+              status: "completed" as const,
+              input: { text: "배포 확인\n어떻게 진행할까요?: 배포 진행", attachments: [] },
+            },
+          },
+        ],
+      },
+    };
+    const targetedStillOpen = {
+      ...makeSessionSnapshot("s-exp-win", "th-ew", []),
+      focused: {
+        threads: activeWithReply.threads,
+        turns: activeWithReply.turns,
+        items: [
+          {
+            sessionId: "s-exp-win",
+            threadId: "th-ew",
+            turnId: "t-1",
+            position: 0,
+            createdAt: "2026-12-29T05:00:00.000Z",
+            updatedAt: "2026-12-29T05:00:00.000Z",
+            item: cardItem,
+          },
+        ],
+      },
+    };
+    getSnap.mockResolvedValueOnce(targetedStillOpen);
+    queryClient.setQueryData(["session", "s-exp-win", 20, null], activeFocusedOnOldTurn);
+    const oldFocusObs = new QueryObserver(queryClient, {
+      queryKey: ["session", "s-exp-win", 20, null],
+      queryFn: async () => activeFocusedOnOldTurn,
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const unsubOldFocus = oldFocusObs.subscribe(() => {});
+    try {
+      const parsed = parseA2UiExpressQuestionCard(EXPRESS_CARD);
+      if (!parsed) throw new Error("Expected parsed Express card");
+      const openRes = await recheckExpressQuestionOutcome({
+        client,
+        queryClient,
+        sessionId: "s-exp-win",
+        messageId: "a-old-express",
+        payload: parsed,
+        lang: "ko",
+      });
+      expect(openRes.kind).toBe("open");
+    } finally {
+      unsubOldFocus();
+    }
+
     getSnap.mockResolvedValueOnce(targetedExpress);
     queryClient.setQueryData(["session", "s-exp-win", 20, null], activeWithReply);
     const expObs = new QueryObserver(queryClient, {
@@ -590,7 +655,7 @@ describe("ThreadView docked question uncertain outcome check-first flow", () => 
       function NavHarness() {
         const [sid, setSessionId] = useState("s-nav-a");
         setSid = setSessionId;
-        return <ThreadView sessionId={sid} />;
+        return <ThreadView key={sid} sessionId={sid} />;
       }
       renderWithClient(<NavHarness />, client);
       await waitFor(() => {
@@ -613,6 +678,213 @@ describe("ThreadView docked question uncertain outcome check-first flow", () => 
         expect(screen.getByTestId("nara-ask-check-first")).toBeTruthy();
       });
       expect(screen.queryByTestId("question-dock-submit")).toBeNull();
+    } finally {
+      restoreObservers();
+    }
+  });
+
+  it("keeps slow POST pending lock across keyed remount and blocks duplicate submit", async () => {
+    const restoreObservers = stubViewportObservers();
+    try {
+      const baseClient = createMockClient();
+      const baseSnap = await baseClient.getSnapshot();
+      const sA = makeSession({
+        id: "s-slow-a",
+        projectId: baseSnap.projects[0]?.id ?? "p-storefront",
+        role: "agent",
+        status: "waiting",
+        provider: "codex",
+        purpose: "Slow POST A",
+        workKey: "issue:s-slow-a",
+        rootThreadId: "th-slow-a",
+      });
+      const sB = makeSession({
+        id: "s-slow-b",
+        projectId: baseSnap.projects[0]?.id ?? "p-storefront",
+        role: "agent",
+        status: "waiting",
+        provider: "codex",
+        purpose: "Other B",
+        workKey: "issue:s-slow-b",
+        rootThreadId: "th-slow-b",
+      });
+      const snapA = makeSessionSnapshot(
+        "s-slow-a",
+        "th-slow-a",
+        [makeQuestionItem({ id: "q-slow-a", requestId: "req-slow-a" })],
+        sA,
+      );
+      const snapB = makeSessionSnapshot(
+        "s-slow-b",
+        "th-slow-b",
+        [makeQuestionItem({ id: "q-slow-b", requestId: "req-slow-b" })],
+        sB,
+      );
+      const postGate = Promise.withResolvers<void>();
+      const client = {
+        ...baseClient,
+        getSnapshot: async (): Promise<Snapshot> => ({
+          ...baseSnap,
+          sessions: [sA, sB, ...baseSnap.sessions],
+        }),
+        getSessionSnapshot: vi.fn(async (sid: string) => (sid === "s-slow-a" ? snapA : snapB)),
+        respond: vi.fn(() => postGate.promise),
+      };
+
+      let setSid: (next: string) => void = () => {};
+      function KeyedHarness() {
+        const [sid, setSessionId] = useState("s-slow-a");
+        setSid = setSessionId;
+        return <ThreadView key={sid} sessionId={sid} />;
+      }
+      renderWithClient(<KeyedHarness />, client);
+      await waitFor(() => {
+        expect(screen.getByTestId("question-dock-submit")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByTestId("question-dock-option-0"));
+      fireEvent.click(screen.getByTestId("question-dock-submit"));
+      await waitFor(() => {
+        expect(client.respond).toHaveBeenCalledTimes(1);
+      });
+
+      act(() => setSid("s-slow-b"));
+      await waitFor(() => {
+        expect(screen.getByTestId("question-dock-submit")).toBeTruthy();
+      });
+
+      act(() => setSid("s-slow-a"));
+      await waitFor(() => {
+        expect(screen.getByTestId("nara-question-card").getAttribute("data-state")).toBe("sending");
+      });
+      const submitAgain = screen.getByTestId("question-dock-submit") as HTMLButtonElement;
+      expect(submitAgain.disabled).toBe(true);
+      fireEvent.click(submitAgain);
+      expect(client.respond).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        postGate.resolve();
+      });
+    } finally {
+      restoreObservers();
+    }
+  });
+
+  it("reuses the same clientMessageId for Express retry after open check-first and keyed remount", async () => {
+    const restoreObservers = stubViewportObservers();
+    try {
+      const baseClient = createMockClient();
+      const baseSnap = await baseClient.getSnapshot();
+      const sessionId = "s-exp-retry";
+      const threadId = "th-exp-retry";
+      const otherId = "s-exp-other";
+      const sA = makeSession({
+        id: sessionId,
+        projectId: baseSnap.projects[0]?.id ?? "p-storefront",
+        role: "agent",
+        status: "idle",
+        provider: "codex",
+        purpose: "Express retry idempotency",
+        workKey: "issue:s-exp-retry",
+        rootThreadId: threadId,
+      });
+      const sB = makeSession({
+        id: otherId,
+        projectId: baseSnap.projects[0]?.id ?? "p-storefront",
+        role: "agent",
+        status: "idle",
+        provider: "codex",
+        purpose: "Other session",
+        workKey: "issue:s-exp-other",
+        rootThreadId: "th-exp-other",
+      });
+      const cardItem: Item = {
+        id: "a-exp-retry",
+        kind: "assistant_message",
+        status: "completed",
+        text: "배포할까요?",
+        genuiBlocks: [
+          {
+            blockId: "b-exp-retry",
+            fenceIndex: 0,
+            block: { kind: "choice_list", title: "배포 확인", options: [] },
+            a2ui: EXPRESS_CARD as unknown as AssistantGenuiBlock["a2ui"],
+          },
+        ],
+      };
+      const snapA = makeSessionSnapshot(sessionId, threadId, [cardItem], sA);
+      const snapB = makeSessionSnapshot(otherId, "th-exp-other", [], sB);
+      let failReads = false;
+      const sentIds: string[] = [];
+
+      const client = {
+        ...baseClient,
+        getSnapshot: async (): Promise<Snapshot> => ({
+          ...baseSnap,
+          sessions: [sA, sB, ...baseSnap.sessions],
+        }),
+        getSessionSnapshot: vi.fn(async (sid: string) => {
+          if (sid === otherId) return snapB;
+          if (failReads) throw new ApiRequestError(504, "http_error", "Transient drop");
+          return snapA;
+        }),
+        sendMessage: vi.fn(
+          async (
+            _sid: string,
+            _input: unknown,
+            _mode: unknown,
+            opts?: { clientMessageId?: string },
+          ) => {
+            if (opts?.clientMessageId) sentIds.push(opts.clientMessageId);
+            if (sentIds.length === 1) {
+              failReads = true;
+              throw new ApiRequestError(504, "http_error", "Gateway timeout");
+            }
+            return { messageId: "m-ok", turnId: "t-ok" } as never;
+          },
+        ),
+      };
+
+      let setSid: (next: string) => void = () => {};
+      function KeyedHarness() {
+        const [sid, setSessionId] = useState(sessionId);
+        setSid = setSessionId;
+        return <ThreadView key={sid} sessionId={sid} />;
+      }
+      renderWithClient(<KeyedHarness />, client);
+      await waitFor(() => {
+        expect(screen.getByTestId("question-dock-submit")).toBeTruthy();
+      });
+      fireEvent.click(screen.getByTestId("question-dock-option-0"));
+      fireEvent.click(screen.getByTestId("question-dock-submit"));
+      await waitFor(() => {
+        expect(screen.getByTestId("nara-ask-check-first")).toBeTruthy();
+      });
+
+      act(() => setSid(otherId));
+      await waitFor(() => {
+        expect(screen.queryByTestId("nara-question-dock")).toBeNull();
+      });
+      act(() => setSid(sessionId));
+      await waitFor(() => {
+        expect(screen.getByTestId("nara-ask-check-first")).toBeTruthy();
+      });
+
+      failReads = false;
+      fireEvent.click(screen.getByTestId("nara-ask-check-first"));
+      await waitFor(() => {
+        expect(screen.getByTestId("question-dock-submit")).toBeTruthy();
+      });
+      expect(screen.getByTestId("question-dock-outcome-notice").textContent).toBe(
+        QUESTION_STILL_OPEN_NOTICE,
+      );
+
+      fireEvent.click(screen.getByTestId("question-dock-option-0"));
+      fireEvent.click(screen.getByTestId("question-dock-submit"));
+      await waitFor(() => {
+        expect(client.sendMessage).toHaveBeenCalledTimes(2);
+      });
+      expect(sentIds).toHaveLength(2);
+      expect(sentIds[1]).toBe(sentIds[0]);
     } finally {
       restoreObservers();
     }

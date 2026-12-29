@@ -21,9 +21,18 @@ export interface QuestionOutcomeEntry {
   readonly generation: number;
 }
 
+export interface ExpressRetryRecord {
+  readonly text: string;
+  readonly clientMessageId: string;
+}
+
+const MAX_OUTCOME_ENTRIES = 128;
+
 const outcomeEntries = new Map<string, QuestionOutcomeEntry>();
 const outcomeGenerations = new Map<string, number>();
 const inFlightChecks = new Set<string>();
+const inFlightSubmissions = new Set<string>();
+const expressRetryIds = new Map<string, ExpressRetryRecord>();
 const outcomeListeners = new Set<() => void>();
 
 function notifyOutcomeListeners(): void {
@@ -39,9 +48,19 @@ function subscribeOutcomeStore(listener: () => void): () => void {
   };
 }
 
+function touchAndTrimMap<V>(map: Map<string, V>, key: string, value: V, limit: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 function nextGeneration(scopeKey: string): number {
   const next = (outcomeGenerations.get(scopeKey) ?? 0) + 1;
-  outcomeGenerations.set(scopeKey, next);
+  touchAndTrimMap(outcomeGenerations, scopeKey, next, MAX_OUTCOME_ENTRIES);
   return next;
 }
 
@@ -62,9 +81,52 @@ export function useQuestionOutcomeEntry(scopeKey: string | null): QuestionOutcom
   );
 }
 
+export function isQuestionSubmissionPending(scopeKey: string | null): boolean {
+  if (!scopeKey) return false;
+  return inFlightSubmissions.has(scopeKey);
+}
+
+export function useQuestionSubmissionPending(scopeKey: string | null): boolean {
+  return useSyncExternalStore(
+    subscribeOutcomeStore,
+    () => isQuestionSubmissionPending(scopeKey),
+    () => false,
+  );
+}
+
+export function beginQuestionSubmission(scopeKey: string): boolean {
+  if (inFlightSubmissions.has(scopeKey)) return false;
+  inFlightSubmissions.add(scopeKey);
+  notifyOutcomeListeners();
+  return true;
+}
+
+export function endQuestionSubmission(scopeKey: string): void {
+  if (inFlightSubmissions.delete(scopeKey)) {
+    notifyOutcomeListeners();
+  }
+}
+
+export function getQuestionExpressRetryId(scopeKey: string): ExpressRetryRecord | undefined {
+  return expressRetryIds.get(scopeKey);
+}
+
+export function setQuestionExpressRetryId(scopeKey: string, record: ExpressRetryRecord): void {
+  touchAndTrimMap(expressRetryIds, scopeKey, record, MAX_OUTCOME_ENTRIES);
+}
+
+export function clearQuestionExpressRetryId(scopeKey: string): void {
+  expressRetryIds.delete(scopeKey);
+}
+
 export function markQuestionOutcomeUncertain(scopeKey: string): number {
   const generation = nextGeneration(scopeKey);
-  outcomeEntries.set(scopeKey, { state: "idle", message: null, generation });
+  touchAndTrimMap(
+    outcomeEntries,
+    scopeKey,
+    { state: "idle", message: null, generation },
+    MAX_OUTCOME_ENTRIES,
+  );
   notifyOutcomeListeners();
   return generation;
 }
@@ -73,7 +135,12 @@ export function beginQuestionOutcomeCheck(scopeKey: string): number | null {
   if (inFlightChecks.has(scopeKey)) return null;
   inFlightChecks.add(scopeKey);
   const generation = nextGeneration(scopeKey);
-  outcomeEntries.set(scopeKey, { state: "checking", message: null, generation });
+  touchAndTrimMap(
+    outcomeEntries,
+    scopeKey,
+    { state: "checking", message: null, generation },
+    MAX_OUTCOME_ENTRIES,
+  );
   notifyOutcomeListeners();
   return generation;
 }
@@ -89,7 +156,12 @@ export function updateQuestionOutcomeEntry(
 ): boolean {
   if ((outcomeGenerations.get(scopeKey) ?? 0) !== expectedGeneration) return false;
   if (!outcomeEntries.has(scopeKey)) return false;
-  outcomeEntries.set(scopeKey, { ...next, generation: expectedGeneration });
+  touchAndTrimMap(
+    outcomeEntries,
+    scopeKey,
+    { ...next, generation: expectedGeneration },
+    MAX_OUTCOME_ENTRIES,
+  );
   notifyOutcomeListeners();
   return true;
 }
@@ -111,6 +183,8 @@ export function resetQuestionOutcomeStoreForTests(): void {
   outcomeEntries.clear();
   outcomeGenerations.clear();
   inFlightChecks.clear();
+  inFlightSubmissions.clear();
+  expressRetryIds.clear();
   notifyOutcomeListeners();
 }
 
@@ -185,16 +259,13 @@ function hasExpressReplyInSnapshots(
   payload: QuestionDockPayload,
 ): boolean {
   for (const snapshot of snapshots) {
-    const pools = snapshot.focused ? [snapshot.items, snapshot.focused.items] : [snapshot.items];
-    for (const pool of pools) {
-      for (const entry of pool) {
-        if (
-          entry.item.kind === "user_message" &&
-          entry.item.input.text &&
-          matchesA2UiExpressReply(payload, entry.item.input.text)
-        ) {
-          return true;
-        }
+    for (const entry of snapshot.items) {
+      if (
+        entry.item.kind === "user_message" &&
+        entry.item.input.text &&
+        matchesA2UiExpressReply(payload, entry.item.input.text)
+      ) {
+        return true;
       }
     }
   }

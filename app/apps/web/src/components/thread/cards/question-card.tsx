@@ -5,9 +5,11 @@ import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   beginQuestionOutcomeCheck,
+  beginQuestionSubmission,
   classifyRespondError,
   clearQuestionOutcome,
   endQuestionOutcomeCheck,
+  endQuestionSubmission,
   fromUserQuestionItem,
   isUncertainQuestionOutcomeError,
   markQuestionOutcomeUncertain,
@@ -20,6 +22,7 @@ import {
   recheckRespondQuestionOutcome,
   updateQuestionOutcomeEntry,
   useQuestionOutcomeEntry,
+  useQuestionSubmissionPending,
 } from "@/components/nara";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
@@ -49,7 +52,7 @@ export function QuestionCard({
   const offline = useClientDisconnected();
   const questionScopeKey = questionOutcomeKey(sessionId, `respond:${item.requestId}`);
   const outcomeEntry = useQuestionOutcomeEntry(questionScopeKey);
-  const inFlightSubmitKeysRef = useRef<Set<string>>(new Set());
+  const submissionPending = useQuestionSubmissionPending(questionScopeKey);
   const currentScopeKeyRef = useRef(questionScopeKey);
   currentScopeKeyRef.current = questionScopeKey;
   const [syncedScopeKey, setSyncedScopeKey] = useState(questionScopeKey);
@@ -61,7 +64,6 @@ export function QuestionCard({
     readonly item: ItemOf<"user_question">;
   } | null>(null);
   const [settledScopeKey, setSettledScopeKey] = useState<string | null>(null);
-  const [pendingScopeKey, setPendingScopeKey] = useState<string | null>(null);
 
   if (syncedScopeKey !== questionScopeKey) {
     setSyncedScopeKey(questionScopeKey);
@@ -69,7 +71,6 @@ export function QuestionCard({
     setOpenNotice(null);
     setErrorText(null);
     setCheckedItem(null);
-    setPendingScopeKey(null);
     setSettledScopeKey(null);
   }
 
@@ -106,7 +107,6 @@ export function QuestionCard({
     },
     onMutate: ({ targetScopeKey }) => {
       if (currentScopeKeyRef.current !== targetScopeKey) return;
-      setPendingScopeKey(targetScopeKey);
       setErrorText(null);
       setOpenNotice(null);
     },
@@ -145,10 +145,7 @@ export function QuestionCard({
       toast.error("Couldn't send your answer", { description: e.message });
     },
     onSettled: (_data, _error, { targetScopeKey }) => {
-      inFlightSubmitKeysRef.current.delete(targetScopeKey);
-      if (currentScopeKeyRef.current === targetScopeKey) {
-        setPendingScopeKey((prev) => (prev === targetScopeKey ? null : prev));
-      }
+      endQuestionSubmission(targetScopeKey);
     },
   });
 
@@ -240,16 +237,13 @@ export function QuestionCard({
     );
   }
 
-  const isBusyForCurrent =
-    pendingScopeKey === questionScopeKey ||
-    settledScopeKey === questionScopeKey ||
-    inFlightSubmitKeysRef.current.has(questionScopeKey);
+  const isBusyForCurrent = submissionPending || settledScopeKey === questionScopeKey;
 
   const sendResponse = (response: RuntimeResponse) => {
     if (isBusyForCurrent || unknownOutcome || readOnlyReason || offline) {
       return;
     }
-    inFlightSubmitKeysRef.current.add(questionScopeKey);
+    if (!beginQuestionSubmission(questionScopeKey)) return;
     submit.mutate({
       targetScopeKey: questionScopeKey,
       targetSessionId: sessionId,
@@ -262,7 +256,7 @@ export function QuestionCard({
     <NaraQuestionDock
       payload={payload}
       mode="standalone"
-      pending={pendingScopeKey === questionScopeKey || settledScopeKey === questionScopeKey}
+      pending={isBusyForCurrent}
       offline={offline}
       disabledReason={readOnlyReason}
       errorText={errorText}

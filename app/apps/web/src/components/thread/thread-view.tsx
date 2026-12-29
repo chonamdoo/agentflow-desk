@@ -11,12 +11,16 @@ import { useLiveSurfaceSession } from "@/components/live-surface/live-surface-mi
 import {
   AgentsSheet,
   beginQuestionOutcomeCheck,
+  beginQuestionSubmission,
   classifyRespondError,
+  clearQuestionExpressRetryId,
   clearQuestionOutcome,
   decisionBlockKey,
   endQuestionOutcomeCheck,
+  endQuestionSubmission,
   formatA2UiMessagesReply,
   fromUserQuestionItem,
+  getQuestionExpressRetryId,
   initialSelectionsFromA2Ui,
   isUncertainQuestionOutcomeError,
   LiveActivityPill,
@@ -32,8 +36,10 @@ import {
   questionOutcomeKey,
   recheckExpressQuestionOutcome,
   recheckRespondQuestionOutcome,
+  setQuestionExpressRetryId,
   updateQuestionOutcomeEntry,
   useQuestionOutcomeEntry,
+  useQuestionSubmissionPending,
 } from "@/components/nara";
 import type { HomeProjectInterceptDecision } from "@/components/orchestration/home-project-request-controller";
 import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/start-fresh";
@@ -391,13 +397,6 @@ export function ThreadView({
     readonly scopeKey: string;
     readonly message: string;
   } | null>(null);
-  const [pendingQuestionKeys, setPendingQuestionKeys] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  const questionInFlightKeysRef = useRef<Set<string>>(new Set());
-  const questionFailedIdsRef = useRef<Map<string, { text: string; clientMessageId: string }>>(
-    new Map(),
-  );
   const currentSessionIdRef = useRef(sessionId);
   currentSessionIdRef.current = sessionId;
 
@@ -408,7 +407,6 @@ export function ThreadView({
     setCollapsedDockKey(null);
     setQuestionError(null);
     setCheckedOpenNotice(null);
-    setPendingQuestionKeys(new Set());
   }
   const [scrollSignal, setScrollSignal] = useState(0);
   const followupSender = useFollowupSender({
@@ -448,6 +446,7 @@ export function ThreadView({
   const currentScopeKeyRef = useRef(activeScopeKey);
   currentScopeKeyRef.current = activeScopeKey;
   const activeOutcomeEntry = useQuestionOutcomeEntry(activeScopeKey);
+  const activeSubmissionPending = useQuestionSubmissionPending(activeScopeKey);
   const questionExpanded = activeDockKey !== null && collapsedDockKey !== activeDockKey;
   const hiddenDecisionBlocksByMessage = useMemo(() => {
     const map = new Map<string, Set<string>>();
@@ -492,17 +491,6 @@ export function ThreadView({
       ? questionError.message
       : null;
 
-  const setScopePending = (scopeKey: string, pending: boolean) => {
-    setPendingQuestionKeys((prev) => {
-      if (pending && prev.has(scopeKey)) return prev;
-      if (!pending && !prev.has(scopeKey)) return prev;
-      const next = new Set(prev);
-      if (pending) next.add(scopeKey);
-      else next.delete(scopeKey);
-      return next;
-    });
-  };
-
   const respondMutation = useMutation({
     networkMode: "always",
     retry: false,
@@ -522,7 +510,6 @@ export function ThreadView({
       return client.respond(targetSessionId, requestId, response);
     },
     onMutate: ({ targetScopeKey }) => {
-      setScopePending(targetScopeKey, true);
       setQuestionError((prev) => (prev?.scopeKey === targetScopeKey ? null : prev));
       setCheckedOpenNotice((prev) => (prev?.scopeKey === targetScopeKey ? null : prev));
     },
@@ -557,8 +544,7 @@ export function ThreadView({
       toast.error("Couldn't send your answer", { description: e.message });
     },
     onSettled: (_data, _error, { targetScopeKey }) => {
-      questionInFlightKeysRef.current.delete(targetScopeKey);
-      setScopePending(targetScopeKey, false);
+      endQuestionSubmission(targetScopeKey);
     },
   });
 
@@ -584,12 +570,11 @@ export function ThreadView({
       return client.sendMessage(targetSessionId, { text }, "send", { clientMessageId });
     },
     onMutate: ({ targetScopeKey }) => {
-      setScopePending(targetScopeKey, true);
       setQuestionError((prev) => (prev?.scopeKey === targetScopeKey ? null : prev));
       setCheckedOpenNotice((prev) => (prev?.scopeKey === targetScopeKey ? null : prev));
     },
     onSuccess: (_data, { targetSessionId, targetScopeKey, dockKey, messageId, blockId }) => {
-      questionFailedIdsRef.current.delete(targetScopeKey);
+      clearQuestionExpressRetryId(targetScopeKey);
       clearQuestionOutcome(targetScopeKey);
       useUiStore.getState().setAccountBlocked(targetSessionId, undefined);
       if (currentSessionIdRef.current === targetSessionId) {
@@ -603,9 +588,9 @@ export function ThreadView({
     },
     onError: (e, { targetSessionId, targetScopeKey, text, clientMessageId }) => {
       if (shouldPreserveClientMessageIdOnError(e)) {
-        questionFailedIdsRef.current.set(targetScopeKey, { text, clientMessageId });
+        setQuestionExpressRetryId(targetScopeKey, { text, clientMessageId });
       } else {
-        questionFailedIdsRef.current.delete(targetScopeKey);
+        clearQuestionExpressRetryId(targetScopeKey);
       }
       if (
         reportAccountUnavailable(
@@ -629,8 +614,7 @@ export function ThreadView({
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: (_data, _error, { targetScopeKey }) => {
-      questionInFlightKeysRef.current.delete(targetScopeKey);
-      setScopePending(targetScopeKey, false);
+      endQuestionSubmission(targetScopeKey);
     },
   });
 
@@ -686,7 +670,7 @@ export function ThreadView({
           lang,
         });
         if (result.kind === "settled") {
-          questionFailedIdsRef.current.delete(targetScopeKey);
+          clearQuestionExpressRetryId(targetScopeKey);
           const cleared = clearQuestionOutcome(targetScopeKey, generation);
           if (cleared && currentSessionIdRef.current === targetSessionId) {
             setSubmittedExpressEntries((prev) => {
@@ -956,7 +940,7 @@ export function ThreadView({
                     payload={dockedPayload}
                     initialSelections={activeExpressQuestion?.initialSelections}
                     pending={
-                      (activeScopeKey !== null && pendingQuestionKeys.has(activeScopeKey)) ||
+                      activeSubmissionPending ||
                       (stopMutation.isPending &&
                         stopMutation.variables?.targetSessionId === sessionId &&
                         stopMutation.variables?.requestId === activeRespondQuestion?.requestId)
@@ -974,9 +958,9 @@ export function ThreadView({
                     onCancel={
                       activeRespondQuestion?.mcpServer && activeScopeKey
                         ? () => {
-                            if (questionInFlightKeysRef.current.has(activeScopeKey) || isDockUncertain)
+                            if (isDockUncertain || !beginQuestionSubmission(activeScopeKey)) {
                               return;
-                            questionInFlightKeysRef.current.add(activeScopeKey);
+                            }
                             respondMutation.mutate({
                               targetSessionId: sessionId,
                               targetScopeKey: activeScopeKey,
@@ -998,10 +982,9 @@ export function ThreadView({
                         : undefined
                     }
                     onSubmit={(answers) => {
-                      if (!activeScopeKey || questionInFlightKeysRef.current.has(activeScopeKey) || isDockUncertain)
-                        return;
+                      if (!activeScopeKey || isDockUncertain) return;
                       if (activeRespondQuestion) {
-                        questionInFlightKeysRef.current.add(activeScopeKey);
+                        if (!beginQuestionSubmission(activeScopeKey)) return;
                         respondMutation.mutate({
                           targetSessionId: sessionId,
                           targetScopeKey: activeScopeKey,
@@ -1016,12 +999,13 @@ export function ThreadView({
                           answers,
                         );
                         if (!text.trim()) return;
-                        const prev = questionFailedIdsRef.current.get(activeScopeKey);
+                        if (!beginQuestionSubmission(activeScopeKey)) return;
+                        const prev = getQuestionExpressRetryId(activeScopeKey);
                         const clientMessageId =
                           prev && prev.text === text
                             ? prev.clientMessageId
                             : createClientMessageId();
-                        questionInFlightKeysRef.current.add(activeScopeKey);
+                        setQuestionExpressRetryId(activeScopeKey, { text, clientMessageId });
                         expressReplyMutation.mutate({
                           targetSessionId: sessionId,
                           targetScopeKey: activeScopeKey,

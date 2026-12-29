@@ -68,9 +68,15 @@ export {
 } from "./question-dock-model";
 export {
   beginQuestionOutcomeCheck,
+  beginQuestionSubmission,
+  clearQuestionExpressRetryId,
   clearQuestionOutcome,
   endQuestionOutcomeCheck,
+  endQuestionSubmission,
+  type ExpressRetryRecord,
+  getQuestionExpressRetryId,
   getQuestionOutcomeEntry,
+  isQuestionSubmissionPending,
   markQuestionOutcomeUncertain,
   patchInboxRequestStatus,
   type QuestionOutcomeEntry,
@@ -78,8 +84,10 @@ export {
   recheckExpressQuestionOutcome,
   recheckRespondQuestionOutcome,
   resetQuestionOutcomeStoreForTests,
+  setQuestionExpressRetryId,
   updateQuestionOutcomeEntry,
   useQuestionOutcomeEntry,
+  useQuestionSubmissionPending,
 } from "./question-outcome-check";
 export { NaraRow, type NaraRowState } from "./nara-row";
 export { NaraRun, type NaraRunState, type NaraRunSubtask } from "./nara-run";

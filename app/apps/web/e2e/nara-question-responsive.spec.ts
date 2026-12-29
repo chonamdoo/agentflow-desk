@@ -674,9 +674,9 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
 
       await page.route(`**/api/sessions/${session.sessionId}/respond`, async (route) => {
         respondPostCount += 1;
+        dropAfterCommit = true;
         const upstream = await route.fetch();
         expect(upstream.status()).toBe(200);
-        dropAfterCommit = true;
         await route.abort("failed");
       });
 
