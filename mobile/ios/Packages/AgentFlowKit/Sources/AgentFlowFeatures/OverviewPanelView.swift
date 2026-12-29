@@ -4,6 +4,28 @@ import AgentFlowDomain
 import Observation
 import SwiftUI
 
+package struct OverviewRefreshFetchers: Sendable {
+    package var fetchFlow: @Sendable () async throws -> SessionFlowSnapshot
+    package var fetchArtifacts: @Sendable () async throws -> [SessionArtifact]
+    package var fetchWorkItems: @Sendable () async throws -> [SessionWorkItem]
+    package var fetchDiff: @Sendable () async throws -> [DiffFile]
+    package var fetchGitHub: @Sendable () async throws -> SessionGitHubLinks
+
+    package init(
+        fetchFlow: @escaping @Sendable () async throws -> SessionFlowSnapshot,
+        fetchArtifacts: @escaping @Sendable () async throws -> [SessionArtifact],
+        fetchWorkItems: @escaping @Sendable () async throws -> [SessionWorkItem],
+        fetchDiff: @escaping @Sendable () async throws -> [DiffFile],
+        fetchGitHub: @escaping @Sendable () async throws -> SessionGitHubLinks
+    ) {
+        self.fetchFlow = fetchFlow
+        self.fetchArtifacts = fetchArtifacts
+        self.fetchWorkItems = fetchWorkItems
+        self.fetchDiff = fetchDiff
+        self.fetchGitHub = fetchGitHub
+    }
+}
+
 @MainActor
 @Observable
 public final class OverviewPanelModel {
@@ -64,17 +86,18 @@ public final class OverviewPanelModel {
         loadGeneration &+= 1
         let gen = loadGeneration
         isLoading = true
-        loadError = nil
 
         let workItemsRepo = workspace.workItemsRepository()
         let liveSurfaceClient = workspace.liveSurfaceClient()
         let resolvedProjectId = projectId ?? ""
+        let fetchers = OverviewRefreshFetchers(
+            fetchFlow: { try await workspace.fetchSessionFlow(sessionId: sessionId) },
+            fetchArtifacts: { try await workspace.listSessionArtifacts(sessionId: sessionId) },
+            fetchWorkItems: { try await workItemsRepo.fetchWorkItems(sessionId: sessionId).workItems },
+            fetchDiff: { try await workspace.fetchSessionDiff(sessionId: sessionId) },
+            fetchGitHub: { try await workspace.fetchSessionGitHubLinks(sessionId: sessionId, projectId: resolvedProjectId) }
+        )
 
-        async let flowTask: SessionFlowSnapshot = (try? await workspace.fetchSessionFlow(sessionId: sessionId)) ?? .empty(sessionId: sessionId)
-        async let artifactsTask: [SessionArtifact] = (try? await workspace.listSessionArtifacts(sessionId: sessionId)) ?? []
-        async let workItemsTask: [SessionWorkItem] = (try? await workItemsRepo.fetchWorkItems(sessionId: sessionId).workItems) ?? []
-        async let diffTask: [DiffFile] = (try? await workspace.fetchSessionDiff(sessionId: sessionId)) ?? []
-        async let githubTask: SessionGitHubLinks = (try? await workspace.fetchSessionGitHubLinks(sessionId: sessionId, projectId: resolvedProjectId)) ?? SessionGitHubLinks(linkedPr: nil, linkedIssue: nil)
         async let liveSurfaceTask: Void = liveSurfaceModel.load(
             sessionId: sessionId,
             contextKey: authContextKey,
@@ -82,25 +105,113 @@ public final class OverviewPanelModel {
             capabilities: liveSurfaceCapabilities,
             client: liveSurfaceClient
         )
+        await applyRefresh(sessionId: sessionId, hostId: hostId, generation: gen, fetchers: fetchers)
+        await liveSurfaceTask
+    }
 
-        let (loadedFlow, loadedArtifacts, loadedWorkItems, loadedDiff, loadedGitHub, _) = await (
+    package func refresh(
+        sessionId: String,
+        hostId: String?,
+        fetchers: OverviewRefreshFetchers
+    ) async {
+        if activeSessionId != sessionId || activeHostId != hostId {
+            reset(sessionId: sessionId, hostId: hostId)
+        }
+        guard let hostId, !hostId.isEmpty else {
+            isLoading = false
+            return
+        }
+        loadGeneration &+= 1
+        let gen = loadGeneration
+        isLoading = true
+        await applyRefresh(sessionId: sessionId, hostId: hostId, generation: gen, fetchers: fetchers)
+    }
+
+    private func applyRefresh(
+        sessionId: String,
+        hostId: String,
+        generation: UInt64,
+        fetchers: OverviewRefreshFetchers
+    ) async {
+        async let flowTask = Self.capture(fetchers.fetchFlow)
+        async let artifactsTask = Self.capture(fetchers.fetchArtifacts)
+        async let workItemsTask = Self.capture(fetchers.fetchWorkItems)
+        async let diffTask = Self.capture(fetchers.fetchDiff)
+        async let githubTask = Self.capture(fetchers.fetchGitHub)
+
+        let (flowResult, artifactsResult, workItemsResult, diffResult, githubResult) = await (
             flowTask,
             artifactsTask,
             workItemsTask,
             diffTask,
-            githubTask,
-            liveSurfaceTask
+            githubTask
         )
 
-        guard loadGeneration == gen, activeSessionId == sessionId, activeHostId == hostId else {
+        guard !Task.isCancelled, loadGeneration == generation, activeSessionId == sessionId, activeHostId == hostId else {
+            if loadGeneration == generation {
+                isLoading = false
+            }
             return
         }
-        flow = loadedFlow
-        artifacts = loadedArtifacts
-        workItems = loadedWorkItems
-        diffFiles = loadedDiff
-        githubLinks = loadedGitHub
+
+        var failedLabels: [String] = []
+        var firstFailure: Error?
+        var sawCancellation = false
+
+        func recordFailure(label: String, error: Error) {
+            if Self.isCancellationError(error) {
+                sawCancellation = true
+                return
+            }
+            failedLabels.append(label)
+            if firstFailure == nil {
+                firstFailure = error
+            }
+        }
+
+        switch flowResult {
+        case .success(let value): flow = value
+        case .failure(let error): recordFailure(label: "진행", error: error)
+        }
+        switch artifactsResult {
+        case .success(let value): artifacts = value
+        case .failure(let error): recordFailure(label: "결과", error: error)
+        }
+        switch workItemsResult {
+        case .success(let value): workItems = value
+        case .failure(let error): recordFailure(label: "할 일", error: error)
+        }
+        switch diffResult {
+        case .success(let value): diffFiles = value
+        case .failure(let error): recordFailure(label: "Diff", error: error)
+        }
+        switch githubResult {
+        case .success(let value): githubLinks = value
+        case .failure(let error): recordFailure(label: "이슈 · PR", error: error)
+        }
+
+        if let firstFailure {
+            let sectionList = failedLabels.joined(separator: " · ")
+            let detail = UserFacingCopy.errorMessageKo(firstFailure)
+            loadError = "\(sectionList): \(detail)"
+        } else if !sawCancellation {
+            loadError = nil
+        }
         isLoading = false
+    }
+
+    private static func capture<T: Sendable>(_ operation: @Sendable () async throws -> T) async -> Result<T, Error> {
+        do {
+            return .success(try await operation())
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        return false
     }
 
     public func syncWorkItems(_ items: [SessionWorkItem], forSessionId sessionId: String, hostId: String?) {
@@ -153,6 +264,7 @@ struct OverviewRightPanelView: View {
     @State private var lastPresentedSheet: OverviewSheetDestination?
     @State private var workItemsViewModel = SessionWorkItemsViewModel()
     @State private var activeWorkItemsDestination: SessionWorkItemsDestination?
+    @State private var refreshNonce = 0
 
     private var authContextKey: String {
         let profile = stores.connection.state.activeProfile
@@ -175,7 +287,7 @@ struct OverviewRightPanelView: View {
         let gen = stores.connection.state.pairedGeneration
         let caps = stores.projects.state.serverCapabilities.liveSurface
         let capsKey = "\(caps.isReported ? 1 : 0):\(caps.surface ? 1 : 0):\(caps.android ? 1 : 0):\(caps.ios ? 1 : 0):\(caps.chrome ? 1 : 0):\(caps.remoteControl ? 1 : 0)"
-        return "\(hostId):\(gen):\(sessionId):\(authContextKey):\(capsKey)"
+        return "\(hostId):\(gen):\(sessionId):\(authContextKey):\(capsKey):\(refreshNonce)"
     }
 
     private func syncWorkItemsIfLoadedForActiveSession() {
@@ -280,6 +392,17 @@ struct OverviewRightPanelView: View {
                     )
 
                     if let activeSession {
+                        if let loadError = model.loadError {
+                            NaraNote(
+                                message: "요약 정보를 불러오지 못했어요",
+                                reason: loadError,
+                                tone: .failed,
+                                actionTitle: "다시 시도",
+                                actionIdentifier: "overview-refresh-retry-button",
+                                onAction: { refreshNonce &+= 1 }
+                            )
+                            .accessibilityIdentifier("overview-load-error-note")
+                        }
                         if model.flow.shouldDisplay {
                             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                                 HStack(spacing: AgentFlowSpace.u2) {
@@ -511,7 +634,8 @@ struct OverviewRightPanelView: View {
                     { artifact in
                         try await workspace.fetchSessionArtifactContent(
                             artifactId: artifact.id,
-                            mediaType: artifact.mediaType
+                            mediaType: artifact.mediaType,
+                            expectedSizeBytes: artifact.sizeBytes
                         )
                     }
                 },
@@ -690,6 +814,7 @@ struct OverviewArtifactsSheet: View {
     @State private var pendingExecutable: SessionArtifact?
     @State private var previewState: PreviewState = .idle
     @State private var previewLoadGeneration: UInt64 = 0
+    @State private var activePreviewTask: Task<Void, Never>?
 
     init(
         artifacts: [SessionArtifact],
@@ -701,28 +826,56 @@ struct OverviewArtifactsSheet: View {
         self.onClose = onClose
     }
 
+    private func cancelPreviewTask() {
+        previewLoadGeneration &+= 1
+        activePreviewTask?.cancel()
+        activePreviewTask = nil
+    }
+
     private func loadPreview(for artifact: SessionArtifact) {
+        cancelPreviewTask()
         guard let fetchContent else {
             previewState = .failed("연결된 컴퓨터가 없어 파일 내용을 볼 수 없어요.")
             return
         }
-        previewLoadGeneration &+= 1
+        if let rejection = SessionArtifactPreviewDecoder.sizeLimitRejectionMessage(
+            byteCount: artifact.sizeBytes,
+            mediaType: artifact.mediaType
+        ) {
+            previewState = .failed(rejection)
+            return
+        }
         let gen = previewLoadGeneration
         previewState = .loading
-        Task {
+        activePreviewTask = Task {
             do {
                 let content = try await fetchContent(artifact)
-                guard previewLoadGeneration == gen, selectedArtifact?.id == artifact.id else { return }
+                guard !Task.isCancelled, previewLoadGeneration == gen, selectedArtifact?.id == artifact.id else { return }
+                activePreviewTask = nil
                 previewState = .loaded(content)
+            } catch let error as SessionArtifactPreviewError {
+                guard !Task.isCancelled, previewLoadGeneration == gen, selectedArtifact?.id == artifact.id else { return }
+                activePreviewTask = nil
+                switch error {
+                case .tooLarge(let messageKo):
+                    previewState = .failed(messageKo)
+                }
             } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                    if previewLoadGeneration == gen {
+                        activePreviewTask = nil
+                    }
+                    return
+                }
                 guard previewLoadGeneration == gen, selectedArtifact?.id == artifact.id else { return }
+                activePreviewTask = nil
                 previewState = .failed("파일 내용을 불러오지 못했어요.")
             }
         }
     }
 
     private func selectArtifact(_ artifact: SessionArtifact, autoLoadContent: Bool) {
-        previewLoadGeneration &+= 1
+        cancelPreviewTask()
         previewState = .idle
         selectedArtifact = artifact
         if autoLoadContent {
@@ -731,14 +884,20 @@ struct OverviewArtifactsSheet: View {
     }
 
     private func returnToList() {
-        previewLoadGeneration &+= 1
+        cancelPreviewTask()
         previewState = .idle
         selectedArtifact = nil
     }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        NaraSheet(title: selectedArtifact == nil ? "결과" : "결과 정보", onClose: onClose) {
+        NaraSheet(
+            title: selectedArtifact == nil ? "결과" : "결과 정보",
+            onClose: {
+                cancelPreviewTask()
+                onClose()
+            }
+        ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 if let artifact = selectedArtifact {
                     KeyValueCard(rows: [
@@ -865,6 +1024,9 @@ struct OverviewArtifactsSheet: View {
                 pendingExecutable = nil
             }
         )
+        .onDisappear {
+            cancelPreviewTask()
+        }
         .accessibilityIdentifier("overview-artifacts-sheet")
     }
 }

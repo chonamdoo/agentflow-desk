@@ -634,7 +634,7 @@ public enum HostResourcesFormatter {
     }
 
     public static func serverOpenURL(_ server: HostLocalServer) -> URL? {
-        if let direct = OverviewSummary.safeOpenURL(server.url) {
+        if let direct = OverviewSummary.safeOpenURL(server.url, allowLoopback: true) {
             return direct
         }
         let host = server.host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -642,7 +642,7 @@ public enum HostResourcesFormatter {
             return nil
         }
         let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
-        return OverviewSummary.safeOpenURL("http://\(formattedHost):\(server.port)")
+        return OverviewSummary.safeOpenURL("http://\(formattedHost):\(server.port)", allowLoopback: true)
     }
 
     public static func remoteOpenURL(_ server: HostLocalServer) -> URL? {
