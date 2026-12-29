@@ -453,15 +453,27 @@ export function designCatalogProbes({ root, scratch, scratchFor }) {
   }
 }
 
-export function designProbes({ root, scratch, scratchFor }) {
+export function designProbes({ root, scratch, scratchFor, changes = [] }) {
   const focusedScratch = scratchFor ? scratchFor('design-focused') : scratch
   const pairScratch = scratchFor ? scratchFor('design-pair') : scratch
+  const checker = 'docs/design/nara/check.mjs'
+  const checkChanged = changes.some(({ path, oldPath }) => path === checker || oldPath === checker)
   return {
     focused: {
       execution: { mode: 'read-only', isolation: 'per-scratch', locks: [], cancellable: true, dedup: false },
       rules: ['render', 'search_input', 'search_negative', 'offline_negative', 'reconnect_send'],
       timeoutMs: 120_000,
-      run: signal => runDesignChild(root, focusedScratch, 'focused', '', signal)
+      run: async signal => {
+        if (checkChanged) {
+          const base = realpathSync(root)
+          const script = realpathSync(join(base, checker))
+          check(script.startsWith(base + sep), 'design_path_escape')
+          await execFileAsync(process.execPath, [script, 'pins', 'mirror'], {
+            cwd: base, env: playwrightEnv(focusedScratch), signal, timeout: 90_000
+          })
+        }
+        return runDesignChild(root, focusedScratch, 'focused', '', signal)
+      }
     },
     pair: {
       execution: { mode: 'read-only', isolation: 'per-scratch', locks: [], cancellable: true, dedup: false },
