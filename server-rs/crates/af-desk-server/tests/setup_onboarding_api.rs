@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use af_desk_db::KNOWN_PROVIDER_IDS;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::providers::SupportedProvider;
 use af_desk_server::server::spawn_server;
 use af_desk_server::setup_status::SetupProbeEnv;
 use http::{Method, Request, StatusCode};
@@ -119,6 +122,64 @@ fn test_config(data_dir: PathBuf, lock_dir: PathBuf) -> Config {
     }
 }
 
+const NON_PROVIDER_SETUP_TOOLS: [&str; 3] = ["gh", "git", "node"];
+
+fn assert_setup_check_id_sets(status: &Value) {
+    let checks = status["checks"].as_array().expect("checks array");
+    let active_providers: BTreeSet<&str> = SupportedProvider::ALL.iter().map(|p| p.id()).collect();
+    assert_eq!(active_providers.len(), SupportedProvider::ALL.len());
+    let non_provider_tools: BTreeSet<&str> = NON_PROVIDER_SETUP_TOOLS.iter().copied().collect();
+    assert_eq!(non_provider_tools.len(), NON_PROVIDER_SETUP_TOOLS.len());
+    assert!(active_providers.is_disjoint(&non_provider_tools));
+    let retired_providers: BTreeSet<&str> = KNOWN_PROVIDER_IDS
+        .iter()
+        .copied()
+        .filter(|id| !active_providers.contains(id))
+        .collect();
+    for retired in &retired_providers {
+        assert!(
+            SupportedProvider::from_id(retired).is_err(),
+            "retired provider must not resolve as active: {retired}"
+        );
+    }
+
+    let mut actual_ids = BTreeSet::new();
+    let mut actual_providers = BTreeSet::new();
+    let mut actual_tools = BTreeSet::new();
+    let mut unexpected = BTreeSet::new();
+    for check in checks {
+        let id = check["id"].as_str().expect("check id");
+        assert!(actual_ids.insert(id), "duplicate setup check id: {id}");
+        assert!(
+            !retired_providers.contains(id),
+            "retired provider must not appear in setup checks: {id}"
+        );
+        if active_providers.contains(id) {
+            actual_providers.insert(id);
+        } else if non_provider_tools.contains(id) {
+            actual_tools.insert(id);
+        } else {
+            unexpected.insert(id);
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "unexpected setup check ids: {unexpected:?}"
+    );
+    assert_eq!(
+        actual_providers, active_providers,
+        "active provider setup checks mismatch"
+    );
+    assert_eq!(
+        actual_tools, non_provider_tools,
+        "non-provider setup tool checks mismatch"
+    );
+    assert_eq!(
+        checks.len(),
+        active_providers.len() + non_provider_tools.len()
+    );
+}
+
 #[tokio::test]
 async fn setup_status_login_complete_and_realtime_settings_updated_end_to_end() {
     let root = unique_temp_dir("e2e");
@@ -193,8 +254,8 @@ async fn setup_status_login_complete_and_realtime_settings_updated_end_to_end() 
     assert_eq!(initial["warnings"], json!([]));
     assert!(!agy_spawned_marker.exists());
 
+    assert_setup_check_id_sets(&initial);
     let checks = initial["checks"].as_array().expect("checks array");
-    assert_eq!(checks.len(), 6);
 
     let claude = checks.iter().find(|c| c["id"] == "claude").expect("claude");
     assert_eq!(claude["state"], "ok");
@@ -215,9 +276,22 @@ async fn setup_status_login_complete_and_realtime_settings_updated_end_to_end() 
     assert_eq!(agy["message"], "세션 시작 시 확인");
     assert_eq!(agy["fix"]["command"], "agy acp --login");
 
+    let grok = checks
+        .iter()
+        .find(|c| c["id"] == SupportedProvider::Grok.id())
+        .expect("grok");
+    assert_eq!(grok["state"], "missing");
+    assert_eq!(grok["installed"], json!(false));
+    assert_eq!(grok["loggedIn"], Value::Null);
+    assert_eq!(
+        grok["fix"]["command"],
+        SupportedProvider::Grok.descriptor().setup.install.command
+    );
+
     fs::write(&codex_state, "in").expect("codex in");
     let (st, cached) = http_req(port, Method::GET, "/api/setup/status", None).await;
     assert_eq!(st, StatusCode::OK);
+    assert_setup_check_id_sets(&cached);
     let cached_codex = cached["checks"]
         .as_array()
         .expect("checks")
@@ -235,6 +309,7 @@ async fn setup_status_login_complete_and_realtime_settings_updated_end_to_end() 
 
     let (st, refreshed) = http_req(port, Method::GET, "/api/setup/status?refresh=1", None).await;
     assert_eq!(st, StatusCode::OK);
+    assert_setup_check_id_sets(&refreshed);
     assert!(!agy_spawned_marker.exists());
     let refreshed_codex = refreshed["checks"]
         .as_array()
@@ -257,6 +332,7 @@ async fn setup_status_login_complete_and_realtime_settings_updated_end_to_end() 
         ("claude", "claude auth login", json!(["auth", "login"])),
         ("codex", "codex login", json!(["login"])),
         ("agy", "agy acp --login", json!(["acp", "--login"])),
+        ("grok", "grok login", json!(["login"])),
         ("gh", "gh auth login", json!(["auth", "login"])),
     ] {
         let (st, payload) = http_req(
@@ -311,6 +387,7 @@ async fn setup_status_login_complete_and_realtime_settings_updated_end_to_end() 
 
     let (st, after_complete) = http_req(port, Method::GET, "/api/setup/status", None).await;
     assert_eq!(st, StatusCode::OK);
+    assert_setup_check_id_sets(&after_complete);
     assert_eq!(after_complete["setupCompleted"], json!(true));
 
     let custom_completed_at = "2026-12-01T12:00:00.000Z";
@@ -360,6 +437,7 @@ async fn setup_status_login_complete_and_realtime_settings_updated_end_to_end() 
 
     let (st, after_reset) = http_req(port, Method::GET, "/api/setup/status", None).await;
     assert_eq!(st, StatusCode::OK);
+    assert_setup_check_id_sets(&after_reset);
     assert_eq!(after_reset["setupCompleted"], json!(false));
     let (st, settings_after_reset) = http_req(port, Method::GET, "/api/settings", None).await;
     assert_eq!(st, StatusCode::OK);
