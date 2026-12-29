@@ -23,12 +23,19 @@ pub const ENTRIES: &[GalleryEntry] = &[
             "settings_reply_style.rs",
             "settings_personal_draft.rs",
             "settings_auto_context.rs",
+            "settings_privacy.rs",
         ],
         expect: Some(|| {
             super::sv(&[
                 "id:settings-pr-feedback-row",
                 "PR 검사 실패 · 리뷰 자동 전달",
                 "기억과 스킬 자동 사용",
+                "개인정보 · 사용 통계",
+                "기기별 권한",
+                "진단 자료 미리보기",
+                "id:privacy-diagnostics-toggle",
+                "id:privacy-permissions-toggle",
+                "대화 검색 범위",
             ])
         }),
         min_nodes: None,
@@ -45,11 +52,18 @@ pub const ENTRIES: &[GalleryEntry] = &[
             "settings_reply_style.rs",
             "settings_personal_draft.rs",
             "settings_auto_context.rs",
+            "settings_privacy.rs",
         ],
         expect: Some(|| {
             super::sv(&[
                 "!id:settings-pr-feedback-row",
                 "!text:PR 검사 실패 · 리뷰 자동 전달",
+                "개인정보 · 사용 통계",
+                "기기별 권한",
+                "진단 자료 미리보기",
+                "id:privacy-diagnostics-toggle",
+                "id:privacy-permissions-toggle",
+                "대화 검색 범위",
             ])
         }),
         min_nodes: None,
