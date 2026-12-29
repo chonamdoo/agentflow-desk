@@ -2508,6 +2508,7 @@ pub async fn spawn_server_with_factory_ports(
         SpawnServerExtras {
             af_attach_config: None,
             factory_override: Some((ports, loop_config, false)),
+            disable_af_projector: true,
             ..SpawnServerExtras::default()
         },
     )
@@ -2535,6 +2536,7 @@ pub async fn spawn_server_with_factory_ports_and_db_inbox(
         SpawnServerExtras {
             af_attach_config: None,
             factory_override: Some((ports, loop_config, true)),
+            disable_af_projector: true,
             ..SpawnServerExtras::default()
         },
     )

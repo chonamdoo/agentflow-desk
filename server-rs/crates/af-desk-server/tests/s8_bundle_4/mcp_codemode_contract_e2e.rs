@@ -2,10 +2,10 @@
 
 use af_desk_db::DeskDb;
 use af_desk_server::mcp_contract::{
-    dual_payload_tool_result, envelope_output_schema, err_tool_call_result, ok_tool_call_result,
-    validate_codemode_output_schema, validate_codemode_tool_descriptor,
-    validate_dual_payload_tool_call_result, validate_tool_call_result_envelope,
-    validate_value_against_schema,
+    SECRET_REQUEST_MCP_SERVER_NAME, dual_payload_tool_result, envelope_output_schema,
+    err_tool_call_result, ok_tool_call_result, validate_codemode_output_schema,
+    validate_codemode_tool_descriptor, validate_dual_payload_tool_call_result,
+    validate_tool_call_result_envelope, validate_value_against_schema,
 };
 use af_desk_server::work_items::{
     MCP_ROLE_SESSION_WORK_ITEMS, MCP_TOOL_WORK_ITEMS_LIST, MCP_TOOL_WORK_ITEMS_TRANSITION,
@@ -936,7 +936,7 @@ async fn delegated_read_only_bot_fetches_its_pinned_skill() {
 const WORK_ITEMS_MCP_SERVER: &str = "afdesk_work_items";
 const CODE_MODE_ARGS: [&str; 3] = ["--no-daemon", "code_mode", "code_mode_only"];
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ProviderTurnPayload {
     argv: Vec<String>,
     stdin: Vec<String>,
@@ -970,6 +970,85 @@ fn bearer_tokens(text: &str) -> Vec<String> {
         })
         .filter(|token| !token.is_empty())
         .collect()
+}
+
+fn normalize_ephemeral_secret_mcp_url(url: &str, main_port: u16) -> Option<String> {
+    let port_str = url
+        .strip_prefix("http://127.0.0.1:")?
+        .strip_suffix("/mcp")?;
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 || port == main_port {
+        return None;
+    }
+    Some("http://127.0.0.1:<SECRET_MCP_PORT>/mcp".to_string())
+}
+
+fn replace_unique_quoted_url(text: &str, raw_url: &str, normalized_url: &str) -> String {
+    let needle = format!("\"{raw_url}\"");
+    if text.matches(&needle).count() != 1 {
+        return text.to_string();
+    }
+    text.replacen(&needle, &format!("\"{normalized_url}\""), 1)
+}
+
+fn normalize_codex_secret_mcp_arg(arg: &str, main_port: u16) -> String {
+    let prefix = format!("mcp_servers.{SECRET_REQUEST_MCP_SERVER_NAME}.url=\"");
+    let Some(rest) = arg.strip_prefix(&prefix) else {
+        return arg.to_string();
+    };
+    let Some(raw_url) = rest.strip_suffix('"') else {
+        return arg.to_string();
+    };
+    match normalize_ephemeral_secret_mcp_url(raw_url, main_port) {
+        Some(normalized) => format!("{prefix}{normalized}\""),
+        None => arg.to_string(),
+    }
+}
+
+fn normalize_claude_secret_mcp_config(content: &str, main_port: u16) -> String {
+    let Ok(parsed) = serde_json::from_str::<Value>(content) else {
+        return content.to_string();
+    };
+    let Some(server) = parsed.pointer(&format!("/mcpServers/{SECRET_REQUEST_MCP_SERVER_NAME}"))
+    else {
+        return content.to_string();
+    };
+    if server["type"] != json!("http") {
+        return content.to_string();
+    }
+    let Some(raw_url) = server["url"].as_str() else {
+        return content.to_string();
+    };
+    let Some(normalized) = normalize_ephemeral_secret_mcp_url(raw_url, main_port) else {
+        return content.to_string();
+    };
+    replace_unique_quoted_url(content, raw_url, &normalized)
+}
+
+fn normalize_agy_secret_mcp_line(line: &str, main_port: u16) -> String {
+    let Ok(parsed) = serde_json::from_str::<Value>(line) else {
+        return line.to_string();
+    };
+    if parsed["method"] != json!("session/new") {
+        return line.to_string();
+    }
+    let Some(servers) = parsed["params"]["mcpServers"].as_array() else {
+        return line.to_string();
+    };
+    let matches: Vec<&Value> = servers
+        .iter()
+        .filter(|server| server["name"] == SECRET_REQUEST_MCP_SERVER_NAME)
+        .collect();
+    if matches.len() != 1 || matches[0]["type"] != json!("http") {
+        return line.to_string();
+    }
+    let Some(raw_url) = matches[0]["url"].as_str() else {
+        return line.to_string();
+    };
+    let Some(normalized) = normalize_ephemeral_secret_mcp_url(raw_url, main_port) else {
+        return line.to_string();
+    };
+    replace_unique_quoted_url(line, raw_url, &normalized)
 }
 
 fn normalize_provider_record(
@@ -1011,15 +1090,20 @@ fn normalize_provider_record(
     ProviderTurnPayload {
         argv: record_strings(record, "argv")
             .iter()
-            .map(|a| normalize(a))
+            .map(|a| normalize(&normalize_codex_secret_mcp_arg(a, port)))
             .collect(),
         stdin: record_strings(record, "stdin")
             .iter()
-            .map(|l| normalize(l))
+            .map(|l| normalize(&normalize_agy_secret_mcp_line(l, port)))
             .collect(),
         mcp_configs: configs
             .iter()
-            .map(|cfg| normalize(cfg["content"].as_str().expect("mcp config content")))
+            .map(|cfg| {
+                normalize(&normalize_claude_secret_mcp_config(
+                    cfg["content"].as_str().expect("mcp config content"),
+                    port,
+                ))
+            })
             .collect(),
     }
 }
@@ -1309,4 +1393,168 @@ async fn codex_turn_argv_matches_baseline_regardless_of_removed_code_mode_env() 
 #[tokio::test]
 async fn agy_acp_payload_matches_baseline_regardless_of_removed_code_mode_env() {
     assert_provider_payload_ignores_removed_code_mode_env("agy").await;
+}
+
+#[test]
+fn normalize_provider_record_masks_only_ephemeral_secret_mcp_port() {
+    let root = unique_temp_dir("norm-secret-port");
+    let make_record = |secret_port: u16,
+                       work_items_port: u16,
+                       secret_path: &str,
+                       extra_arg: &str,
+                       extra_prompt: &str| {
+        json!({
+            "argv": [
+                "-p",
+                extra_prompt,
+                "-c",
+                format!("mcp_servers.{SECRET_REQUEST_MCP_SERVER_NAME}.url=\"http://127.0.0.1:{secret_port}{secret_path}\""),
+                "-c",
+                format!("mcp_servers.{WORK_ITEMS_MCP_SERVER}.url=\"http://127.0.0.1:{work_items_port}/mcp\""),
+                extra_arg
+            ],
+            "stdin": [
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {
+                        "mcpServers": [
+                            {
+                                "name": WORK_ITEMS_MCP_SERVER,
+                                "type": "http",
+                                "url": format!("http://127.0.0.1:{work_items_port}/mcp"),
+                                "headers": []
+                            },
+                            {
+                                "name": SECRET_REQUEST_MCP_SERVER_NAME,
+                                "type": "http",
+                                "url": format!("http://127.0.0.1:{secret_port}{secret_path}"),
+                                "headers": [{ "name": "Authorization", "value": "Bearer tok-secret-1" }]
+                            }
+                        ]
+                    }
+                }).to_string(),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": { "prompt": format!("http://127.0.0.1:{secret_port}/mcp") }
+                }).to_string()
+            ],
+            "mcpConfigs": [
+                {
+                    "path": "/tmp/cfg-secret.json",
+                    "content": json!({
+                        "mcpServers": {
+                            SECRET_REQUEST_MCP_SERVER_NAME: {
+                                "type": "http",
+                                "url": format!("http://127.0.0.1:{secret_port}{secret_path}"),
+                                "headers": { "Authorization": "Bearer tok-secret-1" }
+                            }
+                        }
+                    }).to_string()
+                }
+            ]
+        })
+    };
+
+    let main_port = 40000;
+    let base = normalize_provider_record(
+        &make_record(
+            65028,
+            main_port,
+            "/mcp",
+            "--flag-a",
+            "Check open work items",
+        ),
+        &root,
+        main_port,
+        "sid-1",
+    );
+    let diff_secret_port = normalize_provider_record(
+        &make_record(
+            65102,
+            main_port,
+            "/mcp",
+            "--flag-a",
+            "Check open work items",
+        ),
+        &root,
+        main_port,
+        "sid-1",
+    );
+    let mut base_no_prompt_port = base.clone();
+    base_no_prompt_port.stdin.pop();
+    let mut diff_no_prompt_port = diff_secret_port.clone();
+    diff_no_prompt_port.stdin.pop();
+    assert_eq!(diff_no_prompt_port, base_no_prompt_port);
+    assert_ne!(diff_secret_port.stdin[1], base.stdin[1]);
+
+    let diff_work_items_port = normalize_provider_record(
+        &make_record(65028, 40001, "/mcp", "--flag-a", "Check open work items"),
+        &root,
+        main_port,
+        "sid-1",
+    );
+    assert_ne!(diff_work_items_port.argv, base.argv);
+    assert_ne!(diff_work_items_port.stdin[0], base.stdin[0]);
+
+    let diff_secret_path = normalize_provider_record(
+        &make_record(
+            65102,
+            main_port,
+            "/other",
+            "--flag-a",
+            "Check open work items",
+        ),
+        &root,
+        main_port,
+        "sid-1",
+    );
+    assert_ne!(diff_secret_path.argv, base.argv);
+    assert_ne!(diff_secret_path.stdin[0], base.stdin[0]);
+    assert_ne!(diff_secret_path.mcp_configs, base.mcp_configs);
+
+    let diff_flag = normalize_provider_record(
+        &make_record(
+            65102,
+            main_port,
+            "/mcp",
+            "--flag-b",
+            "Check open work items",
+        ),
+        &root,
+        main_port,
+        "sid-1",
+    );
+    assert_ne!(diff_flag.argv, base.argv);
+
+    let diff_prompt = normalize_provider_record(
+        &make_record(65102, main_port, "/mcp", "--flag-a", "Changed prompt"),
+        &root,
+        main_port,
+        "sid-1",
+    );
+    assert_ne!(diff_prompt.argv, base.argv);
+
+    let duplicated_in_claude_cfg = json!({
+        "mcpServers": {
+            SECRET_REQUEST_MCP_SERVER_NAME: {
+                "type": "http",
+                "url": "http://127.0.0.1:65102/mcp"
+            },
+            "unexpected": {
+                "type": "http",
+                "url": "http://127.0.0.1:65102/mcp"
+            }
+        }
+    })
+    .to_string();
+    assert_eq!(
+        normalize_claude_secret_mcp_config(&duplicated_in_claude_cfg, main_port),
+        duplicated_in_claude_cfg
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }
