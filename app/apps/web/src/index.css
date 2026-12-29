@@ -5913,18 +5913,21 @@
   }
 
   @media (max-height: 379.98px) {
-    [data-e810-shell="true"]:has([data-testid="thread-body-below-header"])
-      [data-part="host-resources-bar"],
     [data-e810-shell="true"]:has([data-testid="thread-body-below-header"]) .mobile-bottom-nav {
       display: none;
     }
-  }
 
-  @media (max-height: 240px) {
-    [data-e810-shell="true"]:has([data-testid="thread-body-below-header"]) .nara-foot-wrap {
-      padding-block: var(--s1u);
+    [data-e810-shell="true"]:has([data-testid="thread-body-below-header"])
+      [data-part="host-resources-bar"] {
+      padding-block: var(--s0_5u);
     }
 
+    [data-e810-shell="true"]:has([data-testid="thread-body-below-header"]) .nara-foot-wrap {
+      padding-block: var(--s0_5u);
+    }
+  }
+
+  @media (max-height: 300px) {
     [data-e810-shell="true"]:has([data-testid="thread-body-below-header"])
       [data-testid="transcript-scroll"]
       > div {
