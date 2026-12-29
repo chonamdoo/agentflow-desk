@@ -876,6 +876,102 @@ try {
         assert.ok(lb.vis >= lb.h - 1, `mac ${nextSize} ${theme} last ${lb.vis}/${lb.h}`);
         assert.ok(tb.vis >= tb.h - 1, `mac ${nextSize} ${theme} ta ${tb.vis}/${tb.h}`);
       }
+      for (const [platform, device, layout, size] of [
+        ["mac", null, "b", "260x300"],
+        ["mac", null, "b", "280x280"],
+        ["mac", null, "b", "320x320"],
+        ["mac", null, "b", "667x200"],
+        ["web", null, "b", "260x300"],
+        ["web", null, "b", "280x280"],
+        ["web", null, "b", "667x200"],
+        ["web", null, "b", "960x720"],
+        ["phone", "web", "b", "260x300"],
+        ["phone", "web", "b", "280x280"],
+        ["phone", "web", "b", "568x320"],
+        ["phone", "web", "b", "667x200"],
+        ["phone", null, "b", "667x200"],
+        ["phone", null, "a", "260x300"],
+        ["phone", null, "a", "280x280"],
+        ["phone", null, "a", "667x200"],
+      ]) {
+        const q = { screen: "answerLong", platform, layout, size, theme };
+        if (device) q.device = device;
+        const pUrl = new URL("Nara-설정-비교.html", catalog);
+        pUrl.search = new URLSearchParams(q).toString();
+        await index.goto(pUrl.href);
+        const pf = index.frameLocator("iframe");
+        await pf.locator(".replyWrite textarea").waitFor();
+        await pf.getByRole("radio").first().click();
+        await pf.locator(".replyContinue").click();
+        await pf.locator(".replyScroll [role=checkbox]").last().click();
+        await pf.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
+        const msg = pf.getByLabel("메시지", { exact: true });
+        await msg.fill("추가 질문 1회");
+        await pf.getByRole("button", { name: "메시지 보내기", exact: true }).click();
+        await msg.fill("일반 초안 1\n일반 초안 2");
+        await pf.locator(".replyContinue").click();
+        await pf.getByRole("button", { name: "이전", exact: true }).click();
+        await pf.locator(".replyContinue").click();
+        await pf.getByRole("radio").last().click();
+        await pf.getByRole("button", { name: "답변 보내기", exact: true }).click();
+        await pf.locator(".replySent").waitFor();
+        await waitFrames(pf);
+        const post = await pf.locator("body").evaluate((body, isAndroid) => {
+          const doc = body.ownerDocument;
+          const phone = !!doc.querySelector(".phone");
+          const log = doc.querySelector(".historyLog");
+          const lr = log.getBoundingClientRect();
+          const sent = doc.querySelector(".replySent");
+          const range = doc.createRange();
+          range.selectNodeContents(sent);
+          const rects = [...range.getClientRects()].filter(x => x.height > 0 && x.width > 0);
+          const last = rects.at(-1);
+          const lastVis = last ? Math.round(Math.min(lr.bottom, last.bottom) - Math.max(lr.top, last.top)) : 0;
+          const lastH = last ? Math.round(last.height) : 0;
+          const hit = last ? doc.elementFromPoint(last.left + Math.min(10, last.width / 2), last.top + last.height / 2) : null;
+          const ta = doc.querySelector(".compose textarea,.phonewrite textarea");
+          const co = doc.querySelector(".compose>div,.phonewrite");
+          const cs = getComputedStyle(co);
+          const minHit = isAndroid ? 48 : 44;
+          const attach = co.querySelector('button[title="첨부"],button[aria-label="첨부"]');
+          const mic = co.querySelector('button[title="말하기"],button[aria-label="말하기"]');
+          const send = co.querySelector('button[title="메시지 보내기"],button[aria-label="메시지 보내기"]');
+          const ar = attach.getBoundingClientRect(), mr = mic.getBoundingClientRect(), sbr = send.getBoundingClientRect(), tr = ta.getBoundingClientRect(), cr = co.getBoundingClientRect();
+          const ctrlOk = phone
+            ? ar.right <= tr.left + 1 && tr.right <= mr.left + 1 && mr.right <= sbr.left + 1
+              && ar.height >= minHit && ar.width >= minHit && mr.height >= minHit && mr.width >= minHit && sbr.height >= 48 && sbr.width >= 48
+            : ar.left >= cr.left - 1 && ar.bottom <= cr.bottom + 1 && mr.bottom <= cr.bottom + 1 && sbr.bottom <= cr.bottom + 1;
+          const tabs = [...doc.querySelectorAll(".phonetabs button")];
+          const tabsOk = !phone || (tabs.length === 3 && tabs.every(t => {
+            const br = t.getBoundingClientRect();
+            return br.height >= 44 && br.width >= 44 && br.bottom <= doc.defaultView.innerHeight + 1;
+          }));
+          const mines = [...doc.querySelectorAll(".historyLog .mine")];
+          const followup = mines.find(el => el.textContent === "추가 질문 1회");
+          const prev = log.scrollTop;
+          log.scrollTop = Math.max(0, followup.offsetTop);
+          const fr = followup.getBoundingClientRect();
+          const scrollOk = fr.bottom > lr.top && fr.top < lr.bottom;
+          log.scrollTop = prev;
+          return {
+            logOk: lr.height > 0 && lastVis >= lastH && !!(hit && (hit === sent || sent.contains(hit))),
+            taOk: ta.scrollHeight <= ta.clientHeight + 1 && ta.value === "일반 초안 1\n일반 초안 2",
+            sepOk: doc.querySelectorAll(".replySent").length === 1 && mines.filter(el => el.textContent === "추가 질문 1회").length === 1 && sent.innerText.includes("줄1\n줄2\n줄3") && !sent.innerText.includes("일반 초안"),
+            outline: `${cs.outlineStyle} ${cs.outlineWidth} ${cs.outlineOffset}`,
+            ctrlOk, tabsOk, scrollOk,
+          };
+        }, layout === "a");
+        assert.deepEqual(post, { logOk: true, taOk: true, sepOk: true, outline: "solid 1px -1px", ctrlOk: true, tabsOk: true, scrollOk: true }, `post-submit ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
+        if (platform === "phone" && device === "web" && size === "667x200") {
+          await pf.getByTestId("turn-rail-mobile-trigger").click();
+          await pf.locator(".jumpIndex").waitFor();
+          await index.keyboard.press("Escape");
+          await pf.locator(".jumpIndex").waitFor({ state: "hidden" });
+          await pf.getByRole("button", { name: "확인", exact: true }).click();
+          await pf.getByRole("button", { name: "대화", exact: true }).click();
+          assert.equal(await msg.inputValue(), "일반 초안 1\n일반 초안 2", `post-submit tab draft ${theme}`);
+        }
+      }
     }
     {
       const fbPage = await index.context().newPage();

@@ -102,6 +102,8 @@
 
 [#4548](https://github.com/chonamdoo/agentflow-desk/issues/4548)에서 공용 질문 카드(`VC`)의 스크롤 보존 규칙을 보완했다. 선택지 마지막 버튼의 하단 여백(`3px`)을 제거하고 `ResizeObserver`로 스크롤 영역과 입력칸 크기 변화를 추적한다. 창이 줄거나 초안이 늘 때 이전에 다 보이던 선택 행과 끝 위치를 유지하고, `.replyScroll`과 `.replyBody` 사이 전환에서도 상태와 수동 위치를 넘긴다. 웹 데스크톱↔휴대폰 전환(`960×720↔280×280`)으로 `VC`가 다시 마운트될 때도 `mT`의 공유 `keep` 참조로 선택 상태, 일반 초안, 스크롤 위치, 활성 입력(`기타 답변`·`메시지`)과 커서 범위를 보존한다. 사용자가 직접 옮긴 위치와 일부만 보이는 답변 칸을 눌렀을 때의 커서는 덮지 않는다. `web 280×280`·`320×320`·`344×330`처럼 좁고 낮은 창에서는 기존 `--limit:44px;--pad:1px`와 `margin-top:4px`를 재사용해 마지막 선택지(`48px`)와 답변 칸(2줄, 내부 스크롤)을 함께 보인다. `field-sizing` 미지원 환경에서도 리사이즈 시 높이를 다시 맞춘다.
 
+[#4562](https://github.com/chonamdoo/agentflow-desk/issues/4562)에서 질문 제출 뒤 `.historyLog`의 마지막 답변 노출과 작은 창·가로 화면의 두 줄 초안 잘림을 고쳤다. `.historyLog article>.mine:last-child` 하단 여백(`24px`)을 제거하고 `max-height:360px`에서 본문 하단 여백을 `--s1u`(`4px`)로 줄여 초기 노출 높이를 확보했다. 좁은 데스크톱(`composer < 340px`, `max-height:640px`)은 `height:auto;border-block:0`으로, 휴대폰(`max-height:360px`)은 `max-height:46px`로 맞춰 두 줄 초안이 잘리지 않게 했다. `max-height:360px` 데스크톱의 `.titlebar`(`36px`)와 `.mirDock` 여백을 정리하고, `max-height:250px`에서는 데스크톱 입력창 여백을 `--s0_5u`(`2px`)로 줄이고 휴대폰은 `.phoneheader`를 숨긴 뒤 폭 `480px` 이상에서 `.historyHead`와 `.activityRow`를 한 줄(`row-gap:var(--s0_5u)`)로 배치해 `667×200`에서도 마지막 답변의 온전한 한 줄과 위쪽 스크롤, 첨부·음성·전송·탭 접근, 터치 크기와 1px 선을 유지한다.
+
 ## 설정의 업데이트 알림
 
 [구현 이슈 #4388](https://github.com/chonamdoo/agentflow-desk/issues/4388) · 피처맵 221, 229, 704행 · 소유자가 `62365bc62a`의 제품 구현을 승인했다. 버전 번호와 확인 시각은 예시다. [제품 반영](https://github.com/chonamdoo/agentflow-desk/pull/4400) 후 휴대폰 폭에서 CLI는 조회만 허용한다. 연결이 끊기거나 설치 확인 중 휴대폰 화면으로 바뀌면 다시 확인해야 한다.
