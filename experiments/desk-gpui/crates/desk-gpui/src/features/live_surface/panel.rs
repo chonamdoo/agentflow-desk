@@ -817,21 +817,21 @@ impl LiveSurfacePanel {
         }
     }
 
-    fn request_delete_confirmation(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn request_delete_confirmation(&mut self, cx: &mut Context<Self>) {
         self.menu_open = false;
         if self.state.request_delete_confirmation() {
             cx.notify();
         }
     }
 
-    fn cancel_delete_confirmation(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_delete_confirmation(&mut self, cx: &mut Context<Self>) {
         if self.state.cancel_delete_confirmation() {
             cx.notify();
         }
     }
 
-    fn delete_active_surface(&mut self, cx: &mut Context<Self>) {
-        if !self.state.confirm_delete_matches_active() {
+    pub(crate) fn delete_active_surface(&mut self, cx: &mut Context<Self>) {
+        if self.deleting_surface_id.is_some() || !self.state.confirm_delete_matches_active() {
             return;
         }
         self.state.cancel_delete_confirmation();
@@ -845,7 +845,6 @@ impl LiveSurfacePanel {
         let Some((client, runtime)) = self.current_client() else {
             return;
         };
-        self.teardown_stream(cx);
         self.deleting_surface_id = Some(surface_id.clone());
         let (tx, rx) = async_channel::bounded(1);
         let sid = surface_id.clone();
@@ -869,9 +868,9 @@ impl LiveSurfacePanel {
                 }
                 match res {
                     Ok(_) => {
+                        panel.teardown_stream(cx);
                         let selected_next = panel.state.remove_surface(&surface_id);
                         if selected_next {
-                            panel.teardown_stream(cx);
                             if panel.state.mode != LiveSurfacePanelMode::Hidden {
                                 panel.ensure_stream_connected(cx);
                             }

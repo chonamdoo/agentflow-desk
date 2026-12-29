@@ -24575,7 +24575,7 @@ impl DeskApp {
         if self.center_mode == CenterMode::Settings
             || !self.show_sidebar
             || NaraDesktopTier::from_viewport(viewport_width, viewport_height)
-                == NaraDesktopTier::Narrow
+                != NaraDesktopTier::Wide
             || self.active_right_panel() != ActiveRightPanel::LiveSurface
         {
             return false;
@@ -24616,7 +24616,10 @@ impl DeskApp {
             theme::nara_layout::ZERO_PX
         } else if self.show_sidebar {
             let base_sidebar = sidebar_width_for_viewport(viewport_width, viewport_height);
-            if self.active_right_panel() == ActiveRightPanel::LiveSurface {
+            if self.active_right_panel() == ActiveRightPanel::LiveSurface
+                && NaraDesktopTier::from_viewport(viewport_width, viewport_height)
+                    == NaraDesktopTier::Wide
+            {
                 let overview_w = if overview_rail::overview_placement(
                     self.overview_open(viewport_width, viewport_height),
                     viewport_width,
