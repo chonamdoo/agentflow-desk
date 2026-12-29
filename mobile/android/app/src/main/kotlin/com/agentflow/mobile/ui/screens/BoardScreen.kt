@@ -205,7 +205,8 @@ fun BoardScreen(
                 onOpenDetail = onOpenHostDetail,
             )
         }
-        if (state.activeHost != null && !state.authExpired && snapshot != null && (state.connectionLost || state.isHostOffline)) {
+        val showStaleConnectionLine = state.activeHost != null && !state.authExpired && snapshot != null && (state.connectionLost || state.isHostOffline)
+        if (showStaleConnectionLine) {
             item(key = "board-connection-loss") {
                 val notice = remember(state.activeHost?.displayName, state.isReconnecting, snapshot.generatedAt, nowMs) {
                     HomeBriefingHelpers.resolveConnectionNotice(
@@ -278,7 +279,7 @@ fun BoardScreen(
             if (view == null) return@ScreenList
         }
 
-        if (state.errorMessage != null) {
+        if (state.errorMessage != null && !showStaleConnectionLine) {
             item {
                 EmptyStateCard(
                     title = "최신 상태를 받지 못했습니다",

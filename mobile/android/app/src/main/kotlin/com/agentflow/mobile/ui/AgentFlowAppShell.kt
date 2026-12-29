@@ -2817,23 +2817,39 @@ fun AgentFlowAppShell(
                         usageViewModel.resetForHostChange()
                         usageViewModel.load()
                     }
+                    val refreshUsageAndHost: () -> Unit = {
+                        if (!homeState.authExpired && (homeState.isHostOffline || homeState.connectionLost)) {
+                            homeViewModel.reconnect()
+                        }
+                        usageViewModel.load()
+                    }
                     var showBudgetDetail by rememberSaveable(activeHost?.id) { mutableStateOf(false) }
                     val usageStateHolder = rememberSaveableStateHolder()
                     BackHandler(enabled = showBudgetDetail) { showBudgetDetail = false }
                     key(activeHost?.id) {
                         if (showBudgetDetail) {
-                            UsageScreen(
-                                usageState,
-                                nowMs,
-                                usageViewModel::load,
-                                onBack = { showBudgetDetail = false },
-                                onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Usage),
-                                onBudget = if (activeHost != null && allowEdit) {
-                                    { limit -> workspace.apply(activeHost, com.agentflow.mobile.domain.repository.WorkspaceEdit.DailyAlert(limit)) }
-                                } else null,
-                                saveScope = workspace.mutationScope,
-                                onBudgetSaveFailure = workspace::reportBudgetSaveError,
-                            )
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                if (homeState.authExpired) {
+                                    NaraReconnectionNote(
+                                        draftCleared = false,
+                                        onReconnect = { push(AppDestination.Pairing) },
+                                        modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+                                    )
+                                }
+                                UsageScreen(
+                                    usageState,
+                                    nowMs,
+                                    refreshUsageAndHost,
+                                    onBack = { showBudgetDetail = false },
+                                    onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Usage),
+                                    onBudget = if (activeHost != null && allowEdit) {
+                                        { limit -> workspace.apply(activeHost, com.agentflow.mobile.domain.repository.WorkspaceEdit.DailyAlert(limit)) }
+                                    } else null,
+                                    saveScope = workspace.mutationScope,
+                                    onBudgetSaveFailure = workspace::reportBudgetSaveError,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
                         } else {
                             usageStateHolder.SaveableStateProvider("usage-sheet") {
                                 com.agentflow.mobile.ui.components.NaraUsageSheet(
@@ -2846,7 +2862,7 @@ fun AgentFlowAppShell(
                                     isOffline = !homeState.authExpired && (homeState.isHostOffline || homeState.connectionLost),
                                     authExpired = homeState.authExpired,
                                     onOpenPairing = { push(AppDestination.Pairing) },
-                                    onRefresh = usageViewModel::load,
+                                    onRefresh = refreshUsageAndHost,
                                     onOpenSettings = { showBudgetDetail = true },
                                     onDismiss = ::pop,
                                     asFullScreen = true,

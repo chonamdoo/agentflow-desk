@@ -13,6 +13,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -84,7 +85,7 @@ class ShellAndApprovalsRealServerE2eTest {
                     "noDefaultPolicyBadge" to { !hasTag("home-composer-permission-mode") },
                 ),
             )
-            composeRule.onNode(hasText("대화").and(isSelectable())).assertIsSelected()
+            composeRule.onNode(hasContentDescription("대화").and(isSelectable())).assertIsSelected()
             composeRule.onNodeWithText("서버 정책").assertDoesNotExist()
 
             composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
@@ -491,7 +492,7 @@ class ShellAndApprovalsRealServerE2eTest {
         runCatching { composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
 
     private fun clickTab(label: String) {
-        composeRule.onNode(hasText(label).and(isSelectable())).assertIsDisplayed().performClick()
+        composeRule.onNode(hasContentDescription(label).and(isSelectable())).assertIsDisplayed().performClick()
         composeRule.waitForIdle()
     }
 

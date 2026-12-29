@@ -147,6 +147,7 @@ class UnpairedHomeTest {
             )
         }
         compose.onAllNodesWithText("무엇을 할까요?").onFirst().assertIsDisplayed()
+        compose.onNodeWithText("말로 적으면 돼요. 코딩이 아니어도 괜찮아요.").assertDoesNotExist()
         compose.onNodeWithText("연결한 뒤에 보낼 수 있어요.").assertDoesNotExist()
         compose.onNodeWithTag("home-status-pill").assertDoesNotExist()
         compose.runOnIdle { home = home.copy(connectionLost = true) }
@@ -162,7 +163,13 @@ class UnpairedHomeTest {
         compose.onAllNodesWithText(NaraReconnectionCopy.COMPOSER_CLEARED).assertCountEquals(1)
         compose.onAllNodesWithText(NaraReconnectionCopy.ACTION_RECONNECT).assertCountEquals(1)
         compose.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()
-        compose.runOnIdle { home = HomeUiState() }
+        compose.runOnIdle { stopped = true }
+        compose.onNodeWithTag("home-status-pill").assertIsDisplayed()
+        compose.onNodeWithText("정지 중").assertIsDisplayed()
+        compose.runOnIdle {
+            stopped = false
+            home = HomeUiState()
+        }
         assertGuide()
         compose.runOnIdle { assertEquals(listOf("retry", "pair"), actions) }
     }

@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -106,8 +107,10 @@ class PersonalAssistCapabilityRealServerE2eTest {
 
         composeRule.withRealServerMainActivity(intent) {
             completeInitialPairing()
-            waitForText("확인", 15_000L)
-            composeRule.onNode(isSelectable() and hasText("확인")).performClick()
+            composeRule.waitUntil(15_000L) {
+                composeRule.onAllNodes(isSelectable() and hasContentDescription("확인")).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNode(isSelectable() and hasContentDescription("확인")).performClick()
             composeRule.onNodeWithContentDescription("설정").assertIsDisplayed().performClick()
             waitForScrollableText("일반", 15_000L)
             scrollToAndClick("일반")

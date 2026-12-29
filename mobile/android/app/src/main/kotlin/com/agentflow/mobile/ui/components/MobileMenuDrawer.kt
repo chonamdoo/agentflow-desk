@@ -58,7 +58,6 @@ internal fun MobileMenuDrawer(
     onNotifications: (() -> Unit)? = null,
     footerPrefix: (@Composable ColumnScope.() -> Unit)? = null,
     usageHint: String? = null,
-    footerExpanded: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = AgentFlowTokens.colors

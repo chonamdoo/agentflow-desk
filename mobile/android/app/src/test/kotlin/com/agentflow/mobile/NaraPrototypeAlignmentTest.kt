@@ -458,6 +458,8 @@ class NaraPrototypeAlignmentTest {
         val scrollBefore = compose.onNodeWithTag("drawer-scroll-content").assertIsDisplayed().getUnclippedBoundsInRoot()
         val footerBefore = compose.onNodeWithTag("drawer-fixed-settings-footer").assertIsDisplayed().getUnclippedBoundsInRoot()
         compose.onAllNodesWithText("설정").assertCountEquals(1)
+        compose.onAllNodesWithText("모두 멈추기").assertCountEquals(0)
+        compose.onAllNodesWithTag("drawer-filter-capsules").assertCountEquals(0)
         assertTrue("scroll area must sit below fixed header", scrollBefore.top >= headerBefore.bottom - 0.5.dp)
         assertTrue("scroll area must sit above fixed settings footer", scrollBefore.bottom <= footerBefore.top + 0.5.dp)
 
@@ -591,7 +593,13 @@ class NaraPrototypeAlignmentTest {
             AgentFlowTheme(darkTheme = true) {
                 Box(Modifier.width(360.dp).height(740.dp)) {
                     BoardScreen(
-                        state = HomeUiState(activeHost = host, snapshot = snapshot, connectionLost = true, failedLoads = 2),
+                        state = HomeUiState(
+                            activeHost = host,
+                            snapshot = snapshot,
+                            connectionLost = true,
+                            failedLoads = 2,
+                            errorMessage = "failed to connect",
+                        ),
                         unreadCount = 0,
                         estopActive = false,
                         nowMs = 1_765_000_000_000L,
@@ -608,6 +616,7 @@ class NaraPrototypeAlignmentTest {
         }
         compose.onAllNodesWithTag("host-connection-line").assertCountEquals(1)
         compose.onNodeWithText("연결이 끊겼어요").assertIsDisplayed()
+        compose.onAllNodesWithText("최신 상태를 받지 못했습니다").assertCountEquals(0)
         compose.onAllNodesWithTag("nara-reconnection-note").assertCountEquals(0)
     }
 }
