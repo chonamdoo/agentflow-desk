@@ -65,8 +65,7 @@ class OfflineErrorLocalizationRealServerE2eTest {
             assertTrue(
                 "Bottom tabs must appear after pairing",
                 waitForCondition(20_000L) {
-                    composeRule.onAllNodes(hasContentDescription("대화")).fetchSemanticsNodes().isNotEmpty() &&
-                        composeRule.onAllNodes(hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
+                    composeRule.hasBottomTab("대화") && composeRule.hasBottomTab("프로젝트")
                 },
             )
 
@@ -107,13 +106,10 @@ class OfflineErrorLocalizationRealServerE2eTest {
             composeRule.waitForIdle()
             assertTrue(
                 "Must return to bottom tab bar before opening 프로젝트 tab (labels=${safeVisibleLabels()})",
-                waitForCondition(10_000L) {
-                    composeRule.onAllNodes(hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
-                },
+                waitForCondition(10_000L) { composeRule.hasBottomTab("프로젝트") },
             )
 
-            composeRule.onAllNodes(hasContentDescription("프로젝트")).onFirst().assertIsDisplayed().performClick()
-            composeRule.waitForIdle()
+            composeRule.clickBottomTab("프로젝트")
             logSafeScreen("after_projects_tab_click")
             assertTrue(
                 "Seeded project '$projectName' must be listed under 프로젝트 tab (labels=${safeVisibleLabels()})",

@@ -769,11 +769,6 @@ fun BriefingScreen(
 
     if (showQuickMenu) {
         MobileQuickMenuSheet(
-            statusPill = topStatusPill.takeUnless {
-                it.tone == StatusTone.DONE ||
-                    it.action == HomeStatusPillAction.OPEN_PAIRING ||
-                    it.action == HomeStatusPillAction.RETRY
-            },
             projectlessSessions = home.snapshot?.projectlessSessions.orEmpty(),
             projects = projects,
             bots = bots,
@@ -2101,7 +2096,6 @@ internal fun recentDrawerSessions(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MobileQuickMenuSheet(
-    statusPill: HomeStatusPill?,
     initiallyRecent: Boolean = true,
     projects: List<RegisteredProject>,
     projectlessSessions: List<ProjectSessionSummary> = emptyList(),
@@ -2187,9 +2181,6 @@ internal fun MobileQuickMenuSheet(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (statusPill != null && statusPill.tone != StatusTone.DONE) {
-                    StatusPill(text = statusPill.label, tone = statusPill.tone)
-                }
             }
         },
         footerPrefix = {

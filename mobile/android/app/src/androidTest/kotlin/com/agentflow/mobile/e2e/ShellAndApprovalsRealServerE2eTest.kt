@@ -70,11 +70,7 @@ class ShellAndApprovalsRealServerE2eTest {
 
             assertTrue(
                 "All 3 bottom tabs must appear after pairing",
-                waitForCondition(20_000L) {
-                    composeRule.onAllNodes(hasContentDescription("대화")).fetchSemanticsNodes().isNotEmpty() &&
-                        composeRule.onAllNodes(hasContentDescription("확인")).fetchSemanticsNodes().isNotEmpty() &&
-                        composeRule.onAllNodes(hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
-                },
+                waitForCondition(20_000L) { composeRule.hasAllBottomTabs() },
             )
             assertHomeReady(
                 stage = "dark-home",
@@ -87,7 +83,7 @@ class ShellAndApprovalsRealServerE2eTest {
                     "noDefaultPolicyBadge" to { !hasTag("home-composer-permission-mode") },
                 ),
             )
-            composeRule.onNode(hasContentDescription("대화").and(isSelectable())).assertIsSelected()
+            composeRule.onNode(bottomTabMatcher("대화")).assertIsSelected()
             composeRule.onNodeWithText("서버 정책").assertDoesNotExist()
 
             composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
@@ -153,9 +149,7 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.waitForIdle()
             assertTrue(
                 "Must return to Home after prior session re-entry",
-                waitForCondition(15_000L) {
-                    composeRule.onAllNodes(hasContentDescription("대화")).fetchSemanticsNodes().isNotEmpty()
-                },
+                waitForCondition(15_000L) { composeRule.hasBottomTab("대화") },
             )
 
             clickTab("확인")
@@ -341,9 +335,7 @@ class ShellAndApprovalsRealServerE2eTest {
             postControl(ctrlUrl, "/__test_ctrl/theme?mode=light")
             assertTrue(
                 "Bottom tabs must remain ready after light theme switch",
-                waitForCondition(20_000L) {
-                    composeRule.onAllNodes(hasContentDescription("대화")).fetchSemanticsNodes().isNotEmpty()
-                },
+                waitForCondition(20_000L) { composeRule.hasBottomTab("대화") },
             )
             Thread.sleep(600L)
             composeRule.waitForIdle()
@@ -504,8 +496,7 @@ class ShellAndApprovalsRealServerE2eTest {
         runCatching { composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
 
     private fun clickTab(label: String) {
-        composeRule.onNode(hasContentDescription(label).and(isSelectable())).assertIsDisplayed().performClick()
-        composeRule.waitForIdle()
+        composeRule.clickBottomTab(label)
     }
 
     private fun completeInitialPairing() {

@@ -1305,7 +1305,6 @@ fun AgentFlowAppShell(
                     var approvalsDrawerOpen by remember { mutableStateOf(false) }
                     if (approvalsDrawerOpen) {
                         MobileQuickMenuSheet(
-                            statusPill = null,
                             initiallyRecent = true,
                             projects = snapshot?.projects.orEmpty(),
                             projectlessSessions = snapshot?.projectlessSessions.orEmpty(),
@@ -1482,7 +1481,6 @@ fun AgentFlowAppShell(
                             var offlineDrawerOpen by remember { mutableStateOf(false) }
                             if (offlineDrawerOpen) {
                                 MobileQuickMenuSheet(
-                                    statusPill = null,
                                     initiallyRecent = true,
                                     projects = snapshot?.projects.orEmpty(),
                                     projectlessSessions = snapshot?.projectlessSessions.orEmpty(),
@@ -1532,7 +1530,6 @@ fun AgentFlowAppShell(
                         fun dismiss() { drawer = null }
                         drawer?.let {
                             MobileQuickMenuSheet(
-                                statusPill = null,
                                 initiallyRecent = true,
                                 projects = workspaceDisplaySnapshot.projects,
                                 projectlessSessions = workspaceDisplaySnapshot.projectlessSessions,

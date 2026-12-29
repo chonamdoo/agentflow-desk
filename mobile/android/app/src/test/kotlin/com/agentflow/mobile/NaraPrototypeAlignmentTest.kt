@@ -270,7 +270,6 @@ class NaraPrototypeAlignmentTest {
             AgentFlowTheme(darkTheme = true) {
                 ActivityDrawerHost(blocked = false) {
                     MobileQuickMenuSheet(
-                        statusPill = null,
                         projects = emptyList(),
                         bots = bots,
                         onSelectBot = { openedBot = it },
@@ -429,7 +428,6 @@ class NaraPrototypeAlignmentTest {
                             ),
                         ) {
                             MobileQuickMenuSheet(
-                                statusPill = null,
                                 projects = longProjects,
                                 bots = emptyList(),
                                 onOpenApprovals = {},
@@ -460,6 +458,9 @@ class NaraPrototypeAlignmentTest {
         compose.onAllNodesWithText("설정").assertCountEquals(1)
         compose.onAllNodesWithText("모두 멈추기").assertCountEquals(0)
         compose.onAllNodesWithTag("drawer-filter-capsules").assertCountEquals(0)
+        listOf("정지 중", "연결 끊김", "재연결 필요", "연결됨").forEach { label ->
+            compose.onAllNodesWithText(label).assertCountEquals(0)
+        }
         assertTrue("scroll area must sit below fixed header", scrollBefore.top >= headerBefore.bottom - 0.5.dp)
         assertTrue("scroll area must sit above fixed settings footer", scrollBefore.bottom <= footerBefore.top + 0.5.dp)
 
@@ -482,7 +483,6 @@ class NaraPrototypeAlignmentTest {
             AgentFlowTheme(darkTheme = false) {
                 ActivityDrawerHost(blocked = false) {
                     MobileQuickMenuSheet(
-                        statusPill = null,
                         projects = emptyList(),
                         bots = emptyList(),
                         onOpenApprovals = {},

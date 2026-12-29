@@ -92,7 +92,7 @@ class NotificationDeepLinkRealServerE2eTest {
             )
             val deadlineMs = System.currentTimeMillis() + 45_000L
             while (System.currentTimeMillis() < deadlineMs) {
-                if (hasAnyText("홈") && !hasAnyText("코드가 같습니다") && !hasAnyText("대화로")) {
+                if (composeRule.hasAllBottomTabs() && !hasAnyText("코드가 같습니다") && !hasAnyText("대화로")) {
                     break
                 }
                 var clicked = false
@@ -118,9 +118,7 @@ class NotificationDeepLinkRealServerE2eTest {
                     Thread.sleep(300L)
                 }
             }
-            composeRule.waitUntil(timeoutMillis = 20_000L) {
-                composeRule.onAllNodes(hasContentDescription("대화")).fetchSemanticsNodes().isNotEmpty()
-            }
+            composeRule.waitForBottomTab("대화", timeoutMs = 20_000L)
 
             dispatchDeepLink(activity, context, approvalUri)
             waitForTag("notif-deeplink-lock-overlay", timeoutMs = 15_000L)

@@ -290,11 +290,7 @@ class SessionWorkItemsRealServerE2eTest {
     }
 
     private fun openProjectSession(sessionTitle: String) {
-        val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
-        composeRule.waitUntil("Project tab visible", remainingMs()) {
-            composeRule.onAllNodes(tab and hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
-        }
-        composeRule.onNode(tab and hasContentDescription("프로젝트")).assertIsDisplayed().assertIsEnabled().performClick()
+        composeRule.clickBottomTab("프로젝트", timeoutMs = remainingMs())
 
         composeRule.waitUntil("Project visible", remainingMs()) {
             runCatching {

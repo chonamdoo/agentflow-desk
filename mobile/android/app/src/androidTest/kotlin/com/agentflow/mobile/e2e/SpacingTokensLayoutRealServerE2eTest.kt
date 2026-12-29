@@ -76,7 +76,7 @@ class SpacingTokensLayoutRealServerE2eTest {
             composeRule.waitForIdle()
             if (capturePrefix.isNotEmpty()) capture("$capturePrefix-bots")
 
-            composeRule.onAllNodes(hasContentDescription("프로젝트")).onFirst().assertIsDisplayed().performClick()
+            composeRule.clickBottomTab("프로젝트")
             waitForText("프로젝트 추가", timeoutMs = 15_000L)
             composeRule.waitForIdle()
             val projectsRoot = composeRule.onRoot().fetchSemanticsNode().boundsInRoot

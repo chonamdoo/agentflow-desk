@@ -201,10 +201,7 @@ class StateJourneyRealServerAvdTest {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(pair), context, MainActivity::class.java)
             composeRule.withRealServerMainActivity(intent) {
                 completeInitialPairing(skipOptionalPermissions = true)
-                waitForCondition(15_000L) {
-                    composeRule.onAllNodes(isSelectable() and hasContentDescription("확인")).fetchSemanticsNodes().isNotEmpty()
-                }
-                composeRule.onNode(isSelectable() and hasContentDescription("확인")).performClick()
+                composeRule.clickBottomTab("확인")
                 composeRule.onNodeWithContentDescription("설정").assertIsDisplayed().performClick()
                 waitForScrollableText("도구 · 채널 · 외부 봇 상태", 10_000L)
                 scrollToAndClick("도구 · 채널 · 외부 봇 상태")
@@ -316,18 +313,14 @@ class StateJourneyRealServerAvdTest {
 
             assertTrue(
                 "All 3 bottom tabs must appear after pairing",
-                waitForCondition(20_000L) {
-                    composeRule.onAllNodes(hasContentDescription("대화")).fetchSemanticsNodes().isNotEmpty() &&
-                        composeRule.onAllNodes(hasContentDescription("확인")).fetchSemanticsNodes().isNotEmpty() &&
-                        composeRule.onAllNodes(hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
-                },
+                waitForCondition(20_000L) { composeRule.hasAllBottomTabs() },
             )
             assertTrue("Home must show connected status", waitForNode("연결됨", 15_000L))
             assertNoPairingPromptVisible()
 
             val screen = composeRule.onRoot().fetchSemanticsNode().boundsInRoot
-            val bottomTabs = listOf("대화", "확인", "프로젝트").map { label ->
-                composeRule.onNode(isSelectable() and hasContentDescription(label)).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val bottomTabs = DEFAULT_BOTTOM_TABS.map { label ->
+                composeRule.onNode(bottomTabMatcher(label)).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
             }
             assertTrue(
                 "All top-level tabs must share the bottom row",
@@ -420,9 +413,7 @@ class StateJourneyRealServerAvdTest {
             launchMainActivity(Intent(context, MainActivity::class.java))
             assertTrue(
                 "Cold restoration must preserve paired tabs without pairing re-entry",
-                waitForCondition(20_000L) {
-                    composeRule.onAllNodes(hasContentDescription("대화")).fetchSemanticsNodes().isNotEmpty()
-                },
+                waitForCondition(20_000L) { composeRule.hasBottomTab("대화") },
             )
             assertNoPairingPromptVisible()
             composeRule.openBotsFromDrawer()
@@ -449,10 +440,7 @@ class StateJourneyRealServerAvdTest {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(pair), context, MainActivity::class.java)
         composeRule.withRealServerMainActivity(intent) {
             completeInitialPairing(skipOptionalPermissions = true)
-            waitForCondition(15_000L) {
-                composeRule.onAllNodes(isSelectable() and hasContentDescription("확인")).fetchSemanticsNodes().isNotEmpty()
-            }
-            composeRule.onNode(isSelectable() and hasContentDescription("확인")).performClick()
+            composeRule.clickBottomTab("확인")
             composeRule.onNode(hasContentDescription("설정")).assertIsDisplayed().performClick()
             waitForScrollableText("일반", 10_000L)
             scrollToAndClick("일반")
@@ -557,7 +545,7 @@ class StateJourneyRealServerAvdTest {
             )
             Espresso.pressBack()
             composeRule.waitForIdle()
-            clickTab("홈")
+            clickTab("대화")
             clickTab("확인")
             assertTrue(
                 "Confirm tab must remove resolved approval 'docs.race893' and converge with real server after C17 race",
@@ -699,7 +687,7 @@ class StateJourneyRealServerAvdTest {
             assertTrue(
                 "Relaunched app must render shell",
                 waitForCondition(20_000L) {
-                    composeRule.onAllNodes(hasContentDescription("대화")).fetchSemanticsNodes().isNotEmpty() ||
+                    composeRule.hasBottomTab("대화") ||
                         composeRule.onAllNodesWithTag("home-drawer-button").fetchSemanticsNodes().isNotEmpty()
                 },
             )
@@ -1797,9 +1785,7 @@ class StateJourneyRealServerAvdTest {
     }
 
     private fun clickTab(label: String) {
-        waitForText(label, 15_000L)
-        composeRule.onAllNodesWithText(label).onFirst().performClick()
-        composeRule.waitForIdle()
+        composeRule.clickBottomTab(label, timeoutMs = 15_000L)
     }
 
     private fun assertNoPairingPromptVisible() {

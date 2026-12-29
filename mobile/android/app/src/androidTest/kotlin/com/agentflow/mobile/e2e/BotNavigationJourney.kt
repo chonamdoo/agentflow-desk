@@ -1,9 +1,12 @@
 package com.agentflow.mobile.e2e
 
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
-import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.ComposeTestRule
@@ -15,10 +18,39 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 
+internal val DEFAULT_BOTTOM_TABS: List<String> = listOf("대화", "확인", "프로젝트")
+
+internal fun bottomTabMatcher(label: String): SemanticsMatcher =
+    isSelectable() and SemanticsMatcher("bottomTab($label)") { node ->
+        val descriptions = node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+        descriptions.any { it == label || it.startsWith("$label,") }
+    }
+
+internal fun ComposeTestRule.hasBottomTab(label: String): Boolean =
+    onAllNodes(bottomTabMatcher(label)).fetchSemanticsNodes().isNotEmpty()
+
+internal fun ComposeTestRule.hasAllBottomTabs(
+    labels: List<String> = DEFAULT_BOTTOM_TABS,
+): Boolean = labels.all { hasBottomTab(it) }
+
+internal fun ComposeTestRule.waitForBottomTab(
+    label: String,
+    timeoutMs: Long = 15_000L,
+): SemanticsNodeInteraction {
+    waitUntil(timeoutMillis = timeoutMs) { hasBottomTab(label) }
+    return onNode(bottomTabMatcher(label))
+}
+
+internal fun ComposeTestRule.clickBottomTab(
+    label: String,
+    timeoutMs: Long = 15_000L,
+) {
+    waitForBottomTab(label, timeoutMs).assertIsDisplayed().performClick()
+    waitForIdle()
+}
+
 internal fun ComposeTestRule.openBotsFromDrawer() {
-    val home = hasContentDescription("대화") and isSelectable()
-    waitUntil(timeoutMillis = 20_000L) { onAllNodes(home).fetchSemanticsNodes().isNotEmpty() }
-    onNode(home).assertIsDisplayed().performClick()
+    clickBottomTab("대화", timeoutMs = 20_000L)
     waitUntil(timeoutMillis = 10_000L) { onAllNodesWithTag("home-drawer-button").fetchSemanticsNodes().isNotEmpty() }
     onNodeWithTag("home-drawer-button").assertIsDisplayed().performClick()
     waitUntil(timeoutMillis = 10_000L) { onAllNodesWithTag("home-drawer-heading").fetchSemanticsNodes().isNotEmpty() }

@@ -107,10 +107,7 @@ class PersonalAssistCapabilityRealServerE2eTest {
 
         composeRule.withRealServerMainActivity(intent) {
             completeInitialPairing()
-            composeRule.waitUntil(15_000L) {
-                composeRule.onAllNodes(isSelectable() and hasContentDescription("확인")).fetchSemanticsNodes().isNotEmpty()
-            }
-            composeRule.onNode(isSelectable() and hasContentDescription("확인")).performClick()
+            composeRule.clickBottomTab("확인")
             composeRule.onNodeWithContentDescription("설정").assertIsDisplayed().performClick()
             waitForScrollableText("일반", 15_000L)
             scrollToAndClick("일반")

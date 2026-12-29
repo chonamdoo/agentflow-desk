@@ -134,12 +134,12 @@ class ProjectHome1193RealServerE2eTest {
         val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
         composeRule.onAllNodes(tab).assertCountEquals(if (tablet) 4 else 3)
         for (label in listOf("확인", "프로젝트", "대화")) {
-            val target = composeRule.onNode(tab and hasContentDescription(label))
+            val target = composeRule.onNode(bottomTabMatcher(label))
             target.assertIsDisplayed().performClick()
             target.assertIsSelected()
             if (label != "대화") {
                 if (tablet) {
-                    val bots = composeRule.onNode(tab and hasContentDescription("봇"))
+                    val bots = composeRule.onNode(bottomTabMatcher("봇"))
                     bots.assertIsDisplayed().performClick()
                     bots.assertIsSelected()
                     composeRule.onAllNodes(tab).assertCountEquals(4)
@@ -168,7 +168,7 @@ class ProjectHome1193RealServerE2eTest {
         composeRule.onNodeWithText("연결 · 채널").assertExists()
         composeRule.onNodeWithContentDescription("메뉴 닫기").assertIsDisplayed().performClick()
         waitForTag("home-idle-scroll", timeoutMs = 10_000L)
-        composeRule.onNode(tab and hasContentDescription("대화")).assertIsSelected()
+        composeRule.onNode(bottomTabMatcher("대화")).assertIsSelected()
     }
 
     @Test

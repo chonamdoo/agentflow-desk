@@ -58,11 +58,7 @@ class DeepLinkRecreationRealServerE2eTest {
             val initialActivity = launchMainActivity(launchIntent)
             completeInitialPairing()
 
-            composeRule.waitUntil(timeoutMillis = 20_000L) {
-                composeRule.onAllNodes(hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
-            }
-            composeRule.onAllNodes(hasContentDescription("프로젝트")).onFirst().performClick()
-            composeRule.waitForIdle()
+            composeRule.clickBottomTab("프로젝트", timeoutMs = 20_000L)
 
             waitForScrollableText(expectedProject, timeoutMs = 20_000L)
             scrollToAndClick(expectedProject)
@@ -126,9 +122,7 @@ class DeepLinkRecreationRealServerE2eTest {
 
         try {
             val activity = launchMainActivity(launcherIntent)
-            composeRule.waitUntil(timeoutMillis = 20_000L) {
-                composeRule.onAllNodes(hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
-            }
+            composeRule.waitForBottomTab("프로젝트", timeoutMs = 20_000L)
             assertNoPairingPromptVisible()
 
             runOnMain {
@@ -145,17 +139,13 @@ class DeepLinkRecreationRealServerE2eTest {
             composeRule.onAllNodesWithText("1 / 4").onFirst().assertIsDisplayed()
 
             scrollToAndClick("뒤로")
-            composeRule.waitUntil(timeoutMillis = 15_000L) {
-                composeRule.onAllNodes(hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
-            }
+            composeRule.waitForBottomTab("프로젝트", timeoutMs = 15_000L)
             assertNoPairingPromptVisible()
 
             val currentBeforeRecreate = requireNotNull(currentResumedMainActivity())
             recreateAndWaitForNewActivity(currentBeforeRecreate)
 
-            composeRule.waitUntil(timeoutMillis = 15_000L) {
-                composeRule.onAllNodes(hasContentDescription("프로젝트")).fetchSemanticsNodes().isNotEmpty()
-            }
+            composeRule.waitForBottomTab("프로젝트", timeoutMs = 15_000L)
             assertNoPairingPromptVisible()
         } finally {
             finishAllMainActivities()

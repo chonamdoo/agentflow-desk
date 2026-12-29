@@ -64,9 +64,7 @@ class RoomWorkspaceFooterRealServerE2eTest {
             completeInitialPairing()
             logSafeScreen("after_pairing_home")
 
-            composeRule.waitUntil(timeoutMillis = 20_000L) {
-                composeRule.onAllNodes(hasContentDescription("대화")).fetchSemanticsNodes().isNotEmpty()
-            }
+            composeRule.waitForBottomTab("대화", timeoutMs = 20_000L)
             composeRule.openBotsFromDrawer()
             composeRule.waitForIdle()
 
