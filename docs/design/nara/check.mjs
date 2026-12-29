@@ -1543,16 +1543,14 @@ const composer = async ([device, width, height, light]) => {
       guard.remove();
     }
     S.tab = "gal"; draw();
-    for (const state of [4, 5]) {
-      const sample = document.createElement("div");
-      sample.innerHTML = SX.input[state]();
-      document.body.append(sample);
-      const frame = sample.querySelector('[data-part="input"]');
+    for (const [part, state] of [["input", 4], ["input", 5], ["msg", 5]]) {
+      const sample = "#pc-" + part;
+      document.querySelector(sample + ' [data-a="st:' + part + ':' + state + '"]').click();
+      const frame = document.querySelector(sample + ' [data-part="input"]');
       const style = getComputedStyle(frame);
       if (style.outlineStyle !== "solid" || style.outlineWidth !== "1px" || style.outlineOffset !== "-1px"
-        || frame.dataset.theme !== (l ? "light" : "dark") || !frame.querySelector("textarea").value
-        || frame.querySelector(".send").disabled !== (state === 5)) say("입력창", "전송 실패 또는 연결 끊김 표시 오류");
-      sample.remove();
+        || frame.dataset.theme !== (l ? "light" : "dark") || frame.querySelector("textarea").value !== "실제 기기에서도 실행해 봐"
+        || frame.querySelector(".send").disabled !== (state === 5)) say(part + " " + state, "전송 실패 또는 연결 끊김 표시 오류");
     }
     for (const e of $$(".smp .comp")) if (getComputedStyle(e).boxShadow !== "none") say("부품", "입력창에 그림자가 있음");
     return { out, count };

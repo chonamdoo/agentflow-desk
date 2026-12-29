@@ -106,13 +106,12 @@ const sidebarTest = 'app/apps/web/test/sidebar-project-group-layout.test.tsx'
 const executionTest = 'tools/local-verification/qa-execute.test.mjs'
 const webProbesFile = 'tools/local-verification/qa-web-probes.mjs'
 const commandFiles = ['tools/local-verification/qa-execute.mjs',executionTest,'tools/local-verification/qa-run.md',webProbesFile]
-const sharedDesignStyles = [
-  'docs/design/nara/composer.css',
+const designInputs = [
   'app/apps/web/src/styles/generated-tokens.css',
   'app/apps/web/src/styles/generated-spacing.css'
 ]
 const catalogFiles = [
-  ...sharedDesignStyles,
+  'docs/design/nara/composer.css',
   'docs/design/nara/composer.js',
   'docs/design/nara/check-feature-links.mjs',
   'docs/design/nara/index.html',
@@ -120,7 +119,7 @@ const catalogFiles = [
   'docs/design/nara/Nara-설정-비교.html'
 ]
 const designFiles = [
-  ...sharedDesignStyles,
+  'docs/design/nara/composer.css',
   'docs/design/nara/check.mjs',
   'docs/design/nara/components.html',
   'docs/design/nara/ui.css',
@@ -519,9 +518,9 @@ const catalog = [{
 },{
   id:'sidebar',files:[sidebar,sidebarTest],checks:['focused','pair','mutation'],probes:sidebarProbes
 },{
-  id:'design-catalog',files:catalogFiles,checks:['focused','pair'],probes:designCatalogProbes
+  id:'design-catalog',files:catalogFiles,inputs:designInputs,checks:['focused','pair'],probes:designCatalogProbes
 },{
-  id:'design-preview',files:designFiles,checks:['focused','pair'],probes:designProbes
+  id:'design-preview',files:designFiles,inputs:designInputs,checks:['focused','pair'],probes:designProbes
 },{
   id:'pm-composer',files:pmComposerFiles,reviewTests:pmComposerReviewTests,checks:['focused','pair'],probes:pmComposerProbes
 },{
@@ -631,7 +630,7 @@ function reviewHoldsFor(changes, targets) {
 
 function handlersFor(targets, ids, context) {
   const built = targets.map(target => ({...target,handlers:target.probes(context)}))
-  const files = [...new Set([commandFiles[0],webProbesFile,...targets.flatMap(target => target.files)])]
+  const files = [...new Set([commandFiles[0],webProbesFile,...targets.flatMap(target => target.files.concat(target.inputs ?? []))])]
   const tools = {node:process.version,...Object.fromEntries(files.map(file => {
     const full = join(context.root,file)
     return [file,existsSync(full) ? digest(readFileSync(full)) : 'missing']

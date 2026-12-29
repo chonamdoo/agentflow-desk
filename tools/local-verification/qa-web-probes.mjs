@@ -421,7 +421,7 @@ async function runDesignChild(root, scratch, mode, query, signal) {
   return JSON.parse(stdout)
 }
 
-export function designCatalogProbes({ root, scratch, scratchFor }) {
+export function designCatalogProbes({ root, scratch, scratchFor, changes = [] }) {
   const base = realpathSync(root)
   const folder = join(base, 'docs/design/nara')
   const execution = { mode: 'read-only', isolation: 'per-scratch', locks: [], cancellable: true, dedup: false }
@@ -440,7 +440,12 @@ export function designCatalogProbes({ root, scratch, scratchFor }) {
       execution,
       rules: ['rows', 'links', 'screens', 'requests'],
       timeoutMs: 390_000,
-      run: signal => run('focused', signal)
+      run: async signal => {
+        if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/composer\.(css|js)$/.test(file)))) {
+          await run('sizes', signal)
+        }
+        return run('focused', signal)
+      }
     },
     pair: {
       execution,
@@ -458,17 +463,19 @@ export function designProbes({ root, scratch, scratchFor, changes = [] }) {
   const pairScratch = scratchFor ? scratchFor('design-pair') : scratch
   const checker = 'docs/design/nara/check.mjs'
   const checkChanged = changes.some(({ path, oldPath }) => path === checker || oldPath === checker)
+  const composerChanged = changes.some(({ path, oldPath }) => [path, oldPath].includes('docs/design/nara/composer.css'))
   return {
     focused: {
       execution: { mode: 'read-only', isolation: 'per-scratch', locks: [], cancellable: true, dedup: false },
       rules: ['render', 'search_input', 'search_negative', 'offline_negative', 'reconnect_send'],
       timeoutMs: 120_000,
       run: async signal => {
-        if (checkChanged) {
+        if (checkChanged || composerChanged) {
           const base = realpathSync(root)
           const script = realpathSync(join(base, checker))
           check(script.startsWith(base + sep), 'design_path_escape')
-          await execFileAsync(process.execPath, [script, 'pins', 'mirror'], {
+          const modes = [...(checkChanged ? ['pins', 'mirror'] : []), ...(composerChanged ? ['composer'] : [])]
+          await execFileAsync(process.execPath, [script, ...modes], {
             cwd: base, env: playwrightEnv(focusedScratch), signal, timeout: 90_000
           })
         }
@@ -771,7 +778,7 @@ async function runDesignBrowser(mode, designFile, webPkg, query) {
       await page.goto(offlineUrl, { waitUntil: 'domcontentloaded' })
       const sendBtn = page.locator('#stage [data-a="send"]')
       const reply = page.locator('#msg')
-      const offlineNote = page.locator('#stage .offl')
+      const offlineNote = page.locator('#stage [data-shape="끊김 한 줄"][role="status"]')
       const messages = page.locator('#log p.me')
       const sendVisible = await waitVisible(sendBtn, loadTimeoutMs)
       const replyVisible = await waitVisible(reply)

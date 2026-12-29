@@ -279,7 +279,7 @@ exports.chromium = {
                   async waitFor() {},
                   async click() {}
                 }
-                if (sel === '#stage .offl') return { async waitFor() { if (!offline) throw timeoutError('offl') } }
+                if (sel === '#stage [data-shape="끊김 한 줄"][role="status"]') return { async waitFor() { if (!offline) throw timeoutError('offline') } }
                 if (sel === '#stage [data-a="send"]') return {
                   async waitFor() {},
                   async isDisabled() { return offline && !html.includes('OFFLINE_GUARD_BROKEN') },
@@ -551,6 +551,7 @@ test('catalog changes run the current screens and hold a broken prototype indepe
     [dir+'components.html']:'<body>ok</body>',
     [dir+'index.html']:'<body>index</body>',
     [dir+'Nara-피처맵.html']:'<body>map</body>',
+    [dir+'check.mjs']:"if (process.argv[2] !== 'composer') process.exit(1)\n",
     'docs/qa/desk-feature-map.md':'| row |',
     [dir+'check-feature-links.mjs']:`
       import {readFileSync} from 'node:fs'
@@ -571,6 +572,11 @@ test('catalog changes run the current screens and hold a broken prototype indepe
   const style=commit(dir+'composer.css','.voiceComposer { display: grid }\n')
   const shared=run(style,{base:script})
   assert.deepEqual([shared.result.state,shared.result.targets],['passed',['design-catalog','design-preview']])
+  for (const kind of ['tokens','spacing']) {
+    const token='app/apps/web/src/styles/generated-'+kind+'.css'
+    const product=run(commit(token,':root{}\n'),{base:style})
+    assert.ok(product.result.reasons.includes('uncovered:focused:'+token))
+  }
   const broken=run(commit(path,'<body></body>'),{base})
   assert.equal(broken.result.state,'held')
   assert.ok(broken.result.reasons.includes('failed:focused'))

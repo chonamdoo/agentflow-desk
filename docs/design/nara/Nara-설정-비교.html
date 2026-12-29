@@ -137,7 +137,7 @@ function syncLocation(){
  if(platform.value==='mobileWeb')url.searchParams.set('device','web')
  else url.searchParams.delete('device')
  url.searchParams.set('screen',screenPick.value)
- url.searchParams.delete('recording')
+ if(screenPick.value!=='listen')url.searchParams.delete('recording')
  url.searchParams.set('layout',mode)
  url.searchParams.set('theme',theme.value)
  if(size.value==='auto')url.searchParams.delete('size')
