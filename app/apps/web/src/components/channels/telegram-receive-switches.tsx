@@ -39,20 +39,23 @@ function receiveBadge(
 export function TelegramReceiveSwitches({
   connectors,
   gate,
+  blocked = false,
   onReload,
 }: {
   readonly connectors: readonly ExternalConnectorStatus[];
   readonly gate?: ConnectorGateState | null;
+  readonly blocked?: boolean;
   readonly onReload: () => Promise<void>;
 }) {
   const { t } = useI18n();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [failure, setFailure] = useState<{ id: string; reason: string } | null>(null);
-  const gateBlocked = Boolean(gate?.blocked);
+  const gateBlocked = Boolean(gate?.blocked) || blocked;
   const rows = connectors.filter(hasReceiveSwitch);
   if (rows.length === 0) return null;
 
   async function save(connectorId: string, autoReceive: boolean) {
+    if (gateBlocked) return;
     setBusyId(connectorId);
     setFailure(null);
     try {

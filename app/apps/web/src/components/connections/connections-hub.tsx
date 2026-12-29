@@ -15,7 +15,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { ActionTicketsPanel } from "@/components/channels/action-tickets-panel";
 import {
   confirmChannelPairing,
@@ -64,17 +64,29 @@ import { LIVE_BOTS, useSidebarBots } from "@/components/shell/sidebar/sidebar-bo
 import { useClient } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import {
+  connectionsCapabilitiesQuery,
+  externalPairedBotsQuery,
+  issueExternalBotPairingCode,
+  pairExternalBot,
+  revokeExternalBot,
+} from "./connections-api";
+import {
+  buildExternalBotCatalog,
+  capabilityChannelIdForCatalogId,
   CHANNEL_DEFINITIONS,
+  channelCapabilitiesByCatalogId,
   type ChannelCatalogId,
-  type ChannelDefinition,
   channelDefinitionById,
   channelStatusMeta,
   type ConnectionsTab,
+  type EffectiveChannelDefinition,
   type ExternalBotEntry,
+  mapExternalPairedBotToEntry,
   mcpScopeLabel,
   mcpScopeSummary,
+  resolveEffectiveChannelDef,
 } from "./connections-model";
-import { ExternalBotsTab } from "./external-bots-tab";
+import { ExternalBotsTab, type ExternalBotsLoadState } from "./external-bots-tab";
 import { NaraSwitch } from "./nara-switch";
 
 export type AdvancedChannelTab = "connectors" | "pairings" | "tickets" | "inbound" | "catalog";
@@ -92,7 +104,7 @@ export interface ConnectionsHubProps {
 
 interface ChannelRowItem {
   readonly rowKey: string;
-  readonly def: ChannelDefinition;
+  readonly def: EffectiveChannelDefinition;
   readonly unified: ExternalConnectorStatus | undefined;
   readonly messenger: MessengerAdapterStatus | undefined;
   readonly state: ExternalConnectorStatus["state"] | "unconnected";
@@ -116,7 +128,7 @@ function isMessengerKind(kind: ChannelCatalogId): kind is MessengerProvider {
   );
 }
 
-function channelIcon(category: ChannelDefinition["category"]) {
+function channelIcon(category: EffectiveChannelDefinition["category"]) {
   if (category === "email") return Mail;
   if (category === "social") return Share2;
   if (category === "webhook") return Webhook;
@@ -148,7 +160,7 @@ export function ConnectionsHub({
   activeTab: controlledTab,
   initialAdvancedTab,
   bots: botsProp,
-  pairedExternalBots = [],
+  pairedExternalBots,
   onTabChange,
   onOpenExternalBotRoom,
   onDisconnectExternalBot,
@@ -196,11 +208,24 @@ export function ConnectionsHub({
   const [customOpen, setCustomOpen] = useState(false);
   const [remoteOpen, setRemoteOpen] = useState(false);
   const [wizardTarget, setWizardTarget] = useState<WizardTarget | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [noticeState, setNoticeState] = useState<{
+    readonly text: string;
+    readonly tab?: ConnectionsTab;
+  } | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [vaultWarnings, setVaultWarnings] = useState<readonly McpVaultWarning[]>([]);
   const [busyChannelId, setBusyChannelId] = useState<string | null>(null);
+  const [revokingExternalBotId, setRevokingExternalBotId] = useState<string | null>(null);
+  const hubMountedRef = useRef(true);
+  const hubMountRef = useCallback((node: HTMLDivElement | null) => {
+    hubMountedRef.current = node !== null;
+  }, []);
+  const externalRevokeSeqRef = useRef(0);
+  const setNotice = (text: string | null, tab?: ConnectionsTab) => {
+    setNoticeState(text === null ? null : tab ? { text, tab } : { text });
+  };
 
+  const useLiveExternalBots = pairedExternalBots === undefined;
   const catalogQuery = useQuery({
     queryKey: ["mcp-marketplace", "catalog"],
     queryFn: () => client.mcpMarketplace.catalog(),
@@ -208,6 +233,11 @@ export function ConnectionsHub({
   const installsQuery = useQuery({
     queryKey: ["mcp-marketplace", "installs"],
     queryFn: () => client.mcpMarketplace.installs(),
+  });
+  const capabilitiesQuery = useQuery(connectionsCapabilitiesQuery);
+  const externalBotsQuery = useQuery({
+    ...externalPairedBotsQuery,
+    enabled: activeTab === "external-bots" && useLiveExternalBots,
   });
   const unifiedQuery = useQuery(unifiedConnectorsQuery);
   const messengerQuery = useQuery({
@@ -234,9 +264,25 @@ export function ConnectionsHub({
   const catalogEntries = catalogQuery.data?.entries ?? [];
   const installs = installsQuery.data?.installs ?? [];
   const unifiedConnectors = unifiedQuery.data?.connectors ?? [];
+  const capabilitiesData = capabilitiesQuery.data ?? null;
+  const hasServerCapabilities = capabilitiesData !== null;
+  const capabilitiesFetchError = capabilitiesQuery.isError;
+  const capabilityMap = useMemo(
+    () => channelCapabilitiesByCatalogId(capabilitiesData),
+    [capabilitiesData],
+  );
+  const externalBotCatalog = useMemo(
+    () => buildExternalBotCatalog(capabilitiesData),
+    [capabilitiesData],
+  );
   const gate = unifiedQuery.data?.gate ?? null;
   const gateFetchError = unifiedQuery.isError;
-  const gateBlocked = gateFetchError || unifiedQuery.isPending || gate?.blocked !== false;
+  const gateBlocked =
+    gateFetchError ||
+    unifiedQuery.isPending ||
+    gate?.blocked !== false ||
+    capabilitiesFetchError ||
+    capabilitiesQuery.isPending;
   const oauthConfiguredProviders = unifiedQuery.data?.oauthConfiguredProviders ?? [];
   const webhookConfigured = ingressQuery.data?.webhookIngress?.configured === true;
   const messengerAdapters = useMemo(
@@ -270,6 +316,10 @@ export function ConnectionsHub({
     await Promise.all([
       catalogQuery.refetch(),
       installsQuery.refetch(),
+      capabilitiesQuery.refetch(),
+      ...(activeTab === "external-bots" && useLiveExternalBots
+        ? [externalBotsQuery.refetch()]
+        : []),
       refreshChannels(cancelPending),
     ]);
   };
@@ -350,7 +400,13 @@ export function ConnectionsHub({
     const seenMessengerIds = new Set<string>();
     for (const unified of unifiedConnectors) {
       seenKinds.add(unified.kind);
-      const def = channelDefinitionById(unified.kind);
+      const baseDef = channelDefinitionById(unified.kind);
+      const def = resolveEffectiveChannelDef(
+        baseDef,
+        capabilityMap.get(capabilityChannelIdForCatalogId(baseDef.id)),
+        unified.scopes,
+        hasServerCapabilities,
+      );
       const candidateMessenger = isMessengerKind(unified.kind)
         ? messengerByProvider.get(unified.kind)
         : undefined;
@@ -380,7 +436,13 @@ export function ConnectionsHub({
         connected,
       });
     }
-    for (const def of CHANNEL_DEFINITIONS) {
+    for (const baseDef of CHANNEL_DEFINITIONS) {
+      const def = resolveEffectiveChannelDef(
+        baseDef,
+        capabilityMap.get(capabilityChannelIdForCatalogId(baseDef.id)),
+        undefined,
+        hasServerCapabilities,
+      );
       const messenger = isMessengerKind(def.id) ? messengerByProvider.get(def.id) : undefined;
       const messengerKey = messenger?.connectorId
         ? `${messenger.provider}:${messenger.connectorId}`
@@ -416,7 +478,13 @@ export function ConnectionsHub({
       });
     }
     return rows;
-  }, [unifiedConnectors, messengerByProvider, webhookConfigured]);
+  }, [
+    unifiedConnectors,
+    messengerByProvider,
+    webhookConfigured,
+    capabilityMap,
+    hasServerCapabilities,
+  ]);
 
   const channelActionCount = channelRows.filter((row) => row.status.needsAction).length;
   const query = search.trim().normalize("NFC").toLowerCase();
@@ -576,6 +644,61 @@ export function ConnectionsHub({
     }
   };
 
+  const resolvedExternalBots = useMemo<readonly ExternalBotEntry[]>(() => {
+    if (pairedExternalBots !== undefined) return pairedExternalBots;
+    if (externalBotsQuery.data?.kind !== "ok") return [];
+    return externalBotsQuery.data.bots.map(mapExternalPairedBotToEntry);
+  }, [pairedExternalBots, externalBotsQuery.data]);
+
+  const externalBotsLoadState: ExternalBotsLoadState = !useLiveExternalBots
+    ? "ok"
+    : externalBotsQuery.isError
+      ? "error"
+      : externalBotsQuery.isPending
+        ? "loading"
+        : (externalBotsQuery.data?.kind ?? "loading");
+
+  const externalBotsLoadMessage = !useLiveExternalBots
+    ? null
+    : externalBotsQuery.isError
+      ? "외부 봇 연결 목록을 불러오지 못했어요. 확인될 때까지 연결 변경을 멈춰요."
+      : externalBotsQuery.data && externalBotsQuery.data.kind !== "ok"
+        ? externalBotsQuery.data.message
+        : null;
+
+  const handleRevokeExternalBot = async (botId: string) => {
+    if (onDisconnectExternalBot) {
+      onDisconnectExternalBot(botId);
+      return;
+    }
+    if (!useLiveExternalBots) return;
+    if (
+      capabilitiesQuery.isPending ||
+      capabilitiesFetchError ||
+      capabilitiesData?.externalBots.oneClickRevoke !== true
+    ) {
+      throw new Error("외부 봇 연결 해제 권한을 확인하지 못했어요.");
+    }
+    const seq = ++externalRevokeSeqRef.current;
+    setRevokingExternalBotId(botId);
+    setErrorText(null);
+    setNotice(null);
+    try {
+      await revokeExternalBot(botId);
+      if (hubMountedRef.current && externalRevokeSeqRef.current === seq) {
+        setNotice("외부 봇 연결을 끊었어요.", "external-bots");
+      }
+      await externalBotsQuery.refetch();
+    } finally {
+      if (hubMountedRef.current && externalRevokeSeqRef.current === seq) {
+        setRevokingExternalBotId(null);
+      }
+    }
+  };
+
+  const visibleNotice =
+    noticeState && (!noticeState.tab || noticeState.tab === activeTab) ? noticeState.text : null;
+
   const searchPlaceholder =
     activeTab === "mcp"
       ? "도구 찾기"
@@ -584,7 +707,7 @@ export function ConnectionsHub({
         : "외부 봇 찾기";
 
   return (
-    <div className="flex flex-col gap-5" data-testid="connections-hub">
+    <div ref={hubMountRef} className="flex flex-col gap-5" data-testid="connections-hub">
       <div
         role="tablist"
         aria-label="연결 분류"
@@ -691,7 +814,11 @@ export function ConnectionsHub({
           <RefreshCw
             className={cn(
               "size-4",
-              (catalogQuery.isFetching || installsQuery.isFetching || unifiedQuery.isFetching) &&
+              (catalogQuery.isFetching ||
+                installsQuery.isFetching ||
+                capabilitiesQuery.isFetching ||
+                externalBotsQuery.isFetching ||
+                unifiedQuery.isFetching) &&
                 "animate-spin",
             )}
             aria-hidden="true"
@@ -699,12 +826,12 @@ export function ConnectionsHub({
         </button>
       </div>
 
-      {notice ? (
+      {visibleNotice ? (
         <div
           data-testid="connections-notice"
           className="rounded-[var(--r-md)] bg-[var(--s1)] px-4 py-2.5 text-[length:var(--t-ui)] text-[var(--fg2)]"
         >
-          {notice}
+          {visibleNotice}
         </div>
       ) : null}
 
@@ -1219,6 +1346,15 @@ export function ConnectionsHub({
           data-testid="connections-channels-panel"
         >
           <div className="flex min-w-0 flex-col gap-6">
+            {capabilitiesFetchError ? (
+              <div
+                data-testid="connections-capabilities-error"
+                className="rounded-[var(--r-md)] bg-[var(--s1)] px-4 py-3 text-[length:var(--t-ui)] text-[var(--failed)]"
+              >
+                연결 가능 기능 상태를 확인하지 못했어요. 확인될 때까지 연결 변경과 외부 전송을 멈춰요.
+              </div>
+            ) : null}
+
             {gateFetchError ? (
               <div
                 data-testid="connections-gate-error"
@@ -1238,6 +1374,7 @@ export function ConnectionsHub({
             <TelegramReceiveSwitches
               connectors={unifiedConnectors}
               gate={gate}
+              blocked={gateBlocked}
               onReload={refreshChannels}
             />
 
@@ -1473,12 +1610,19 @@ export function ConnectionsHub({
                       }
                       initialEditingProvider={connectorCardsEdit?.provider ?? null}
                       disconnectLocked={gateBlocked}
+                      gateBlocked={gateBlocked}
                       connectors={messengerAdapters}
                       onConfigure={async (provider, config, connectorId) => {
+                        if (gateBlocked) {
+                          throw new Error("안전 잠금 상태에서는 채널 설정을 저장할 수 없어요.");
+                        }
                         await configureChannelConnector(provider, config, connectorId);
                         await refreshChannels();
                       }}
                       onDisconnect={async (provider, connectorId) => {
+                        if (gateBlocked) {
+                          throw new Error("안전 잠금 상태에서는 연결을 끊을 수 없어요.");
+                        }
                         const result = await removeChannelConnector(provider, connectorId);
                         await refreshChannels();
                         if (!result.ok) {
@@ -1486,6 +1630,9 @@ export function ConnectionsHub({
                         }
                       }}
                       onTestDelivery={async (provider, input) => {
+                        if (gateBlocked) {
+                          throw new Error("안전 잠금 상태에서는 전송 테스트를 할 수 없어요.");
+                        }
                         const res = await testChannelConnector(provider, input);
                         await refreshChannels();
                         return res;
@@ -1495,19 +1642,29 @@ export function ConnectionsHub({
 
                   {advancedTab === "pairings" ? (
                     <PairingsPanel
+                      gateBlocked={gateBlocked}
                       pairings={pairingsQuery.data?.pairings ?? []}
                       pending={pairingsQuery.data?.pending ?? []}
                       onRequestPairing={async (input) => {
+                        if (gateBlocked) {
+                          throw new Error("안전 잠금 상태에서는 페어링을 요청할 수 없어요.");
+                        }
                         const created = await requestChannelPairing(input);
                         await refreshChannels();
                         return created;
                       }}
                       onConfirmPairing={async (input) => {
+                        if (gateBlocked) {
+                          throw new Error("안전 잠금 상태에서는 페어링을 승인할 수 없어요.");
+                        }
                         const confirmed = await confirmChannelPairing(input);
                         await refreshChannels();
                         return confirmed;
                       }}
                       onRevokePairing={async (id) => {
+                        if (gateBlocked) {
+                          throw new Error("안전 잠금 상태에서는 페어링을 해제할 수 없어요.");
+                        }
                         await revokeChannelPairing(id);
                         await refreshChannels();
                       }}
@@ -1516,18 +1673,28 @@ export function ConnectionsHub({
 
                   {advancedTab === "tickets" ? (
                     <ActionTicketsPanel
+                      gateBlocked={gateBlocked}
                       tickets={ticketsQuery.data?.tickets ?? []}
                       pairings={pairingsQuery.data?.pairings ?? []}
                       connectors={messengerAdapters}
                       onIssueTicket={async (input) => {
+                        if (gateBlocked) {
+                          throw new Error("안전 잠금 상태에서는 승인 티켓을 발급할 수 없어요.");
+                        }
                         await issueChannelTicket(input);
                         await refreshChannels();
                       }}
                       onRevokeTicket={async (actionId) => {
+                        if (gateBlocked) {
+                          throw new Error("안전 잠금 상태에서는 승인 티켓을 회수할 수 없어요.");
+                        }
                         await revokeChannelTicket(actionId);
                         await refreshChannels();
                       }}
                       onDeliverTicketCard={async (provider, ticketId, channelId) => {
+                        if (gateBlocked) {
+                          throw new Error("안전 잠금 상태에서는 카드를 보낼 수 없어요.");
+                        }
                         await sendChannelTicketCard(provider, { ticketId, channelId });
                         await refreshChannels();
                       }}
@@ -1641,7 +1808,7 @@ export function ConnectionsHub({
                       </div>
                     ) : null}
 
-                    {isGmail ? (
+                    {isGmail && !def.accountSendDenied && def.canSendAfterApproval ? (
                       <div className="flex items-center justify-between gap-3 rounded-[var(--r-md)] bg-[var(--s2)] px-3 py-2.5">
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 text-[length:var(--t-ui)] font-medium text-[var(--fg)]">
@@ -1659,9 +1826,49 @@ export function ConnectionsHub({
                           testId="gmail-approval-locked-switch"
                         />
                       </div>
+                    ) : isGmail ? (
+                      <div
+                        data-testid="gmail-readonly-notice"
+                        className="rounded-[var(--r-md)] bg-[var(--s2)] px-3 py-2.5 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg2)]"
+                      >
+                        읽기 전용 · 이 계정은 메일 보내기 권한이 없어 답장을 보낼 수 없어요.
+                      </div>
                     ) : null}
 
-                    {isImap ? (
+                    {def.id === "threads" && (def.accountSendDenied || def.readOnlyMode) ? (
+                      <div
+                        data-testid="threads-readonly-notice"
+                        className="rounded-[var(--r-md)] bg-[var(--s2)] px-3 py-2.5 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg2)]"
+                      >
+                        읽기 전용 · 이 계정은 게시 권한이 없어요.
+                      </div>
+                    ) : null}
+
+                    {(def.id === "x" || def.id === "linkedin") && def.accountSendDenied ? (
+                      <div
+                        data-testid="channel-receive-unsupported-notice"
+                        className="rounded-[var(--r-md)] bg-[var(--s2)] px-3 py-2.5 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg2)]"
+                      >
+                        {def.canReceive
+                          ? "읽기 전용 · 이 계정은 게시 권한이 없어요."
+                          : "게시 권한 없음 · 메시지 수신 미지원"}
+                      </div>
+                    ) : (def.id === "x" || def.id === "linkedin") && !def.canReceive ? (
+                      <div
+                        data-testid="channel-receive-unsupported-notice"
+                        className="rounded-[var(--r-md)] bg-[var(--s2)] px-3 py-2.5 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg2)]"
+                      >
+                        {!def.canSendAfterApproval
+                          ? def.canDraft
+                            ? "메시지 수신 미지원 · 초안 작성만 가능해요."
+                            : "메시지 수신 미지원 · 게시 기능을 쓸 수 없어요."
+                          : def.canDraft
+                            ? "메시지 수신 미지원 · 초안 작성과 승인 후 게시만 가능해요."
+                            : "메시지 수신 미지원 · 승인 후 게시만 가능해요."}
+                      </div>
+                    ) : null}
+
+                    {isImap && (!def.supportsSmtp || def.readOnlyMode) ? (
                       <div
                         data-testid="imap-readonly-notice"
                         className="rounded-[var(--r-md)] bg-[var(--s2)] px-3 py-2.5 text-[length:var(--t-2xs)] leading-relaxed text-[var(--fg2)]"
@@ -1817,8 +2024,35 @@ export function ConnectionsHub({
       {activeTab === "external-bots" ? (
         <ExternalBotsTab
           search={search}
-          pairedBots={pairedExternalBots}
-          onDisconnectBot={onDisconnectExternalBot}
+          pairedBots={resolvedExternalBots}
+          catalog={externalBotCatalog}
+          loadState={externalBotsLoadState}
+          loadMessage={externalBotsLoadMessage}
+          capabilities={capabilitiesData?.externalBots ?? null}
+          capabilitiesPending={capabilitiesQuery.isPending}
+          capabilitiesError={capabilitiesFetchError}
+          revokingBotId={revokingExternalBotId}
+          onRetryLoad={() => {
+            void Promise.all([
+              capabilitiesQuery.refetch(),
+              ...(useLiveExternalBots ? [externalBotsQuery.refetch()] : []),
+            ]);
+          }}
+          onIssuePairingCode={useLiveExternalBots ? issueExternalBotPairingCode : undefined}
+          onPairBot={
+            useLiveExternalBots
+              ? async (input) => {
+                  const paired = await pairExternalBot(input);
+                  await externalBotsQuery.refetch();
+                  return paired;
+                }
+              : undefined
+          }
+          onDisconnectBot={
+            onDisconnectExternalBot || useLiveExternalBots
+              ? (botId) => handleRevokeExternalBot(botId)
+              : undefined
+          }
           onOpenRoom={onOpenExternalBotRoom}
         />
       ) : null}

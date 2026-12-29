@@ -14,6 +14,7 @@ import {
 } from "./channels-api";
 
 export interface PairingsPanelProps {
+  readonly gateBlocked?: boolean;
   readonly pairings: readonly PairedChannelRecord[];
   readonly pending: readonly PendingPairingRequest[];
   readonly onRequestPairing: (input: {
@@ -42,6 +43,7 @@ const PROVIDERS: readonly ChannelProvider[] = [
 ];
 
 export function PairingsPanel({
+  gateBlocked = false,
   pairings,
   pending,
   onRequestPairing,
@@ -72,6 +74,7 @@ export function PairingsPanel({
   };
 
   const handleRequest = async () => {
+    if (gateBlocked) return;
     if (!senderId.trim() || !displayName.trim() || selectedScopes.length === 0) {
       setError(t("channels.pairings.errorRequired"));
       return;
@@ -111,6 +114,7 @@ export function PairingsPanel({
   };
 
   const handleConfirm = async (pairingId: string) => {
+    if (gateBlocked) return;
     const code = (confirmCodes[pairingId] ?? "").trim();
     if (!code) {
       setError(t("channels.pairings.errorCodeRequired"));
@@ -150,6 +154,7 @@ export function PairingsPanel({
   };
 
   const handleRevoke = async (id: string) => {
+    if (gateBlocked) return;
     setError(null);
     setBusy(true);
     try {
@@ -319,7 +324,7 @@ export function PairingsPanel({
             size="sm"
             data-testid="pairing-request-submit"
             onClick={() => void handleRequest()}
-            disabled={busy}
+            disabled={busy || gateBlocked}
             className="border-0 bg-action text-action-ink hover:opacity-90"
           >
             {t("channels.pairings.createRequest")}
@@ -382,7 +387,7 @@ export function PairingsPanel({
                     size="sm"
                     data-testid={`confirm-pairing-btn-${item.pairingId}`}
                     onClick={() => void handleConfirm(item.pairingId)}
-                    disabled={busy}
+                    disabled={busy || gateBlocked}
                     className="border-0 bg-action text-action-ink hover:opacity-90"
                   >
                     <ShieldCheck className="mr-1 size-3.5" />
@@ -455,7 +460,7 @@ export function PairingsPanel({
                       variant="outline"
                       data-testid={`revoke-pairing-btn-${record.id}`}
                       onClick={() => void handleRevoke(record.id)}
-                      disabled={busy}
+                      disabled={busy || gateBlocked}
                     >
                       <Trash2 className="mr-1 size-3.5 text-[var(--failed)]" />
                       {t("channels.pairings.revoke")}
