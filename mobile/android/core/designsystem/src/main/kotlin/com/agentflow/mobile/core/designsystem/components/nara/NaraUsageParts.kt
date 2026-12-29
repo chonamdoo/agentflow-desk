@@ -36,6 +36,7 @@ import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -582,53 +583,69 @@ fun NaraUsageAccountAccordionRow(
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = account.accountLabel,
-                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                color = tokens.fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (subtitle.isNotBlank()) {
+        val labelBlock: @Composable () -> Unit = {
+            Column {
                 Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = tokens.fg3,
-                    maxLines = 1,
+                    text = account.accountLabel,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = tokens.fg,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg3,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
-        if (showLow) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = DsIcons.Warning,
-                    contentDescription = null,
-                    tint = tokens.fg2,
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(
-                    text = "곧 차요",
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                    color = tokens.fg2,
-                )
-            }
-        }
-        if (!expanded) {
+        if (expanded) {
+            Box(modifier = Modifier.weight(1f)) { labelBlock() }
+        } else {
             val statusText = when {
                 worstRemaining != null -> "$worstRemaining% 남음"
                 worstReached -> "한도 도달"
                 else -> "아직 몰라요"
             }
-            Text(
-                text = statusText,
-                style = MaterialTheme.typography.labelMedium,
-                color = if (worstRemaining == 0) tokens.failed else tokens.fg3,
-                maxLines = 1,
+            PairWrapRow(
+                modifier = Modifier.weight(1f),
+                leading = labelBlock,
+                trailing = {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (showLow) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = DsIcons.Warning,
+                                    contentDescription = null,
+                                    tint = tokens.fg2,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = "곧 차요",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = tokens.fg2,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (worstRemaining == 0) tokens.failed else tokens.fg3,
+                            maxLines = 1,
+                        )
+                    }
+                },
             )
         }
         Icon(
@@ -639,6 +656,44 @@ fun NaraUsageAccountAccordionRow(
                 .size(16.dp)
                 .rotate(rotation),
         )
+    }
+}
+
+@Composable
+private fun PairWrapRow(
+    leading: @Composable () -> Unit,
+    trailing: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+    horizontalGap: Dp = AgentFlowSpacing.s2u,
+    verticalGap: Dp = AgentFlowSpacing.s0_5u,
+) {
+    Layout(
+        content = {
+            leading()
+            trailing()
+        },
+        modifier = modifier.fillMaxWidth(),
+    ) { measurables, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val first = measurables[0].measure(loose)
+        val second = measurables[1].measure(loose)
+        val hGap = horizontalGap.roundToPx()
+        val vGap = verticalGap.roundToPx()
+        val maxW = if (constraints.hasBoundedWidth) constraints.maxWidth else first.width + hGap + second.width
+        val fitsOneRow = first.width + hGap + second.width <= maxW
+        if (fitsOneRow) {
+            val h = max(first.height, second.height)
+            layout(maxW, h) {
+                first.placeRelative(0, (h - first.height) / 2)
+                second.placeRelative(maxW - second.width, (h - second.height) / 2)
+            }
+        } else {
+            val h = first.height + vGap + second.height
+            layout(maxW, h) {
+                first.placeRelative(0, 0)
+                second.placeRelative(0, first.height + vGap)
+            }
+        }
     }
 }
 
@@ -663,51 +718,56 @@ fun NaraUsageLimitRow(
             .testTag("nara-usage-limit-row-${window.id}"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = window.label,
-                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                color = tokens.fg,
-                modifier = Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (showLow) {
+        PairWrapRow(
+            leading = {
+                Text(
+                    text = window.label,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = tokens.fg,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            trailing = {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = DsIcons.Warning,
-                        contentDescription = null,
-                        tint = tokens.fg2,
-                        modifier = Modifier.size(16.dp),
-                    )
+                    if (showLow) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = DsIcons.Warning,
+                                contentDescription = null,
+                                tint = tokens.fg2,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "곧 차요",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                color = tokens.fg2,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                     Text(
-                        text = "곧 차요",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                        color = tokens.fg2,
+                        text = when {
+                            remaining != null -> "$remaining% 남음"
+                            reached -> "한도 도달"
+                            else -> "아직 몰라요"
+                        },
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = AgentFlowTypeScale.uiSize,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = if (reached) tokens.failed else tokens.fg,
+                        maxLines = 1,
                     )
                 }
-            }
-            Text(
-                text = when {
-                    remaining != null -> "$remaining% 남음"
-                    reached -> "한도 도달"
-                    else -> "아직 몰라요"
-                },
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontSize = AgentFlowTypeScale.uiSize,
-                    fontWeight = FontWeight.Medium,
-                ),
-                color = if (reached) tokens.failed else tokens.fg,
-                maxLines = 1,
-            )
-        }
+            },
+        )
 
         if (remaining != null) {
             val a11y = buildString {
@@ -722,23 +782,21 @@ fun NaraUsageLimitRow(
             )
         }
 
-        if (resetCountdown != null || pace != null) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = resetCountdown.orEmpty(),
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        fontSize = AgentFlowTypeScale.xs2Size,
-                        fontWeight = FontWeight.Normal,
-                    ),
-                    color = tokens.fg3,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (pace != null) {
+        if (resetCountdown != null && pace != null) {
+            PairWrapRow(
+                leading = {
+                    Text(
+                        text = resetCountdown,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontSize = AgentFlowTypeScale.xs2Size,
+                            fontWeight = FontWeight.Normal,
+                        ),
+                        color = tokens.fg3,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                trailing = {
                     Text(
                         text = pace.label,
                         style = MaterialTheme.typography.labelMedium.copy(
@@ -748,8 +806,19 @@ fun NaraUsageLimitRow(
                         color = tokens.fg3,
                         maxLines = 1,
                     )
-                }
-            }
+                },
+            )
+        } else if (resetCountdown != null || pace != null) {
+            Text(
+                text = resetCountdown ?: pace!!.label,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontSize = AgentFlowTypeScale.xs2Size,
+                    fontWeight = FontWeight.Normal,
+                ),
+                color = tokens.fg3,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

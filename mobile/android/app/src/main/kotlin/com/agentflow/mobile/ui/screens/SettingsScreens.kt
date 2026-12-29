@@ -832,7 +832,6 @@ fun UsageScreen(
         }
     }
     SettingsLayerList(onCloseSettings, modifier, onBack, backLabel = "사용량") {
-        item { ScreenTitle("사용량") }
         when {
             isUnpaired -> item(key = "usage-unpaired") {
                 NaraNote(

@@ -3,7 +3,10 @@ package com.agentflow.mobile.e2e
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -42,21 +45,48 @@ class NaraUsageSheetRealServerE2eTest {
             waitForTag("drawer-usage-row", timeoutMs = 10_000L)
             composeRule.onNodeWithTag("drawer-usage-row").assertIsDisplayed().performClick()
 
-            waitForTag("nara-usage-sheet", timeoutMs = 10_000L)
-            composeRule.onNodeWithTag("nara-usage-sheet").assertIsDisplayed()
+            waitForTag("nara-usage-screen", timeoutMs = 10_000L)
+            composeRule.onNodeWithTag("nara-usage-screen").assertIsDisplayed()
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                composeRule.onAllNodesWithTag("agentflow-tab-capsule").fetchSemanticsNodes().isEmpty()
+            }
+            composeRule.onNodeWithTag("nara-part-head").assertIsDisplayed()
+            composeRule.onAllNodesWithText("사용량").assertCountEquals(1)
 
             composeRule.onNodeWithTag("nara-usage-filter-toggle").assertIsDisplayed().performClick()
             waitForTag("nara-usage-filters", timeoutMs = 5_000L)
             composeRule.onNodeWithTag("nara-usage-filters").assertIsDisplayed()
 
-            composeRule.onNodeWithTag("nara-usage-tab-비용").assertIsDisplayed().performClick()
-            composeRule.onNodeWithTag("nara-usage-tab-토큰").assertIsDisplayed().performClick()
-            composeRule.onNodeWithTag("nara-usage-tab-한도").assertIsDisplayed().performClick()
-
-            composeRule.onNodeWithContentDescription("닫기").performClick()
+            composeRule.onNodeWithTag("nara-usage-filter-toggle").assertIsDisplayed().performClick()
             composeRule.waitUntil(timeoutMillis = 5_000L) {
-                composeRule.onAllNodesWithTag("nara-usage-sheet").fetchSemanticsNodes().isEmpty()
+                composeRule.onAllNodesWithTag("nara-usage-filters").fetchSemanticsNodes().isEmpty()
             }
+
+            composeRule.onNodeWithTag("nara-usage-tab-한도").assertIsDisplayed().assertIsSelected()
+            composeRule.onNodeWithTag("nara-usage-tab-비용").assertIsDisplayed().assertIsNotSelected()
+            composeRule.onNodeWithTag("nara-usage-tab-토큰").assertIsDisplayed().assertIsNotSelected()
+
+            composeRule.onNodeWithTag("nara-usage-tab-비용").performClick()
+            composeRule.onNodeWithTag("nara-usage-tab-비용").assertIsSelected()
+            composeRule.onNodeWithTag("nara-usage-tab-한도").assertIsNotSelected()
+            composeRule.onNodeWithTag("nara-usage-tab-토큰").assertIsNotSelected()
+
+            composeRule.onNodeWithTag("nara-usage-tab-토큰").performClick()
+            composeRule.onNodeWithTag("nara-usage-tab-토큰").assertIsSelected()
+            composeRule.onNodeWithTag("nara-usage-tab-한도").assertIsNotSelected()
+            composeRule.onNodeWithTag("nara-usage-tab-비용").assertIsNotSelected()
+
+            composeRule.onNodeWithTag("nara-usage-tab-한도").performClick()
+            composeRule.onNodeWithTag("nara-usage-tab-한도").assertIsSelected()
+            composeRule.onNodeWithTag("nara-usage-tab-비용").assertIsNotSelected()
+            composeRule.onNodeWithTag("nara-usage-tab-토큰").assertIsNotSelected()
+
+            composeRule.onNodeWithContentDescription("뒤로").assertIsDisplayed().performClick()
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                composeRule.onAllNodesWithTag("nara-usage-screen").fetchSemanticsNodes().isEmpty()
+            }
+            waitForContentDescription("빠른 메뉴 열기", timeoutMs = 10_000L)
+            composeRule.onNodeWithContentDescription("빠른 메뉴 열기").assertIsDisplayed()
         }
     }
 
