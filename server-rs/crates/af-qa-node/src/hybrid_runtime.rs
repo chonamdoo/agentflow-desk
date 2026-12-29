@@ -295,6 +295,38 @@ fn reject_personal_signing_identity() -> Result<(), HybridRuntimeError> {
     Ok(())
 }
 
+fn build_sandbox_deny_profile(home: &Path) -> String {
+    let mut home_roots = vec![home.to_path_buf()];
+    if let Ok(canonical_home) = fs::canonicalize(home)
+        && !canonical_home.as_os_str().is_empty()
+        && !home_roots.contains(&canonical_home)
+    {
+        home_roots.push(canonical_home);
+    }
+    let mut seen = BTreeSet::new();
+    let mut deny_clauses = String::new();
+    for root in &home_roots {
+        for sub in [".ssh", ".gnupg", ".aws", ".config/gh"] {
+            let candidate = root.join(sub);
+            let mut targets = vec![candidate.clone()];
+            if let Ok(canonical_sub) = fs::canonicalize(&candidate)
+                && !canonical_sub.as_os_str().is_empty()
+            {
+                targets.push(canonical_sub);
+            }
+            for target in targets {
+                let raw = target.to_string_lossy().into_owned();
+                if !seen.insert(raw.clone()) {
+                    continue;
+                }
+                let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+                deny_clauses.push_str(&format!(" (subpath \"{escaped}\")"));
+            }
+        }
+    }
+    format!("(version 1)(allow default)(deny file-read*{deny_clauses})")
+}
+
 fn build_isolated_command(
     spec: FixedExecutorCommandSpec,
     workdir: &Path,
@@ -313,15 +345,7 @@ fn build_isolated_command(
                 "HOME must be set for isolated sandbox level".to_string(),
             ));
         };
-        let escaped_home = home
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        let mut deny_clauses = String::new();
-        for sub in [".ssh", ".gnupg", ".aws", ".config/gh"] {
-            deny_clauses.push_str(&format!(" (subpath \"{escaped_home}/{sub}\")"));
-        }
-        let profile = format!("(version 1)(allow default)(deny file-read*{deny_clauses})");
+        let profile = build_sandbox_deny_profile(home);
         let mut c = Command::new(SANDBOX_EXEC_BIN);
         c.arg("-p").arg(profile).arg(spec.program);
         c
@@ -6656,6 +6680,72 @@ mod tests {
             check_gh_config_dir_no_identity(&gh_upper_home.path),
             Err(HybridRuntimeError::UnsafeExecutionAccount(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_deny_profile_includes_raw_and_canonical_home_and_deduplicates() {
+        let base = TempDir::new("af-sandbox-home-canon");
+        let real_home = base.path.join("real-home");
+        fs::create_dir_all(real_home.join(".ssh")).unwrap();
+        let link_home = base.path.join("link-home");
+        std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+        let real_ssh_target = base.path.join("actual-ssh");
+        fs::create_dir_all(&real_ssh_target).unwrap();
+        let real_home_canonical = fs::canonicalize(&real_home).unwrap();
+        fs::remove_dir(real_home.join(".ssh")).unwrap();
+        std::os::unix::fs::symlink(&real_ssh_target, real_home.join(".ssh")).unwrap();
+        let real_ssh_canonical = fs::canonicalize(&real_ssh_target).unwrap();
+
+        let link_profile = build_sandbox_deny_profile(&link_home);
+        for sub in [".ssh", ".gnupg", ".aws", ".config/gh"] {
+            let raw_clause = format!("(subpath \"{}\")", link_home.join(sub).to_string_lossy());
+            let canon_clause = format!(
+                "(subpath \"{}\")",
+                real_home_canonical.join(sub).to_string_lossy()
+            );
+            assert_eq!(link_profile.matches(&raw_clause).count(), 1);
+            assert_eq!(link_profile.matches(&canon_clause).count(), 1);
+        }
+        let ssh_target_clause = format!("(subpath \"{}\")", real_ssh_canonical.to_string_lossy());
+        assert_eq!(link_profile.matches(&ssh_target_clause).count(), 1);
+
+        let canon_profile = build_sandbox_deny_profile(&real_home_canonical);
+        for sub in [".ssh", ".gnupg", ".aws", ".config/gh"] {
+            let canon_clause = format!(
+                "(subpath \"{}\")",
+                real_home_canonical.join(sub).to_string_lossy()
+            );
+            assert_eq!(canon_profile.matches(&canon_clause).count(), 1);
+        }
+        assert_eq!(canon_profile.matches(&ssh_target_clause).count(), 1);
+        assert_eq!(canon_profile.matches("(subpath ").count(), 5);
+
+        let missing_home = base.path.join("does-not-exist-home");
+        let missing_profile = build_sandbox_deny_profile(&missing_home);
+        assert_eq!(missing_profile.matches("(subpath ").count(), 4);
+        for sub in [".ssh", ".gnupg", ".aws", ".config/gh"] {
+            let raw_clause = format!("(subpath \"{}\")", missing_home.join(sub).to_string_lossy());
+            assert_eq!(missing_profile.matches(&raw_clause).count(), 1);
+        }
+
+        if Path::new(SANDBOX_EXEC_BIN).exists() {
+            let iso = IsolatedTempDir::create("af-iso-canon").unwrap();
+            let cmd = build_isolated_command(
+                fixed_executor_command_spec(FixedMacExecutor::MacosGpuiBuild),
+                &iso.path,
+                &iso.path,
+                SandboxLevel::Isolated,
+                Some(&link_home),
+            )
+            .unwrap();
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args[0], "-p");
+            assert_eq!(args[1], link_profile);
+        }
     }
 
     #[test]
