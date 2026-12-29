@@ -253,6 +253,7 @@ export function HtmlResultCard({
 
   const label = title.trim() || (ko ? "HTML 결과" : "HTML result");
   const strippedCount = htmlPreview?.strippedCount ?? 0;
+  const truncated = Boolean(htmlPreview?.truncated);
   const canRenderPreview = Boolean(htmlPreview?.supported && htmlPreview.nodes.length > 0);
 
   const renderCard = (isExpanded: boolean) => (
@@ -346,6 +347,17 @@ export function HtmlResultCard({
               {ko
                 ? `보안상 허용되지 않은 요소 ${strippedCount}개를 표시에서 제외했어요.`
                 : `Removed ${strippedCount} disallowed HTML element(s) for safety.`}
+            </p>
+          ) : null}
+          {truncated ? (
+            <p
+              data-testid="html-result-truncated-notice"
+              role="status"
+              className="rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s2)] px-(--s3u) py-(--s2u) text-[length:var(--t-2xs)] text-[var(--fg3)]"
+            >
+              {ko
+                ? "일부만 표시해요. 전체는 원문에서 확인하세요."
+                : "Showing a partial preview. Switch to source to inspect the full text."}
             </p>
           ) : null}
           {canRenderPreview && htmlPreview ? (

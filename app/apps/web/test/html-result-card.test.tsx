@@ -1,5 +1,7 @@
+import { PAGE_COMPILER_VERSION } from "@codeden/contracts/bots";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { BotPagesViewer } from "@/components/bots/p45-pages/BotPagesViewer";
 import { HtmlResultCard } from "@/components/bots/p45-pages/HtmlResultCard";
 import { type HtmlResultPreview, readPagePreview } from "@/components/bots/p45-pages/page-preview";
 import { StoredPageNotice } from "@/components/bots/p45-pages/StoredPageNotice";
@@ -10,6 +12,7 @@ const SAMPLE_PREVIEW: HtmlResultPreview = {
   schema: "afdesk.html-preview/1",
   supported: true,
   strippedCount: 2,
+  truncated: false,
   nodes: [
     { kind: "heading", level: 2, text: "대화 검색 속도" },
     {
@@ -76,6 +79,7 @@ describe("HtmlResultCard", () => {
           supported: false,
           nodes: [],
           strippedCount: 1,
+          truncated: false,
           unsupportedReason: "no_renderable_content",
         }}
       />,
@@ -136,11 +140,55 @@ describe("HtmlResultCard", () => {
     expect(unknownSchema?.htmlPreview).toBeNull();
   });
 
-  it("renders permission-blocked forbidden notice distinctly", () => {
+  it("renders permission-blocked unauthorized/forbidden notices distinctly and truncated notice", () => {
     const onRetry = vi.fn();
     const onClose = vi.fn();
-    render(<StoredPageNotice state="forbidden" onClose={onClose} onRetry={onRetry} />);
+    const { rerender } = render(
+      <StoredPageNotice state="forbidden" onClose={onClose} onRetry={onRetry} />,
+    );
     expect(screen.getByTestId("stored-page-forbidden")).toBeTruthy();
     expect(screen.getByText("error · 403")).toBeTruthy();
+
+    rerender(<StoredPageNotice state="unauthorized" onClose={onClose} onRetry={onRetry} />);
+    expect(screen.getByTestId("stored-page-unauthorized")).toBeTruthy();
+    expect(screen.getByText("error · 401")).toBeTruthy();
+
+    rerender(
+      <HtmlResultCard
+        title="long.html"
+        rawSource={RAW_HTML}
+        htmlPreview={{ ...SAMPLE_PREVIEW, truncated: true }}
+      />,
+    );
+    expect(screen.getByTestId("html-result-truncated-notice")).toBeTruthy();
+
+    rerender(
+      <BotPagesViewer
+        bundle={{
+          pageId: "pg-v2",
+          botId: "bot-a",
+          version: 2,
+          compilerVersion: PAGE_COMPILER_VERSION,
+          sourceKind: "html_subset",
+          title: "v2.html",
+          html: RAW_HTML,
+          css: "",
+          cspHeader: "default-src 'none'",
+          sandboxAttr: "",
+          sourceSha256: HEX,
+          dataSnapshotSha256: HEX,
+          compiledSha256: HEX,
+          assetsSha256: HEX,
+          styleSha256: "abc",
+          inertLinks: [],
+          dataSnapshot: { columns: [], rows: [], declaredKpis: [] },
+          assets: [],
+          displayDeadline: null,
+          htmlPreview: SAMPLE_PREVIEW,
+        }}
+      />,
+    );
+    expect(screen.getByTestId("html-result-card")).toBeTruthy();
+    expect(screen.queryByTestId("sandboxed-page-iframe")).toBeNull();
   });
 });

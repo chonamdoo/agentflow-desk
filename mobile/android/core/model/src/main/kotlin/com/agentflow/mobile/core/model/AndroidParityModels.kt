@@ -71,6 +71,7 @@ data class HtmlResultPreview(
     val supported: Boolean,
     val nodes: List<HtmlPreviewNode>,
     val strippedCount: Int,
+    val truncated: Boolean = false,
     val unsupportedReason: String? = null,
 )
 

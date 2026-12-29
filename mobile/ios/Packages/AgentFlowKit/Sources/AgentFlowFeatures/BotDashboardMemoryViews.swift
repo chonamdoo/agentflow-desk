@@ -2943,6 +2943,7 @@ public struct HtmlResultCardView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         cardBody(isExpanded: false, palette: palette)
+            .onDisappear { expanded = false }
             #if os(iOS)
             .fullScreenCover(isPresented: $expanded) {
                 NavigationStack {
@@ -2984,6 +2985,7 @@ public struct HtmlResultCardView: View {
     @ViewBuilder
     private func cardBody(isExpanded: Bool, palette: AgentFlowPalette) -> some View {
         let stripped = htmlPreview?.strippedCount ?? 0
+        let truncated = htmlPreview?.truncated ?? false
         let supported = (htmlPreview?.supported ?? false) && !(htmlPreview?.nodes.isEmpty ?? true)
 
         VStack(alignment: .leading, spacing: 0) {
@@ -3052,6 +3054,15 @@ public struct HtmlResultCardView: View {
                             detail: "보안상 허용되지 않은 요소 \(stripped)개를 표시에서 제외했어요."
                         )
                         .accessibilityIdentifier("html-result-stripped-notice")
+                    }
+                    if truncated {
+                        InlineNotice(
+                            tone: .idle,
+                            icon: "scissors",
+                            title: "일부 표시",
+                            detail: "일부만 표시해요. 전체는 원문에서 확인하세요."
+                        )
+                        .accessibilityIdentifier("html-result-truncated-notice")
                     }
                     if supported, let nodes = htmlPreview?.nodes {
                         ForEach(Array(nodes.enumerated()), id: \.offset) { _, node in

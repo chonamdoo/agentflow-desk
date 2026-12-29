@@ -1229,6 +1229,7 @@ public struct BotHtmlResultPreview: Codable, Sendable, Equatable, Hashable {
     public let supported: Bool
     public let nodes: [BotHtmlPreviewNode]
     public let strippedCount: Int
+    public let truncated: Bool
     public let unsupportedReason: String?
 
     public init(
@@ -1236,13 +1237,34 @@ public struct BotHtmlResultPreview: Codable, Sendable, Equatable, Hashable {
         supported: Bool,
         nodes: [BotHtmlPreviewNode],
         strippedCount: Int = 0,
+        truncated: Bool = false,
         unsupportedReason: String? = nil
     ) {
         self.schema = schema
         self.supported = supported
         self.nodes = nodes
         self.strippedCount = strippedCount
+        self.truncated = truncated
         self.unsupportedReason = unsupportedReason
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schema
+        case supported
+        case nodes
+        case strippedCount
+        case truncated
+        case unsupportedReason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schema = try container.decode(String.self, forKey: .schema)
+        self.supported = try container.decode(Bool.self, forKey: .supported)
+        self.nodes = try container.decode([BotHtmlPreviewNode].self, forKey: .nodes)
+        self.strippedCount = try container.decodeIfPresent(Int.self, forKey: .strippedCount) ?? 0
+        self.truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        self.unsupportedReason = try container.decodeIfPresent(String.self, forKey: .unsupportedReason)
     }
 
     public var isValidSchema: Bool {

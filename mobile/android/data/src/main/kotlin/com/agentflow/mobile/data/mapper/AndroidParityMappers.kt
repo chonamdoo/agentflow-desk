@@ -160,6 +160,8 @@ object AndroidParityMappers {
             ?: return null
         val strippedCount = (obj["strippedCount"] as? JsonPrimitive)?.intOrNull?.coerceAtLeast(0)
             ?: 0
+        val truncated = (obj["truncated"] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull()
+            ?: false
         val unsupportedReason = (obj["unsupportedReason"] as? JsonPrimitive)?.contentOrNull
         val nodes = (obj["nodes"] as? JsonArray).orEmpty().mapNotNull(::mapHtmlPreviewNode)
         return HtmlResultPreview(
@@ -167,6 +169,7 @@ object AndroidParityMappers {
             supported = supported,
             nodes = nodes,
             strippedCount = strippedCount,
+            truncated = truncated,
             unsupportedReason = unsupportedReason,
         )
     }

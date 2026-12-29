@@ -544,6 +544,7 @@ final class BotPageRevocationTests: XCTestCase {
             "schema": "afdesk.html-preview/1",
             "supported": true,
             "strippedCount": 1,
+            "truncated": true,
             "nodes": [
               { "kind": "heading", "level": 2, "text": "속도" },
               { "kind": "table", "headers": ["항목", "값"], "rows": [["중앙값", "86 ms"]] }
@@ -555,6 +556,7 @@ final class BotPageRevocationTests: XCTestCase {
         XCTAssertEqual(decoded.bundle.rawContent, "<section><h2>속도</h2><script>alert(1)</script></section>")
         XCTAssertEqual(decoded.htmlPreview?.supported, true)
         XCTAssertEqual(decoded.htmlPreview?.strippedCount, 1)
+        XCTAssertEqual(decoded.htmlPreview?.truncated, true)
         XCTAssertEqual(decoded.htmlPreview?.nodes.count, 2)
 
         let wrongSchemaJson = validJson.replacingOccurrences(of: "afdesk.html-preview/1", with: "afdesk.inline-report/1")

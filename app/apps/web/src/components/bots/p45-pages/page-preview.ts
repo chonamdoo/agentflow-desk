@@ -81,6 +81,7 @@ export const HtmlResultPreviewSchema = z.strictObject({
   supported: z.boolean(),
   nodes: z.array(htmlPreviewNodeSchema),
   strippedCount: z.number().int().nonnegative(),
+  truncated: z.boolean().default(false),
   unsupportedReason: z.string().optional(),
 });
 

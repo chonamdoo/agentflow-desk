@@ -92,6 +92,15 @@ impl SlideSelection {
 }
 
 impl Viewer {
+    pub(super) fn dismiss_on_escape(&mut self) -> bool {
+        if self.html_expanded {
+            self.html_expanded = false;
+            true
+        } else {
+            false
+        }
+    }
+
     fn remaining(&self) -> Option<Duration> {
         match &self.result {
             Some(PageView::Preview(data)) => data.remaining(),
@@ -1265,6 +1274,7 @@ fn render_html_result_card(
             .gap(px(space::S3U))
             .p(px(space::S3_5U));
         let stripped = html_preview.map(|h| h.stripped_count).unwrap_or(0);
+        let truncated = html_preview.is_some_and(|h| h.truncated);
         if stripped > 0 {
             body = body.child(
                 div()
@@ -1279,6 +1289,20 @@ fn render_html_result_card(
                     .child(format!(
                         "보안상 허용되지 않은 요소 {stripped}개를 표시에서 제외했어요."
                     )),
+            );
+        }
+        if truncated {
+            body = body.child(
+                div()
+                    .rounded(px(radius::MD))
+                    .bg(rgb(p.s2))
+                    .border_1()
+                    .border_color(rgba(p.line))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(p.fg3))
+                    .child("일부만 표시해요. 전체는 원문에서 확인하세요."),
             );
         }
         match html_preview.filter(|h| h.supported && !h.nodes.is_empty()) {
@@ -1931,6 +1955,23 @@ mod tests {
             ),
             Err("current failure".to_owned())
         );
+    }
+
+    #[test]
+    fn escape_collapses_html_expanded_before_closing_page_viewer() {
+        let mut viewer = Viewer {
+            serial: 1,
+            page_id: Some("page-1".to_owned()),
+            result: Some(sample_preview()),
+            timer: None,
+            slides: SlideSelection::default(),
+            html_show_raw: true,
+            html_expanded: true,
+        };
+        assert!(viewer.dismiss_on_escape());
+        assert!(!viewer.html_expanded);
+        assert!(viewer.html_show_raw);
+        assert!(!viewer.dismiss_on_escape());
     }
 
     #[test]

@@ -194,6 +194,7 @@ fun BotParitySection(
                         val safePreview = bundle.safeTextPreview
                         if (bundle.sourceKind == "html_subset") {
                             HtmlResultCard(
+                                pageId = bundle.page.pageId,
                                 title = bundle.page.title.ifBlank { bundle.page.pageId },
                                 rawSource = safePreview.orEmpty(),
                                 htmlPreview = bundle.htmlPreview,
@@ -256,13 +257,14 @@ private fun BotToneCard(state: BotParityUiState) {
 
 @Composable
 internal fun HtmlResultCard(
+    pageId: String,
     title: String,
     rawSource: String,
     htmlPreview: HtmlResultPreview?,
     modifier: Modifier = Modifier,
 ) {
-    var showRaw by rememberSaveable { mutableStateOf(false) }
-    var expanded by rememberSaveable { mutableStateOf(false) }
+    var showRaw by rememberSaveable(pageId) { mutableStateOf(false) }
+    var expanded by rememberSaveable(pageId) { mutableStateOf(false) }
 
     HtmlResultCardBody(
         title = title,
@@ -320,6 +322,7 @@ private fun HtmlResultCardBody(
 ) {
     val tokens = AgentFlowTokens.colors
     val stripped = htmlPreview?.strippedCount ?: 0
+    val truncated = htmlPreview?.truncated == true
     val supported = htmlPreview?.supported == true && htmlPreview.nodes.isNotEmpty()
     val cardShape = RoundedCornerShape(AgentFlowRadius.lg)
 
@@ -330,12 +333,10 @@ private fun HtmlResultCardBody(
             .border(AgentFlowBorder.hairline, tokens.line, cardShape)
             .testTag(if (isExpanded) "html-result-card-expanded" else "html-result-card"),
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
             Text(
                 text = title.ifBlank { "HTML 결과" },
@@ -343,39 +344,43 @@ private fun HtmlResultCardBody(
                 color = tokens.fg,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
             )
-            TextButton(
-                onClick = { onSelectRaw(false) },
-                modifier = Modifier
-                    .heightIn(min = NaraTouchMetrics.minTouchTarget)
-                    .testTag(if (isExpanded) "html-result-expanded-preview" else "html-result-mode-preview"),
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
-                Text(
-                    "미리 보기",
-                    color = if (!showRaw) tokens.fg else tokens.fg3,
-                    fontWeight = if (!showRaw) FontWeight.SemiBold else FontWeight.Normal,
-                )
-            }
-            TextButton(
-                onClick = { onSelectRaw(true) },
-                modifier = Modifier
-                    .heightIn(min = NaraTouchMetrics.minTouchTarget)
-                    .testTag(if (isExpanded) "html-result-expanded-raw" else "html-result-mode-raw"),
-            ) {
-                Text(
-                    "원문",
-                    color = if (showRaw) tokens.fg else tokens.fg3,
-                    fontWeight = if (showRaw) FontWeight.SemiBold else FontWeight.Normal,
-                )
-            }
-            TextButton(
-                onClick = onToggleExpanded,
-                modifier = Modifier
-                    .heightIn(min = NaraTouchMetrics.minTouchTarget)
-                    .testTag(if (isExpanded) "html-result-expanded-close" else "html-result-expand-btn"),
-            ) {
-                Text(if (isExpanded) "닫기" else "확대")
+                TextButton(
+                    onClick = { onSelectRaw(false) },
+                    modifier = Modifier
+                        .heightIn(min = NaraTouchMetrics.minTouchTarget)
+                        .testTag(if (isExpanded) "html-result-expanded-preview" else "html-result-mode-preview"),
+                ) {
+                    Text(
+                        "미리 보기",
+                        color = if (!showRaw) tokens.fg else tokens.fg3,
+                        fontWeight = if (!showRaw) FontWeight.SemiBold else FontWeight.Normal,
+                    )
+                }
+                TextButton(
+                    onClick = { onSelectRaw(true) },
+                    modifier = Modifier
+                        .heightIn(min = NaraTouchMetrics.minTouchTarget)
+                        .testTag(if (isExpanded) "html-result-expanded-raw" else "html-result-mode-raw"),
+                ) {
+                    Text(
+                        "원문",
+                        color = if (showRaw) tokens.fg else tokens.fg3,
+                        fontWeight = if (showRaw) FontWeight.SemiBold else FontWeight.Normal,
+                    )
+                }
+                TextButton(
+                    onClick = onToggleExpanded,
+                    modifier = Modifier
+                        .heightIn(min = NaraTouchMetrics.minTouchTarget)
+                        .testTag(if (isExpanded) "html-result-expanded-close" else "html-result-expand-btn"),
+                ) {
+                    Text(if (isExpanded) "닫기" else "확대")
+                }
             }
         }
         HorizontalDivider(color = tokens.line)
@@ -383,7 +388,15 @@ private fun HtmlResultCardBody(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .then(if (isExpanded) Modifier else Modifier.heightIn(max = 270.dp))
+                    .then(
+                        if (isExpanded) {
+                            Modifier
+                        } else {
+                            Modifier
+                                .heightIn(max = 270.dp)
+                                .verticalScroll(rememberScrollState())
+                        },
+                    )
                     .horizontalScroll(rememberScrollState())
                     .padding(AgentFlowSpacing.s3u)
                     .testTag(if (isExpanded) "html-result-raw-expanded" else "html-result-raw"),
@@ -409,7 +422,14 @@ private fun HtmlResultCardBody(
                         modifier = Modifier.testTag("html-result-stripped-notice"),
                     )
                 }
-                if (supported && htmlPreview != null) {
+                if (truncated) {
+                    NoticeBox(
+                        title = "일부 표시",
+                        body = "일부만 표시해요. 전체는 원문에서 확인하세요.",
+                        modifier = Modifier.testTag("html-result-truncated-notice"),
+                    )
+                }
+                if (supported) {
                     htmlPreview.nodes.forEach { node ->
                         HtmlPreviewNodeView(node)
                     }

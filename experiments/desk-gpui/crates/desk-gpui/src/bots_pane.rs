@@ -12682,6 +12682,13 @@ impl Render for BotsPane {
                         }
                         cx.stop_propagation();
                     } else if event.keystroke.key == "escape" {
+                        if let Some(viewer) = this.page_viewer.as_mut()
+                            && viewer.dismiss_on_escape()
+                        {
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
                         this.page_viewer = None;
                         cx.notify();
                         cx.stop_propagation();

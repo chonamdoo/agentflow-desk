@@ -7299,7 +7299,12 @@ async fn handle_bot_subroute(
             };
             let mut response_body = json!({ "page": page, "bundle": bundle });
             if bundle.get("sourceKind").and_then(Value::as_str) == Some("html_subset") {
-                let raw_html = bundle.get("content").and_then(Value::as_str).unwrap_or("");
+                let raw_html = bundle
+                    .get("content")
+                    .or_else(|| bundle.get("htmlSource"))
+                    .or_else(|| bundle.get("html"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let preview = crate::html_preview::build_html_result_preview(raw_html);
                 response_body["htmlPreview"] = serde_json::to_value(preview).unwrap_or(Value::Null);
             }

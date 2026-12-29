@@ -15,6 +15,8 @@ pub struct HtmlResultPreview {
     pub nodes: Vec<HtmlPreviewNode>,
     pub stripped_count: usize,
     #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
     pub unsupported_reason: Option<String>,
 }
 
@@ -568,6 +570,7 @@ mod tests {
                 "schema": HTML_PREVIEW_SCHEMA,
                 "supported": true,
                 "strippedCount": 1,
+                "truncated": true,
                 "nodes": [
                     { "kind": "heading", "level": 2, "text": "속도" }
                 ]
@@ -582,6 +585,7 @@ mod tests {
         let hp = preview.html_preview.expect("html preview parsed");
         assert!(hp.supported);
         assert_eq!(hp.stripped_count, 1);
+        assert!(hp.truncated);
         assert_eq!(hp.nodes.len(), 1);
 
         raw["htmlPreview"]["schema"] = json!("afdesk.inline-report/1");

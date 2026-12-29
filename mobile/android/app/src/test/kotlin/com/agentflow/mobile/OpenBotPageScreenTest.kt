@@ -249,6 +249,7 @@ class OpenBotPageScreenTest {
             schema = "afdesk.html-preview/1",
             supported = true,
             strippedCount = 1,
+            truncated = true,
             nodes = listOf(
                 HtmlPreviewNode.Heading(2, "속도"),
                 HtmlPreviewNode.Table(null, listOf("항목", "값"), listOf(listOf("중앙값", "86 ms"))),
@@ -256,12 +257,13 @@ class OpenBotPageScreenTest {
         )
         compose.setContent {
             AgentFlowTheme {
-                HtmlResultCard(title = "search.html", rawSource = raw, htmlPreview = preview)
+                HtmlResultCard(pageId = "pg-html", title = "search.html", rawSource = raw, htmlPreview = preview)
             }
         }
         compose.onNodeWithTag("html-result-preview").assertExists()
         compose.onNodeWithTag("html-result-table-scroll").assertExists()
         compose.onNodeWithTag("html-result-stripped-notice").assertExists()
+        compose.onNodeWithTag("html-result-truncated-notice").assertExists()
         compose.onNodeWithTag("html-result-mode-raw").performClick()
         compose.onNodeWithText(raw).assertExists()
         compose.onNodeWithTag("html-result-expand-btn").performClick()

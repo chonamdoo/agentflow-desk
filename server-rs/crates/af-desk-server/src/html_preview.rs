@@ -9,6 +9,10 @@ const MAX_HTML_PREVIEW_TABLE_COLS: usize = 24;
 const MAX_HTML_PREVIEW_LIST_ITEMS: usize = 200;
 const MAX_HTML_PREVIEW_CELL_CHARS: usize = 4_000;
 
+const RAWTEXT_DROP_TAGS: &[&str] = &[
+    "script", "style", "textarea", "title", "noscript", "iframe", "xmp",
+];
+
 const DROP_CONTENT_TAGS: &[&str] = &[
     "script",
     "style",
@@ -118,6 +122,7 @@ pub struct HtmlResultPreview {
     pub supported: bool,
     pub nodes: Vec<HtmlPreviewNode>,
     pub stripped_count: usize,
+    pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
 }
@@ -152,12 +157,13 @@ pub enum HtmlPreviewNode {
 }
 
 impl HtmlResultPreview {
-    fn unsupported(reason: &str, stripped_count: usize) -> Self {
+    fn unsupported(reason: &str, stripped_count: usize, truncated: bool) -> Self {
         Self {
             schema: HTML_PREVIEW_SCHEMA,
             supported: false,
             nodes: Vec::new(),
             stripped_count,
+            truncated,
             unsupported_reason: Some(reason.to_string()),
         }
     }
@@ -228,6 +234,30 @@ fn find_tag_end(input: &str, start: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+fn find_rawtext_close(input: &str, from: usize, tag_name: &str) -> usize {
+    let bytes = input.as_bytes();
+    let tag_bytes = tag_name.as_bytes();
+    let mut i = from;
+    while i + 2 + tag_bytes.len() <= bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' {
+            let name_start = i + 2;
+            let name_end = name_start + tag_bytes.len();
+            if bytes[name_start..name_end].eq_ignore_ascii_case(tag_bytes)
+                && let Some(&next) = bytes.get(name_end)
+                && (next == b'>' || next == b'/' || next.is_ascii_whitespace())
+            {
+                let mut j = name_end;
+                while j < bytes.len() && bytes[j] != b'>' {
+                    j += 1;
+                }
+                return if j < bytes.len() { j + 1 } else { bytes.len() };
+            }
+        }
+        i += 1;
+    }
+    bytes.len()
 }
 
 fn find_declaration_end(input: &str, start: usize) -> Option<usize> {
@@ -348,30 +378,38 @@ fn count_disallowed_html_attrs(raw_attrs: &str) -> usize {
     count
 }
 
-fn push_preview_text(buf: &mut String, text: &str, preserve_whitespace: bool) {
+fn push_preview_text(
+    buf: &mut String,
+    text: &str,
+    preserve_whitespace: bool,
+    pending_space: &mut bool,
+    truncated: &mut bool,
+) {
     if preserve_whitespace {
+        *pending_space = false;
         for ch in text.chars() {
             if buf.chars().count() >= MAX_HTML_PREVIEW_CELL_CHARS {
+                *truncated = true;
                 break;
             }
             buf.push(ch);
         }
         return;
     }
-    let mut pending_space = false;
     for ch in text.chars() {
         if ch.is_ascii_whitespace() || ch == '\u{00a0}' {
             if !buf.is_empty() && !buf.ends_with('\n') && !buf.ends_with(' ') {
-                pending_space = true;
+                *pending_space = true;
             }
             continue;
         }
         if buf.chars().count() >= MAX_HTML_PREVIEW_CELL_CHARS {
+            *truncated = true;
             break;
         }
-        if pending_space {
+        if *pending_space {
             buf.push(' ');
-            pending_space = false;
+            *pending_space = false;
         }
         buf.push(ch);
     }
@@ -431,6 +469,8 @@ struct HtmlTableDraft {
     in_cell: bool,
     cell_buf: String,
     caption_buf: String,
+    cell_pending_space: bool,
+    caption_pending_space: bool,
 }
 
 impl HtmlTableDraft {
@@ -448,26 +488,31 @@ impl HtmlTableDraft {
             in_cell: false,
             cell_buf: String::new(),
             caption_buf: String::new(),
+            cell_pending_space: false,
+            caption_pending_space: false,
         }
     }
 
-    fn finish_cell(&mut self) {
+    fn finish_cell(&mut self, truncated: &mut bool) {
         if !self.in_cell {
             return;
         }
         self.in_cell = false;
+        self.cell_pending_space = false;
         if self.current_row.len() < MAX_HTML_PREVIEW_TABLE_COLS {
             let text = normalize_preview_text(&self.cell_buf, false);
             if !self.current_cell_is_th {
                 self.current_row_all_th = false;
             }
             self.current_row.push(text);
+        } else {
+            *truncated = true;
         }
         self.cell_buf.clear();
     }
 
-    fn finish_row(&mut self) {
-        self.finish_cell();
+    fn finish_row(&mut self, truncated: &mut bool) {
+        self.finish_cell(truncated);
         if !self.in_row {
             return;
         }
@@ -482,6 +527,7 @@ impl HtmlTableDraft {
         } else if self.rows.len() < MAX_HTML_PREVIEW_TABLE_ROWS {
             self.rows.push(std::mem::take(&mut self.current_row));
         } else {
+            *truncated = true;
             self.current_row.clear();
         }
     }
@@ -491,6 +537,7 @@ impl HtmlTableDraft {
             return;
         }
         self.in_caption = false;
+        self.caption_pending_space = false;
         let text = normalize_preview_text(&self.caption_buf, false);
         if !text.is_empty() && self.caption.is_none() {
             self.caption = Some(text);
@@ -498,9 +545,9 @@ impl HtmlTableDraft {
         self.caption_buf.clear();
     }
 
-    fn into_node(mut self) -> Option<HtmlPreviewNode> {
+    fn into_node(mut self, truncated: &mut bool) -> Option<HtmlPreviewNode> {
         self.finish_caption();
-        self.finish_row();
+        self.finish_row(truncated);
         if self.headers.is_empty() && self.rows.is_empty() {
             return None;
         }
@@ -514,35 +561,44 @@ impl HtmlTableDraft {
 
 struct HtmlListDraft {
     ordered: bool,
+    depth: usize,
     items: Vec<String>,
     in_item: bool,
     item_buf: String,
+    item_pending_space: bool,
 }
 
 impl HtmlListDraft {
     fn new(ordered: bool) -> Self {
         Self {
             ordered,
+            depth: 1,
             items: Vec::new(),
             in_item: false,
             item_buf: String::new(),
+            item_pending_space: false,
         }
     }
 
-    fn finish_item(&mut self) {
+    fn finish_item(&mut self, truncated: &mut bool) {
         if !self.in_item {
             return;
         }
         self.in_item = false;
+        self.item_pending_space = false;
         let text = normalize_preview_text(&self.item_buf, false);
-        if !text.is_empty() && self.items.len() < MAX_HTML_PREVIEW_LIST_ITEMS {
-            self.items.push(text);
+        if !text.is_empty() {
+            if self.items.len() < MAX_HTML_PREVIEW_LIST_ITEMS {
+                self.items.push(text);
+            } else {
+                *truncated = true;
+            }
         }
         self.item_buf.clear();
     }
 
-    fn into_node(mut self) -> Option<HtmlPreviewNode> {
-        self.finish_item();
+    fn into_node(mut self, truncated: &mut bool) -> Option<HtmlPreviewNode> {
+        self.finish_item(truncated);
         if self.items.is_empty() {
             return None;
         }
@@ -560,74 +616,130 @@ enum HtmlActiveBlock {
     Code,
 }
 
+fn is_block_container(tag: &str) -> bool {
+    matches!(
+        tag,
+        "div"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "main"
+            | "aside"
+            | "figure"
+            | "figcaption"
+            | "details"
+            | "summary"
+            | "dl"
+            | "dt"
+            | "dd"
+    )
+}
+
 pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
     if input.len() > MAX_HTML_PREVIEW_BYTES {
-        return HtmlResultPreview::unsupported("html_too_large", 0);
+        return HtmlResultPreview::unsupported("html_too_large", 0, true);
     }
 
     let mut nodes: Vec<HtmlPreviewNode> = Vec::new();
     let mut stripped_count = 0usize;
+    let mut truncated = false;
     let mut drop_stack: Vec<String> = Vec::new();
     let mut table_draft: Option<HtmlTableDraft> = None;
     let mut list_draft: Option<HtmlListDraft> = None;
     let mut active_block: Option<HtmlActiveBlock> = None;
     let mut text_buf = String::new();
+    let mut text_pending_space = false;
     let mut scanned = 0usize;
     let mut i = 0usize;
 
-    let push_node = |list: &mut Vec<HtmlPreviewNode>, node: HtmlPreviewNode| {
+    let push_node = |list: &mut Vec<HtmlPreviewNode>, node: HtmlPreviewNode, trunc: &mut bool| {
         if list.len() < MAX_HTML_PREVIEW_NODES {
             list.push(node);
+        } else {
+            *trunc = true;
         }
     };
 
-    let flush_text_block =
-        |list: &mut Vec<HtmlPreviewNode>, block: &mut Option<HtmlActiveBlock>, buf: &mut String| {
-            let Some(kind) = block.take() else {
-                let text = normalize_preview_text(buf, false);
-                buf.clear();
-                if !text.is_empty() && list.len() < MAX_HTML_PREVIEW_NODES {
-                    list.push(HtmlPreviewNode::Paragraph { text });
-                }
-                return;
-            };
-            let preserve = matches!(kind, HtmlActiveBlock::Code);
-            let text = normalize_preview_text(buf, preserve);
+    let flush_text_block = |list: &mut Vec<HtmlPreviewNode>,
+                            block: &mut Option<HtmlActiveBlock>,
+                            buf: &mut String,
+                            pending: &mut bool,
+                            trunc: &mut bool| {
+        *pending = false;
+        let Some(kind) = block.take() else {
+            let text = normalize_preview_text(buf, false);
             buf.clear();
-            if text.is_empty() || list.len() >= MAX_HTML_PREVIEW_NODES {
-                return;
+            if !text.is_empty() {
+                if list.len() < MAX_HTML_PREVIEW_NODES {
+                    list.push(HtmlPreviewNode::Paragraph { text });
+                } else {
+                    *trunc = true;
+                }
             }
-            let node = match kind {
-                HtmlActiveBlock::Heading(level) => HtmlPreviewNode::Heading { level, text },
-                HtmlActiveBlock::Paragraph => HtmlPreviewNode::Paragraph { text },
-                HtmlActiveBlock::Quote => HtmlPreviewNode::Quote { text },
-                HtmlActiveBlock::Code => HtmlPreviewNode::Code { text },
-            };
-            list.push(node);
+            return;
         };
+        let preserve = matches!(kind, HtmlActiveBlock::Code);
+        let text = normalize_preview_text(buf, preserve);
+        buf.clear();
+        if text.is_empty() {
+            return;
+        }
+        if list.len() >= MAX_HTML_PREVIEW_NODES {
+            *trunc = true;
+            return;
+        }
+        let node = match kind {
+            HtmlActiveBlock::Heading(level) => HtmlPreviewNode::Heading { level, text },
+            HtmlActiveBlock::Paragraph => HtmlPreviewNode::Paragraph { text },
+            HtmlActiveBlock::Quote => HtmlPreviewNode::Quote { text },
+            HtmlActiveBlock::Code => HtmlPreviewNode::Code { text },
+        };
+        list.push(node);
+    };
 
     let append_text = |raw: &str,
                        table: &mut Option<HtmlTableDraft>,
                        list_item: &mut Option<HtmlListDraft>,
                        active: &Option<HtmlActiveBlock>,
-                       buf: &mut String| {
+                       buf: &mut String,
+                       pending: &mut bool,
+                       trunc: &mut bool| {
         let decoded = decode_basic_html_entities(raw);
         if let Some(t) = table.as_mut() {
             if t.in_caption {
-                push_preview_text(&mut t.caption_buf, &decoded, false);
+                push_preview_text(
+                    &mut t.caption_buf,
+                    &decoded,
+                    false,
+                    &mut t.caption_pending_space,
+                    trunc,
+                );
             } else if t.in_cell {
-                push_preview_text(&mut t.cell_buf, &decoded, false);
+                push_preview_text(
+                    &mut t.cell_buf,
+                    &decoded,
+                    false,
+                    &mut t.cell_pending_space,
+                    trunc,
+                );
             }
             return;
         }
         if let Some(l) = list_item.as_mut() {
             if l.in_item {
-                push_preview_text(&mut l.item_buf, &decoded, false);
+                push_preview_text(
+                    &mut l.item_buf,
+                    &decoded,
+                    false,
+                    &mut l.item_pending_space,
+                    trunc,
+                );
             }
             return;
         }
         let preserve = matches!(active, Some(HtmlActiveBlock::Code));
-        push_preview_text(buf, &decoded, preserve);
+        push_preview_text(buf, &decoded, preserve, pending, trunc);
     };
 
     while i < input.len() {
@@ -639,6 +751,8 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
                     &mut list_draft,
                     &active_block,
                     &mut text_buf,
+                    &mut text_pending_space,
+                    &mut truncated,
                 );
             }
             break;
@@ -651,11 +765,30 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
                 &mut list_draft,
                 &active_block,
                 &mut text_buf,
+                &mut text_pending_space,
+                &mut truncated,
             );
+        }
+        if let Some(&next_byte) = input.as_bytes().get(lt + 1)
+            && !(next_byte.is_ascii_alphabetic() || matches!(next_byte, b'/' | b'!' | b'?'))
+        {
+            if drop_stack.is_empty() {
+                append_text(
+                    "<",
+                    &mut table_draft,
+                    &mut list_draft,
+                    &active_block,
+                    &mut text_buf,
+                    &mut text_pending_space,
+                    &mut truncated,
+                );
+            }
+            i = lt + 1;
+            continue;
         }
         scanned += 1;
         if scanned > MAX_SANITIZE_NODES {
-            return HtmlResultPreview::unsupported("html_too_large", stripped_count);
+            return HtmlResultPreview::unsupported("html_too_large", stripped_count, true);
         }
         if input[lt..].starts_with("<!--") {
             let after = lt + 4;
@@ -689,6 +822,17 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
             continue;
         }
         let Some(gt) = find_tag_end(input, lt + 1) else {
+            if drop_stack.is_empty() {
+                append_text(
+                    &input[lt..],
+                    &mut table_draft,
+                    &mut list_draft,
+                    &active_block,
+                    &mut text_buf,
+                    &mut text_pending_space,
+                    &mut truncated,
+                );
+            }
             break;
         };
         let inner = &input[lt + 1..gt];
@@ -708,7 +852,13 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
             match close_name.as_str() {
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "blockquote" | "pre" => {
                     if table_draft.is_none() && list_draft.is_none() {
-                        flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                        flush_text_block(
+                            &mut nodes,
+                            &mut active_block,
+                            &mut text_buf,
+                            &mut text_pending_space,
+                            &mut truncated,
+                        );
                     }
                 }
                 "caption" => {
@@ -718,43 +868,56 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
                 }
                 "thead" => {
                     if let Some(t) = table_draft.as_mut() {
-                        t.finish_row();
+                        t.finish_row(&mut truncated);
                         t.in_thead = false;
                     }
                 }
                 "th" | "td" => {
                     if let Some(t) = table_draft.as_mut() {
-                        t.finish_cell();
+                        t.finish_cell(&mut truncated);
                     }
                 }
                 "tr" => {
                     if let Some(t) = table_draft.as_mut() {
-                        t.finish_row();
+                        t.finish_row(&mut truncated);
                     }
                 }
                 "table" => {
                     if let Some(t) = table_draft.take()
-                        && let Some(node) = t.into_node()
+                        && let Some(node) = t.into_node(&mut truncated)
                     {
-                        push_node(&mut nodes, node);
+                        push_node(&mut nodes, node, &mut truncated);
                     }
                 }
                 "li" => {
                     if let Some(l) = list_draft.as_mut() {
-                        l.finish_item();
+                        l.finish_item(&mut truncated);
                     }
                 }
                 "ul" | "ol" => {
-                    if let Some(l) = list_draft.take()
-                        && let Some(node) = l.into_node()
-                    {
-                        push_node(&mut nodes, node);
+                    if let Some(l) = list_draft.as_mut() {
+                        l.finish_item(&mut truncated);
+                        l.depth = l.depth.saturating_sub(1);
+                        if l.depth == 0
+                            && let Some(finished) = list_draft.take()
+                            && let Some(node) = finished.into_node(&mut truncated)
+                        {
+                            push_node(&mut nodes, node, &mut truncated);
+                        }
                     }
                 }
-                "div" | "section" | "article" | "header" | "footer" | "main" | "aside"
-                | "figure" | "figcaption" | "details" | "summary" | "dl" | "dt" | "dd" => {
-                    if table_draft.is_none() && list_draft.is_none() && active_block.is_some() {
-                        flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                tag if is_block_container(tag) => {
+                    if table_draft.is_none()
+                        && list_draft.is_none()
+                        && (active_block.is_some() || !text_buf.trim().is_empty())
+                    {
+                        flush_text_block(
+                            &mut nodes,
+                            &mut active_block,
+                            &mut text_buf,
+                            &mut text_pending_space,
+                            &mut truncated,
+                        );
                     }
                 }
                 _ => {}
@@ -781,6 +944,11 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
             }
             continue;
         }
+        if RAWTEXT_DROP_TAGS.contains(&tag_name.as_str()) {
+            stripped_count += 1;
+            i = find_rawtext_close(input, i, &tag_name);
+            continue;
+        }
         if DROP_CONTENT_TAGS.contains(&tag_name.as_str()) {
             stripped_count += 1;
             if !effective_self_closing && !VOID_TAGS.contains(&tag_name.as_str()) {
@@ -800,51 +968,90 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
         match tag_name.as_str() {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 if table_draft.is_none() && list_draft.is_none() {
-                    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                    flush_text_block(
+                        &mut nodes,
+                        &mut active_block,
+                        &mut text_buf,
+                        &mut text_pending_space,
+                        &mut truncated,
+                    );
                     let level = tag_name.as_bytes()[1].saturating_sub(b'0').clamp(1, 6);
                     active_block = Some(HtmlActiveBlock::Heading(level));
                 }
             }
             "p" => {
                 if table_draft.is_none() && list_draft.is_none() {
-                    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                    flush_text_block(
+                        &mut nodes,
+                        &mut active_block,
+                        &mut text_buf,
+                        &mut text_pending_space,
+                        &mut truncated,
+                    );
                     active_block = Some(HtmlActiveBlock::Paragraph);
                 }
             }
             "blockquote" => {
                 if table_draft.is_none() && list_draft.is_none() {
-                    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                    flush_text_block(
+                        &mut nodes,
+                        &mut active_block,
+                        &mut text_buf,
+                        &mut text_pending_space,
+                        &mut truncated,
+                    );
                     active_block = Some(HtmlActiveBlock::Quote);
                 }
             }
             "pre" => {
                 if table_draft.is_none() && list_draft.is_none() {
-                    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                    flush_text_block(
+                        &mut nodes,
+                        &mut active_block,
+                        &mut text_buf,
+                        &mut text_pending_space,
+                        &mut truncated,
+                    );
                     active_block = Some(HtmlActiveBlock::Code);
                 }
             }
             "hr" => {
                 if table_draft.is_none() && list_draft.is_none() {
-                    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
-                    push_node(&mut nodes, HtmlPreviewNode::Divider);
+                    flush_text_block(
+                        &mut nodes,
+                        &mut active_block,
+                        &mut text_buf,
+                        &mut text_pending_space,
+                        &mut truncated,
+                    );
+                    push_node(&mut nodes, HtmlPreviewNode::Divider, &mut truncated);
                 }
             }
             "br" => {
                 if let Some(t) = table_draft.as_mut() {
                     if t.in_cell {
                         t.cell_buf.push('\n');
+                        t.cell_pending_space = false;
                     }
                 } else if let Some(l) = list_draft.as_mut() {
                     if l.in_item {
                         l.item_buf.push('\n');
+                        l.item_pending_space = false;
                     }
                 } else {
                     text_buf.push('\n');
+                    text_pending_space = false;
                 }
             }
             "table" => {
                 if list_draft.is_none() && table_draft.is_none() {
-                    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                    flush_text_block(
+                        &mut nodes,
+                        &mut active_block,
+                        &mut text_buf,
+                        &mut text_pending_space,
+                        &mut truncated,
+                    );
                     table_draft = Some(HtmlTableDraft::new());
                 } else if table_draft.is_some() {
                     stripped_count += 1;
@@ -863,13 +1070,13 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
             }
             "tbody" | "tfoot" => {
                 if let Some(t) = table_draft.as_mut() {
-                    t.finish_row();
+                    t.finish_row(&mut truncated);
                     t.in_thead = false;
                 }
             }
             "tr" => {
                 if let Some(t) = table_draft.as_mut() {
-                    t.finish_row();
+                    t.finish_row(&mut truncated);
                     t.in_row = true;
                     t.current_row_all_th = true;
                 }
@@ -880,21 +1087,44 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
                         t.in_row = true;
                         t.current_row_all_th = true;
                     }
-                    t.finish_cell();
+                    t.finish_cell(&mut truncated);
                     t.in_cell = true;
                     t.current_cell_is_th = tag_name == "th";
                 }
             }
             "ul" | "ol" => {
-                if table_draft.is_none() && list_draft.is_none() {
-                    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+                if let Some(l) = list_draft.as_mut() {
+                    l.finish_item(&mut truncated);
+                    l.depth += 1;
+                } else if table_draft.is_none() {
+                    flush_text_block(
+                        &mut nodes,
+                        &mut active_block,
+                        &mut text_buf,
+                        &mut text_pending_space,
+                        &mut truncated,
+                    );
                     list_draft = Some(HtmlListDraft::new(tag_name == "ol"));
                 }
             }
             "li" => {
                 if let Some(l) = list_draft.as_mut() {
-                    l.finish_item();
+                    l.finish_item(&mut truncated);
                     l.in_item = true;
+                }
+            }
+            tag if is_block_container(tag) => {
+                if table_draft.is_none()
+                    && list_draft.is_none()
+                    && (active_block.is_some() || !text_buf.trim().is_empty())
+                {
+                    flush_text_block(
+                        &mut nodes,
+                        &mut active_block,
+                        &mut text_buf,
+                        &mut text_pending_space,
+                        &mut truncated,
+                    );
                 }
             }
             _ => {}
@@ -902,25 +1132,32 @@ pub fn build_html_result_preview(input: &str) -> HtmlResultPreview {
     }
 
     if let Some(t) = table_draft.take()
-        && let Some(node) = t.into_node()
+        && let Some(node) = t.into_node(&mut truncated)
     {
-        push_node(&mut nodes, node);
+        push_node(&mut nodes, node, &mut truncated);
     }
     if let Some(l) = list_draft.take()
-        && let Some(node) = l.into_node()
+        && let Some(node) = l.into_node(&mut truncated)
     {
-        push_node(&mut nodes, node);
+        push_node(&mut nodes, node, &mut truncated);
     }
-    flush_text_block(&mut nodes, &mut active_block, &mut text_buf);
+    flush_text_block(
+        &mut nodes,
+        &mut active_block,
+        &mut text_buf,
+        &mut text_pending_space,
+        &mut truncated,
+    );
 
     if nodes.is_empty() {
-        return HtmlResultPreview::unsupported("no_renderable_content", stripped_count);
+        return HtmlResultPreview::unsupported("no_renderable_content", stripped_count, truncated);
     }
     HtmlResultPreview {
         schema: HTML_PREVIEW_SCHEMA,
         supported: true,
         nodes,
         stripped_count,
+        truncated,
         unsupported_reason: None,
     }
 }
@@ -955,6 +1192,7 @@ mod tests {
         let preview = build_html_result_preview(html);
         assert_eq!(preview.schema, HTML_PREVIEW_SCHEMA);
         assert!(preview.supported);
+        assert!(!preview.truncated);
         assert!(preview.stripped_count >= 6);
         assert!(preview.unsupported_reason.is_none());
         let json = serde_json::to_string(&preview).expect("serialize preview");
@@ -1035,9 +1273,87 @@ mod tests {
         let oversized = "x".repeat(MAX_HTML_PREVIEW_BYTES + 1);
         let too_large = build_html_result_preview(&oversized);
         assert!(!too_large.supported);
+        assert!(too_large.truncated);
         assert_eq!(
             too_large.unsupported_reason.as_deref(),
             Some("html_too_large")
         );
+    }
+
+    #[test]
+    fn html_result_preview_preserves_body_after_rawtext_inline_spaces_and_angle_brackets() {
+        for case in [
+            "<script>// don't</script><p>안전 본문</p>",
+            "<script>const x = \"<script>\";</script><p>안전 본문</p>",
+            "<script>for(i=0;i<n;i++){}</script><p>안전 본문</p>",
+            "<STYLE>body{content:\"'\"}\n</STYLE><p>안전 본문</p>",
+        ] {
+            let preview = build_html_result_preview(case);
+            assert!(preview.supported, "failed for {case}");
+            assert_eq!(
+                preview.nodes,
+                vec![HtmlPreviewNode::Paragraph {
+                    text: "안전 본문".to_string(),
+                }],
+                "unexpected nodes for {case}"
+            );
+        }
+
+        let spaced = build_html_result_preview("<p>총 <strong>3건</strong> 완료</p>");
+        assert_eq!(
+            spaced.nodes,
+            vec![HtmlPreviewNode::Paragraph {
+                text: "총 3건 완료".to_string(),
+            }]
+        );
+
+        let cmp = build_html_result_preview("<p>응답 5 < 10 ms</p>");
+        assert_eq!(cmp.stripped_count, 0);
+        assert_eq!(
+            cmp.nodes,
+            vec![HtmlPreviewNode::Paragraph {
+                text: "응답 5 < 10 ms".to_string(),
+            }]
+        );
+
+        let divs = build_html_result_preview("<div>A</div><div>B</div><dt>T</dt><dd>D</dd>");
+        assert_eq!(
+            divs.nodes,
+            vec![
+                HtmlPreviewNode::Paragraph {
+                    text: "A".to_string()
+                },
+                HtmlPreviewNode::Paragraph {
+                    text: "B".to_string()
+                },
+                HtmlPreviewNode::Paragraph {
+                    text: "T".to_string()
+                },
+                HtmlPreviewNode::Paragraph {
+                    text: "D".to_string()
+                },
+            ]
+        );
+
+        let nested = build_html_result_preview("<ul><li>A<ul><li>B</li></ul></li><li>C</li></ul>");
+        assert_eq!(
+            nested.nodes,
+            vec![HtmlPreviewNode::List {
+                ordered: false,
+                items: vec!["A".to_string(), "B".to_string(), "C".to_string()],
+            }]
+        );
+    }
+
+    #[test]
+    fn html_result_preview_sets_truncated_when_limits_exceeded() {
+        let mut html = String::from("<table>");
+        for idx in 0..=MAX_HTML_PREVIEW_TABLE_ROWS {
+            html.push_str(&format!("<tr><td>row-{idx}</td></tr>"));
+        }
+        html.push_str("</table>");
+        let preview = build_html_result_preview(&html);
+        assert!(preview.supported);
+        assert!(preview.truncated);
     }
 }
