@@ -318,12 +318,17 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
     await expect(page.getByTestId("live-surface-device-name")).toBeVisible();
 
     await page.setViewportSize({ width: 1280, height: 800 });
-    const desktopNonRotatedBox = await canvas.boundingBox();
-    expect(desktopNonRotatedBox).not.toBeNull();
-    expect(desktopNonRotatedBox!.width).toBeGreaterThan(100);
-    expect(desktopNonRotatedBox!.height).toBeGreaterThan(100);
+    await expect(dialog).toHaveAttribute("data-mode", "docked");
+    await expect(canvas).toBeVisible();
+    await expect
+      .poll(async () => {
+        const box = await canvas.boundingBox();
+        return box !== null && box.width > 100 && box.height > 100;
+      })
+      .toBe(true);
 
     await page.setViewportSize({ width: 390, height: 844 });
+    await expect(dialog).toHaveAttribute("data-mode", "fullscreen");
     const overflow = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
@@ -351,10 +356,14 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
     await expect(dialog).toBeVisible();
 
     await page.setViewportSize({ width: 667, height: 375 });
-    const landscapeCanvasBox = await canvas.boundingBox();
-    expect(landscapeCanvasBox).not.toBeNull();
-    expect(landscapeCanvasBox!.width).toBeGreaterThan(100);
-    expect(landscapeCanvasBox!.height).toBeGreaterThan(100);
+    await expect(dialog).toHaveAttribute("data-mode", "fullscreen");
+    await expect(canvas).toBeVisible();
+    await expect
+      .poll(async () => {
+        const box = await canvas.boundingBox();
+        return box !== null && box.width > 100 && box.height > 100;
+      })
+      .toBe(true);
     const landscapeFooter = await page.getByTestId("live-surface-control-owner").boundingBox();
     expect(landscapeFooter).not.toBeNull();
     if (landscapeFooter) {
@@ -370,6 +379,7 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
     await expect(menu).toBeHidden();
 
     await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(dialog).toHaveAttribute("data-mode", "docked");
     await page.getByTestId("live-surface-switcher").click();
     await expect(menu).toHaveAttribute("data-mode", "switch");
     await page.keyboard.press("Escape");
@@ -377,6 +387,7 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
     await expect(dialog).toBeVisible();
 
     await page.setViewportSize({ width: 390, height: 844 });
+    await expect(dialog).toHaveAttribute("data-mode", "fullscreen");
     await page.getByTestId("live-surface-more").click();
     await page.getByTestId("live-surface-switch-trigger").click();
     await expect(menu).toHaveAttribute("data-mode", "switch");
@@ -411,12 +422,17 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
     await expect(dialog).toBeVisible();
 
     await page.setViewportSize({ width: 1280, height: 800 });
-    const chromeDesktopBox = await canvas.boundingBox();
-    expect(chromeDesktopBox).not.toBeNull();
-    expect(chromeDesktopBox!.width).toBeGreaterThan(100);
-    expect(chromeDesktopBox!.height).toBeGreaterThan(100);
+    await expect(dialog).toHaveAttribute("data-mode", "docked");
+    await expect(canvas).toBeVisible();
+    await expect
+      .poll(async () => {
+        const box = await canvas.boundingBox();
+        return box !== null && box.width > 100 && box.height > 100;
+      })
+      .toBe(true);
 
     await page.setViewportSize({ width: 667, height: 375 });
+    await expect(dialog).toHaveAttribute("data-mode", "fullscreen");
     await page.getByTestId("live-surface-more").click();
     await page.getByTestId("live-surface-rotate").click();
     await expect(canvas).toHaveAttribute("data-rotated", "true");

@@ -116,6 +116,7 @@ interface LayoutState {
     options?: {
       readonly preserveInlineRight?: boolean;
       readonly preserveChanged?: boolean;
+      readonly preserveSideChatSheet?: boolean;
     },
   ) => boolean;
   autoOpenRightForSession: (sessionId: string) => void;
@@ -204,6 +205,7 @@ export const useLayoutStore = create<LayoutState>()(
               canRestoreRightPanel: canRestore,
               preserveInlineRight: options?.preserveInlineRight,
               preserveChanged: options?.preserveChanged,
+              preserveSideChatSheet: options?.preserveSideChatSheet,
             },
           );
           shouldCloseNav = !folded.navOpen;

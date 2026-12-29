@@ -1876,5 +1876,42 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorPanel", () => {
     });
     expect(forcedSidebar1100.liveMirrorLayout.mode).toBe("fullscreen");
     expect(forcedSidebar1100.rightPanelLayout.mode).toBe("inline");
+
+    const openSideChat = {
+      rightOpen: true,
+      rightSheetOpen: false,
+      rightTab: "side-chat" as const,
+      savedRightPanel: null,
+      navOpen: false,
+    };
+    const sideChatAt390 = stepResponsiveShellFold(tier1440, tier390, openSideChat, {
+      canRestoreRightPanel: true,
+      preserveSideChatSheet: true,
+    });
+    expect(sideChatAt390.rightOpen).toBe(true);
+    expect(sideChatAt390.rightSheetOpen).toBe(true);
+    expect(sideChatAt390.rightTab).toBe("side-chat");
+
+    const sideChatBack1440 = stepResponsiveShellFold(tier390, tier1440, sideChatAt390, {
+      canRestoreRightPanel: true,
+      preserveSideChatSheet: true,
+    });
+    expect(sideChatBack1440.rightOpen).toBe(true);
+    expect(sideChatBack1440.rightSheetOpen).toBe(false);
+    expect(sideChatBack1440.rightTab).toBe("side-chat");
+
+    const hiddenSideChat = {
+      rightOpen: false,
+      rightSheetOpen: false,
+      rightTab: "side-chat" as const,
+      savedRightPanel: null,
+      navOpen: false,
+    };
+    expect(
+      stepResponsiveShellFold(tier1440, tier390, hiddenSideChat, {
+        canRestoreRightPanel: true,
+        preserveSideChatSheet: false,
+      }),
+    ).toMatchObject({ rightOpen: false, rightSheetOpen: false });
   });
 });

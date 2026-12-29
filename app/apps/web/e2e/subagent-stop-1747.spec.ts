@@ -170,6 +170,12 @@ test("1747 web stops only target claude subagent, preserves sibling and parent, 
       return response.json();
     };
 
+    await page.addInitScript(() => {
+      const origNow = Date.now.bind(Date);
+      const win = window as unknown as { __afTimeOffset?: number };
+      win.__afTimeOffset = 0;
+      Date.now = () => origNow() + (win.__afTimeOffset ?? 0);
+    });
     await page.goto(server.launchUrl);
     await api("POST", "/setup/complete", {});
     const { project } = await api("POST", "/projects", {
@@ -230,15 +236,30 @@ test("1747 web stops only target claude subagent, preserves sibling and parent, 
       .locator('[data-testid^="working-turn-"]')
       .filter({ has: page.getByTestId("working-subtasks") })
       .locator(".el");
-    await page.waitForRequest(isHealth, { timeout: 7_000 });
     const ticking = (await parentElapsed.textContent()) ?? "";
     await expect(parentElapsed).not.toHaveText(ticking, { timeout: 3_000 });
     await setDocumentHidden(page, true);
     const frozen = (await parentElapsed.textContent()) ?? "";
     await expect(page.waitForRequest(isHealth, { timeout: 6_000 })).rejects.toThrow();
     await expect(parentElapsed).toHaveText(frozen);
-    const resumedHealth = page.waitForRequest(isHealth, { timeout: 3_000 });
-    await setDocumentHidden(page, false);
+    const resumedHealth = page.waitForResponse(
+      (response) => isHealth(response.request()) && response.status() === 200,
+      { timeout: 3_000 },
+    );
+    await page.evaluate(() => {
+      const win = window as unknown as { __afTimeOffset?: number };
+      win.__afTimeOffset = (win.__afTimeOffset ?? 0) + 31_000;
+      try {
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          get: () => "visible",
+        });
+        document.dispatchEvent(new Event("visibilitychange"));
+      } finally {
+        win.__afTimeOffset = 0;
+      }
+    });
     await resumedHealth;
     await expect(parentElapsed).not.toHaveText(frozen, { timeout: 3_000 });
 

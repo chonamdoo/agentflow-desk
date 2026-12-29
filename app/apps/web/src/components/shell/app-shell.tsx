@@ -235,6 +235,8 @@ function Workspace() {
     pathname === "/" || pathname === "/new" || pathname === "/new/";
   const orchestratorSession = useRoleSession("orchestrator", null);
   const sideChatParentId = sessionId ?? (projectChatId ? projectChat?.id : undefined);
+  const sideChatParentIdRef = useRef(sideChatParentId);
+  sideChatParentIdRef.current = sideChatParentId;
   const liveSurfaceSessionId =
     sideChatParentId ?? (isOrchestratorNewRoute ? orchestratorSession?.id : undefined);
   const liveSurfaceSessionIdRef = useRef(liveSurfaceSessionId);
@@ -301,9 +303,19 @@ function Workspace() {
         if (window.innerWidth >= 1180 || window.innerWidth < 860 || next.isPhone) {
           liveState.setKeepRightInlineAfterMirror(false);
         }
-        const shouldCloseNav = useLayoutStore
-          .getState()
-          .applyResponsiveFold(prev, next, true, { preserveInlineRight, preserveChanged });
+        const layoutState = useLayoutStore.getState();
+        const activeParentId = sideChatParentIdRef.current;
+        const preserveSideChatSheet = Boolean(
+          activeParentId &&
+            layoutState.sideChat?.parentSessionId === activeParentId &&
+            layoutState.rightTab === "side-chat" &&
+            (layoutState.rightOpen || layoutState.rightSheetOpen),
+        );
+        const shouldCloseNav = layoutState.applyResponsiveFold(prev, next, true, {
+          preserveInlineRight,
+          preserveChanged,
+          preserveSideChatSheet,
+        });
         if (shouldCloseNav) {
           setNavOpen(false);
         }

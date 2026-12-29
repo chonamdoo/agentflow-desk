@@ -211,6 +211,7 @@ test("an answer can be quoted or asked about on the side while the chat stays as
     for (const title of titles) {
       await expect(page.getByRole("main").getByText(title).first()).toBeVisible();
     }
+    await page.getByTestId("sidebar-tools-btn").click();
     await page.getByRole("button", { name: "최근 대화", exact: true }).first().click();
     await expect(
       page
@@ -219,6 +220,9 @@ test("an answer can be quoted or asked about on the side while the chat stays as
         .first(),
     ).toBeVisible();
     await page.keyboard.press("Escape");
+    if ((await page.getByTestId("sidebar-tools-btn").getAttribute("aria-expanded")) === "true") {
+      await page.keyboard.press("Escape");
+    }
     await page.getByRole("main").getByRole("button", { name: /^검색/ }).click();
     await expect(page.getByRole("option", { name: titles[0] }).first()).toBeVisible();
     await page.keyboard.press("Escape");
