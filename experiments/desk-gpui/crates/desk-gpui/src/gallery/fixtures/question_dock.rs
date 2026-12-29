@@ -74,6 +74,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
             show_numeric_shortcuts: true,
             scroll_handle: &dock_scroll,
             card_focus_handle: None,
+            input_focus_handle: None,
             composer_input_slot: composer_input,
             callbacks: QuestionDockCallbacks {
                 on_toggle_option: Arc::new(|_| {}),

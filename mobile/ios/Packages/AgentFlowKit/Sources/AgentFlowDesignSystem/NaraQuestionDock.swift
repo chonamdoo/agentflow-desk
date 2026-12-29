@@ -644,6 +644,43 @@ public struct NaraQuestionSummaryCard: View {
     }
 }
 
+public struct NaraQuestionInputWellStyle: Equatable, Sendable {
+    public let fill: Color
+    public let border: Color?
+    public let borderWidth: CGFloat
+    public let promptColor: Color?
+
+    public static func resolve(
+        palette: AgentFlowPalette,
+        colorScheme: ColorScheme,
+        isPhone: Bool,
+        isEditable: Bool,
+        isFocused: Bool
+    ) -> NaraQuestionInputWellStyle {
+        let fill = colorScheme == .light ? palette.bg : palette.sunk
+        guard isPhone && colorScheme == .light else {
+            return NaraQuestionInputWellStyle(
+                fill: fill,
+                border: nil,
+                borderWidth: 0,
+                promptColor: nil
+            )
+        }
+        let border = isFocused
+            ? palette.ring
+            : (isEditable ? palette.line2 : palette.line)
+        let borderWidth = isFocused
+            ? AgentFlowBorder.focus
+            : AgentFlowBorder.hairline
+        return NaraQuestionInputWellStyle(
+            fill: fill,
+            border: border,
+            borderWidth: borderWidth,
+            promptColor: palette.fg4
+        )
+    }
+}
+
 public struct NaraQuestionDock: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.naraLayoutTier) private var layoutTier
@@ -1051,7 +1088,18 @@ public struct NaraQuestionDock: View {
             if isFailed && isLast { return NaraQuestionDockCopy.retryAction }
             return state.primaryButtonTitle(in: payload)
         }()
-        let wellColor = colorScheme == .light ? palette.bg : palette.sunk
+        let isInputFocused = focusedQuestionId == question.id
+        let wellStyle = NaraQuestionInputWellStyle.resolve(
+            palette: palette,
+            colorScheme: colorScheme,
+            isPhone: isPhone,
+            isEditable: isFieldEditable,
+            isFocused: isInputFocused
+        )
+        let inputShape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+        let wellPrompt: Text? = wellStyle.promptColor.map {
+            Text(NaraQuestionDockCopy.freeTextPlaceholder).foregroundStyle($0)
+        }
         let isUltraNarrowRow = dockWidth > 0 && dockWidth < 280
         let compactDismissIcon = isTightKeyboard
             || (dockWidth > 0 && dockWidth < 320)
@@ -1081,6 +1129,7 @@ public struct NaraQuestionDock: View {
                         },
                         isLocked: !isFieldEditable
                     ),
+                    prompt: wellPrompt,
                     axis: .vertical
                 )
                 .lineLimit(useCompactSpacing ? 1...2 : 1...4)
@@ -1092,9 +1141,25 @@ public struct NaraQuestionDock: View {
                 .padding(.horizontal, AgentFlowSpace.u3)
                 .padding(.vertical, isTightKeyboard ? AgentFlowSpace.u1_5 : AgentFlowSpace.u2)
                 .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(wellColor))
+                .background {
+                    inputShape
+                        .fill(wellStyle.fill)
+                        .contentShape(inputShape)
+                        .onTapGesture {
+                            guard isFieldEditable else { return }
+                            focusedQuestionId = question.id
+                        }
+                        .accessibilityHidden(true)
+                }
+                .overlay {
+                    if let border = wellStyle.border {
+                        inputShape
+                            .strokeBorder(border, lineWidth: wellStyle.borderWidth)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .disabled(!isFieldEditable)
-                .safeTextInputLocked(!isFieldEditable, isFocused: focusedQuestionId == question.id) {
+                .safeTextInputLocked(!isFieldEditable, isFocused: isInputFocused) {
                     if focusedQuestionId == question.id {
                         focusedQuestionId = nil
                     }
@@ -1209,11 +1274,20 @@ public struct NaraQuestionDock: View {
                             .lineLimit(1)
                         if !isLast && !isSending {
                             Image(systemName: "chevron.right")
-                                .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                                .font(.system(
+                                    size: isPhone ? AgentFlowLayout.phoneNextChevronSize : AgentFlowComponentSize.iconSm,
+                                    weight: .semibold
+                                ))
                         }
                     }
                 }
-                .buttonStyle(AchromaticPrimaryButtonStyle(fillsWidth: false))
+                .buttonStyle(
+                    AchromaticPrimaryButtonStyle(
+                        fillsWidth: false,
+                        backgroundMinWidth: isPhone ? AgentFlowLayout.phoneQuestionPrimaryMinWidth : nil,
+                        backgroundVerticalInset: isPhone ? AgentFlowLayout.phoneQuestionPrimaryVerticalInset : 0
+                    )
+                )
                 .fixedSize(horizontal: true, vertical: false)
                 .layoutPriority(2)
                 .disabled(!canPressPrimary)

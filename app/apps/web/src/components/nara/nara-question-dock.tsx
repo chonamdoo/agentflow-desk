@@ -38,6 +38,20 @@ import {
   shouldHandleQuestionShortcut,
 } from "./question-dock-model";
 
+function questionGroupProps(question: QuestionDockItem) {
+  return {
+    role: question.multiSelect ? "group" : "radiogroup",
+    "aria-label": question.question,
+  };
+}
+
+function questionOptionProps(question: QuestionDockItem, checked: boolean) {
+  return {
+    role: question.multiSelect ? "checkbox" : "radio",
+    "aria-checked": checked,
+  };
+}
+
 function subscribeCoarsePointer(onChange: () => void): () => void {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => {};
   const list = window.matchMedia("(pointer: coarse)");
@@ -144,32 +158,27 @@ export function NaraQuestionAnsweredSummary({
   );
 }
 
-function useScrollEdgeFades() {
-  const ref = useRef<HTMLDivElement | null>(null);
-  const [fades, setFades] = useState({ up: false, down: false });
-
-  const measure = useCallback(() => {
-    const el = ref.current;
-    if (!el) return;
-    const up = el.scrollTop > 1;
-    const down = el.scrollTop + el.clientHeight < el.scrollHeight - 1;
-    setFades((prev) => (prev.up === up && prev.down === down ? prev : { up, down }));
-  }, []);
-
-  const bindRef = useCallback(
-    (node: HTMLDivElement | null) => {
-      ref.current = node;
-      if (!node) return;
-      measure();
-      const observer =
-        typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => measure()) : null;
-      observer?.observe(node);
-      return () => observer?.disconnect();
-    },
-    [measure],
-  );
-
-  return { bindRef, ref, fades, measure };
+function bindQuestionScroll(node: HTMLDivElement | null) {
+  if (!node) return;
+  const measure = () => {
+    const { clientHeight, scrollHeight, scrollTop } = node;
+    const travel = scrollHeight - clientHeight;
+    const overlay = node.offsetWidth === node.clientWidth && clientHeight > 0 && travel > 1;
+    node.style.setProperty(
+      "--question-visible",
+      overlay ? `${(100 * clientHeight) / scrollHeight}%` : "0%",
+    );
+    node.style.setProperty("--question-offset", overlay ? `${(100 * scrollTop) / travel}%` : "0%");
+  };
+  const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+  observer?.observe(node);
+  for (const child of node.children) observer?.observe(child);
+  node.addEventListener("scroll", measure, { passive: true });
+  measure();
+  return () => {
+    observer?.disconnect();
+    node.removeEventListener("scroll", measure);
+  };
 }
 
 export interface NaraQuestionDockProps {
@@ -251,7 +260,6 @@ export function NaraQuestionDock({
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const shortcutHandlerRef = useRef<(event: globalThis.KeyboardEvent) => void>(() => {});
-  const { bindRef: bindBodyRef, ref: bodyRef, fades, measure } = useScrollEdgeFades();
 
   const safeStep = Math.min(Math.max(stepIndex, 0), Math.max(payload.questions.length - 1, 0));
   const currentQuestion: QuestionDockItem | undefined = payload.questions[safeStep];
@@ -344,12 +352,8 @@ export function NaraQuestionDock({
       setComposing(false);
       setSingleSelectNotice(null);
       optionRefs.current = [];
-      if (bodyRef.current) {
-        bodyRef.current.scrollTop = 0;
-        measure();
-      }
     },
-    [bodyRef, measure, onStepChange, payload.questions.length],
+    [onStepChange, payload.questions.length],
   );
 
   const toggleCollapsed = useCallback(() => {
@@ -639,279 +643,271 @@ export function NaraQuestionDock({
                 <ChevronDown className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
               </button>
             </div>
-            <div
-              ref={bindBodyRef}
-              onScroll={measure}
-              tabIndex={-1}
-              data-testid="question-dock-body"
-              className={cn("nara-qsb", fades.up && "fup", fades.down && "fdn")}
-            >
-              {payload.title && safeStep === 0 && (
-                <p
-                  data-testid="nara-question-title"
-                  className="mb-0.5 text-[length:var(--t-2xs)] text-[var(--fg3)]"
-                >
-                  {payload.title}
-                </p>
-              )}
-              <h2 className="text-[length:var(--t-message)] font-semibold leading-snug text-[var(--fg)]">
-                {currentQuestion.header && (
-                  <span className="mr-2 inline-block max-w-full rounded-[var(--r-sm)] bg-[var(--s2)] px-1.5 py-0.5 text-[length:var(--t-3xs)] font-medium text-[var(--fg3)] uppercase">
-                    {currentQuestion.header}
-                  </span>
+            <div className="nara-qs-fields" key={currentQuestion.id} ref={bindQuestionScroll}>
+              <div
+                ref={bindQuestionScroll}
+                tabIndex={-1}
+                data-testid="question-dock-body"
+                className="nara-qsb"
+              >
+                {payload.title && safeStep === 0 && (
+                  <p
+                    data-testid="nara-question-title"
+                    className="mb-0.5 text-[length:var(--t-2xs)] text-[var(--fg3)]"
+                  >
+                    {payload.title}
+                  </p>
                 )}
-                {currentQuestion.question}
-              </h2>
-              {currentQuestion.options.length > 0 && (
-                <div
-                  role={currentQuestion.multiSelect ? "group" : "radiogroup"}
-                  aria-label={currentQuestion.question}
-                  className="nara-qsl"
-                >
-                  {currentQuestion.options.map((option, optionIdx) => {
-                    const checked = currentEffective.includes(option.id);
-                    return (
-                      <button
-                        key={option.id}
-                        ref={(el) => {
-                          optionRefs.current[optionIdx] = el;
-                        }}
-                        type="button"
-                        role={currentQuestion.multiSelect ? "checkbox" : "radio"}
-                        aria-checked={checked}
-                        aria-disabled={singleTextOverride ? "true" : undefined}
-                        data-dim={singleTextOverride ? "true" : undefined}
-                        disabled={inputLocked}
-                        data-testid={`question-dock-option-${optionIdx}`}
-                        onClick={() => toggleOption(currentQuestion, option.id)}
-                        onKeyDown={(event) => handleOptionKeyDown(event, optionIdx)}
-                        className={cn(
-                          "nara-qso nara-focus-inset",
-                          checked && "text-[var(--fg)]",
-                          singleTextOverride && "cursor-default text-[var(--fg3)]",
-                        )}
-                      >
-                        <span
-                          aria-hidden="true"
+                <h2 className="text-[length:var(--t-message)] font-semibold leading-snug text-[var(--fg)]">
+                  {currentQuestion.header && (
+                    <span className="mr-2 inline-block max-w-full rounded-[var(--r-sm)] bg-[var(--s2)] px-1.5 py-0.5 text-[length:var(--t-3xs)] font-medium text-[var(--fg3)] uppercase">
+                      {currentQuestion.header}
+                    </span>
+                  )}
+                  {currentQuestion.question}
+                </h2>
+                {currentQuestion.options.length > 0 && (
+                  <div {...questionGroupProps(currentQuestion)} className="nara-qsl">
+                    {currentQuestion.options.map((option, optionIdx) => {
+                      const checked = currentEffective.includes(option.id);
+                      return (
+                        <button
+                          key={option.id}
+                          ref={(el) => {
+                            optionRefs.current[optionIdx] = el;
+                          }}
+                          type="button"
+                          {...questionOptionProps(currentQuestion, checked)}
+                          aria-disabled={singleTextOverride ? "true" : undefined}
+                          data-dim={singleTextOverride ? "true" : undefined}
+                          disabled={inputLocked}
+                          data-testid={`question-dock-option-${optionIdx}`}
+                          onClick={() => toggleOption(currentQuestion, option.id)}
+                          onKeyDown={(event) => handleOptionKeyDown(event, optionIdx)}
                           className={cn(
-                            "nara-qso-mark",
-                            currentQuestion.multiSelect && "sq",
-                            checked && "on",
+                            "nara-qso nara-focus-inset",
+                            checked && "text-[var(--fg)]",
+                            singleTextOverride && "cursor-default text-[var(--fg3)]",
                           )}
                         >
-                          {checked && <Check className="size-3.5" aria-hidden="true" />}
-                        </span>
-                        <span className="min-w-0 flex-1 text-left">
-                          <span className="flex flex-wrap items-center gap-1.5">
-                            <span className="break-words">{option.label}</span>
-                            {option.recommended && (
-                              <em
-                                data-testid={`question-dock-recommended-${optionIdx}`}
-                                className="nara-rcm"
-                              >
-                                추천
-                              </em>
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              "nara-qso-mark",
+                              currentQuestion.multiSelect && "sq",
+                              checked && "on",
+                            )}
+                          >
+                            {checked && <Check className="size-3.5" aria-hidden="true" />}
+                          </span>
+                          <span className="min-w-0 flex-1 text-left">
+                            <span className="flex flex-wrap items-center gap-1.5">
+                              <span className="break-words">{option.label}</span>
+                              {option.recommended && (
+                                <em
+                                  data-testid={`question-dock-recommended-${optionIdx}`}
+                                  className="nara-rcm"
+                                >
+                                  추천
+                                </em>
+                              )}
+                            </span>
+                            {option.description && (
+                              <small className="mt-0.5 block truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                                {option.description}
+                              </small>
                             )}
                           </span>
-                          {option.description && (
-                            <small className="mt-0.5 block truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
-                              {option.description}
-                            </small>
+                          {showNumericBadges && optionIdx < 9 && (
+                            <span
+                              aria-hidden="true"
+                              data-testid={`question-dock-keycap-${optionIdx}`}
+                              className="nara-qk tabular-nums"
+                            >
+                              {optionIdx + 1}
+                            </span>
                           )}
-                        </span>
-                        {showNumericBadges && optionIdx < 9 && (
-                          <kbd
-                            aria-hidden="true"
-                            data-testid={`question-dock-keycap-${optionIdx}`}
-                            className="nara-qk tabular-nums"
-                          >
-                            {optionIdx + 1}
-                          </kbd>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            <div className="nara-qs-response">
-              {singleSelectNotice && (
-                <p
-                  role="status"
-                  data-testid="question-dock-single-notice"
-                  className="px-1 pt-1.5 text-[length:var(--t-2xs)] text-[var(--fg3)]"
-                >
-                  {singleSelectNotice}
-                </p>
-              )}
-
-              {currentQuestion.allowFreeText && (
-                <div data-testid="question-dock-composer" className="nara-qsi">
-                  <textarea
-                    key={currentQuestion.id}
-                    ref={bindTextareaRef}
-                    rows={1}
-                    value={currentFreeText}
-                    disabled={inputLocked}
-                    aria-label="기타 답변"
-                    aria-invalid={currentFormatError !== undefined}
-                    aria-describedby={currentFormatError ? errorId : undefined}
-                    data-testid="question-dock-input"
-                    placeholder="기타 답변"
-                    onChange={(event) => {
-                      const nextValue = event.target.value;
-                      syncTextareaHeight(event.currentTarget);
-                      setSingleSelectNotice(null);
-                      setFreeTextByQuestion((prev) => {
-                        const next = new Map(prev);
-                        next.set(currentQuestion.id, nextValue);
-                        return next;
-                      });
-                    }}
-                    onCompositionStart={() => setComposing(true)}
-                    onCompositionEnd={() => setComposing(false)}
-                    onKeyDown={handleTextareaKeyDown}
-                    className="nara-qsi-field"
-                  />
-                </div>
-              )}
-
-              {currentFormatError && (
-                <p
-                  id={errorId}
-                  role="alert"
-                  className="px-1 pt-1.5 text-[length:var(--t-2xs)] text-[var(--failed)]"
-                >
-                  {currentFormatError}
-                </p>
-              )}
-              {disabledReason && (
-                <p
-                  role="alert"
-                  className="px-1 pt-1.5 text-[length:var(--t-2xs)] text-[var(--failed)]"
-                >
-                  {disabledReason}
-                </p>
-              )}
-              {!disabledReason && unknownOutcome && (
-                <p
-                  role={checkFirstState === "error" ? "alert" : "status"}
-                  data-testid="question-dock-outcome-notice"
-                  className={cn(
-                    "px-[var(--s1u)] pt-[var(--s1_5u)] text-[length:var(--t-2xs)]",
-                    checkFirstState === "error" ? "text-[var(--failed)]" : "text-[var(--fg2)]",
-                  )}
-                >
-                  {checkFirstState === "checking"
-                    ? QUESTION_CHECKING_NOTICE
-                    : checkFirstState === "error"
-                      ? (checkFirstMessage ?? QUESTION_CHECK_FAILED_NOTICE)
-                      : (checkFirstMessage ?? QUESTION_UNKNOWN_OUTCOME_NOTICE)}
-                </p>
-              )}
-              {!disabledReason && !unknownOutcome && !errorText && checkFirstMessage && (
-                <p
-                  role="status"
-                  data-testid="question-dock-outcome-notice"
-                  className="px-[var(--s1u)] pt-[var(--s1_5u)] text-[length:var(--t-2xs)] text-[var(--fg2)]"
-                >
-                  {checkFirstMessage}
-                </p>
-              )}
-              {!disabledReason && !unknownOutcome && errorText && (
-                <p
-                  role="alert"
-                  className="px-1 pt-1.5 text-[length:var(--t-2xs)] text-[var(--failed)]"
-                >
-                  {errorText}
-                </p>
-              )}
-              {offline && !disabledReason && (
-                <p
-                  role="status"
-                  data-testid="question-dock-offline"
-                  className="px-1 pt-1.5 text-[length:var(--t-2xs)] text-[var(--fg3)]"
-                >
-                  연결이 끊겨 답을 보낼 수 없어요.
-                </p>
-              )}
-
-              <footer data-testid="question-dock-footer" className="nara-qsi-bar">
-                {safeStep > 0 && (
-                  <button
-                    type="button"
-                    data-testid="question-dock-prev"
-                    onClick={() => goToStep(safeStep - 1)}
-                    className="nara-qsp nara-focus-inset"
-                  >
-                    <ChevronLeft className="size-4 shrink-0" aria-hidden="true" />
-                    <span>이전</span>
-                  </button>
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
-                {payload.mcpServer && (
-                  <span className="min-w-0 truncate px-1 text-[length:var(--t-2xs)] text-[var(--fg3)]">
-                    답변은 {payload.mcpServer}로 전달돼요.
-                  </span>
-                )}
-                {!payload.mcpServer && otherAnswerHint && (
-                  <span
+              </div>
+
+              <div className="nara-qs-response">
+                {singleSelectNotice && (
+                  <p
                     role="status"
-                    data-testid="question-dock-other-hint"
-                    className="min-w-0 truncate text-[length:var(--t-2xs)] text-[var(--fg3)]"
+                    data-testid="question-dock-single-notice"
+                    className="px-1 pt-1.5 text-[length:var(--t-2xs)] text-[var(--fg3)]"
                   >
-                    {otherAnswerHint}
-                  </span>
+                    {singleSelectNotice}
+                  </p>
                 )}
-                <span className="flex-1" />
-                {unknownOutcome ? (
-                  <AskCheckFirstButton
-                    variant="dock"
-                    loading={checkFirstState === "checking"}
-                    disabled={!onCheckFirst}
-                    onClick={onCheckFirst}
-                  />
-                ) : (
-                  <>
-                    {payload.mcpServer && onCancel && (
-                      <button
-                        type="button"
-                        disabled={submitBlocked}
-                        onClick={onCancel}
-                        data-testid="question-dock-cancel"
-                        className="nara-focus-inset inline-flex min-h-9 shrink-0 items-center justify-center rounded-[var(--r-pill)] px-3 text-[length:var(--t-body)] font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:cursor-default disabled:opacity-45 pointer-coarse:min-h-11 max-[599.98px]:min-h-11"
-                      >
-                        닫기
-                      </button>
+
+                {currentQuestion.allowFreeText && (
+                  <label data-testid="question-dock-composer" className="nara-qsi">
+                    <textarea
+                      ref={bindTextareaRef}
+                      rows={1}
+                      value={currentFreeText}
+                      disabled={inputLocked}
+                      aria-label="기타 답변"
+                      aria-invalid={currentFormatError !== undefined}
+                      aria-describedby={currentFormatError ? errorId : undefined}
+                      data-testid="question-dock-input"
+                      placeholder="기타 답변"
+                      onChange={(event) => {
+                        const nextValue = event.target.value;
+                        syncTextareaHeight(event.currentTarget);
+                        setSingleSelectNotice(null);
+                        setFreeTextByQuestion((prev) => {
+                          const next = new Map(prev);
+                          next.set(currentQuestion.id, nextValue);
+                          return next;
+                        });
+                      }}
+                      onCompositionStart={() => setComposing(true)}
+                      onCompositionEnd={() => setComposing(false)}
+                      onKeyDown={handleTextareaKeyDown}
+                      className="nara-qsi-field"
+                    />
+                  </label>
+                )}
+
+                {currentFormatError && (
+                  <p
+                    id={errorId}
+                    role="alert"
+                    className="px-1 pt-1.5 text-[length:var(--t-2xs)] text-[var(--failed)]"
+                  >
+                    {currentFormatError}
+                  </p>
+                )}
+                {disabledReason && (
+                  <p
+                    role="alert"
+                    className="px-1 pt-1.5 text-[length:var(--t-2xs)] text-[var(--failed)]"
+                  >
+                    {disabledReason}
+                  </p>
+                )}
+                {!disabledReason && unknownOutcome && (
+                  <p
+                    role={checkFirstState === "error" ? "alert" : "status"}
+                    data-testid="question-dock-outcome-notice"
+                    className={cn(
+                      "px-[var(--s1u)] pt-[var(--s1_5u)] text-[length:var(--t-2xs)]",
+                      checkFirstState === "error" ? "text-[var(--failed)]" : "text-[var(--fg2)]",
                     )}
-                    {payload.via === "respond" && onStop && (
-                      <button
-                        type="button"
-                        disabled={submitBlocked}
-                        onClick={onStop}
-                        aria-label="멈추기"
-                        data-testid="question-dock-stop"
-                        className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-[var(--r-pill)] bg-[var(--action)] text-[var(--action-ink)] disabled:cursor-default disabled:bg-[var(--s3)] disabled:text-[var(--fg3)] pointer-coarse:size-11 max-[599.98px]:size-11"
-                      >
-                        <Square className="size-3.5 fill-current" aria-hidden="true" />
-                      </button>
-                    )}
+                  >
+                    {checkFirstState === "checking"
+                      ? QUESTION_CHECKING_NOTICE
+                      : checkFirstState === "error"
+                        ? (checkFirstMessage ?? QUESTION_CHECK_FAILED_NOTICE)
+                        : (checkFirstMessage ?? QUESTION_UNKNOWN_OUTCOME_NOTICE)}
+                  </p>
+                )}
+                {!disabledReason && !unknownOutcome && !errorText && checkFirstMessage && (
+                  <p
+                    role="status"
+                    data-testid="question-dock-outcome-notice"
+                    className="px-[var(--s1u)] pt-[var(--s1_5u)] text-[length:var(--t-2xs)] text-[var(--fg2)]"
+                  >
+                    {checkFirstMessage}
+                  </p>
+                )}
+                {!disabledReason && !unknownOutcome && errorText && (
+                  <p
+                    role="alert"
+                    className="px-1 pt-1.5 text-[length:var(--t-2xs)] text-[var(--failed)]"
+                  >
+                    {errorText}
+                  </p>
+                )}
+                {offline && !disabledReason && (
+                  <p
+                    role="status"
+                    data-testid="question-dock-offline"
+                    className="px-1 pt-1.5 text-[length:var(--t-2xs)] text-[var(--fg3)]"
+                  >
+                    연결이 끊겨 답을 보낼 수 없어요.
+                  </p>
+                )}
+              </div>
+            </div>
+            <footer data-testid="question-dock-footer" className="nara-qsi-bar">
+              {safeStep > 0 && (
+                <button
+                  type="button"
+                  data-testid="question-dock-prev"
+                  onClick={() => goToStep(safeStep - 1)}
+                  className="nara-qsp nara-focus-inset"
+                >
+                  <ChevronLeft className="size-4 shrink-0" aria-hidden="true" />
+                  <span>이전</span>
+                </button>
+              )}
+              {payload.mcpServer && (
+                <span className="min-w-0 truncate px-1 text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                  답변은 {payload.mcpServer}로 전달돼요.
+                </span>
+              )}
+              {!payload.mcpServer && otherAnswerHint && (
+                <span
+                  role="status"
+                  data-testid="question-dock-other-hint"
+                  className="min-w-0 truncate text-[length:var(--t-2xs)] text-[var(--fg3)]"
+                >
+                  {otherAnswerHint}
+                </span>
+              )}
+              <span className="flex-1" />
+              {unknownOutcome ? (
+                <AskCheckFirstButton
+                  variant="dock"
+                  loading={checkFirstState === "checking"}
+                  disabled={!onCheckFirst}
+                  onClick={onCheckFirst}
+                />
+              ) : (
+                <>
+                  {payload.mcpServer && onCancel && (
                     <button
                       type="button"
-                      disabled={primaryBlocked || !canAdvance}
-                      onClick={handleAdvanceOrSubmit}
-                      data-testid="question-dock-submit"
-                      className="nara-qsn nara-focus-inset"
+                      disabled={submitBlocked}
+                      onClick={onCancel}
+                      data-testid="question-dock-cancel"
+                      className="nara-focus-inset inline-flex min-h-9 shrink-0 items-center justify-center rounded-[var(--r-pill)] px-3 text-[length:var(--t-body)] font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:cursor-default disabled:opacity-45 pointer-coarse:min-h-11 max-[599.98px]:min-h-11"
                     >
-                      <span>{primaryLabel}</span>
-                      {!isLastStep && (
-                        <ChevronRight className="size-4 shrink-0" aria-hidden="true" />
-                      )}
+                      닫기
                     </button>
-                  </>
-                )}
-              </footer>
-            </div>
+                  )}
+                  {payload.via === "respond" && onStop && (
+                    <button
+                      type="button"
+                      disabled={submitBlocked}
+                      onClick={onStop}
+                      aria-label="멈추기"
+                      data-testid="question-dock-stop"
+                      className="nara-focus-inset grid size-9 shrink-0 place-items-center rounded-[var(--r-pill)] bg-[var(--action)] text-[var(--action-ink)] disabled:cursor-default disabled:bg-[var(--s3)] disabled:text-[var(--fg3)] pointer-coarse:size-11 max-[599.98px]:size-11"
+                    >
+                      <Square className="size-3.5 fill-current" aria-hidden="true" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={primaryBlocked || !canAdvance}
+                    onClick={handleAdvanceOrSubmit}
+                    data-testid="question-dock-submit"
+                    className="nara-qsn nara-focus-inset"
+                  >
+                    <span>{primaryLabel}</span>
+                    {!isLastStep && <ChevronRight className="size-4 shrink-0" aria-hidden="true" />}
+                  </button>
+                </>
+              )}
+            </footer>
           </>
         )}
       </section>

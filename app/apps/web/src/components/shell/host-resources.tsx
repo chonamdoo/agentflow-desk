@@ -397,7 +397,10 @@ export function HostResourcesBar({
   return (
     <>
       {showBar && (
-        <div className="shrink-0 px-[var(--s4u)] pt-[var(--s2u)] pb-[var(--s2u)] max-md:px-[var(--s3u)]">
+        <div
+          data-part="host-resources-bar"
+          className="shrink-0 px-[var(--s4u)] pt-[var(--s2u)] pb-[var(--s2u)] max-md:px-[var(--s3u)]"
+        >
           {pressureKind ? (
             <HostResourceNote
               resources={hostResources}

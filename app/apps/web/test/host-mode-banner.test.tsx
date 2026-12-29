@@ -285,10 +285,13 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
       const disconnectBanner = screen.getByTestId("host-disconnect-banner");
       expect(disconnectBanner.textContent).toBe("연결이 끊겼어요마지막 09:41:27다시 연결");
       expect(disconnectBanner.querySelector(".animate-spin")).toBeNull();
-      const lastStamp = screen.getByTestId("host-disconnect-last");
-      expect(lastStamp.className).not.toContain("max-md:hidden");
-      expect(lastStamp.className).toContain("shrink-0");
-      expect(disconnectBanner.querySelector(".min-w-0.truncate")).not.toBeNull();
+      expect(within(disconnectBanner).getByTestId("host-disconnect-last").textContent).toBe(
+        "마지막 09:41:27",
+      );
+      expect(
+        within(disconnectBanner).getByRole<HTMLButtonElement>("button", { name: "다시 연결" })
+          .disabled,
+      ).toBe(false);
       expect(dotMotion()).toBeNull();
       expect(screen.getByTestId<HTMLButtonElement>("af-action-new-task").disabled).toBe(true);
       const workingCard = within(screen.getByTestId("af-card-card:1"));

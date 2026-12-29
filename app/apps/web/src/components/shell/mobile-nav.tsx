@@ -81,7 +81,7 @@ export function MobileNavButton({ className }: { className?: string }) {
       aria-label={t("nav.openMenu")}
       data-testid="mobile-nav-button"
     >
-      <Menu />
+      <Menu className="size-[var(--sz-icon-lg)]" aria-hidden="true" />
     </Button>
   );
 }
@@ -190,7 +190,7 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
           aria-current={isConversations ? "page" : undefined}
           className={tabClass}
         >
-          <MessageSquare className="size-6 shrink-0" aria-hidden="true" />
+          <MessageSquare className="size-[var(--sz-icon-lg)] shrink-0" aria-hidden="true" />
           <span className="sr-only">{t("project.tab.chat")}</span>
         </Link>
         <Link
@@ -202,7 +202,7 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
           className={tabClass}
         >
           <span className="relative inline-flex items-center justify-center">
-            <ShieldCheck className="size-6 shrink-0" aria-hidden="true" />
+            <ShieldCheck className="size-[var(--sz-icon-lg)] shrink-0" aria-hidden="true" />
             {confirmCount > 0 && (
               <span
                 aria-hidden="true"
@@ -223,7 +223,7 @@ export function MobileBottomNav({ activeTab }: { activeTab: MobileTabId | null }
           aria-current={isProjects ? "page" : undefined}
           className={tabClass}
         >
-          <Folder className="size-6 shrink-0" aria-hidden="true" />
+          <Folder className="size-[var(--sz-icon-lg)] shrink-0" aria-hidden="true" />
           <span className="sr-only">{t("nav.projects")}</span>
         </Link>
       </div>

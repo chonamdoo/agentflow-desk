@@ -434,7 +434,7 @@ pub fn classify_account_recovery(
     lang: NaraDisplayLang,
 ) -> Option<ProviderAccountRecoveryGuide> {
     let display = localized_account_name(item, same_provider_items, lang);
-    let full_label = format!("{provider_display_name} · {display}");
+    let full_label = format_account_meter_label(provider_display_name, &display);
     let auth_gen = item
         .status
         .auth_generation
@@ -1723,6 +1723,39 @@ pub fn display_provider_name(registry: &ProviderRegistry, kind: &str) -> String 
     kind.trim().to_string()
 }
 
+fn strip_ascii_case_insensitive_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return None;
+    }
+    let mut chars = text.char_indices();
+    let mut end = 0;
+    for expected in prefix.chars() {
+        let (idx, actual) = chars.next()?;
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return None;
+        }
+        end = idx + actual.len_utf8();
+    }
+    Some(&text[end..])
+}
+
+fn format_account_meter_label(provider_name: &str, account_label: &str) -> String {
+    let provider_name = provider_name.trim();
+    let label = account_label.trim();
+    if provider_name.is_empty() {
+        return label.to_string();
+    }
+    if label.is_empty() || label.eq_ignore_ascii_case(provider_name) {
+        return provider_name.to_string();
+    }
+    if let Some(rest) = strip_ascii_case_insensitive_prefix(label, provider_name)
+        && !rest.chars().next().is_some_and(char::is_alphanumeric)
+    {
+        return label.to_string();
+    }
+    format!("{provider_name} · {label}")
+}
+
 fn subscription_meter(
     entry: &SubscriptionEntry,
     failed: bool,
@@ -1736,12 +1769,7 @@ fn subscription_meter(
     } else {
         name
     };
-    let label = entry
-        .account_label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != name)
-        .map_or_else(|| name.to_owned(), |s| format!("{name} · {s}"));
+    let label = format_account_meter_label(name, entry.account_label.as_deref().unwrap_or(""));
     let state = if failed {
         "failed"
     } else if quota_reset_passed(entry.resets_at.as_deref(), now) {
@@ -1910,14 +1938,7 @@ fn build_account_meter(
         })
         .cloned();
     let name = localized_provider_name(registry, account.provider, lang);
-    let label = account.label.trim();
-    let label = if label.is_empty() || label.eq_ignore_ascii_case(&name) {
-        name
-    } else if label.starts_with(&name) {
-        label.to_string()
-    } else {
-        format!("{name} · {label}")
-    };
+    let label = format_account_meter_label(&name, account.label);
     StatusBarQuotaMeter {
         account_key: account.id.to_string(),
         provider_kind: account.provider.to_string(),
@@ -4286,6 +4307,69 @@ mod tests {
         assert_eq!(meters[2].label, "Grok (기본)");
         assert_eq!(meters[2].remaining_percent, Some(18));
         assert!(meters[2].is_warning);
+    }
+
+    #[test]
+    fn format_account_meter_label_deduplicates_prefixes_and_preserves_provider_boundaries() {
+        assert_eq!(
+            format_account_meter_label("acme", "Acme (기본)"),
+            "Acme (기본)"
+        );
+        assert_eq!(
+            format_account_meter_label("Future Tool", "Future Tool (기본)"),
+            "Future Tool (기본)"
+        );
+        assert_eq!(
+            format_account_meter_label("Future Tool", "Future Tool · 업무"),
+            "Future Tool · 업무"
+        );
+        assert_eq!(
+            format_account_meter_label("Future Tool", "future tool"),
+            "Future Tool"
+        );
+        assert_eq!(format_account_meter_label("Future Tool", ""), "Future Tool");
+        assert_eq!(format_account_meter_label("", "업무"), "업무");
+        assert_eq!(format_account_meter_label("Alpha", "업무"), "Alpha · 업무");
+        assert_eq!(format_account_meter_label("Beta", "업무"), "Beta · 업무");
+        assert_eq!(
+            format_account_meter_label("Alpha", "Alpha 개인"),
+            "Alpha 개인"
+        );
+        assert_eq!(
+            format_account_meter_label("Alpha", "Alpha 회사"),
+            "Alpha 회사"
+        );
+        assert_eq!(format_account_meter_label("Go", "Google"), "Go · Google");
+        assert_eq!(
+            format_account_meter_label("Alpha", "Alpha2"),
+            "Alpha · Alpha2"
+        );
+        assert_eq!(
+            format_account_meter_label("오픈", "오픈소스"),
+            "오픈 · 오픈소스"
+        );
+        assert_eq!(
+            format_account_meter_label("오픈", "오픈 (기본)"),
+            "오픈 (기본)"
+        );
+        assert_eq!(
+            format_account_meter_label("Provider One", "P1"),
+            "Provider One · P1"
+        );
+
+        let sub_entry: SubscriptionEntry = serde_json::from_value(json!({
+            "provider": "acme",
+            "accountId": "default:acme",
+            "displayName": "Acme",
+            "accountLabel": "Acme (기본)",
+            "source": "account",
+            "state": "unknown"
+        }))
+        .unwrap();
+        assert_eq!(
+            subscription_meter(&sub_entry, false, 0, None, NaraDisplayLang::Ko).label,
+            "Acme (기본)"
+        );
     }
 
     #[test]

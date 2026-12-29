@@ -1117,6 +1117,7 @@ extension View {
 
 struct VoiceMicButton: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraLayoutTier) private var layoutTier
     let isListening: Bool
     let isDisabled: Bool
     let identifier: String
@@ -1125,12 +1126,13 @@ struct VoiceMicButton: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let activeLabel = isListening ? "음성 입력 중지" : "음성 입력 시작"
+        let idleIconSize = layoutTier == .phone ? AgentFlowComponentSize.iconMd : AgentFlowComponentSize.iconLg
 
         Button(action: onTap) {
             ComposerCircleFace(fill: isListening ? palette.ember : .clear) {
                 ShellActionSymbol(
                     isListening ? "stop.fill" : "mic",
-                    size: isListening ? AgentFlowTypeSize.xxxs : AgentFlowComponentSize.iconLg,
+                    size: isListening ? AgentFlowTypeSize.xxxs : idleIconSize,
                     weight: .medium
                 )
                 .foregroundStyle(

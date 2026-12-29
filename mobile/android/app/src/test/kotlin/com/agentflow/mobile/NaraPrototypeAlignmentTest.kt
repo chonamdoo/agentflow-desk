@@ -93,9 +93,11 @@ class NaraPrototypeAlignmentTest {
         }
         val capsule = compose.onNodeWithTag("agentflow-tab-capsule").assertIsDisplayed().getUnclippedBoundsInRoot()
         val selected = compose.onNodeWithTag("agentflow-tab-item-selected").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val pill = compose.onNodeWithTag("agentflow-tab-pill-selected", useUnmergedTree = true).assertIsDisplayed().getUnclippedBoundsInRoot()
         assertEquals(AgentFlowDockMetrics.capsulePadding.value, (selected.top - capsule.top).value, 1f)
         assertEquals(AgentFlowDockMetrics.capsulePadding.value, (capsule.bottom - selected.bottom).value, 1f)
-        assertEquals(52f, (selected.bottom - selected.top).value, 1f)
+        assertEquals(53f, (selected.bottom - selected.top).value, 1f)
+        assertEquals(49f, (pill.bottom - pill.top).value, 1f)
         compose.onNodeWithText("2", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithContentDescription("대화").assertIsDisplayed()
         compose.onNodeWithContentDescription("확인").assertIsDisplayed()

@@ -349,6 +349,7 @@ public struct AgentFlowTabBar: View {
     private let layout: AgentFlowTabLayout
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.naraLayoutTier) private var layoutTier
     private let selection: AppTab
     private let confirmationsBadgeCount: Int
     private let onSelect: (AppTab) -> Void
@@ -367,11 +368,20 @@ public struct AgentFlowTabBar: View {
 
     public static let trackInset: CGFloat = AgentFlowLayout.tabBarTrackInset
     public static let activePillHeight: CGFloat = AgentFlowLayout.tabBarActivePillHeight
+    public static let selectedPillHeight: CGFloat = AgentFlowLayout.tabBarSelectedBackgroundHeight
+    public static let selectedPillVerticalInset: CGFloat = (activePillHeight - selectedPillHeight) / 2
+    public static let phoneIconSize: CGFloat = AgentFlowComponentSize.iconLg
+    public static let regularIconSize: CGFloat = AgentFlowSpace.u6
     public static let outerHorizontalMargin: CGFloat = AgentFlowLayout.tabBarOuterHorizontalMargin
     public static let trackHeight: CGFloat = activePillHeight + trackInset * 2
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let isPhone = layoutTier == .phone && layout == .phone
+        let iconSize = isPhone ? Self.phoneIconSize : Self.regularIconSize
+        let badgeOffsetX: CGFloat = isPhone ? 11 : 13
+        let badgeOffsetY: CGFloat = isPhone ? -7 : -9
+        let pillVerticalInset: CGFloat = isPhone ? Self.selectedPillVerticalInset : 0
         let trackShape = Capsule(style: .continuous)
         let trackFill = palette.tabBarTrack
         let activePillFill = palette.tabBarActivePill
@@ -389,7 +399,7 @@ public struct AgentFlowTabBar: View {
                     ZStack {
                         DsGlyphView(
                             tab.glyph,
-                            size: AgentFlowSpace.u6,
+                            size: iconSize,
                             color: selected ? palette.fg : palette.fg3
                         )
                         if badgeCount > 0 {
@@ -402,7 +412,7 @@ public struct AgentFlowTabBar: View {
                                 .padding(.horizontal, badgeCount > 9 ? AgentFlowSpace.u1 : 0)
                                 .frame(minWidth: 16, minHeight: 16)
                                 .background(Capsule(style: .continuous).fill(palette.radioSelected))
-                                .offset(x: 13, y: -9)
+                                .offset(x: badgeOffsetX, y: badgeOffsetY)
                                 .accessibilityHidden(true)
                         }
                     }
@@ -417,6 +427,7 @@ public struct AgentFlowTabBar: View {
                                     x: 0,
                                     y: 1
                                 )
+                                .padding(.vertical, pillVerticalInset)
                         }
                     }
                     .contentShape(trackShape)

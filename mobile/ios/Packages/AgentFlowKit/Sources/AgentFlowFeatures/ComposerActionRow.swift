@@ -16,6 +16,7 @@ struct ComposerCircleFace<Icon: View>: View {
 struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.naraLayoutTier) private var layoutTier
     @State private var width = ComposerLayoutMetrics.maxWidth
     let showTools: Bool
     let toolsID: String
@@ -28,11 +29,12 @@ struct ComposerActionRow<Trailing: View, Mic: View, Primary: View>: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let compact = typeSize.isAccessibilitySize || width < ComposerLayoutMetrics.modelLabelMinWidth
+        let attachIconSize = layoutTier == .phone ? AgentFlowComponentSize.iconMd : AgentFlowComponentSize.iconLg
         HStack(spacing: AgentFlowSpace.u2) {
             if showTools {
                 Button(action: onTools) {
                     ComposerCircleFace(fill: .clear) {
-                        ShellActionSymbol("plus", size: AgentFlowComponentSize.iconLg)
+                        ShellActionSymbol("plus", size: attachIconSize)
                             .foregroundStyle(palette.fg3)
                     }
                 }

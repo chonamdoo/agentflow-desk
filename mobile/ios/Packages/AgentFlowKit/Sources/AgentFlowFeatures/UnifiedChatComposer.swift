@@ -267,6 +267,7 @@ struct UnifiedChatComposer: View {
     private var textMetrics: ComposerTextMetrics { ComposerTextMetrics(size: scaledInputSize) }
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.naraLayoutTier) private var layoutTier
     @State private var attachmentWidth = ComposerLayoutMetrics.maxWidth
     @StateObject private var voiceController = ComposerVoiceController()
     private enum InputTool {
@@ -1214,8 +1215,12 @@ struct UnifiedChatComposer: View {
                             .controlSize(.small)
                             .tint((canSend && !isDisconnected) ? palette.actionInk : palette.fg3)
                     } else {
-                        ShellActionSymbol("arrow.up", weight: .semibold)
-                            .foregroundStyle((canSend && !isDisconnected) ? palette.actionInk : palette.fg3)
+                        ShellActionSymbol(
+                            "arrow.up",
+                            size: layoutTier == .phone ? AgentFlowComponentSize.iconMd : AgentFlowComponentSize.iconLg,
+                            weight: .semibold
+                        )
+                        .foregroundStyle((canSend && !isDisconnected) ? palette.actionInk : palette.fg3)
                     }
                 }
             }

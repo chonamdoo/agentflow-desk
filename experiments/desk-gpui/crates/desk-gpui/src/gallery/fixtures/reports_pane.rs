@@ -135,6 +135,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
             by_provider: vec![bucket("codex", "Codex", 120_000, 1.84, 14)],
             by_model: vec![bucket("gpt-5", "gpt-5", 120_000, 1.84, 14)],
             by_project: vec![bucket("proj-1", "AgentFlow Desk", 120_000, 1.84, 14)],
+            ..Default::default()
         }),
         Some(UsageBreakdownResponse {
             group_by: "provider".to_string(),
