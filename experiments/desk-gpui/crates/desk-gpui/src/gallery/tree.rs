@@ -219,6 +219,24 @@ pub fn begin(window: &mut Window) {
 pub fn begin(_window: &mut Window) {}
 
 #[cfg(feature = "gallery-observe")]
+pub fn deferred_count(window: &Window) -> usize {
+    window.observe_deferred_count()
+}
+
+#[cfg(not(feature = "gallery-observe"))]
+pub fn deferred_count(_window: &Window) -> usize {
+    0
+}
+
+#[cfg(feature = "gallery-observe")]
+pub fn prepaint_deferred_from(window: &mut Window, start: usize, cx: &mut gpui::App) {
+    window.observe_prepaint_deferred_from(start, cx);
+}
+
+#[cfg(not(feature = "gallery-observe"))]
+pub fn prepaint_deferred_from(_window: &mut Window, _start: usize, _cx: &mut gpui::App) {}
+
+#[cfg(feature = "gallery-observe")]
 pub fn take(window: &mut Window) -> Vec<LayoutNode> {
     observed::convert(window.observe_take())
 }

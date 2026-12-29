@@ -23,7 +23,7 @@ const LONG_PROJECT: &str = "결제 서비스 정산 파이프라인 재구성 �
 const LONG_DRAFT: &str = "지난주 배포 이후 월말 정산 배치가 두 번 연속 지연됐어요. 재시도 정책과 알림 기준을 함께 정리해서 이번 주 안에 PR로 올려 주세요.";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ProjectHome, SOURCES;
-    "typical", Typical, typical, || sv(&["프로젝트 선택", "id:pre-send-change-target"]), None;
+    "typical", Typical, typical, || sv(&["프로젝트 선택", "id:pre-send-change-target"]), Some(10);
     "dense", Dense, dense, || sv(&["결제 서비스", "이전 작업 문제 확인하기", "id:project-starter-problem-session-row"]), None;
     "blocked", Blocked, blocked, || sv(&["전체 정지 상태에서는 새 요청을 보낼 수 없어요. 초안은 그대로 유지돼요."]), None;
     "long-text", LongText, long_text, || sv(&[LONG_PROJECT, "id:project-starter-problem-session-row"]), None;
