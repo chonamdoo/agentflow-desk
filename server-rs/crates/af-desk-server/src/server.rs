@@ -1371,6 +1371,16 @@ impl ServerState {
 
     pub async fn start_ingresses(state: &Arc<Self>) -> Result<(), std::io::Error> {
         Self::start_ssh_attach(state).await?;
+        if state.config.legacy_upstream.is_none()
+            && let Some(db) = state.db.clone()
+        {
+            crate::event_hub::start_db_event_watcher(
+                db,
+                Arc::clone(&state.batch4_state),
+                state.shutdown_tx.subscribe(),
+            )
+            .await;
+        }
         Self::spawn_tailscale_desired_restore(state);
         state.remote_relay_egress.start(state);
         if let Some(projector) = &state.af_projector {
@@ -1391,15 +1401,6 @@ impl ServerState {
         }
         state.af_cli_probe.spawn_refresh();
         tokio::task::spawn_blocking(crate::capability::prewarm_host_capability_probes);
-        if state.config.legacy_upstream.is_none()
-            && let Some(db) = state.db.clone()
-        {
-            crate::event_hub::spawn_db_event_watcher(
-                db,
-                Arc::clone(&state.batch4_state),
-                state.shutdown_tx.subscribe(),
-            );
-        }
         if state.config.host_mode == HostMode::Normal
             && state.config.legacy_upstream.is_none()
             && let (Some(db), Some(data_dir)) = (state.db.clone(), state.data_dir.clone())

@@ -403,71 +403,125 @@ fn read_db_change_token_and_head(db: &DeskDb) -> Option<((u64, i64), i64)> {
     .flatten()
 }
 
+fn read_db_change_token_and_head_blocking(db: &DeskDb) -> Option<((u64, i64), i64)> {
+    db.with_conn(|conn| {
+        let total = conn.total_changes();
+        let data_version: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let head: i64 =
+            conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+        Ok(((total, data_version), head))
+    })
+    .ok()
+}
+
+fn seed_initial_db_event_state(
+    realtime: &Batch4State,
+    initial: Option<((u64, i64), i64)>,
+) -> Option<(u64, i64)> {
+    initial.map(|(token, head)| {
+        if head > 0 {
+            let _ = realtime.last_broadcast_seq.compare_exchange(
+                0,
+                head,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        token
+    })
+}
+
 const DB_WATCHER_MAX_SYNC_RETRIES: usize = 2;
+
+pub async fn start_db_event_watcher(
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let initial = run_db(&db, |d| Ok(read_db_change_token_and_head_blocking(d)))
+        .await
+        .ok()
+        .flatten();
+    let last_token = seed_initial_db_event_state(&realtime, initial);
+    spawn_db_event_watcher_loop(db, realtime, shutdown_rx, last_token);
+}
 
 pub fn spawn_db_event_watcher(
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
         let initial = run_db(&db, |d| Ok(read_db_change_token_and_head(d)))
             .await
             .ok()
             .flatten();
-        let mut last_token = initial.map(|(token, head)| {
-            if head > 0 {
-                let _ = realtime.last_broadcast_seq.compare_exchange(
-                    0,
-                    head,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-            }
-            token
-        });
-        let mut ticker = tokio::time::interval(DB_EVENT_WATCH_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break;
-                    }
+        let last_token = seed_initial_db_event_state(&realtime, initial);
+        run_db_event_watcher_loop(db, realtime, shutdown_rx, last_token).await;
+    });
+}
+
+fn spawn_db_event_watcher_loop(
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    last_token: Option<(u64, i64)>,
+) {
+    tokio::spawn(run_db_event_watcher_loop(
+        db,
+        realtime,
+        shutdown_rx,
+        last_token,
+    ));
+}
+
+async fn run_db_event_watcher_loop(
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    mut last_token: Option<(u64, i64)>,
+) {
+    let mut ticker = tokio::time::interval(DB_EVENT_WATCH_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
                 }
-                _ = ticker.tick() => {
-                    let current = run_db(&db, |d| Ok(read_db_change_token(d)))
-                        .await
-                        .ok()
-                        .flatten();
-                    if let Some(token) = current
-                        && last_token != Some(token)
-                    {
-                        let mut settled_token = None;
-                        for _ in 0..DB_WATCHER_MAX_SYNC_RETRIES {
-                            sync_db_events_and_notify(&db, &realtime).await;
-                            let post = run_db(&db, |d| Ok(read_db_change_token_and_head(d)))
-                                .await
-                                .ok()
-                                .flatten();
-                            if let Some((post_token, head)) = post {
-                                let published =
-                                    realtime.last_broadcast_seq.load(Ordering::Acquire);
-                                if head == published {
-                                    settled_token = Some(post_token);
-                                    break;
-                                }
-                            } else {
+            }
+            _ = ticker.tick() => {
+                let current = run_db(&db, |d| Ok(read_db_change_token(d)))
+                    .await
+                    .ok()
+                    .flatten();
+                if let Some(token) = current
+                    && last_token != Some(token)
+                {
+                    let mut settled_token = None;
+                    for _ in 0..DB_WATCHER_MAX_SYNC_RETRIES {
+                        sync_db_events_and_notify(&db, &realtime).await;
+                        let post = run_db(&db, |d| Ok(read_db_change_token_and_head(d)))
+                            .await
+                            .ok()
+                            .flatten();
+                        if let Some((post_token, head)) = post {
+                            let published =
+                                realtime.last_broadcast_seq.load(Ordering::Acquire);
+                            if head == published {
+                                settled_token = Some(post_token);
                                 break;
                             }
+                        } else {
+                            break;
                         }
-                        last_token = settled_token;
                     }
+                    last_token = settled_token;
                 }
             }
         }
-    });
+    }
 }
 
 #[cfg(test)]
@@ -534,5 +588,51 @@ mod tests {
         sync_db_events_and_notify(&db, &realtime).await;
         assert_eq!(realtime.last_broadcast_seq.load(Ordering::Acquire), seq);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn start_watcher_seeds_before_return_so_immediate_append_is_broadcast() {
+        let db_path = std::env::temp_dir().join(format!(
+            "af-event-hub-start-seed-{}-{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let db = Arc::new(
+            DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let before = db
+            .append_event(
+                None,
+                "inbox.created",
+                &serde_json::json!({ "item": { "id": "before" } }),
+            )
+            .expect("append before");
+        let realtime = Arc::new(Batch4State::default());
+        let mut rx = realtime.subscribe();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        start_db_event_watcher(Arc::clone(&db), Arc::clone(&realtime), stop_rx).await;
+        assert_eq!(realtime.last_broadcast_seq.load(Ordering::Acquire), before);
+
+        let after = DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open second conn")
+            .append_event(
+                None,
+                "inbox.created",
+                &serde_json::json!({ "item": { "id": "after" } }),
+            )
+            .expect("append after");
+        sync_db_events_and_notify(&db, &realtime).await;
+
+        let ev = rx.try_recv().expect("after event must be broadcast");
+        assert_eq!(ev.seq, after);
+        assert_eq!(ev.payload["item"]["id"], "after");
+        assert!(rx.try_recv().is_err());
+
+        let _ = stop_tx.send(true);
+        drop(db);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     }
 }
