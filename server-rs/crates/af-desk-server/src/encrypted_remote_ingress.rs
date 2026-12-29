@@ -728,30 +728,59 @@ fn is_explicitly_allowlisted_route(method: &Method, path: &str, scope: &str) -> 
     }
 }
 
+fn is_valid_qa_platform_segment(seg: &str) -> bool {
+    matches!(seg, "android" | "ios")
+}
+
+fn is_valid_qa_attempt_segment(seg: &str) -> bool {
+    is_safe_single_segment(seg)
+        && !seg.starts_with('0')
+        && seg.bytes().all(|b| b.is_ascii_digit())
+        && seg.parse::<i64>().is_ok_and(|n| n >= 1)
+}
+
 fn is_qa_node_route(method: &Method, parts: &[&str]) -> bool {
     let is_read = *method == Method::GET || *method == Method::HEAD;
-    let is_rw = is_read || *method == Method::POST;
-    let is_item_write = is_rw || *method == Method::PUT;
     match parts {
         ["", "api", "health"] => is_read,
         [
             "",
             "api",
             "qa-node",
-            "status" | "heartbeat" | "register" | "capabilities",
-        ] => is_rw,
-        ["", "api", "qa-node", "jobs" | "leases" | "requests"] => is_rw,
-        ["", "api", "qa-node", "jobs" | "leases" | "requests", id] => {
-            is_item_write && is_safe_single_segment(id)
+            "register" | "heartbeat" | "claim" | "started" | "report" | "cancel-ack" | "release",
+        ] => *method == Method::POST,
+        [
+            "",
+            "api",
+            "qa-node",
+            "jobs",
+            request_id,
+            platform,
+            attempt,
+            "heartbeat" | "started" | "report" | "cancel-ack" | "release",
+        ] => {
+            *method == Method::POST
+                && is_safe_single_segment(request_id)
+                && is_valid_qa_platform_segment(platform)
+                && is_valid_qa_attempt_segment(attempt)
         }
         [
             "",
             "api",
             "qa-node",
-            "jobs" | "leases" | "requests",
-            id,
-            "events" | "evidence" | "result" | "heartbeat" | "complete" | "fail" | "ack",
-        ] => is_item_write && is_safe_single_segment(id),
+            "jobs",
+            request_id,
+            platform,
+            attempt,
+            "artifacts",
+            artifact_id,
+        ] => {
+            *method == Method::PUT
+                && is_safe_single_segment(request_id)
+                && is_valid_qa_platform_segment(platform)
+                && is_valid_qa_attempt_segment(attempt)
+                && is_safe_single_segment(artifact_id)
+        }
         _ => false,
     }
 }
@@ -3175,14 +3204,12 @@ impl EncryptedRemoteTestPeer {
 }
 
 #[cfg(feature = "test-support")]
-pub fn handshake_hub_and_session_for_test(
-    scope: &str,
-    allowed_project_ids: Vec<String>,
+pub fn handshake_hub_and_sessions_for_test(
+    devices: &[(&str, &str, Vec<String>)],
     now_ms: u64,
 ) -> (
     EncryptedRemoteSessionHub,
-    RemoteChannelHandle,
-    VerifiedRemoteSession,
+    Vec<(RemoteChannelHandle, VerifiedRemoteSession)>,
 ) {
     use af_protocol::{
         ApprovedDeviceRecord, KeyProtectionLevel, REMOTE_PROTOCOL_VERSION, RedactedArray,
@@ -3191,8 +3218,6 @@ pub fn handshake_hub_and_session_for_test(
     use af_remote_secure::{HostPin, IdentityKeypair, NoiseInitiator, auth_signing_transcript};
     let host_noise = NoiseStaticKeypair::generate().unwrap();
     let host_identity = IdentityKeypair::generate().unwrap();
-    let device_noise = NoiseStaticKeypair::generate().unwrap();
-    let device_identity = IdentityKeypair::generate().unwrap();
     let registry = DeviceApprovalRegistry::new("host-test".to_owned(), 1).unwrap();
     let ticket_key = ResumptionTicketKey::generate().unwrap();
     let issuer = ResumptionTicketIssuer::new(
@@ -3206,71 +3231,98 @@ pub fn handshake_hub_and_session_for_test(
         registry,
         issuer,
     );
-    hub.seed_approved_device(ApprovedDeviceRecord {
-        device_id: "dev-test".to_owned(),
-        device_key_epoch: 1,
-        device_identity_pubkey: RedactedArray(*device_identity.public_key().as_bytes()),
-        device_noise_pubkey: RedactedArray(*device_noise.public_key()),
-        key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
-        permission_scope: scope.to_owned(),
-        can_approve_enrollments: false,
-        project_scope_restricted: !allowed_project_ids.is_empty(),
-        allowed_project_ids,
-        approved_by: "qr:test".to_owned(),
-        approved_at_ms: now_ms.saturating_sub(1_000),
-        expires_at_ms: None,
-        revoked_at_ms: None,
-    })
-    .unwrap();
-    let pin = HostPin::new(
-        "host-test".to_owned(),
-        1,
-        host_identity.public_key(),
-        *host_noise.public_key(),
-    )
-    .unwrap();
-    let mut initiator = NoiseInitiator::new(&device_noise, pin).unwrap();
-    let msg1 = initiator.write_msg1().unwrap();
-    let session_id = [1u8; REMOTE_SESSION_ID_LEN];
-    let pending = hub
-        .begin_handshake(
-            HostMode::Normal,
-            &host_noise,
-            &msg1,
-            session_id,
-            "conn-test".to_owned(),
-            now_ms / 1_000,
-            RekeyPolicy::default(),
-        )
+    let mut out = Vec::with_capacity(devices.len());
+    for (idx, (device_id, scope, allowed_project_ids)) in devices.iter().enumerate() {
+        let device_noise = NoiseStaticKeypair::generate().unwrap();
+        let device_identity = IdentityKeypair::generate().unwrap();
+        hub.seed_approved_device(ApprovedDeviceRecord {
+            device_id: (*device_id).to_owned(),
+            device_key_epoch: 1,
+            device_identity_pubkey: RedactedArray(*device_identity.public_key().as_bytes()),
+            device_noise_pubkey: RedactedArray(*device_noise.public_key()),
+            key_protection_level: KeyProtectionLevel::HardwareSecureEnclave,
+            permission_scope: (*scope).to_owned(),
+            can_approve_enrollments: false,
+            project_scope_restricted: true,
+            allowed_project_ids: allowed_project_ids.clone(),
+            approved_by: "qr:test".to_owned(),
+            approved_at_ms: now_ms.saturating_sub(1_000),
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        })
         .unwrap();
-    let (_ct, hash) = initiator
-        .read_msg2(
-            &pending.msg2,
-            session_id,
+        let pin = HostPin::new(
+            "host-test".to_owned(),
             1,
-            now_ms / 1_000,
-            RekeyPolicy::default(),
+            host_identity.public_key(),
+            *host_noise.public_key(),
         )
         .unwrap();
-    let challenge = [0x11u8; REMOTE_CHALLENGE_LEN];
-    let mut auth = RemoteAuthPayload {
-        protocol_version: REMOTE_PROTOCOL_VERSION,
-        host_id: "host-test".to_owned(),
-        host_key_epoch: 1,
-        device_id: "dev-test".to_owned(),
-        device_key_epoch: 1,
-        noise_handshake_hash: RedactedArray(hash),
-        connection_id: "conn-test".to_owned(),
-        session_generation: 1,
-        challenge: RedactedArray(challenge),
-        expires_at_ms: now_ms.saturating_add(30_000),
-        signature: RedactedBytes(Vec::new()),
-    };
-    let transcript = auth_signing_transcript(&auth).unwrap();
-    auth.signature = RedactedBytes(device_identity.sign(&transcript).unwrap().to_vec());
-    let (handle, session, _cancel) = hub
-        .finish_auth_handshake(HostMode::Normal, pending, &auth, &challenge, now_ms)
-        .unwrap();
+        let mut initiator = NoiseInitiator::new(&device_noise, pin).unwrap();
+        let msg1 = initiator.write_msg1().unwrap();
+        let session_id = [(idx as u8).saturating_add(1); REMOTE_SESSION_ID_LEN];
+        let conn_id = if devices.len() == 1 && *device_id == "dev-test" {
+            "conn-test".to_owned()
+        } else {
+            format!("conn-test-{idx}")
+        };
+        let pending = hub
+            .begin_handshake(
+                HostMode::Normal,
+                &host_noise,
+                &msg1,
+                session_id,
+                conn_id.clone(),
+                now_ms / 1_000,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+        let (_ct, hash) = initiator
+            .read_msg2(
+                &pending.msg2,
+                session_id,
+                1,
+                now_ms / 1_000,
+                RekeyPolicy::default(),
+            )
+            .unwrap();
+        let challenge = [0x11u8.wrapping_add(idx as u8); REMOTE_CHALLENGE_LEN];
+        let mut auth = RemoteAuthPayload {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            host_id: "host-test".to_owned(),
+            host_key_epoch: 1,
+            device_id: (*device_id).to_owned(),
+            device_key_epoch: 1,
+            noise_handshake_hash: RedactedArray(hash),
+            connection_id: conn_id,
+            session_generation: 1,
+            challenge: RedactedArray(challenge),
+            expires_at_ms: now_ms.saturating_add(30_000),
+            signature: RedactedBytes(Vec::new()),
+        };
+        let transcript = auth_signing_transcript(&auth).unwrap();
+        auth.signature = RedactedBytes(device_identity.sign(&transcript).unwrap().to_vec());
+        let (handle, session, _cancel) = hub
+            .finish_auth_handshake(HostMode::Normal, pending, &auth, &challenge, now_ms)
+            .unwrap();
+        out.push((handle, session));
+    }
+    (hub, out)
+}
+
+#[cfg(feature = "test-support")]
+pub fn handshake_hub_and_session_for_test(
+    scope: &str,
+    allowed_project_ids: Vec<String>,
+    now_ms: u64,
+) -> (
+    EncryptedRemoteSessionHub,
+    RemoteChannelHandle,
+    VerifiedRemoteSession,
+) {
+    let (hub, mut sessions) =
+        handshake_hub_and_sessions_for_test(&[("dev-test", scope, allowed_project_ids)], now_ms);
+    let (handle, session) = sessions.pop().unwrap();
     (hub, handle, session)
 }
 
@@ -5031,6 +5083,111 @@ mod tests {
 
         fx.hub.rollback_open_ws_stream(&session, 10_000);
         assert_eq!(fx.hub.open_stream_count(&session), 0);
+    }
+
+    #[test]
+    fn qa_node_route_allowlist_matches_real_job_lifecycle_and_rejects_speculative_paths() {
+        for (method, path) in [
+            (Method::GET, "/api/health"),
+            (Method::HEAD, "/api/health"),
+            (Method::POST, "/api/qa-node/register"),
+            (Method::POST, "/api/qa-node/heartbeat"),
+            (Method::POST, "/api/qa-node/claim"),
+            (Method::POST, "/api/qa-node/started"),
+            (Method::POST, "/api/qa-node/report"),
+            (Method::POST, "/api/qa-node/cancel-ack"),
+            (Method::POST, "/api/qa-node/release"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/1/heartbeat"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/1/started"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/1/report"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/1/cancel-ack"),
+            (Method::POST, "/api/qa-node/jobs/req-1/ios/2/release"),
+            (
+                Method::PUT,
+                "/api/qa-node/jobs/req-1/android/1/artifacts/shot-1.png",
+            ),
+            (
+                Method::PUT,
+                "/api/qa-node/jobs/req-1/ios/3/artifacts/summary.json",
+            ),
+        ] {
+            assert!(
+                check_remote_route_policy(&method, path, REMOTE_SCOPE_QA_NODE).is_ok(),
+                "expected {method} {path} allowed for qa:node"
+            );
+            for other_scope in [
+                REMOTE_SCOPE_MOBILE_READONLY,
+                REMOTE_SCOPE_MOBILE_STANDARD,
+                REMOTE_SCOPE_DESKTOP_ATTACH,
+                REMOTE_SCOPE_WORKER_BUILD,
+            ] {
+                if path == "/api/health" {
+                    continue;
+                }
+                let err = check_remote_route_policy(&method, path, other_scope).unwrap_err();
+                assert_eq!(
+                    err.error_code(),
+                    ENCRYPTED_REMOTE_FORBIDDEN_ROUTE_CODE,
+                    "expected {method} {path} denied for {other_scope}"
+                );
+            }
+        }
+
+        for (method, path) in [
+            (Method::GET, "/api/qa-node/status"),
+            (Method::POST, "/api/qa-node/status"),
+            (Method::GET, "/api/qa-node/capabilities"),
+            (Method::POST, "/api/qa-node/capabilities"),
+            (Method::GET, "/api/qa-node/register"),
+            (Method::GET, "/api/qa-node/heartbeat"),
+            (Method::GET, "/api/qa-node/claim"),
+            (Method::GET, "/api/qa-node/jobs"),
+            (Method::POST, "/api/qa-node/jobs"),
+            (Method::GET, "/api/qa-node/leases"),
+            (Method::POST, "/api/qa-node/leases"),
+            (Method::GET, "/api/qa-node/requests"),
+            (Method::POST, "/api/qa-node/requests"),
+            (Method::GET, "/api/qa-node/jobs/req-1"),
+            (Method::PUT, "/api/qa-node/jobs/req-1"),
+            (Method::POST, "/api/qa-node/jobs/req-1/events"),
+            (Method::POST, "/api/qa-node/jobs/req-1/evidence"),
+            (Method::POST, "/api/qa-node/jobs/req-1/result"),
+            (Method::POST, "/api/qa-node/jobs/req-1/complete"),
+            (Method::POST, "/api/qa-node/jobs/req-1/fail"),
+            (Method::POST, "/api/qa-node/jobs/req-1/ack"),
+            (Method::GET, "/api/qa-node/jobs/req-1/android/1/report"),
+            (Method::PUT, "/api/qa-node/jobs/req-1/android/1/report"),
+            (
+                Method::POST,
+                "/api/qa-node/jobs/req-1/android/1/artifacts/shot-1.png",
+            ),
+            (
+                Method::GET,
+                "/api/qa-node/jobs/req-1/android/1/artifacts/shot-1.png",
+            ),
+            (Method::POST, "/api/qa-node/jobs/req-1/linux/1/started"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/0/started"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/01/started"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/+1/started"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/-1/started"),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/abc/started"),
+            (
+                Method::PUT,
+                "/api/qa-node/jobs/req-1/android/1/artifacts/sub/nested.png",
+            ),
+            (Method::POST, "/api/qa-node/jobs/req-1/android/1/unknown"),
+            (Method::POST, "/api/health"),
+            (Method::GET, "/api/projects"),
+            (Method::GET, "/api/qa/requests"),
+            (Method::POST, "/api/qa/requests/req-1/approve"),
+        ] {
+            let err = check_remote_route_policy(&method, path, REMOTE_SCOPE_QA_NODE).unwrap_err();
+            assert_eq!(
+                err.error_code(),
+                ENCRYPTED_REMOTE_FORBIDDEN_ROUTE_CODE,
+                "expected {method} {path} denied for qa:node"
+            );
+        }
     }
 
     #[test]
