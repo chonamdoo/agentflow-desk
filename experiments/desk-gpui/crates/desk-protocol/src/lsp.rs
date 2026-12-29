@@ -398,17 +398,6 @@ impl DeskClient {
         Ok((status.enabled, server))
     }
 
-    pub async fn preview_lsp_install(
-        &self,
-        input: &InstallPreviewInput,
-    ) -> Result<InstallPreviewResponse, DeskError> {
-        if self.config().is_remote_attach() {
-            return Err(DeskError::InvalidConfig("local project required".into()));
-        }
-        let url = self.config().http_url("api/lsp/install/preview")?;
-        self.post_url_json(url, input).await
-    }
-
     pub async fn perform_lsp_install_action(
         &self,
         request: &InstallActionRequest,
@@ -444,18 +433,6 @@ impl DeskClient {
         };
         self.post_url_json_with_timeout(url, &req, LSP_INSTALL_REQUEST_TIMEOUT)
             .await
-    }
-
-    pub async fn cancel_lsp_install(
-        &self,
-        approval_id: &str,
-    ) -> Result<CancelInstallResponse, DeskError> {
-        if self.config().is_remote_attach() {
-            return Err(DeskError::InvalidConfig("local project required".into()));
-        }
-        let url = self.config().http_url("api/lsp/install/cancel")?;
-        let body = serde_json::json!({ "approvalId": approval_id });
-        self.post_url_json(url, &body).await
     }
 
     pub async fn query_lsp(&self, request: ReadQuery<'_>) -> Result<ReadResult, DeskError> {
