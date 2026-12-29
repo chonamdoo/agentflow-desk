@@ -641,14 +641,14 @@ public struct RootView: View {
         )
     }
 
-    private func shell(
+    private func shellContent(
         layout: AgentFlowTabLayout,
-        tier: NaraLayoutTier = .phone,
-        isCompactLandscape: Bool = false,
-        containerSize: CGSize = .zero
+        tier: NaraLayoutTier,
+        isCompactLandscape: Bool,
+        containerSize: CGSize,
+        visibility: RootShellVisibility,
+        palette: AgentFlowPalette
     ) -> some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let visibility = router.shellVisibility(layout: layout, keyboardVisible: keyboardVisible)
         let sidebarWidth = tier.sidebarWidth(containerWidth: containerSize.width)
         let hidesTabsForCompactQuestion = isCompactLandscape && isOnChat && hasExpandedQuestionDock
         let showsTabs = visibility == .tabs && tier == .phone && !hidesTabsForCompactQuestion
@@ -730,17 +730,46 @@ public struct RootView: View {
             }
         }
         .accessibilityHidden(router.isUsagePresented)
+    }
+
+    private var usageSheetHost: some View {
+        UsageSheetHostView(
+            router: router,
+            store: stores.usage,
+            connection: stores.connection,
+            isOnline: stores.networkReachability.isOnline,
+            hostLinkPhase: stores.hostLink.phase,
+            hostLinkName: hostLinkName,
+            hostLinkLastConfirmedAt: stores.hostLink.state.lastConfirmedAt,
+            onRetryConnection: retryHostLink
+        )
+    }
+
+    private var linkNoticeAlertPresented: Binding<Bool> {
+        Binding(
+            get: { router.linkNotice != nil },
+            set: { if !$0 { router.linkNotice = nil } }
+        )
+    }
+
+    private func shellWithPresentation(
+        layout: AgentFlowTabLayout,
+        tier: NaraLayoutTier,
+        isCompactLandscape: Bool,
+        containerSize: CGSize,
+        visibility: RootShellVisibility,
+        palette: AgentFlowPalette
+    ) -> some View {
+        shellContent(
+            layout: layout,
+            tier: tier,
+            isCompactLandscape: isCompactLandscape,
+            containerSize: containerSize,
+            visibility: visibility,
+            palette: palette
+        )
         .background {
-            UsageSheetHostView(
-                router: router,
-                store: stores.usage,
-                connection: stores.connection,
-                isOnline: stores.networkReachability.isOnline,
-                hostLinkPhase: stores.hostLink.phase,
-                hostLinkName: hostLinkName,
-                hostLinkLastConfirmedAt: stores.hostLink.state.lastConfirmedAt,
-                onRetryConnection: retryHostLink
-            )
+            usageSheetHost
         }
         .modifier(SidebarSheetsModifier(
             router: router,
@@ -808,6 +837,25 @@ public struct RootView: View {
         })
         .screenBackground(palette)
         .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
+    }
+
+    private func shell(
+        layout: AgentFlowTabLayout,
+        tier: NaraLayoutTier = .phone,
+        isCompactLandscape: Bool = false,
+        containerSize: CGSize = .zero
+    ) -> some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let visibility = router.shellVisibility(layout: layout, keyboardVisible: keyboardVisible)
+
+        return shellWithPresentation(
+            layout: layout,
+            tier: tier,
+            isCompactLandscape: isCompactLandscape,
+            containerSize: containerSize,
+            visibility: visibility,
+            palette: palette
+        )
         #if canImport(UIKit)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
             withAnimation(reduceMotion ? nil : AgentFlowMotion.quickSpring) {
@@ -872,7 +920,7 @@ public struct RootView: View {
         }
         .alert(
             "링크를 열 수 없습니다",
-            isPresented: Binding(get: { router.linkNotice != nil }, set: { if !$0 { router.linkNotice = nil } })
+            isPresented: linkNoticeAlertPresented
         ) {
             Button("확인", role: .cancel) {}
         } message: {
