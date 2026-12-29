@@ -577,6 +577,37 @@ public enum HostResourcesFormatter {
         "\(server.host):\(server.port)"
     }
 
+    public static func isLoopbackHost(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let unwrapped: String
+        if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+            unwrapped = String(trimmed.dropFirst().dropLast())
+        } else {
+            unwrapped = trimmed
+        }
+        guard !unwrapped.isEmpty else { return false }
+        if unwrapped == "localhost"
+            || unwrapped.hasSuffix(".localhost")
+            || unwrapped == "127.0.0.1"
+            || unwrapped == "::1"
+            || unwrapped == "0:0:0:0:0:0:0:1" {
+            return true
+        }
+        let octets = unwrapped.split(separator: ".", omittingEmptySubsequences: false)
+        if octets.count == 4, octets[0] == "127" {
+            return octets.allSatisfy { part in
+                guard let value = Int(part), value >= 0, value <= 255 else { return false }
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func isLoopbackURL(_ url: URL) -> Bool {
+        guard let host = url.host else { return false }
+        return isLoopbackHost(host)
+    }
+
     public static func serverOpenURL(_ server: HostLocalServer) -> URL? {
         if let direct = OverviewSummary.safeOpenURL(server.url) {
             return direct
@@ -587,6 +618,13 @@ public enum HostResourcesFormatter {
         }
         let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
         return OverviewSummary.safeOpenURL("http://\(formattedHost):\(server.port)")
+    }
+
+    public static func remoteOpenURL(_ server: HostLocalServer) -> URL? {
+        guard let url = serverOpenURL(server), !isLoopbackURL(url) else {
+            return nil
+        }
+        return url
     }
 
     public static func formatServerSubtitle(_ server: HostLocalServer) -> String {

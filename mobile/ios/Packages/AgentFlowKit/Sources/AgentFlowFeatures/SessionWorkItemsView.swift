@@ -37,6 +37,7 @@ public final class SessionWorkItemsViewModel {
     private var activeSessionId: String?
     private var activeHostId: String?
     private var activeAuthContextKey: String?
+    private var hasLoadedActiveScope = false
     private var loadGeneration: UInt64 = 0
     private var historyGeneration: UInt64 = 0
     private var mutationGeneration: UInt64 = 0
@@ -56,6 +57,33 @@ public final class SessionWorkItemsViewModel {
 
     public func clearDrafts() {
         evidenceDraftsByItemId = [:]
+    }
+
+    public func matchesLoadedScope(sessionId: String, hostId: String?) -> Bool {
+        hasLoadedActiveScope && activeSessionId == sessionId && activeHostId == hostId
+    }
+
+    public func reset(sessionId: String? = nil, hostId: String? = nil) {
+        loadGeneration &+= 1
+        historyGeneration &+= 1
+        mutationGeneration &+= 1
+        activeSessionId = sessionId
+        activeHostId = hostId
+        activeAuthContextKey = nil
+        hasLoadedActiveScope = false
+        items = []
+        historyEntries = []
+        historyFilterItemId = nil
+        evidenceDraftsByItemId = [:]
+        isLoading = false
+        isLoadingHistory = false
+        isMutating = false
+        isRunDoneTruth = false
+        errorMessage = nil
+        conflictNotice = nil
+        needsReloadAfterMutation = false
+        pendingCreateFingerprint = nil
+        pendingCreateIdempotencyKey = nil
     }
 
     private static func mergeMonotonicWorkItems(
@@ -109,6 +137,7 @@ public final class SessionWorkItemsViewModel {
                 items = []
                 historyEntries = []
                 evidenceDraftsByItemId = [:]
+                hasLoadedActiveScope = false
             }
         }
         errorMessage = nil
@@ -133,6 +162,7 @@ public final class SessionWorkItemsViewModel {
                 return
             }
             items = Self.mergeMonotonicWorkItems(existing: items, incoming: snapshot.workItems)
+            hasLoadedActiveScope = true
             isRunDoneTruth = false
         } catch {
             guard loadGeneration == gen,
@@ -268,6 +298,7 @@ public final class SessionWorkItemsViewModel {
             loadGeneration &+= 1
             isLoading = false
             items = Self.mergeMonotonicWorkItems(existing: items, incoming: result.workItems)
+            hasLoadedActiveScope = true
             isRunDoneTruth = false
             if needsReloadAfterMutation {
                 needsReloadAfterMutation = false
@@ -355,6 +386,7 @@ public final class SessionWorkItemsViewModel {
             loadGeneration &+= 1
             isLoading = false
             items = Self.mergeMonotonicWorkItems(existing: items, incoming: result.workItems)
+            hasLoadedActiveScope = true
             isRunDoneTruth = false
             if needsReloadAfterMutation {
                 needsReloadAfterMutation = false

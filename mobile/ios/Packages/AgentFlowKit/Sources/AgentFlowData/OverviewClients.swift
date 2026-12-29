@@ -20,12 +20,13 @@ package struct SessionFlowStepDTO: Decodable, Sendable {
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty } ?? ""
         let resolvedId = id?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
         return SessionFlowStep(
             id: (resolvedId?.isEmpty == false) ? resolvedId! : "step-\(index)",
             title: resolvedTitle,
             owner: resolvedOwner,
             state: SessionFlowStepState.fromWire(state ?? status),
-            detail: detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+            detail: (resolvedDetail?.isEmpty == false) ? resolvedDetail : nil
         )
     }
 }
@@ -62,9 +63,10 @@ package struct SessionFlowResponseDTO: Decodable, Sendable {
             dto.domain(index: index)
         }
         let resolvedSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         return SessionFlowSnapshot(
             sessionId: (resolvedSessionId?.isEmpty == false) ? resolvedSessionId! : fallbackSessionId,
-            title: title?.trimmingCharacters(in: .whitespacesAndNewlines),
+            title: (resolvedTitle?.isEmpty == false) ? resolvedTitle : nil,
             steps: mappedSteps
         )
     }
@@ -175,6 +177,20 @@ extension WorkspaceClient {
                 return []
             }
             return try SessionArtifactsPayloadDecoder.decode(from: data)
+        }
+    }
+
+    package func fetchSessionArtifactContent(artifactId: String, mediaType: String) async throws -> SessionArtifactPreviewContent {
+        try await execute { context in
+            let encodedId = try segment(artifactId)
+            let (data, _) = try await api.getData(
+                baseURL: context.profile.baseURL,
+                path: "/api/artifacts/\(encodedId)",
+                bearerToken: context.token,
+                accept: "*/*",
+                cachePolicy: .reloadIgnoringLocalCacheData
+            )
+            return SessionArtifactPreviewDecoder.decode(data: data, mediaType: mediaType)
         }
     }
 

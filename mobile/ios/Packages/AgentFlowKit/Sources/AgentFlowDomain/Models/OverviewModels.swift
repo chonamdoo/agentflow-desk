@@ -150,6 +150,53 @@ public struct SessionArtifact: Identifiable, Sendable, Equatable, Hashable {
     }
 }
 
+public enum SessionArtifactPreviewContent: Sendable, Equatable {
+    case text(String, isTruncated: Bool)
+    case binary(byteCount: Int)
+}
+
+public enum SessionArtifactPreviewDecoder {
+    public static let maxPreviewBytes = 65_536
+
+    public static func decode(data: Data, mediaType: String) -> SessionArtifactPreviewContent {
+        if data.isEmpty {
+            return .text("", isTruncated: false)
+        }
+        let lowerType = mediaType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isKnownBinary = lowerType.hasPrefix("image/")
+            || lowerType.hasPrefix("video/")
+            || lowerType.hasPrefix("audio/")
+            || lowerType == "application/pdf"
+            || lowerType == "application/zip"
+            || lowerType == "application/gzip"
+            || lowerType == "application/x-mach-binary"
+            || lowerType == "application/x-executable"
+            || lowerType == "application/x-dosexec"
+            || lowerType == "application/wasm"
+        if isKnownBinary {
+            return .binary(byteCount: data.count)
+        }
+        let isTruncated = data.count > maxPreviewBytes
+        let prefix = data.prefix(maxPreviewBytes)
+        if prefix.contains(0) {
+            return .binary(byteCount: data.count)
+        }
+        if let decoded = String(data: prefix, encoding: .utf8) {
+            return .text(decoded, isTruncated: isTruncated)
+        }
+        if isTruncated {
+            let maxTrim = min(3, prefix.count)
+            for trim in 1...maxTrim {
+                let candidate = prefix.dropLast(trim)
+                if let decoded = String(data: candidate, encoding: .utf8) {
+                    return .text(decoded, isTruncated: true)
+                }
+            }
+        }
+        return .binary(byteCount: data.count)
+    }
+}
+
 public struct SessionGitHubIssueSummary: Identifiable, Sendable, Equatable, Hashable {
     public let number: Int
     public let url: String?

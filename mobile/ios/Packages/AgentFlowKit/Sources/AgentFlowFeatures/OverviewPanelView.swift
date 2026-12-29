@@ -103,13 +103,19 @@ public final class OverviewPanelModel {
         isLoading = false
     }
 
-    public func syncWorkItems(_ items: [SessionWorkItem]) {
+    public func syncWorkItems(_ items: [SessionWorkItem], forSessionId sessionId: String, hostId: String?) {
+        guard activeSessionId == sessionId, activeHostId == hostId else {
+            return
+        }
         workItems = items
+    }
+
+    public static func reportedLiveSurfaceCapabilities(_ capabilities: LiveSurfaceCapabilities) -> LiveSurfaceCapabilities? {
+        capabilities.isReported ? capabilities : nil
     }
 }
 
 public enum OverviewSheetDestination: String, Identifiable, Sendable {
-    case hostSwitcher = "overview-host-switcher"
     case flowDetail = "overview-flow-detail"
     case artifacts = "overview-artifacts"
     case workItems = "overview-work-items"
@@ -144,33 +150,55 @@ struct OverviewRightPanelView: View {
     let onOpenProjectDiff: (String) -> Void
 
     @State private var activeSheet: OverviewSheetDestination?
+    @State private var lastPresentedSheet: OverviewSheetDestination?
     @State private var workItemsViewModel = SessionWorkItemsViewModel()
     @State private var activeWorkItemsDestination: SessionWorkItemsDestination?
-    @State private var isLiveSurfacePresented = false
 
     private var authContextKey: String {
         let profile = stores.connection.state.activeProfile
         return "\(profile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(profile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")"
     }
 
+    private var activeSessionScopeKey: String {
+        let hostId = stores.connection.state.activeProfile?.id ?? "offline"
+        let sessionId = activeSession?.sessionId ?? "none"
+        return "\(hostId):\(sessionId)"
+    }
+
+    private var reportedLiveSurfaceCapabilities: LiveSurfaceCapabilities? {
+        OverviewPanelModel.reportedLiveSurfaceCapabilities(stores.projects.state.serverCapabilities.liveSurface)
+    }
+
     private var refreshTaskId: String {
         let hostId = stores.connection.state.activeProfile?.id ?? "offline"
         let sessionId = activeSession?.sessionId ?? "none"
         let gen = stores.connection.state.pairedGeneration
-        return "\(hostId):\(gen):\(sessionId)"
+        let caps = stores.projects.state.serverCapabilities.liveSurface
+        let capsKey = "\(caps.isReported ? 1 : 0):\(caps.surface ? 1 : 0):\(caps.android ? 1 : 0):\(caps.ios ? 1 : 0):\(caps.chrome ? 1 : 0):\(caps.remoteControl ? 1 : 0)"
+        return "\(hostId):\(gen):\(sessionId):\(authContextKey):\(capsKey)"
+    }
+
+    private func syncWorkItemsIfLoadedForActiveSession() {
+        guard let activeSession else { return }
+        let hostId = stores.connection.state.activeProfile?.id
+        guard workItemsViewModel.matchesLoadedScope(sessionId: activeSession.sessionId, hostId: hostId) else {
+            return
+        }
+        model.syncWorkItems(workItemsViewModel.items, forSessionId: activeSession.sessionId, hostId: hostId)
     }
 
     private func openSheet(_ destination: OverviewSheetDestination) {
         if let sheetCoordinator {
             guard sheetCoordinator.presentSheet(id: destination.id) else { return }
         }
+        lastPresentedSheet = destination
         activeSheet = destination
     }
 
     private func closeSheet(_ destination: OverviewSheetDestination) {
         if destination == .workItems {
             activeWorkItemsDestination = nil
-            model.syncWorkItems(workItemsViewModel.items)
+            syncWorkItemsIfLoadedForActiveSession()
         }
         if activeSheet == destination {
             activeSheet = nil
@@ -185,7 +213,6 @@ struct OverviewRightPanelView: View {
         } else {
             Task { await model.liveSurfaceModel.openDevices(client: client) }
         }
-        isLiveSurfacePresented = model.liveSurfaceModel.isPresented || model.liveSurfaceModel.canOpenDevices
     }
 
     var body: some View {
@@ -218,7 +245,7 @@ struct OverviewRightPanelView: View {
                     )
                 ]
             )
-            ScrollView {
+            ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     if let hostLine, !hostLine.isEmpty {
                         NaraRow(
@@ -248,7 +275,8 @@ struct OverviewRightPanelView: View {
 
                     HostServersSectionView(
                         servers: hostResourcesState.servers,
-                        currentProjectId: currentProjectId
+                        currentProjectId: currentProjectId,
+                        onOpenLiveSurface: activeSession == nil ? nil : { openLiveSurface() }
                     )
 
                     if let activeSession {
@@ -257,13 +285,15 @@ struct OverviewRightPanelView: View {
                                 HStack(spacing: AgentFlowSpace.u2) {
                                     SectionHeading(text: "진행")
                                     Spacer(minLength: AgentFlowSpace.u1)
-                                    Button("자세히") {
+                                    Button {
                                         openSheet(.flowDetail)
+                                    } label: {
+                                        Text("자세히")
+                                            .font(AgentFlowFont.xxs.weight(.semibold))
+                                            .foregroundStyle(palette.fg2)
+                                            .frame(minWidth: AgentFlowComponentSize.controlMd, minHeight: AgentFlowComponentSize.controlMd, alignment: .trailing)
+                                            .contentShape(Rectangle())
                                     }
-                                    .font(AgentFlowFont.xxs.weight(.semibold))
-                                    .foregroundStyle(palette.fg2)
-                                    .frame(minWidth: AgentFlowComponentSize.controlMd, minHeight: AgentFlowComponentSize.controlMd, alignment: .trailing)
-                                    .contentShape(Rectangle())
                                     .buttonStyle(.plain)
                                     .accessibilityIdentifier("overview-flow-detail-button")
                                 }
@@ -396,6 +426,13 @@ struct OverviewRightPanelView: View {
         .background(palette.lift)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nara-right-panel")
+        .onChange(of: activeSessionScopeKey, initial: true) { _, _ in
+            workItemsViewModel.reset(
+                sessionId: activeSession?.sessionId,
+                hostId: stores.connection.state.activeProfile?.id
+            )
+            activeWorkItemsDestination = nil
+        }
         .task(id: refreshTaskId) {
             guard let activeSession else {
                 model.reset(sessionId: nil, hostId: stores.connection.state.activeProfile?.id)
@@ -408,13 +445,8 @@ struct OverviewRightPanelView: View {
                 authContextKey: authContextKey,
                 scope: stores.connection.state.activeProfile?.scope,
                 workspace: stores.connection.state.workspace,
-                liveSurfaceCapabilities: stores.projects.state.serverCapabilities.liveSurface
+                liveSurfaceCapabilities: reportedLiveSurfaceCapabilities
             )
-        }
-        .onChange(of: model.liveSurfaceModel.isPresented) { _, presented in
-            if !presented {
-                isLiveSurfacePresented = false
-            }
         }
         .sheet(
             item: $activeSheet,
@@ -428,18 +460,21 @@ struct OverviewRightPanelView: View {
                 ] {
                     sheetCoordinator?.dismissSheet(id: dest.id)
                 }
-                activeWorkItemsDestination = nil
-                model.syncWorkItems(workItemsViewModel.items)
+                if lastPresentedSheet == .workItems {
+                    activeWorkItemsDestination = nil
+                    syncWorkItemsIfLoadedForActiveSession()
+                }
+                lastPresentedSheet = nil
             }
         ) { destination in
             sheetContent(for: destination)
         }
         #if os(iOS)
         .fullScreenCover(
-            isPresented: $isLiveSurfacePresented,
-            onDismiss: {
-                model.liveSurfaceModel.close()
-            }
+            isPresented: Binding(
+                get: { model.liveSurfaceModel.isPresented },
+                set: { if !$0 { model.liveSurfaceModel.dismiss(client: stores.connection.state.workspace?.liveSurfaceClient()) } }
+            )
         ) {
             LiveSurfaceStageView(
                 viewModel: model.liveSurfaceModel,
@@ -448,10 +483,10 @@ struct OverviewRightPanelView: View {
         }
         #else
         .sheet(
-            isPresented: $isLiveSurfacePresented,
-            onDismiss: {
-                model.liveSurfaceModel.close()
-            }
+            isPresented: Binding(
+                get: { model.liveSurfaceModel.isPresented },
+                set: { if !$0 { model.liveSurfaceModel.dismiss(client: stores.connection.state.workspace?.liveSurfaceClient()) } }
+            )
         ) {
             LiveSurfaceStageView(
                 viewModel: model.liveSurfaceModel,
@@ -464,8 +499,6 @@ struct OverviewRightPanelView: View {
     @ViewBuilder
     private func sheetContent(for destination: OverviewSheetDestination) -> some View {
         switch destination {
-        case .hostSwitcher:
-            EmptyView()
         case .flowDetail:
             OverviewFlowDetailSheet(
                 snapshot: model.flow,
@@ -474,6 +507,14 @@ struct OverviewRightPanelView: View {
         case .artifacts:
             OverviewArtifactsSheet(
                 artifacts: model.artifacts,
+                fetchContent: stores.connection.state.workspace.map { workspace in
+                    { artifact in
+                        try await workspace.fetchSessionArtifactContent(
+                            artifactId: artifact.id,
+                            mediaType: artifact.mediaType
+                        )
+                    }
+                },
                 onClose: { closeSheet(.artifacts) }
             )
         case .workItems:
@@ -487,6 +528,13 @@ struct OverviewRightPanelView: View {
                     repository: stores.connection.state.workspace?.workItemsRepository(),
                     viewModel: workItemsViewModel,
                     destination: $activeWorkItemsDestination,
+                    onItemsChanged: { items in
+                        model.syncWorkItems(
+                            items,
+                            forSessionId: activeSession.sessionId,
+                            hostId: stores.connection.state.activeProfile?.id
+                        )
+                    },
                     onClose: { closeSheet(.workItems) }
                 )
             } else {
@@ -519,10 +567,13 @@ struct OverviewRightPanelView: View {
 }
 
 struct OverviewHostSwitcherSheet: View {
+    static let sheetId = "overview-host-switcher"
+
     @Environment(\.colorScheme) private var colorScheme
     let connection: ConnectionStore
     let onPair: () -> Void
     let onClose: () -> Void
+    @State private var switchingProfileId: String?
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -544,8 +595,8 @@ struct OverviewHostSwitcherSheet: View {
                             trailingText: isActive ? "사용 중" : (isSwitching ? "전환 중…" : "선택"),
                             state: isActive ? .selected : .normal,
                             action: (!isActive && state.canChangeProfiles) ? {
+                                switchingProfileId = profile.id
                                 connection.send(.selectProfile(profile.id))
-                                onClose()
                             } : nil
                         ) {
                             Image(systemName: isActive ? "checkmark.circle.fill" : "desktopcomputer")
@@ -556,7 +607,6 @@ struct OverviewHostSwitcherSheet: View {
                     }
                 }
                 Button("새 컴퓨터 연결") {
-                    onClose()
                     onPair()
                 }
                 .buttonStyle(SurfaceSecondaryButtonStyle())
@@ -564,6 +614,20 @@ struct OverviewHostSwitcherSheet: View {
                 .accessibilityIdentifier("overview-host-pair-button")
             }
             .padding(.top, AgentFlowSpace.u2)
+        }
+        .onChange(of: state.profileAction) { _, newAction in
+            guard newAction == nil, let targetId = switchingProfileId else { return }
+            switchingProfileId = nil
+            if state.activeProfile?.id == targetId && (state.profileActionError?.isEmpty ?? true) {
+                onClose()
+            }
+        }
+        .onChange(of: state.activeProfile?.id) { _, newProfileId in
+            guard let targetId = switchingProfileId, newProfileId == targetId else { return }
+            if state.profileAction == nil && (state.profileActionError?.isEmpty ?? true) {
+                switchingProfileId = nil
+                onClose()
+            }
         }
         .accessibilityIdentifier("overview-host-switcher-sheet")
     }
@@ -610,13 +674,70 @@ struct OverviewFlowDetailSheet: View {
 }
 
 struct OverviewArtifactsSheet: View {
+    private enum PreviewState: Equatable {
+        case idle
+        case loading
+        case loaded(SessionArtifactPreviewContent)
+        case failed(String)
+    }
+
+    @Environment(\.colorScheme) private var colorScheme
     let artifacts: [SessionArtifact]
+    let fetchContent: ((SessionArtifact) async throws -> SessionArtifactPreviewContent)?
     let onClose: () -> Void
 
     @State private var selectedArtifact: SessionArtifact?
     @State private var pendingExecutable: SessionArtifact?
+    @State private var previewState: PreviewState = .idle
+    @State private var previewLoadGeneration: UInt64 = 0
+
+    init(
+        artifacts: [SessionArtifact],
+        fetchContent: ((SessionArtifact) async throws -> SessionArtifactPreviewContent)? = nil,
+        onClose: @escaping () -> Void
+    ) {
+        self.artifacts = artifacts
+        self.fetchContent = fetchContent
+        self.onClose = onClose
+    }
+
+    private func loadPreview(for artifact: SessionArtifact) {
+        guard let fetchContent else {
+            previewState = .failed("연결된 컴퓨터가 없어 파일 내용을 볼 수 없어요.")
+            return
+        }
+        previewLoadGeneration &+= 1
+        let gen = previewLoadGeneration
+        previewState = .loading
+        Task {
+            do {
+                let content = try await fetchContent(artifact)
+                guard previewLoadGeneration == gen, selectedArtifact?.id == artifact.id else { return }
+                previewState = .loaded(content)
+            } catch {
+                guard previewLoadGeneration == gen, selectedArtifact?.id == artifact.id else { return }
+                previewState = .failed("파일 내용을 불러오지 못했어요.")
+            }
+        }
+    }
+
+    private func selectArtifact(_ artifact: SessionArtifact, autoLoadContent: Bool) {
+        previewLoadGeneration &+= 1
+        previewState = .idle
+        selectedArtifact = artifact
+        if autoLoadContent {
+            loadPreview(for: artifact)
+        }
+    }
+
+    private func returnToList() {
+        previewLoadGeneration &+= 1
+        previewState = .idle
+        selectedArtifact = nil
+    }
 
     var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
         NaraSheet(title: selectedArtifact == nil ? "결과" : "결과 정보", onClose: onClose) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 if let artifact = selectedArtifact {
@@ -628,8 +749,76 @@ struct OverviewArtifactsSheet: View {
                         ("경로", artifact.path),
                         ("생성 시각", artifact.createdAt.isEmpty ? "기록 없음" : artifact.createdAt)
                     ])
+                    if artifact.isExecutable {
+                        NaraNote(
+                            message: "실행하지 않는 읽기 전용 내용 보기",
+                            reason: "보안을 위해 파일 내용을 글자로만 확인해요.",
+                            tone: .neutral
+                        )
+                    }
+                    switch previewState {
+                    case .idle:
+                        if fetchContent != nil {
+                            Button("내용 보기") {
+                                loadPreview(for: artifact)
+                            }
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
+                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd)
+                            .accessibilityIdentifier("overview-artifact-preview-button")
+                        }
+                    case .loading:
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            ProgressView()
+                            Text("내용을 불러오는 중…")
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg2)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(AgentFlowSpace.u2)
+                        .accessibilityIdentifier("overview-artifact-preview-loading")
+                    case .loaded(let content):
+                        switch content {
+                        case .text(let text, let isTruncated):
+                            if text.isEmpty {
+                                NaraNote(message: "비어 있는 파일이에요", tone: .neutral)
+                                    .accessibilityIdentifier("overview-artifact-preview-empty")
+                            } else {
+                                if isTruncated {
+                                    NaraNote(
+                                        message: "파일 앞부분만 보여 주고 있어요",
+                                        reason: "안전을 위해 최대 \(OverviewSummary.formatByteSize(Int64(SessionArtifactPreviewDecoder.maxPreviewBytes)))까지 읽기 전용으로 표시해요.",
+                                        tone: .neutral
+                                    )
+                                }
+                                ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                                    Text(verbatim: text)
+                                        .font(AgentFlowFont.monoXxs)
+                                        .foregroundStyle(palette.fg)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                                        .padding(AgentFlowSpace.u2)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 80, maxHeight: 320, alignment: .topLeading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                        .fill(palette.s1)
+                                )
+                                .accessibilityIdentifier("overview-artifact-preview-text")
+                            }
+                        case .binary(let byteCount):
+                            NaraNote(
+                                message: "이진 파일이라 글자로 보여 줄 수 없어요",
+                                reason: "크기 \(OverviewSummary.formatByteSize(Int64(byteCount))) · 안전한 읽기 전용 미리 보기를 지원하지 않는 형식이에요.",
+                                tone: .neutral
+                            )
+                            .accessibilityIdentifier("overview-artifact-preview-binary")
+                        }
+                    case .failed(let message):
+                        NaraNote(message: message, tone: .failed)
+                            .accessibilityIdentifier("overview-artifact-preview-error")
+                    }
                     Button("목록으로") {
-                        selectedArtifact = nil
+                        returnToList()
                     }
                     .buttonStyle(SurfaceSecondaryButtonStyle())
                     .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlMd)
@@ -647,7 +836,7 @@ struct OverviewArtifactsSheet: View {
                             if artifact.isExecutable {
                                 pendingExecutable = artifact
                             } else {
-                                selectedArtifact = artifact
+                                selectArtifact(artifact, autoLoadContent: false)
                             }
                         }
                         .accessibilityIdentifier("overview-artifact-\(artifact.id)")
@@ -661,14 +850,16 @@ struct OverviewArtifactsSheet: View {
                 NaraAlertModel(
                     id: "overview-artifact-exec-\(artifact.id)",
                     title: "바로 열 수 없는 파일이에요",
-                    message: "'\(artifact.name)'은(는) 실행할 수 있는 파일이라 안전을 위해 내용 정보만 볼 수 있어요.",
-                    primaryLabel: "정보 보기",
+                    message: "'\(artifact.name)'은(는) 실행할 수 있는 파일이라 안전을 위해 실행하지 않고 읽기 전용 내용만 볼 수 있어요.",
+                    primaryLabel: "내용 보기",
                     secondaryLabel: "닫기"
                 )
             },
             onPrimary: {
-                selectedArtifact = pendingExecutable
-                pendingExecutable = nil
+                if let artifact = pendingExecutable {
+                    pendingExecutable = nil
+                    selectArtifact(artifact, autoLoadContent: true)
+                }
             },
             onSecondary: {
                 pendingExecutable = nil
@@ -687,6 +878,7 @@ struct OverviewWorkItemsSheet: View {
     let repository: (any SessionWorkItemsRepository)?
     let viewModel: SessionWorkItemsViewModel
     @Binding var destination: SessionWorkItemsDestination?
+    let onItemsChanged: ([SessionWorkItem]) -> Void
     let onClose: () -> Void
 
     var body: some View {
@@ -724,6 +916,10 @@ struct OverviewWorkItemsSheet: View {
                     onClose: { destination = nil }
                 )
             }
+        }
+        .onChange(of: viewModel.items) { _, newItems in
+            guard viewModel.matchesLoadedScope(sessionId: sessionId, hostId: hostId) else { return }
+            onItemsChanged(newItems)
         }
         .accessibilityIdentifier("overview-work-items-sheet")
     }

@@ -243,6 +243,7 @@ public struct RootView: View {
     @State private var sidebarPinErrorMessage: String?
     @State private var overviewModel = OverviewPanelModel()
     @State private var overviewHostSwitcherPresented = false
+    @State private var pendingOpenPairingFromHostSwitcher = false
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
 
@@ -1367,13 +1368,13 @@ public struct RootView: View {
     }
 
     private func openOverviewHostSwitcher() {
-        guard router.sheetCoordinator.presentSheet(id: OverviewSheetDestination.hostSwitcher.id) else { return }
+        guard router.sheetCoordinator.presentSheet(id: OverviewHostSwitcherSheet.sheetId) else { return }
         overviewHostSwitcherPresented = true
     }
 
     private func closeOverviewHostSwitcher() {
         overviewHostSwitcherPresented = false
-        router.sheetCoordinator.dismissSheet(id: OverviewSheetDestination.hostSwitcher.id)
+        router.sheetCoordinator.dismissSheet(id: OverviewHostSwitcherSheet.sheetId)
     }
 
     private func materialAccess(
@@ -1453,16 +1454,23 @@ public struct RootView: View {
         .sheet(
             isPresented: $overviewHostSwitcherPresented,
             onDismiss: {
-                router.sheetCoordinator.dismissSheet(id: OverviewSheetDestination.hostSwitcher.id)
+                router.sheetCoordinator.dismissSheet(id: OverviewHostSwitcherSheet.sheetId)
+                if pendingOpenPairingFromHostSwitcher {
+                    pendingOpenPairingFromHostSwitcher = false
+                    router.isPairingPresented = true
+                }
             }
         ) {
             OverviewHostSwitcherSheet(
                 connection: stores.connection,
                 onPair: {
+                    pendingOpenPairingFromHostSwitcher = true
                     closeOverviewHostSwitcher()
-                    router.isPairingPresented = true
                 },
-                onClose: { closeOverviewHostSwitcher() }
+                onClose: {
+                    pendingOpenPairingFromHostSwitcher = false
+                    closeOverviewHostSwitcher()
+                }
             )
         }
         UsageSheetHostView(

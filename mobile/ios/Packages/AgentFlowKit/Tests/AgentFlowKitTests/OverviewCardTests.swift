@@ -76,9 +76,9 @@ final class OverviewCardTests: XCTestCase {
         let objectJSON = """
         {
           "sessionId": "sess-1",
-          "title": "배포 흐름",
+          "title": "   ",
           "steps": [
-            {"id": "st-1", "title": "빌드", "owner": "AI", "state": "completed"},
+            {"id": "st-1", "title": "빌드", "owner": "AI", "state": "completed", "detail": "   "},
             {"id": "st-2", "label": "확인", "assignee": "사람", "status": "waiting_for_human"},
             {"title": "배포", "state": "running", "detail": "운영 환경"}
           ]
@@ -86,10 +86,11 @@ final class OverviewCardTests: XCTestCase {
         """
         let decoded = SessionFlowPayloadDecoder.decode(from: Data(objectJSON.utf8), fallbackSessionId: "fallback")
         XCTAssertEqual(decoded.sessionId, "sess-1")
-        XCTAssertEqual(decoded.title, "배포 흐름")
+        XCTAssertNil(decoded.title)
         XCTAssertTrue(decoded.shouldDisplay)
         XCTAssertEqual(decoded.steps.count, 3)
         XCTAssertEqual(decoded.steps[0].state, .done)
+        XCTAssertNil(decoded.steps[0].detail)
         XCTAssertEqual(decoded.steps[1].title, "확인")
         XCTAssertEqual(decoded.steps[1].owner, "사람")
         XCTAssertEqual(decoded.steps[1].state, .waitingForHuman)
@@ -205,5 +206,163 @@ final class OverviewCardTests: XCTestCase {
 
         let unsafe = HostLocalServer(port: 0, host: "", url: "javascript:alert(1)", label: "bad", source: "project", projectId: "p1")
         XCTAssertNil(HostResourcesFormatter.serverOpenURL(unsafe))
+    }
+
+    func testLoopbackServerURLDetectionAndRemoteFiltering() {
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("localhost"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("LOCALHOST"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("app.localhost"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("127.0.0.1"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("127.10.20.30"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("::1"))
+        XCTAssertTrue(HostResourcesFormatter.isLoopbackHost("[::1]"))
+        XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("100.64.0.10"))
+        XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("preview.example.ts.net"))
+        XCTAssertFalse(HostResourcesFormatter.isLoopbackHost("localhost.example.com"))
+
+        let localHost = HostLocalServer(port: 5173, host: "localhost", url: "http://localhost:5173", label: "vite", source: "project", projectId: "p1")
+        let localIPv4 = HostLocalServer(port: 3000, host: "127.0.0.1", url: "http://127.0.0.1:3000", label: "web", source: "project", projectId: "p1")
+        let localIPv6 = HostLocalServer(port: 8080, host: "::1", url: "", label: "api", source: "project", projectId: "p1")
+        let localIPv6Bracket = HostLocalServer(port: 8081, host: "[::1]", url: "http://[::1]:8081", label: "api2", source: "project", projectId: "p1")
+        XCTAssertNil(HostResourcesFormatter.remoteOpenURL(localHost))
+        XCTAssertNil(HostResourcesFormatter.remoteOpenURL(localIPv4))
+        XCTAssertNil(HostResourcesFormatter.remoteOpenURL(localIPv6))
+        XCTAssertNil(HostResourcesFormatter.remoteOpenURL(localIPv6Bracket))
+
+        let remoteTailnet = HostLocalServer(port: 443, host: "mac.example.ts.net", url: "https://mac.example.ts.net:8443/app", label: "preview", source: "project", projectId: "p1")
+        let remoteIP = HostLocalServer(port: 3000, host: "100.64.0.10", url: "", label: "lan", source: "project", projectId: "p1")
+        XCTAssertEqual(HostResourcesFormatter.remoteOpenURL(remoteTailnet)?.absoluteString, "https://mac.example.ts.net:8443/app")
+        XCTAssertEqual(HostResourcesFormatter.remoteOpenURL(remoteIP)?.absoluteString, "http://100.64.0.10:3000")
+
+        let unsafe = HostLocalServer(port: 0, host: "", url: "javascript:alert(1)", label: "bad", source: "project", projectId: "p1")
+        XCTAssertNil(HostResourcesFormatter.remoteOpenURL(unsafe))
+    }
+
+    @MainActor
+    func testOverviewPanelWorkItemsSyncIsScopedAndGuardsUnloadedViewModel() {
+        let model = OverviewPanelModel()
+        let itemA = SessionWorkItem(id: "w-a", sessionId: "s1", projectId: "p1", originTurnSeq: 1, title: "A", assignee: nil, dependsOn: [], verbatimConstraint: nil, status: .verifiedDone, evidenceRef: nil, revision: 1, createdAt: "", updatedAt: "")
+        let itemB = SessionWorkItem(id: "w-b", sessionId: "s2", projectId: "p1", originTurnSeq: 1, title: "B", assignee: nil, dependsOn: [], verbatimConstraint: nil, status: .inProgress, evidenceRef: nil, revision: 1, createdAt: "", updatedAt: "")
+
+        model.reset(sessionId: "s1", hostId: "h1")
+        model.syncWorkItems([itemA], forSessionId: "s1", hostId: "h1")
+        XCTAssertEqual(model.workItems, [itemA])
+
+        model.syncWorkItems([itemB], forSessionId: "s2", hostId: "h1")
+        XCTAssertEqual(model.workItems, [itemA])
+
+        model.syncWorkItems([itemB], forSessionId: "s1", hostId: "h2")
+        XCTAssertEqual(model.workItems, [itemA])
+
+        let vm = SessionWorkItemsViewModel()
+        vm.reset(sessionId: "s1", hostId: "h1")
+        XCTAssertFalse(vm.matchesLoadedScope(sessionId: "s1", hostId: "h1"))
+        if vm.matchesLoadedScope(sessionId: "s1", hostId: "h1") {
+            model.syncWorkItems(vm.items, forSessionId: "s1", hostId: "h1")
+        }
+        XCTAssertEqual(model.workItems, [itemA])
+    }
+
+    @MainActor
+    func testWorkItemsViewModelResetClearsStaleItemsAndScope() async {
+        let itemA = SessionWorkItem(id: "w-a", sessionId: "s1", projectId: "p1", originTurnSeq: 1, title: "A", assignee: nil, dependsOn: [], verbatimConstraint: nil, status: .verifiedDone, evidenceRef: nil, revision: 1, createdAt: "", updatedAt: "")
+        let repo = StubOverviewWorkItemsRepository(items: [itemA])
+        let vm = SessionWorkItemsViewModel()
+
+        await vm.load(sessionId: "s1", hostId: "h1", repository: repo)
+        XCTAssertTrue(vm.matchesLoadedScope(sessionId: "s1", hostId: "h1"))
+        XCTAssertFalse(vm.matchesLoadedScope(sessionId: "s2", hostId: "h1"))
+        XCTAssertEqual(vm.items, [itemA])
+
+        vm.reset(sessionId: "s2", hostId: "h1")
+        XCTAssertTrue(vm.items.isEmpty)
+        XCTAssertFalse(vm.matchesLoadedScope(sessionId: "s1", hostId: "h1"))
+        XCTAssertFalse(vm.matchesLoadedScope(sessionId: "s2", hostId: "h1"))
+    }
+
+    @MainActor
+    func testReportedLiveSurfaceCapabilitiesReturnsNilWhenUnreported() {
+        let unreported = LiveSurfaceCapabilities()
+        XCTAssertFalse(unreported.isReported)
+        XCTAssertNil(OverviewPanelModel.reportedLiveSurfaceCapabilities(unreported))
+
+        let reportedFalse = LiveSurfaceCapabilities(surface: false, isReported: true)
+        XCTAssertEqual(OverviewPanelModel.reportedLiveSurfaceCapabilities(reportedFalse), reportedFalse)
+
+        let reportedTrue = LiveSurfaceCapabilities(surface: true, android: true, isReported: true)
+        XCTAssertEqual(OverviewPanelModel.reportedLiveSurfaceCapabilities(reportedTrue), reportedTrue)
+    }
+
+    func testArtifactPreviewDecoderHandlesTextTruncationKoreanBoundaryAndBinary() {
+        let script = "#!/bin/sh\necho hello\n"
+        XCTAssertEqual(
+            SessionArtifactPreviewDecoder.decode(data: Data(script.utf8), mediaType: "text/x-shellscript"),
+            .text(script, isTruncated: false)
+        )
+
+        XCTAssertEqual(
+            SessionArtifactPreviewDecoder.decode(data: Data(), mediaType: "text/plain"),
+            .text("", isTruncated: false)
+        )
+
+        let binaryWithNul = Data([0x23, 0x21, 0x00, 0x7f, 0x45])
+        XCTAssertEqual(
+            SessionArtifactPreviewDecoder.decode(data: binaryWithNul, mediaType: "application/octet-stream"),
+            .binary(byteCount: binaryWithNul.count)
+        )
+
+        let imageBytes = Data("not-really-png".utf8)
+        XCTAssertEqual(
+            SessionArtifactPreviewDecoder.decode(data: imageBytes, mediaType: "image/png"),
+            .binary(byteCount: imageBytes.count)
+        )
+
+        let invalidUtf8 = Data([0xff, 0xfe, 0xfd])
+        XCTAssertEqual(
+            SessionArtifactPreviewDecoder.decode(data: invalidUtf8, mediaType: "text/plain"),
+            .binary(byteCount: invalidUtf8.count)
+        )
+
+        let prefixAscii = String(repeating: "a", count: SessionArtifactPreviewDecoder.maxPreviewBytes - 1)
+        let boundaryText = prefixAscii + "가나다"
+        let boundaryData = Data(boundaryText.utf8)
+        let decodedBoundary = SessionArtifactPreviewDecoder.decode(data: boundaryData, mediaType: "text/plain")
+        XCTAssertEqual(decodedBoundary, .text(prefixAscii, isTruncated: true))
+    }
+}
+
+private enum StubOverviewError: Error {
+    case unused
+}
+
+private struct StubOverviewWorkItemsRepository: SessionWorkItemsRepository {
+    let items: [SessionWorkItem]
+
+    func fetchWorkItems(sessionId: String) async throws -> SessionWorkItemsSnapshot {
+        SessionWorkItemsSnapshot(
+            sessionId: sessionId,
+            workItems: items,
+            completionAuthority: "run.done",
+            isRunDoneTruth: false
+        )
+    }
+
+    func fetchHistory(sessionId: String, workItemId: String?) async throws -> SessionWorkItemsHistorySnapshot {
+        SessionWorkItemsHistorySnapshot(
+            sessionId: sessionId,
+            workItemId: workItemId,
+            workItem: nil,
+            history: [],
+            completionAuthority: "run.done",
+            isRunDoneTruth: false
+        )
+    }
+
+    func createWorkItem(sessionId: String, input: SessionWorkItemCreateInput) async throws -> SessionWorkItemMutationResult {
+        throw StubOverviewError.unused
+    }
+
+    func transitionWorkItem(sessionId: String, workItemId: String, input: SessionWorkItemTransitionInput) async throws -> SessionWorkItemMutationResult {
+        throw StubOverviewError.unused
     }
 }

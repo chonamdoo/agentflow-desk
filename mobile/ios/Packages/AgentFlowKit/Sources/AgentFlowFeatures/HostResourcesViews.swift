@@ -256,17 +256,21 @@ public struct HostServersSectionView: View {
     private let servers: [HostLocalServer]
     private let currentProjectId: String?
     private let onOpenServer: ((HostLocalServer) -> Void)?
+    private let onOpenLiveSurface: (() -> Void)?
     @State private var userExpanded: Bool?
     @State private var showAll = false
+    @State private var loopbackNoticeServer: HostLocalServer?
 
     public init(
         servers: [HostLocalServer],
         currentProjectId: String?,
-        onOpenServer: ((HostLocalServer) -> Void)? = nil
+        onOpenServer: ((HostLocalServer) -> Void)? = nil,
+        onOpenLiveSurface: (() -> Void)? = nil
     ) {
         self.servers = servers
         self.currentProjectId = currentProjectId
         self.onOpenServer = onOpenServer
+        self.onOpenLiveSurface = onOpenLiveSurface
     }
 
     public var body: some View {
@@ -330,6 +334,17 @@ public struct HostServersSectionView: View {
                     ForEach(overflowSlice) { server in
                         serverRow(server, palette: palette)
                     }
+                    if let loopbackNoticeServer {
+                        NaraNote(
+                            message: "휴대폰에서는 로컬 주소를 바로 열 수 없어요",
+                            reason: "\(HostResourcesFormatter.formatServerAddress(loopbackNoticeServer)) 서버는 실행 중인 컴퓨터나 실행 화면에서 열어 주세요.",
+                            tone: .neutral,
+                            actionTitle: NaraCopy.closeAction,
+                            actionIdentifier: "host-server-loopback-note-close",
+                            onAction: { self.loopbackNoticeServer = nil }
+                        )
+                        .accessibilityIdentifier("host-server-loopback-note")
+                    }
                 }
             }
         }
@@ -343,12 +358,23 @@ public struct HostServersSectionView: View {
         let isCurrent = HostResourcesFormatter.isCurrentProjectServer(server, currentProjectId: currentProjectId)
         let otherProjectTrailing = hasCurrentProjectContext && !isCurrent ? "다른 프로젝트" : nil
         let targetURL = HostResourcesFormatter.serverOpenURL(server)
+        let remoteURL = HostResourcesFormatter.remoteOpenURL(server)
+        let isLoopback = targetURL.map(HostResourcesFormatter.isLoopbackURL) ?? HostResourcesFormatter.isLoopbackHost(server.host)
         let rowAction: (() -> Void)? = {
             if let onOpenServer {
                 return { onOpenServer(server) }
             }
-            if let targetURL {
-                return { openURL(targetURL) }
+            if let remoteURL {
+                return { openURL(remoteURL) }
+            }
+            if isLoopback {
+                if let onOpenLiveSurface {
+                    return {
+                        loopbackNoticeServer = nil
+                        onOpenLiveSurface()
+                    }
+                }
+                return { loopbackNoticeServer = server }
             }
             return nil
         }()
@@ -379,6 +405,7 @@ public struct HostResourcesSheetHostView: View {
     private let onSwitchHost: (() -> Void)?
     private let onOpenServer: ((HostLocalServer) -> Void)?
     @State private var presentsSheet = false
+    @State private var pendingSwitchHost = false
 
     public init(
         store: HostResourcesStore,
@@ -425,6 +452,10 @@ public struct HostResourcesSheetHostView: View {
                 if store.state.isSheetOpen {
                     store.send(.closeSheet)
                 }
+                if pendingSwitchHost {
+                    pendingSwitchHost = false
+                    onSwitchHost?()
+                }
             }) {
                 HostResourcesSheetView(
                     state: store.state,
@@ -432,16 +463,15 @@ public struct HostResourcesSheetHostView: View {
                     hostIdentity: hostIdentity,
                     onSnooze: { store.send(.snoozePressure($0)) },
                     onShowAgain: { store.send(.showPressureAgain) },
-                    onSwitchHost: onSwitchHost.map { callback in
-                        {
-                            presentsSheet = false
-                            sheetCoordinator?.dismissSheet(id: Self.sheetId)
-                            store.send(.closeSheet)
-                            callback()
-                        }
+                    onSwitchHost: onSwitchHost == nil ? nil : {
+                        pendingSwitchHost = true
+                        presentsSheet = false
+                        sheetCoordinator?.dismissSheet(id: Self.sheetId)
+                        store.send(.closeSheet)
                     },
                     onOpenServer: onOpenServer,
                     onClose: {
+                        pendingSwitchHost = false
                         presentsSheet = false
                         sheetCoordinator?.dismissSheet(id: Self.sheetId)
                         store.send(.closeSheet)
