@@ -2485,4 +2485,69 @@ mod tests {
         assert!(state.holds_local_control_lease);
         assert!(reconcile_pending_control_action(&state, &mut pending, is_ctrl).is_none());
     }
+
+    #[test]
+    fn paused_state_clears_pending_claim_and_action_for_normal_and_locked_pause() {
+        use desk_protocol::live_surface::{
+            ControlEpochEvent, LIVE_SURFACE_ERROR_DEVICE_LOCKED, LiveSurfaceServerMessage,
+            SurfaceStateEvent,
+        };
+        for reason in [None, Some(LIVE_SURFACE_ERROR_DEVICE_LOCKED.to_owned())] {
+            let mut state = LiveSurfaceViewState {
+                capabilities: Some(sample_caps()),
+                connected: true,
+                state: LiveSurfaceState::Live,
+                kind: LiveSurfaceKind::Android,
+                can_control: true,
+                control_epoch: 2,
+                control_owner: LiveSurfaceControlOwnerKind::Agent,
+                pending_claim_request: true,
+                ..LiveSurfaceViewState::default()
+            };
+            let mut pending = Some(PendingMirrorAction::Key(LiveSurfaceKey::Back));
+
+            let paused = LiveSurfaceServerMessage::State(SurfaceStateEvent {
+                surface_id: "s1".to_owned(),
+                state: LiveSurfaceState::Paused,
+                generation: 2,
+                pause_reason: None,
+                reason_code: reason,
+                message: None,
+                last_frame_at: None,
+            });
+            let is_ctrl = matches!(paused, LiveSurfaceServerMessage::ControlChanged(_));
+            state.apply_server_event(paused);
+            assert!(!state.pending_claim_request);
+            assert!(reconcile_pending_control_action(&state, &mut pending, is_ctrl).is_none());
+            assert!(pending.is_none());
+
+            let resumed = LiveSurfaceServerMessage::State(SurfaceStateEvent {
+                surface_id: "s1".to_owned(),
+                state: LiveSurfaceState::Live,
+                generation: 3,
+                pause_reason: None,
+                reason_code: None,
+                message: None,
+                last_frame_at: None,
+            });
+            state.apply_server_event(resumed);
+            assert!(!state.pending_claim_request);
+            assert!(state.can_claim_control());
+
+            state.pending_claim_request = true;
+            let granted = LiveSurfaceServerMessage::ControlChanged(ControlEpochEvent {
+                surface_id: "s1".to_owned(),
+                control_epoch: 3,
+                control_owner: LiveSurfaceControlOwnerKind::User,
+                control_owner_label: Some("You".to_owned()),
+                can_control: true,
+                previous_epoch: Some(2),
+                reason_code: None,
+            });
+            let is_ctrl = matches!(granted, LiveSurfaceServerMessage::ControlChanged(_));
+            state.apply_server_event(granted);
+            assert!(state.holds_local_control_lease);
+            assert!(reconcile_pending_control_action(&state, &mut pending, is_ctrl).is_none());
+        }
+    }
 }

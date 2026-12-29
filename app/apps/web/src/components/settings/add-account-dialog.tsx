@@ -7,6 +7,7 @@ import {
 } from "@codeden/contracts";
 import { useState } from "react";
 import { toast } from "sonner";
+import { ProviderMark } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -18,6 +19,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
+import type { ProviderContract } from "@/lib/api/diagnostics-api";
 import {
   ACCOUNT_ALIAS_MAX_LEN,
   normalizeAccountFailoverProvider,
@@ -26,12 +28,79 @@ import {
 import { useI18n } from "@/lib/i18n";
 import { formatProviderAccountMutationError } from "./provider-accounts";
 
+export interface ProviderAuthSupport {
+  readonly allowsCliLogin: boolean;
+  readonly allowsApiKey: boolean;
+  readonly allowsLocalNone: boolean;
+  readonly needsEndpoint: boolean;
+}
+
+function normalizeContractKey(raw: string): string {
+  return normalizeAccountFailoverProvider(raw.replaceAll("-", "_"));
+}
+
+export function findProviderContract(
+  contracts: readonly ProviderContract[] | undefined,
+  providerId: string,
+): ProviderContract | undefined {
+  if (!contracts || !providerId) return undefined;
+  const target = normalizeContractKey(providerId);
+  return contracts.find(
+    (contract) =>
+      normalizeContractKey(contract.id) === target ||
+      contract.aliases.some((alias) => normalizeContractKey(alias) === target),
+  );
+}
+
+export function resolveProviderAuthSupport(
+  contract: ProviderContract | undefined,
+  descriptor: ProviderInfo | undefined,
+): ProviderAuthSupport {
+  const officialLogin = descriptor?.capabilities.officialLogin === true;
+  if (contract) {
+    return {
+      allowsCliLogin:
+        contract.auth.allowsCliLogin && (descriptor === undefined ? true : officialLogin),
+      allowsApiKey: contract.auth.allowsApiKey,
+      allowsLocalNone: contract.auth.allowsUnauthenticatedLocal,
+      needsEndpoint: contract.class === "local_http" || contract.class === "external_http",
+    };
+  }
+  return {
+    allowsCliLogin: officialLogin,
+    allowsApiKey: true,
+    allowsLocalNone: false,
+    needsEndpoint: false,
+  };
+}
+
+function isCliOptionEnabled(
+  support: ProviderAuthSupport,
+  subscriptionLoginSupported: boolean,
+  multiProfileSupported: boolean,
+): boolean {
+  return support.allowsCliLogin && subscriptionLoginSupported && multiProfileSupported;
+}
+
+function defaultAuthModeFor(
+  support: ProviderAuthSupport,
+  cliOptionEnabled: boolean,
+): AccountAuthMode {
+  if (support.allowsLocalNone) return "local_none";
+  if (cliOptionEnabled) return "subscription_cli";
+  if (support.allowsApiKey) return "api_key";
+  return "subscription_cli";
+}
+
 export function AddAccountDialog({
   open,
   onOpenChange,
   subscriptionLoginSupported = true,
   initialProvider,
   providers,
+  contracts,
+  contractsStatus = "ready",
+  onRetryContracts,
   existingAccounts = [],
   multiAccountLoginAvailable = true,
   onCreated,
@@ -41,6 +110,9 @@ export function AddAccountDialog({
   readonly subscriptionLoginSupported?: boolean;
   readonly initialProvider?: ProviderKind;
   readonly providers?: readonly ProviderInfo[];
+  readonly contracts?: readonly ProviderContract[];
+  readonly contractsStatus?: "loading" | "ready" | "error";
+  readonly onRetryContracts?: () => void;
   readonly existingAccounts?: readonly ProviderAccountWithStatus[];
   readonly multiAccountLoginAvailable?: boolean;
   readonly onCreated: (created?: ProviderAccountWithStatus) => void;
@@ -60,11 +132,6 @@ export function AddAccountDialog({
   const [aliasInput, setAliasInput] = useState("");
   const [aliasError, setAliasError] = useState<string | null>(null);
   const [chosenAuthMode, setChosenAuthMode] = useState<AccountAuthMode | null>(null);
-  const requestedAuthMode = chosenAuthMode ?? "subscription_cli";
-  const authMode: AccountAuthMode =
-    requestedAuthMode === "subscription_cli" && !subscriptionLoginSupported
-      ? "api_key"
-      : requestedAuthMode;
   const [apiKey, setApiKey] = useState("");
   const [endpointUrl, setEndpointUrl] = useState("");
   const [busy, setBusy] = useState(false);
@@ -92,30 +159,45 @@ export function AddAccountDialog({
   const descriptor = providers?.find(
     (entry) => normalizeAccountFailoverProvider(entry.id) === normalizedProvider,
   );
+  const contract = findProviderContract(contracts, effectiveProvider);
+  const authSupport = resolveProviderAuthSupport(contract, descriptor);
   const multiProfileSupported =
     (multiAccountLoginAvailable &&
       (descriptor === undefined ? true : supportsProviderMultiAccount(descriptor.capabilities))) ||
     sameProviderAccounts.length === 0;
-  const officialLoginSupported =
-    descriptor === undefined ? false : descriptor.capabilities.officialLogin === true;
-  const isLocalHttp = effectiveProvider === "ollama" || effectiveProvider === "lmstudio";
-  const needsEndpoint = isLocalHttp || effectiveProvider === "openai_compat";
+  const cliOptionEnabled = isCliOptionEnabled(
+    authSupport,
+    subscriptionLoginSupported,
+    multiProfileSupported,
+  );
+  const authMode: AccountAuthMode =
+    chosenAuthMode ?? defaultAuthModeFor(authSupport, cliOptionEnabled);
+  const isLocalOnly =
+    authSupport.allowsLocalNone && !authSupport.allowsCliLogin && !authSupport.allowsApiKey;
+  const resolvedAuthMode: AccountAuthMode = isLocalOnly ? "local_none" : authMode;
+  const needsEndpoint = authSupport.needsEndpoint;
+  const contractsReady = contractsStatus === "ready";
+  const selectedAuthSupported =
+    resolvedAuthMode === "subscription_cli"
+      ? cliOptionEnabled
+      : resolvedAuthMode === "api_key"
+        ? authSupport.allowsApiKey
+        : authSupport.allowsLocalNone;
   const defaultPlaceholder = `계정 ${sameProviderAccounts.length + 1}`;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!effectiveProvider) return;
+    if (!effectiveProvider || !contractsReady || !selectedAuthSupported) return;
     const validation = validateAccountAlias(aliasInput, null, sameProviderAccounts);
     if (!validation.ok) {
       setAliasError(validation.message);
       return;
     }
     setAliasError(null);
-    if (authMode === "api_key" && !isLocalHttp && !apiKey.trim()) {
+    if (resolvedAuthMode === "api_key" && !apiKey.trim()) {
       toast.error("API 키를 입력하세요.");
       return;
     }
-    const resolvedAuthMode: AccountAuthMode = isLocalHttp ? "local_none" : authMode;
     if (resolvedAuthMode === "subscription_cli" && !subscriptionLoginSupported) {
       toast.error(t("providers.subscriptionLoginUnavailable"));
       return;
@@ -156,10 +238,42 @@ export function AddAccountDialog({
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-md" data-testid="add-account-dialog">
         <DialogHeader>
-          <DialogTitle>계정 추가</DialogTitle>
+          <DialogTitle className="flex items-center gap-[var(--s2u)]">
+            {effectiveProvider && <ProviderMark provider={effectiveProvider} className="size-4" />}
+            <span>계정 추가</span>
+          </DialogTitle>
           <DialogDescription>{t("providers.addDescription")}</DialogDescription>
         </DialogHeader>
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-[var(--s3u)]">
+          {contractsStatus === "loading" && (
+            <p
+              role="status"
+              data-testid="add-account-contracts-loading"
+              className="rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-muted-foreground"
+            >
+              지원 인증 방식을 불러오는 중입니다…
+            </p>
+          )}
+          {contractsStatus === "error" && (
+            <div
+              role="alert"
+              data-testid="add-account-contracts-error"
+              className="flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--failed)]"
+            >
+              <span>지원 인증 방식을 불러오지 못했습니다.</span>
+              {onRetryContracts && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="add-account-contracts-retry"
+                  onClick={onRetryContracts}
+                >
+                  다시 시도
+                </Button>
+              )}
+            </div>
+          )}
           {!subscriptionLoginSupported && (
             <p className="rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-muted-foreground">
               {t("providers.subscriptionLoginUnavailable")}
@@ -174,15 +288,37 @@ export function AddAccountDialog({
                 disabled={providerOptions.length === 0}
                 onChange={(e) => {
                   const next = e.target.value as ProviderKind;
+                  const nextNorm = normalizeAccountFailoverProvider(next);
+                  const nextDesc = providers?.find(
+                    (entry) => normalizeAccountFailoverProvider(entry.id) === nextNorm,
+                  );
+                  const nextSameProviderCount = existingAccounts.filter(
+                    (entry) =>
+                      entry.account.archivedAt === null &&
+                      normalizeAccountFailoverProvider(entry.account.providerKind) === nextNorm,
+                  ).length;
+                  const nextMultiProfileSupported =
+                    (multiAccountLoginAvailable &&
+                      (nextDesc === undefined
+                        ? true
+                        : supportsProviderMultiAccount(nextDesc.capabilities))) ||
+                    nextSameProviderCount === 0;
+                  const nextSupport = resolveProviderAuthSupport(
+                    findProviderContract(contracts, next),
+                    nextDesc,
+                  );
                   setPickedProvider(next);
                   setAliasError(null);
-                  if (next === "ollama" || next === "lmstudio") {
-                    setChosenAuthMode("local_none");
-                  } else if (next === "openai_compat") {
-                    setChosenAuthMode("api_key");
-                  } else if (authMode === "local_none") {
-                    setChosenAuthMode(null);
-                  }
+                  setChosenAuthMode(
+                    defaultAuthModeFor(
+                      nextSupport,
+                      isCliOptionEnabled(
+                        nextSupport,
+                        subscriptionLoginSupported,
+                        nextMultiProfileSupported,
+                      ),
+                    ),
+                  );
                 }}
                 className="h-9 w-full rounded-md border border-border bg-background px-[var(--s2_5u)] text-sm text-foreground disabled:opacity-60"
               >
@@ -225,7 +361,7 @@ export function AddAccountDialog({
               </span>
             )}
           </label>
-          {!isLocalHttp && (
+          {!isLocalOnly && (
             <label className="block space-y-[var(--s1u)] text-xs">
               <span className="font-medium text-foreground">인증 방식</span>
               <select
@@ -234,32 +370,36 @@ export function AddAccountDialog({
                 onChange={(e) => setChosenAuthMode(e.target.value as AccountAuthMode)}
                 className="h-9 w-full rounded-md border border-border bg-background px-[var(--s2_5u)] text-sm text-foreground"
               >
-                <option
-                  value="subscription_cli"
-                  disabled={
-                    !subscriptionLoginSupported || !officialLoginSupported || !multiProfileSupported
-                  }
-                >
+                {authSupport.allowsLocalNone && (
+                  <option value="local_none">로컬 (인증 없음)</option>
+                )}
+                <option value="subscription_cli" disabled={!cliOptionEnabled}>
                   공식 CLI 구독 로그인{" "}
-                  {!subscriptionLoginSupported
-                    ? t("providers.subscriptionLoginUnavailableOption")
-                    : !multiProfileSupported
-                      ? "(단일 호스트 로그인만 지원)"
-                      : "(격리 프로필)"}
+                  {!authSupport.allowsCliLogin
+                    ? "(미지원)"
+                    : !subscriptionLoginSupported
+                      ? t("providers.subscriptionLoginUnavailableOption")
+                      : !multiProfileSupported
+                        ? "(단일 호스트 로그인만 지원)"
+                        : "(격리 프로필)"}
                 </option>
-                <option value="api_key">API 키 (소유자 전용 0600 저장)</option>
+                {authSupport.allowsApiKey && (
+                  <option value="api_key">API 키 (소유자 전용 0600 저장)</option>
+                )}
               </select>
             </label>
           )}
-          {!isLocalHttp && authMode === "subscription_cli" && !multiProfileSupported && (
-            <p
-              role="status"
-              className="rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-muted-foreground"
-            >
-              공식 CLI에서 독립 다중 프로필 격리가 확인되기 전에는 여러 계정을 등록할 수 없습니다.
-            </p>
-          )}
-          {authMode === "api_key" && !isLocalHttp && (
+          {resolvedAuthMode === "subscription_cli" &&
+            authSupport.allowsCliLogin &&
+            !multiProfileSupported && (
+              <p
+                role="status"
+                className="rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-muted-foreground"
+              >
+                공식 CLI에서 독립 다중 프로필 격리가 확인되기 전에는 여러 계정을 등록할 수 없습니다.
+              </p>
+            )}
+          {resolvedAuthMode === "api_key" && authSupport.allowsApiKey && (
             <label htmlFor="add-account-apikey" className="block space-y-[var(--s1u)] text-xs">
               <span className="font-medium text-foreground">API 키</span>
               <Input
@@ -279,7 +419,11 @@ export function AddAccountDialog({
                 id="add-account-endpoint"
                 value={endpointUrl}
                 onChange={(e) => setEndpointUrl(e.target.value)}
-                placeholder={isLocalHttp ? "http://127.0.0.1:11434" : "https://api.example.com/v1"}
+                placeholder={
+                  authSupport.allowsLocalNone
+                    ? "http://127.0.0.1:11434"
+                    : "https://api.example.com/v1"
+                }
               />
             </label>
           )}
@@ -289,11 +433,7 @@ export function AddAccountDialog({
             </Button>
             <Button
               type="submit"
-              disabled={
-                busy ||
-                !effectiveProvider ||
-                (authMode === "subscription_cli" && !isLocalHttp && !multiProfileSupported)
-              }
+              disabled={busy || !effectiveProvider || !contractsReady || !selectedAuthSupported}
             >
               {busy ? "추가 중…" : "추가"}
             </Button>

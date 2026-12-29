@@ -1740,6 +1740,20 @@ impl RemoteContinuityAdapter {
         Ok(())
     }
 
+    pub fn revoke_disabled(&mut self) {
+        self.trust_state = DeviceTrustState::Revoked;
+        self.session_state = LogicalSessionState::Terminated;
+        self.socket_state = PhysicalSocketState::Closed;
+        self.device_key_epoch = self.device_key_epoch.saturating_add(1);
+        let next_permission_epoch = self.permission_epoch.saturating_add(1);
+        self.permission_epoch = next_permission_epoch;
+        self.cursors.clear_all();
+        self.cursors.current_permission_epoch = next_permission_epoch;
+        self.cursors.requires_permission_recheck = true;
+        self.tickets.clear_all();
+        self.routes.clear_all();
+    }
+
     pub fn disconnect(
         &mut self,
         kind: DisconnectKind,

@@ -70,7 +70,7 @@ import { useProject, useSession } from "@/lib/queries";
 import { runnerStatusText } from "@/lib/runner-status";
 import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
 import { isWorkSession } from "@/lib/session-filter";
-import { hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
+import { hasOverviewPanel, hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { useToggleRightPanel } from "@/lib/side-chat";
 import { cn } from "@/lib/utils";
@@ -205,7 +205,10 @@ export function ThreadHeader({
     liveMirrorOpen && liveMirrorSessionId === session.id,
   );
   const hasDetailsPanel = hasRightPanel(session) || (!hideProjectMenu && hasSessionPanel(session));
-  const canTogglePanel = hasDetailsPanel || layout.sideChat?.parentSessionId === session.id;
+  const canTogglePanel =
+    hasDetailsPanel ||
+    hasOverviewPanel(session) ||
+    layout.sideChat?.parentSessionId === session.id;
   const { rightPanelLayout, liveMirrorLayout } = resolveWorkspacePaneLayout({
     viewportWidth,
     isPhone: viewport.phone,
@@ -263,7 +266,6 @@ export function ThreadHeader({
       : session.role === "pm"
         ? (project?.name ?? t("role.pm"))
         : normalizedPurpose;
-  const statusLabel = `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`;
   const connectionText =
     socket === "closed"
       ? t("ambient.offline")
@@ -452,7 +454,6 @@ export function ThreadHeader({
                   {runnerStatusText(socket, runner).label}
                 </span>
               </span>
-              <span className="text-[length:var(--t-3xs)] text-[var(--fg3)]">{statusLabel}</span>
             </DropdownMenuLabel>
             <div className="px-[var(--s2u)] pb-[var(--s1_5u)] text-[length:var(--t-2xs)]">
               <TodayUsageLink

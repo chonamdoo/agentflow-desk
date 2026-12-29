@@ -460,6 +460,9 @@ impl LiveSurfaceViewState {
                     self.text_notice = None;
                     effect.discard_frame = true;
                 }
+                if ev.state == LiveSurfaceState::Paused {
+                    self.pending_claim_request = false;
+                }
                 if ev.state == LiveSurfaceState::Ended {
                     self.connected = false;
                     self.holds_local_control_lease = false;

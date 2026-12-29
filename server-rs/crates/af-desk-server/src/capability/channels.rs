@@ -89,7 +89,10 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::PersonalAssistAction,
         routes: &[
+            route(Verb::Get, "/api/personal-connections/actions"),
             route(Verb::Post, "/api/personal-connections/actions/propose"),
+            route(Verb::GetPut, "/api/personal-connections/actions/*"),
+            route(Verb::Get, "/api/personal-connections/actions/*/audit"),
             route(
                 Verb::Post,
                 "/api/personal-connections/actions/*/request-approval",

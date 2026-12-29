@@ -406,11 +406,22 @@ describe("ProjectGroup sidebar narrow layout", () => {
     const row = await screen.findByTestId(
       linked ? "sidebar-project-task-session:truth" : "sidebar-project-task-card:truth",
     );
-    const tone = row.querySelector('[data-slot="status-dot"]')?.getAttribute("data-tone");
     const projectStatus = screen
       .queryByTestId("sidebar-project-status")
       ?.getAttribute("data-status");
 
+    if (linked) {
+      expect(row.querySelector('[data-slot="status-dot"]')).toBeNull();
+      Object.assign(task.meta, { tone: desired, projectStatus });
+      if (desired === "done") {
+        expect(projectStatus).toBe("ready");
+        return;
+      }
+      expect(projectStatus).not.toBe("ready");
+      return;
+    }
+
+    const tone = row.querySelector('[data-slot="status-dot"]')?.getAttribute("data-tone");
     Object.assign(task.meta, { tone, projectStatus });
     if (desired === "done") {
       expect(tone).toBe("done");

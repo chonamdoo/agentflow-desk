@@ -1147,11 +1147,52 @@ impl DeskApp {
                     "Running servers · Unavailable",
                 ))
         };
+        let active_sid = self.active_session_id.as_deref();
+        let active_session_status = active_sid
+            .and_then(|sid| {
+                self.task_pane
+                    .read(cx)
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == sid)
+                    .map(|s| crate::task_pane::session_status_label(&s.status))
+            })
+            .filter(|_| holds_conversation(self.center_mode));
         let mut content = div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(space::S2U))
+            .when_some(active_session_status, |col, status_label| {
+                col.child(
+                    div()
+                        .id("overview-session-status")
+                        .w_full()
+                        .px(px(space::S2U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::MD))
+                        .bg(rgba(palette.hov))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(lang.text("상태", "Status")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg))
+                                .child(status_label),
+                        ),
+                )
+            })
             .child(self.render_host_row(palette, cx))
             .child(
                 div()
@@ -1168,7 +1209,6 @@ impl DeskApp {
             );
         let mut has_summary_rows = false;
         let in_conversation = holds_conversation(self.center_mode);
-        let active_sid = self.active_session_id.as_deref();
         let data_matches_session =
             active_sid.is_some() && self.overview_session_data.session_id.as_deref() == active_sid;
         if in_conversation && data_matches_session {

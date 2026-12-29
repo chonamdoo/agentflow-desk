@@ -1219,3 +1219,1008 @@ async fn boot_hold_blocks_rooms_qa_sessions_and_self_improvement_mutations() {
     state.release_lock();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn encrypted_remote_qa_node_enforces_lifecycle_routes_and_scope_boundaries() {
+    use af_desk_server::encrypted_remote_ingress::{
+        ENCRYPTED_REMOTE_DISABLED_CODE, ENCRYPTED_REMOTE_FORBIDDEN_HEADER_CODE,
+        ENCRYPTED_REMOTE_FORBIDDEN_ROUTE_CODE, REMOTE_SCOPE_DESKTOP_ATTACH,
+        REMOTE_SCOPE_MOBILE_READONLY, REMOTE_SCOPE_MOBILE_STANDARD, REMOTE_SCOPE_QA_NODE,
+        REMOTE_SCOPE_WORKER_BUILD, VerifiedRemoteSession, handshake_hub_and_sessions_for_test,
+    };
+    use af_desk_server::server::dispatch_encrypted_remote_http_request;
+    use bytes::Bytes;
+    use http::{HeaderMap, HeaderValue, Method, header::AUTHORIZATION, header::CONTENT_TYPE};
+
+    async fn send_encrypted(
+        state: &Arc<ServerState>,
+        session: &VerifiedRemoteSession,
+        method: Method,
+        target: &str,
+        content_type: Option<&str>,
+        extra_headers: HeaderMap,
+        body: Vec<u8>,
+    ) -> (StatusCode, Value) {
+        let mut headers = extra_headers;
+        if let Some(ct) = content_type {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_str(ct).expect("ct"));
+        }
+        let resp = dispatch_encrypted_remote_http_request(
+            Arc::clone(state),
+            session.clone(),
+            method,
+            target.parse().expect("uri"),
+            headers,
+            Bytes::from(body),
+        )
+        .await
+        .expect("dispatch");
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        let val = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+        };
+        (status, val)
+    }
+
+    let (root, port, state, task) = spawn_server_with_mode("enc-qa-node", HostMode::Normal).await;
+    let db = state.db.as_ref().expect("db");
+
+    let (st, proj_a) = send_json_auth(
+        port,
+        "POST",
+        "/api/projects",
+        Some(TEST_TOKEN),
+        Some(&json!({ "path": root.join("repo-a").display().to_string(), "name": "EncProjA" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid_a = proj_a["project"]["id"].as_str().expect("pid_a").to_string();
+
+    let (st, proj_b) = send_json_auth(
+        port,
+        "POST",
+        "/api/projects",
+        Some(TEST_TOKEN),
+        Some(&json!({ "path": root.join("repo-b").display().to_string(), "name": "EncProjB" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid_b = proj_b["project"]["id"].as_str().expect("pid_b").to_string();
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1_700_000_000_000);
+    let (hub, sessions) = handshake_hub_and_sessions_for_test(
+        &[
+            ("node-enc-a", REMOTE_SCOPE_QA_NODE, vec![pid_a.clone()]),
+            ("node-enc-b", REMOTE_SCOPE_QA_NODE, vec![pid_b.clone()]),
+            ("node-enc-a-peer", REMOTE_SCOPE_QA_NODE, vec![pid_a.clone()]),
+            ("node-enc-empty", REMOTE_SCOPE_QA_NODE, vec![]),
+            ("node-enc-unreg", REMOTE_SCOPE_QA_NODE, vec![pid_a.clone()]),
+            (
+                "mobile-enc-std",
+                REMOTE_SCOPE_MOBILE_STANDARD,
+                vec![pid_a.clone()],
+            ),
+            (
+                "mobile-enc-ro",
+                REMOTE_SCOPE_MOBILE_READONLY,
+                vec![pid_a.clone()],
+            ),
+            (
+                "desk-enc-attach",
+                REMOTE_SCOPE_DESKTOP_ATTACH,
+                vec![pid_a.clone()],
+            ),
+            (
+                "worker-enc-build",
+                REMOTE_SCOPE_WORKER_BUILD,
+                vec![pid_a.clone()],
+            ),
+            (
+                "node-enc-restore",
+                REMOTE_SCOPE_QA_NODE,
+                vec![pid_a.clone()],
+            ),
+        ],
+        now_ms,
+    );
+    let sess_a = sessions[0].1.clone();
+    let sess_b = sessions[1].1.clone();
+    let sess_a_peer = sessions[2].1.clone();
+    let sess_empty = sessions[3].1.clone();
+    let sess_unreg = sessions[4].1.clone();
+    let sess_mobile_std = sessions[5].1.clone();
+    let sess_mobile_ro = sessions[6].1.clone();
+    let sess_desk = sessions[7].1.clone();
+    let sess_worker = sessions[8].1.clone();
+    let sess_restore_narrow = sessions[9].1.clone();
+
+    let (st, disabled_resp) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/claim",
+        Some("application/json"),
+        HeaderMap::new(),
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{disabled_resp}");
+    assert_eq!(
+        disabled_resp["error"]["code"],
+        ENCRYPTED_REMOTE_DISABLED_CODE
+    );
+
+    *state.encrypted_remote_hub.lock().expect("hub lock") = hub;
+
+    db.register_qa_node(&json!({
+        "nodeId": "node-enc-a",
+        "sessionId": "sess-enc-a",
+        "label": "EncNodeA",
+        "platforms": ["android"],
+        "projectIds": [pid_a, pid_b],
+    }))
+    .expect("reg node-enc-a");
+    db.register_qa_node(&json!({
+        "nodeId": "node-enc-b",
+        "sessionId": "sess-enc-b",
+        "label": "EncNodeB",
+        "platforms": ["android", "ios"],
+        "projectIds": [pid_b],
+    }))
+    .expect("reg node-enc-b");
+    db.register_qa_node(&json!({
+        "nodeId": "node-enc-a-peer",
+        "sessionId": "sess-enc-a-peer",
+        "label": "EncNodeAPeer",
+        "platforms": ["android"],
+        "projectIds": [pid_a],
+    }))
+    .expect("reg node-enc-a-peer");
+    db.register_qa_node(&json!({
+        "nodeId": "node-enc-empty",
+        "sessionId": "sess-enc-empty",
+        "label": "EncNodeEmpty",
+        "platforms": ["android"],
+        "projectIds": [pid_a],
+    }))
+    .expect("reg node-enc-empty");
+    db.register_qa_node(&json!({
+        "nodeId": "node-enc-restore",
+        "sessionId": "sess-enc-restore",
+        "label": "EncNodeRestore",
+        "platforms": ["android"],
+        "projectIds": [pid_a, pid_b],
+    }))
+    .expect("reg node-enc-restore");
+
+    for other_sess in [&sess_mobile_std, &sess_mobile_ro, &sess_desk, &sess_worker] {
+        for (method, path) in [
+            (Method::POST, "/api/qa-node/claim"),
+            (Method::POST, "/api/qa-node/register"),
+            (Method::POST, "/api/qa-node/jobs/req-enc-a/android/1/report"),
+            (
+                Method::PUT,
+                "/api/qa-node/jobs/req-enc-a/android/1/artifacts/shot.png",
+            ),
+        ] {
+            let (st, resp) = send_encrypted(
+                &state,
+                other_sess,
+                method.clone(),
+                path,
+                None,
+                HeaderMap::new(),
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{method} {path}: {resp}");
+            assert_eq!(resp["error"]["code"], ENCRYPTED_REMOTE_FORBIDDEN_ROUTE_CODE);
+        }
+    }
+
+    for (method, path) in [
+        (Method::GET, "/api/qa-node/status"),
+        (Method::POST, "/api/qa-node/capabilities"),
+        (Method::GET, "/api/qa-node/leases"),
+        (Method::GET, "/api/qa-node/requests"),
+        (Method::GET, "/api/qa-node/claim"),
+        (Method::GET, "/api/qa-node/jobs/req-enc-a/android/1/report"),
+        (Method::PUT, "/api/qa-node/jobs/req-enc-a/android/1/report"),
+        (
+            Method::POST,
+            "/api/qa-node/jobs/req-enc-a/android/1/artifacts/shot.png",
+        ),
+        (Method::POST, "/api/qa-node/jobs/req-enc-a/linux/1/started"),
+        (
+            Method::POST,
+            "/api/qa-node/jobs/req-enc-a/android/0/started",
+        ),
+        (
+            Method::POST,
+            "/api/qa-node/jobs/req-enc-a/android/01/started",
+        ),
+        (
+            Method::POST,
+            "/api/qa-node/jobs/req-enc-a/android/+1/started",
+        ),
+        (Method::GET, "/api/projects"),
+        (Method::GET, "/api/qa/requests"),
+        (Method::POST, "/api/auth/ws-ticket"),
+    ] {
+        let (st, resp) = send_encrypted(
+            &state,
+            &sess_a,
+            method.clone(),
+            path,
+            None,
+            HeaderMap::new(),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{method} {path}: {resp}");
+        assert_eq!(resp["error"]["code"], ENCRYPTED_REMOTE_FORBIDDEN_ROUTE_CODE);
+    }
+
+    let mut auth_hdr = HeaderMap::new();
+    auth_hdr.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {TEST_TOKEN}")).expect("auth hdr"),
+    );
+    let (st, hdr_resp) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/claim",
+        Some("application/json"),
+        auth_hdr,
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{hdr_resp}");
+    assert_eq!(
+        hdr_resp["error"]["code"],
+        ENCRYPTED_REMOTE_FORBIDDEN_HEADER_CODE
+    );
+
+    let (st, unreg_resp) = send_encrypted(
+        &state,
+        &sess_unreg,
+        Method::POST,
+        "/api/qa-node/claim",
+        Some("application/json"),
+        HeaderMap::new(),
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{unreg_resp}");
+    assert_eq!(unreg_resp["error"]["code"], "qa_node_unauthorized");
+
+    let (st, reg_narrow_err) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/register",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "projectIds": [pid_b], "platforms": ["android"] })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{reg_narrow_err}");
+    assert_eq!(reg_narrow_err["error"]["code"], "project_scope_denied");
+
+    let (st, reg_plat_err) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/register",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "platforms": ["ios"] })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{reg_plat_err}");
+    assert_eq!(reg_plat_err["error"]["code"], "qa_node_scope_mismatch");
+
+    let (st, spoof_node) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/heartbeat",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "nodeId": "node-enc-b" })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{spoof_node}");
+    assert_eq!(spoof_node["error"]["code"], "qa_node_identity_mismatch");
+
+    let (st, spoof_sess) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/heartbeat",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "sessionId": "sess-enc-b" })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{spoof_sess}");
+    assert_eq!(spoof_sess["error"]["code"], "qa_node_identity_mismatch");
+
+    let (st, empty_reg_err) = send_encrypted(
+        &state,
+        &sess_empty,
+        Method::POST,
+        "/api/qa-node/register",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "projectIds": [pid_a] })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{empty_reg_err}");
+    assert_eq!(empty_reg_err["error"]["code"], "qa_node_scope_mismatch");
+
+    let (st, empty_reg_default_err) = send_encrypted(
+        &state,
+        &sess_empty,
+        Method::POST,
+        "/api/qa-node/register",
+        Some("application/json"),
+        HeaderMap::new(),
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{empty_reg_default_err}");
+    assert_eq!(
+        empty_reg_default_err["error"]["code"],
+        "qa_node_scope_mismatch"
+    );
+    let empty_node_binding = db
+        .resolve_active_qa_node_by_node_id("node-enc-empty")
+        .expect("empty node still registered");
+    assert_eq!(empty_node_binding.project_ids, vec![pid_a.clone()]);
+
+    let (st, reg_ok) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/register",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "label": "EncNodeARefreshed", "simulators": [{ "platform": "android", "udidOrAvd": "emu-a" }] })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reg_ok}");
+    assert_eq!(reg_ok["node"]["projectIds"], json!([pid_a, pid_b]));
+
+    let (st, reg_restore_narrow) = send_encrypted(
+        &state,
+        &sess_restore_narrow,
+        Method::POST,
+        "/api/qa-node/register",
+        Some("application/json"),
+        HeaderMap::new(),
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reg_restore_narrow}");
+    assert_eq!(
+        reg_restore_narrow["node"]["projectIds"],
+        json!([pid_a, pid_b])
+    );
+    let restored_binding = db
+        .resolve_active_qa_node_by_node_id("node-enc-restore")
+        .expect("restore node");
+    assert_eq!(
+        restored_binding.project_ids,
+        vec![pid_a.clone(), pid_b.clone()]
+    );
+
+    let (st, hb_ok) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/heartbeat",
+        Some("application/json"),
+        HeaderMap::new(),
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{hb_ok}");
+    assert_eq!(hb_ok["nodeId"], "node-enc-a");
+
+    for (req_id, pid, plats) in [
+        ("req-enc-b", &pid_b, json!(["android"])),
+        ("req-enc-a-ios", &pid_a, json!(["ios"])),
+        ("req-enc-a-1", &pid_a, json!(["android"])),
+        ("req-enc-a-2", &pid_a, json!(["android"])),
+    ] {
+        let (st, created) = send_json_auth(
+            port,
+            "POST",
+            "/api/qa/requests",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "requestId": req_id,
+                "projectId": pid,
+                "afRun": format!("run-{req_id}"),
+                "commitSha": "abc1234",
+                "suiteId": "smoke",
+                "requiredPlatforms": plats
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{req_id}: {created}");
+        let (st, _) = send_json_auth(
+            port,
+            "POST",
+            &format!("/api/qa/requests/{req_id}/approve"),
+            Some(TEST_TOKEN),
+            Some(&json!({ "approvedBy": "owner" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let (st, empty_claim) = send_encrypted(
+        &state,
+        &sess_empty,
+        Method::POST,
+        "/api/qa-node/claim",
+        Some("application/json"),
+        HeaderMap::new(),
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{empty_claim}");
+    assert!(empty_claim["job"].is_null());
+
+    let (st, claim_b) = send_encrypted(
+        &state,
+        &sess_b,
+        Method::POST,
+        "/api/qa-node/claim",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "platforms": ["android"], "leaseTtlMs": 30_000 })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{claim_b}");
+    assert_eq!(claim_b["job"]["requestId"], "req-enc-b");
+    let lease_b = claim_b["job"]["leaseId"]
+        .as_str()
+        .expect("lease_b")
+        .to_string();
+
+    let (st, claim_a) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/claim",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "leaseTtlMs": 30_000 })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{claim_a}");
+    assert_eq!(claim_a["job"]["requestId"], "req-enc-a-1");
+    assert_eq!(claim_a["job"]["nodeId"], "node-enc-a");
+    let lease_a = claim_a["job"]["leaseId"]
+        .as_str()
+        .expect("lease_a")
+        .to_string();
+
+    let (st, cross_proj_start) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/jobs/req-enc-b/android/1/started",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "leaseId": lease_b })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{cross_proj_start}");
+    assert_eq!(cross_proj_start["error"]["code"], "qa_node_scope_mismatch");
+
+    let (st, cross_proj_flat) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/started",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "leaseId": lease_b })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{cross_proj_flat}");
+    assert_eq!(cross_proj_flat["error"]["code"], "qa_node_scope_mismatch");
+
+    let (st, cross_proj_art) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::PUT,
+        "/api/qa-node/jobs/req-enc-b/android/1/artifacts/hijack.png",
+        Some("image/png"),
+        HeaderMap::new(),
+        VALID_PNG_A.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{cross_proj_art}");
+    assert_eq!(cross_proj_art["error"]["code"], "qa_node_scope_mismatch");
+
+    let (st, cross_node_start) = send_encrypted(
+        &state,
+        &sess_a_peer,
+        Method::POST,
+        "/api/qa-node/jobs/req-enc-a-1/android/1/started",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "leaseId": lease_a })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{cross_node_start}");
+    assert_eq!(cross_node_start["error"]["code"], "lease_owner_mismatch");
+
+    let (st, cross_node_art) = send_encrypted(
+        &state,
+        &sess_a_peer,
+        Method::PUT,
+        "/api/qa-node/jobs/req-enc-a-1/android/1/artifacts/hijack.png",
+        Some("image/png"),
+        HeaderMap::new(),
+        VALID_PNG_A.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{cross_node_art}");
+    assert_eq!(cross_node_art["error"]["code"], "lease_owner_mismatch");
+
+    let (st, cross_plat_art) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::PUT,
+        "/api/qa-node/jobs/req-enc-a-ios/ios/1/artifacts/hijack.png",
+        Some("image/png"),
+        HeaderMap::new(),
+        VALID_PNG_A.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{cross_plat_art}");
+    assert_eq!(cross_plat_art["error"]["code"], "qa_node_scope_mismatch");
+
+    let (st, started_a) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/jobs/req-enc-a-1/android/1/started",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(
+            &json!({ "leaseId": lease_a, "deviceId": "emu-a", "leaseTtlMs": 30_000 }),
+        )
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{started_a}");
+    assert_eq!(started_a["state"], "running");
+
+    let (st, hb_job_a) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/jobs/req-enc-a-1/android/1/heartbeat",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "leaseId": lease_a, "leaseTtlMs": 30_000 })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{hb_job_a}");
+
+    let (st, empty_lid_art) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::PUT,
+        "/api/qa-node/jobs/req-enc-a-1/android/1/artifacts/bad-lid.png?leaseId=",
+        Some("image/png"),
+        HeaderMap::new(),
+        VALID_PNG_A.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{empty_lid_art}");
+    assert_eq!(empty_lid_art["error"]["code"], "lease_owner_mismatch");
+
+    let (st, wrong_lid_art) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::PUT,
+        "/api/qa-node/jobs/req-enc-a-1/android/1/artifacts/bad-lid.png?leaseId=wrong-lease-id",
+        Some("image/png"),
+        HeaderMap::new(),
+        VALID_PNG_A.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{wrong_lid_art}");
+    assert_eq!(wrong_lid_art["error"]["code"], "lease_owner_mismatch");
+
+    let (st, put_art_a) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::PUT,
+        &format!("/api/qa-node/jobs/req-enc-a-1/android/1/artifacts/shot-1.png?leaseId={lease_a}"),
+        Some("image/png"),
+        HeaderMap::new(),
+        VALID_PNG_A.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{put_art_a}");
+
+    let (st, put_sum_a) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::PUT,
+        "/api/qa-node/jobs/req-enc-a-1/android/1/artifacts/summary.json",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "ok": true })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{put_sum_a}");
+
+    let (st, report_a) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/jobs/req-enc-a-1/android/1/report",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({
+            "leaseId": lease_a,
+            "deviceId": "emu-a",
+            "devices": [{ "id": "emu-a", "platform": "android" }],
+            "verdict": "BLOCKED",
+            "reasonCode": "interrupted"
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{report_a}");
+
+    let (st, claim_a2) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/claim",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "leaseTtlMs": 30_000 })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{claim_a2}");
+    assert_eq!(claim_a2["job"]["requestId"], "req-enc-a-2");
+    let lease_a2 = claim_a2["job"]["leaseId"]
+        .as_str()
+        .expect("lease_a2")
+        .to_string();
+
+    let (st, rel_a2) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/jobs/req-enc-a-2/android/1/release",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "leaseId": lease_a2 })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rel_a2}");
+
+    let (st, claim_peer) = send_encrypted(
+        &state,
+        &sess_a_peer,
+        Method::POST,
+        "/api/qa-node/claim",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "leaseTtlMs": 30_000 })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{claim_peer}");
+    assert_eq!(claim_peer["job"]["requestId"], "req-enc-a-2");
+    let lease_peer = claim_peer["job"]["leaseId"]
+        .as_str()
+        .expect("lease_peer")
+        .to_string();
+
+    let (st, stale_owner_art) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::PUT,
+        "/api/qa-node/jobs/req-enc-a-2/android/1/artifacts/stale.png",
+        Some("image/png"),
+        HeaderMap::new(),
+        VALID_PNG_B.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{stale_owner_art}");
+    assert_eq!(stale_owner_art["error"]["code"], "lease_owner_mismatch");
+
+    let data_dir = state.data_dir.as_ref().expect("data_dir").clone();
+    let expired_mono = af_desk_db::qa_nodes_leases::now_mono_ms().saturating_sub(1);
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE qa_attempts SET lease_expires_mono_ms = ?1 WHERE request_id = 'req-enc-a-2' AND platform = 'android' AND attempt = 1",
+            [expired_mono],
+        )?;
+        Ok(())
+    })
+    .expect("force expiry");
+    let (st, expired_art) = send_encrypted(
+        &state,
+        &sess_a_peer,
+        Method::PUT,
+        "/api/qa-node/jobs/req-enc-a-2/android/1/artifacts/late-expired.png",
+        Some("image/png"),
+        HeaderMap::new(),
+        VALID_PNG_B.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{expired_art}");
+    assert_eq!(expired_art["error"]["code"], "stale_lease");
+    assert!(
+        !data_dir
+            .join("qa-artifacts/req-enc-a-2/android/1/late-expired.png")
+            .exists()
+    );
+
+    let future_mono = af_desk_db::qa_nodes_leases::now_mono_ms().saturating_add(30_000);
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE qa_attempts SET lease_expires_mono_ms = ?1, stop_requested_at = '2026-12-29T00:00:00Z' WHERE request_id = 'req-enc-a-2' AND platform = 'android' AND attempt = 1",
+            [future_mono],
+        )?;
+        Ok(())
+    })
+    .expect("force stop_requested_at");
+    let (st, cancelled_art) = send_encrypted(
+        &state,
+        &sess_a_peer,
+        Method::PUT,
+        "/api/qa-node/jobs/req-enc-a-2/android/1/artifacts/late-cancel.png",
+        Some("image/png"),
+        HeaderMap::new(),
+        VALID_PNG_B.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{cancelled_art}");
+    assert_eq!(cancelled_art["error"]["code"], "stale_lease");
+    assert!(
+        !data_dir
+            .join("qa-artifacts/req-enc-a-2/android/1/late-cancel.png")
+            .exists()
+    );
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE qa_attempts SET stop_requested_at = NULL WHERE request_id = 'req-enc-a-2' AND platform = 'android' AND attempt = 1",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE qa_requests SET discarded_at = '2026-12-29T00:00:00Z' WHERE request_id = 'req-enc-a-2'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("force discarded");
+    let (st, discarded_art) = send_encrypted(
+        &state,
+        &sess_a_peer,
+        Method::PUT,
+        "/api/qa-node/jobs/req-enc-a-2/android/1/artifacts/late-discarded.png",
+        Some("image/png"),
+        HeaderMap::new(),
+        VALID_PNG_B.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{discarded_art}");
+    assert_eq!(discarded_art["error"]["code"], "qa_request_not_active");
+    assert!(
+        !data_dir
+            .join("qa-artifacts/req-enc-a-2/android/1/late-discarded.png")
+            .exists()
+    );
+
+    let atomic_expired = db.record_qa_artifact_if_authorized(
+        af_desk_db::write::QaArtifactInput {
+            request_id: "req-enc-a-2",
+            platform: "android",
+            attempt: 1,
+            artifact_id: "atomic-late.png",
+            rel_path: "req-enc-a-2/android/1/atomic-late.png",
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            bytes: 1,
+        },
+        &af_desk_db::qa_nodes_leases::QaNodeAttemptAccess {
+            request_id: "req-enc-a-2",
+            platform: "android",
+            attempt: 1,
+            node_id: "node-enc-a-peer",
+            session_id: "sess-enc-a-peer",
+            allowed_project_ids: &[pid_a.clone()],
+            allowed_platforms: &["android".to_string()],
+            require_current_lease_owner: true,
+            expected_lease_id: Some(&lease_peer),
+        },
+    );
+    assert!(matches!(
+        atomic_expired,
+        Err(af_desk_db::DbError::Conflict {
+            code: "qa_request_not_active",
+            ..
+        })
+    ));
+    assert!(
+        db.get_qa_artifact_meta("req-enc-a-2", "android", 1, "atomic-late.png")
+            .expect("meta")
+            .is_none()
+    );
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE qa_requests SET discarded_at = NULL WHERE request_id = 'req-enc-a-2'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("restore req-enc-a-2");
+
+    let (st, cancel_ack_peer) = send_encrypted(
+        &state,
+        &sess_a_peer,
+        Method::POST,
+        "/api/qa-node/jobs/req-enc-a-2/android/1/cancel-ack",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "leaseId": lease_peer })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cancel_ack_peer}");
+
+    let (st, _) = send_json_auth(
+        port,
+        "POST",
+        "/api/qa/requests",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "requestId": "req-enc-b-restore",
+            "projectId": pid_b,
+            "afRun": "run-enc-b-restore",
+            "commitSha": "abc1234",
+            "suiteId": "smoke",
+            "requiredPlatforms": ["android"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json_auth(
+        port,
+        "POST",
+        "/api/qa/requests/req-enc-b-restore/approve",
+        Some(TEST_TOKEN),
+        Some(&json!({ "approvedBy": "owner" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, restore_narrow_claim) = send_encrypted(
+        &state,
+        &sess_restore_narrow,
+        Method::POST,
+        "/api/qa-node/claim",
+        Some("application/json"),
+        HeaderMap::new(),
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{restore_narrow_claim}");
+    assert!(restore_narrow_claim["job"].is_null());
+    let (restore_hub, restore_sessions) = handshake_hub_and_sessions_for_test(
+        &[
+            ("node-enc-a", REMOTE_SCOPE_QA_NODE, vec![pid_a.clone()]),
+            ("node-enc-b", REMOTE_SCOPE_QA_NODE, vec![pid_b.clone()]),
+            (
+                "node-enc-restore",
+                REMOTE_SCOPE_QA_NODE,
+                vec![pid_a.clone(), pid_b.clone()],
+            ),
+        ],
+        now_ms,
+    );
+    let sess_a = restore_sessions[0].1.clone();
+    let sess_b = restore_sessions[1].1.clone();
+    let sess_restore_full = restore_sessions[2].1.clone();
+    *state.encrypted_remote_hub.lock().expect("hub lock") = restore_hub;
+
+    let (st, restore_full_claim) = send_encrypted(
+        &state,
+        &sess_restore_full,
+        Method::POST,
+        "/api/qa-node/claim",
+        Some("application/json"),
+        HeaderMap::new(),
+        serde_json::to_vec(&json!({ "leaseTtlMs": 30_000 })).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{restore_full_claim}");
+    assert_eq!(restore_full_claim["job"]["requestId"], "req-enc-b-restore");
+
+    db.revoke_qa_node_by_session_id("sess-enc-a")
+        .expect("revoke qa node a");
+    let (st, revoked_node_resp) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::POST,
+        "/api/qa-node/heartbeat",
+        Some("application/json"),
+        HeaderMap::new(),
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{revoked_node_resp}");
+    assert_eq!(revoked_node_resp["error"]["code"], "qa_node_revoked");
+
+    {
+        let mut hub_guard = state.encrypted_remote_hub.lock().expect("hub lock");
+        hub_guard
+            .revoke_device("node-enc-b", now_ms + 10)
+            .expect("revoke hub device");
+    }
+    let repair_target = data_dir.join("qa-artifacts/req-enc-a-1/android/1/shot-1.png");
+    let _ = fs::remove_file(&repair_target);
+    let (st, revoked_repair_resp) = send_encrypted(
+        &state,
+        &sess_a,
+        Method::PUT,
+        "/api/qa-node/jobs/req-enc-a-1/android/1/artifacts/shot-1.png",
+        Some("image/png"),
+        HeaderMap::new(),
+        VALID_PNG_A.to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{revoked_repair_resp}");
+    assert!(!repair_target.exists());
+
+    let (st, revoked_dev_resp) = send_encrypted(
+        &state,
+        &sess_b,
+        Method::POST,
+        "/api/qa-node/heartbeat",
+        Some("application/json"),
+        HeaderMap::new(),
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{revoked_dev_resp}");
+    assert!(
+        matches!(
+            revoked_dev_resp["error"]["code"].as_str(),
+            Some("device_revoked" | "session_closed")
+        ),
+        "{revoked_dev_resp}"
+    );
+
+    task.abort();
+    state.release_lock();
+    let _ = fs::remove_dir_all(&root);
+}

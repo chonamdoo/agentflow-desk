@@ -109,30 +109,10 @@ describe("Sidebar projectless sessions", () => {
     expect(within(section).getByText("대화 · 2")).toBeTruthy();
     expect(within(section).getByTestId("sidebar-project-task-sess-null-run")).toBeTruthy();
     expect(within(section).getByTestId("sidebar-project-task-sess-empty-wait")).toBeTruthy();
-    expect(screen.getByTestId("sidebar-filter-all").textContent).toContain("2");
+    expect(screen.queryByTestId("sidebar-status-filter")).toBeNull();
+    expect(screen.queryByTestId("sidebar-filter-all")).toBeNull();
+    expect(screen.queryByTestId("statusbar-stop-trigger")).toBeNull();
 
-    fireEvent.click(screen.getByTestId("sidebar-filter-running"));
-    await waitFor(() => {
-      expect(screen.queryByTestId("sidebar-filter-empty")).toBeNull();
-      expect(screen.getByTestId("sidebar-project-task-sess-null-run")).toBeTruthy();
-      expect(screen.queryByTestId("sidebar-project-task-sess-empty-wait")).toBeNull();
-    });
-
-    fireEvent.click(screen.getByTestId("sidebar-filter-waiting"));
-    await waitFor(() => {
-      expect(screen.queryByTestId("sidebar-filter-empty")).toBeNull();
-      expect(screen.queryByTestId("sidebar-project-task-sess-null-run")).toBeNull();
-      expect(screen.getByTestId("sidebar-project-task-sess-empty-wait")).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByTestId("sidebar-filter-unread"));
-    await waitFor(() => {
-      expect(screen.queryByTestId("sidebar-filter-empty")).toBeNull();
-      expect(screen.getByTestId("sidebar-project-task-sess-null-run")).toBeTruthy();
-      expect(screen.queryByTestId("sidebar-project-task-sess-empty-wait")).toBeNull();
-    });
-
-    fireEvent.click(screen.getByTestId("sidebar-filter-all"));
     act(() => {
       window.dispatchEvent(new CustomEvent("nara:open-sidebar-filter"));
     });

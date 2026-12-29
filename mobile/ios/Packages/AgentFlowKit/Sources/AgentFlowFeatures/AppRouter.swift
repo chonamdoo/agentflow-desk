@@ -82,6 +82,7 @@ public final class AppRouter {
     public var botsPath: [AppRoute] = [] {
         didSet { if selectedTab == .bots && oldValue != botsPath { presentationID = UUID() } }
     }
+    public var pendingScheduleRoutineId: String?
     public let sheetCoordinator = NaraSheetCoordinator()
     private var hostStartupRestoreStates: [String: HostStartupRestoreState] = [:]
     private var hostProjectsLoaded: Set<String> = []

@@ -38,7 +38,7 @@ import { visitedConversation } from "@/lib/last-conversation";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSession, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { resolveResponsiveSnapshot } from "@/lib/responsive-tier";
-import { hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
+import { hasOverviewPanel, hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import {
   focusParentAfterSheet,
@@ -384,8 +384,11 @@ function Workspace() {
   const hasChild = Boolean(sideChatParentId && layout.childThread?.sessionId === sideChatParentId);
   const hasSessionDock =
     hasWorkbench || (Boolean(params.sessionId) && hasSessionPanel(currentSession));
+  const hasDockPanel = Boolean(sideChatParentId && (hasSessionDock || hasSideChat || hasChild));
   const panel =
-    sideChatParentId && (hasSessionDock || hasSideChat || hasChild) ? sideChatParentId : null;
+    sideChatParentId && (hasDockPanel || hasOverviewPanel(currentSession ?? projectChat))
+      ? sideChatParentId
+      : null;
   const {
     sidebarWidth,
     autoCollapseSidebarForMirror,
@@ -418,19 +421,24 @@ function Workspace() {
   const mobileSubpageOpen = useUiStore((s) => s.mobileSubpageOpen);
   const usageOverlayOpen = useUiStore((s) => s.usageOverlayOpen);
   const onUsageRoute = pathname === "/usage" || pathname.startsWith("/usage/");
-  const mobileUsageOpen = viewport.phone && (usageOverlayOpen || onUsageRoute);
+  const usageOverlayActive = usageOverlayOpen || onUsageRoute;
+  const mobileUsageOpen = viewport.phone && usageOverlayActive;
   const handleUnifiedHeaderCount = useCallback((delta: 1 | -1) => {
     setUnifiedHeaderCount((prev) => Math.max(0, prev + delta));
   }, []);
   const effectiveBottomChrome =
     isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
   const hasUnifiedThreadHeader = unifiedHeaderCount > 0;
-  const inlineDockOpen = Boolean(panel && rightPanelLayout.mode === "inline" && layout.rightOpen);
+  const inlineDockOpen = Boolean(
+    hasDockPanel && rightPanelLayout.mode === "inline" && layout.rightOpen,
+  );
   const canExpandLiveMirror = liveMirrorLayout.mode === "docked";
   const desktopExpandedLiveMirror = liveMirrorActive && canExpandLiveMirror && liveMirrorExpanded;
   const mobileFullscreenLiveMirror = liveMirrorActive && liveMirrorLayout.mode === "fullscreen";
   const fullscreenLiveMirrorOpen = mobileFullscreenLiveMirror;
-  const showRightStack = Boolean(panel && !inlineDockOpen && !viewport.phone);
+  const showRightStack = Boolean(
+    panel && !inlineDockOpen && !viewport.phone && (hasDockPanel || layout.rightOpen),
+  );
   const rightOverviewVisible = Boolean(showRightStack && responsive.showRightOverview);
   const syncAutoCollapsedRef = useCallback(
     (node: HTMLDivElement | null) => {
@@ -520,7 +528,7 @@ function Workspace() {
       <div className="relative flex min-h-0 min-w-0 flex-1">
         <main
           key="shell-main"
-          inert={fullscreenLiveMirrorOpen || desktopExpandedLiveMirror || undefined}
+          inert={fullscreenLiveMirrorOpen || undefined}
           className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--paper)]"
         >
           <div className="flex min-h-0 flex-1 flex-col">
@@ -551,10 +559,14 @@ function Workspace() {
               isAuditedCleanRoute ? null : (
               <AmbientTopBar key="shell-top-bar" />
             )}
-            {isSettingsRoute || mobileUsageOpen ? null : <HostDisconnectBanner />}
+            {isSettingsRoute || usageOverlayActive ? null : (
+              <div className="shrink-0" inert={desktopExpandedLiveMirror || undefined}>
+                <HostDisconnectBanner />
+              </div>
+            )}
             <div
-              className="contents"
-              inert={isSettingsRoute || undefined}
+              className={isSettingsRoute || desktopExpandedLiveMirror ? "shrink-0" : "contents"}
+              inert={isSettingsRoute || desktopExpandedLiveMirror || undefined}
               aria-hidden={isSettingsRoute || undefined}
             >
               <HostModeBanner />
@@ -572,6 +584,7 @@ function Workspace() {
             <div
               key="shell-outlet"
               data-nara-stack-host={showRightStack ? "true" : undefined}
+              inert={desktopExpandedLiveMirror && !hasUnifiedThreadHeader ? true : undefined}
               className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
             >
               <div
@@ -583,24 +596,44 @@ function Workspace() {
                 </UnifiedHeaderProvider>
               </div>
               {showRightStack && panel ? (
-                <SessionRightStack sessionId={panel} showOverview={responsive.showRightOverview} />
+                <div
+                  className={
+                    desktopExpandedLiveMirror
+                      ? "pointer-events-none absolute inset-0"
+                      : "contents"
+                  }
+                  inert={desktopExpandedLiveMirror || undefined}
+                >
+                  <SessionRightStack
+                    sessionId={panel}
+                    showOverview={responsive.showRightOverview}
+                  />
+                </div>
               ) : null}
             </div>
-            {panel && !inlineDockOpen ? <SessionPipStrip sessionId={panel} /> : null}
+            {panel && !inlineDockOpen ? (
+              <div className="shrink-0" inert={desktopExpandedLiveMirror || undefined}>
+                <SessionPipStrip sessionId={panel} />
+              </div>
+            ) : null}
             {effectiveBottomChrome === "desktop-footer" ? (
               pmProject || isAuditedCleanRoute ? null : (
-                <AmbientStatusFooter
-                  key="shell-desktop-footer"
-                  sessionActive={Boolean(sessionId)}
-                />
+                <div className="shrink-0" inert={desktopExpandedLiveMirror || undefined}>
+                  <AmbientStatusFooter
+                    key="shell-desktop-footer"
+                    sessionActive={Boolean(sessionId)}
+                  />
+                </div>
               )
             ) : effectiveBottomChrome === "mobile-tabs" &&
               !mobileSubpageOpen &&
               !mobileUsageOpen ? (
-              <MobileBottomNav
-                key="shell-mobile-bottom-nav"
-                activeTab={shellChrome.route.mobileTab}
-              />
+              <div className="shrink-0" inert={desktopExpandedLiveMirror || undefined}>
+                <MobileBottomNav
+                  key="shell-mobile-bottom-nav"
+                  activeTab={shellChrome.route.mobileTab}
+                />
+              </div>
             ) : null}
           </div>
         </main>
@@ -674,7 +707,7 @@ function Workspace() {
               : undefined
           }
         />
-        {panel && rightPanelLayout.mode === "inline" && layout.rightOpen && (
+        {hasDockPanel && rightPanelLayout.mode === "inline" && layout.rightOpen && (
           <>
             {!desktopExpandedLiveMirror && (
               <ResizeHandle

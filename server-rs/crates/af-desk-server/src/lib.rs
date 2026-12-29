@@ -109,6 +109,7 @@ pub(crate) mod report_mcp;
 pub(crate) use af_desk_routes::restart_resume;
 pub use af_desk_routes::room_runner;
 pub use af_desk_routes::root_instruction_fallback;
+pub mod remote_work;
 pub mod routes_batch1;
 pub mod routes_batch2;
 pub use af_desk_routes::routes_batch3;

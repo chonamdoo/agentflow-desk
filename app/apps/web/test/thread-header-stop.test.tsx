@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ThreadHeader } from "@/components/thread/thread-header";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { useLiveSurfaceStore } from "@/stores/live-surface";
 import { renderWithClient } from "./utils";
 
 const toast = vi.hoisted(() =>
@@ -55,4 +56,37 @@ describe("thread header ⋯ menu (#116)", () => {
       expect(labels.some((l) => /Stop session/.test(l))).toBe(true);
     },
   );
+
+  it("keeps More menu clickable and keyboard-accessible while disabling only thread toggle during expanded desktop mirror", async () => {
+    const session = agent("running");
+    const prevWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true });
+    useLiveSurfaceStore.setState({
+      open: true,
+      expanded: true,
+      sessionId: session.id,
+      surfaceId: "surf-1",
+    });
+    try {
+      renderWithClient(<ThreadHeader session={session} running={true} />, createMockClient(), {
+        withRouter: true,
+      });
+      const more = await screen.findByRole("button", { name: "More" });
+      expect((more as HTMLButtonElement).disabled).toBe(false);
+      expect(more.closest("[inert]")).toBeNull();
+      const threadToggle = screen.getByRole("button", { name: /Toggle details panel|panel/i });
+      expect((threadToggle as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.keyDown(more, { key: "Enter" });
+      const items = await screen.findAllByRole("menuitem");
+      expect(items.length).toBeGreaterThan(0);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: prevWidth, configurable: true });
+      useLiveSurfaceStore.setState({
+        open: false,
+        expanded: false,
+        sessionId: null,
+        surfaceId: null,
+      });
+    }
+  });
 });

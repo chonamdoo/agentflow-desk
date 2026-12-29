@@ -175,7 +175,7 @@ export function SessionRightStack({
   showOverview?: boolean;
   className?: string;
 }) {
-  const { lang } = useI18n();
+  const { t, lang } = useI18n();
   const locale = lang === "ko" ? "ko" : "en";
   const client = useClient();
   const session = useSession(sessionId);
@@ -371,7 +371,10 @@ export function SessionRightStack({
       });
     }
     const files = git.data?.files ?? [];
-    if (hasMeasuredDiff && (diffFiles.length > 0 || files.length > 0 || totalAdditions > 0 || totalDeletions > 0)) {
+    if (
+      hasMeasuredDiff &&
+      (diffFiles.length > 0 || files.length > 0 || totalAdditions > 0 || totalDeletions > 0)
+    ) {
       summaryItems.push({
         id: "diff",
         testId: "overview-row-diff",
@@ -465,9 +468,21 @@ export function SessionRightStack({
   const showStack = showOverview || Boolean(activePip);
   if (!showStack) return null;
 
+  const sessionStatusLabel = session
+    ? `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`
+    : null;
   const hostHeaderContent = (
     <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
-      <HostLocationRow projectId={session?.projectId ?? undefined} />
+      {sessionStatusLabel && (
+        <div
+          data-testid="overview-session-status"
+          className="flex min-h-8 items-center justify-between gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-2 py-1 text-[length:var(--t-2xs)]"
+        >
+          <span className="text-[var(--fg3)]">{locale === "ko" ? "상태" : "Status"}</span>
+          <span className="truncate font-medium text-[var(--fg)]">{sessionStatusLabel}</span>
+        </div>
+      )}
+      <HostLocationRow projectId={session?.projectId ?? undefined} sessionId={sessionId} />
       {pressureKind !== null && <HostResourceNote resources={hostResources} variant="stack" />}
       {showHostSection && (
         <HostServersSection
@@ -571,7 +586,6 @@ export function RightPanel({
   const locale = lang === "ko" ? "ko" : "en";
   const tab = useLayoutStore((s) => s.rightTab);
   const openTab = useLayoutStore((s) => s.openRightTab);
-  const toggleRight = useLayoutStore((s) => s.toggleRight);
   const child = useLayoutStore((s) => s.childThread);
   const sideChat = useLayoutStore((s) => s.sideChat);
   const closeSideChat = useLayoutStore((s) => s.closeSideChat);
@@ -702,6 +716,9 @@ export function RightPanel({
         : (tabs.find((item) => item.id === active)?.label ??
           (locale === "ko" ? "세부 정보" : "Details"));
 
+  const dockStatusLabel = session
+    ? `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`
+    : null;
   return (
     <NaraDock
       title={activeTitle}
@@ -767,8 +784,18 @@ export function RightPanel({
       }
     >
       <div className="flex h-full min-h-0 flex-col">
+        {dockStatusLabel && (
+          <div
+            data-testid="overview-session-status"
+            className="mx-[var(--s3u)] mt-[var(--s2u)] flex min-h-8 items-center justify-between gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-2 py-1 text-[length:var(--t-2xs)]"
+          >
+            <span className="text-[var(--fg3)]">{locale === "ko" ? "상태" : "Status"}</span>
+            <span className="truncate font-medium text-[var(--fg)]">{dockStatusLabel}</span>
+          </div>
+        )}
         <HostLocationRow
           projectId={session?.projectId ?? undefined}
+          sessionId={sessionId}
           className="px-[var(--s3u)] pt-[var(--s2u)]"
         />
         <div ref={observeBrowser} className="relative flex min-h-0 flex-1 flex-col">
@@ -797,7 +824,6 @@ export function RightPanel({
               sessionId={sideChat.sessionId}
               onClose={() => {
                 closeSideChat();
-                if (!hasWorkbench) toggleRight(false, sessionId);
                 noteClosed(sessionId, openedSideChat);
               }}
             />

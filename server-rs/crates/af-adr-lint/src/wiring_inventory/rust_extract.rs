@@ -317,7 +317,7 @@ impl RustFnVisitor {
     fn record_call(&mut self, line: usize, methods: Vec<String>, paths: Vec<String>) {
         for method in &methods {
             for path in &paths {
-                if let Some(norm) = normalize_api_path(path) {
+                if let Some(norm) = normalize_rust_local_api_path(path) {
                     self.calls.push(ClientHttpCall {
                         client: "gpui".to_string(),
                         method: method.clone(),
@@ -519,14 +519,46 @@ impl RustFnVisitor {
         }
     }
 
+    fn resolve_bot_scoped_tail_paths(&self, tail_expr: &Expr) -> Vec<String> {
+        let inner = self.resolve_paths(tail_expr);
+        if inner.is_empty() {
+            vec!["api/bots/{param}/{param}".to_string()]
+        } else {
+            inner
+                .into_iter()
+                .map(|tail| format!("api/bots/{{param}}/{}", tail.trim_start_matches('/')))
+                .collect()
+        }
+    }
+
     fn resolve_method_call_paths(&self, mc: &ExprMethodCall) -> Vec<String> {
         let name = mc.method.to_string();
         match name.as_str() {
-            "http_url" | "genui_url" | "url_with_optional_project" | "join" => {
+            "http_url" | "genui_url" | "url_with_optional_project" => {
                 if let Some(arg) = mc.args.first() {
                     return self.resolve_paths(arg);
                 }
                 Vec::new()
+            }
+            "join" => {
+                let Some(arg) = mc.args.first() else {
+                    return Vec::new();
+                };
+                let joined_args = self.resolve_paths(arg);
+                if joined_args.is_empty() {
+                    return Vec::new();
+                }
+                let raw_bases = self.resolve_paths(&mc.receiver);
+                if raw_bases.is_empty() {
+                    return Vec::new();
+                }
+                let mut out = Vec::with_capacity(raw_bases.len() * joined_args.len());
+                for base in &raw_bases {
+                    for rel in &joined_args {
+                        out.push(join_url_strings(base, rel));
+                    }
+                }
+                dedup_strings(out)
             }
             "session_url" => {
                 let tail_vals = mc
@@ -659,23 +691,11 @@ impl RustFnVisitor {
                     Some(Expr::Path(p)) if p.path.is_ident("None") => {
                         vec!["api/bots/{param}".to_string()]
                     }
-                    Some(Expr::Call(ec)) if is_some_call(ec) => {
-                        let inner = ec
-                            .args
-                            .first()
-                            .map(|a| self.resolve_paths(a))
-                            .unwrap_or_default();
-                        if inner.is_empty() {
-                            vec!["api/bots/{param}/{param}".to_string()]
-                        } else {
-                            inner
-                                .into_iter()
-                                .map(|tail| {
-                                    format!("api/bots/{{param}}/{}", tail.trim_start_matches('/'))
-                                })
-                                .collect()
-                        }
-                    }
+                    Some(Expr::Call(ec)) if is_some_call(ec) => ec
+                        .args
+                        .first()
+                        .map(|a| self.resolve_bot_scoped_tail_paths(a))
+                        .unwrap_or_else(|| vec!["api/bots/{param}/{param}".to_string()]),
                     _ => vec!["api/bots/{param}".to_string()],
                 }
             }
@@ -714,11 +734,23 @@ impl RustFnVisitor {
         {
             return self.resolve_paths(arg);
         }
-        if let Expr::Path(ep) = ec.func.as_ref()
-            && path_to_string(&ep.path).ends_with("Url::parse")
-            && let Some(arg) = ec.args.first()
-        {
-            return self.resolve_paths(arg);
+        if let Expr::Path(ep) = ec.func.as_ref() {
+            let fn_path = path_to_string(&ep.path);
+            if fn_path.ends_with("Url::parse")
+                && let Some(arg) = ec.args.first()
+            {
+                return self.resolve_paths(arg);
+            }
+            if matches!(
+                ep.path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .as_deref(),
+                Some("parse_loopback_http_url" | "parse_strict_ipv4_loopback_port_url")
+            ) {
+                return vec!["http://127.0.0.1/".to_string()];
+            }
         }
         Vec::new()
     }
@@ -866,11 +898,27 @@ impl RustFnVisitor {
                     }
                 }
             }
-            "send_agent_config_path" | "connector_send_json" | "send_json_path" => {
+            "send_agent_config_path"
+            | "connector_send_json"
+            | "send_json_path"
+            | "personal_send_json" => {
                 if let (Some(m_arg), Some(p_arg)) = (mc.args.iter().next(), mc.args.iter().nth(1)) {
                     let methods = self.resolve_methods(m_arg);
                     let paths = self.resolve_paths(p_arg);
                     if !methods.is_empty() && !paths.is_empty() {
+                        self.record_call(line, methods, paths);
+                    }
+                }
+            }
+            "parity_bot_json" => {
+                if let (Some(m_arg), Some(_bot_arg), Some(tail_arg)) = (
+                    mc.args.iter().next(),
+                    mc.args.iter().nth(1),
+                    mc.args.iter().nth(2),
+                ) {
+                    let methods = self.resolve_methods(m_arg);
+                    if !methods.is_empty() {
+                        let paths = self.resolve_bot_scoped_tail_paths(tail_arg);
                         self.record_call(line, methods, paths);
                     }
                 }
@@ -912,7 +960,10 @@ impl RustFnVisitor {
                     }
                 }
             }
-            "post_json" | "post_url_json" | "bots_send_import_preview" => {
+            "post_json"
+            | "post_url_json"
+            | "post_url_json_with_timeout"
+            | "bots_send_import_preview" => {
                 if let Some(target) = mc.args.first() {
                     let paths = self.resolve_paths(target);
                     if !paths.is_empty() {
@@ -1221,6 +1272,132 @@ fn parse_rust_method_name(text: &str) -> Option<&'static str> {
         "Method::PATCH" => Some("PATCH"),
         _ => None,
     }
+}
+
+fn is_local_relative_api_path(raw: &str) -> bool {
+    raw == "api" || raw == "/api" || raw.starts_with("api/") || raw.starts_with("/api/")
+}
+
+fn normalize_rust_local_api_path(raw: &str) -> Option<String> {
+    let clean = raw.trim().split(['?', '#']).next().unwrap_or("").trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if is_local_relative_api_path(clean) {
+        return normalize_api_path(clean);
+    }
+    if let Some(path) = strip_loopback_http_origin(clean)
+        && (path == "/api" || path.starts_with("/api/"))
+    {
+        return normalize_api_path(path);
+    }
+    None
+}
+
+fn has_url_scheme_or_protocol_relative(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("//") {
+        return true;
+    }
+    let Some(idx) = trimmed.find("://") else {
+        return false;
+    };
+    let scheme = &trimmed[..idx];
+    let mut bytes = scheme.bytes();
+    matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn url_origin_prefix(base: &str) -> Option<&str> {
+    let trimmed = base.trim();
+    let scheme_end = if let Some(rest) = trimmed.strip_prefix("//") {
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        return Some(&trimmed[..2 + auth_end]);
+    } else {
+        trimmed.find("://")? + 3
+    };
+    let rest = &trimmed[scheme_end..];
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    Some(&trimmed[..scheme_end + auth_end])
+}
+
+fn join_url_strings(base: &str, rel: &str) -> String {
+    let rel_trimmed = rel.trim();
+    if has_url_scheme_or_protocol_relative(rel_trimmed) {
+        return rel_trimmed.to_string();
+    }
+    let base_clean = base.trim().split(['?', '#']).next().unwrap_or("");
+    if rel_trimmed.starts_with('/') {
+        if let Some(origin) = url_origin_prefix(base_clean) {
+            return format!("{origin}{rel_trimmed}");
+        }
+        if is_local_relative_api_path(base_clean) {
+            return rel_trimmed.to_string();
+        }
+        return format!("{}{rel_trimmed}", base_clean.trim_end_matches('/'));
+    }
+    if base_clean.ends_with('/') {
+        return format!("{base_clean}{rel_trimmed}");
+    }
+    if let Some(origin) = url_origin_prefix(base_clean) {
+        if base_clean.len() == origin.len() {
+            return format!("{base_clean}/{rel_trimmed}");
+        }
+        let path = &base_clean[origin.len()..];
+        let prefix_len = path.rfind('/').map_or(0, |idx| idx + 1);
+        return format!("{origin}{}{rel_trimmed}", &path[..prefix_len]);
+    }
+    if is_local_relative_api_path(base_clean) {
+        let prefix_len = base_clean.rfind('/').map_or(0, |idx| idx + 1);
+        return format!("{}{rel_trimmed}", &base_clean[..prefix_len]);
+    }
+    format!("{base_clean}/{rel_trimmed}")
+}
+
+fn strip_loopback_http_origin(raw: &str) -> Option<&str> {
+    let rest = raw
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        .map(|_| &raw[7..])?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => return None,
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        let ipv6 = &after_bracket[..end];
+        let tail = &after_bracket[end + 1..];
+        if !tail.is_empty() && !is_valid_port_suffix(tail) {
+            return None;
+        }
+        ipv6
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if !is_valid_port(port) {
+            return None;
+        }
+        h
+    } else {
+        authority
+    };
+    if matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    ) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn is_valid_port(port: &str) -> bool {
+    port == "{param}" || port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_valid_port_suffix(tail: &str) -> bool {
+    tail.strip_prefix(':').is_some_and(is_valid_port)
 }
 
 fn append_to_all(target: &mut [String], suffix: &str) {

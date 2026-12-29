@@ -343,33 +343,30 @@ struct WorkspaceDrawer: ViewModifier {
 }
 
 struct RecentSessionsSheet: View {
+    @Environment(\.colorScheme) private var scheme
     let projects: ProjectsStore
     let workspaceContext: ProjectWorkspaceContext
     let onOpenSession: (ProjectSummary, ProjectSessionSummary) -> Void
     let onClose: () -> Void
-    @State private var recentFilter: ProjectConversationFilter = .all
     @State private var recentQuery = ""
     @State private var recentNeedsExpanded = false
     @State private var recentRunningExpanded = false
 
     var body: some View {
+        let palette = AgentFlowPalette.resolved(for: scheme)
         let projection = ProjectSessionProjection.build(
             projects: projects.state.projects,
             projectlessSessions: projects.state.projectlessSessions,
             notifications: workspaceContext.notifications,
             approvals: workspaceContext.approvals,
             query: recentQuery,
-            filter: recentFilter,
+            filter: .all,
             readNotificationIds: workspaceContext.readNotificationIds,
             lastReadAt: workspaceContext.lastReadAt
         )
         NaraSheet(title: "최근 대화", onClose: onClose) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                let hasActiveFilter = recentFilter != .all || !recentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                NaraConversationFilterCapsules(
-                    selected: $recentFilter,
-                    counts: projection.counts
-                )
+                let hasActiveFilter = !recentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 WorkspaceSearchField(text: $recentQuery, prompt: "대화 또는 승인 제목 검색") {}
                 if projection.items.isEmpty && !hasActiveFilter {
                     NaraNote(message: "최근 대화가 없어요.", tone: .neutral)
@@ -382,7 +379,6 @@ struct RecentSessionsSheet: View {
                             onOpenSession(project, session)
                         },
                         onResetFilter: hasActiveFilter ? {
-                            recentFilter = .all
                             recentQuery = ""
                         } : nil
                     )
@@ -393,13 +389,21 @@ struct RecentSessionsSheet: View {
                         NaraRow(
                             title: ProjectSessionProjection.displayTitle(for: entry.session),
                             subtitle: entry.project.name,
-                            trailingText: entry.isUnread ? "안 읽음" : entry.session.statusLabelKo,
+                            trailingText: nil,
                             state: entry.session.statusTone == .done ? .done : .normal,
                             action: {
                                 onOpenSession(entry.project, entry.session)
                             }
                         ) {
-                            Image(systemName: "bubble.left")
+                            ZStack(alignment: .topTrailing) {
+                                Image(systemName: "bubble.left")
+                                if entry.isUnread {
+                                    Circle()
+                                        .fill(palette.needs)
+                                        .frame(width: AgentFlowSpace.u2, height: AgentFlowSpace.u2)
+                                        .accessibilityLabel("안 읽음")
+                                }
+                            }
                         }
                     }
                 }
