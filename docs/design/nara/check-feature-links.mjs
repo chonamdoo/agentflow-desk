@@ -43,7 +43,7 @@ try {
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1708);
+    assert.equal(screens.length, 1711);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -172,6 +172,16 @@ try {
       await index.goto(legacy(id, "iPhone"));
       await index.waitForURL(url => url.pathname === catalog.pathname && decodeURIComponent(url.hash) === "#동작 대조");
     }
+    for (const alias of ["set", "review", "chat", "model"]) {
+      await index.goto(legacy(alias, "웹"));
+      await index.waitForURL(url => url.searchParams.get("platform") === "web");
+      assert.equal(await index.locator("#platform").inputValue(), "web", alias);
+    }
+    for (const [alias, screen] of [["ask_q", "answerTask"], ["=252", "answerChoices"]]) {
+      await index.goto(legacy(alias, "Android"));
+      await index.waitForURL(url => url.searchParams.get("platform") === "phone" && url.searchParams.get("screen") === screen);
+      await index.frameLocator("iframe").locator(".replyDock").waitFor();
+    }
     await index.goto(legacy("st_pair", "Mac"));
     await index.waitForURL(url => url.searchParams.get("platform") === "phone");
     await index.frameLocator("iframe").locator(".phone").waitFor();
@@ -190,7 +200,7 @@ try {
       assert.equal(refs.length, 1, label);
       assert.ok(byId.has(refs[0]), label);
       const link = new URL(byId.get(refs[0]), catalog);
-      if (steps.length) assert.equal(refs[0], "+detail" + number, label);
+      if (steps.length) assert.equal(refs[0], ({165: "+browser-answerTask", 552: "+browser-answerChoices"})[number] ?? "+detail" + number, label);
       const platform = link.searchParams.get("platform");
       if ([126, 277, 278, 507, 508, 509, 514, 515, 516, 541, 543].includes(number)) assert.equal(platform, "phone", label);
       for (const theme of themes) {
@@ -199,7 +209,7 @@ try {
         pending.push({ label, url, platform, target: link.searchParams.get("screen"), theme, steps });
       }
     }
-    const scenes = ["answerOne", "answerMany", "answerWrite", "answerLong", "answerSolo", "answerFold", "answerChoices", "answerDone", "answerClosed", "jump", "reading", "rendered", "packing", "packingError", "packed",
+    const scenes = ["answerOne", "answerMany", "answerWrite", "answerLong", "answerSolo", "answerTask", "answerFold", "answerChoices", "answerDone", "answerClosed", "jump", "reading", "rendered", "packing", "packingError", "packed",
       "schedule", "schedulePaused", "scheduleNew", "scheduleDetail",
       "updateEntry", "updates", "updateTools", "updateApp", "updateUnknown", "updateQuiet", "updateConfirm"];
     const features = [];
@@ -219,7 +229,7 @@ try {
         }
       }
     }
-    assert.equal(features.length, 254);
+    assert.equal(features.length, 264);
     pending.unshift(...features);
     pending.push(...jobs);
     async function verify() {
@@ -265,12 +275,17 @@ try {
             await frame.locator(target === "answerDone" ? ".replySent" : ".replyClosed").waitFor();
             assert.equal(await frame.locator(".replyDock").count(), 0, label);
             assert.equal(await frame.getByLabel("메시지", { exact: true }).inputValue(), "검색 결과를 표로 정리해 줘.", label);
-          } else if (target === "answerSolo" || target === "answerChoices") {
+          } else if (target === "answerTask" || target === "answerSolo" || target === "answerChoices") {
             const card = frame.locator(".replyDock");
             await card.waitFor();
             assert.equal(await card.getByRole("button", { name: /이전|다음/ }).count(), 0, label);
             const send = card.getByRole("button", { name: "보내기" });
             assert.ok(await send.isDisabled(), label);
+            if (target === "answerChoices") assert.ok(await card.locator("kbd").count() <= 9);
+            if (target === "answerTask") {
+              await card.getByRole("button", { name: "작업 보기" }).click();
+              await card.getByText(/호환 범위 확인 중/).waitFor();
+            }
             await card.getByRole("radio").last().click();
             await send.click();
             await frame.locator(".replySent").waitFor();
@@ -382,7 +397,15 @@ try {
             await frame.getByText(target === "schedulePaused" ? "예약 실행 켜짐" : "일시정지됨", { exact: true }).waitFor();
           }
         }
-        if (steps?.length) {
+        if (steps?.length && target.startsWith("answer")) {
+          const card = frame.locator(".replyDock");
+          for (const [operation, name, value] of steps) {
+            if (operation === "fill") await card.getByPlaceholder(name, { exact: true }).fill(value);
+            else if (operation === "see") await frame.locator(".replySent").filter({ hasText: name }).waitFor();
+            else await card.getByText(name, { exact: false }).first().click();
+          }
+          assert.equal(await card.count(), 0, label);
+        } else if (steps?.length) {
           const area = frame.locator('[data-detail="' + target.slice(6) + '"]');
           const start = await area.innerText();
           let previous = start;
@@ -409,7 +432,7 @@ try {
           await frame.locator(".flowScroll[inert]").waitFor();
           assert.equal(await frame.locator(".netline:visible").count(), 1, label);
         }
-        const selector = steps?.length ? '[data-detail="' + target.slice(6) + '"]'
+        const selector = steps?.length && !target.startsWith("answer") ? '[data-detail="' + target.slice(6) + '"]'
           : target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : ".stage,.phone";
         const content = frame.locator(selector).first();
         await content.waitFor().catch(error => {
