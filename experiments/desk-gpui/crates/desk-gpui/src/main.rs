@@ -10308,6 +10308,7 @@ impl DeskApp {
             let setup_unready =
                 provider_id.trim().is_empty() || self.setup_unready_for_provider(&provider_id);
             if setup_unready {
+                self.close_settings_overlay(None, cx);
                 open_setup_view(&mut self.setup_state, &mut self.center_mode);
                 let req = self
                     .backend
@@ -11379,6 +11380,7 @@ impl DeskApp {
         }
         self.settings_open = false;
         self.pending_settings_focus = false;
+        self.pending_settings_search_focus = false;
         self.settings_search_query.clear();
         self.settings_search_input.update(cx, |input, cx| {
             input.clear(cx);
@@ -11416,6 +11418,7 @@ impl DeskApp {
         if self.settings_single_column {
             self.settings_detail_open = false;
         }
+        self.pending_settings_focus = false;
         self.pending_settings_search_focus = true;
         cx.notify();
     }
@@ -13952,6 +13955,7 @@ impl DeskApp {
                 self.active_project_id = Some(project_id.clone());
                 self.sync_swarm_active_project(Some(project_id.clone()));
                 self.sync_self_improvement_project_scope();
+                self.close_settings_overlay(None, cx);
                 self.center_mode = CenterMode::Project;
                 self.last_workspace_mode = CenterMode::Project;
                 self.project_tab = ProjectTab::Chat;
@@ -20376,6 +20380,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenSetupView => {
+                self.close_settings_overlay(None, cx);
                 open_setup_view(&mut self.setup_state, &mut self.center_mode);
                 self.sync_setup_model_preview();
                 self.backend.fetch_setup_status(generation, true);
@@ -23887,7 +23892,7 @@ impl DeskApp {
         )
     }
 
-    fn root_modal_open(&self) -> bool {
+    fn non_settings_modal_open(&self) -> bool {
         self.show_new_session_modal
             || self.show_add_bot_modal
             || self.show_add_project_modal
@@ -23905,10 +23910,13 @@ impl DeskApp {
             || self.pending_starter_prompt.is_some()
             || self.remote_attach_progress.is_some()
             || self.limit_switch_modal.is_open()
-            || self.settings_open
             || self.usage_overlay.open
             || self.media_lightbox.is_open()
             || self.remote_access.is_modal_open()
+    }
+
+    fn root_modal_open(&self) -> bool {
+        self.non_settings_modal_open() || self.settings_open
     }
 
     fn toggle_diff_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -23952,6 +23960,7 @@ impl DeskApp {
     }
 
     fn focus_bots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_settings_overlay(Some(window), cx);
         self.center_mode = CenterMode::Bots;
         self.sync_sidebar_selection(cx);
         self.bots_pane
@@ -24439,6 +24448,10 @@ impl DeskApp {
             });
             self.thread_pane.update(cx, |pane, cx| {
                 pane.set_display_lang(resolved, cx);
+            });
+            self.mobile_pairing_view.update(cx, |view, cx| {
+                view.display_lang = resolved;
+                cx.notify();
             });
             cx.notify();
         }
@@ -28522,7 +28535,7 @@ impl DeskApp {
                             row.child(
                                 ui_components::render_settings_button(
                                     "settings-back",
-                                    "←",
+                                    ui_components::nara::UiCopyKey::SettingsBackToList.text(lang),
                                     palette,
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -28571,7 +28584,10 @@ impl DeskApp {
                             div()
                                 .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg2))
-                                .child("네이티브 폴더 선택 · 로컬 키체인 · Mac 로컬 브라우저 연동이 비활성화되어 있습니다."),
+                                .child(
+                                    ui_components::nara::UiCopyKey::SettingsRemoteLocalOnlyNotice
+                                        .text(lang),
+                                ),
                         )
                         .child(render_remote_local_only_badge(palette)),
                 );
@@ -31464,6 +31480,7 @@ impl Render for DeskApp {
         }
         if self.pending_settings_search_focus && self.settings_open {
             self.pending_settings_search_focus = false;
+            self.pending_settings_focus = false;
             if self.settings_return_focus.is_none() {
                 let current_focus = window.focused(cx);
                 let inside_settings = self.settings_focus.contains_focused(window, cx)
@@ -31480,8 +31497,7 @@ impl Render for DeskApp {
                 .read(cx)
                 .focus_handle
                 .focus(window);
-        }
-        if self.pending_settings_focus && self.settings_open {
+        } else if self.pending_settings_focus && self.settings_open {
             self.pending_settings_focus = false;
             if self.settings_return_focus.is_none() {
                 let current_focus = window.focused(cx);
@@ -32015,7 +32031,7 @@ impl Render for DeskApp {
             subscriptions,
             footer_height,
         } = self.shell_footer_layout(viewport_width, confirm_count);
-        if self.root_modal_open()
+        if self.non_settings_modal_open()
             || (self.settings_open
                 && self.open_subscription != Some(subscription_rail::Selection::All))
             || (!models_open && self.open_subscription == Some(subscription_rail::Selection::All))
@@ -32173,7 +32189,7 @@ impl Render for DeskApp {
                 let tab_mods = event.keystroke.modifiers;
                 if event.keystroke.key == "tab"
                     && !(tab_mods.control || tab_mods.alt || tab_mods.platform)
-                    && !this.root_modal_open()
+                    && !this.non_settings_modal_open()
                 {
                     if this.open_subscription.is_some() {
                         this.subscription_focus.cycle(window, tab_mods.shift);
@@ -32192,10 +32208,11 @@ impl Render for DeskApp {
                         && (this.show_settings_index()
                             || this.settings_pane.read(cx).active_field.is_none());
                     if !settings
-                        && !this.starter_surface_visible(cx)
-                        && !this.thread_question_dock_visible()
-                        && !this.inbox_detail_question_card_visible(cx)
-                        && !this.subscription_focus.rail_focused(window)
+                        && (this.settings_open
+                            || (!this.starter_surface_visible(cx)
+                                && !this.thread_question_dock_visible()
+                                && !this.inbox_detail_question_card_visible(cx)
+                                && !this.subscription_focus.rail_focused(window)))
                     {
                         return;
                     }
@@ -32203,6 +32220,33 @@ impl Render for DeskApp {
                         window.focus_prev();
                     } else {
                         window.focus_next();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "escape"
+                    && this.settings_open
+                    && !this.non_settings_modal_open()
+                {
+                    let show_index = this.show_settings_index();
+                    if !show_index && this.settings_pane.read(cx).active_field.is_some() {
+                        return;
+                    }
+                    if !show_index && this.settings_pane.read(cx).app_update.guide_open {
+                        this.settings_pane
+                            .update(cx, |pane, cx| pane.close_app_update_guide(cx));
+                    } else if this
+                        .settings_search_input
+                        .read(cx)
+                        .focus_handle
+                        .is_focused(window)
+                        && !this.settings_search_query.is_empty()
+                    {
+                        this.settings_search_input.update(cx, |input, cx| {
+                            input.clear(cx);
+                        });
+                    } else {
+                        this.back_from_settings(window, cx);
                     }
                     cx.stop_propagation();
                     return;
@@ -32307,6 +32351,7 @@ impl Render for DeskApp {
                 if this.is_active_context_general() {
                     return;
                 }
+                this.close_settings_overlay(Some(window), cx);
                 if !matches!(
                     this.center_mode,
                     CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
@@ -32448,6 +32493,11 @@ impl Render for DeskApp {
                     cx,
                 ))
             });
+        if let Some(overlay) =
+            self.render_settings_overlay(palette, viewport_width, viewport_height, cx)
+        {
+            root = root.child(overlay);
+        }
         if self.open_subscription.is_some() {
             root = root.child(self.subscription_popup(
                 &subscriptions,
@@ -32456,12 +32506,6 @@ impl Render for DeskApp {
                 window,
                 cx,
             ));
-        }
-
-        if let Some(overlay) =
-            self.render_settings_overlay(palette, viewport_width, viewport_height, cx)
-        {
-            root = root.child(overlay);
         }
         if self.show_new_session_modal {
             root = root.child(

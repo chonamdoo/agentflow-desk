@@ -18,7 +18,6 @@ use crate::theme::{ThemePalette, component_size, nara_layout, radius, space, typ
 use crate::ui_components::nara::{NaraDesktopTier, NaraDisplayLang, UiCopyKey};
 use crate::{SettingsLink, SettingsPage};
 
-const SETTINGS_MIN_OVERLAY_EDGE_PX: f32 = 320.0;
 const SETTINGS_SEARCH_INPUT_HEIGHT_PX: f32 = component_size::CONTROL_SM;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -28,7 +27,6 @@ pub(crate) struct SettingsOverlayLayout {
     pub(crate) width_px: f32,
     pub(crate) height_px: f32,
     pub(crate) nav_width_px: f32,
-    pub(crate) pane_count: u8,
 }
 
 pub(crate) fn compute_settings_overlay_layout(
@@ -36,12 +34,12 @@ pub(crate) fn compute_settings_overlay_layout(
     viewport_height: f32,
 ) -> SettingsOverlayLayout {
     let vw = if viewport_width.is_finite() {
-        viewport_width.max(SETTINGS_MIN_OVERLAY_EDGE_PX)
+        viewport_width.max(nara_layout::ZERO_PX)
     } else {
         nara_layout::SETTINGS_OVERLAY_WIDTH_PX
     };
     let vh = if viewport_height.is_finite() {
-        viewport_height.max(SETTINGS_MIN_OVERLAY_EDGE_PX)
+        viewport_height.max(nara_layout::ZERO_PX)
     } else {
         nara_layout::SETTINGS_OVERLAY_HEIGHT_PX
     };
@@ -51,22 +49,15 @@ pub(crate) fn compute_settings_overlay_layout(
         || vh <= nara_layout::SETTINGS_OVERLAY_SINGLE_COL_HEIGHT_PX;
     let margin = nara_layout::SETTINGS_OVERLAY_MARGIN_PX;
     let width_px = (vw - margin * 2.0)
-        .max(SETTINGS_MIN_OVERLAY_EDGE_PX)
+        .max(nara_layout::ZERO_PX)
         .min(nara_layout::SETTINGS_OVERLAY_WIDTH_PX);
     let height_px = (vh - margin * 2.0)
-        .max(SETTINGS_MIN_OVERLAY_EDGE_PX)
+        .max(nara_layout::ZERO_PX)
         .min(nara_layout::SETTINGS_OVERLAY_HEIGHT_PX);
     let nav_width_px = if single_column {
         width_px
     } else {
-        nara_layout::SETTINGS_OVERLAY_NAV_WIDTH_PX
-    };
-    let pane_count = if single_column {
-        1
-    } else if tier == NaraDesktopTier::Wide {
-        3
-    } else {
-        2
+        nara_layout::SETTINGS_OVERLAY_NAV_WIDTH_PX.min(width_px)
     };
     SettingsOverlayLayout {
         tier,
@@ -74,7 +65,6 @@ pub(crate) fn compute_settings_overlay_layout(
         width_px,
         height_px,
         nav_width_px,
-        pane_count,
     }
 }
 
@@ -169,7 +159,7 @@ pub(crate) fn render_settings_overlay_shell(
         .w(px(layout.width_px))
         .h(px(layout.height_px))
         .max_w_full()
-        .max_h(px(layout.height_px))
+        .max_h_full()
         .flex()
         .flex_row()
         .overflow_hidden()
@@ -626,24 +616,39 @@ mod tests {
     #[test]
     fn overlay_layout_folds_from_three_panes_to_one() {
         let wide = compute_settings_overlay_layout(1440.0, 900.0);
-        assert_eq!(wide.pane_count, 3);
+        assert_eq!(wide.tier, NaraDesktopTier::Wide);
         assert!(!wide.single_column);
         assert_eq!(wide.width_px, nara_layout::SETTINGS_OVERLAY_WIDTH_PX);
         assert_eq!(wide.height_px, nara_layout::SETTINGS_OVERLAY_HEIGHT_PX);
+        assert_eq!(
+            wide.nav_width_px,
+            nara_layout::SETTINGS_OVERLAY_NAV_WIDTH_PX
+        );
 
         let medium = compute_settings_overlay_layout(960.0, 720.0);
-        assert_eq!(medium.pane_count, 2);
+        assert_eq!(medium.tier, NaraDesktopTier::Medium);
         assert!(!medium.single_column);
         assert!(medium.width_px <= 960.0 - nara_layout::SETTINGS_OVERLAY_MARGIN_PX * 2.0);
+        assert!(medium.nav_width_px < medium.width_px);
 
         let narrow_w = compute_settings_overlay_layout(720.0, 640.0);
-        assert_eq!(narrow_w.pane_count, 1);
         assert!(narrow_w.single_column);
         assert_eq!(narrow_w.nav_width_px, narrow_w.width_px);
 
         let narrow_h = compute_settings_overlay_layout(900.0, 540.0);
-        assert_eq!(narrow_h.pane_count, 1);
         assert!(narrow_h.single_column);
+
+        let tiny = compute_settings_overlay_layout(280.0, 300.0);
+        assert!(tiny.single_column);
+        assert_eq!(
+            tiny.width_px,
+            280.0 - nara_layout::SETTINGS_OVERLAY_MARGIN_PX * 2.0
+        );
+        assert_eq!(
+            tiny.height_px,
+            300.0 - nara_layout::SETTINGS_OVERLAY_MARGIN_PX * 2.0
+        );
+        assert_eq!(tiny.nav_width_px, tiny.width_px);
     }
 
     #[test]

@@ -1489,6 +1489,7 @@ pub type ScopedPairCallback = Arc<dyn Fn(MobileScope, u64) + Send + Sync>;
 pub struct MobilePairingView {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
+    pub display_lang: crate::ui_components::nara::NaraDisplayLang,
     pub network: NetworkStatus,
     pub tailscale: Option<TailscaleStatus>,
     pub tailscale_error: Option<String>,
@@ -1551,6 +1552,7 @@ impl MobilePairingView {
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
+            display_lang: crate::ui_components::nara::NaraDisplayLang::Ko,
             network: NetworkStatus::default(),
             tailscale: None,
             tailscale_error: None,
@@ -1705,6 +1707,9 @@ impl MobilePairingView {
     }
 
     pub(super) fn confirm_tailscale_opt_in(&mut self, cx: &mut Context<Self>) {
+        if self.tailscale_busy || self.pair_busy || self.network.remote {
+            return;
+        }
         self.pending_tailscale_opt_in = false;
         let req_gen = self.begin_tailscale_toggle(true, cx);
         if let Some(cb) = self.on_toggle_tailscale_scoped.as_ref() {
@@ -2210,13 +2215,23 @@ impl MobilePairingView {
             ))
             .child(Self::render_pill_button(
                 SharedString::from("pair-hide-qr"),
-                crate::ui_components::nara::UiCopyKey::SettingsPhoneQrCancel
-                    .text(crate::ui_components::nara::NaraDisplayLang::Ko),
+                crate::ui_components::nara::UiCopyKey::SettingsPhoneQrHide.text(self.display_lang),
                 true,
                 palette,
                 |this, cx| this.hide_active_issuance(cx),
                 cx,
-            ));
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(
+                        crate::ui_components::nara::UiCopyKey::SettingsPhoneQrHideNotice
+                            .text(self.display_lang),
+                    ),
+            );
         if let Some(slot) = measure_slot {
             let slot_btns = Rc::clone(slot);
             action_row = action_row.on_children_prepainted(move |children, _, _| {
@@ -2427,6 +2442,7 @@ impl MobilePairingView {
         }
 
         if self.pending_tailscale_opt_in && !ts_enabled {
+            let lang = self.display_lang;
             let (confirm_bg, confirm_fg) = primary_action_style(palette, !is_busy);
             section = section.child(
                 div()
@@ -2446,17 +2462,19 @@ impl MobilePairingView {
                             .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child(crate::ui_components::nara::UiCopyKey::SettingsPhoneOptInTitle.text(
-                                crate::ui_components::nara::NaraDisplayLang::Ko,
-                            )),
+                            .child(
+                                crate::ui_components::nara::UiCopyKey::SettingsPhoneOptInTitle
+                                    .text(lang),
+                            ),
                     )
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.fg2))
-                            .child(crate::ui_components::nara::UiCopyKey::SettingsPhoneOptInBody.text(
-                                crate::ui_components::nara::NaraDisplayLang::Ko,
-                            )),
+                            .child(
+                                crate::ui_components::nara::UiCopyKey::SettingsPhoneOptInBody
+                                    .text(lang),
+                            ),
                     )
                     .child(
                         div()
@@ -2474,17 +2492,21 @@ impl MobilePairingView {
                                     .text_size(px(type_scale::legacy::T11_5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(confirm_fg)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_tailscale_opt_in(cx);
-                                    }))
-                                    .child(crate::ui_components::nara::UiCopyKey::SettingsPhoneOptInConfirm.text(
-                                        crate::ui_components::nara::NaraDisplayLang::Ko,
-                                    )),
+                                    .when(!is_busy, |btn| {
+                                        btn.cursor_pointer().on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.confirm_tailscale_opt_in(cx);
+                                            },
+                                        ))
+                                    })
+                                    .child(
+                                        crate::ui_components::nara::UiCopyKey::SettingsPhoneOptInConfirm
+                                            .text(lang),
+                                    ),
                             )
                             .child(Self::render_pill_button(
                                 SharedString::from("mobile-tailscale-optin-cancel-btn"),
-                                "취소",
+                                crate::ui_components::nara::UiCopyKey::SettingsCancel.text(lang),
                                 true,
                                 palette,
                                 |this, cx| this.cancel_tailscale_opt_in(cx),
