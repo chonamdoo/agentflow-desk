@@ -23,6 +23,7 @@ import { useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   AccountUnavailableNotice,
+  isAccountBlockedCode,
   reportAccountUnavailable,
   useChatAccountUnavailableForTurn,
 } from "@/components/composer/account-unavailable";
@@ -488,13 +489,14 @@ function AccountUnavailableCard({
   pending: boolean;
   onRetry: () => void;
 }) {
-  const unavailable = useChatAccountUnavailableForTurn(sessionId, retryTurnId);
+  const code = isAccountBlockedCode(item.error.code) ? item.error.code : "account_unavailable";
+  const unavailable = useChatAccountUnavailableForTurn(sessionId, retryTurnId, code);
   if (!unavailable) {
     return <PlainErrorCard item={item} pending={pending} onRetry={onRetry} />;
   }
   return (
     <div className="rounded-xl border border-status-failed/30 bg-status-failed/[0.06]">
-      <AccountUnavailableNotice sessionId={sessionId} />
+      <AccountUnavailableNotice sessionId={sessionId} code={code} />
     </div>
   );
 }
@@ -558,7 +560,7 @@ export function ErrorCard({ item, sessionId, retryTurnId }: ErrorCardProps) {
       />
     );
   }
-  if (item.error.code === "account_unavailable" && retryTurnId) {
+  if (isAccountBlockedCode(item.error.code) && retryTurnId) {
     return (
       <AccountUnavailableCard
         item={item}

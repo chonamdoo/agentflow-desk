@@ -2021,7 +2021,8 @@ pub async fn handle(
                                 .is_some_and(|(s, _, _)| s.auth_state == "ready");
                             let mut effective_acc_gen = acc_gen;
                             let mut acc = acc;
-                            let mut final_ok = match captured {
+                            let mut committed_verified = false;
+                            let final_ok = match captured {
                                 Some((_, ok, false)) => ok,
                                 other if !epoch_current => other.is_some_and(|(_, ok, _)| ok),
                                 other => {
@@ -2103,6 +2104,7 @@ pub async fn handle(
                                             && persist_outcome
                                                 == ProbePersistOutcome::DuplicateIdentity);
                                     let ok = persist_outcome == ProbePersistOutcome::Verified;
+                                    committed_verified = ok;
                                     if should_mark_codex_stale
                                         && let Some(stale_provider) = resolved
                                     {
@@ -2162,26 +2164,26 @@ pub async fn handle(
                                     ok
                                 }
                             };
-                            if final_ok
-                                && defer_quota_refresh_cell
-                                    .load(std::sync::atomic::Ordering::Acquire)
-                                && let Some(provider) = resolved
+                            if should_run_deferred_quota_refresh(
+                                committed_verified,
+                                defer_quota_refresh_cell.load(std::sync::atomic::Ordering::Acquire),
+                            ) && let Some(provider) = resolved
                             {
                                 let deferred_fresh =
                                     refresh_account_quota(provider, &acc, ctx, manual_refresh)
                                         .await
                                         .ok()
                                         .flatten();
-                                if deferred_fresh == Some(true)
-                                    && is_ready
-                                    && let Some(mut stored) =
-                                        read_probes_map(ctx.data_dir).remove(&acc_id)
-                                    && stored.auth_generation == Some(effective_acc_gen)
-                                {
-                                    stored.quota_status = Some("ok".to_string());
-                                    persist_probe_entry(ctx.data_dir, &acc_id, &stored);
+                                if deferred_fresh == Some(true) && is_ready {
+                                    let op_lock = ctx.state.account_op_lock(&acc_id);
+                                    let _op_guard = op_lock.lock().await;
+                                    let _ = crate::account_selection::update_probe_quota_status_if_ready(
+                                        ctx.data_dir,
+                                        &acc_id,
+                                        effective_acc_gen,
+                                        "ok",
+                                    );
                                 }
-                                final_ok = final_ok && deferred_fresh != Some(false);
                             }
                             if final_ok
                                 && is_ready
@@ -5253,6 +5255,10 @@ fn commit_probe_snapshot_checking_duplicate(
         Some(found) => ProbeCommitResult::Duplicate(found),
         None => ProbeCommitResult::Committed,
     }
+}
+
+fn should_run_deferred_quota_refresh(committed_verified: bool, deferred: bool) -> bool {
+    committed_verified && deferred
 }
 
 async fn persist_checked_probe_outcome_parts(
@@ -10336,5 +10342,13 @@ exit 1
             "unavailable"
         );
         assert!(codex_stale_gen["status"]["usage"]["limitingRemainingPercent"].is_null());
+    }
+
+    #[test]
+    fn deferred_quota_refresh_only_runs_when_probe_commit_verified() {
+        assert!(!super::should_run_deferred_quota_refresh(false, true));
+        assert!(!super::should_run_deferred_quota_refresh(true, false));
+        assert!(!super::should_run_deferred_quota_refresh(false, false));
+        assert!(super::should_run_deferred_quota_refresh(true, true));
     }
 }
