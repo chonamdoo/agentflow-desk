@@ -115,6 +115,11 @@ fn render(dynamic_id: &'static str) {
     crate::task_pane::render_primary_sidebar_row("wrapper-sidebar-id", icon, "row-label", true, None, palette);
     render_primary_sidebar_row_with_shortcut("wrapper-sidebar-shortcut-id", icon, "shortcut-label", false, None, Some("cmd-n"), palette);
     context_menu_container("wrapper-context-menu-id", palette);
+    context_menu_scroll_container("wrapper-scroll-id", height, scroll, palette);
+    context_menu_item_styled("wrapper-item-id", "menu-item-label", None, true, false, palette, cb);
+    composer_chrome_with_height("wrapper-height-id", parts, false, palette);
+    render_page_button("wrapper-page-id", button, palette, cb);
+    render_page_button(dynamic_id, text_button("ignored-button-label"), palette, cb);
     other_context_menu_container("wrong-context-menu-id", palette);
     secondary_btn(palette, "wrapper-secondary-btn-id", "secondary-label", false, cb);
     secondary_btn("not-ident-secondary", "ignored-after-str-secondary", "ignored", false, cb);
@@ -140,7 +145,7 @@ mod tests {
 }
 "#;
 
-const GPUI_VALID_IDS: [&str; 14] = [
+const GPUI_VALID_IDS: [&str; 18] = [
     "direct-gpui-id",
     "wrapper-tab-id",
     "wrapper-field-id",
@@ -148,6 +153,10 @@ const GPUI_VALID_IDS: [&str; 14] = [
     "wrapper-sidebar-id",
     "wrapper-sidebar-shortcut-id",
     "wrapper-context-menu-id",
+    "wrapper-scroll-id",
+    "wrapper-item-id",
+    "wrapper-height-id",
+    "wrapper-page-id",
     "wrapper-secondary-btn-id",
     "wrapper-small-btn-id",
     "wrapper-composer-id",
@@ -157,7 +166,7 @@ const GPUI_VALID_IDS: [&str; 14] = [
     "pane-chat-direct-id",
 ];
 
-const GPUI_IGNORED_IDS: [&str; 22] = [
+const GPUI_IGNORED_IDS: [&str; 24] = [
     "second-arg-label",
     "dynamic-second-arg",
     "wrong-prefix-id",
@@ -166,6 +175,8 @@ const GPUI_IGNORED_IDS: [&str; 22] = [
     "toolbar-label",
     "shortcut-label",
     "wrong-context-menu-id",
+    "menu-item-label",
+    "ignored-button-label",
     "secondary-label",
     "not-ident-secondary",
     "ignored-after-str-secondary",
