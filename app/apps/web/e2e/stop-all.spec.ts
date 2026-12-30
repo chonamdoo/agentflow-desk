@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, type Locator, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
 test("stopping everything says what is on and what stops, on a phone too", async ({
@@ -237,6 +237,7 @@ test("command palette opens the shared stop-all dialog and reflects stopped stat
 
 test("command palette keeps rows under a scrolled view and opens the last session by keyboard", async ({
   page,
+  browser,
 }) => {
   test.setTimeout(120_000);
   const server = await startE2eServer();
@@ -270,6 +271,68 @@ test("command palette keeps rows under a scrolled view and opens the last sessio
     await page.keyboard.press("Control+k");
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
+    const input = dialog.getByRole("combobox");
+    const list = page.locator("[cmdk-list]");
+    const readPaletteBounds = (
+      targetDialog: Locator,
+      opts: { expectedTop?: number; maxBottom?: number; minInputHeight?: number } = {},
+    ) =>
+      targetDialog.evaluate((el, limits) => {
+        const box = el.getBoundingClientRect();
+        const inputGroup = el.querySelector('[data-slot="input-group"]')?.getBoundingClientRect();
+        const inputEl = el.querySelector('[data-slot="command-input"]')?.getBoundingClientRect();
+        const listEl = el.querySelector<HTMLElement>("[cmdk-list]");
+        const listBox = listEl?.getBoundingClientRect();
+        if (!inputGroup || !inputEl || !listEl || !listBox) return null;
+        const limitBottom = limits.maxBottom ?? window.innerHeight;
+        return {
+          dialogInViewport:
+            box.top >= -1 &&
+            box.left >= -1 &&
+            box.right <= window.innerWidth + 1 &&
+            box.bottom <= limitBottom + 1,
+          normalTopKept:
+            limits.expectedTop !== undefined
+              ? Math.abs(box.top - limits.expectedTop) <= 1
+              : window.innerHeight < 900 || Math.abs(box.top - window.innerHeight / 3) <= 1,
+          inputInDialog:
+            inputGroup.top >= box.top - 1 &&
+            inputGroup.bottom <= box.bottom + 1 &&
+            inputGroup.height >= (limits.minInputHeight ?? 0),
+          inputContainsField:
+            inputEl.top >= inputGroup.top - 1 && inputEl.bottom <= inputGroup.bottom + 1,
+          listInDialog:
+            listBox.top >= inputGroup.bottom - 1 &&
+            listBox.bottom <= box.bottom + 1 &&
+            listBox.height > 0,
+          scrollable: listEl.scrollHeight > listEl.clientHeight,
+        };
+      }, opts);
+    const expectSelectedInView = (targetList: Locator, maxBottom?: number) =>
+      expect
+        .poll(() =>
+          targetList.evaluate((el, limit) => {
+            const box = el.closest('[data-slot="dialog-content"]')?.getBoundingClientRect();
+            const view = el.getBoundingClientRect();
+            const item = el.querySelector('[aria-selected="true"]')?.getBoundingClientRect();
+            if (!box || !item) return false;
+            return (
+              item.top >= view.top - 1 &&
+              item.bottom <= view.bottom + 1 &&
+              view.bottom <= box.bottom + 1 &&
+              box.bottom <= (limit ?? window.innerHeight) + 1
+            );
+          }, maxBottom),
+        )
+        .toBe(true);
+    const allBoundsOk = {
+      dialogInViewport: true,
+      normalTopKept: true,
+      inputInDialog: true,
+      inputContainsField: true,
+      listInDialog: true,
+      scrollable: true,
+    };
     for (const size of [
       { width: 500, height: 288 },
       { width: 320, height: 480 },
@@ -279,50 +342,19 @@ test("command palette keeps rows under a scrolled view and opens the last sessio
     ]) {
       await page.setViewportSize(size);
       await expect
-        .poll(
-          () =>
-            dialog.evaluate((el) => {
-              const box = el.getBoundingClientRect();
-              const inputWrap = el
-                .querySelector('[data-slot="command-input-wrapper"]')
-                ?.getBoundingClientRect();
-              const inputEl = el
-                .querySelector('[data-slot="command-input"]')
-                ?.getBoundingClientRect();
-              const listEl = el.querySelector<HTMLElement>("[cmdk-list]");
-              const listBox = listEl?.getBoundingClientRect();
-              if (!inputWrap || !inputEl || !listEl || !listBox) return null;
-              return {
-                dialogInViewport:
-                  box.top >= -1 &&
-                  box.left >= -1 &&
-                  box.right <= window.innerWidth + 1 &&
-                  box.bottom <= window.innerHeight + 1,
-                normalTopKept:
-                  window.innerHeight < 900 || Math.abs(box.top - window.innerHeight / 3) <= 1,
-                inputInDialog: inputWrap.top >= box.top - 1 && inputWrap.bottom <= box.bottom + 1,
-                inputContainsField:
-                  inputEl.top >= inputWrap.top - 1 && inputEl.bottom <= inputWrap.bottom + 1,
-                listInDialog:
-                  listBox.top >= inputWrap.bottom - 1 &&
-                  listBox.bottom <= box.bottom + 1 &&
-                  listBox.height > 0,
-                scrollable: listEl.scrollHeight > listEl.clientHeight,
-              };
-            }),
-          { message: `command palette bounds at ${size.width}x${size.height}` },
-        )
-        .toEqual({
-          dialogInViewport: true,
-          normalTopKept: true,
-          inputInDialog: true,
-          inputContainsField: true,
-          listInDialog: true,
-          scrollable: true,
-        });
+        .poll(() => readPaletteBounds(dialog), {
+          message: `command palette bounds at ${size.width}x${size.height}`,
+        })
+        .toEqual(allBoundsOk);
+      if (size.height === 288) {
+        await list.evaluate((el) => el.scrollTo(0, 300));
+        await expect.poll(() => list.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+        await input.press("End");
+        await expectSelectedInView(list);
+        await list.evaluate((el) => el.scrollTo(0, 0));
+        await input.press("Home");
+      }
     }
-    const input = dialog.getByRole("combobox");
-    const list = page.locator("[cmdk-list]");
     const rowsInView = () =>
       list.evaluate((el) => {
         const view = el.getBoundingClientRect();
@@ -347,24 +379,76 @@ test("command palette keeps rows under a scrolled view and opens the last sessio
       (await selected.getAttribute("data-value"))?.startsWith(`${last.purpose} `) ?? false;
     for (let i = 0; i < 60 && !(await isLast()); i++) await input.press("ArrowUp");
     expect(await isLast()).toBe(true);
-    await expect
-      .poll(() =>
-        list.evaluate((el) => {
-          const box = el.closest('[data-slot="dialog-content"]')?.getBoundingClientRect();
-          const view = el.getBoundingClientRect();
-          const item = el.querySelector('[aria-selected="true"]')?.getBoundingClientRect();
-          if (!box || !item) return false;
-          return (
-            item.top >= view.top - 1 &&
-            item.bottom <= view.bottom + 1 &&
-            view.bottom <= box.bottom + 1 &&
-            box.bottom <= window.innerHeight + 1
-          );
-        }),
-      )
-      .toBe(true);
+    await expectSelectedInView(list);
     await input.press("Enter");
     await expect(page).toHaveURL(new RegExp(`/sessions/${last.id}`));
+
+    const touchContext = await browser.newContext({
+      viewport: { width: 667, height: 375 },
+      hasTouch: true,
+      isMobile: true,
+      storageState: await page.context().storageState(),
+    });
+    try {
+      const touchPage = await touchContext.newPage();
+      await touchPage.goto(`${server.url}/inbox`);
+      await expect(touchPage.locator('[data-e810-shell="true"]')).toBeVisible();
+      expect(await touchPage.evaluate(() => window.matchMedia("(pointer: coarse)").matches)).toBe(
+        true,
+      );
+      await touchPage.keyboard.press("Control+k");
+      const touchDialog = touchPage.getByRole("dialog");
+      const touchInput = touchDialog.getByRole("combobox");
+      const touchList = touchPage.locator("[cmdk-list]");
+      await expect(touchDialog).toBeVisible();
+      await expect(touchInput).toBeFocused();
+      await expect
+        .poll(() => readPaletteBounds(touchDialog, { expectedTop: 16, minInputHeight: 44 }), {
+          message: "command palette touch bounds at 667x375",
+        })
+        .toEqual(allBoundsOk);
+
+      await touchPage.evaluate(() => {
+        const target = new EventTarget();
+        const vv = {
+          width: 667,
+          height: 200,
+          scale: 1,
+          offsetTop: 24,
+          offsetLeft: 0,
+          pageTop: 24,
+          pageLeft: 0,
+          addEventListener: target.addEventListener.bind(target),
+          removeEventListener: target.removeEventListener.bind(target),
+          dispatchEvent: target.dispatchEvent.bind(target),
+        };
+        Object.defineProperty(window, "visualViewport", {
+          configurable: true,
+          get: () => vv,
+        });
+        vv.dispatchEvent(new Event("resize"));
+        window.dispatchEvent(new Event("resize"));
+      });
+      await expect
+        .poll(
+          () =>
+            readPaletteBounds(touchDialog, {
+              expectedTop: 40,
+              maxBottom: 208,
+              minInputHeight: 44,
+            }),
+          { message: "command palette virtual viewport bounds at 667x200 offsetTop 24" },
+        )
+        .toEqual(allBoundsOk);
+      await touchInput.fill("chunk");
+      await expect(touchList.getByRole("option").first()).toContainText("chunked talk");
+      await touchList.evaluate((el) => el.scrollTo(0, 300));
+      await expect.poll(() => touchList.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+      await touchInput.press("End");
+      await expectSelectedInView(touchList, 208);
+    } finally {
+      await touchContext.close();
+    }
   } finally {
     await server.stop();
   }
