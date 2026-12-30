@@ -83,6 +83,7 @@ export function NotificationsRow() {
           </>
         ) : (
           <Switch
+            size="list"
             aria-label={t("setup.notifications.title")}
             checked={permission === "granted" && settings.notifications.browser}
             disabled={permission === "unsupported" || requesting}

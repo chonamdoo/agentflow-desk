@@ -4,12 +4,10 @@ import { useNavigate, useRouter } from "@tanstack/react-router";
 import { Loader2, MessageSquare, Mic } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { NaraItem, NaraList, NaraMark, NaraNote, NaraPage, NaraSteps } from "@/components/nara";
-import { localSttCanRun, useLocalStt } from "@/components/settings/local-whisper";
 import { useSettings } from "@/components/settings/settings-ui";
 import { ProjectSourcePicker } from "@/components/setup/add-project-dialog";
 import { SetupChecklist, useSetupStatus } from "@/components/setup/checklist";
 import { useClaudeSdkStatus, useInstallClaudeSdk } from "@/components/setup/claude-support";
-import { LocalWhisperCard } from "@/components/setup/local-whisper-card";
 import { NotificationsRow } from "@/components/setup/notifications-row";
 import { Button, EmptyView } from "@/components/ui/design-system";
 import {
@@ -25,8 +23,7 @@ import { useI18n } from "@/lib/i18n";
 import { isImeComposingEvent } from "@/lib/project-navigation-state";
 import { setupKey, snapshotKey, useSnapshotData } from "@/lib/queries";
 import { isSetupCompleted } from "@/lib/setup-compat";
-import { formatCombo, shortcut } from "@/lib/shortcuts";
-import { stt, tts } from "@/lib/voice/engines";
+import { stt } from "@/lib/voice/engines";
 
 const STEPS = [
   { label: "setup.step.tools", title: "setup.title.tools", hint: "setup.hint.tools" },
@@ -39,21 +36,12 @@ function Extras() {
   const { t } = useI18n();
   const readAloudId = useId();
   const browserStt = stt.supported;
-  const local = useLocalStt();
   return (
     <NaraList data-testid="setup-voice-list">
       <NaraItem
         icon={Mic}
         title={t("setup.dictation")}
-        sub={
-          browserStt
-            ? t("setup.dictationSupported", { shortcut: formatCombo(shortcut("dictate").combo) })
-            : t(
-                localSttCanRun(local.data)
-                  ? "setup.dictationUnsupported"
-                  : "setup.dictationUnsupportedSetup",
-              )
-        }
+        sub={t(browserStt ? "setup.dictationSupported" : "setup.dictationUnsupported")}
         action={
           <span
             className={
@@ -66,7 +54,6 @@ function Extras() {
           </span>
         }
       />
-      <LocalWhisperCard recommended={!browserStt} />
       <NaraItem
         icon={MessageSquare}
         title={t("setup.readAloudTitle")}
@@ -74,22 +61,13 @@ function Extras() {
         sub={t("setup.readAloudHint")}
         subId={`${readAloudId}-hint`}
         action={
-          <>
-            <Button
-              size="line"
-              variant="text"
-              disabled={!tts.supported}
-              onClick={() => tts.speak(t("setup.testSpeech"))}
-            >
-              {t("setup.test")}
-            </Button>
-            <Switch
-              aria-labelledby={`${readAloudId}-label`}
-              aria-describedby={`${readAloudId}-hint`}
-              checked={settings.voice.readAloud.enabled}
-              onCheckedChange={(enabled) => update({ voice: { readAloud: { enabled } } })}
-            />
-          </>
+          <Switch
+            size="list"
+            aria-labelledby={`${readAloudId}-label`}
+            aria-describedby={`${readAloudId}-hint`}
+            checked={settings.voice.readAloud.enabled}
+            onCheckedChange={(enabled) => update({ voice: { readAloud: { enabled } } })}
+          />
         }
       />
       <NotificationsRow />

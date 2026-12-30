@@ -1434,18 +1434,13 @@ export const enPages = {
   "setup.statusErrorHint": "Check the server connection, then press Re-check.",
   "setup.statusUnknown": "Not checked",
   "setup.dictation": "Dictation",
-  "setup.dictationSupported":
-    "Your browser supports speech to text. Press {shortcut} in the composer.",
+  "setup.dictationSupported": "Your browser supports speech to text.",
   "setup.dictationUnsupported":
-    "This browser has no speech recognition. Use local Whisper below, or a cloud engine in Settings.",
-  "setup.dictationUnsupportedSetup":
-    "This browser has no speech recognition. Pick a cloud engine in Settings, or set up local Whisper as described below.",
+    "This browser has no speech recognition. Choose Whisper or a cloud engine in Settings.",
   "setup.available": "Available",
   "setup.unavailable": "Unavailable",
   "setup.readAloudTitle": "Read final messages aloud",
   "setup.readAloudHint": "When a turn completes and you're in another tab.",
-  "setup.test": "Test",
-  "setup.testSpeech": "Hi! I'll read agent summaries like this.",
   "setup.fix.install": "Install",
   "setup.fix.login": "Sign in",
   "authRetry.provider": "Provider",

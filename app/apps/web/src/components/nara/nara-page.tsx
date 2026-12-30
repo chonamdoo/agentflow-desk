@@ -33,7 +33,7 @@ export function NaraPage({
       ref={ref}
       data-part="page"
       data-testid={testId}
-      className="flex h-dvh flex-col overflow-hidden bg-background text-[length:var(--t-body)] leading-normal tabular-nums tracking-[-0.012em] text-fg"
+      className="flex h-dvh flex-col overflow-hidden bg-background font-page text-[length:var(--t-body)] leading-normal tabular-nums tracking-[-0.012em] text-fg"
     >
       {bar ? (
         <div className="flex min-h-[var(--sz-control-lg)] shrink-0 items-center justify-end px-[var(--s4u)] short-page:min-h-[var(--sz-control-md)]">
@@ -65,7 +65,7 @@ export function NaraPage({
       </main>
       <footer
         data-testid={footerTestId}
-        className="grid shrink-0 justify-items-center gap-[var(--s2_5u)] border-t-[length:var(--border-hairline)] border-line px-[var(--s6u)] py-[var(--s3u)] max-[599px]:px-[var(--s4u)] short-page:py-[var(--s2u)] short-page:[&_[data-slot=note-reason]]:hidden"
+        className="grid shrink-0 justify-items-center gap-[var(--s2_5u)] border-t-[length:var(--border-hairline)] border-line px-[var(--s6u)] py-[var(--s3u)] max-[599px]:px-[var(--s4u)] short-page:py-[var(--s2u)] short-page:[&_[data-part=note]>span:first-child]:self-center"
       >
         {notice ? <div className={COLUMN}>{notice}</div> : null}
         <div className={`flex items-center gap-[var(--s3u)] ${COLUMN}`}>

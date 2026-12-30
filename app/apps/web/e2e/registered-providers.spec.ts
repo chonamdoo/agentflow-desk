@@ -34,7 +34,8 @@ test("setup and the connector catalog follow the provider list of a real server"
     expect(ids.length).toBeGreaterThan(0);
 
     await page.goto(server.launchUrl);
-    await expect(page.getByText("연결·채널", { exact: true }).first()).toBeVisible();
+    await page.getByTestId("sidebar-tools-btn").click();
+    await expect(page.getByRole("link", { name: "연결·채널" })).toBeVisible();
     await page.goto(`${server.url}/setup`);
     const list = page.getByTestId("setup-checklist");
     await expect(list.locator('[data-status="checking"]')).toHaveCount(0, { timeout: 60_000 });
@@ -45,13 +46,20 @@ test("setup and the connector catalog follow the provider list of a real server"
       .locator("[data-check]")
       .evaluateAll((els) => els.map((el) => [el.dataset.check ?? "", el.dataset.status ?? ""]));
     const providerRows = rows.filter(([id]) => id && ids.includes(id));
-    const inRegistryOrder = [...providerRows].sort(
-      ([a = ""], [b = ""]) => ids.indexOf(a) - ids.indexOf(b),
+    const statusOrder = [
+      "ready",
+      "deferred",
+      "login",
+      "check",
+      "failed",
+      "broken",
+      "missing",
+      "unknown",
+    ];
+    const order = statusOrder.flatMap((status) =>
+      ids.filter((id) => providerRows.some(([key, state]) => id === key && state === status)),
     );
-    expect(providerRows).toEqual([
-      ...inRegistryOrder.filter(([, status]) => status === "ready"),
-      ...inRegistryOrder.filter(([, status]) => status !== "ready"),
-    ]);
+    expect(providerRows.map(([id]) => id)).toEqual(order);
     await shot(page, "1-setup");
 
     const openCatalog = async () => {

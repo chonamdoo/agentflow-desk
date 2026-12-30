@@ -188,7 +188,7 @@ export function SetupChecklist() {
     ? data.checks.map((c) => ({ id: c.id, label: c.label, check: c }))
     : [
         ...registered.map((p) => ({ id: p.id, label: p.setupLabel || p.displayName || p.id })),
-        ...PENDING_TOOLS,
+        ...(unavailable ? [] : PENDING_TOOLS),
       ];
 
   const sortedRows = sortRows(rows, registeredIds, unavailable);
@@ -219,6 +219,7 @@ export function SetupChecklist() {
         (status !== "ready" || shadowedBroken > 0 || (isProvider && check.installed)),
     );
     const action = actionLabel(status, hasMore);
+    const rowAction = status === "ready" && shadowedBroken === 0 && hasMore;
     const open = hasMore && openId === id;
     const command = status === "ready" ? undefined : check?.fix?.command;
 
@@ -228,6 +229,7 @@ export function SetupChecklist() {
       <Fragment key={id}>
         <NaraItem
           data-check={id}
+          className={rowAction ? "[&>div:first-child]:relative" : undefined}
           data-state={check?.state ?? (unavailable ? "unknown" : "checking")}
           data-status={status}
           lead={<NaraMark state={view.mark} />}
@@ -238,16 +240,22 @@ export function SetupChecklist() {
           action={
             action ? (
               <Button
-                size="line"
-                variant="tonal"
+                size={rowAction ? "unstyled" : "line"}
+                variant={rowAction ? "unstyled" : "tonal"}
+                className={rowAction ? "nara-focus-inset absolute inset-0 cursor-pointer" : undefined}
+                title={rowAction ? t(action) : undefined}
                 data-testid="setup-tool-toggle"
                 aria-expanded={open}
                 aria-controls={open ? panelId : undefined}
                 aria-label={`${label} ${t(action)}`}
                 onClick={() => setOpenId(open ? null : id)}
               >
-                {t(action)}
-                <ChevronRight />
+                {!rowAction && (
+                  <>
+                    {t(action)}
+                    <ChevronRight />
+                  </>
+                )}
               </Button>
             ) : null
           }
