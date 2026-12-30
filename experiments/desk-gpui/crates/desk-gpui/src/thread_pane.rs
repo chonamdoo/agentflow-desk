@@ -2826,8 +2826,8 @@ pub struct ThreadPane {
     on_compact_session: Option<CompactSessionHandler>,
     on_update_compaction_policy: Option<UpdateSessionCompactionHandler>,
     on_export_thread: Option<ExportThreadHandler>,
-    working_started_at: Option<Instant>,
-    working_last_activity_at: Option<Instant>,
+    pub(crate) working_started_at: Option<Instant>,
+    pub(crate) working_last_activity_at: Option<Instant>,
     working_final_elapsed_ms: Option<u64>,
     working_details_expanded: bool,
     working_stopped_by_user: bool,
@@ -8120,6 +8120,8 @@ impl ThreadPane {
         self.folded_approvals.clear();
         self.pending_approvals_collapsed = false;
         self.pending_approvals_check_after_send.set(None);
+        self.stacked_cards_scroll_handle
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         self.work_items.clear();
         self.work_items_session_id = None;
         self.reset_work_items_session_ui_state();
@@ -13770,9 +13772,20 @@ impl Render for ThreadPane {
             .bg(rgb(palette.bg))
             .child({
                 let pane_h_cell = self.last_pane_height_px.clone();
+                let weak_pane = cx.entity().downgrade();
                 gpui::canvas(
-                    move |bounds, _, _| {
-                        pane_h_cell.set(f32::from(bounds.size.height));
+                    move |bounds, _, cx| {
+                        let next = f32::from(bounds.size.height);
+                        let prev = pane_h_cell.get();
+                        if (prev - next).abs() >= 0.5 {
+                            pane_h_cell.set(next);
+                            let weak_pane = weak_pane.clone();
+                            cx.defer(move |cx| {
+                                if let Some(pane) = weak_pane.upgrade() {
+                                    pane.update(cx, |_, cx| cx.notify());
+                                }
+                            });
+                        }
                     },
                     |_, _, _, _| {},
                 )
@@ -14122,7 +14135,6 @@ impl Render for ThreadPane {
                 && err.trim() == crate::model_picker::RESELECT_MODEL_KO;
             if !duplicate_unavailable {
                 let err_box = div()
-                    .mt(px(space::S2U))
                     .px(px(space::S3_5U))
                     .py(px(space::S2U))
                     .rounded(px(radius::MD))
@@ -14144,7 +14156,11 @@ impl Render for ThreadPane {
                     } else {
                         err_box.into_any_element()
                     };
-                root = root.child(centered_reading_row(err_row).flex_shrink_0());
+                root = root.child(
+                    centered_reading_row(err_row)
+                        .mt(px(space::S2U))
+                        .flex_shrink_0(),
+                );
             }
         }
 
@@ -14794,7 +14810,12 @@ impl Render for ThreadPane {
             && working_card
                 .as_ref()
                 .is_some_and(|card| card.subtask_count > 0);
-        let floating_dock = self.render_floating_dock(palette, cx);
+        let hide_floating_dock_for_compact_qdock = f32::from(window.viewport_size().height)
+            < crate::theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
+            && self.question_dock.active_payload.is_some();
+        let floating_dock = (!hide_floating_dock_for_compact_qdock)
+            .then(|| self.render_floating_dock(palette, cx))
+            .flatten();
         let compaction_bar = (!self.floating_dock_suppressed)
             .then(|| self.render_compaction_status_bar(palette, cx))
             .flatten();
@@ -14867,13 +14888,10 @@ impl Render for ThreadPane {
             }
             let viewport_h = f32::from(window.viewport_size().height);
             let has_pending_approval = !self.approval_cards().is_empty();
-            let working_card_critical = matches!(
-                working_card.visual_state,
-                WorkingVisualState::Failed | WorkingVisualState::Late
-            );
+            let working_card_is_failed = working_card.visual_state == WorkingVisualState::Failed;
             let suppress_redundant_working_card = !sheet_replaces_top_subagent_panel
                 && login.is_none()
-                && !working_card_critical
+                && !working_card_is_failed
                 && ((viewport_h < crate::theme::dim::legacy::D600
                     && (self.question_dock.active_payload.is_some() || has_pending_approval))
                     || (viewport_h < crate::theme::nara_layout::SIDEBAR_FOOTER_FOLD_HEIGHT_PX
@@ -14881,6 +14899,22 @@ impl Render for ThreadPane {
                         && has_pending_approval));
             if !suppress_redundant_working_card {
                 let login = login.map(|view| self.render_login_again(view, palette, cx));
+                let compact_failed = working_card_is_failed
+                    && viewport_h < crate::theme::dim::legacy::D600
+                    && !sheet_replaces_top_subagent_panel;
+                let working_card_el =
+                    render_working_card(&working_card, &callbacks, palette, false);
+                let working_card_node = if compact_failed {
+                    div()
+                        .id("thread-failed-working-card-scroll")
+                        .w_full()
+                        .max_h(px(component_size::CONTROL_MD + space::S2U))
+                        .overflow_y_scroll()
+                        .child(working_card_el)
+                        .into_any_element()
+                } else {
+                    working_card_el.into_any_element()
+                };
                 root = root.child(
                     div()
                         .w_full()
@@ -14892,12 +14926,23 @@ impl Render for ThreadPane {
                                 .overflow_hidden()
                         })
                         .when(!sheet_replaces_top_subagent_panel, |el| el.flex_shrink_0())
-                        .pt(px(space::S2U))
-                        .pb(px(space::S1U))
+                        .pt(px(if compact_failed {
+                            space::S1U
+                        } else {
+                            space::S2U
+                        }))
+                        .pb(px(if compact_failed {
+                            space::S0_5U
+                        } else {
+                            space::S1U
+                        }))
                         .bg(rgb(palette.bg))
-                        .child(div().w_full().flex_shrink_0().child(centered_reading_row(
-                            render_working_card(&working_card, &callbacks, palette, false),
-                        )))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_shrink_0()
+                                .child(centered_reading_row(working_card_node)),
+                        )
                         .when(sheet_replaces_top_subagent_panel, |col| {
                             col.children(self.render_subagent_panel(palette, cx).map(|panel| {
                                 centered_reading_row(
@@ -16018,20 +16063,16 @@ impl Render for ThreadPane {
                             .track_scroll(&self.approvals_scroll_handle)
                             .overflow_y_scroll()
                             .on_scroll_wheel(move |event: &ScrollWheelEvent, _, cx| {
-                                let max_h = f32::from(inner_scroll.max_offset().height);
-                                if max_h <= 0.0 {
-                                    return;
-                                }
                                 let dy = f32::from(
                                     event
                                         .delta
                                         .pixel_delta(px(THREAD_COMPOSER_LINE_HEIGHT_PX))
                                         .y,
                                 );
-                                let cur_y = f32::from(inner_scroll.offset().y);
-                                let can_scroll_up = dy > 0.0 && cur_y < -0.5;
-                                let can_scroll_down = dy < 0.0 && cur_y > -max_h + 0.5;
-                                if can_scroll_up || can_scroll_down {
+                                if desk_ui_kit::nara::question_dock::should_stop_scroll_wheel_propagation(
+                                    &inner_scroll,
+                                    dy,
+                                ) {
                                     cx.stop_propagation();
                                 }
                             })

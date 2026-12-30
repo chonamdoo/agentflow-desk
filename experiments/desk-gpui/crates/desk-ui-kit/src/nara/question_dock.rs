@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Div, ElementId, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement,
-    ScrollHandle, Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
-    rgb, rgba,
+    ScrollHandle, ScrollWheelEvent, Stateful, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder, px, rgb, rgba,
 };
 use serde_json::Value;
 
@@ -771,6 +771,16 @@ pub fn question_dock_max_card_height_px(window_height: f32) -> f32 {
         .max(nara_layout::QUESTION_DOCK_COLLAPSED_HEIGHT_PX)
 }
 
+pub fn should_stop_scroll_wheel_propagation(scroll: &ScrollHandle, dy: f32) -> bool {
+    let max_h = f32::from(scroll.max_offset().height);
+    if max_h <= 0.0 || dy.abs() <= f32::EPSILON {
+        return false;
+    }
+    let cur_y = f32::from(scroll.offset().y);
+    let prev_y = (cur_y - dy).clamp(-max_h, 0.0);
+    (dy > 0.0 && prev_y < -0.5) || (dy < 0.0 && prev_y > -max_h + 0.5)
+}
+
 pub fn question_dock_max_body_height_px(window_height: f32) -> f32 {
     if !window_height.is_finite() || window_height <= 0.0 {
         return nara_layout::QUESTION_DOCK_MAX_HEIGHT_PX
@@ -1250,6 +1260,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                     .flex_col()
                     .gap(px(space::S1U))
             } else {
+                let body_scroll = props.scroll_handle.clone();
                 div()
                     .id(ElementId::Name(format!("qdock-body-{slug}").into()))
                     .w_full()
@@ -1257,6 +1268,12 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                     .max_h(px(max_body_h))
                     .overflow_y_scroll()
                     .track_scroll(props.scroll_handle)
+                    .on_scroll_wheel(move |event: &ScrollWheelEvent, _, cx| {
+                        let dy = f32::from(event.delta.pixel_delta(px(type_scale::LH_BODY)).y);
+                        if should_stop_scroll_wheel_propagation(&body_scroll, dy) {
+                            cx.stop_propagation();
+                        }
+                    })
                     .flex()
                     .flex_col()
                     .gap(px(space::S2U))
@@ -1418,6 +1435,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                     .child(props.composer_input_slot)
             });
             if card_scroll {
+                let region_scroll = props.scroll_handle.clone();
                 let mut scroll_region = div()
                     .id(ElementId::Name(format!("qdock-scroll-{slug}").into()))
                     .w_full()
@@ -1430,6 +1448,12 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                         + space::S0_5U))
                     .overflow_y_scroll()
                     .track_scroll(props.scroll_handle)
+                    .on_scroll_wheel(move |event: &ScrollWheelEvent, _, cx| {
+                        let dy = f32::from(event.delta.pixel_delta(px(type_scale::LH_BODY)).y);
+                        if should_stop_scroll_wheel_propagation(&region_scroll, dy) {
+                            cx.stop_propagation();
+                        }
+                    })
                     .flex()
                     .flex_col()
                     .gap(px(space::S1U))
