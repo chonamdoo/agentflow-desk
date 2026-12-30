@@ -1379,6 +1379,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "sideChat.loadError": "물어본 대화를 불러오지 못했어요",
   "sideChat.emptyBody":
     "지금 대화 내용을 읽을 수 있지만 파일은 바꾸지 않아요. 하던 작업은 계속돼요.",
+  "setup.steps": "초기 설정 단계",
   "setup.step.tools": "도구 연결",
   "setup.step.extras": "음성·알림",
   "setup.step.project": "첫 프로젝트",
@@ -1417,26 +1418,23 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.continueAnyway": "그냥 계속하기",
   "setup.continue": "다음",
   "setup.saveError": "설정을 저장하지 못했어요",
-  "setup.saveErrorHint": "서버 연결을 확인하고 다시 시도하세요.",
+  "setup.saveErrorHint": "아직 초기 설정 화면이에요. 연결을 확인하고 다시 시도하세요.",
   "setup.saveRetry": "다시 시도",
   "setup.statusError": "도구 상태를 확인하지 못했어요",
-  "setup.statusErrorHint": "서버 연결을 확인한 뒤 ‘다시 확인’을 누르세요.",
+  "setup.statusErrorHint": "서버 연결을 확인한 뒤 다시 확인을 누르세요.",
   "setup.statusUnknown": "확인하지 못함",
   "setup.dictation": "음성 받아쓰기",
-  "setup.dictationSupported":
-    "이 브라우저는 음성 인식을 지원합니다. 입력창에서 {shortcut}을(를) 누르세요.",
+  "setup.dictationSupported": "이 브라우저에서 쓸 수 있어요 · {shortcut}",
   "setup.dictationUnsupported":
     "이 브라우저는 음성 인식을 지원하지 않습니다. 아래의 로컬 Whisper를 사용하거나 설정에서 클라우드 엔진을 선택하세요.",
   "setup.dictationUnsupportedSetup":
     "이 브라우저는 음성 인식을 지원하지 않습니다. 설정에서 클라우드 엔진을 선택하거나, 아래 안내대로 로컬 Whisper를 준비하세요.",
   "setup.available": "사용 가능",
   "setup.unavailable": "사용 불가",
-  "setup.readAloudTitle": "최종 응답 소리 내어 읽기",
-  "setup.readAloudHint": "턴이 완료되었을 때 다른 탭에 있는 경우 읽어 줍니다.",
+  "setup.readAloudTitle": "답변 읽어 주기",
+  "setup.readAloudHint": "다른 탭에 있을 때 끝난 답변을 읽어요",
   "setup.test": "테스트",
   "setup.testSpeech": "안녕하세요! 에이전트 요약을 이렇게 읽어 드립니다.",
-  "setup.extrasFootnote":
-    "네 가지 항목 모두 나중에 설정에서 변경할 수 있습니다. 여기서 켜 두면 에이전트가 확인을 요청할 때 바로 알림을 받을 수 있습니다.",
   "setup.fix.install": "설치",
   "setup.fix.login": "로그인",
   "authRetry.provider": "도구",
@@ -3001,13 +2999,10 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.notifications.reloadHint": "방금 허용했다면 페이지를 새로고침해 주세요.",
   "setup.notifications.insecureHint":
     "브라우저는 보안 페이지에서만 알림을 허용해요. 지금은 일반 http 주소예요. 알림을 받으려면 Nara를 실행하는 컴퓨터에서 여세요.",
-  "setup.notifications.defaultHint":
-    "다른 탭을 보고 있을 때도 에이전트가 도움이 필요하면 알려 줘요.",
-  "setup.notifications.allowed": "허용됨",
+  "setup.notifications.defaultHint": "답이 필요하거나 작업이 끝나면 알려요",
   "setup.notifications.unavailable": "사용 불가",
   "setup.notifications.blocked": "차단됨",
   "setup.notifications.checkAgain": "다시 확인",
-  "setup.notifications.allow": "허용",
   "setup.notifications.blockedNote":
     "Nara는 브라우저나 OS의 차단을 자동으로 풀 수 없어요. 알림이 꺼져 있어도 확인함 숫자로 알려 줘요.",
   "browser.unavailableTitle": "이 서버에서는 브라우저 화면을 쓸 수 없어요",

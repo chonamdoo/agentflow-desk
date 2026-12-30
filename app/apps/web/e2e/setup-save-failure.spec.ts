@@ -212,6 +212,17 @@ test.describe("setup save failure", () => {
     await primary.click();
     await expect(page.getByTestId("setup-project")).toBeVisible();
     await expectFits(page, "reopened-project");
+    const steps = page.getByTestId("setup-stepper").getByRole("button");
+    await steps.nth(1).focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByTestId("setup-voice-list")).toBeVisible();
+    await expect(steps.nth(2)).toBeDisabled();
+    await steps.nth(0).click();
+    await expect(page.getByTestId("setup-checklist")).toBeVisible();
+    await expect(steps.nth(0)).toHaveAttribute("aria-current", "step");
+    await primary.click();
+    await primary.click();
+    await expect(page.getByTestId("setup-project")).toBeVisible();
     await primary.click();
     await expect(page.getByRole("dialog")).toBeVisible();
     await page.keyboard.press("Escape");

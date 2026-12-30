@@ -13,6 +13,7 @@
 @custom-variant touch (@media (hover: none));
 
 @custom-variant short-viewport (@media (max-height: 540px));
+@custom-variant short-page (@media (max-height: 560px));
 @custom-variant compact-navigation {
   @media (max-width: 720px) {
     @slot;
@@ -1553,34 +1554,6 @@
       inset 0 1px 0 var(--hl),
       inset 0 0 0 1px var(--line-2);
   }
-  .wlist {
-    border-radius: var(--r-lg);
-    background: var(--s1);
-    overflow: hidden;
-    box-shadow:
-      inset 0 1px 0 var(--hl),
-      inset 0 0 0 1px var(--line),
-      var(--lift-1);
-  }
-  .wrow {
-    display: grid;
-    grid-template-columns: 26px minmax(0, 1fr) auto;
-    gap: 15px;
-    align-items: center;
-    padding: 15px 19px;
-    box-shadow: inset 0 -1px 0 var(--line);
-  }
-  .wrow:last-child {
-    box-shadow: none;
-  }
-  .wrow.sub {
-    padding-left: 45px;
-  }
-  .wrow > .ic {
-    --od-icon-size: 20px;
-    color: var(--fg4);
-    justify-self: center;
-  }
   .mk {
     inline-size: var(--s6u);
     block-size: var(--s6u);
@@ -1605,62 +1578,6 @@
   .mk[data-r="skip"] {
     background: var(--s2);
     color: var(--fg4);
-  }
-
-  .step {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-  .step-i {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 7px 15px;
-    border-radius: var(--r-pill);
-    font-size: var(--t-ui);
-    color: var(--fg3);
-    white-space: nowrap;
-  }
-  .step-i[data-s="now"] {
-    background: var(--s2);
-    color: var(--fg);
-    font-weight: 600;
-    box-shadow:
-      inset 0 1px 0 var(--hl),
-      inset 0 0 0 1px var(--line);
-  }
-  .step-i[data-s="done"] {
-    color: var(--fg2);
-  }
-  .step-n {
-    inline-size: var(--s6u);
-    block-size: var(--s6u);
-    border-radius: 50%;
-    flex: none;
-    display: grid;
-    place-items: center;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--fg4);
-    box-shadow: inset 0 0 0 1px var(--line-2);
-  }
-  .step-i[data-s="now"] .step-n {
-    background: var(--ember);
-    color: var(--ember-ink);
-    font-weight: 700;
-    box-shadow: none;
-  }
-  .step-i[data-s="done"] .step-n {
-    color: var(--done);
-    box-shadow: none;
-    --od-icon-size: 19px;
-  }
-  .step-l {
-    inline-size: 38px;
-    block-size: 1px;
-    background: var(--line-2);
-    flex: none;
   }
 
   .pick {

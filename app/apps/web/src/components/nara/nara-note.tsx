@@ -10,6 +10,7 @@ export function NaraNote({
   tone = "info",
   icon,
   count,
+  iconAlign = "center",
   action,
   actionLabel,
   testId,
@@ -21,6 +22,7 @@ export function NaraNote({
   tone?: NaraNoteTone;
   icon?: ReactNode;
   count?: number;
+  iconAlign?: "center" | "start";
   action?: ReactNode;
   actionLabel?: string;
   testId?: string;
@@ -31,6 +33,7 @@ export function NaraNote({
     <div
       data-part="note"
       data-tone={tone}
+      data-surface="lift"
       data-testid={testId}
       role={tone === "failed" ? "alert" : "status"}
       className={cn(
@@ -41,6 +44,7 @@ export function NaraNote({
       <span
         className={cn(
           "grid size-5 shrink-0 place-items-center",
+          iconAlign === "start" && "self-start",
           tone === "failed" ? "text-[var(--failed)]" : "text-[var(--fg3)]",
         )}
       >
@@ -67,7 +71,11 @@ export function NaraNote({
             </span>
           )}
         </div>
-        {reason && <div className="text-[length:var(--t-ui)] text-[var(--fg3)]">{reason}</div>}
+        {reason && (
+          <div data-slot="note-reason" className="text-[length:var(--t-ui)] text-[var(--fg3)]">
+            {reason}
+          </div>
+        )}
       </div>
       {action ??
         (actionLabel && onAction && (
