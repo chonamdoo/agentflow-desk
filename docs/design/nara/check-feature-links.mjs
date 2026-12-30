@@ -1899,7 +1899,7 @@ try {
         assert.equal(refs.length, 0, label);
         continue;
       }
-      assert.ok(refs.length > 0 && ["시안 동작 확인", "일부 확인"].includes(state), label);
+      assert.ok(refs.length > 0 && ["시안 동작 확인", "일부 확인", "시안 연결"].includes(state), label);
       for (const theme of themes) {
         const url = new URL(href.replace("THEME", theme), catalog);
         assert.equal(url.pathname, new URL("Nara-설정-비교.html", catalog).pathname, label);
