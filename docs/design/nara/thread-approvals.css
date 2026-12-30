@@ -283,12 +283,16 @@
   }
 
   .phoneMain[data-approvals-mode="1"] .historyLog article {
-    padding-block: var(--s0_5u);
+    padding-block: 0;
   }
 
   .phoneMain[data-approvals-mode="1"] .historyLog .mine {
     margin-bottom: var(--s1u);
     padding-block: var(--s1u);
+  }
+
+  .phoneMain[data-approvals-mode="1"] .historyLog .mine:last-child {
+    margin-bottom: 0;
   }
 
   .naraApprovalsDock {

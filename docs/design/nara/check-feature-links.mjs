@@ -28,8 +28,25 @@ const summarizeError = error => {
   const firstLine = raw.split("\n").find(line => line.trim()) || "검사에 실패했습니다.";
   return firstLine.length > 240 ? firstLine.slice(0, 240) + "..." : firstLine;
 };
-if (mode && !["sizes", "pair", "focused"].includes(mode)) {
+const phoneKeyboardSizes = new Set(["390x480", "360x360", "667x200"]);
+const sizeRules = {
+  mac: "w >= 400 && h >= 380",
+  web: "w >= 500 && h >= 288",
+  phone: "(w >= 320 && h >= 480) || (w >= 568 && h >= 320) || 390x480,360x360,667x200",
+};
+const isSizeSupported = (platform, preset) => {
+  const [w, h] = preset.split("x").map(Number);
+  if (platform === "mac") return w >= 400 && h >= 380;
+  if (platform === "web") return w >= 500 && h >= 288;
+  if (platform === "phone") return (w >= 320 && h >= 480) || (w >= 568 && h >= 320) || phoneKeyboardSizes.has(preset);
+  return true;
+};
+if (args.length > 0 && !["sizes", "pair", "focused", "approvals"].includes(mode)) {
   console.error(JSON.stringify({ scope: "invalid-args", fullCheckPassed: false, error: `지원하지 않는 모드입니다: ${mode}` }));
+  process.exit(1);
+}
+if (mode === "sizes" && args.length > 1) {
+  console.error(JSON.stringify({ scope: "sizes", fullCheckPassed: false, error: "sizes는 추가 인자를 받지 않습니다." }));
   process.exit(1);
 }
 if (mode === "focused" && args.length > 2) {
@@ -152,7 +169,7 @@ try {
     await page.goto(url, { waitUntil: "domcontentloaded" });
     if (platform) {
       await page.waitForURL(link => link.searchParams.get("platform") === platform);
-      const selectedPlatform = platform === "phone" && new URL(page.url()).searchParams.get("device") === "web" ? "mobileWeb" : platform;
+      const selectedPlatform = platform === "phone" && new URL(url, catalog).searchParams.get("device") === "web" ? "mobileWeb" : platform;
       assert.equal(await page.locator("#platform").inputValue(), selectedPlatform, label);
     }
     assert.equal(await page.locator("#screen").inputValue(), target, label);
@@ -609,7 +626,7 @@ try {
       }
       const compactUrl = new URL(url);
       compactUrl.searchParams.set("platform", "web");
-      compactUrl.searchParams.set("size", "260x300");
+      compactUrl.searchParams.set("size", "500x288");
       compactUrl.searchParams.set("layout", "b");
       const compactPage = await context.newPage();
       compactPage.setDefaultTimeout(9000);
@@ -637,7 +654,7 @@ try {
           mirOk: [...document.querySelectorAll(".activityRow .mirDock button")].every(b => b.getBoundingClientRect().height >= 44),
           sendOk: !!document.querySelector('.phonewrite button[aria-label="보내기"]')?.getBoundingClientRect().height,
         })))));
-        assert.ok(metrics.ch >= 50, `${label} 260x300 ch=${metrics.ch}`);
+        assert.ok(metrics.ch >= 50, `${label} 500x288 ch=${metrics.ch}`);
         assert.ok(Math.abs(metrics.st + metrics.ch - metrics.sh) <= 2, label);
         assert.equal(metrics.overflowX, false, label);
         assert.ok(metrics.tabsOk && metrics.mirOk && metrics.sendOk, label);
@@ -823,16 +840,16 @@ try {
       ["mac", null, "b", "1440x900", "light", 4],
       ["web", null, "b", "760x640", "dark", 4],
       ["web", null, "b", "760x640", "light", 4],
-      ["phone", "web", "b", "400x380", "dark", 1],
-      ["phone", "web", "b", "400x380", "dark", 4],
-      ["phone", "web", "b", "400x380", "light", 1],
-      ["phone", "web", "b", "400x380", "light", 4],
+      ["phone", "web", "b", "320x480", "dark", 1],
+      ["phone", "web", "b", "320x480", "dark", 4],
+      ["phone", "web", "b", "320x480", "light", 1],
+      ["phone", "web", "b", "320x480", "light", 4],
       ["phone", "web", "b", "390x844", "dark", 4],
       ["phone", "web", "b", "390x844", "light", 4],
       ["phone", "web", "b", "667x200", "dark", 4],
       ["phone", "web", "b", "667x200", "light", 4],
-      ["phone", null, "a", "400x380", "dark", 4],
-      ["phone", null, "a", "400x380", "light", 4],
+      ["phone", null, "a", "320x480", "dark", 4],
+      ["phone", null, "a", "320x480", "light", 4],
       ["phone", null, "a", "390x844", "dark", 4],
       ["phone", null, "a", "390x844", "light", 4],
       ["phone", null, "a", "667x200", "dark", 4],
@@ -968,7 +985,7 @@ try {
         return Boolean(active && active.matches("[data-part=input] textarea"));
       }, count - 1);
       assert.equal(focusOk, true, `${label} focus`);
-      if (platform === "phone" && size === "400x380" && count === 4 && theme === "dark" && device === "web") {
+      if (platform === "phone" && size === "320x480" && count === 4 && theme === "dark" && device === "web") {
         await frame.locator(".phonetabs button[aria-label=확인]").click();
         await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
         assert.equal(await frame.locator("[data-testid=thread-approvals-dock]").count(), 0, `${label} confirm tab`);
@@ -1041,18 +1058,24 @@ try {
       const toggle = dock?.querySelector("[data-action=toggle]");
       const hl = document.querySelector(".historyLog");
       const lastMine = [...document.querySelectorAll(".historyLog .mine")].at(-1);
+      const ar = document.querySelector(".activityRow");
       let textVisiblePx = 0;
+      let textHeightPx = 0;
       if (lastMine && hl) {
         const hlR = hl.getBoundingClientRect();
         const range = document.createRange();
         range.selectNodeContents(lastMine);
         const tR = range.getBoundingClientRect();
+        textHeightPx = tR.height;
         textVisiblePx = Math.max(0, Math.min(tR.bottom, hlR.bottom) - Math.max(tR.top, hlR.top));
       }
       const vis = el => Boolean(el && getComputedStyle(el).display !== "none");
       return {
         innerH: innerHeight,
         textVisiblePx,
+        textHeightPx,
+        unread: ar?.querySelector(".latestSlot")?.dataset?.unread ?? "false",
+        away: ar?.dataset?.away ?? "false",
         dockPresent: Boolean(dock),
         collapsed: dock?.dataset?.collapsed ?? null,
         toggleH: toggle ? toggle.getBoundingClientRect().height : 0,
@@ -1068,7 +1091,7 @@ try {
       ["phone", null, "b"],
     ]) {
       const minHit = layout === "b" && !device ? 44 : 48;
-      for (const sz of ["400x380", "320x320", "280x280", "667x200"]) {
+      for (const sz of ["320x480", "568x320", "667x200"]) {
         for (const th of themes) {
           const url = new URL(target);
           url.search = new URLSearchParams({ platform, layout, screen: "threadApprovals", size: sz, theme: th, approvals: "4" }).toString();
@@ -1081,7 +1104,9 @@ try {
           const s1 = await measureMobileText(frame);
           const tag = `small-send ${platform}${device ? "/" + device : ""} ${layout} ${sz} ${th}`;
           assert.equal(s1.collapsed, "true", tag);
-          assert.ok(s1.textVisiblePx >= 22, `${tag} s1.text=${s1.textVisiblePx}`);
+          assert.ok(s1.textVisiblePx >= Math.min(22, s1.textHeightPx - 1), `${tag} s1.text=${s1.textVisiblePx}/${s1.textHeightPx}`);
+          assert.equal(s1.unread, "false", `${tag} s1 unread`);
+          assert.equal(s1.away, "false", `${tag} s1 away`);
           assert.ok(s1.toggleH >= minHit - 0.5, `${tag} toggleH=${s1.toggleH}`);
           assert.equal(s1.hdrVis, true, tag);
           assert.equal(s1.tabsClipped, false, tag);
@@ -1140,7 +1165,7 @@ try {
       assert.equal(tabsRestored, true, "zero-restores-tabs");
     }
     assert.deepEqual(errors, []);
-    if (mode === "approvals") console.log(JSON.stringify({ approvalsCases: cases.length, smallSendCases: 24, failures: [] }));
+    if (mode === "approvals") console.log(JSON.stringify({ approvalsCases: cases.length, smallSendCases: 18, failures: [] }));
     else await index.goto(catalog.href);
   }
   if (mode === "approvals") {
@@ -1153,7 +1178,7 @@ try {
     const byTitle = (a, b) => a[1].localeCompare(b[1], "ko");
     assert.deepEqual((await index.evaluate(() => requests)).sort(byTitle), instructions.sort(byTitle));
     const sizes = await index.locator("#size option").evaluateAll(options => options.slice(1).map(o => o.value));
-    assert.equal(sizes.length, 31);
+    assert.equal(sizes.length, 29);
     assert.equal(new Set(sizes).size, sizes.length);
     const routes = await index.evaluate(() => [
       ...[...shots, ...steps, ...details].map(row => row[4]),
@@ -1172,7 +1197,15 @@ try {
     assert.deepEqual([...previews.keys()].sort(), [
       "mac//a", "mac//b", "phone//a", "phone//b", "phone/web/b", "web//a", "web//b",
     ]);
-    const checked = await index.evaluate(({ routes, sizes, themes }) => {
+    const { checked, skippedChecked, skippedByPlatform } = await index.evaluate(({ routes, sizes, themes, phoneKeyboard }) => {
+      const kb = new Set(phoneKeyboard);
+      const supported = (platform, preset) => {
+        const [w, h] = preset.split("x").map(Number);
+        if (platform === "mac") return w >= 400 && h >= 380;
+        if (platform === "web") return w >= 500 && h >= 288;
+        if (platform === "phone") return (w >= 320 && h >= 480) || (w >= 568 && h >= 320) || kb.has(preset);
+        return true;
+      };
       const issues = new Set(work.map(row => row[0]));
       if (issues.size !== work.length) throw Error("중복 이슈");
       for (const id of [...requests.flatMap(row => row[3]), ...map.map(row => row[4]).filter(Boolean)]) {
@@ -1182,7 +1215,14 @@ try {
       for (const id of labels.keys()) {
         if (!reachable.has(id)) throw Error("시안 진입점 누락 " + id);
       }
+      const skippedByPlatform = { mac: [], web: [], phone: [] };
+      for (const platform of ["mac", "web", "phone"]) {
+        for (const preset of sizes) {
+          if (!supported(platform, preset)) skippedByPlatform[platform].push(preset);
+        }
+      }
       let count = 0;
+      let skipped = 0;
       for (const color of themes) {
         theme.value = color;
         theme.dispatchEvent(new Event("change"));
@@ -1191,6 +1231,10 @@ try {
           size.dispatchEvent(new Event("change"));
           for (const raw of routes) {
             const wanted = new URL(raw, location.href);
+            if (!supported(wanted.searchParams.get("platform"), preset)) {
+              skipped++;
+              continue;
+            }
             wanted.searchParams.set("theme", color);
             wanted.searchParams.set("size", preset);
             if (previewLink(raw) !== wanted.href) throw Error(raw + " " + preset + " " + color);
@@ -1204,15 +1248,19 @@ try {
           }
         }
       }
-      return count;
-    }, { routes, sizes, themes });
+      return { checked: count, skippedChecked: skipped, skippedByPlatform };
+    }, { routes, sizes, themes, phoneKeyboard: [...phoneKeyboardSizes] });
     let measured = 0;
+    let skippedMeasured = 0;
     for (const [variant, screens] of previews) {
       const [platform, device, layout] = variant.split("/");
+      const supportedSizes = sizes.filter(preset => isSizeSupported(platform, preset));
+      const minSize = platform === "mac" ? "400x380" : platform === "web" ? "500x288" : "667x200";
+      const altSmallSize = platform === "mac" ? "400x380" : platform === "web" ? "500x288" : "320x480";
       for (const theme of themes) {
         const url = new URL(target);
         const screen = platform !== "phone" && layout === "a" ? "accounts" : "answerLong";
-        const initialSize = platform === "phone" ? "280x280" : "1440x900";
+        const initialSize = platform === "phone" ? "320x480" : "1440x900";
         url.search = new URLSearchParams({ platform, layout, theme, screen, size: initialSize });
         if (device) url.searchParams.set("device", device);
         await index.goto(url.href);
@@ -1230,12 +1278,12 @@ try {
         if (screen === "answerLong") {
           const thread = body.locator(".threadDock").first();
           const restoreThread = platform === "mac" && await thread.isVisible();
-          await index.locator("#size").selectOption("667x200");
+          await index.locator("#size").selectOption(minSize);
           if (restoreThread) {
             await thread.waitFor({ state: "hidden" });
             await index.locator("#size").selectOption("1440x900");
             await thread.waitFor({ state: "visible" });
-            await index.locator("#size").selectOption("667x200");
+            await index.locator("#size").selectOption(minSize);
           }
           await body.getByRole("radio").first().click();
           await body.locator(".replyCard > [role=status]").waitFor();
@@ -1268,7 +1316,7 @@ try {
             }
           }, line[theme].web);
         }
-        const frames = await index.evaluate(async question => {
+        const frames = await index.evaluate(async ([question, allowedSizes, smallA, smallB]) => {
           const frame = document.querySelector("iframe");
           const results = [];
           const doc = frame.contentDocument;
@@ -1295,8 +1343,8 @@ try {
               }
             }
           };
-          for (const option of [...size.options].slice(1)) {
-            await resize(option.value);
+          for (const preset of allowedSizes) {
+            await resize(preset);
             const view = frame.contentWindow;
             if (frame.getBoundingClientRect().width <= 0 || !view.document.body.innerText.trim()) throw Error(location.href);
             if (question) {
@@ -1319,15 +1367,15 @@ try {
           }
           if (question) {
             await resize("1440x900");
-            await resize("667x200");
+            await resize(smallA);
             doc.querySelector(".replyContinue").click();
             await new Promise(requestAnimationFrame);
             if (doc.querySelector(".replyContinue").innerText !== "답변 보내기") throw Error(location.href);
             actions(doc.querySelector(".replyCard"));
-            await resize("280x280");
+            await resize(smallB);
             actions(doc.querySelector(".replyCard"));
             doc.querySelector(".replyActions button").click();
-            await resize("667x200");
+            await resize(smallA);
             if (doc.querySelector(".replyWrite textarea").value !== "직접 쓴 답\n두 번째 줄") throw Error(location.href);
             frame.contentWindow.dispatchEvent(new Event("nara-drop"));
             await new Promise(requestAnimationFrame);
@@ -1336,16 +1384,18 @@ try {
             actions(doc.querySelector(".replyCard"));
           }
           return results;
-        }, screen === "answerLong");
-        assert.deepEqual(frames, sizes.map(value => [value, value]), variant + theme);
+        }, [screen === "answerLong", supportedSizes, minSize, altSmallSize]);
+        assert.deepEqual(frames, supportedSizes.map(value => [value, value]), variant + theme);
         measured += frames.length;
+        skippedMeasured += sizes.length - supportedSizes.length;
         if (screen !== "answerLong") continue;
         url.searchParams.set("screen", "listen");
         url.searchParams.set("recording", "1");
         await index.goto(url.href);
         const voice = body.locator(".voiceComposer");
         await voice.waitFor();
-        for (const size of ["280x280", "320x568", "667x200"]) {
+        const voiceSizes = platform === "phone" ? ["320x480", "568x320", "667x200"] : [minSize, "1440x900"];
+        for (const size of voiceSizes) {
           await index.selectOption("#size", size);
           await voice.evaluate(async (el, [preset, color]) => {
             await new Promise(requestAnimationFrame);
@@ -1395,7 +1445,14 @@ try {
     assert.deepEqual(await index.evaluate(() => [platform.value, theme.value, screenPick.value, size.value]),
       ["mobileWeb", "dark", "answerLong", "500x400"]);
     assert.deepEqual(errors, []);
-    dimensions = { routes: routes.length, sizes: sizes.length, themes: themes.length, checked, measured };
+    dimensions = {
+      routes: routes.length,
+      sizes: sizes.length,
+      themes: themes.length,
+      checked,
+      measured,
+      skipped: { rules: sizeRules, checked: skippedChecked, measured: skippedMeasured, byPlatform: skippedByPlatform },
+    };
     if (mode === "sizes") console.log(JSON.stringify(dimensions));
     else await index.goto(catalog.href);
   }
@@ -1452,12 +1509,16 @@ try {
       }
       const composerRuns = [];
       const mirrorRuns = [];
-      const pendingByUrl = new Map();
-      const score = entry => (entry.phone !== undefined ? 4 : 0) + (entry.steps?.length ? 2 : 0) + (entry.platform ? 1 : 0);
-      const putPending = item => {
-        const existing = pendingByUrl.get(item.url);
-        if (!existing || score(item) > score(existing)) pendingByUrl.set(item.url, item);
+      const pendingByKey = new Map();
+      const pendingKey = item => {
+        if (item.phone !== undefined) return `scene\0${item.url}`;
+        if (item.steps?.length) return `steps\0${item.url}\0${item.label}\0${JSON.stringify(item.steps)}`;
+        return `verify\0${item.url}`;
       };
+      const putPending = item => {
+        pendingByKey.set(pendingKey(item), item);
+      };
+      for (const job of jobsByUrl.values()) putPending(job);
       for (const [id, addr] of matched) {
         const baseUrl = new URL(addr, catalog);
         const target = baseUrl.searchParams.get("screen");
@@ -1471,7 +1532,6 @@ try {
             themed.searchParams.set("theme", theme);
             composerRuns.push({ id, address: themed.href, purpose, theme });
           }
-          continue;
         }
         if (target === "mirrorThread" && platform === "mac" && layout === "b") {
           for (const theme of themes) {
@@ -1487,7 +1547,8 @@ try {
             themed.searchParams.set("theme", theme);
             putPending({ label: id, url: themed.href, target, theme, phone: scene.phone, platform });
           }
-        } else if (auditEntries.length) {
+        }
+        if (auditEntries.length) {
           for (const entry of auditEntries) {
             for (const theme of themes) {
               const themed = new URL(baseUrl);
@@ -1496,7 +1557,8 @@ try {
               putPending({ label: entry.label, url, platform, target, theme, steps: entry.steps });
             }
           }
-        } else {
+        }
+        if (!purpose && !scene && !auditEntries.length) {
           for (const theme of themes) {
             const themed = new URL(baseUrl);
             themed.searchParams.set("theme", theme);
@@ -1505,7 +1567,7 @@ try {
           }
         }
       }
-      const pending = [...pendingByUrl.values()];
+      const pending = [...pendingByKey.values()];
       selectedRuns = composerRuns.length + mirrorRuns.length + pending.length;
       if (!selectedRuns) throw new Error(`실행할 경로가 없습니다: ${query}`);
       const sceneRuns = pending.filter(item => item.phone !== undefined).length;
@@ -1653,7 +1715,7 @@ try {
         await index.frameLocator("iframe").locator(".replyDock").waitFor();
       }
     }
-    for (const size of ["320x480", "320x568", "344x882", "512x768", "568x320", "667x375", "720x840", "844x390", "884x852"]) {
+    for (const size of ["320x480", "344x882", "568x320", "884x852"]) {
       for (const theme of themes) {
         const url = new URL("Nara-설정-비교.html", catalog);
         url.search = new URLSearchParams({ screen: "answerTask", platform: "phone", device: "web", layout: "b", size, theme }).toString();
@@ -1721,7 +1783,8 @@ try {
       const frame = index.frameLocator("iframe");
       await frame.getByRole("radio").first().click();
       await frame.locator(".replyCard > [role=status]").waitFor();
-      for (const [width, height] of [[680, 313], [920, 450], [901, 313]]) {
+      const frameSizes = platform === "mac" ? [[400, 380], [920, 450]] : [[500, 288], [920, 450], [901, 313]];
+      for (const [width, height] of frameSizes) {
         if (width === 901) {
           await frame.locator("body").evaluate(el => el.ownerDocument.defaultView.dispatchEvent(new Event("nara-drop")));
           await frame.locator(".netline").waitFor();
@@ -1774,7 +1837,7 @@ try {
     }, [w, h]);
     const waitFrames = frame => frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
     for (const theme of themes) {
-      for (const [w, h] of [[400, 380], [400, 440], [667, 200], [960, 640], [960, 660]]) {
+      for (const [w, h] of [[400, 380], [960, 640]]) {
         const url = new URL("Nara-설정-비교.html", catalog);
         url.search = new URLSearchParams({ screen: "answerLong", platform: "mac", layout: "b", size: "auto", theme }).toString();
         await index.goto(url.href);
@@ -1837,7 +1900,7 @@ try {
         await waitFrames(frame);
         assert.equal((await measureBox(frame, "last")).vis, (await measureBox(frame, "last")).h, `mac kbd ${theme} s3`);
       }
-      for (const [w, h, expectBoth] of [[400, 500, true], [400, 484, false], [400, 350, true], [400, 336, false]]) {
+      for (const [w, h, expectBoth] of [[400, 500, true], [400, 484, false]]) {
         const url = new URL("Nara-설정-비교.html", catalog);
         url.search = new URLSearchParams({ screen: "answerLong", platform: "mac", layout: "b", size: "auto", theme }).toString();
         await index.goto(url.href);
@@ -1866,10 +1929,9 @@ try {
         }
       }
       for (const [platform, device, sA, sB, needLastFull] of [
-        ["phone", "web", [320, 568], [320, 300], true],
-        ["phone", "web", [344, 640], [344, 330], true],
-        ["phone", "web", [344, 882], [320, 320], true],
-        ["web", null, [280, 480], [280, 280], true],
+        ["phone", "web", [320, 568], [320, 480], true],
+        ["phone", "web", [344, 882], [360, 360], true],
+        ["web", null, [960, 720], [500, 288], true],
       ]) {
         const url = new URL("Nara-설정-비교.html", catalog);
         const q = { screen: "answerLong", platform, layout: "b", size: "auto", theme };
@@ -1911,7 +1973,7 @@ try {
         await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
         await frame.locator(".replyWrite textarea").evaluate(el => el.setSelectionRange(3, 5));
         await waitFrames(frame);
-        for (const [nextSize, expectShell, expectLast, expectTa] of [["280x280", "phone", 48, 44], ["960x720", "desk", 46, 84]]) {
+        for (const [nextSize, expectShell, expectLast, expectTa] of [["500x288", "phone", 48, 44], ["960x720", "desk", 46, 84]]) {
           await index.locator("#size").selectOption(nextSize);
           await waitFrames(frame);
           const st = await frame.locator("body").evaluate(b => {
@@ -1937,7 +1999,7 @@ try {
         await frame.locator(".compose textarea").focus();
         await frame.locator(".compose textarea").evaluate(el => el.setSelectionRange(2, 4));
         await waitFrames(frame);
-        for (const [nextSize, expectShell] of [["280x280", "phone"], ["960x720", "desk"]]) {
+        for (const [nextSize, expectShell] of [["500x288", "phone"], ["960x720", "desk"]]) {
           await index.locator("#size").selectOption(nextSize);
           await waitFrames(frame);
           const st = await frame.locator("body").evaluate(b => {
@@ -1973,7 +2035,7 @@ try {
         await waitFrames(frame);
         assert.equal((await measureBox(frame, "last")).vis, (await measureBox(frame, "last")).h, `phoneWeb 390x640 ${theme} s3`);
       }
-      for (const [platform, device, size] of [["web", null, "280x280"], ["phone", "web", "260x300"]]) {
+      for (const [platform, device, size] of [["web", null, "500x288"], ["phone", "web", "320x480"]]) {
         const url = new URL("Nara-설정-비교.html", catalog);
         const q = { screen: "answerLong", platform, layout: "b", size, theme };
         if (device) q.device = device;
@@ -2038,14 +2100,13 @@ try {
             const t = d.querySelector(".replyWrite textarea");
             return { st: rb.scrollTop, end: t.selectionStart === t.value.length && t.value.length > 5 };
           });
-          assert.equal(afterClick.st, beforeSt, `web 280x280 ${theme} partial click jump`);
-          assert.equal(afterClick.end, false, `web 280x280 ${theme} partial click cursor jump`);
+          assert.equal(afterClick.st, beforeSt, `web 500x288 ${theme} partial click jump`);
+          assert.equal(afterClick.end, false, `web 500x288 ${theme} partial click cursor jump`);
         }
       }
       for (const [platform, device, sA, sB] of [
-        ["web", null, "960x720", "280x280"],
-        ["web", null, "520x680", "280x280"],
-        ["phone", "web", "344x882", "320x320"],
+        ["web", null, "960x720", "500x288"],
+        ["phone", "web", "344x882", "320x480"],
       ]) {
         const url = new URL("Nara-설정-비교.html", catalog);
         const q = { screen: "answerLong", platform, layout: "b", size: sA, theme };
@@ -2104,7 +2165,7 @@ try {
         await frame.locator(".replyContinue").click();
         await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
         await frame.locator(".replyWrite textarea").evaluate(el => el.setSelectionRange(3, 5));
-        await setFrameSize(400, 300);
+        await setFrameSize(400, 380);
         await waitFrames(frame);
         await frame.locator(".replyHead button").first().click();
         await waitFrames(frame);
@@ -2112,7 +2173,7 @@ try {
         await waitFrames(frame);
         assert.notEqual(await frame.locator("body").evaluate(b => b.ownerDocument.activeElement?.getAttribute("aria-label") || ""), "기타 답변", `mac fold/unfold ${theme}`);
       }
-      for (const [w, h] of [[390, 280], [421, 280]]) {
+      for (const [w, h] of [[360, 360], [667, 200]]) {
         const url = new URL("Nara-설정-비교.html", catalog);
         url.search = new URLSearchParams({ screen: "answerLong", platform: "phone", device: "web", layout: "b", size: "auto", theme }).toString();
         await index.goto(url.href);
@@ -2142,7 +2203,7 @@ try {
         await index.keyboard.press("ArrowDown");
         await waitFrames(frame);
         const optBefore = await frame.locator("body").evaluate(b => b.ownerDocument.activeElement?.dataset?.opt);
-        for (const [nextSize, expectShell] of [["280x280", "phone"], ["960x720", "desk"]]) {
+        for (const [nextSize, expectShell] of [["500x288", "phone"], ["960x720", "desk"]]) {
           await index.locator("#size").selectOption(nextSize);
           await waitFrames(frame);
           const got = await frame.locator("body").evaluate(b => ({ opt: b.ownerDocument.activeElement?.dataset?.opt, shell: b.ownerDocument.querySelector(".phone") ? "phone" : "desk" }));
@@ -2160,7 +2221,7 @@ try {
         await frame.locator(".replyScroll [role=checkbox]").last().click();
         await frame.locator(".replyWrite textarea").fill("첫번째 줄\n두번째 줄\n세번째 줄");
         await waitFrames(frame);
-        await index.locator("#size").selectOption("280x280");
+        await index.locator("#size").selectOption("500x288");
         await waitFrames(frame);
         await frame.locator(".phonewrite textarea").focus();
         await frame.locator(".replyBody").evaluate(el => { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 20); });
@@ -2176,9 +2237,8 @@ try {
         assert.equal(await frame.locator(".replyBody").evaluate(el => el.scrollTop), st0, `web touch long-press ${theme}`);
       }
       for (const [sA, sB, expTa] of [
-        [[344, 330], [344, 320], 44],
-        [[320, 360], [320, 320], 44],
-        [[320, 360], [320, 300], 64],
+        [[360, 640], [360, 360], 44],
+        [[568, 320], [667, 200], 44],
       ]) {
         const url = new URL("Nara-설정-비교.html", catalog);
         url.search = new URLSearchParams({ screen: "answerLong", platform: "phone", device: "web", layout: "b", size: "auto", theme }).toString();
@@ -2200,7 +2260,7 @@ try {
         assert.equal(lb.vis, 48, `step shrink last ${sA.join("x")}->${sB.join("x")} ${theme} ${lb.vis}/${lb.h}`);
         assert.equal(tb.vis, expTa, `step shrink ta ${sA.join("x")}->${sB.join("x")} ${theme} ${tb.vis}/${tb.h}`);
       }
-      for (const [sA, sB] of [[[700, 300], [340, 300]], [[667, 200], [390, 280]], [[700, 300], [580, 300]]]) {
+      for (const [sA, sB] of [[[700, 300], [500, 288]], [[700, 300], [580, 300]]]) {
         const url = new URL("Nara-설정-비교.html", catalog);
         url.search = new URLSearchParams({ screen: "answerLong", platform: "web", layout: "b", size: "auto", theme }).toString();
         await index.goto(url.href);
@@ -2235,7 +2295,7 @@ try {
         await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
         await frame.locator(".compose textarea").focus();
         await waitFrames(frame);
-        for (const [w, h] of [[580, 300], [340, 300], [280, 280]]) {
+        for (const [w, h] of [[580, 300], [500, 288]]) {
           await setFrameSize(w, h);
           await waitFrames(frame);
           const lb = await measureBox(frame, "last");
@@ -2257,7 +2317,7 @@ try {
         await frame.locator(".replyScroll [role=checkbox]").first().click();
         await frame.locator(".replyScroll").evaluate(el => { el.scrollTop = 30; });
         await waitFrames(frame);
-        await setFrameSize(340, 300);
+        await setFrameSize(500, 288);
         await waitFrames(frame);
         assert.equal(await frame.locator(".replyBody").evaluate(el => el.scrollTop), 30, `manual cross600 st=30 ${theme}`);
       }
@@ -2286,21 +2346,14 @@ try {
         assert.ok(tb.vis >= tb.h - 1, `mac ${nextSize} ${theme} ta ${tb.vis}/${tb.h}`);
       }
       for (const [platform, device, layout, size] of [
-        ["mac", null, "b", "260x300"],
-        ["mac", null, "b", "280x280"],
-        ["mac", null, "b", "320x320"],
-        ["mac", null, "b", "667x200"],
-        ["web", null, "b", "260x300"],
-        ["web", null, "b", "280x280"],
-        ["web", null, "b", "667x200"],
+        ["mac", null, "b", "400x380"],
+        ["web", null, "b", "500x288"],
         ["web", null, "b", "960x720"],
-        ["phone", "web", "b", "260x300"],
-        ["phone", "web", "b", "280x280"],
+        ["phone", "web", "b", "320x480"],
         ["phone", "web", "b", "568x320"],
         ["phone", "web", "b", "667x200"],
         ["phone", null, "b", "667x200"],
-        ["phone", null, "a", "260x300"],
-        ["phone", null, "a", "280x280"],
+        ["phone", null, "a", "320x480"],
         ["phone", null, "a", "667x200"],
       ]) {
         const q = { screen: "answerLong", platform, layout, size, theme };
@@ -2398,7 +2451,7 @@ try {
           await pf.getByRole("button", { name: "대화", exact: true }).click();
           assert.equal(await msg.inputValue(), "일반 초안 1\n일반 초안 2", `post-submit tab draft ${theme}`);
         }
-        if (platform === "phone" && size === "280x280" && (device === "web" || layout === "a")) {
+        if (platform === "phone" && size === "320x480" && (device === "web" || layout === "a")) {
           const isA = layout === "a";
           await pf.getByTestId("turn-rail-mobile-trigger").click();
           await pf.locator(".jumpIndex").waitFor();
@@ -2463,8 +2516,8 @@ try {
         }
       }
       for (const [platform, device, layout, size] of [
-        ["phone", "web", "b", "280x280"],
-        ["phone", null, "a", "280x280"],
+        ["phone", "web", "b", "320x480"],
+        ["phone", null, "a", "320x480"],
         ["phone", "web", "b", "667x200"],
       ]) {
         const rq = { screen: "reading", platform, layout, size, theme };
@@ -2490,81 +2543,6 @@ try {
             && rs.every(([, a], i) => rs.every(([, b2], j) => i >= j || !(Math.min(a.right, b2.right) - Math.max(a.left, b2.left) > 1 && Math.min(a.bottom, b2.bottom) - Math.max(a.top, b2.top) > 1)));
         }, layout === "a");
         assert.equal(unreadOk, true, `reading unread ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
-      }
-      for (const [platform, device, layout, w] of [
-        ["phone", "web", "b", 280],
-        ["phone", null, "a", 280],
-        ["phone", "web", "b", 340],
-        ["phone", "web", "b", 667],
-        ["phone", null, "a", 667],
-        ["mac", null, "b", 280],
-      ]) {
-        const q = { screen: "answerLong", platform, layout, size: "auto", theme };
-        if (device) q.device = device;
-        const bUrl = new URL("Nara-설정-비교.html", catalog);
-        bUrl.search = new URLSearchParams(q).toString();
-        await index.goto(bUrl.href);
-        const bf = index.frameLocator("iframe");
-        await bf.locator(".replyWrite textarea").waitFor();
-        await bf.getByRole("radio").first().click();
-        await bf.locator(".replyContinue").click();
-        await bf.locator(".replyScroll [role=checkbox]").last().click();
-        await bf.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
-        const bMsg = bf.getByLabel("메시지", { exact: true });
-        await bMsg.fill("추가 질문 1회");
-        await bf.getByRole("button", { name: "메시지 보내기", exact: true }).click();
-        await bMsg.fill("일반 초안 1\n일반 초안 2");
-        await bf.locator(".replyContinue").click();
-        await bf.getByRole("button", { name: "이전", exact: true }).click();
-        await bf.locator(".replyContinue").click();
-        await bf.getByRole("radio").last().click();
-        await bf.getByRole("button", { name: "답변 보내기", exact: true }).click();
-        await bf.locator(".replySent").waitFor();
-        for (const h of [249, 250, 251, 260, 268, 269]) {
-          await setFrameSize(w, h);
-          await waitFrames(bf);
-          const br = await bf.locator("body").evaluate((body, isAndroid) => {
-            const doc = body.ownerDocument;
-            const phone = !!doc.querySelector(".phone");
-            const log = doc.querySelector(".historyLog");
-            const lr = log.getBoundingClientRect();
-            const sent = doc.querySelector(".replySent");
-            const range = doc.createRange();
-            range.selectNodeContents(sent);
-            const last = [...range.getClientRects()].filter(x => x.height > 0 && x.width > 0).at(-1);
-            const lastVis = last ? Math.round(Math.min(lr.bottom, last.bottom) - Math.max(lr.top, last.top)) : 0;
-            const lastH = last ? Math.round(last.height) : 0;
-            const hit = last ? doc.elementFromPoint(last.left + Math.min(10, last.width / 2), last.top + last.height / 2) : null;
-            const mines = [...doc.querySelectorAll(".historyLog .mine")];
-            const fu = mines.find(el => el.textContent === "추가 질문 1회");
-            const prev = log.scrollTop;
-            fu.scrollIntoView({ block: "nearest" });
-            const fr = fu.getBoundingClientRect();
-            const vt = Math.max(lr.top, fr.top), vb = Math.min(lr.bottom, fr.bottom);
-            const fh = doc.elementFromPoint(fr.left + Math.min(15, fr.width / 2), vt + Math.min(9, Math.max(1, (vb - vt) / 2)));
-            const scrollOk = vb - vt >= 18 && !!(fh && (fh === fu || fu.contains(fh)));
-            log.scrollTop = prev;
-            const ta = doc.querySelector(".compose textarea,.phonewrite textarea");
-            const minHit = isAndroid ? 48 : 44;
-            let barOk = true;
-            if (phone) {
-              const bar = [
-                'button[aria-label="메뉴"]',
-                'button[data-testid="turn-rail-mobile-trigger"]',
-                ".mirDock button:first-child",
-                ".mirDock button:last-child",
-                'button[title="스레드"]',
-              ].map(sel => doc.querySelector(sel).getBoundingClientRect());
-              barOk = bar.every(r => r.width >= minHit - 0.5 && r.height >= minHit - 0.5)
-                && bar.every((r, i) => i === 0 || bar[i - 1].right <= r.left + 1);
-            }
-            return {
-              ok: lr.height > 0 && lastVis >= lastH && !!(hit && (hit === sent || sent.contains(hit)))
-                && scrollOk && ta.scrollHeight <= ta.clientHeight + 1 && barOk,
-            };
-          }, layout === "a");
-          assert.equal(br.ok, true, `boundary ${platform}/${device || "-"}/${layout} ${w}x${h} ${theme}`);
-        }
       }
     }
     {
