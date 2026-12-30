@@ -550,11 +550,17 @@ test('catalog changes run the current screens and hold a broken prototype indepe
   const callsDir=mkdtempSync(join(tmpdir(),'qa-catalog-calls-'))
   t.after(()=>rmSync(callsDir,{recursive:true,force:true}))
   const callsLog=join(callsDir,'calls.log')
+  const checkCallsLog=join(callsDir,'check-calls.log')
   const base=seedWebBase(commit,{
     [dir+'components.html']:'<body>ok</body>',
     [dir+'index.html']:'<body>index</body>',
     [dir+'Nara-피처맵.html']:'<body>map</body>',
-    [dir+'check.mjs']:"if (process.argv[2] !== 'composer') process.exit(1)\n",
+    [dir+'check.mjs']:`
+      import {appendFileSync} from 'node:fs'
+      const argv=process.argv.slice(2)
+      appendFileSync('${checkCallsLog}', JSON.stringify(argv)+'\\n')
+      if (!['composer','common'].includes(argv[0]) || argv.length !== 1) process.exit(1)
+    `,
     'docs/qa/desk-feature-map.md':'| row |',
     [dir+'check-feature-links.mjs']:`
       import {appendFileSync,readFileSync} from 'node:fs'
@@ -570,7 +576,8 @@ test('catalog changes run the current screens and hold a broken prototype indepe
     `
   })
   const readCalls = () => existsSync(callsLog) ? readFileSync(callsLog, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
-  const resetCalls = () => rmSync(callsLog, { force: true })
+  const readCheckCalls = () => existsSync(checkCallsLog) ? readFileSync(checkCallsLog, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+  const resetCalls = () => { rmSync(callsLog, { force: true }); rmSync(checkCallsLog, { force: true }) }
   const working=commit(path,'<body>working</body>')
   const pass=run(working,{base})
   assert.deepEqual([pass.result.state,pass.result.targets],['passed',['design-catalog']])
@@ -590,21 +597,19 @@ test('catalog changes run the current screens and hold a broken prototype indepe
   assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['approvals'])))
   assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
   assert.ok(readCalls().every(argv => !argv.includes('')))
-  resetCalls()
-  const menuScript=commit(dir+'popup-menus.js','const menus = true\n')
-  const menuScriptRun=run(menuScript,{base:approvalsScript})
-  assert.deepEqual([menuScriptRun.result.state,menuScriptRun.result.targets],['passed',['design-catalog']])
-  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused','menus'])))
-  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
-  assert.ok(readCalls().every(argv => !argv.includes('')))
-  resetCalls()
-  const menuStyle=commit(dir+'popup-menus.css','.naraPopupMenu { display: block }\n')
-  const menuStyleRun=run(menuStyle,{base:menuScript})
-  assert.deepEqual([menuStyleRun.result.state,menuStyleRun.result.targets],['passed',['design-catalog']])
-  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused','menus'])))
-  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
-  assert.ok(readCalls().every(argv => !argv.includes('')))
-  let onboardingBase=menuStyle
+  let onboardingBase=approvalsScript
+  for (const [name,query] of [['popup-menus','menus'],['gallery-screens','gallery']]) {
+    for (const [ext,text] of [['js','const current = true\n'],['css','.current { display: block }\n']]) {
+      resetCalls()
+      const file=name+'.'+ext
+      const head=commit(dir+file,text)
+      const {result}=run(head,{base:onboardingBase})
+      assert.deepEqual([result.state,result.targets],['passed',['design-catalog']],file)
+      const focused=readCalls().filter(([mode]) => mode === 'focused')
+      assert.deepEqual(focused,[['focused',query],['focused']],file)
+      onboardingBase=head
+    }
+  }
   for (const [file,text,targets=['design-catalog','design-preview']] of [['onboarding.js','const onboarding = true\n',['design-catalog']],['common-parts.js','const parts = true\n'],['common-parts.css','.npg { display: flex }\n'],['icons.js','const icons = true\n']]) {
     resetCalls()
     const head=commit(dir+file,text)
@@ -612,11 +617,16 @@ test('catalog changes run the current screens and hold a broken prototype indepe
     assert.deepEqual([result.state,result.targets],['passed',targets])
     assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['onboarding'])))
     assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
+    if (targets.includes('design-preview')) {
+      assert.deepEqual(readCheckCalls(), [['common']])
+    }
     onboardingBase=head
   }
+  resetCalls()
   const style=commit(dir+'composer.css','.voiceComposer { display: grid }\n')
   const shared=run(style,{base:onboardingBase})
   assert.deepEqual([shared.result.state,shared.result.targets],['passed',['design-catalog','design-preview']])
+  assert.deepEqual(readCheckCalls(), [['composer']])
   for (const kind of ['tokens','spacing']) {
     const token='app/apps/web/src/styles/generated-'+kind+'.css'
     const product=run(commit(token,':root{}\n'),{base:style})

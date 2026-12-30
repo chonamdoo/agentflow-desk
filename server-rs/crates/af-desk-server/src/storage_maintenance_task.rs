@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use af_desk_db::storage_maintenance::{
     EVENTS_MIN_RETAIN_DAYS, EVENTS_PRUNE_BATCH_ROWS, IDLE_SHRINK_MS, INCREMENTAL_VACUUM_PAGES,
-    MAINTENANCE_BATCH_ROWS,
+    ITEM_SEARCH_BACKFILL_BATCH_ROWS, MAINTENANCE_BATCH_ROWS,
 };
 use af_desk_db::{DbError, DeskDb};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -135,6 +135,11 @@ pub fn spawn_storage_maintenance(
         data_dir.clone(),
         shutdown_rx.clone(),
     );
+    spawn_item_search_backfill(
+        Arc::clone(&db),
+        Arc::clone(&storage_gate),
+        shutdown_rx.clone(),
+    );
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(STORAGE_MAINTENANCE_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -172,6 +177,65 @@ pub fn spawn_storage_maintenance(
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
+                }
+            }
+        }
+    });
+}
+
+const ITEM_SEARCH_BACKFILL_RETRY_BASE: Duration = Duration::from_secs(1);
+const ITEM_SEARCH_BACKFILL_RETRY_MAX: Duration = Duration::from_secs(60);
+
+fn spawn_item_search_backfill(
+    db: Arc<DeskDb>,
+    storage_gate: Arc<StorageGate>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut logged_start = false;
+        let mut retry_delay = ITEM_SEARCH_BACKFILL_RETRY_BASE;
+        while !stop_requested(&shutdown_rx) {
+            let outcome = when_database_free(&db, &storage_gate, &shutdown_rx, |d: &DeskDb| {
+                d.try_run_item_search_backfill_batch(ITEM_SEARCH_BACKFILL_BATCH_ROWS)
+            })
+            .await;
+            match outcome {
+                Some(Ok(res)) if res.done => {
+                    if logged_start {
+                        eprintln!(
+                            "item_search bigram backfill: complete at target rowid {}",
+                            res.target_rowid
+                        );
+                    }
+                    return;
+                }
+                Some(Ok(res)) => {
+                    retry_delay = ITEM_SEARCH_BACKFILL_RETRY_BASE;
+                    if !logged_start {
+                        logged_start = true;
+                        eprintln!(
+                            "item_search bigram backfill: remaining through rowid {} of {}",
+                            res.unindexed_upper_rowid, res.target_rowid
+                        );
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(SESSION_PURGE_BACKOFF) => {}
+                        _ = shutdown_rx.changed() => {}
+                    }
+                }
+                Some(Err(error)) => {
+                    eprintln!(
+                        "item_search bigram backfill: batch failed ({error}), retrying in {}s",
+                        retry_delay.as_secs()
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(retry_delay) => {}
+                        _ = shutdown_rx.changed() => {}
+                    }
+                    retry_delay = (retry_delay * 2).min(ITEM_SEARCH_BACKFILL_RETRY_MAX);
+                }
+                None => {
+                    return;
                 }
             }
         }

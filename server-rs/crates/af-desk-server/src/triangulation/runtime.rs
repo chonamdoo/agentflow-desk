@@ -298,6 +298,7 @@ impl SecondVoteRunner for HostSecondVoteRunner {
             let (acp_cancel_tx, acp_cancel_rx) = tokio::sync::oneshot::channel::<()>();
             let handles = TurnHandles {
                 provider_label: pid,
+                disabled_providers: &disabled,
                 heartbeat_interval: self.state.progress_heartbeat_interval(),
                 usage_sink: None,
                 file_sink: None,

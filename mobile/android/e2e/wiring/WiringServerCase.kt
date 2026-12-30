@@ -19,6 +19,7 @@ import com.agentflow.mobile.data.repository.PersonalAssistRepositoryImpl
 import com.agentflow.mobile.data.repository.ProjectSessionRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomOutbox
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
+import com.agentflow.mobile.data.repository.SessionDetailCache
 import com.agentflow.mobile.data.repository.SessionParityRepositoryImpl
 import com.agentflow.mobile.data.repository.UsageRepositoryImpl
 import com.agentflow.mobile.domain.repository.SessionExpiry
@@ -26,6 +27,7 @@ import java.io.File
 import java.net.URI
 import java.nio.file.Files
 import java.security.Security
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -70,11 +72,21 @@ abstract class WiringServerCase {
         private val hosts = InMemoryHostRepository(listOf(host), token)
         private val expiry = SessionExpiry()
         private val registry = ActiveHostRegistry().apply { update(baseUrl, token, host.id, host.pairedAtEpochMs) }
-        private val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+        val answered = CopyOnWriteArrayList<String>()
+        private val http = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry)).newBuilder()
+            .addNetworkInterceptor { chain ->
+                chain.proceed(chain.request()).also { answered += "${it.code} ${it.request.url.encodedPath}" }
+            }
+            .build()
         private val retrofit = NetworkModule.provideRetrofit(http, json)
         private val api = NetworkModule.provideApiService(retrofit)
         val snapshots = DeskSnapshotRepositoryImpl(hosts, api)
-        val sessions = ProjectSessionRepositoryImpl(hosts, api, NetworkModule.provideWorktreeConflictApi(retrofit))
+        val sessions = ProjectSessionRepositoryImpl(
+            hosts,
+            api,
+            NetworkModule.provideWorktreeConflictApi(retrofit),
+            SessionDetailCache(registry),
+        )
         val evidence = EvidenceRepositoryImpl(hosts, api)
         val realtime = DeskRealtimeRepositoryImpl(hosts, DeskRealtimeClient(http), registry, expiry)
         val bots = BotParityRepositoryImpl(hosts, registry, NetworkModule.provideBotParityApi(retrofit), expiry, json)

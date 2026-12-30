@@ -458,8 +458,13 @@
   visibility: hidden;
 }
 
-.npg[data-touch] :is(.b, .nst button) {
+.npg[data-touch] :is(.b, .nst button, .icon) {
   min-height: var(--sz-control-lg);
+}
+
+.npg[data-touch] .icon {
+  width: var(--sz-control-lg);
+  min-width: var(--sz-control-lg);
 }
 
 .npg[data-touch] .nst li > button {
@@ -507,9 +512,12 @@
     font-size: var(--t-h2);
   }
 
-  .nhd p,
-  .npgf > .note0 p {
+  .nhd p {
     display: none;
+  }
+
+  .npgf > .note0 > .ld {
+    align-self: center;
   }
 
   .npgb {

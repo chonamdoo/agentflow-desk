@@ -225,6 +225,14 @@ impl SearchQueryMatcher {
         self.terms.is_empty() && self.literal_fallback.is_none()
     }
 
+    pub fn terms(&self) -> &[String] {
+        &self.terms
+    }
+
+    pub fn has_literal_fallback(&self) -> bool {
+        self.literal_fallback.is_some()
+    }
+
     pub fn matches(&self, text: &str) -> bool {
         if text.is_empty() || self.is_empty() {
             return false;

@@ -16,6 +16,12 @@ const phonePrefixes = ["ios-", "android-", "web-"];
 const scenes = ["answerOne", "answerMany", "answerWrite", "answerLong", "answerSolo", "answerTask", "answerFold", "answerChoices", "answerDone", "answerClosed", "jump", "reading", "rendered", "packing", "packingError", "packed",
   "schedule", "schedulePaused", "scheduleNew", "scheduleDetail",
   "updateEntry", "updates", "updateTools", "updateApp", "updateUnknown", "updateQuiet", "updateConfirm"];
+const galleryScreens = [
+  ["gallerySwarm", "병렬 작업 묶음 (component.swarm-batches)", 1041, "swarm-batches-panel"],
+  ["galleryDraft", "초안 충돌 보호 (modal.project-home-draft)", 1042, "starter-overwrite-dialog"],
+  ["galleryFirstRun", "작업 도구 설정 안내 (component.first-run-af)", 1043, "first-run-af-banner"],
+  ["galleryDecision", "보관 방식 선택 (decision.room-card)", 1044, "decision-room-panel"],
+];
 const specialActions = ["action783", "action949", "action950", "action580", "action581", "action582", "action583"];
 const summarizeError = error => {
   if (error?.name === "AssertionError" && "actual" in error && "expected" in error) {
@@ -632,6 +638,51 @@ try {
       } finally {
         await fullPage.close();
       }
+      const roomPage = await context.newPage();
+      roomPage.setDefaultTimeout(9000);
+      try {
+        const roomUrl = new URL(url);
+        roomUrl.searchParams.set("screen", "action949");
+        roomUrl.searchParams.set("platform", "mac");
+        roomUrl.searchParams.set("size", "1440x900");
+        roomUrl.searchParams.set("layout", "b");
+        roomUrl.searchParams.set("room", "1");
+        await roomPage.goto(roomUrl.href, { waitUntil: "domcontentloaded" });
+        const rf = roomPage.frameLocator("iframe");
+        await rf.getByTestId("turn-rail-slider").waitFor();
+        const rTxt = await rf.locator(".historyWrap").innerText();
+        assert.ok(rTxt.includes("보리") && rTxt.includes("하루") && rTxt.includes("한결"), `${label} room multi-bot`);
+        for (const turns of ["0", "1"]) {
+          roomUrl.searchParams.set("turns", turns);
+          await roomPage.goto(roomUrl.href, { waitUntil: "domcontentloaded" });
+          await rf.locator(".historyWrap").waitFor();
+          assert.equal(await rf.getByTestId("turn-rail-slider").count(), 0, `${label} turns=${turns} hides slider`);
+          assert.equal(await rf.getByTestId("turn-rail-mobile-trigger").count(), 0, `${label} turns=${turns} hides trigger`);
+        }
+      } finally {
+        await roomPage.close();
+      }
+      const touchCtx = await browser.newContext({ hasTouch: true, viewport: { width: 1440, height: 900 } });
+      const touchPage = await touchCtx.newPage();
+      touchPage.setDefaultTimeout(9000);
+      try {
+        await touchPage.addInitScript(() => {
+          const orig = window.matchMedia.bind(window);
+          window.matchMedia = q => q.includes("pointer: coarse") ? { matches: true, media: q, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} } : orig(q);
+        });
+        const touchUrl = new URL(url);
+        touchUrl.searchParams.set("screen", "action949");
+        touchUrl.searchParams.set("platform", "mac");
+        touchUrl.searchParams.set("size", "1440x900");
+        touchUrl.searchParams.set("layout", "b");
+        touchUrl.searchParams.set("room", "1");
+        await touchPage.goto(touchUrl.href, { waitUntil: "domcontentloaded" });
+        const tf = touchPage.frameLocator("iframe");
+        await tf.getByTestId("turn-rail-mobile-trigger").waitFor();
+        assert.equal(await tf.getByTestId("turn-rail-slider").count(), 0, `${label} touch hides slider`);
+      } finally {
+        await touchCtx.close();
+      }
       const compactUrl = new URL(url);
       compactUrl.searchParams.set("platform", "web");
       compactUrl.searchParams.set("size", "500x288");
@@ -798,11 +849,36 @@ try {
       await dom.fill("31");
       const skipFeb = await frame.getByTestId("routine-next-runs-preview").innerText();
       assert.ok(skipFeb.includes("12. 31.") && skipFeb.includes("1. 31.") && skipFeb.includes("3. 31."), label);
+      await frame.getByTestId("routine-timezone-select").selectOption("Asia/Seoul");
+      assert.equal(await frame.getByTestId("routine-dst-note").count(), 0, `${label} Seoul DST hidden`);
+      await frame.getByTestId("routine-timezone-select").selectOption("Asia/Kolkata");
+      assert.equal(await frame.getByTestId("routine-dst-note").count(), 0, `${label} Kolkata DST hidden`);
+      await frame.getByTestId("routine-time-input").fill("09:00");
+      const kolkataPreview = await frame.getByTestId("routine-next-runs-preview").innerText();
+      assert.ok(kolkataPreview.includes("03:30 UTC"), `${label} Kolkata UTC: ${kolkataPreview}`);
       await frame.getByTestId("routine-timezone-select").selectOption("America/New_York");
+      const dstNote = await frame.getByTestId("routine-dst-note").innerText();
+      assert.ok(dstNote.includes("2026-03-08 02:30 → 03:00") && dstNote.includes("2026-11-01 01:30 EDT · 05:30 UTC"), `${label} DST note: ${dstNote}`);
       await dom.fill("14");
       await frame.getByTestId("routine-time-input").fill("02:30");
-      const skipDst = await frame.getByTestId("routine-next-runs-preview").innerText();
-      assert.ok(skipDst.includes("1. 14.") && skipDst.includes("2. 14.") && skipDst.includes("4. 14.") && !skipDst.includes("3. 14."), `${label} DST: ${skipDst}`);
+      const movedDst = await frame.getByTestId("routine-next-runs-preview").innerText();
+      assert.ok(movedDst.includes("1. 14.") && movedDst.includes("2. 14.") && movedDst.includes("3. 14.") && movedDst.includes("03:00") && movedDst.includes("전환 직후 조정"), `${label} DST: ${movedDst}`);
+      const calcChecks = await frame.locator("body").evaluate(() => ({
+        gap: naraNextRunsV2({ mode: "daily", time: "02:30", timezone: "America/New_York", timezoneRule: "local" }, Date.parse("2026-03-08T00:00:00Z")),
+        overlap: naraNextRunsV2({ mode: "daily", time: "01:30", timezone: "America/New_York", timezoneRule: "local" }, Date.parse("2026-11-01T00:00:00Z")),
+        cronGap: naraNextRunsV2({ mode: "cron", cron: "30 2 8 3 *", timezone: "America/New_York", timezoneRule: "local" }, Date.parse("2026-03-07T00:00:00Z")),
+        cronOverlap: naraNextRunsV2({ mode: "cron", cron: "30 1 1 11 *", timezone: "America/New_York", timezoneRule: "local" }, Date.parse("2026-10-31T00:00:00Z")),
+        kolkata: naraNextRunsV2({ mode: "daily", time: "09:00", timezone: "Asia/Kolkata", timezoneRule: "local" }, Date.parse("2026-07-15T00:00:00Z")),
+        unknown: naraNextRunsV2({ mode: "daily", time: "09:00", timezone: "Mars/Olympus", timezoneRule: "local" }, Date.parse("2026-07-15T00:00:00Z")),
+      }));
+      assert.ok(calcChecks.gap.runs[0].includes("03:00") && calcChecks.gap.runs[0].includes("07:00 UTC") && calcChecks.gap.runs[0].includes("전환 직후 조정"), `${label} gap`);
+      assert.ok(calcChecks.overlap.runs[0].includes("01:30") && calcChecks.overlap.runs[0].includes("EDT") && calcChecks.overlap.runs[0].includes("05:30 UTC") && calcChecks.overlap.runs[0].includes("반복 시각 첫 1회"), `${label} overlap`);
+      assert.equal(calcChecks.overlap.runs.filter(r => r.includes("11. 1.")).length, 1, `${label} overlap single run`);
+      assert.ok(calcChecks.cronGap.runs[0].includes("03:00") && calcChecks.cronGap.runs[0].includes("07:00 UTC") && calcChecks.cronGap.runs[0].includes("전환 직후 조정"), `${label} cronGap`);
+      assert.ok(calcChecks.cronOverlap.runs[0].includes("01:30") && calcChecks.cronOverlap.runs[0].includes("EDT") && calcChecks.cronOverlap.runs[0].includes("05:30 UTC") && calcChecks.cronOverlap.runs[0].includes("반복 시각 첫 1회"), `${label} cronOverlap`);
+      assert.equal(calcChecks.cronOverlap.runs.filter(r => r.includes("11. 1. (일)")).length, 1, `${label} cronOverlap single run`);
+      assert.ok(calcChecks.kolkata.runs[0].includes("09:00") && calcChecks.kolkata.runs[0].includes("03:30 UTC"), `${label} kolkata`);
+      assert.equal(calcChecks.unknown.error, "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요.", `${label} unknown tz`);
       await frame.getByTestId("routine-mode-select").selectOption("cron");
       await frame.getByTestId("routine-custom-cron-input").fill("invalid");
       await frame.getByTestId("routine-next-runs-preview").getByText("표현식을 확인해 주세요", { exact: true }).waitFor();
@@ -810,10 +886,31 @@ try {
       actionChecks.action583++;
       await frame.getByTestId("routine-save-btn").click();
       await frame.getByText("스케줄 이름을 입력해 주세요.", { exact: true }).waitFor();
+      await frame.getByRole("button", { name: "취소", exact: true }).click();
+      await frame.getByTestId("routine-detail-btn-rt-1").click();
+      assert.equal(await frame.getByTestId("routine-detail-timezone-rule").innerText(), "기존 규칙", `${label} rt-1 legacy preserved`);
+      await frame.getByTestId("routine-detail-panel").getByRole("button", { name: "편집", exact: true }).click();
+      await frame.getByTestId("routine-timezone-select").selectOption("America/New_York");
+      assert.equal(await frame.getByTestId("routine-dst-note").count(), 0, `${label} legacy hides DST note`);
+      await frame.getByRole("button", { name: "취소", exact: true }).click();
+      await frame.getByTestId("routine-detail-btn-rt-1").click();
+      await frame.getByTestId("routine-detail-panel").getByRole("button", { name: "편집", exact: true }).click();
+      await frame.getByTestId("routine-timezone-rule-select").selectOption("local");
+      await frame.getByTestId("routine-save-btn").click();
+      await frame.getByTestId("routine-save-btn").waitFor({ state: "detached" });
+      await frame.getByTestId("routine-detail-btn-rt-1").click();
+      assert.equal(await frame.getByTestId("routine-detail-timezone-rule").innerText(), "지역 시간대", `${label} rt-1 explicit switch`);
+      await frame.getByTestId("routine-detail-panel").getByRole("button", { name: "편집", exact: true }).click();
+      await frame.getByTestId("routine-timezone-rule-select").selectOption("legacy");
+      await frame.getByTestId("routine-save-btn").click();
+      await frame.getByTestId("routine-save-btn").waitFor({ state: "detached" });
+      await frame.getByTestId("routine-detail-btn-rt-1").click();
+      assert.equal(await frame.getByTestId("routine-detail-timezone-rule").innerText(), "기존 규칙", `${label} rt-1 explicit revert`);
     }
     const selector = steps?.length && !target.startsWith("answer") ? '[data-detail="' + target.slice(6) + '"]'
       : target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : target.startsWith("onboard") ? ".npg" : ".stage,.phone";
-    const content = frame.locator(selector).first();
+    const gallery = galleryScreens.find(([key]) => key === target);
+    const content = gallery ? frame.getByTestId(gallery[3]) : frame.locator(selector).first();
     await content.waitFor().catch(error => {
       throw new Error([label, target, theme, error.message].join(" · "), { cause: error });
     });
@@ -831,7 +928,19 @@ try {
       try {
         while (pending.length && !failure) {
           const item = pending.shift();
-          await verifyPendingItem(page, actionChecks, item);
+          if (item.target === "action582") {
+            const calendar = await browser.newPage({ offline: true, viewport: page.viewportSize() });
+            try {
+              calendar.setDefaultTimeout(9000);
+              calendar.on("pageerror", error => errors.push(error.message));
+              await calendar.clock.setFixedTime(new Date("2026-12-29T06:00:00Z"));
+              await verifyPendingItem(calendar, actionChecks, item);
+            } finally {
+              await calendar.close();
+            }
+          } else {
+            await verifyPendingItem(page, actionChecks, item);
+          }
           if (onItemDone) onItemDone(item);
         }
       } catch (error) {
@@ -871,8 +980,8 @@ try {
         await page.goto(catalog.href);
         await page.locator("#tabs").getByText("피처맵", { exact: true }).click();
         const desc = await page.locator("#desc").innerText();
-        assert.ok(desc.startsWith("563행 중 524행에 시안을 연결했습니다("), `desc count: ${desc}`);
-        assert.ok(desc.includes("세부 동작 469행[462/6/1] 외 55행[46/8/1]"), `desc breakdown: ${desc}`);
+        assert.ok(desc.startsWith("569행 중 530행에 시안을 연결했습니다("), `desc count: ${desc}`);
+        assert.ok(desc.includes("세부 동작 469행[462/6/1] 외 61행[52/8/1]"), `desc breakdown: ${desc}`);
         assert.ok(desc.includes("시안 연결 2행"), `desc linked state: ${desc}`);
         await page.locator("#q").fill("봇 메뉴");
         assert.ok(await page.locator("article").count() >= 1, "normal text filter works");
@@ -885,7 +994,7 @@ try {
   const verifyMenus = async () => {
     const target = new URL("Nara-설정-비교.html", catalog);
     const menuSpecs = [
-      ["menuBot", "bot", "trigger-bot", false],
+      ["menuBot", "bot", "trigger-bot", true],
       ["menuThread", "thread", "trigger-thread", true],
       ["menuProject", "project", "trigger-project", true],
       ["menuMessage", "message", "trigger-message", false],
@@ -985,7 +1094,11 @@ try {
           assert.equal(m.sideBadge, "멈춤", `${tag} stopped badge`);
           if (hasDestructive) assert.equal(m.lastDestructive, true, `${tag} destructive bottom`);
           if (kind === "bot") {
-            assert.equal(m.labels.some(t => t.includes("멈추기") || t.includes("다시 켜기")), false, `${tag} no pause in bot menu`);
+            assert.equal(m.labels.some(t => t.includes("멈추기") || t.includes("다시 켜기")), false, `${tag} no legacy pause label in bot menu`);
+            for (const req of ["대화 열기", "봇 ID 복사", "매번 확인", "위험할 때만 확인", "바로 실행", "봇 설정", "봇 삭제"]) {
+              assert.equal(m.labels.some(t => t.includes(req)), true, `${tag} bot menu has ${req}`);
+            }
+            assert.equal(m.labels.some(t => t.includes("봇 재개") || t.includes("봇 일시 정지")), true, `${tag} bot menu has pause/resume`);
           }
           await index.keyboard.press("ArrowDown");
           await index.keyboard.press("ArrowUp");
@@ -1005,9 +1118,117 @@ try {
             await index.keyboard.press("Enter");
             await menuLoc.waitFor({ state: "detached" });
             assert.match(await frame.locator(".naraPopupStatus").innerText(), /선택함:/, `${tag} enter selects`);
+            if (kind === "bot") {
+              const roUrl = new URL(url);
+              roUrl.searchParams.set("readOnly", "1");
+              await index.goto(roUrl.href);
+              const roFrame = index.frameLocator("iframe");
+              const roMenu = roFrame.locator(`[data-testid=popup-menu-${kind}]`);
+              await roMenu.waitFor();
+              for (const id of ["mode-always", "mode-risky", "mode-direct", "bot-toggle-pause", "bot-delete"]) {
+                assert.equal(await roFrame.locator(`[data-item-id=${id}]`).isDisabled(), true, `${tag} readOnly disables ${id}`);
+              }
+              for (const id of ["bot-open", "bot-copy-id", "bot-settings"]) {
+                assert.equal(await roFrame.locator(`[data-item-id=${id}]`).isDisabled(), false, `${tag} readOnly allows ${id}`);
+              }
+              await index.keyboard.press("Escape");
+              await roMenu.waitFor({ state: "detached" });
+              assert.equal(await roFrame.locator(`[data-testid=${triggerId}]`).evaluate(el => document.activeElement === el), true, `${tag} readOnly esc focus return`);
+              await index.goto(url.href);
+              await menuLoc.waitFor();
+              await frame.locator("[data-item-id=mode-risky]").click();
+              await menuLoc.waitFor({ state: "detached" });
+              await frame.locator(`[data-testid=${triggerId}]`).click();
+              await menuLoc.waitFor();
+              await frame.locator("[data-item-id=bot-delete]").click();
+              const confirmBox = frame.getByTestId("action579-archive-confirm");
+              await confirmBox.waitFor();
+              const dt = await confirmBox.innerText();
+              assert.match(dt, /beta-sheet-bot을 삭제할까요\?/);
+              assert.match(dt, /대화와 기억은 남아요/);
+              assert.equal(/DELETE|archived|TURN_ACTIVE|ROUTING|denied|estop/.test(dt), false, `${tag} no jargon in routed confirm`);
+              assert.equal(await frame.getByTestId("inspector-toggle-bot-state").innerText(), "봇 재개", `${tag} routed preserves paused state`);
+              assert.equal(await frame.getByTestId("inspector-archive-bot").innerText(), "봇 삭제", `${tag} unified delete label`);
+              await frame.getByTestId("action579-archive-cancel").click();
+              await confirmBox.waitFor({ state: "detached" });
+              assert.equal(await frame.getByTestId("toggle-inspector-btn").evaluate(el => document.activeElement === el), true, `${tag} cancel restores focus`);
+              await frame.getByTestId("toggle-inspector-btn").click();
+              await frame.getByTestId("popup-menu-bot").waitFor();
+              assert.equal(await frame.locator("[data-item-id=mode-risky]").getAttribute("aria-checked"), "true", `${tag} routed preserves approval mode`);
+              await frame.locator("[data-item-id=bot-settings]").click();
+              await frame.getByTestId("popup-menu-bot").waitFor({ state: "detached" });
+              assert.equal(await frame.getByTestId("inspector-archive-bot").count(), 1, `${tag} settings stays open`);
+              const roDirect = new URL(target);
+              roDirect.search = new URLSearchParams({ platform, layout, screen: "action579", size, theme, readOnly: "1", botConfirm: "delete" }).toString();
+              await index.goto(roDirect.href);
+              const roDirectFrame = index.frameLocator("iframe");
+              await roDirectFrame.getByTestId("toggle-inspector-btn").waitFor();
+              assert.equal(await roDirectFrame.getByTestId("action579-archive-confirm").count(), 0, `${tag} readOnly blocks direct confirm`);
+              const roPauseDirect = new URL(target);
+              roPauseDirect.search = new URLSearchParams({ platform, layout, screen: "action579", size, theme, readOnly: "1", botConfirm: "pause" }).toString();
+              await index.goto(roPauseDirect.href);
+              await roDirectFrame.getByTestId("toggle-inspector-btn").waitFor();
+              assert.equal(await roDirectFrame.getByTestId("action579-pause-confirm").count(), 0, `${tag} readOnly blocks direct pause confirm`);
+              const pauseMenuUrl = new URL(url);
+              pauseMenuUrl.searchParams.set("botPaused", "0");
+              await index.goto(pauseMenuUrl.href);
+              const pf = index.frameLocator("iframe");
+              await pf.getByTestId("popup-menu-bot").waitFor();
+              await pf.locator("[data-item-id=bot-toggle-pause]").click();
+              const pauseBox = pf.getByTestId("action579-pause-confirm");
+              await pauseBox.waitFor();
+              await pf.getByTestId("action579-pause-cancel").click();
+              await pauseBox.waitFor({ state: "detached" });
+              assert.equal(await pf.getByTestId("toggle-inspector-btn").evaluate(el => document.activeElement === el), true, `${tag} pause cancel restores focus`);
+              const a822Rw = new URL(target);
+              a822Rw.search = new URLSearchParams({ platform, layout, screen: "action822", size, theme }).toString();
+              await index.goto(a822Rw.href);
+              const a822RwFrame = index.frameLocator("iframe");
+              await a822RwFrame.getByTestId("action822-more-btn").click();
+              await a822RwFrame.getByTestId("popup-menu-bot").waitFor();
+              await a822RwFrame.locator("[data-item-id=bot-toggle-pause]").click();
+              const a822PauseBox = a822RwFrame.getByTestId("action822-pause-confirm");
+              await a822PauseBox.waitFor();
+              await a822RwFrame.getByTestId("action822-pause-cancel").click();
+              await a822PauseBox.waitFor({ state: "detached" });
+              assert.equal(await a822RwFrame.getByTestId("action822-more-btn").evaluate(el => document.activeElement === el), true, `${tag} action822 pause cancel restores focus`);
+              await a822RwFrame.getByTestId("action822-more-btn").click();
+              await a822RwFrame.locator("[data-item-id=bot-toggle-pause]").click();
+              await a822PauseBox.waitFor();
+              await a822RwFrame.getByTestId("action822-more-btn").click();
+              await a822RwFrame.locator("[data-item-id=bot-delete]").click();
+              await a822RwFrame.getByTestId("action822-archive-confirm").waitFor();
+              assert.equal(await a822PauseBox.count(), 0, tag);
+              await a822RwFrame.getByTestId("action822-archive-submit").click();
+              await a822RwFrame.getByTestId("action822-bot-state").filter({ hasText: "보관됨" }).waitFor();
+              const a822Ro = new URL(target);
+              a822Ro.search = new URLSearchParams({ platform, layout, screen: "action822", size, theme, readOnly: "1" }).toString();
+              await index.goto(a822Ro.href);
+              const a822Frame = index.frameLocator("iframe");
+              await a822Frame.getByTestId("action822-more-btn").click();
+              await a822Frame.getByTestId("popup-menu-bot").waitFor();
+              for (const id of ["mode-always", "mode-risky", "mode-direct", "bot-toggle-pause", "bot-clone", "bot-workdirs", "bot-delete"]) {
+                assert.equal(await a822Frame.locator(`[data-item-id=${id}]`).isDisabled(), true, `${tag} action822 readOnly disables ${id}`);
+              }
+            }
           }
           checks++;
         }
+      }
+    }
+    for (const screen of ["action205", "action580", "action581", "action582", "action583", "action695"]) {
+      const url = new URL("index.html", import.meta.url);
+      url.search = new URLSearchParams({ screen, platform: "mac", layout: "b", size: "1440x900", theme: "dark", readOnly: "1" });
+      await index.goto(url.href);
+      for (const theme of ["light", "dark"]) {
+        await index.selectOption("#theme", theme);
+        const frame = index.frameLocator("iframe");
+        await frame.getByTestId("toggle-inspector-btn").click();
+        for (const id of ["bot-toggle-pause", "bot-delete"]) {
+          assert.equal(await frame.locator(`[data-item-id=${id}]`).isDisabled(), true, `${screen} ${theme} readOnly ${id}`);
+        }
+        assert.equal(await frame.locator("[data-item-id=bot-settings]").isEnabled(), true, `${screen} ${theme} settings`);
+        checks++;
       }
     }
     await verifyFeatureMapLinks([
@@ -1017,6 +1238,416 @@ try {
       ["menuMessage", "mac", 1009, "메시지 메뉴", "menuMessage"],
       ["firstProject", "mac", 1010, "첫 프로젝트 안내", "firstProject"],
     ], true);
+    return checks;
+  };
+  const verifyGallery = async () => {
+    const target = new URL("Nara-설정-비교.html", catalog);
+    let checks = 0;
+    const menuPage = await context.newPage();
+    try {
+      for (const [plat, extra] of [["mac", {}], ["web", {}], ["phone", {}], ["phone", { device: "web" }]]) {
+        const u = new URL(target);
+        u.search = new URLSearchParams({ platform: plat, layout: "b", screen: plat === "phone" ? "paired" : "chat", ...extra }).toString();
+        await menuPage.goto(u.href);
+        const options = await menuPage.locator("#screen option").evaluateAll(els => els.map(e => e.value));
+        for (const [k] of galleryScreens) {
+          assert.equal(options.includes(k), plat === "mac", `${plat}${extra.device || ""} menu ${k}`);
+        }
+        checks++;
+      }
+      for (const [k] of galleryScreens) {
+        await menuPage.setViewportSize({ width: 400, height: 380 });
+        await menuPage.goto(new URL(`index.html?screen=${k}&dev=iPhone`, catalog).href);
+        await menuPage.waitForURL(u => u.pathname === target.pathname && u.searchParams.get("screen") === k && u.searchParams.get("platform") === "mac");
+        assert.equal(await menuPage.locator("#screen").inputValue(), k, `index route ${k}`);
+        checks++;
+      }
+    } finally {
+      await menuPage.close();
+    }
+    let autoChromeOffset = null;
+    const openGallery = async (page, screen, w, h, theme, extra = {}) => {
+      const useAuto = !(w === 400 && h === 380);
+      if (useAuto) {
+        if (!autoChromeOffset) {
+          await page.setViewportSize({ width: w + 120, height: h + 160 });
+          const initUrl = new URL(target);
+          initUrl.search = new URLSearchParams({ platform: "mac", layout: "b", screen, theme, size: "auto", ...extra }).toString();
+          await page.goto(initUrl.href);
+          const f0 = page.frameLocator("iframe");
+          const sz0 = await f0.locator("body").evaluate(() => ({ iw: window.innerWidth, ih: window.innerHeight }));
+          autoChromeOffset = { dx: (w + 120) - sz0.iw, dy: (h + 160) - sz0.ih };
+        }
+        await page.setViewportSize({ width: w + autoChromeOffset.dx, height: h + autoChromeOffset.dy });
+      } else {
+        await page.setViewportSize({ width: 600, height: 560 });
+      }
+      const u = new URL(target);
+      u.search = new URLSearchParams({ platform: "mac", layout: "b", screen, theme, size: useAuto ? "auto" : `${w}x${h}`, ...extra }).toString();
+      await page.goto(u.href);
+      const frame = page.frameLocator("iframe");
+      await frame.locator("body").waitFor({ state: "attached" });
+      const real = await frame.locator("body").evaluate(() => ({ iw: window.innerWidth, ih: window.innerHeight }));
+      assert.equal(real.iw, w, `${screen} real innerWidth=${real.iw} expected=${w}`);
+      assert.equal(real.ih, h, `${screen} real innerHeight=${real.ih} expected=${h}`);
+      return frame;
+    };
+    const checkScrollEnd = async (target, container, tag) => {
+      const bounds = await target.evaluate((node, selector) => {
+        const scroller = node.closest(selector);
+        scroller.scrollTop = scroller.scrollHeight;
+        const top = scroller.getBoundingClientRect().top + scroller.clientTop;
+        const r = node.getBoundingClientRect();
+        return {
+          overflow: getComputedStyle(scroller).overflowY,
+          offset: scroller.scrollTop,
+          height: r.height,
+          start: r.top - top,
+          end: top + scroller.clientHeight - r.bottom,
+        };
+      }, container);
+      assert.match(bounds.overflow, /^(auto|scroll)$/, tag);
+      assert.ok(bounds.offset > 0 && bounds.height > 0 && bounds.start >= -1 && bounds.end >= -1, `${tag} end ${JSON.stringify(bounds)}`);
+    };
+    const p = await context.newPage();
+    try {
+      for (const theme of themes) {
+        for (const [w, h] of [[1120, 720], [400, 380]]) {
+          const tag = `swarm@${w}x${h}:${theme}`;
+          const f = await openGallery(p, "gallerySwarm", w, h, theme);
+          await f.getByTestId("swarm-batches-panel").waitFor();
+          const m = await f.locator("body").evaluate(() => {
+            const d = document.querySelector("[data-testid='swarm-batches-panel']");
+            const sc = d.querySelector(".naraApprovalsScroll");
+            const pane = d.parentElement;
+            const head = document.querySelector(".titlebar");
+            const comp = document.querySelector(".chat > .compose");
+            const dr = d.getBoundingClientRect();
+            const hr = head.getBoundingClientRect();
+            const cr = comp.getBoundingClientRect();
+            const btns = ["swarm-batch-approve", "swarm-batch-reject", "swarm-batch-revise"].map(id => {
+              const r = document.querySelector(`[data-testid='${id}']`).getBoundingClientRect();
+              return r.top >= dr.top - 1 && r.bottom <= cr.top + 1 && r.left >= dr.left - 1 && r.right <= dr.right + 1;
+            });
+            return {
+              themeLight: document.documentElement.classList.contains("light"),
+              oldLeft: document.body.innerText.includes("대화 검색 속도 개선"),
+              docOx: document.documentElement.scrollWidth > window.innerWidth + 1,
+              dockOx: d.scrollWidth > d.clientWidth + 1,
+              dockH: dr.height,
+              paneH: pane.getBoundingClientRect().height,
+              hitHead: dr.top < hr.bottom - 1,
+              hitComp: dr.bottom > cr.top + 1,
+              btnsReachable: btns.every(Boolean),
+              scrollH: sc.scrollHeight,
+              clientH: sc.clientHeight,
+            };
+          });
+          assert.equal(m.themeLight, theme === "light", `${tag} theme`);
+          assert.equal(m.oldLeft, false, `${tag} old topic`);
+          assert.equal(m.docOx, false, `${tag} doc overflow`);
+          assert.equal(m.dockOx, false, `${tag} dock overflow`);
+          assert.equal(m.hitHead, false, `${tag} hit head`);
+          assert.equal(m.hitComp, false, `${tag} hit compose`);
+          assert.equal(m.btnsReachable, true, `${tag} btns`);
+          assert.ok(m.dockH <= m.paneH * 0.45 + 1, `${tag} fraction ${m.dockH}/${m.paneH}`);
+          if (w === 400) {
+            const command = f.getByTestId("swarm-slice-row-batch-demo-1").getByText("node docs/design/nara/check-feature-links.mjs focused menus");
+            await checkScrollEnd(command, ".naraApprovalsScroll", tag);
+          }
+          checks++;
+        }
+        const sf = await openGallery(p, "gallerySwarm", 1120, 720, theme);
+        await sf.getByTestId("swarm-batch-revise").focus();
+        await p.keyboard.press("Enter");
+        const reviseMsg = await sf.locator(".naraApprovalsStatus").innerText();
+        assert.ok(!reviseMsg.includes("action97"), `swarm internal id leaked: ${reviseMsg}`);
+        assert.match(reviseMsg, /계획 수정/);
+        assert.equal(await sf.getByTestId("swarm-batch-revise").evaluate(el => document.activeElement === el), true, `swarm revise focus:${theme}`);
+        await sf.getByTestId("swarm-batch-approve").focus();
+        await p.keyboard.press("Enter");
+        assert.match(await sf.getByTestId("swarm-batches-panel").innerText(), /실행 대기/);
+        assert.equal(await sf.getByTestId("swarm-batch-refresh").evaluate(el => document.activeElement === el), true, `swarm approve focus:${theme}`);
+        await p.keyboard.press("Enter");
+        await sf.getByTestId("swarm-batch-reject").click();
+        assert.match(await sf.getByTestId("swarm-batches-panel").innerText(), /거절됨/);
+        assert.equal(await sf.getByTestId("swarm-batch-refresh").evaluate(el => document.activeElement === el), true, `swarm reject focus:${theme}`);
+        await sf.locator(".sidebar button.conversation").filter({ hasText: "설정 화면 정리" }).click();
+        assert.equal(await sf.getByTestId("swarm-batches-panel").count(), 0, `swarm switch cleanup:${theme}`);
+        assert.equal(await sf.locator(".naraGalleryChat").count(), 0, `swarm chat class cleanup:${theme}`);
+        assert.equal(await sf.locator(".sidebar").evaluate(el => el.innerText.includes("갤러리 검사 정리")), false, `swarm sidebar restored:${theme}`);
+        await sf.locator(".sidebar button.conversation").first().click();
+        await sf.getByTestId("swarm-batches-panel").waitFor();
+        assert.match(await sf.getByTestId("swarm-batches-panel").innerText(), /거절됨/);
+        checks++;
+
+        for (const [w, h] of [[1120, 720], [400, 380]]) {
+          const tag = `draft@${w}x${h}:${theme}`;
+          const f = await openGallery(p, "galleryDraft", w, h, theme);
+          await f.getByTestId("starter-overwrite-dialog").waitFor();
+          const m = await f.locator("body").evaluate(() => {
+            const dlg = document.querySelector("[data-testid='starter-overwrite-dialog']");
+            const r = dlg.getBoundingClientRect();
+            const btns = [...dlg.querySelectorAll(".naraGalleryActions button")].map(b => b.getBoundingClientRect());
+            let overlap = false;
+            for (let i = 0; i < btns.length; i++) {
+              for (let j = i + 1; j < btns.length; j++) {
+                if (Math.min(btns[i].right, btns[j].right) > Math.max(btns[i].left, btns[j].left) + 1 &&
+                    Math.min(btns[i].bottom, btns[j].bottom) > Math.max(btns[i].top, btns[j].top) + 1) overlap = true;
+              }
+            }
+            return {
+              tagName: dlg.tagName,
+              parentTag: dlg.parentElement?.tagName,
+              isModal: dlg.open && dlg.matches(":modal"),
+              themeLight: document.documentElement.classList.contains("light"),
+              clip: r.left < -1 || r.top < -1 || r.right > window.innerWidth + 1 || r.bottom > window.innerHeight + 1,
+              docOx: document.documentElement.scrollWidth > window.innerWidth + 1,
+              chips: document.querySelectorAll("[data-testid='composer-attachment-chip']").length,
+              overlap,
+            };
+          });
+          assert.equal(m.tagName, "DIALOG", tag);
+          assert.equal(m.parentTag, "BODY", `${tag} parent`);
+          assert.equal(m.isModal, true, `${tag} modal`);
+          assert.equal(m.themeLight, theme === "light", tag);
+          assert.equal(m.clip, false, tag);
+          assert.equal(m.docOx, false, tag);
+          assert.equal(m.chips, 2, tag);
+          assert.equal(m.overlap, false, tag);
+          const draft = f.getByTestId("starter-overwrite-dialog");
+          await draft.click({ position: { x: 6, y: 18 } });
+          assert.equal(await draft.isVisible(), true, `${tag} inner padding`);
+          if (w === 400) {
+            await f.getByTestId("starter-overwrite-keep").click();
+            await f.getByTestId("starter-overwrite-dialog").waitFor({ state: "hidden" });
+            const hitTa = await f.locator("body").evaluate(() => {
+              const ta = document.querySelector('.compose textarea[aria-label="메시지"]');
+              const r = ta.getBoundingClientRect();
+              const hit = document.elementFromPoint(r.left + Math.min(20, r.width / 2), r.top + Math.min(12, r.height / 2));
+              return hit === ta || (hit && ta.contains(hit));
+            });
+            assert.equal(hitTa, true, `${tag} textarea visible after close`);
+          }
+          checks++;
+        }
+        const origDraft = "월말 정산 배치가 두 번 연속 지연됐어요. 재시도 정책을 정리해 주세요.";
+        const starter = "아래 글을 더 읽기 쉽게 다듬어 주세요.";
+        for (const [act, expected] of [
+          ["escape", origDraft],
+          ["cancel", origDraft],
+          ["replace", starter],
+          ["append", `${origDraft}\n\n${starter}`],
+        ]) {
+          const df = await openGallery(p, "galleryDraft", 1120, 720, theme);
+          await df.getByTestId("starter-overwrite-dialog").waitFor();
+          if (act === "escape") {
+            await p.keyboard.press("Shift+Tab");
+            const insideAfterTab = await df.locator("body").evaluate(() => {
+              const dlg = document.querySelector("[data-testid='starter-overwrite-dialog']");
+              return dlg.contains(document.activeElement);
+            });
+            assert.equal(insideAfterTab, true, `draft focus trap:${theme}`);
+            await p.keyboard.press("Escape");
+          } else {
+            await df.locator(`[data-draft-action="${act}"]`).click();
+          }
+          await df.getByTestId("starter-overwrite-dialog").waitFor({ state: "hidden" });
+          const res = await df.locator("body").evaluate(() => {
+            const ta = document.querySelector('.compose textarea[aria-label="메시지"]');
+            return { val: ta.value, focused: document.activeElement === ta, chips: document.querySelectorAll("[data-testid='composer-attachment-chip']").length };
+          });
+          assert.equal(res.val, expected, `draft:${act}:${theme}`);
+          assert.equal(res.focused, true, `draft:${act}:${theme} focus`);
+          assert.equal(res.chips, 2, `draft:${act}:${theme} chips`);
+          if (act === "cancel") {
+            await df.locator(".sidebar button.conversation").filter({ hasText: "설정 화면 정리" }).click();
+            assert.equal(await df.getByTestId("composer-attachment-chip").count(), 0, `draft switch cleanup:${theme}`);
+            await df.locator(".sidebar button").filter({ hasText: "새 대화" }).first().click();
+            await df.getByTestId("composer-attachment-chip").first().waitFor();
+            assert.equal(await df.locator("dialog[open][data-testid='starter-overwrite-dialog']").count(), 0, `draft stays resolved:${theme}`);
+          }
+          checks++;
+        }
+
+        for (const [w, h] of [[1120, 720], [400, 380]]) {
+          const tag = `firstRun@${w}x${h}:${theme}`;
+          const f = await openGallery(p, "galleryFirstRun", w, h, theme);
+          await f.getByTestId("first-run-af-banner").waitFor();
+          const m = await f.locator("body").evaluate(() => {
+            const b = document.querySelector("[data-testid='first-run-af-banner'] .note0");
+            const head = document.querySelector(".titlebar");
+            return {
+              themeLight: document.documentElement.classList.contains("light"),
+              oldLeft: document.body.innerText.includes("대화 검색 속도 개선"),
+              docOx: document.documentElement.scrollWidth > window.innerWidth + 1,
+              btnCount: b.querySelectorAll("button").length,
+              hitHead: b.getBoundingClientRect().top < head.getBoundingClientRect().bottom - 1,
+              text: b.textContent,
+            };
+          });
+          assert.equal(m.themeLight, theme === "light", `${tag} theme`);
+          assert.equal(m.oldLeft, false, `${tag} old topic`);
+          assert.equal(m.docOx, false, `${tag} doc overflow`);
+          assert.equal(m.btnCount, 1, `${tag} btn count`);
+          assert.equal(m.hitHead, false, `${tag} hit head`);
+          assert.match(m.text, /확인할 항목 3개/, tag);
+          await f.locator("[data-open-details]").click();
+          const dlg = f.getByTestId("first-run-af-dialog");
+          await dlg.waitFor();
+          const dm = await dlg.evaluate(el => {
+            const r = el.getBoundingClientRect();
+            return {
+              ox: el.scrollWidth > el.clientWidth + 1,
+              clip: r.left < -1 || r.top < -1 || r.right > window.innerWidth + 1 || r.bottom > window.innerHeight + 1,
+              initialFocus: document.activeElement === el.querySelector("[data-dismiss],[data-copy],[data-recheck]"),
+            };
+          });
+          assert.equal(dm.ox, false, `${tag} dlg ox`);
+          assert.equal(dm.clip, false, `${tag} dlg clip`);
+          assert.equal(dm.initialFocus, true, `${tag} dlg focus`);
+          if (w === 400) {
+            await checkScrollEnd(dlg.locator("[data-recheck='scope']"), ".naraGalleryFirstRunBody", tag);
+          }
+          await p.keyboard.press("Escape");
+          await dlg.waitFor({ state: "hidden" });
+          assert.equal(await f.locator("[data-open-details]").evaluate(el => document.activeElement === el), true, `${tag} esc focus`);
+          checks++;
+        }
+        const fd = await openGallery(p, "galleryFirstRun", 1120, 720, theme, { details: "1" });
+        await fd.getByTestId("first-run-af-dialog").waitFor();
+        await p.keyboard.press("Escape");
+        await fd.getByTestId("first-run-af-dialog").waitFor({ state: "hidden" });
+        checks++;
+
+        const ff = await openGallery(p, "galleryFirstRun", 1120, 720, theme);
+        await ff.locator("[data-open-details]").click();
+        await ff.locator("body").evaluate(() => {
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: { writeText: () => Promise.reject(new Error("denied")) },
+          });
+        });
+        await ff.locator("dialog[open] [data-copy='path']").click();
+        await ff.locator("dialog[open] [data-copy='path']").filter({ hasText: "복사 실패" }).waitFor();
+        assert.equal(await ff.locator("dialog[open] [data-copy='path']").evaluate(el => document.activeElement === el), true, `firstRun copy fail focus:${theme}`);
+        await ff.locator("body").evaluate(() => {
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: { writeText: () => Promise.resolve() },
+          });
+        });
+        await ff.locator("dialog[open] [data-copy='path']").click();
+        await ff.locator("dialog[open] [data-copy='path']").filter({ hasText: "복사됨" }).waitFor();
+        assert.equal(await ff.locator("dialog[open] [data-copy='path']").evaluate(el => document.activeElement === el), true, `firstRun copy ok focus:${theme}`);
+        await ff.locator("dialog[open] [data-dismiss='tools']").click();
+        assert.match(await ff.getByTestId("first-run-af-banner").innerText(), /확인할 항목 2개/);
+        await ff.locator("dialog[open] [data-dismiss='path']").click();
+        assert.match(await ff.getByTestId("first-run-af-banner").innerText(), /확인할 항목 1개/);
+        await p.keyboard.press("Escape");
+        await ff.getByTestId("first-run-af-dialog").waitFor({ state: "hidden" });
+        await ff.locator(".sidebar button.conversation").filter({ hasText: "설정 화면 정리" }).click();
+        assert.equal(await ff.getByTestId("first-run-af-banner").count(), 0, `firstRun switch cleanup:${theme}`);
+        assert.equal(await ff.locator("dialog[open][data-testid='first-run-af-dialog']").count(), 0, `firstRun dlg switch cleanup:${theme}`);
+        await ff.locator(".sidebar button.conversation").first().click();
+        await ff.getByTestId("first-run-af-banner").waitFor();
+        assert.match(await ff.getByTestId("first-run-af-banner").innerText(), /확인할 항목 1개/);
+        await ff.locator("[data-open-details]").click();
+        await ff.locator("dialog[open] [data-recheck='scope']").click();
+        await ff.getByTestId("first-run-af-banner").waitFor({ state: "detached" });
+        await ff.getByTestId("first-run-af-dialog").waitFor({ state: "hidden" });
+        assert.equal(await ff.locator('.compose textarea[aria-label="메시지"]').evaluate(el => document.activeElement === el), true, `firstRun empty focus:${theme}`);
+        checks++;
+
+        for (const [w, h] of [[1120, 720], [400, 380]]) {
+          const tag = `decision@${w}x${h}:${theme}`;
+          const f = await openGallery(p, "galleryDecision", w, h, theme);
+          await f.getByTestId("decision-room-panel").waitFor();
+          const m = await f.locator("body").evaluate(() => {
+            const d = document.querySelector("[data-testid='decision-room-panel']");
+            const sc = d.querySelector(".naraApprovalsScroll");
+            const pane = d.parentElement;
+            const head = document.querySelector(".titlebar");
+            const comp = document.querySelector(".chat > .compose");
+            const mine = document.querySelector(".historyLog .mine");
+            const dr = d.getBoundingClientRect();
+            const hr = head.getBoundingClientRect();
+            const cr = comp.getBoundingClientRect();
+            const mr = mine.getBoundingClientRect();
+            const selectedCard = d.querySelector("[data-testid='decision-option-auto-clean']");
+            const nestedInputs = d.querySelectorAll("button[role='radio'] input").length;
+            return {
+              themeLight: document.documentElement.classList.contains("light"),
+              oldLeft: document.body.innerText.includes("대화 검색 속도 개선"),
+              docOx: document.documentElement.scrollWidth > window.innerWidth + 1,
+              dockOx: d.scrollWidth > d.clientWidth + 1,
+              dockH: dr.height,
+              paneH: pane.getBoundingClientRect().height,
+              svgCount: d.querySelectorAll("svg").length,
+              hitHead: dr.top < hr.bottom - 1,
+              hitComp: dr.bottom > cr.top + 1,
+              mineVisible: mr.top >= hr.bottom - 1 && mr.bottom <= dr.top + 1,
+              outlineColor: getComputedStyle(selectedCard).outlineColor,
+              nestedInputs,
+              scrollH: sc.scrollHeight,
+              clientH: sc.clientHeight,
+            };
+          });
+          assert.equal(m.themeLight, theme === "light", `${tag} theme`);
+          assert.equal(m.oldLeft, false, `${tag} old topic`);
+          assert.equal(m.docOx, false, `${tag} doc overflow`);
+          assert.equal(m.dockOx, false, `${tag} dock overflow`);
+          assert.ok(m.svgCount >= 4, `${tag} svg=${m.svgCount}`);
+          assert.equal(m.hitHead, false, `${tag} hit head`);
+          assert.equal(m.hitComp, false, `${tag} hit compose`);
+          assert.equal(m.nestedInputs, 0, `${tag} nested radio input`);
+          if (theme === "dark") {
+            assert.equal(m.outlineColor, "rgba(255, 255, 255, 0.2)", `${tag} dark outline token`);
+          }
+          if (w >= 860) {
+            assert.equal(m.mineVisible, true, tag);
+            assert.ok(m.scrollH <= m.clientH + 1, `${tag} scroll ${m.scrollH}/${m.clientH}`);
+          } else {
+            assert.ok(m.dockH <= m.paneH * 0.60 + 1, `${tag} fraction ${m.dockH}/${m.paneH}`);
+            await checkScrollEnd(f.getByTestId("decision-unverified"), ".naraApprovalsScroll", tag);
+          }
+          checks++;
+        }
+        const dcf = await openGallery(p, "galleryDecision", 1120, 720, theme);
+        await dcf.getByTestId("decision-radio-auto-clean").focus();
+        await p.keyboard.press("ArrowDown");
+        assert.equal(await dcf.getByTestId("decision-radio-keep-original").evaluate(el => document.activeElement === el && el.getAttribute("aria-checked") === "true" && el.tabIndex === 0), true, `decision arrow down:${theme}`);
+        assert.equal(await dcf.getByTestId("decision-radio-auto-clean").evaluate(el => el.tabIndex === -1), true, `decision roving tabindex:${theme}`);
+        assert.match(await dcf.getByTestId("decision-approve-btn").innerText(), /원본 유지 승인/);
+        await dcf.getByTestId("decision-triangulate-btn").focus();
+        await p.keyboard.press("Enter");
+        assert.match(await dcf.getByTestId("decision-triangulation-note").innerText(), /같은 선택/);
+        assert.equal(await dcf.getByTestId("decision-triangulate-btn").evaluate(el => document.activeElement === el), true, `decision tri focus:${theme}`);
+        assert.ok(await dcf.getByTestId("decision-unverified").isVisible());
+        await dcf.getByTestId("decision-approve-btn").focus();
+        await p.keyboard.press("Enter");
+        assert.match(await dcf.getByTestId("decision-room-panel").innerText(), /실행됨/);
+        assert.equal(await dcf.getByTestId("decision-reopen-btn").evaluate(el => document.activeElement === el), true, `decision approve focus:${theme}`);
+        await dcf.getByTestId("decision-copy-prompt").focus();
+        await p.keyboard.press("Enter");
+        assert.match(await dcf.locator('.compose textarea[aria-label="메시지"]').inputValue(), /파일 보관 방식 결정/);
+        assert.equal(await dcf.getByTestId("decision-copy-prompt").evaluate(el => document.activeElement === el), true, `decision copy focus:${theme}`);
+        await dcf.getByTestId("decision-reopen-btn").click();
+        await dcf.getByTestId("decision-dismiss-btn").click();
+        assert.match(await dcf.getByTestId("decision-room-panel").innerText(), /취소됨/);
+        await dcf.getByTestId("decision-rerequest-btn").click();
+        assert.match(await dcf.getByTestId("decision-room-panel").innerText(), /선택 대기/);
+        await dcf.locator(".sidebar button.conversation").filter({ hasText: "설정 화면 정리" }).click();
+        assert.equal(await dcf.getByTestId("decision-room-panel").count(), 0, `decision switch cleanup:${theme}`);
+        assert.equal(await dcf.locator(".naraGalleryDecisionLog").count(), 0, `decision class cleanup:${theme}`);
+        await dcf.locator(".sidebar button.conversation").first().click();
+        await dcf.getByTestId("decision-room-panel").waitFor();
+        checks++;
+      }
+    } finally {
+      await p.close();
+    }
+    await verifyFeatureMapLinks(galleryScreens.map(([k, title, row]) => [k, "mac", row, title, k]), true);
     return checks;
   };
   await index.goto(new URL("index.html", import.meta.url).href);
@@ -1569,6 +2200,13 @@ try {
       });
     const byTitle = (a, b) => a[1].localeCompare(b[1], "ko");
     assert.deepEqual((await index.evaluate(() => requests)).sort(byTitle), instructions.sort(byTitle));
+    await index.getByRole("button", { name: "지시 목록", exact: true }).click();
+    await index.locator("#filter").selectOption("시안 검증");
+    for (const [issue, title] of [["4658", "봇 우클릭 메뉴와 개별 일시 정지·삭제"], ["4660", "미등록 휴대폰 첫 실행 Mac 연결 안내"]]) {
+      const card = index.locator("article").filter({ has: index.getByRole("link", { name: "#" + issue, exact: true }) });
+      assert.equal(await card.locator("h2").textContent(), title);
+    }
+    await index.getByRole("button", { name: "최신 시안", exact: true }).click();
     const sizes = await index.locator("#size option").evaluateAll(options => options.slice(1).map(o => o.value));
     assert.equal(sizes.length, 31);
     assert.equal(new Set(sizes).size, sizes.length);
@@ -1576,7 +2214,7 @@ try {
       ...[...shots, ...steps, ...details].map(row => row[4]),
       ...map.map(row => row[7]).filter(Boolean),
     ]);
-    assert.equal(routes.length, 1738 + 524);
+    assert.equal(routes.length, 1742 + 530);
     const target = new URL("Nara-설정-비교.html", catalog);
     const previews = new Map();
     for (const href of routes) {
@@ -1848,7 +2486,94 @@ try {
     if (mode === "sizes") console.log(JSON.stringify(dimensions));
     else await index.goto(catalog.href);
   }
-  if (mode === "pair") {
+  if (mode === "focused" && query === "pair") {
+    const target = new URL("Nara-설정-비교.html", catalog);
+    const { rows } = await index.evaluate(() => ({ rows: map }));
+    assert.equal(rows.length, 569);
+    for (const [line, dev, layout] of [[1032, "iPhone", "b"], [1033, "Android", "a"]]) {
+      const row = rows.find(item => item[0].endsWith(" " + line + "행"));
+      assert.ok(row, line + "행 누락");
+      assert.equal(row[0].split(" · ")[1], "13.30", line + "행 절 불일치");
+      const cell = source[line - 1].split("|").at(-2).trim();
+      assert.equal(row[2], cell, line + "행 본문 불일치");
+      assert.equal(row[7], `Nara-설정-비교.html?screen=pair&platform=phone&layout=${layout}&theme=THEME`, dev);
+    }
+    const viewports = [[320, 480], [568, 320], [390, 844], [360, 640], [667, 375]];
+    const checked = [];
+    for (const [dev, layout] of [["iPhone", "b"], ["Android", "a"]]) {
+      await index.goto(new URL(`index.html?at=st_pair&dev=${dev}`, catalog).href);
+      await index.waitForURL(url => url.pathname === target.pathname && url.searchParams.get("screen") === "pair" && url.searchParams.get("layout") === layout);
+      for (const theme of themes) {
+        for (const [w, h] of viewports) {
+          await index.setViewportSize({ width: w, height: h });
+          await index.goto(`${target.href}?screen=pair&platform=phone&layout=${layout}&theme=${theme}&size=${w}x${h}`);
+          const frame = index.frameLocator("iframe");
+          const phone = frame.locator(".phone");
+          await phone.locator(".pairflow").waitFor();
+          const stats = await phone.evaluate(el => {
+            const buttons = [...el.querySelectorAll(".pairflow button")];
+            const rect = el.getBoundingClientRect();
+            const minHit = buttons.reduce((min, b) => Math.min(min, b.getBoundingClientRect().height), Infinity);
+            const overflow = document.documentElement.scrollWidth > innerWidth + 1;
+            const text = el.querySelector(".pairflow").innerText;
+            const hasLight = document.documentElement.classList.contains("light");
+            return { text, count: buttons.length, minHit, overflow, hasLight, w: rect.width, h: rect.height };
+          });
+          assert.equal(stats.hasLight, theme === "light", `${dev} ${theme} ${w}x${h} theme`);
+          assert.equal(stats.overflow, false, `${dev} ${theme} ${w}x${h} overflow`);
+          assert.equal(stats.count, 3, `${dev} ${theme} ${w}x${h} button count`);
+          assert.ok(stats.minHit >= 44, `${dev} ${theme} ${w}x${h} minHit ${stats.minHit}`);
+          for (const expected of ["휴대폰과 기기", "휴대폰 연결", "QR 코드 스캔", "주소와 코드로 연결", "나중에 연결"]) {
+            assert.ok(stats.text.includes(expected), `${dev} ${theme} ${w}x${h} missing ${expected}`);
+          }
+          checked.push([dev, layout, theme, `${w}x${h}`]);
+        }
+        await index.setViewportSize({ width: 390, height: 844 });
+        await index.goto(`${target.href}?screen=pair&platform=phone&layout=${layout}&theme=${theme}&size=390x844`);
+        const frame = index.frameLocator("iframe");
+        const flow = frame.locator(".pairflow");
+        await flow.getByRole("button", { name: "주소와 코드로 연결" }).click();
+        const host = flow.getByLabel("Mac 주소");
+        const code = flow.getByLabel("연결 코드");
+        await host.fill("bad host");
+        await code.fill("DEMO-0000");
+        await flow.getByRole("button", { name: "코드 확인" }).click();
+        await flow.getByRole("alert").waitFor();
+        assert.equal(await host.inputValue(), "bad host", `${dev} ${theme} keep host on error`);
+        assert.equal(await code.inputValue(), "DEMO-0000", `${dev} ${theme} keep code on error`);
+        await flow.getByRole("button", { name: "다시 시도" }).waitFor();
+        await host.fill("nara.example.invalid");
+        await code.fill("DEMO-1234");
+        await flow.getByRole("button", { name: "코드 확인" }).click();
+        await flow.getByText("482 913", { exact: true }).waitFor();
+        await flow.getByRole("button", { name: "취소" }).click();
+        await flow.getByRole("button", { name: "나중에 연결" }).click();
+        await frame.locator(".emptyPhone").getByText("연결된 Mac이 없어요").waitFor();
+        await frame.locator(".emptyPhone").getByRole("button", { name: "Mac 연결" }).click();
+        await flow.getByRole("button", { name: "QR 코드 스캔" }).waitFor();
+        await frame.locator(".phoneheader button").first().click();
+        await frame.locator(".emptyPhone").waitFor();
+        await index.goto(`${target.href}?screen=lost&platform=phone&layout=${layout}&theme=${theme}&size=320x480`);
+        await frame.locator(".pairflow").getByText("권한을 거절했어요. 주소와 코드로 연결하거나 나중에 연결할 수 있어요.").waitFor();
+        await frame.locator(".pairflow").getByRole("button", { name: "나중에 연결" }).click();
+        await frame.locator(".emptyPhone").waitFor();
+        await index.goto(`${target.href}?screen=paired&platform=phone&layout=${layout}&theme=${theme}&size=390x844`);
+        assert.equal(await frame.locator(".pairflow").count(), 0, `${dev} ${theme} paired must not force pair`);
+        await frame.locator(".phoneheader button").first().click();
+        await frame.getByRole("dialog", { name: "왼쪽 메뉴" }).getByRole("button", { name: "MacBook Pro" }).click();
+        await flow.getByRole("button", { name: "취소" }).click();
+        assert.equal(await frame.locator(".pairflow").count(), 0, `${dev} ${theme} paired cancel returns`);
+        await index.goto(`${target.href}?screen=offline&platform=phone&layout=${layout}&theme=${theme}&size=390x844`);
+        assert.equal(await frame.locator(".pairflow").count(), 0, `${dev} ${theme} offline must not force pair`);
+        await frame.locator(".phoneheader button").first().click();
+        await frame.getByRole("dialog", { name: "왼쪽 메뉴" }).getByRole("button", { name: "설정" }).click();
+        await frame.getByRole("button", { name: "기기 연결" }).click();
+        await flow.getByRole("button", { name: "나중에 연결" }).waitFor();
+      }
+    }
+    assert.deepEqual(errors, []);
+    console.log(JSON.stringify({ mode: "focused-pair", routesChecked: checked.length, themes: themes.length, viewports: viewports.length, errors: errors.length }));
+  } else if (mode === "pair") {
     await index.locator("#tabs").getByText("피처맵", { exact: true }).click();
     await index.locator("#q").fill(query);
     const entries = index.locator("article");
@@ -1876,6 +2601,30 @@ try {
         scope: "focused-screen",
         fullCheckPassed: false,
         target: "menus",
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [summarizeError(error)],
+      }));
+      process.exitCode = 1;
+    }
+  } else if (hasFocusedTarget && query === "gallery") {
+    try {
+      const checks = await verifyGallery();
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: "gallery",
+        themes,
+        executedRuns: checks,
+        skipped: ["sizes", "routes", "unrelated-screens"],
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [],
+      }));
+    } catch (error) {
+      console.error(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: "gallery",
         elapsedMs: Math.round(performance.now() - startedAt),
         failures: [summarizeError(error)],
       }));
@@ -2041,8 +2790,8 @@ try {
       requestsCount: requests.length,
       coverage: audit,
     }));
-    assert.equal(rows.length, 563);
-    assert.equal(requestsCount, 41);
+    assert.equal(rows.length, 569);
+    assert.equal(requestsCount, 43);
     const tabs = index.locator("#tabs button");
     assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈", "동작 대조"]);
     for (const button of await tabs.all()) {
@@ -2051,7 +2800,7 @@ try {
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1738);
+    assert.equal(screens.length, 1742);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -2072,7 +2821,7 @@ try {
       assert.equal(label.split(" · ")[1], section, label);
       assert.ok(!seen.has(line) && /^\| [^ |:-].*\|$/.test(source[line - 1]), label);
       assert.ok(!/^\|[ :|-]+$/.test(source[line]), label);
-      if ([56, 58, 59, 65, 67, 221, 229, 580, 583, 645, 691, 704, 833, 894, 895, 917, 943, 950, 951].includes(line)) {
+      if ([56, 58, 59, 65, 67, 221, 229, 579, 580, 583, 645, 691, 704, 823, 833, 894, 895, 917, 943, 950, 951, 1006].includes(line)) {
         const cell = source[line - 1].split("|").at(-2).trim().replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
         assert.equal(criteria, cell, label);
       }
@@ -2092,7 +2841,7 @@ try {
       }
     }
     assert.deepEqual(seen, expected, "정본에서 구버전 홈을 제외한 모든 행을 피처맵과 대조합니다.");
-    assert.equal(jobs.length, 524 * themes.length);
+    assert.equal(jobs.length, 530 * themes.length);
     for (const prefix of composerPrefixes) {
       for (const purpose of composerPurposes) {
         const id = "+" + prefix + purpose;
@@ -3081,7 +3830,10 @@ try {
     for (const [key, count] of Object.entries(actionChecks)) {
       assert.ok(count >= 2, `${key} 검증이 두 테마에서 실행되지 않았습니다: ${count}`);
     }
-    if (!mode) await verifyMenus();
+    if (!mode) {
+      await verifyMenus();
+      await verifyGallery();
+    }
     assert.deepEqual(errors, []);
     const checks = { rows: seen.size, links: jobs.length, screens: ids.size, requests: requestsCount, coverage: coverage.length, features: features.length, actionChecks };
     console.log(JSON.stringify(mode === "focused" ? { checks, failures: [] } : { ...checks, dimensions }));

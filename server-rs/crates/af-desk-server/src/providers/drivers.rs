@@ -205,6 +205,7 @@ pub type LaunchGate<'a> = dyn Fn(Command) -> LaunchGateFuture<'a> + Send + Sync 
 
 pub struct TurnHandles<'a> {
     pub provider_label: &'a str,
+    pub disabled_providers: &'a [String],
     pub heartbeat_interval: Duration,
     pub usage_sink: Option<UsageSnapshotSink>,
     pub file_sink: Option<FileEvidenceSink>,
@@ -823,6 +824,7 @@ where
             interactive_control,
         } => {
             let provider_label = handles.provider_label;
+            let disabled_providers = handles.disabled_providers;
             let heartbeat_interval = handles.heartbeat_interval;
             let retry_usage = handles.usage_sink.clone();
             let retry_file = handles.file_sink.clone();
@@ -875,6 +877,7 @@ where
                 {
                     let retry_handles = TurnHandles {
                         provider_label,
+                        disabled_providers,
                         heartbeat_interval,
                         usage_sink: retry_usage,
                         file_sink: retry_file,
@@ -925,6 +928,7 @@ where
                     chat_id,
                     cli_process_tracker,
                     expected_session_identity,
+                    disabled_providers: handles.disabled_providers,
                 },
                 on_progress,
             )
@@ -1294,6 +1298,7 @@ where
     F: FnMut(CliProgressSignal),
 {
     let provider_label = handles.provider_label;
+    let disabled_providers = handles.disabled_providers;
     let evidence_sink = control.evidence_sink.clone();
     let resume_requested = evidence_sink.as_ref().is_some_and(|sink| {
         sink.lock()
@@ -1364,8 +1369,13 @@ where
             }
             let safe_result = claude_terminal.map(|v| v.to_string()).unwrap_or_default();
             let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-            let base =
-                classify_cli_turn_error(provider_label, &safe_result, &stderr_text, status.code());
+            let base = classify_cli_turn_error(
+                provider_label,
+                &safe_result,
+                &stderr_text,
+                status.code(),
+                disabled_providers,
+            );
             let mut err = classify_one_shot_session_not_found(
                 SupportedProvider::Claude,
                 base,
@@ -1404,8 +1414,13 @@ where
                 _ => stdout.as_str(),
             };
             let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-            let base =
-                classify_cli_turn_error(provider_label, error_output, &stderr_text, status.code());
+            let base = classify_cli_turn_error(
+                provider_label,
+                error_output,
+                &stderr_text,
+                status.code(),
+                disabled_providers,
+            );
             let mut err = classify_one_shot_session_not_found(
                 SupportedProvider::Codex,
                 base,
@@ -3875,6 +3890,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
             StartupTimeout::Standard,
             TurnHandles {
                 provider_label: "claude",
+                disabled_providers: &[],
                 heartbeat_interval: Duration::from_millis(40),
                 usage_sink: None,
                 file_sink: None,
@@ -4133,6 +4149,7 @@ done
             StartupTimeout::Standard,
             TurnHandles {
                 provider_label: "codex",
+                disabled_providers: &[],
                 heartbeat_interval: Duration::from_millis(200),
                 usage_sink: None,
                 file_sink: None,
@@ -4843,6 +4860,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             StartupTimeout::Standard,
             TurnHandles {
                 provider_label: "claude",
+                disabled_providers: &[],
                 heartbeat_interval: Duration::from_secs(5),
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: None,
@@ -4924,6 +4942,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             StartupTimeout::Standard,
             TurnHandles {
                 provider_label: "claude",
+                disabled_providers: &[],
                 heartbeat_interval: Duration::from_secs(5),
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: None,
@@ -4983,6 +5002,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             StartupTimeout::Standard,
             TurnHandles {
                 provider_label: "claude",
+                disabled_providers: &[],
                 heartbeat_interval: Duration::from_secs(5),
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: None,
@@ -5053,6 +5073,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
             StartupTimeout::Standard,
             TurnHandles {
                 provider_label: "codex",
+                disabled_providers: &[],
                 heartbeat_interval: Duration::from_secs(5),
                 usage_sink: None,
                 file_sink: None,

@@ -3172,11 +3172,14 @@ async fn run_room_cli_pass(
         if let Some(server) = &native_routing {
             server.decision_gate().open();
         }
+        let disabled_providers =
+            af_desk_db::settings::disabled_providers_from_settings(&room_settings);
         let mut cli_fut = std::pin::pin!(run_turn_with_evidence(
             params.cli,
             &transport,
             TurnHandles {
                 provider_label: provider_id,
+                disabled_providers: &disabled_providers,
                 heartbeat_interval,
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: Some(Arc::clone(&file_sink)),

@@ -8,14 +8,14 @@ public struct FlexibleTimestamp: Decodable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
-        if let millis = try? container.decode(Double.self) {
-            self.date = Date(timeIntervalSince1970: millis / 1000.0)
-            self.text = nil
-            return
-        }
         if let text = try? container.decode(String.self) {
             self.text = text
             self.date = ConversationPinOrdering.parseTimestamp(text)
+            return
+        }
+        if let millis = try? container.decode(Double.self) {
+            self.date = Date(timeIntervalSince1970: millis / 1000.0)
+            self.text = nil
             return
         }
         self.date = nil

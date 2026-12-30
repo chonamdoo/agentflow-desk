@@ -723,10 +723,7 @@ async fn single_session_role_policy_enforced_across_read_write_ws_and_sse() {
                  VALUES (?1, ?2, ?3, ?4, 1, 'assistant_message', 'completed', ?5, ?6, ?6)",
                 af_desk_db::rusqlite::params![sid, iid, tid, turn_id, data, now],
             )?;
-            conn.execute(
-                "INSERT INTO item_search (session_id, item_id, text) VALUES (?1, ?2, ?3)",
-                af_desk_db::rusqlite::params![sid, iid, text],
-            )?;
+            af_desk_db::write_sessions::sync_item_search_by_id_on_conn(conn, sid, iid)?;
         }
         Ok(())
     })
