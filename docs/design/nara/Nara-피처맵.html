@@ -133,6 +133,30 @@ if(botHeaderRow76){
   botHeaderRow76[3]=[...new Set([...botHeaderRow76[3],"+botHeader","+botHeaderSearch","+botHeaderMenu"])]
 }
 work.push(["4660","미등록 휴대폰 첫 실행 Mac 연결 안내 시안","§13.30","미등록 iPhone·Android 첫 실행 시 기존 pair 화면과 공통 부품으로 연결 안내·QR·직접 연결·나중에 연결을 제공한다.|등록 기기와 건너뛴 화면은 강제하지 않고 수동 오류 시 입력값을 보존한다.|시안·피처맵 병합 후 제품 구현에 착수한다.","https://github.com/chonamdoo/agentflow-desk/issues/4660"])
+const desktopPreviewShots=[
+  ["Mac","결과 파일 미리 보기 (6종 · A안)","대화 결과","+desktopPreview","Nara-설정-비교.html?screen=desktopPreview&platform=mac&layout=b&theme=THEME","desktopPreview-THEME",false],
+  ["웹","결과 파일 미리 보기 (6종 · A안)","대화 결과","+browser-desktopPreview","Nara-설정-비교.html?screen=desktopPreview&platform=web&layout=b&theme=THEME&size=1100x800","browser-desktopPreview-THEME",false]
+]
+shots.push(...desktopPreviewShots)
+for(const s of desktopPreviewShots)labels.set(s[3],s)
+const dpRow936=map.find(r=>r[0]==="시안 연결 · 13.24 · 936행")
+if(dpRow936){
+  dpRow936[2]="미리보기와 원문을 전환한다. 찾기, 내려받기와 이미지 확대를 확인한다. 대화에서 이미 바로 보여 주는 응답(인라인 보고서·인라인 HTML `screen=rendered`)은 그대로 대화 안에 둔다. 데스크톱 웹·Mac 승인 A안(#4378·#4477, 2026-12-31 01:56 · `screen=desktopPreview`)은 명시적으로 결과 파일을 눌러 열 때에만 적용하며, 넓은 창은 기존 오른쪽 패널에서 HTML·차트·CSV/TSV 표·Markdown·노트북(저장된 셀·출력만)·이미지/SVG 6종을 원문·복사·확대·복귀로 확인하고 좁은 창(680px 이하)은 한 화면씩 `←`로 복귀한다."
+  dpRow936[3]=[...new Set([...dpRow936[3],"+desktopPreview","+browser-desktopPreview"])]
+  dpRow936[6]="기존 fileDetail·action935 경로를 유지하고, 명시적 파일 클릭용 데스크톱 웹·Mac 승인 A안(screen=desktopPreview)을 별도 경로로 연결했다."
+}
+const dpRow984=map.find(r=>r[0]==="시안 연결 · 13.26 · 984행")
+if(dpRow984){
+  dpRow984[2]="카드의 확대 보기를 누르면 `testid:html-result-dialog`가 열리고 닫기/`Esc`로 트리거에 초점이 돌아온다. `genuiBlocks[]`의 `report.*` 인라인 보고서(832행)와는 별도 경로이며, 대화에서 이미 바로 보여 주는 인라인 HTML 응답(`screen=rendered`)은 그대로 대화 안에 유지한다. 명시적으로 결과 파일을 눌러 열 때의 데스크톱 웹·Mac 승인 A안(#4378·#4477 · `screen=desktopPreview`)은 넓은 창 기존 오른쪽 패널·좁은 창 한 화면씩 `←` 복귀로 구분한다. (제품 `html-result-dialog`는 코드 정적 대조만 완료 · 실행 미검증)"
+  dpRow984[3]=[...new Set([...dpRow984[3],"+desktopPreview","+browser-desktopPreview"])]
+  dpRow984[6]="대화 안 인라인 HTML(screen=rendered)과 명시적 결과 파일 클릭 승인 A안(screen=desktopPreview)을 분리해 검증했다. 제품 html-result-dialog는 코드 정적 대조만 완료(실행 미검증)."
+}
+const dpReq=requests.find(r=>Array.isArray(r[3])&&r[3].includes("4378"))
+if(dpReq){
+  dpReq[2]="ca11ad1622 승인(`screen=rendered`)은 대화에서 이미 바로 보여 주는 인라인 HTML 응답으로 유지합니다. 2026-12-31 01:56 #4378·#4477 데스크톱 웹·Mac 승인 A안(`screen=desktopPreview`)은 대화에서 명시적으로 결과 파일 6종(HTML·차트·CSV/TSV 표·Markdown·노트북 저장된 셀·출력만·이미지/SVG)을 눌러 열 때 넓은 창은 기존 오른쪽 패널, 좁은 창은 한 화면씩 ← 복귀로 원문·복사·확대·복귀를 제공합니다. 임의 코드 실행과 외부 요청을 허용하지 않습니다."
+  dpReq[3]=[...new Set([...dpReq[3],"4477"])]
+}
+work.push(["4477","데스크톱 웹·Mac 결과 파일 미리 보기(6종 · A안) 시안","§13.24, §13.26","대화에서 이미 바로 보여 주는 인라인 보고서(report.*)·인라인 HTML(screen=rendered)은 그대로 대화 안에 유지하고, 명시적으로 결과 파일을 눌러 열 때에만 A안(screen=desktopPreview)을 적용한다.|넓은 창은 기존 오른쪽 패널, 폭 680px 이하 좁은 창은 한 화면씩 ← 복귀로 HTML·차트·CSV/TSV 표·Markdown·노트북(저장된 셀·출력만)·이미지/SVG 6종과 원문·찾기·복사·확대·복귀를 제공한다.|72.7% 정합성, 스크립트·외부 요청 차단, 복사 실패 안내·포커스 복귀, 숨겨진 대화 스크롤과 웹 리사이즈 복구를 검증한다.","https://github.com/chonamdoo/agentflow-desk/issues/4477"])
 const el=(t,s,c)=>{const n=document.createElement(t);if(s)n.textContent=s;if(c)n.className=c;return n}
 function link(t,url,css='tag'){const a=el('a',t,css);a.href=url;return a}
 function action(t,cb,css='btn'){const n=el('button',t,css);n.type='button';n.onclick=cb;return n}

@@ -2214,7 +2214,7 @@ try {
       ...[...shots, ...steps, ...details].map(row => row[4]),
       ...map.map(row => row[7]).filter(Boolean),
     ]);
-    assert.equal(routes.length, 1745 + 530);
+    assert.equal(routes.length, 1747 + 530);
     const target = new URL("Nara-설정-비교.html", catalog);
     const previews = new Map();
     for (const href of routes) {
@@ -2486,6 +2486,285 @@ try {
     if (mode === "sizes") console.log(JSON.stringify(dimensions));
     else await index.goto(catalog.href);
   }
+  const verifyDesktopPreview = async () => {
+    const dpJsSource = readFileSync(new URL("desktop-preview.js", catalog), "utf8");
+    assert.ok(!dpJsSource.includes("EXTRA_ICONS"), "desktop-preview.js must not define EXTRA_ICONS");
+    const target = new URL("Nara-설정-비교.html", catalog);
+    let checks = 0;
+    const p = await context.newPage();
+    p.setDefaultTimeout(9000);
+    try {
+      const cases = [
+        ["mac", 400, 380, true],
+        ["web", 640, 540, true],
+        ["mac", 680, 720, true],
+        ["mac", 760, 640, false],
+        ["web", 760, 640, false],
+        ["mac", 1100, 800, false],
+        ["web", 1100, 800, false],
+      ];
+      for (const theme of themes) {
+        for (const [plat, w, h, narrow] of cases) {
+          await p.setViewportSize({ width: Math.max(w + 80, 680), height: Math.max(h + 140, 520) });
+          const u = new URL(target);
+          u.search = new URLSearchParams({
+            screen: "desktopPreview",
+            platform: plat,
+            layout: "b",
+            theme,
+            size: `${w}x${h}`,
+          }).toString();
+          await p.goto(u.href);
+          const f = p.frameLocator("iframe");
+          const viewer = f.getByTestId("desktop-preview-viewer");
+          await viewer.waitFor();
+          const metrics = await f.locator(".app").evaluate(() => {
+            const svgs = [...document.querySelectorAll(".naraPreviewDockHost svg path, .naraPreviewOutList svg path")];
+            const emptyPaths = svgs.filter(node => !node.getAttribute("d") || node.getAttribute("d") === "undefined").length;
+            return {
+              overflowX: document.documentElement.scrollWidth - window.innerWidth,
+              light: document.documentElement.classList.contains("light"),
+              hasProposalBar: !!document.querySelector(".proposal-bar"),
+              hasInlineCard: !!document.querySelector(".inline-result-card"),
+              svgCount: svgs.length,
+              emptyPaths,
+              text: document.body.innerText,
+            };
+          });
+          assert.equal(metrics.light, theme === "light", `dp:${plat}:${w}x${h}:${theme} theme`);
+          assert.ok(metrics.overflowX <= 1, `dp:${plat}:${w}x${h}:${theme} overflowX=${metrics.overflowX}`);
+          assert.equal(metrics.hasProposalBar, false, `dp:${plat}:${w}x${h}:${theme} no proposal bar`);
+          assert.equal(metrics.hasInlineCard, false, `dp:${plat}:${w}x${h}:${theme} no B-option card`);
+          assert.ok(metrics.svgCount >= 10 && metrics.emptyPaths === 0, `dp:${plat}:${w}x${h}:${theme} icons`);
+          assert.ok(!metrics.text.includes("61.3%"), `dp:${plat}:${w}x${h}:${theme} no 61.3%`);
+          if (narrow) {
+            assert.equal(await f.locator(".chat").isVisible(), false, `dp:${plat}:${w}x${h}:${theme} single preview`);
+            assert.equal(await f.locator(".threadDock").isVisible(), true, `dp:${plat}:${w}x${h}:${theme} dock full`);
+            const viewerBottom = await f.locator(".naraPreviewBody").evaluate(el => {
+              el.scrollTop = el.scrollHeight;
+              const rows = el.querySelectorAll("tbody tr");
+              const last = rows[rows.length - 1];
+              const er = el.getBoundingClientRect();
+              const lr = last.getBoundingClientRect();
+              return { scrollTop: el.scrollTop, end: er.bottom - lr.bottom, h: lr.height };
+            });
+            assert.ok(viewerBottom.scrollTop > 0 && viewerBottom.h > 0 && viewerBottom.end >= -1, `dp:${plat}:${w}x${h}:${theme} viewer bottom ${JSON.stringify(viewerBottom)}`);
+            await f.getByTestId("nara-dock-back").click();
+            assert.equal(await f.locator(".chat").isVisible(), true, `dp:${plat}:${w}x${h}:${theme} back to chat`);
+            assert.equal(await f.locator(".threadDock").isVisible(), false, `dp:${plat}:${w}x${h}:${theme} dock hidden`);
+            const composer = f.getByLabel("메시지", { exact: true });
+            await composer.fill("좁은 창 초안 유지 확인");
+            const chatBottom = await f.locator(".app").evaluate(() => {
+              const log = document.querySelector(".historyLog");
+              log.scrollTop = log.scrollHeight;
+              const lastRow = document.querySelector('.naraPreviewOutRow[data-select-format="svg"]');
+              const lr = lastRow.getBoundingClientRect();
+              const logR = log.getBoundingClientRect();
+              const comp = document.querySelector(".compose textarea").getBoundingClientRect();
+              return {
+                scrollTop: log.scrollTop,
+                rowEnd: logR.bottom - lr.bottom,
+                rowVisible: lr.height > 0,
+                composerBottom: window.innerHeight - comp.bottom,
+                composerH: comp.height,
+              };
+            });
+            assert.ok(chatBottom.scrollTop > 0 && chatBottom.rowVisible && chatBottom.rowEnd >= -1, `dp:${plat}:${w}x${h}:${theme} chat last row ${JSON.stringify(chatBottom)}`);
+            assert.ok(chatBottom.composerH >= 20 && chatBottom.composerBottom >= -1, `dp:${plat}:${w}x${h}:${theme} composer bottom ${JSON.stringify(chatBottom)}`);
+            const midScroll = await f.locator(".historyLog").evaluate(el => {
+              const targetTop = Math.min(220, Math.max(40, Math.floor((el.scrollHeight - el.clientHeight) / 2)));
+              el.scrollTop = targetTop;
+              el.dispatchEvent(new Event("scroll"));
+              return el.scrollTop;
+            });
+            assert.ok(midScroll > 0, `dp:${plat}:${w}x${h}:${theme} midScroll > 0`);
+            await f.locator('.naraPreviewOutRow[data-select-format="html"]').evaluate(b => b.click());
+            assert.equal(await f.locator(".threadDock").isVisible(), true, `dp:${plat}:${w}x${h}:${theme} open html`);
+            await f.locator(".naraPreviewFileStrip").getByRole("button", { name: "차트" }).click();
+            await f.locator(".naraPreviewFileStrip").getByRole("button", { name: "표" }).click();
+            await f.locator(".naraPreviewFileStrip").getByRole("button", { name: "노트북" }).click();
+            assert.ok((await viewer.innerText()).includes("72.7%"), `dp:${plat}:${w}x${h}:${theme} nb 72.7%`);
+            await f.getByTestId("nara-dock-back").click();
+            await p.waitForTimeout(80);
+            const afterMultiBack = await f.locator(".historyLog").evaluate(el => el.scrollTop);
+            assert.ok(Math.abs(afterMultiBack - midScroll) <= 2, `dp:${plat}:${w}x${h}:${theme} narrow multi-file scroll preserved ${midScroll}->${afterMultiBack}`);
+            assert.equal(await composer.inputValue(), "좁은 창 초안 유지 확인", `dp:${plat}:${w}x${h}:${theme} draft after back`);
+          } else {
+            const boxes = await f.locator(".app").evaluate(() => {
+              const c = document.querySelector(".chat").getBoundingClientRect();
+              const d = document.querySelector(".threadDock").getBoundingClientRect();
+              return { chatW: c.width, chatRight: c.right, dockLeft: d.left, dockW: d.width };
+            });
+            assert.ok(boxes.chatW >= 220 && boxes.dockW >= 300 && boxes.dockLeft >= boxes.chatRight - 1, `dp:${plat}:${w}x${h}:${theme} split ${JSON.stringify(boxes)}`);
+            if (w === 1100 && h === 800) {
+              const label = `dp:${plat}:${w}x${h}:${theme}`;
+              const composer = f.getByLabel("메시지", { exact: true });
+              const draftText = "인쇄소 넘기기 전 도련 3mm 확인";
+              await composer.fill(draftText);
+              const log = f.locator(".historyLog");
+              const savedScroll = await log.evaluate(el => {
+                const targetTop = Math.min(140, Math.max(24, Math.floor((el.scrollHeight - el.clientHeight) / 2)));
+                el.scrollTop = targetTop;
+                el.dispatchEvent(new Event("scroll"));
+                return el.scrollTop;
+              });
+              assert.ok(savedScroll > 0, `${label} scroll > 0`);
+              assert.equal(await viewer.locator("script, iframe, object, embed").count(), 0, `${label} html no active`);
+              await viewer.getByTestId("file-viewer-mode-source").click();
+              await f.locator(".htmlResult pre").waitFor();
+              await viewer.getByTestId("file-viewer-find-input").fill("72.7%");
+              assert.match(await viewer.getByTestId("file-viewer-find-count").innerText(), /^1 \/ \d+$/, `${label} find html`);
+              await viewer.getByTestId("desktop-preview-expand").click();
+              await f.locator(".previewLarge").waitFor();
+              await p.keyboard.press("Escape");
+              await f.locator(".previewLarge").waitFor({ state: "hidden" });
+              const focusedAfterEsc = await f.locator(".app").evaluate(() =>
+                document.activeElement?.hasAttribute("data-fv-expand")
+              );
+              assert.equal(focusedAfterEsc, true, `${label} esc focus restore`);
+              const scrollAfterViewerOps = await log.evaluate(el => el.scrollTop);
+              assert.ok(Math.abs(scrollAfterViewerOps - savedScroll) <= 2, `${label} viewer ops scroll preserved ${savedScroll}->${scrollAfterViewerOps}`);
+              const fileList = f.getByTestId("desktop-preview-file-list");
+              await fileList.scrollIntoViewIfNeeded();
+              const fileSwitchScroll = await log.evaluate(el => el.scrollTop);
+              await fileList.getByRole("button", { name: /poster-channel-chart\.json/ }).click();
+              assert.ok((await viewer.innerText()).includes("72.7%"), `${label} chart 72.7%`);
+              await viewer.getByRole("button", { name: /뉴스레터 링크/ }).click();
+              assert.ok((await viewer.locator(".naraPreviewChartNote").innerText()).includes("뉴스레터 링크"), `${label} chart select`);
+              await viewer.getByTestId("file-viewer-mode-source").click();
+              assert.ok((await viewer.locator("pre").innerText()).includes('"value": 72.7'), `${label} chart source`);
+              await fileList.getByRole("button", { name: /poster-registrations\.csv/ }).click();
+              assert.ok((await viewer.innerText()).includes("=SUM(D2:D5)"), `${label} csv formula text`);
+              await viewer.getByRole("button", { name: "TSV", exact: true }).click();
+              assert.equal(await viewer.locator(".naraPreviewFileName").innerText(), "poster-registrations.tsv", `${label} tsv name`);
+              await viewer.getByTestId("file-viewer-mode-source").click();
+              assert.ok((await viewer.locator("pre").innerText()).includes("\t"), `${label} tsv tabs`);
+              await fileList.getByRole("button", { name: /poster-launch-brief\.md/ }).click();
+              assert.ok((await viewer.innerText()).includes("72.7%"), `${label} md 72.7%`);
+              await fileList.getByRole("button", { name: /poster-analysis\.ipynb/ }).click();
+              const nbText = await viewer.innerText();
+              assert.ok(nbText.includes("저장된 결과만 보여 줘요") && nbText.includes("72.7%"), `${label} nb 72.7%`);
+              assert.equal(await viewer.getByRole("button", { name: /실행|Run/ }).count(), 0, `${label} nb no run`);
+              await viewer.getByTestId("file-viewer-mode-source").click();
+              assert.ok((await viewer.locator("pre").innerText()).includes('"nbformat": 4'), `${label} nb source`);
+              await fileList.getByRole("button", { name: /poster-v2\.svg/ }).click();
+              assert.equal(await viewer.locator("svg script").count(), 0, `${label} svg no script`);
+              await viewer.getByRole("button", { name: "배율 확대", exact: true }).click();
+              assert.ok((await viewer.innerText()).includes("125%"), `${label} svg zoom`);
+              await viewer.getByRole("button", { name: "화면에 맞추기", exact: true }).click();
+              assert.ok((await viewer.innerText()).includes("100%"), `${label} svg reset`);
+              await viewer.getByTestId("desktop-preview-expand").click();
+              await f.locator(".previewLarge").waitFor();
+              await f.getByTestId("desktop-preview-restore").click();
+              await f.locator(".previewLarge").waitFor({ state: "hidden" });
+              const focusedAfterRestore = await f.locator(".app").evaluate(() =>
+                document.activeElement?.hasAttribute("data-fv-expand")
+              );
+              assert.equal(focusedAfterRestore, true, `${label} restore focus`);
+              await f.locator(".app").evaluate(() => {
+                Object.defineProperty(navigator, "clipboard", {
+                  configurable: true,
+                  value: { writeText: () => Promise.reject(new Error("denied")) },
+                });
+                document.execCommand = () => false;
+              });
+              await viewer.getByTestId("desktop-preview-copy").click();
+              const toast = f.getByTestId("desktop-preview-toast");
+              await toast.waitFor();
+              assert.equal(await toast.innerText(), "복사할 수 없어요. 원문에서 직접 선택해 주세요.", `${label} copy fail toast`);
+              assert.equal(await viewer.getByTestId("desktop-preview-copy").getAttribute("data-copied"), "false", `${label} copy fail state`);
+              assert.equal(await composer.inputValue(), draftText, `${label} draft preserved`);
+              const afterScroll = await log.evaluate(el => el.scrollTop);
+              assert.ok(Math.abs(afterScroll - fileSwitchScroll) <= 2, `${label} scroll preserved ${fileSwitchScroll}->${afterScroll}`);
+            }
+          }
+          checks++;
+        }
+
+        await p.setViewportSize({ width: 1200, height: 920 });
+        const uResize = new URL(target);
+        uResize.search = new URLSearchParams({
+          screen: "desktopPreview",
+          platform: "web",
+          layout: "b",
+          theme,
+          size: "1100x800",
+        }).toString();
+        await p.goto(uResize.href);
+        const rf = p.frameLocator("iframe");
+        const rViewer = rf.getByTestId("desktop-preview-viewer");
+        await rViewer.waitFor();
+        await rf.getByTestId("desktop-preview-file-list").getByRole("button", { name: /poster-analysis\.ipynb/ }).click();
+        assert.equal(await rViewer.getAttribute("data-format"), "notebook", `dp:resizeA:${theme} init nb`);
+        const rComposer = rf.getByLabel("메시지", { exact: true });
+        await rComposer.fill("리사이즈 초안 유지");
+        const rScroll = await rf.locator(".historyLog").evaluate(el => {
+          el.scrollTop = 160;
+          el.dispatchEvent(new Event("scroll"));
+          return el.scrollTop;
+        });
+        await p.evaluate(() => {
+          const iframe = document.querySelector("iframe");
+          iframe.style.width = "640px";
+          iframe.style.height = "540px";
+          iframe.contentWindow.dispatchEvent(new Event("resize"));
+        });
+        await p.waitForTimeout(60);
+        await rf.getByTestId("nara-dock-back").click();
+        await p.waitForTimeout(80);
+        assert.equal(await rf.locator(".threadDock").isVisible(), false, `dp:resizeA:${theme} narrow back hides dock`);
+        await p.evaluate(() => {
+          const iframe = document.querySelector("iframe");
+          iframe.style.width = "1100px";
+          iframe.style.height = "800px";
+          iframe.contentWindow.dispatchEvent(new Event("resize"));
+        });
+        await p.waitForTimeout(100);
+        assert.equal(await rf.locator(".threadDock").isVisible(), true, `dp:resizeA:${theme} wide restores dock`);
+        assert.equal(await rViewer.getAttribute("data-format"), "notebook", `dp:resizeA:${theme} wide keeps nb`);
+        assert.equal(await rComposer.inputValue(), "리사이즈 초안 유지", `dp:resizeA:${theme} wide keeps draft`);
+        const rScrollAfterA = await rf.locator(".historyLog").evaluate(el => el.scrollTop);
+        assert.ok(Math.abs(rScrollAfterA - rScroll) <= 2, `dp:resizeA:${theme} wide keeps scroll ${rScroll}->${rScrollAfterA}`);
+        checks++;
+
+        await rf.getByTestId("desktop-preview-file-list").getByRole("button", { name: /poster-v2\.svg/ }).evaluate(b => b.click());
+        assert.equal(await rViewer.getAttribute("data-format"), "svg", `dp:resizeB:${theme} init svg`);
+        await rComposer.fill("재생성 초안 유지");
+        const rScrollB = await rf.locator(".historyLog").evaluate(el => {
+          el.scrollTop = 150;
+          el.dispatchEvent(new Event("scroll"));
+          return el.scrollTop;
+        });
+        await p.evaluate(() => {
+          const iframe = document.querySelector("iframe");
+          iframe.style.width = "500px";
+          iframe.style.height = "400px";
+          iframe.contentWindow.dispatchEvent(new Event("resize"));
+        });
+        await rf.locator(".phone").waitFor();
+        assert.equal(await rf.locator(".app").count(), 0, `dp:resizeB:${theme} phone unmounts app`);
+        await p.evaluate(() => {
+          const iframe = document.querySelector("iframe");
+          iframe.style.width = "1100px";
+          iframe.style.height = "800px";
+          iframe.contentWindow.dispatchEvent(new Event("resize"));
+        });
+        await rViewer.waitFor();
+        await p.waitForTimeout(100);
+        assert.equal(await rViewer.getAttribute("data-format"), "svg", `dp:resizeB:${theme} remount keeps svg`);
+        assert.equal(await rComposer.inputValue(), "재생성 초안 유지", `dp:resizeB:${theme} remount keeps draft`);
+        const rScrollAfterB = await rf.locator(".historyLog").evaluate(el => el.scrollTop);
+        assert.ok(Math.abs(rScrollAfterB - rScrollB) <= 2, `dp:resizeB:${theme} remount keeps scroll ${rScrollB}->${rScrollAfterB}`);
+        await rViewer.getByRole("button", { name: "배율 확대", exact: true }).click();
+        assert.ok((await rViewer.innerText()).includes("125%"), `dp:resizeB:${theme} single click zoom 125% no dup handler`);
+        assert.ok(!(await rViewer.innerText()).includes("150%"), `dp:resizeB:${theme} no double zoom`);
+        checks++;
+      }
+    } finally {
+      await p.close();
+    }
+    return checks;
+  };
   if (mode === "focused" && query === "pair") {
     const target = new URL("Nara-설정-비교.html", catalog);
     const { rows } = await index.evaluate(() => ({ rows: map }));
@@ -2601,6 +2880,30 @@ try {
         scope: "focused-screen",
         fullCheckPassed: false,
         target: "menus",
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [summarizeError(error)],
+      }));
+      process.exitCode = 1;
+    }
+  } else if (hasFocusedTarget && query === "desktopPreview") {
+    try {
+      const checks = await verifyDesktopPreview();
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: "desktopPreview",
+        themes,
+        executedRuns: checks,
+        skipped: ["sizes", "routes", "unrelated-screens"],
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [],
+      }));
+    } catch (error) {
+      console.error(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: "desktopPreview",
         elapsedMs: Math.round(performance.now() - startedAt),
         failures: [summarizeError(error)],
       }));
@@ -2750,6 +3053,9 @@ try {
       await runPendingQueue(pending, actionChecks, () => {
         executedRuns++;
       });
+      if (matchedScreens.has("rendered")) {
+        executedRuns += await verifyDesktopPreview();
+      }
       for (const actionKey of specialActions) {
         if (matchedScreens.has(actionKey)) {
           assert.ok(actionChecks[actionKey] >= themes.length, `${actionKey} 검증이 두 테마에서 실행되지 않았습니다: ${actionChecks[actionKey]}`);
@@ -2800,7 +3106,7 @@ try {
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1745);
+    assert.equal(screens.length, 1747);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -3833,6 +4139,7 @@ try {
     if (!mode) {
       await verifyMenus();
       await verifyGallery();
+      await verifyDesktopPreview();
     }
     assert.deepEqual(errors, []);
     const checks = { rows: seen.size, links: jobs.length, screens: ids.size, requests: requestsCount, coverage: coverage.length, features: features.length, actionChecks };

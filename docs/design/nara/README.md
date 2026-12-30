@@ -886,7 +886,7 @@ Mac 앱의 왼쪽 목록 맨 윗줄은 높이 40이고, 창 위에서 6 아래�
 
 ## 대화 결과와 읽던 위치
 
-[대화 안의 HTML](Nara-설정-비교.html?screen=rendered&platform=mac)은 같은 예시 데이터를 읽기 전용 표와 원문으로 표시합니다. 확대 후 닫기나 Esc로 원래 대화로 돌아옵니다. 이 시안은 임의의 HTML을 실행하지 않습니다. 제품에서 지원할 구조와 접근 범위는 #4378에서 검증합니다. report.v1의 실행 금지는 유지합니다.
+[대화 안의 HTML](Nara-설정-비교.html?screen=rendered&platform=mac)은 대화에서 이미 바로 보여 주는 응답을 읽기 전용 표와 원문으로 표시합니다. 확대 후 닫기나 Esc로 원래 대화로 돌아오며, 이 경로는 그대로 유지합니다. 별도로 [결과 파일 미리 보기 (6종 · A안)](Nara-설정-비교.html?screen=desktopPreview&platform=mac)([웹](Nara-설정-비교.html?screen=desktopPreview&platform=web))은 2026-12-31 01:56 승인된 `#4378`·`#4477` 데스크톱 웹·Mac A안을 담습니다(`desktop-preview.js`·`desktop-preview.css`). 대화에서 명시적으로 결과 파일 6종(HTML, 차트, CSV/TSV 표, Markdown, 저장된 셀·출력만의 노트북, 이미지/SVG)을 눌러 열 때에만 적용하며, 넓은 창은 기존 오른쪽 패널, 폭 680px 이하 좁은 창은 한 화면씩 표시한 뒤 `← 대화로 돌아가기`로 복귀합니다. `미리 보기`/`원문`(찾기 포함)·`복사`(실패 안내 포함)·`확대`/`복귀`(`Esc` 초점 복귀)를 공통 제공하고 대화 스크롤과 입력창 초안을 유지하며, 임의 코드 실행과 외부 요청을 차단합니다. report.v1의 실행 금지는 유지합니다.
 
 [대화 압축 중](Nara-설정-비교.html?screen=packing&platform=phone&layout=b)에는 입력창 위에서 한 번만 알립니다. 완료, 실패와 재시도를 분리합니다. [이전 대화 읽기](Nara-설정-비교.html?screen=reading&platform=phone&layout=a)에서는 새 응답으로 자동 이동하지 않습니다. 끝에서 160px 이상 올라가거나 새 메시지가 오면 아래쪽 이동 버튼을 보입니다. 질문으로 이동한 뒤 원래 위치와 초안을 복원하는 동작은 시안에서 제공하며, 제품은 후속 PR로 분리합니다.
 
