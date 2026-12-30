@@ -19,6 +19,7 @@
 | [mirror.js](mirror.js) | 실행 화면을 앱 안에서 보고 다루기. 열린 기기 표시, 미러링 바, 기기 옵션과 기기 목록, 휴대폰의 세 화면과 전체 화면 |
 | [common-parts.js](common-parts.js), [common-parts.css](common-parts.css), [icons.js](icons.js) | 메인 시안과 `components.html`이 함께 읽는 버튼, 원형 체크박스, 단계 표시, 상태와 버튼이 있는 줄, 단계 화면, 아이콘. [쓰는 곳](PARTS.md#함께-쓰는-기본-조각) |
 | [onboarding.js](onboarding.js) | 첫 실행 온보딩 전체 화면. 도구 연결, 음성과 알림(웹), 첫 프로젝트와 저장 실패. 공통 조각만 조합한다 |
+| [message-actions.js](message-actions.js), [message-actions.css](message-actions.css) | 보낸 글 복사·답변 메뉴·드래그 인용·사이드 채팅과 넓은 대화 왼쪽의 바로가기(#4275). 휴대폰에서는 기기 표시와 맨 아래로 이동을 유지한다. |
 | [pm-work-tasks.js](pm-work-tasks.js), [pm-work-tasks.css](pm-work-tasks.css) | PM 작업 세션 A안 승인 정본(`#4710` · `#2631` · `§54.7`). 기존 `.rail`, `.compose`/`.phonewrite` 재사용, [피처맵 §13.32](../../qa/desk-feature-map.md#1332-pm-작업-세션-a안-승인-정본-4710--2631--contractsmd-547) |
 | [question.js](question.js) | 질문 카드의 데이터와 기존 부품 시험. 하나·여러 개 고르기, 접기, 직접 답하기, 보내는 값 |
 | [secret.js](secret.js) | AI가 요청한 비밀 값을 받는 카드. 입력, 잠긴 카드, 끝난 뒤 한 줄 |

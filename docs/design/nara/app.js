@@ -157,6 +157,7 @@ else if(fa?.startsWith('mm:')||fa?.startsWith('mlv:'))$('.mbar [data-a="mm:more"
 else if(S.sheet=='listFilters')$('.sheet [aria-checked=true]')?.focus({preventScroll:true})
 else if(S.sheet=='findFilters'&&!fa?.startsWith('zk:'))$('.sheet [aria-pressed=true]')?.focus({preventScroll:true})
 else if(modal&&!modal.contains(document.activeElement)){modal.querySelector('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])')?.focus({preventScroll:true})}
+else if(modalClosed&&S._answerReturn!=null&&!S.sheet){document.querySelectorAll('#stage [data-answer-menu]')[S._answerReturn]?.focus({preventScroll:true});delete S._answerReturn}
 else if(modalClosed&&S._opener){const op=fEl?.querySelector(`[data-a="${S._opener.replace(/"/g,'\\"')}"]`);op?.focus({preventScroll:true});S._opener=''}
 else if(fa?.startsWith('pin:')){
 const action=$(`${pinScope} [data-a="${fa}"]`)||$('.mid>.head [data-a="sheet:n_c_more"],.mid>.head [data-a="sheet:pan"]')
@@ -180,6 +181,36 @@ a2c:(id,p,o,mu)=>{const c=A2.get(id,p);A2.set(id,p,+mu?(c.includes(o)?c.filter(x
 sfm:(id,d)=>{const s=S.sf[id],n=SF[id].L.length;s.n=(s.n+ +d+n)%n},sfg:(id,n)=>{S.sf[id].n=+n},sfs:(id,v)=>{const s=S.sf[id];s.v[s.n]=v;const L=SF[id].L,nx=L.findIndex((_,n)=>!s.v[n]);if(nx>=0)s.n=nx},sfall:id=>{const s=S.sf[id];SF[id].L.forEach((x,n)=>s.v[n]??=x.g);toast('이유가 같은 것을 한 번에 정했어요')}}
 const syncSetMode=wasPhone=>{if(wasPhone==ph())return;if(ph()&&S.setOpen){const pg=S.setPage&&X[S.setPage]&&!X[S.setPage].sh?S.setPage:'acct';S.setOpen=0;S.setHist=[];S.setMenu=0;S.at=pg;S.hs=PG(pg).slice(0,-1).filter(k=>!X[k].sh)}else if(!ph()&&!S.setOpen&&isSetPage(S.at)){const pg=S.at=='set'?'acct':S.at;S.setOpen=1;S.setPage=pg;S.setHist=PG(pg).filter(k=>k!=pg&&!X[k].sh&&isSetPage(k)&&k!='set');S.setMenu=0;S.setQ='';S.at='chat';S.hs=[]}}
 const closeMenus=()=>{if(S.mm||S.um){S.mm='';S.um='';draw()}}
+{
+  let hold
+  const cancel=()=>{clearTimeout(hold?.timer);hold=null}
+  const answer=e=>e.target.closest('button,a,input,textarea,[contenteditable=true]')?null:e.target.closest('.f [data-answer-menu]')
+  const show=row=>{
+    cancel()
+    if(!row?.isConnected||S.sheet||Z.al)return
+    S._answerReturn=[...document.querySelectorAll('#stage [data-answer-menu]')].indexOf(row)
+    HD.sheet(row.dataset.answerMenu.split(':')[1])
+    draw()
+  }
+  document.addEventListener('keydown',e=>{
+    if(e.isComposing||e.repeat||!(e.key==='ContextMenu'||e.shiftKey&&e.key==='F10'))return
+    const row=answer(e)
+    if(row){e.preventDefault();show(row)}
+  })
+  document.addEventListener('contextmenu',e=>{
+    const row=answer(e)
+    if(row&&getSelection()?.isCollapsed){e.preventDefault();show(row)}
+  })
+  document.addEventListener('pointerdown',e=>{
+    cancel()
+    const row=answer(e)
+    if(!row||!e.isPrimary||e.pointerType==='mouse'||e.button!==0)return
+    hold={x:e.clientX,y:e.clientY,timer:setTimeout(()=>{if(getSelection()?.isCollapsed)show(row);else cancel()},450)}
+  })
+  document.addEventListener('pointermove',e=>{if(hold&&Math.hypot(e.clientX-hold.x,e.clientY-hold.y)>8)cancel()})
+  for(const type of ['pointercancel','pointerup','scroll'])document.addEventListener(type,cancel,true)
+  window.addEventListener('blur',cancel)
+}
 document.addEventListener('click',e=>{const t=e.target.closest('[data-t]');if(t){const[k,v]=t.dataset.t.split(':'),wasPhone=ph();S[k]=k=='light'||k=='ls'||k=='am'?+v:v;if(k=='am')delete Z.v[LGK];if(k=='dev')syncSetMode(wasPhone);S.sheet='';S.shs=[];S.um='';S.uo=0;S.pan='';uxk();return draw()}const b=e.target.closest('[data-a]');if(!b||b.disabled){if(!e.target.closest('.mmn'))closeMenus();return}const s=b.dataset.a,n=s.indexOf(':'),k=n<0?s:s.slice(0,n),r=n<0?'':s.slice(n+1);if(!S._modalWas&&(k=='sheet'&&!(r=='n_use'&&ph())||k=='go'&&!ph()&&isSetPage(r.split(':')[0])||k=='vs'||k=='mir'&&+r||k=='pan'&&r&&ph()||k=='al')&&b.dataset.a)S._opener=b.dataset.a;const f=HD[k];if(!f)return console.error('동작 없음',s);if(k=='toe'){closeMenus();return f()}if(S.um&&b.matches('.scrim')){S.um='';return draw()}if(S.mm=='sw'&&b.matches('.mbar [data-a="mm:more"]')){S.mm='';return draw()}if(!/^m(m|ir|lv|tx)$/.test(k))S.mm='';if(k!='usm')S.um='';['toast','open','job','done','zv','eg'].includes(k)?(k=='zv'?f(r.slice(0,r.indexOf(':')),r.slice(r.indexOf(':')+1)):f(r)):f(...r.split(':'));if(b.closest('.sxb')&&/^(toast|done)$/.test(k))S.sx=null;draw()})
 const typed=()=>{for(const e of document.querySelectorAll('.comp')){const v=e.querySelector('textarea')?.value||'';e.classList.toggle('typed',!!v.trim());e.classList.toggle('has',!!v)}}
 document.addEventListener('input',e=>{typed();ovf();if(e.target.id=='setQuery'){S.setQ=e.target.value;const sc=$('.settingscroll');if(sc)sc.innerHTML=setNavItems(S.setQ);return}if(e.target.id=='msg')S.drafts[draftKey()]=e.target.value;if(e.target.dataset?.z)Z.v[e.target.dataset.z]=e.target.type=='checkbox'?e.target.checked:e.target.value;srk();qsk();const m=e.target.dataset?.m;if(m){const n=m.indexOf(':');A2.set(m.slice(0,n),m.slice(n+1),e.target.type=='range'?+e.target.value:e.target.value)}if(e.target.id=='fq'){S.q=e.target.value;$('#fnd').innerHTML=fnd()}})

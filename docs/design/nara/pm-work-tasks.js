@@ -2,11 +2,15 @@
   const params = new URLSearchParams(window.naraParams || "");
   const pmMode = params.get("pmWorkTasks");
   if (!pmMode) return;
+  if (window.__naraPmWorkTasksInit) return;
+  window.__naraPmWorkTasksInit = true;
 
   const isPhone = Boolean(params.get("phone"));
   const isAndroid = params.get("phone") === "android";
   const demo = params.get("pmDemo") || "";
   const DIRECT_MSG = "일정을 금요일로 바꿔 주세요";
+  const SEND_SEL = 'button.send, button[aria-label="보내기"], button[aria-label="메시지 보내기"], button[title="보내기"], button[title="메시지 보내기"]';
+  const ATTACH_SEL = 'button[title="첨부"], button[aria-label="첨부"]';
 
   const STATUS_META = {
     waiting: { label: "대기", tone: "neutral" },
@@ -107,6 +111,16 @@
     scrollToBottom: false,
   };
 
+  let isRendering = false;
+  let isSyncingComposer = false;
+  let syncQueued = false;
+  let domObserver = null;
+  let resizeObserver = null;
+  let observedContainer = null;
+  let pendingFocus = null;
+  let sheetWasOpen = false;
+  let drawerWasOpen = false;
+
   state.lastSeenPmTurn = state.pmTurns.length;
   if (demo === "relay" || demo === "acked") {
     const poster = state.tasks.find(t => t.id === "slice-poster");
@@ -147,13 +161,62 @@
   const activeTask = () => state.tasks.find(t => t.id === state.activeTaskId) || null;
   const sessionKey = () => state.activeTaskId || "pm";
   const inPhoneView = () => isPhone || Boolean(document.querySelector(".phoneMain"));
+  const isAndroidView = () => isAndroid || Boolean(document.querySelector(".phone.android"));
   const waitingRelays = () => state.relays.filter(r => !r.acked);
   const todoCount = t => `${t.todos.filter(x => x.state === "done").length}/${t.todos.length}`;
+  const getComposerInput = () => document.querySelector('[data-part="input"]');
+  const getSendBtn = input => input?.querySelector(SEND_SEL) || null;
+  const getAttachBtn = input => input?.querySelector(ATTACH_SEL) || null;
+  const setPendingFocus = spec => { pendingFocus = spec; };
+
   const setNativeValue = (ta, value) => {
+    const prev = ta.value;
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
-    setter.call(ta, value);
-    ta.dispatchEvent(new Event("input", { bubbles: true }));
+    isSyncingComposer = true;
+    try {
+      setter.call(ta, value);
+      if (ta._valueTracker) ta._valueTracker.setValue(prev);
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+    } finally {
+      isSyncingComposer = false;
+    }
   };
+
+  const syncSendButtonState = () => {
+    const input = getComposerInput();
+    if (!input) return;
+    const ta = input.querySelector("textarea");
+    const sendBtn = getSendBtn(input);
+    if (!sendBtn || !ta) return;
+    const key = sessionKey();
+    const atts = state.attachments[key] || [];
+    const wantDisabled = !(ta.value.trim() || atts.length > 0);
+    if (sendBtn.disabled !== wantDisabled) {
+      if (isRendering) {
+        sendBtn.disabled = wantDisabled;
+      } else {
+        withRenderGuard(() => { sendBtn.disabled = wantDisabled; });
+      }
+    }
+  };
+
+  const scheduleSendButtonSync = () => {
+    syncSendButtonState();
+    queueMicrotask(syncSendButtonState);
+    requestAnimationFrame(syncSendButtonState);
+  };
+
+  const withRenderGuard = fn => {
+    if (isRendering) return;
+    isRendering = true;
+    try {
+      fn();
+    } finally {
+      if (domObserver) domObserver.takeRecords();
+      isRendering = false;
+    }
+  };
+
   const statusEl = t => {
     const m = STATUS_META[t.status] || { label: "확인 필요", tone: "needs" };
     const s = el("span", "naraPmStatus", m.label);
@@ -161,14 +224,31 @@
     s.dataset.testid = `pm-work-task-status-${t.id}`;
     return s;
   };
+
   const nextAt = () => {
     state.clockMin += 1;
     const h = 14 + Math.floor(state.clockMin / 60);
     const m = state.clockMin % 60;
     return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
   };
+
+  const isPhoneChatVisible = () => {
+    const phoneMain = document.querySelector(".phoneMain");
+    if (!phoneMain) return false;
+    const chatTab = phoneMain.querySelector('.phonetabs button[aria-label="대화"]');
+    if (chatTab && !chatTab.hasAttribute("aria-current")) return false;
+    return Boolean(phoneMain.querySelector(".phonewrite") && phoneMain.querySelector(".historyLog, .scroll"));
+  };
+
+  const getDesktopRailState = () => {
+    const rail = document.querySelector(".rail, aside.rail");
+    const visible = Boolean(rail && !rail.closest("[hidden]") && rail.getBoundingClientRect().width > 120);
+    return { rail, visible };
+  };
+
   const mountIntoLog = (log, node) => {
     if (!log) return;
+    const prevTop = log.scrollTop;
     let article = log.querySelector("article");
     if (!article) {
       article = el("article");
@@ -178,66 +258,91 @@
     if (state.scrollToBottom) {
       log.scrollTop = log.scrollHeight;
       state.scrollToBottom = false;
+    } else if (prevTop > 0) {
+      log.scrollTop = prevTop;
     }
   };
-  const openTask = (id, fromSheet = false) => {
+
+  const saveCurrentDraft = () => {
+    const ta = document.querySelector('[data-part="input"] textarea');
+    if (!ta) return;
+    const key = ta.dataset.naraPmSession || sessionKey();
+    state.drafts[key] = ta.value;
+  };
+
+  const openTask = (id, fromSheet = false, focusSpec = null) => {
     saveCurrentDraft();
+    const closingOverlay = fromSheet || state.railDrawerOpen;
     state.activeTaskId = id;
     state.menuOpen = false;
     if (fromSheet) state.sheetOpen = false;
     state.railDrawerOpen = false;
     const t = activeTask();
     state.scrollToBottom = Boolean(t && t.turns.length > 2);
+    if (focusSpec) setPendingFocus(focusSpec);
+    else if (closingOverlay) setPendingFocus({ type: "testid", testid: "work-task-back-to-pm" });
     renderAll();
   };
+
   const goBackToPm = () => {
     saveCurrentDraft();
+    const prevTaskId = state.activeTaskId;
     state.activeTaskId = null;
     state.menuOpen = false;
     state.scrollToBottom = true;
+    setPendingFocus({ type: "back-to-pm", prevTaskId });
     renderAll();
   };
-  const saveCurrentDraft = () => {
-    const ta = document.querySelector('[data-part="input"] textarea');
-    if (ta) state.drafts[sessionKey()] = ta.value;
+
+  const recordDirectInstruction = (task, text, staleNotice, atts = []) => {
+    const at = nextAt();
+    const rid = `rel-${state.relays.length + 1}`;
+    state.relays.push({ id: rid, taskId: task.id, taskTitle: task.title, text, at, acked: false });
+    task.turns.push({ role: "user", text, at, relayId: rid, atts });
+    task.status = "running";
+    if (task.request) {
+      task.request = null;
+      task.staleNotice = staleNotice;
+    }
   };
+
   const ackRelays = () => {
     const pend = waitingRelays();
     if (!pend.length) return;
     for (const r of pend) r.acked = true;
+    const relayedIds = new Set(pend.map(r => r.taskId));
+    const posterTask = state.tasks.find(t => t.id === "slice-poster");
+    const copyTask = state.tasks.find(t => t.id === "slice-copy");
+    const mailTask = state.tasks.find(t => t.id === "slice-mail");
+    const mailNote = mailTask?.request?.type === "send"
+      ? "발송 본문('내일 10시') 재확인 · 실제 발송은 건마다 별도 승인 필요"
+      : "발송 상태 확인 · 실제 발송은 건마다 별도 승인 필요";
     state.pmTurns.push({
       role: "assistant", at: nextAt(),
-      text: `${pend.map(r => `${r.taskTitle}("${r.text}")`).join(", ")} 요청을 확인했어요. 관련 작업을 함께 점검했습니다.`,
+      text: `${pend.map(r => `${r.taskTitle}("${r.text}")`).join(", ")} 요청을 확인했어요. 관련 작업을 함께 점검했습니다. 실제 게시·메일 발송은 건마다 별도 승인 시에만 진행합니다.`,
       impacts: [
-        { taskId: "slice-poster", title: "포스터 시안", note: "날짜 수정 중 (1/3)" },
-        { taskId: "slice-copy", title: "광고 문구", note: "'내일' 문구 재확인 필요" },
-        { taskId: "slice-mail", title: "게시 준비", note: "발송 본문('내일 10시') 재확인 필요" },
+        { taskId: "slice-poster", title: "포스터 시안", note: relayedIds.has("slice-poster") && posterTask ? `수정 반영 중 (${todoCount(posterTask)})` : "날짜·시안 재확인 필요" },
+        { taskId: "slice-copy", title: "광고 문구", note: relayedIds.has("slice-copy") && copyTask ? `문구 수정 반영 중 (${todoCount(copyTask)})` : "'내일' 문구 재확인 필요" },
+        { taskId: "slice-mail", title: "게시 준비", note: mailNote },
         { taskId: "slice-page", title: "앱 수정", note: "시안·문구 확정 뒤 반영" },
       ],
     });
     state.scrollToBottom = true;
     renderAll();
   };
+
   const sendActiveMessage = () => {
     const ta = document.querySelector('[data-part="input"] textarea');
     const key = sessionKey();
-    const raw = ta ? ta.value : (state.drafts[key] || "");
+    const raw = ta && (!ta.dataset.naraPmSession || ta.dataset.naraPmSession === key) ? ta.value : (state.drafts[key] || "");
     const text = raw.trim();
     const atts = (state.attachments[key] || []).slice();
     if (!text && !atts.length) return;
-    const at = nextAt();
     const task = activeTask();
     if (task) {
-      const rid = `rel-${state.relays.length + 1}`;
-      state.relays.push({ id: rid, taskId: task.id, taskTitle: task.title, text: text || atts.join(", "), at, acked: false });
-      task.turns.push({ role: "user", text: text || atts.join(", "), at, relayId: rid, atts });
-      task.status = "running";
-      if (task.request) {
-        task.request = null;
-        task.staleNotice = "이전 요청은 수정이 끝나면 다시 확인해요.";
-      }
+      recordDirectInstruction(task, text || atts.join(", "), "이전 요청은 수정이 끝나면 다시 확인해요.", atts);
     } else {
-      state.pmTurns.push({ role: "user", text: text || atts.join(", "), at, atts });
+      state.pmTurns.push({ role: "user", text: text || atts.join(", "), at: nextAt(), atts });
       if (waitingRelays().length) ackRelays();
     }
     state.drafts[key] = "";
@@ -246,6 +351,7 @@
     state.scrollToBottom = true;
     renderAll();
   };
+
   const addDraftAttachment = () => {
     const key = sessionKey();
     state.attachSeq += 1;
@@ -253,11 +359,54 @@
     list.push(`${key === "pm" ? "pm" : key}-첨부-${state.attachSeq}.png`);
     renderAll();
   };
+
   const restoreOpenerFocus = () => {
     if (!state.lastOpenerTestId) return;
     const node = document.querySelector(`[data-testid="${state.lastOpenerTestId}"]`);
     state.lastOpenerTestId = null;
     if (node) node.focus({ preventScroll: true });
+  };
+
+  const applyPendingFocus = () => {
+    if (!pendingFocus) return;
+    const spec = pendingFocus;
+    pendingFocus = null;
+    let target = null;
+    if (spec.type === "filter") {
+      const root = spec.container ? document.querySelector(spec.container) : document;
+      target = (root || document).querySelector(`.naraPmFilterBtn[data-pm-filter="${spec.filter}"]`);
+    } else if (spec.type === "testid") {
+      const root = spec.container ? document.querySelector(spec.container) : document;
+      target = (root || document).querySelector(`[data-testid="${spec.testid}"]`) || document.querySelector(`[data-testid="${spec.testid}"]`);
+    } else if (spec.type === "menuitem") {
+      target = document.querySelector(`.naraPmMenuPop [role="menuitem"]`);
+    } else if (spec.type === "radio") {
+      target = [...document.querySelectorAll('input[type="radio"]')].find(r => r.name === spec.name && r.value === spec.value) || null;
+    } else if (spec.type === "attach-rm") {
+      target = [...document.querySelectorAll(".naraPmAttachChip button")].find(b => b.getAttribute("aria-label") === `${spec.name} 제거`) || null;
+    } else if (spec.type === "attach-btn") {
+      target = getAttachBtn(getComposerInput());
+    } else if (spec.type === "back-to-pm") {
+      const { visible } = getDesktopRailState();
+      if (visible && spec.prevTaskId) {
+        target = document.querySelector(`.rail [data-testid="pm-work-task-row-${spec.prevTaskId}"]`);
+      }
+      if (!target) {
+        target = document.querySelector('[data-testid="pm-work-tasks-toggle"], [data-testid="pm-work-tasks-mobile-trigger"], [data-part="input"] textarea');
+      }
+    } else if (spec.type === "decision-after") {
+      target = document.querySelector('[data-testid="work-task-back-to-pm"], [data-part="input"] textarea');
+    } else if (spec.type === "textarea") {
+      const ta = document.querySelector('[data-part="input"] textarea');
+      if (ta) {
+        ta.focus({ preventScroll: true });
+        if (typeof spec.start === "number" && typeof spec.end === "number") {
+          try { ta.setSelectionRange(spec.start, spec.end, spec.dir || "none"); } catch {}
+        }
+      }
+      return;
+    }
+    if (target) target.focus({ preventScroll: true });
   };
 
   const makeTodoSection = task => {
@@ -301,7 +450,7 @@
           const b = el("button", "naraPmInlineLink", t.title);
           b.type = "button";
           b.dataset.testid = `pm-msg-link-${t.id}`;
-          b.addEventListener("click", () => openTask(t.id));
+          b.addEventListener("click", () => openTask(t.id, false, { type: "testid", testid: "work-task-back-to-pm" }));
           links.append(b);
         }
         wrap.append(links);
@@ -312,7 +461,7 @@
           const li = el("li");
           const lb = el("button", null, im.title);
           lb.type = "button";
-          lb.addEventListener("click", () => openTask(im.taskId));
+          lb.addEventListener("click", () => openTask(im.taskId, false, { type: "testid", testid: "work-task-back-to-pm" }));
           li.append(lb, el("small", null, im.note));
           ul.append(li);
         }
@@ -344,7 +493,11 @@
       const reopen = el("button", "b", "계획 다시 보기");
       reopen.type = "button";
       reopen.dataset.testid = "pm-plan-reopen-btn";
-      reopen.addEventListener("click", () => { state.planRejected = false; renderAll(); });
+      reopen.addEventListener("click", () => {
+        state.planRejected = false;
+        setPendingFocus({ type: "testid", testid: "pm-plan-approve-btn" });
+        renderAll();
+      });
       acts.append(reopen);
       card.append(acts);
       return card;
@@ -363,7 +516,12 @@
     const ok = el("button", "b p", "계획 승인하고 실행");
     ok.type = "button";
     ok.dataset.testid = "pm-plan-approve-btn";
-    ok.addEventListener("click", () => { state.planApproved = true; state.planRejected = false; renderAll(); });
+    ok.addEventListener("click", () => {
+      state.planApproved = true;
+      state.planRejected = false;
+      setPendingFocus({ type: "back-to-pm", prevTaskId: state.tasks[0]?.id || null });
+      renderAll();
+    });
     const no = el("button", "b", "거절");
     no.type = "button";
     no.dataset.testid = "pm-plan-reject-btn";
@@ -372,6 +530,7 @@
       state.planRejected = true;
       state.pmTurns.push({ role: "assistant", text: "계획을 거절했어요. 새 작업은 시작하지 않습니다.", at: nextAt() });
       state.scrollToBottom = true;
+      setPendingFocus({ type: "testid", testid: "pm-plan-reopen-btn" });
       renderAll();
     });
     acts.append(ok, no);
@@ -400,11 +559,23 @@
       const ok = el("button", "b p", "발송 승인");
       ok.type = "button";
       ok.dataset.testid = `pm-send-approve-${task.id}`;
-      ok.addEventListener("click", () => { task.request = null; task.status = "waiting"; task.staleNotice = "승인한 예시입니다. 실제로 발송하지 않았어요."; renderAll(); });
+      ok.addEventListener("click", () => {
+        task.request = null;
+        task.status = "waiting";
+        task.staleNotice = "승인한 예시입니다. 실제로 발송하지 않았어요.";
+        setPendingFocus({ type: "decision-after" });
+        renderAll();
+      });
       const no = el("button", "b", "거절");
       no.type = "button";
       no.dataset.testid = `pm-send-deny-${task.id}`;
-      no.addEventListener("click", () => { task.request = null; task.status = "waiting"; task.staleNotice = "발송을 거절했어요. 외부로 보내지 않았습니다."; renderAll(); });
+      no.addEventListener("click", () => {
+        task.request = null;
+        task.status = "waiting";
+        task.staleNotice = "발송을 거절했어요. 외부로 보내지 않았습니다.";
+        setPendingFocus({ type: "decision-after" });
+        renderAll();
+      });
       acts.append(ok, no);
       card.append(acts);
     } else if (req.type === "choice") {
@@ -416,8 +587,13 @@
         const inp = el("input");
         inp.type = "radio";
         inp.name = `choice-${task.id}`;
+        inp.value = opt;
         inp.checked = req.selected === opt;
-        inp.addEventListener("change", () => { req.selected = opt; renderAll(); });
+        inp.addEventListener("change", () => {
+          req.selected = opt;
+          setPendingFocus({ type: "radio", name: `choice-${task.id}`, value: opt });
+          renderAll();
+        });
         lbl.append(inp, el("span", null, opt));
         ch.append(lbl);
       }
@@ -426,15 +602,19 @@
       const ok = el("button", "b p", "선택 승인");
       ok.type = "button";
       ok.dataset.testid = `pm-choice-approve-${task.id}`;
-      ok.addEventListener("click", () => { task.request = null; task.status = "running"; renderAll(); });
-      const rv = el("button", "b", "수정 요청");
-      rv.type = "button";
-      rv.addEventListener("click", () => {
-        task.turns.push({ role: "user", text: "수정을 요청합니다.", at: nextAt() });
+      ok.addEventListener("click", () => {
         task.request = null;
         task.status = "running";
-        task.staleNotice = "수정 요청을 남겼어요. 새 결과가 나오면 다시 확인해요.";
+        setPendingFocus({ type: "decision-after" });
+        renderAll();
+      });
+      const rv = el("button", "b", "수정 요청");
+      rv.type = "button";
+      rv.dataset.testid = `pm-choice-revise-${task.id}`;
+      rv.addEventListener("click", () => {
+        recordDirectInstruction(task, "수정을 요청합니다.", "수정 요청을 남겼어요. 새 결과가 나오면 다시 확인해요.");
         state.scrollToBottom = true;
+        setPendingFocus({ type: "decision-after" });
         renderAll();
       });
       acts.append(ok, rv);
@@ -445,15 +625,19 @@
       const ok = el("button", "b p", "승인");
       ok.type = "button";
       ok.dataset.testid = `pm-result-approve-${task.id}`;
-      ok.addEventListener("click", () => { task.request = null; task.status = "running"; renderAll(); });
-      const rv = el("button", "b", "수정 요청");
-      rv.type = "button";
-      rv.addEventListener("click", () => {
-        task.turns.push({ role: "user", text: "수정을 요청합니다.", at: nextAt() });
+      ok.addEventListener("click", () => {
         task.request = null;
         task.status = "running";
-        task.staleNotice = "수정 요청을 남겼어요. 새 결과가 나오면 다시 확인해요.";
+        setPendingFocus({ type: "decision-after" });
+        renderAll();
+      });
+      const rv = el("button", "b", "수정 요청");
+      rv.type = "button";
+      rv.dataset.testid = `pm-result-revise-${task.id}`;
+      rv.addEventListener("click", () => {
+        recordDirectInstruction(task, "수정을 요청합니다.", "수정 요청을 남겼어요. 새 결과가 나오면 다시 확인해요.");
         state.scrollToBottom = true;
+        setPendingFocus({ type: "decision-after" });
         renderAll();
       });
       acts.append(ok, rv);
@@ -468,18 +652,32 @@
     btn.type = "button";
     btn.dataset.testid = `pm-task-more-${task.id}`;
     btn.setAttribute("aria-label", "작업 관리");
+    btn.setAttribute("aria-haspopup", "menu");
     btn.setAttribute("aria-expanded", String(state.menuOpen));
     btn.innerHTML = iconMarkup("dots", 16);
-    btn.addEventListener("click", e => { e.stopPropagation(); state.menuOpen = !state.menuOpen; renderAll(); });
+    btn.addEventListener("click", e => {
+      e.stopPropagation();
+      state.menuOpen = !state.menuOpen;
+      if (state.menuOpen) {
+        state.lastOpenerTestId = btn.dataset.testid;
+        setPendingFocus({ type: "menuitem", taskId: task.id });
+      } else {
+        setPendingFocus({ type: "testid", testid: btn.dataset.testid });
+      }
+      renderAll();
+    });
     wrap.append(btn);
     if (state.menuOpen) {
       const pop = el("div", "naraPmMenuPop");
       pop.setAttribute("role", "menu");
       const toggle = el("button", null, task.status === "paused" ? "이어 가기" : "멈추기");
       toggle.type = "button";
-      toggle.addEventListener("click", () => {
+      toggle.setAttribute("role", "menuitem");
+      toggle.addEventListener("click", e => {
+        e.stopPropagation();
         task.status = task.status === "paused" ? "running" : "paused";
         state.menuOpen = false;
+        setPendingFocus({ type: "testid", testid: btn.dataset.testid });
         renderAll();
       });
       pop.append(toggle);
@@ -488,7 +686,7 @@
     return wrap;
   };
 
-  const buildTaskList = (inSheet = false) => {
+  const buildTaskList = (inSheet = false, containerSel = ".rail") => {
     const root = el("div", "naraPmRail");
     if (!state.planApproved) return root;
     root.dataset.testid = "pm-work-tasks-panel";
@@ -504,8 +702,13 @@
     for (const [k, label] of [["all", `전체 ${state.tasks.length}`], ["needs_review", `확인 필요 ${needsN}`], ["running", `진행 중 ${runN}`]]) {
       const b = el("button", "naraPmFilterBtn", label);
       b.type = "button";
+      b.dataset.pmFilter = k;
       b.setAttribute("aria-pressed", String(state.filter === k));
-      b.addEventListener("click", () => { state.filter = k; renderAll(); });
+      b.addEventListener("click", () => {
+        state.filter = k;
+        setPendingFocus({ type: "filter", filter: k, container: containerSel });
+        renderAll();
+      });
       filters.append(b);
     }
     root.append(filters);
@@ -523,7 +726,12 @@
       if (t.todos?.length) meta.push(`할 일 ${todoCount(t)}`);
       if (t.elapsed) meta.push(t.elapsed);
       row.append(top, el("span", "naraPmTaskMeta", meta.join(" · ")));
-      row.addEventListener("click", () => openTask(t.id, inSheet));
+      row.addEventListener("click", () => {
+        const focusSpec = !inSheet && containerSel === ".rail"
+          ? { type: "testid", testid: `pm-work-task-row-${t.id}`, container: ".rail" }
+          : { type: "testid", testid: "work-task-back-to-pm" };
+        openTask(t.id, inSheet, focusSpec);
+      });
       list.append(row);
     }
     root.append(list);
@@ -541,7 +749,10 @@
       const act = el("button", "naraPmLinkAction", "다음 PM 응답 보기");
       act.type = "button";
       act.dataset.testid = "pm-relay-ack-btn";
-      act.addEventListener("click", ackRelays);
+      act.addEventListener("click", () => {
+        setPendingFocus({ type: "textarea" });
+        ackRelays();
+      });
       line.append(act);
       scroll.append(line);
     }
@@ -580,7 +791,7 @@
   };
 
   const syncNativeComposer = () => {
-    const input = document.querySelector('[data-part="input"]');
+    const input = getComposerInput();
     if (!input) return;
     const ta = input.querySelector("textarea");
     const modelBtn = input.querySelector("button.model");
@@ -590,48 +801,63 @@
     if (ta) {
       ta.placeholder = placeholder;
       ta.setAttribute("aria-label", placeholder);
+      if (state.drafts[key] === undefined && !ta.dataset.naraPmSession && ta.value) {
+        state.drafts[key] = ta.value;
+      }
       const want = state.drafts[key] || "";
+      ta.dataset.naraPmSession = key;
       if (ta.value !== want) setNativeValue(ta, want);
     }
     if (modelBtn) {
       modelBtn.textContent = task ? `${task.title} · ${task.provider}` : "대표 PM · claude";
     }
-    input.querySelector(".naraPmAttachRow")?.remove();
+    document.querySelectorAll(".naraPmAttachRow").forEach(n => n.remove());
     const atts = state.attachments[key] || [];
     if (atts.length > 0 && ta) {
       const row = el("div", "naraPmAttachRow");
       row.dataset.testid = "pm-draft-attachments";
       for (const name of atts) {
-        const chip = el("span", "naraPmAttachChip", name);
+        const chip = el("span", "naraPmAttachChip");
+        chip.append(el("span", null, name));
         const rm = el("button", null, "×");
         rm.type = "button";
         rm.setAttribute("aria-label", `${name} 제거`);
         rm.addEventListener("click", () => {
-          state.attachments[key] = (state.attachments[key] || []).filter(x => x !== name);
+          const cur = state.attachments[key] || [];
+          const idx = cur.indexOf(name);
+          state.attachments[key] = cur.filter(x => x !== name);
+          const rem = state.attachments[key];
+          if (rem.length > 0) setPendingFocus({ type: "attach-rm", name: rem[Math.min(idx, rem.length - 1)] });
+          else setPendingFocus({ type: "attach-btn" });
           renderAll();
         });
         chip.append(rm);
         row.append(chip);
       }
-      ta.before(row);
+      if (input.classList.contains("phonewrite")) input.before(row);
+      else ta.before(row);
     }
-    const sendBtn = input.querySelector('button.send, button[aria-label="보내기"]');
-    if (sendBtn && ta) {
-      sendBtn.disabled = !(ta.value.trim() || atts.length > 0);
-    }
+    scheduleSendButtonSync();
   };
 
   const bindNativeComposerOnce = () => {
     if (document.body.dataset.naraPmInputBound === "1") return;
     document.body.dataset.naraPmInputBound = "1";
-    document.addEventListener("input", e => {
+    const onComposerInput = e => {
+      if (isSyncingComposer) return;
       const ta = e.target.closest?.('[data-part="input"] textarea');
       if (!ta) return;
-      const key = sessionKey();
+      const key = ta.dataset.naraPmSession || sessionKey();
       state.drafts[key] = ta.value;
-      const sendBtn = ta.closest('[data-part="input"]')?.querySelector('button.send, button[aria-label="보내기"]');
-      if (sendBtn) sendBtn.disabled = !(ta.value.trim() || (state.attachments[key] || []).length > 0);
-    }, true);
+      if (key === sessionKey()) scheduleSendButtonSync();
+    };
+    document.addEventListener("input", onComposerInput, true);
+    document.addEventListener("input", e => {
+      if (isSyncingComposer) return;
+      const ta = e.target.closest?.('[data-part="input"] textarea');
+      if (ta && (!ta.dataset.naraPmSession || ta.dataset.naraPmSession === sessionKey())) scheduleSendButtonSync();
+    }, false);
+    document.addEventListener("compositionend", onComposerInput, true);
     document.addEventListener("keydown", e => {
       const ta = e.target.closest?.('[data-part="input"] textarea');
       if (!ta || e.key !== "Enter") return;
@@ -643,7 +869,7 @@
       sendActiveMessage();
     }, true);
     document.addEventListener("click", e => {
-      const sendBtn = e.target.closest?.('[data-part="input"] button.send, [data-part="input"] button[aria-label="보내기"]');
+      const sendBtn = e.target.closest?.(`[data-part="input"] button.send, [data-part="input"] button[aria-label="보내기"], [data-part="input"] button[aria-label="메시지 보내기"], [data-part="input"] button[title="보내기"], [data-part="input"] button[title="메시지 보내기"]`);
       if (sendBtn) {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -659,11 +885,32 @@
     }, true);
   };
 
-  const cleanupOverlays = () => { document.querySelectorAll(".naraPmSheetBackdrop, .naraPmRailDrawer").forEach(n => n.remove()); };
+  const cleanupOverlays = () => {
+    document.querySelectorAll(".naraPmSheetBackdrop, .naraPmRailDrawer").forEach(n => n.remove());
+  };
+
+  const cleanupPhonePmChrome = () => {
+    document.querySelectorAll(".naraPmBackBar, .naraPmMobileLine, .naraPmAttachRow, .naraPmSheetBackdrop").forEach(n => n.remove());
+    state.sheetOpen = false;
+    sheetWasOpen = false;
+  };
+
   const renderSheet = () => {
-    if (!state.sheetOpen) return;
+    if (!state.sheetOpen) {
+      sheetWasOpen = false;
+      return;
+    }
+    const newlyOpened = !sheetWasOpen;
+    sheetWasOpen = true;
     const bg = el("div", "naraPmSheetBackdrop");
-    bg.addEventListener("click", e => { if (e.target === bg) { state.sheetOpen = false; renderAll(); restoreOpenerFocus(); } });
+    bg.addEventListener("click", e => {
+      if (e.target === bg) {
+        state.sheetOpen = false;
+        sheetWasOpen = false;
+        renderAll();
+        restoreOpenerFocus();
+      }
+    });
     const sh = el("div", "naraPmSheet");
     sh.setAttribute("role", "dialog");
     sh.setAttribute("aria-modal", "true");
@@ -672,30 +919,54 @@
     const hd = el("div", "naraPmSheetHead");
     const cl = el("button", "naraPmBackBtn", "닫기");
     cl.type = "button";
-    cl.addEventListener("click", () => { state.sheetOpen = false; renderAll(); restoreOpenerFocus(); });
+    cl.addEventListener("click", () => {
+      state.sheetOpen = false;
+      sheetWasOpen = false;
+      renderAll();
+      restoreOpenerFocus();
+    });
     hd.append(el("h2", null, "작업 목록"), cl);
     const body = el("div", "naraPmSheetScroll");
-    body.append(buildTaskList(true));
+    body.append(buildTaskList(true, ".naraPmSheet"));
     sh.append(hd, body);
     bg.append(sh);
     document.body.append(bg);
-    cl.focus({ preventScroll: true });
+    if (newlyOpened && !pendingFocus) cl.focus({ preventScroll: true });
   };
+
   const renderDrawer = () => {
-    if (!state.railDrawerOpen) return;
+    if (!state.railDrawerOpen) {
+      drawerWasOpen = false;
+      return;
+    }
+    const newlyOpened = !drawerWasOpen;
+    drawerWasOpen = true;
     const bg = el("div", "naraPmRailDrawer");
-    bg.addEventListener("click", e => { if (e.target === bg) { state.railDrawerOpen = false; renderAll(); restoreOpenerFocus(); } });
+    bg.addEventListener("click", e => {
+      if (e.target === bg) {
+        state.railDrawerOpen = false;
+        drawerWasOpen = false;
+        renderAll();
+        restoreOpenerFocus();
+      }
+    });
     const pan = el("aside", "naraPmRailDrawerPanel");
     const hd = el("div", "naraPmSheetHead");
     const cl = el("button", "naraPmBackBtn", "닫기");
     cl.type = "button";
-    cl.addEventListener("click", () => { state.railDrawerOpen = false; renderAll(); restoreOpenerFocus(); });
+    cl.addEventListener("click", () => {
+      state.railDrawerOpen = false;
+      drawerWasOpen = false;
+      renderAll();
+      restoreOpenerFocus();
+    });
     hd.append(el("h2", null, "작업 목록"), cl);
-    pan.append(hd, buildTaskList(false));
+    pan.append(hd, buildTaskList(false, ".naraPmRailDrawer"));
     bg.append(pan);
     document.body.append(bg);
-    cl.focus({ preventScroll: true });
+    if (newlyOpened && !pendingFocus) cl.focus({ preventScroll: true });
   };
+
   const patchSidebar = () => {
     const side = document.querySelector(".sidebar, .mobilemenu");
     if (!side) return;
@@ -706,83 +977,295 @@
     }
   };
 
+  const syncDesktopRailChrome = () => {
+    const tb = document.querySelector(".titlebar");
+    const { rail, visible: railVisible } = getDesktopRailState();
+    const existingToggle = tb?.querySelector(".naraPmDeskToggleBtn") || null;
+    if (state.planApproved && !railVisible && tb) {
+      if (!existingToggle) {
+        const tg = el("button", "naraPmDeskToggleBtn", `작업 ${state.tasks.length}`);
+        tg.type = "button";
+        tg.dataset.testid = "pm-work-tasks-toggle";
+        tg.setAttribute("aria-haspopup", "dialog");
+        tg.setAttribute("aria-expanded", String(state.railDrawerOpen));
+        tg.addEventListener("click", () => {
+          state.lastOpenerTestId = tg.dataset.testid;
+          state.railDrawerOpen = !state.railDrawerOpen;
+          renderAll();
+        });
+        tb.append(tg);
+      } else {
+        existingToggle.textContent = `작업 ${state.tasks.length}`;
+        existingToggle.setAttribute("aria-expanded", String(state.railDrawerOpen));
+      }
+    } else if (existingToggle) {
+      existingToggle.remove();
+    }
+    if (railVisible && rail) {
+      if (state.railDrawerOpen) {
+        state.railDrawerOpen = false;
+        drawerWasOpen = false;
+        document.querySelectorAll(".naraPmRailDrawer").forEach(n => n.remove());
+      }
+      if (state.planApproved) {
+        if (!rail.querySelector(".naraPmDeskRailHost")) {
+          const h = el("div", "naraPmDeskRailHost");
+          h.append(buildTaskList(false, ".rail"));
+          rail.replaceChildren(h);
+        }
+      } else if (rail.querySelector(".naraPmDeskRailHost")) {
+        rail.replaceChildren();
+      }
+    }
+  };
+
   const renderAll = () => {
-    cleanupOverlays();
-    document.body.classList.add("naraPmActive");
-    if (isAndroid) document.body.classList.add("pandroid");
-    bindNativeComposerOnce();
-    patchSidebar();
+    withRenderGuard(() => {
+      const prevActive = document.activeElement;
+      const preserveTa = !pendingFocus && prevActive?.matches?.('[data-part="input"] textarea')
+        ? { start: prevActive.selectionStart, end: prevActive.selectionEnd, dir: prevActive.selectionDirection || "none" }
+        : null;
 
-    const task = activeTask();
-    if (!task) state.lastSeenPmTurn = state.pmTurns.length;
-    const titleNode = document.querySelector(".titlebar b.cut, .phoneheader b.cut");
-    if (titleNode) titleNode.textContent = task ? task.title : "신청 페이지 준비 · PM";
-    document.querySelectorAll(".naraPmBackBar, .naraPmMobileLine").forEach(n => n.remove());
+      cleanupOverlays();
+      document.body.classList.add("naraPmActive");
+      document.body.classList.toggle("pandroid", isAndroidView());
+      bindNativeComposerOnce();
+      patchSidebar();
 
-    const phoneMain = document.querySelector(".phoneMain");
-    if (isPhone || phoneMain) {
-      const ph = phoneMain?.querySelector(".phoneheader");
-      if (task && ph) ph.after(buildBackBar(task));
-      const log = phoneMain?.querySelector(".historyLog, .scroll");
+      const phoneMain = document.querySelector(".phoneMain");
+      if (isPhone || phoneMain) {
+        if (phoneMain && !isPhoneChatVisible()) {
+          cleanupPhonePmChrome();
+          return;
+        }
+        const task = activeTask();
+        if (!task) state.lastSeenPmTurn = state.pmTurns.length;
+        const titleNode = phoneMain?.querySelector(".phoneheader b.cut") || document.querySelector(".phoneheader b.cut");
+        if (titleNode) titleNode.textContent = task ? task.title : "신청 페이지 준비 · PM";
+        document.querySelectorAll(".naraPmBackBar, .naraPmMobileLine").forEach(n => n.remove());
+        const ph = phoneMain?.querySelector(".phoneheader");
+        if (task && ph) ph.after(buildBackBar(task));
+        const log = phoneMain?.querySelector(".historyLog, .scroll");
+        mountIntoLog(log, task ? buildTaskBody(task) : buildPmBody());
+        if (state.planApproved) {
+          const line = el("div", "naraPmMobileLine");
+          const pill = el("button", "naraPmMobilePill", `작업 ${state.tasks.length}`);
+          pill.type = "button";
+          pill.dataset.testid = "pm-work-tasks-mobile-trigger";
+          pill.setAttribute("aria-haspopup", "dialog");
+          pill.setAttribute("aria-expanded", String(state.sheetOpen));
+          pill.addEventListener("click", () => {
+            state.lastOpenerTestId = pill.dataset.testid;
+            state.sheetOpen = true;
+            renderAll();
+          });
+          line.append(pill);
+          const pw = phoneMain?.querySelector(".phonewrite");
+          if (pw) pw.before(line);
+          else if (phoneMain) phoneMain.append(line);
+        }
+        syncNativeComposer();
+        renderSheet();
+        if (pendingFocus) applyPendingFocus();
+        else if (preserveTa && document.activeElement !== document.querySelector('[data-part="input"] textarea')) {
+          setPendingFocus({ type: "textarea", ...preserveTa });
+          applyPendingFocus();
+        }
+        return;
+      }
+
+      const task = activeTask();
+      if (!task) state.lastSeenPmTurn = state.pmTurns.length;
+      const titleNode = document.querySelector(".titlebar b.cut");
+      if (titleNode) titleNode.textContent = task ? task.title : "신청 페이지 준비 · PM";
+      document.querySelectorAll(".naraPmBackBar, .naraPmMobileLine").forEach(n => n.remove());
+
+      const tb = document.querySelector(".titlebar");
+      tb?.querySelector(".naraPmDeskToggleBtn")?.remove();
+      const { rail, visible: railVisible } = getDesktopRailState();
+      if (state.planApproved && !railVisible && tb) {
+        const tg = el("button", "naraPmDeskToggleBtn", `작업 ${state.tasks.length}`);
+        tg.type = "button";
+        tg.dataset.testid = "pm-work-tasks-toggle";
+        tg.setAttribute("aria-haspopup", "dialog");
+        tg.setAttribute("aria-expanded", String(state.railDrawerOpen));
+        tg.addEventListener("click", () => {
+          state.lastOpenerTestId = tg.dataset.testid;
+          state.railDrawerOpen = !state.railDrawerOpen;
+          renderAll();
+        });
+        tb.append(tg);
+      }
+
+      const chat = document.querySelector(".chat");
+      const log = chat?.querySelector(".historyLog, .scroll");
+      if (task && chat && log) log.before(buildBackBar(task));
       mountIntoLog(log, task ? buildTaskBody(task) : buildPmBody());
-      if (!state.planApproved) { syncNativeComposer(); return; }
-      const line = el("div", "naraPmMobileLine");
-      const pill = el("button", "naraPmMobilePill", `작업 ${state.tasks.length}`);
-      pill.type = "button";
-      pill.dataset.testid = "pm-work-tasks-mobile-trigger";
-      pill.setAttribute("aria-haspopup", "dialog");
-      pill.setAttribute("aria-expanded", String(state.sheetOpen));
-      pill.addEventListener("click", () => { state.lastOpenerTestId = pill.dataset.testid; state.sheetOpen = true; renderAll(); });
-      line.append(pill);
-      const pw = phoneMain?.querySelector(".phonewrite");
-      if (pw) pw.before(line);
-      else if (phoneMain) phoneMain.append(line);
       syncNativeComposer();
-      renderSheet();
+
+      if (railVisible && rail) {
+        state.railDrawerOpen = false;
+        drawerWasOpen = false;
+        if (state.planApproved) {
+          const h = el("div", "naraPmDeskRailHost");
+          h.append(buildTaskList(false, ".rail"));
+          rail.replaceChildren(h);
+        } else {
+          rail.replaceChildren();
+        }
+      } else {
+        renderDrawer();
+      }
+
+      if (pendingFocus) applyPendingFocus();
+      else if (preserveTa && document.activeElement !== document.querySelector('[data-part="input"] textarea')) {
+        setPendingFocus({ type: "textarea", ...preserveTa });
+        applyPendingFocus();
+      }
+    });
+  };
+
+  const reconcileDom = () => {
+    if (isRendering) return;
+    const phoneMain = document.querySelector(".phoneMain");
+    if (phoneMain) {
+      document.body.classList.toggle("pandroid", isAndroidView());
+      const side = document.querySelector(".mobilemenu");
+      if (side && [...side.querySelectorAll(".conversation")].some(b => /대화 검색 속도 개선|앱 수정|포스터 시안|광고 문구|게시 준비/.test(b.textContent || ""))) {
+        withRenderGuard(patchSidebar);
+      }
+      if (!isPhoneChatVisible()) {
+        if (document.querySelector(".naraPmBackBar, .naraPmMobileLine, .naraPmAttachRow, .naraPmSheetBackdrop")) {
+          withRenderGuard(cleanupPhonePmChrome);
+        }
+        return;
+      }
+      const log = phoneMain.querySelector(".historyLog, .scroll");
+      const task = activeTask();
+      const key = sessionKey();
+      const atts = state.attachments[key] || [];
+      const ta = phoneMain.querySelector('[data-part="input"] textarea');
+      const needsFull =
+        !log?.querySelector(".naraPmCenterScroll") ||
+        (Boolean(task) && !phoneMain.querySelector(".naraPmBackBar")) ||
+        (!task && Boolean(phoneMain.querySelector(".naraPmBackBar"))) ||
+        (state.planApproved && !phoneMain.querySelector(".naraPmMobileLine")) ||
+        (!state.planApproved && Boolean(phoneMain.querySelector(".naraPmMobileLine"))) ||
+        (ta && ta.dataset.naraPmSession !== key);
+      if (needsFull) {
+        renderAll();
+        return;
+      }
+      const hasAttachRow = Boolean(document.querySelector(".naraPmAttachRow"));
+      if ((atts.length > 0) !== hasAttachRow || Boolean(phoneMain.querySelector(".phonewrite .naraPmAttachRow"))) {
+        withRenderGuard(syncNativeComposer);
+        return;
+      }
+      syncSendButtonState();
       return;
     }
 
-    const tb = document.querySelector(".titlebar");
-    tb?.querySelector(".naraPmDeskToggleBtn")?.remove();
-    const rail = document.querySelector(".rail, aside.rail");
-    const railVisible = Boolean(rail && rail.getBoundingClientRect().width > 120);
-    if (state.planApproved && !railVisible && tb) {
-      const tg = el("button", "naraPmDeskToggleBtn", `작업 ${state.tasks.length}`);
-      tg.type = "button";
-      tg.dataset.testid = "pm-work-tasks-toggle";
-      tg.addEventListener("click", () => { state.lastOpenerTestId = tg.dataset.testid; state.railDrawerOpen = !state.railDrawerOpen; renderAll(); });
-      tb.append(tg);
-    }
-
     const chat = document.querySelector(".chat");
-    const log = chat?.querySelector(".historyLog, .scroll");
-    if (task && chat && log) log.before(buildBackBar(task));
-    mountIntoLog(log, task ? buildTaskBody(task) : buildPmBody());
-    syncNativeComposer();
+    if (!chat) return;
+    const log = chat.querySelector(".historyLog, .scroll");
+    const task = activeTask();
+    const key = sessionKey();
+    const atts = state.attachments[key] || [];
+    const ta = chat.querySelector('[data-part="input"] textarea');
+    const needsFull =
+      !log?.querySelector(".naraPmCenterScroll") ||
+      (Boolean(task) && !chat.querySelector(".naraPmBackBar")) ||
+      (!task && Boolean(chat.querySelector(".naraPmBackBar"))) ||
+      (ta && ta.dataset.naraPmSession !== key);
+    if (needsFull) {
+      renderAll();
+      return;
+    }
+    const tb = document.querySelector(".titlebar");
+    const { rail, visible: railVisible } = getDesktopRailState();
+    const hasToggle = Boolean(tb?.querySelector(".naraPmDeskToggleBtn"));
+    const wantToggle = state.planApproved && !railVisible && Boolean(tb);
+    const railMissingHost = state.planApproved && railVisible && Boolean(rail) && !rail.querySelector(".naraPmDeskRailHost");
+    if (hasToggle !== wantToggle || railMissingHost || (railVisible && state.railDrawerOpen)) {
+      withRenderGuard(syncDesktopRailChrome);
+    }
+    const hasAttachRow = Boolean(document.querySelector(".naraPmAttachRow"));
+    if ((atts.length > 0) !== hasAttachRow) {
+      withRenderGuard(syncNativeComposer);
+      return;
+    }
+    syncSendButtonState();
+  };
 
-    if (railVisible && rail) {
-      const h = el("div", "naraPmDeskRailHost");
-      h.append(buildTaskList(false));
-      rail.replaceChildren(h);
-    } else {
-      renderDrawer();
+  const scheduleReconcile = () => {
+    if (isRendering || syncQueued) return;
+    syncQueued = true;
+    queueMicrotask(() => {
+      syncQueued = false;
+      reconcileDom();
+    });
+  };
+
+  const bindObserversOnce = () => {
+    if (domObserver) return;
+    const target = document.getElementById("root") || document.body;
+    domObserver = new MutationObserver(() => {
+      if (!isRendering) scheduleReconcile();
+    });
+    domObserver.observe(target, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["hidden", "disabled", "aria-current"],
+    });
+    window.addEventListener("resize", () => {
+      scheduleReconcile();
+      requestAnimationFrame(scheduleReconcile);
+    });
+    if (typeof ResizeObserver === "function") {
+      resizeObserver = new ResizeObserver(() => scheduleReconcile());
+      const observeRoot = document.documentElement;
+      if (observeRoot && observedContainer !== observeRoot) {
+        observedContainer = observeRoot;
+        resizeObserver.observe(observeRoot);
+      }
     }
   };
 
-  document.addEventListener("click", () => { if (state.menuOpen) { state.menuOpen = false; renderAll(); } });
+  document.addEventListener("click", e => {
+    if (state.menuOpen && !e.target?.closest?.(".naraPmMoreMenu")) {
+      state.menuOpen = false;
+      withRenderGuard(() => {
+        document.querySelectorAll(".naraPmMenuPop").forEach(n => n.remove());
+        document.querySelectorAll(".naraPmMoreMenu > button[aria-expanded]").forEach(b => b.setAttribute("aria-expanded", "false"));
+      });
+    }
+  });
+
   document.addEventListener("keydown", e => {
     if (e.key === "Escape" && (state.sheetOpen || state.railDrawerOpen || state.menuOpen)) {
+      const wasMenu = state.menuOpen;
+      const t = activeTask();
       state.sheetOpen = false;
       state.railDrawerOpen = false;
       state.menuOpen = false;
+      sheetWasOpen = false;
+      drawerWasOpen = false;
+      if (wasMenu && t) setPendingFocus({ type: "testid", testid: `pm-task-more-${t.id}` });
       renderAll();
-      restoreOpenerFocus();
+      if (!wasMenu) restoreOpenerFocus();
     }
   });
+
   const boot = () => {
-    if (!document.querySelector(".titlebar, .phoneheader")) { setTimeout(boot, 50); return; }
+    if (!document.querySelector(".titlebar, .phoneheader")) {
+      setTimeout(boot, 50);
+      return;
+    }
+    bindObserversOnce();
     renderAll();
   };
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });
   else boot();
 })();

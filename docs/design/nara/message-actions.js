@@ -3,18 +3,63 @@
   const RAIL_MIN_H = 122;
   const LONG_PRESS_MS = 450;
   const PAD = 8;
+  const COMPACT_H = 460;
   const SAMPLE_PHRASE = "새 메시지와 수정한 메시지는 바로 검색되고, 삭제한 메시지는 결과에서 빠져요.";
   const params = new URLSearchParams(window.naraParams || "");
   if (["pmWorkTasks", "botHeader", "onboarding", "gallery"].some(key => params.has(key))) return;
   const isPhone = () => Boolean(params.get("phone")) || Boolean(document.querySelector(".phone"));
+  const isAndroid = () => params.get("phone") === "android" || Boolean(document.querySelector(".phone.android, .phone.and"));
   const isTouchOnly = () => params.get("touchOnly") === "1" || matchMedia("(hover: none) and (pointer: coarse)").matches;
   const isBotContext = () => params.get("botContext") === "1" || Boolean(document.querySelector("[data-bot-conversation='1']"));
   const icon = (name, size = 16) => NaraIcons.icon(name, size);
   const el = (tag, cls, attrs = {}) => { const n = document.createElement(tag); if (cls) n.className = cls; for (const [k, v] of Object.entries(attrs)) if (v != null) n.setAttribute(k, v); return n; };
 
   let toastEl, toastTimer, popoverEl, selectedText = "", selectedResp = null, markEl = null;
-  let menuEl, backdropEl, menuOpener, sideEl, sideOpener, obs, obsLog, queued = false;
-  let attachDone = false, demoDone = false;
+  let menuEl, backdropEl, menuOpener, sideEl, sideBackdropEl, sideOpener, sideConvKey = "";
+  let obs, obsLog, queued = false, attachDone = false, demoDone = false;
+  let lastConvKey = "", lastChatConvKey = "", isSendingQuote = false;
+  let longPressCancel = null, suppressNextPointerUp = false;
+  const quotesByConv = new Map();
+  const sideDraftsByConv = new Map();
+
+  const tagPlatform = (node) => {
+    if (!node) return;
+    if (isPhone()) node.dataset.phone = "1";
+    else delete node.dataset.phone;
+    if (isAndroid()) node.dataset.android = "1";
+    else delete node.dataset.android;
+  };
+
+  const getViewportBox = () => {
+    const vv = window.visualViewport;
+    if (vv && vv.width > 0 && vv.height > 0) {
+      const bottomInset = Math.max(0, Math.round(window.innerHeight - (vv.height + vv.offsetTop)));
+      return {
+        width: Math.round(vv.width),
+        height: Math.round(vv.height),
+        top: Math.round(vv.offsetTop),
+        left: Math.round(vv.offsetLeft),
+        bottomInset
+      };
+    }
+    return { width: window.innerWidth, height: window.innerHeight, top: 0, left: 0, bottomInset: 0 };
+  };
+
+  const getConversationKey = () => {
+    if (isPhone()) {
+      if (document.querySelector(".phonebody .historyWrap")) return "phone:history";
+      const h3 = document.querySelector(".phonebody .mobilechat .speaker h3");
+      if (h3) return `phone:chat:${(h3.textContent || "").trim()}`;
+      if (document.querySelector(".phonebody .mobilechat")) return "phone:mobilechat";
+      const title = document.querySelector(".phoneheader b.cut")?.textContent?.trim() || "";
+      return `phone:other:${title}`;
+    }
+    const title = document.querySelector(".titlebar > b.cut")?.textContent?.trim() || "";
+    const kind = document.querySelector(".historyWrap") ? "history" : document.querySelector(".chat .scroll") ? "scroll" : "other";
+    return `desk:${title}:${kind}`;
+  };
+
+  const isChatConvKey = (key) => Boolean(key) && !key.startsWith("phone:other:") && !key.endsWith(":other");
 
   const getComposer = () => {
     const textarea = document.querySelector('textarea[aria-label="메시지"]');
@@ -22,25 +67,58 @@
     return { textarea, box: textarea.closest('[data-part="input"], .phonewrite, .compose') || textarea.parentElement };
   };
 
+  const getSendButton = (comp) => {
+    if (!comp) return null;
+    return comp.box.querySelector('button.send, button[aria-label="보내기"], button[aria-label="메시지 보내기"]');
+  };
+
+  const setNativeTextareaValue = (ta, value) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    setter?.call(ta, value);
+    ta.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+
+  const getTranscriptContainer = () =>
+    document.querySelector(".historyLog article")
+    || document.querySelector(".chat .scroll article")
+    || document.querySelector(".mobilechat")
+    || document;
+
+  const getConversationMines = () => {
+    const container = getTranscriptContainer();
+    return [...container.querySelectorAll(".mine")].filter(n => !n.closest(".wq,.naraSideChatPanel,.jumpIndex,.questionPeek,.waypoints"));
+  };
+
+  const cancelActiveLongPress = () => {
+    if (longPressCancel) {
+      longPressCancel();
+      longPressCancel = null;
+    }
+  };
+
   const dismissRailPreview = () => {
     const wp = document.querySelector(".waypoints");
     if (!wp) return;
     wp.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body }));
-    if (wp.querySelector(".questionPeek") && !document.querySelector(".jumpIndex")) {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
-    }
   };
 
   const placeToast = () => {
     if (!toastEl || !toastEl.isConnected) return;
+    tagPlatform(toastEl);
+    const vp = getViewportBox();
     const comp = getComposer();
-    const anchor = comp?.box.closest(".compose, .phonewrite") || comp?.box;
-    let top = anchor ? anchor.getBoundingClientRect().top : window.innerHeight - 64;
-    for (const extra of document.querySelectorAll(".naraComposerAtts,.naraComposerQuote,.activityRow,.mirDock")) {
-      const r = extra.getBoundingClientRect();
-      if (r.height > 0 && r.bottom <= top + 24 && r.top < top) top = Math.min(top, r.top);
+    const sideAnchor = sideEl?.isConnected && isPhone() ? sideEl.querySelector(".naraSideChatFoot") || sideEl : null;
+    const anchor = sideAnchor || comp?.box.closest(".compose, .phonewrite") || comp?.box;
+    let top = anchor ? anchor.getBoundingClientRect().top : vp.top + vp.height - 64;
+    if (!sideAnchor) {
+      for (const extra of document.querySelectorAll(".naraComposerAtts,.naraComposerQuote,.activityRow,.mirDock")) {
+        const r = extra.getBoundingClientRect();
+        if (r.height > 0 && r.bottom <= top + 24 && r.top < top) top = Math.min(top, r.top);
+      }
     }
-    const bottom = Math.max(16, Math.min(window.innerHeight - 56, Math.round(window.innerHeight - top + 8)));
+    const minBottom = vp.bottomInset + 16;
+    const maxBottom = Math.max(minBottom, window.innerHeight - vp.top - 56);
+    const bottom = Math.max(minBottom, Math.min(maxBottom, Math.round(window.innerHeight - top + 8)));
     toastEl.style.bottom = `${bottom}px`;
   };
 
@@ -49,6 +127,7 @@
     toastEl.setAttribute("role", tone === "error" ? "alert" : "status");
     toastEl.dataset.tone = tone;
     toastEl.textContent = msg;
+    tagPlatform(toastEl);
     if (!toastEl.isConnected) document.body.append(toastEl);
     placeToast();
     clearTimeout(toastTimer);
@@ -142,6 +221,7 @@
 
   const makeQuoteBox = (labelText, phrase, onRemove) => {
     const box = el("div", onRemove ? "naraComposerQuote" : "naraSideChatQuote", { "data-testid": onRemove ? "nara-composer-quote" : "nara-side-chat-quote" });
+    box.dataset.quoteText = phrase;
     const body = el("div", "naraQuoteBody");
     const small = el("small"); small.textContent = labelText;
     const p = el("p"); p.textContent = phrase;
@@ -156,31 +236,161 @@
     return box;
   };
 
+  const mountComposerQuote = (text, comp, convKey) => {
+    const anchor = !isPhone() && comp.box.matches('[data-part="input"]') ? comp.textarea : comp.box;
+    if (!anchor?.parentElement) return;
+    document.querySelectorAll('[data-testid="nara-composer-quote"]').forEach(n => n.remove());
+    const box = makeQuoteBox("인용", text, () => {
+      quotesByConv.delete(convKey);
+      box.remove();
+      comp.textarea.focus({ preventScroll: true });
+    });
+    anchor.insertAdjacentElement("beforebegin", box);
+  };
+
+  const syncQuoteChip = () => {
+    const convKey = getConversationKey();
+    const comp = getComposer();
+    if (!comp || !isChatConvKey(convKey)) {
+      document.querySelectorAll('[data-testid="nara-composer-quote"]').forEach(n => n.remove());
+      return;
+    }
+    const expected = quotesByConv.get(convKey) || "";
+    const existing = document.querySelector('[data-testid="nara-composer-quote"]');
+    if (!expected) {
+      if (existing) existing.remove();
+      return;
+    }
+    const anchor = !isPhone() && comp.box.matches('[data-part="input"]') ? comp.textarea : comp.box;
+    if (!existing || existing.dataset.quoteText !== expected || existing.parentElement !== anchor.parentElement) {
+      mountComposerQuote(expected, comp, convKey);
+    }
+  };
+
   const insertQuote = (phrase) => {
     const text = String(phrase || "").trim(), comp = getComposer();
     if (!text || !comp) return;
-    const anchor = !isPhone() && comp.box.matches('[data-part="input"]') ? comp.textarea : comp.box;
-    anchor.parentElement.querySelector('[data-testid="nara-composer-quote"]')?.remove();
-    const box = makeQuoteBox("인용", text, () => { box.remove(); comp.textarea.focus({ preventScroll: true }); });
-    anchor.insertAdjacentElement("beforebegin", box);
+    const convKey = getConversationKey();
+    quotesByConv.set(convKey, text);
+    mountComposerQuote(text, comp, convKey);
     comp.textarea.focus({ preventScroll: true });
     showToast("선택한 구절을 인용했어요.");
   };
 
+  const sendWithQuote = (comp, sendBtn) => {
+    if (isSendingQuote) return;
+    const convKey = getConversationKey();
+    const quote = quotesByConv.get(convKey);
+    if (!quote || !comp || !sendBtn || sendBtn.disabled) return;
+    const origDraft = comp.textarea.value;
+    const hasFile = Boolean(document.querySelector(".inputChip"));
+    if (!origDraft.trim() && !hasFile) return;
+    const origMineCount = getConversationMines().length;
+    const quotedLines = quote.split(/\r?\n/).map(line => `> ${line}`).join("\n");
+    const combined = origDraft.trim() ? `${quotedLines}\n\n${origDraft.trim()}` : quotedLines;
+    isSendingQuote = true;
+    setNativeTextareaValue(comp.textarea, combined);
+    setTimeout(() => {
+      const liveComp = getComposer();
+      const liveBtn = getSendButton(liveComp);
+      if (!liveComp || !liveBtn || liveBtn.disabled || getConversationKey() !== convKey) {
+        if (liveComp && getConversationKey() === convKey) setNativeTextareaValue(liveComp.textarea, origDraft);
+        isSendingQuote = false;
+        return;
+      }
+      liveBtn.click();
+      setTimeout(() => {
+        const checkComp = getComposer();
+        const newMineCount = getConversationMines().length;
+        const cleared = !checkComp || checkComp.textarea.value === "";
+        if (newMineCount > origMineCount && cleared) {
+          quotesByConv.delete(convKey);
+          document.querySelectorAll('[data-testid="nara-composer-quote"]').forEach(n => n.remove());
+        } else if (checkComp && getConversationKey() === convKey) {
+          setNativeTextareaValue(checkComp.textarea, origDraft);
+          syncQuoteChip();
+        }
+        isSendingQuote = false;
+      }, 0);
+    }, 0);
+  };
+
+  const snapshotSideDraft = () => {
+    const ta = sideEl?.querySelector('[data-testid="nara-side-chat-input"]');
+    if (ta && sideConvKey) sideDraftsByConv.set(sideConvKey, ta.value);
+  };
+
+  const syncSideCompact = () => {
+    if (!sideEl) return;
+    const vp = getViewportBox();
+    tagPlatform(sideEl);
+    tagPlatform(sideBackdropEl);
+    if (isPhone() && vp.height <= COMPACT_H) sideEl.dataset.compact = "1";
+    else delete sideEl.dataset.compact;
+  };
+
   const closeSide = (restore = true) => {
+    snapshotSideDraft();
     sideEl?.remove(); sideEl = null;
+    sideBackdropEl?.remove(); sideBackdropEl = null;
+    sideConvKey = "";
     if (restore && sideOpener?.isConnected) sideOpener.focus({ preventScroll: true });
     sideOpener = null;
+    placeToast();
+  };
+
+  const trapDialogTab = (container, e) => {
+    if (e.key !== "Tab") return;
+    const focusables = [...container.querySelectorAll('button:not(:disabled), textarea:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])')]
+      .filter(n => n.getClientRects().length > 0);
+    if (!focusables.length) return;
+    const first = focusables[0], last = focusables[focusables.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !container.contains(document.activeElement))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
   };
 
   const openSide = (phrase, opener = null) => {
     const text = String(phrase || "").trim();
     if (!text) return;
+    const convKey = getConversationKey();
     dismissRailPreview();
+    if (sideEl && sideEl.isConnected && sideConvKey === convKey) {
+      const q = sideEl.querySelector('[data-testid="nara-side-chat-quote"] p');
+      if (q) q.textContent = text;
+      const box = sideEl.querySelector('[data-testid="nara-side-chat-quote"]');
+      if (box) box.dataset.quoteText = text;
+      if (opener) sideOpener = opener;
+      syncSideCompact();
+      const existingTa = sideEl.querySelector('[data-testid="nara-side-chat-input"]');
+      existingTa?.focus({ preventScroll: true });
+      showToast("사이드 채팅에 선택한 구절을 넣었어요.");
+      return;
+    }
     closeSide(false);
     sideOpener = opener;
+    sideConvKey = convKey;
+    const phoneMode = isPhone();
     const theme = document.documentElement.classList.contains("light") || params.get("theme") === "light" ? "light" : "dark";
-    const panel = el("aside", "naraSideChatPanel", { "data-testid": "nara-side-chat-panel", role: isPhone() ? "dialog" : "region", "aria-label": "사이드 채팅" });
+    const panel = el("aside", "naraSideChatPanel", {
+      "data-testid": "nara-side-chat-panel",
+      role: phoneMode ? "dialog" : "region",
+      "aria-modal": phoneMode ? "true" : null,
+      "aria-label": "사이드 채팅"
+    });
+    tagPlatform(panel);
+    if (phoneMode) {
+      const bg = el("div", "naraSideChatBackdrop");
+      tagPlatform(bg);
+      bg.addEventListener("pointerdown", e => { e.preventDefault(); closeSide(true); });
+      document.body.append(bg);
+      sideBackdropEl = bg;
+      panel.append(el("div", "naraSheetHandle", { "aria-hidden": "true" }));
+    }
     const head = el("div", "naraSideChatHead");
     const h2 = el("h2"); h2.textContent = "사이드 채팅";
     const closeBtn = el("button", "naraIconBtn", { type: "button", "data-testid": "nara-side-chat-close", "aria-label": "사이드 채팅 닫기" });
@@ -191,16 +401,30 @@
     body.append(makeQuoteBox("선택한 구절", text, null));
     const foot = el("div", "naraSideChatFoot");
     const inputWrap = el("div", "comp", { "data-part": "input", "data-theme": theme });
-    const ta = el("textarea", "", { "data-testid": "nara-side-chat-input", "aria-label": "사이드 채팅 질문", placeholder: "선택한 구절에 대해 질문하기", rows: "2" });
+    const ta = el("textarea", "", { "data-testid": "nara-side-chat-input", "aria-label": "사이드 채팅 질문", placeholder: "선택한 구절에 대해 질문하기", rows: phoneMode ? "1" : "2" });
     const line = el("div", "line");
-    const send = el("button", "send", { type: "button", "aria-label": "보내기", disabled: "" });
+    const send = el("button", "send", { type: "button", "aria-label": "보내기" });
     send.innerHTML = icon("up", 18);
-    ta.addEventListener("input", () => { send.disabled = !ta.value.trim(); });
-    send.addEventListener("click", () => { if (!ta.value.trim()) return; showToast("시안에서는 질문을 전송하지 않아요."); ta.value = ""; send.disabled = true; });
+    const savedDraft = sideDraftsByConv.get(convKey) || "";
+    ta.value = savedDraft;
+    send.disabled = !savedDraft.trim();
+    ta.addEventListener("input", () => {
+      sideDraftsByConv.set(convKey, ta.value);
+      send.disabled = !ta.value.trim();
+    });
+    send.addEventListener("click", () => {
+      if (!ta.value.trim()) return;
+      sideDraftsByConv.set(convKey, ta.value);
+      showToast("시안에서는 질문을 전송하지 않아요.");
+    });
+    panel.addEventListener("keydown", e => {
+      if (phoneMode) trapDialogTab(panel, e);
+    });
     line.append(send); inputWrap.append(ta, line); foot.append(inputWrap);
     panel.append(head, body, foot);
     document.body.append(panel);
     sideEl = panel;
+    syncSideCompact();
     ta.focus({ preventScroll: true });
     showToast("사이드 채팅에 선택한 구절을 넣었어요.");
   };
@@ -219,21 +443,27 @@
   };
 
   const positionPopover = (node, rect) => {
+    const vp = getViewportBox();
     const r = node.getBoundingClientRect();
-    let left = Math.max(PAD, Math.min(rect.left + rect.width / 2 - r.width / 2, innerWidth - r.width - PAD));
+    const minLeft = vp.left + PAD;
+    const maxLeft = Math.max(minLeft, vp.left + vp.width - r.width - PAD);
+    const left = Math.max(minLeft, Math.min(rect.left + rect.width / 2 - r.width / 2, maxLeft));
+    const minTop = vp.top + PAD;
+    const maxTop = Math.max(minTop, vp.top + vp.height - r.height - PAD);
     let top = rect.top - r.height - 8;
-    if (top < PAD) top = rect.bottom + 8;
+    if (top < minTop) top = rect.bottom + 8;
     node.style.left = `${Math.round(left)}px`;
-    node.style.top = `${Math.round(Math.max(PAD, Math.min(top, innerHeight - r.height - PAD)))}px`;
+    node.style.top = `${Math.round(Math.max(minTop, Math.min(top, maxTop)))}px`;
   };
 
   const openPopover = (text, rect, resp) => {
     const clean = String(text || "").trim();
-    if (!clean || !rect) return;
+    if (!clean || !rect || menuEl) return;
     dismissRailPreview();
     closePopover();
     selectedText = clean; selectedResp = resp;
     const bar = el("div", "naraSelPopover", { "data-testid": "nara-selection-popover", role: "toolbar", "aria-label": "선택한 구절 동작" });
+    tagPlatform(bar);
     const add = (id, ic, label, fn) => {
       const b = el("button", "naraSelPopoverBtn", { type: "button", "data-testid": id });
       b.innerHTML = `${icon(ic, 14)}<span>${label}</span>`;
@@ -246,6 +476,12 @@
       el("span", "naraSelPopoverSep", { "aria-hidden": "true" }),
       add("nara-sel-side-chat", "side", "사이드 채팅에서 질문", () => { const p = selectedText, o = selectedResp; closePopover(); clearMark(); getSelection()?.removeAllRanges(); openSide(p, o); })
     );
+    bar.addEventListener("keydown", e => {
+      const btns = [...bar.querySelectorAll("button")];
+      const idx = btns.indexOf(document.activeElement);
+      if (e.key === "ArrowRight" && btns.length) { e.preventDefault(); btns[(idx + 1) % btns.length].focus(); }
+      else if (e.key === "ArrowLeft" && btns.length) { e.preventDefault(); btns[(idx - 1 + btns.length) % btns.length].focus(); }
+    });
     document.body.append(bar);
     popoverEl = bar;
     positionPopover(bar, rect);
@@ -271,7 +507,7 @@
 
   const collectTranscript = () => {
     const items = [];
-    const pairs = document.querySelectorAll(".historyLog .turnPair");
+    const container = getTranscriptContainer();
     const pushMine = n => { const t = getMineBody(n); if (t) items.push({ role: "user", speaker: "나", time: "", text: t }); };
     const pushResp = n => {
       const sp = n.querySelector(".speaker");
@@ -280,17 +516,11 @@
       const text = answerText(n);
       if (text) items.push({ role: "assistant", speaker, time, text });
     };
-    if (pairs.length) {
-      for (const pair of pairs) {
-        pair.querySelectorAll(":scope > .mine").forEach(pushMine);
-        pair.querySelectorAll(":scope > .response").forEach(pushResp);
-      }
-    } else {
-      document.querySelectorAll(".mine,.response,.say0").forEach(n => {
-        if (n.closest(".wq,.naraSideChatPanel")) return;
-        if (n.classList.contains("mine")) pushMine(n);
-        else pushResp(n);
-      });
+    for (const n of container.querySelectorAll(".mine, .response, .say0")) {
+      if (n.closest(".wq,.naraSideChatPanel,.jumpIndex,.questionPeek,.waypoints")) continue;
+      if (n.parentElement?.closest(".mine, .response, .say0")) continue;
+      if (n.classList.contains("mine")) pushMine(n);
+      else pushResp(n);
     }
     return items;
   };
@@ -304,7 +534,17 @@
     menuOpener = null;
   };
 
+  const positionDesktopMenu = (menu, resp, pt) => {
+    const vp = getViewportBox();
+    const rr = resp.getBoundingClientRect(), mr = menu.getBoundingClientRect();
+    const minLeft = vp.left + PAD, maxLeft = Math.max(minLeft, vp.left + vp.width - mr.width - PAD);
+    const minTop = vp.top + PAD, maxTop = Math.max(minTop, vp.top + vp.height - mr.height - PAD);
+    menu.style.left = `${Math.round(Math.max(minLeft, Math.min(pt ? pt.x : rr.left + 28, maxLeft)))}px`;
+    menu.style.top = `${Math.round(Math.max(minTop, Math.min(pt ? pt.y : rr.top + 28, maxTop)))}px`;
+  };
+
   const openMenu = (resp, pt) => {
+    cancelActiveLongPress();
     dismissRailPreview();
     closePopover();
     closeMenu(false);
@@ -334,10 +574,13 @@
         { id: "msg-bot-id", label: "봇 ID 복사", run: () => copyResult("bot-hangyeol") }
       );
     }
+    const phoneMode = isPhone();
     const bg = el("div", "naraPopupBackdrop");
+    tagPlatform(bg);
     bg.addEventListener("pointerdown", e => { e.preventDefault(); closeMenu(true); });
     const menu = el("div", "naraPopupMenu", { role: "menu", "aria-label": "답변 메뉴", "data-menu-kind": "message", "data-testid": "answer-context-menu" });
-    if (isPhone()) menu.dataset.phone = "1";
+    tagPlatform(menu);
+    if (phoneMode) menu.append(el("div", "naraSheetHandle", { "aria-hidden": "true" }));
     for (const item of entries) {
       if (item.type === "sep") { menu.append(el("hr", "naraPopupSep")); continue; }
       if (item.type === "group") { const g = el("div", "naraPopupGroup"); g.textContent = item.label; menu.append(g); continue; }
@@ -353,13 +596,14 @@
       if (!list.length) return;
       if (e.key === "ArrowDown") { e.preventDefault(); list[(i + 1) % list.length].focus(); }
       else if (e.key === "ArrowUp") { e.preventDefault(); list[(i - 1 + list.length) % list.length].focus(); }
+      else if (e.key === "Home") { e.preventDefault(); list[0].focus(); }
+      else if (e.key === "End") { e.preventDefault(); list[list.length - 1].focus(); }
+      else if (e.key === "Tab") { e.preventDefault(); closeMenu(true); }
       else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeMenu(true); }
     });
     document.body.append(bg, menu);
     backdropEl = bg; menuEl = menu;
-    const rr = resp.getBoundingClientRect(), mr = menu.getBoundingClientRect(), topPad = isPhone() ? 64 : PAD, botPad = isPhone() ? 92 : PAD;
-    menu.style.left = `${Math.round(Math.max(PAD, Math.min(pt ? pt.x : rr.left + 28, innerWidth - mr.width - PAD)))}px`;
-    menu.style.top = `${Math.round(Math.max(topPad, Math.min(pt ? pt.y : rr.top + 28, innerHeight - mr.height - botPad)))}px`;
+    if (!phoneMode) positionDesktopMenu(menu, resp, pt);
     btns()[0]?.focus({ preventScroll: true });
   };
 
@@ -374,19 +618,95 @@
         const who = (resp.querySelector(".speaker")?.childNodes?.[1]?.textContent || "답변").trim();
         resp.setAttribute("aria-label", `${who} 답변. 길게 누르거나 메뉴 키로 복사와 메뉴 열기`);
       }
-      resp.addEventListener("contextmenu", e => { if (!e.target.closest("button,a,input,textarea")) { e.preventDefault(); openMenu(resp, { x: e.clientX, y: e.clientY }); } });
-      resp.addEventListener("keydown", e => { if (e.target === resp && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) { e.preventDefault(); openMenu(resp, null); } });
-      let t, sx = 0, sy = 0;
-      const clear = () => { clearTimeout(t); t = null; };
-      resp.addEventListener("pointerdown", e => {
-        if ((e.pointerType === "mouse" && !isPhone()) || e.target.closest("button,a,input,textarea")) return;
-        sx = e.clientX; sy = e.clientY; clear();
-        t = setTimeout(() => { t = null; openMenu(resp, { x: sx, y: sy }); }, LONG_PRESS_MS);
+      resp.addEventListener("contextmenu", e => {
+        if (e.target.closest("button,a,input,textarea")) return;
+        e.preventDefault();
+        cancelActiveLongPress();
+        openMenu(resp, { x: e.clientX, y: e.clientY });
       });
-      resp.addEventListener("pointermove", e => { if (t && Math.hypot(e.clientX - sx, e.clientY - sy) > 8) clear(); });
+      resp.addEventListener("keydown", e => {
+        if (e.target === resp && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) {
+          e.preventDefault();
+          openMenu(resp, null);
+        }
+      });
+      let t = null, sx = 0, sy = 0, pid = null;
+      const clear = () => {
+        if (t) { clearTimeout(t); t = null; }
+        pid = null;
+        if (longPressCancel === clear) longPressCancel = null;
+      };
+      resp.addEventListener("pointerdown", e => {
+        if (e.target.closest("button,a,input,textarea")) return;
+        if (e.pointerType === "mouse" && (!isPhone() || e.button !== 0)) return;
+        if (!e.isPrimary) { clear(); return; }
+        if (menuEl) return;
+        sx = e.clientX; sy = e.clientY; pid = e.pointerId;
+        cancelActiveLongPress();
+        longPressCancel = clear;
+        t = setTimeout(() => {
+          t = null;
+          if (longPressCancel === clear) longPressCancel = null;
+          const sel = getSelection();
+          const hasSelection = Boolean(sel && !sel.isCollapsed && sel.toString().trim());
+          if (hasSelection || readSel()) return;
+          suppressNextPointerUp = true;
+          openMenu(resp, { x: sx, y: sy });
+        }, LONG_PRESS_MS);
+      });
+      resp.addEventListener("pointermove", e => {
+        if (!t || (pid != null && e.pointerId !== pid)) return;
+        if (Math.hypot(e.clientX - sx, e.clientY - sy) > 6) clear();
+      });
       resp.addEventListener("pointerup", clear);
       resp.addEventListener("pointercancel", clear);
+      resp.addEventListener("pointerleave", clear);
     }
+  };
+
+  const syncConversation = () => {
+    const convKey = getConversationKey();
+    if (!lastConvKey) {
+      lastConvKey = convKey;
+      if (isChatConvKey(convKey)) lastChatConvKey = convKey;
+      syncQuoteChip();
+      return;
+    }
+    if (convKey !== lastConvKey) {
+      const switchedChat = isChatConvKey(convKey) && lastChatConvKey && convKey !== lastChatConvKey;
+      lastConvKey = convKey;
+      if (isChatConvKey(convKey)) lastChatConvKey = convKey;
+      cancelActiveLongPress();
+      closePopover(false);
+      clearMark();
+      getSelection()?.removeAllRanges();
+      closeMenu(false);
+      if (switchedChat || !isChatConvKey(convKey)) closeSide(false);
+    }
+    syncQuoteChip();
+  };
+
+  const syncViewportVars = () => {
+    const vp = getViewportBox();
+    const root = document.documentElement;
+    root.style.setProperty("--nara-vv-h", `${vp.height}px`);
+    root.style.setProperty("--nara-vv-bottom", `${vp.bottomInset}px`);
+    root.style.setProperty("--nara-vv-top", `${vp.top}px`);
+    syncSideCompact();
+    if (popoverEl) {
+      tagPlatform(popoverEl);
+      if (markEl?.isConnected) positionPopover(popoverEl, markEl.getBoundingClientRect());
+      else {
+        const s = readSel();
+        if (s) positionPopover(popoverEl, s.rect);
+      }
+    }
+    if (menuEl) {
+      tagPlatform(menuEl);
+      tagPlatform(backdropEl);
+      if (!isPhone() && menuOpener?.isConnected) positionDesktopMenu(menuEl, menuOpener, null);
+    }
+    placeToast();
   };
 
   const seedDemo = () => {
@@ -395,8 +715,7 @@
     if (params.get("attachDemo") === "1") {
       const comp = getComposer();
       if (comp) {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(comp.textarea, "작성 중인 초안 유지 확인");
-        comp.textarea.dispatchEvent(new Event("input", { bubbles: true }));
+        setNativeTextareaValue(comp.textarea, "작성 중인 초안 유지 확인");
         const anchor = !isPhone() && comp.box.matches('[data-part="input"]') ? comp.textarea : comp.box;
         if (!anchor.parentElement.querySelector('[data-testid="nara-composer-demo-atts"]')) {
           const strip = el("div", "naraComposerAtts", { "data-testid": "nara-composer-demo-atts", "aria-label": "기존 첨부 파일" });
@@ -429,22 +748,75 @@
     }
   };
 
-  const refresh = () => { syncRail(); bindMobileCopy(); bindAnswerMenus(); seedDemo(); placeToast(); };
+  const refresh = () => { syncRail(); syncConversation(); bindMobileCopy(); bindAnswerMenus(); seedDemo(); syncViewportVars(); };
   const schedule = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; refresh(); }); } };
 
-  document.addEventListener("pointerup", e => {
-    if (e.target.closest(".naraSelPopover,.naraPopupMenu,.naraSideChatPanel")) return;
-    setTimeout(() => { const s = readSel(); if (s) openPopover(s.text, s.rect, s.resp); else if (!markEl) closePopover(); }, 10);
-  });
-  document.addEventListener("selectionchange", () => { if (isPhone()) { const s = readSel(); if (s) openPopover(s.text, s.rect, s.resp); } });
-  document.addEventListener("keydown", e => {
-    if (e.key !== "Escape") return;
-    if (menuEl) { e.preventDefault(); e.stopPropagation(); closeMenu(true); }
-    else if (popoverEl) { e.preventDefault(); e.stopPropagation(); clearMark(); closePopover(true); }
-    else if (sideEl) { e.preventDefault(); e.stopPropagation(); closeSide(true); }
+  document.addEventListener("click", e => {
+    if (isSendingQuote) return;
+    const comp = getComposer();
+    const sendBtn = getSendButton(comp);
+    if (!comp || !sendBtn || sendBtn.disabled) return;
+    if (e.target.closest("button") !== sendBtn) return;
+    const convKey = getConversationKey();
+    if (!quotesByConv.has(convKey)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    sendWithQuote(comp, sendBtn);
   }, true);
-  document.addEventListener("scroll", () => { if (popoverEl && !markEl) closePopover(); else if (popoverEl && markEl?.isConnected) positionPopover(popoverEl, markEl.getBoundingClientRect()); placeToast(); }, true);
-  window.addEventListener("resize", () => { syncRail(); placeToast(); if (popoverEl && markEl?.isConnected) positionPopover(popoverEl, markEl.getBoundingClientRect()); });
+
+  window.addEventListener("keydown", e => {
+    if (e.key !== "Escape" || e.isComposing || !(menuEl || popoverEl || sideEl)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (menuEl) closeMenu(true);
+    else if (popoverEl) { clearMark(); closePopover(true); }
+    else closeSide(true);
+  }, true);
+
+  document.addEventListener("keydown", e => {
+    if (!isPhone() && e.key === "Enter" && !e.shiftKey && !e.isComposing && e.target?.matches?.('textarea[aria-label="메시지"]')) {
+      const comp = getComposer();
+      const sendBtn = getSendButton(comp);
+      if (comp && sendBtn && !sendBtn.disabled && quotesByConv.has(getConversationKey()) && !isSendingQuote) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        sendWithQuote(comp, sendBtn);
+      }
+    }
+  }, true);
+
+  document.addEventListener("pointerup", e => {
+    if (suppressNextPointerUp) { suppressNextPointerUp = false; return; }
+    if (menuEl) return;
+    if (e.target.closest(".naraSelPopover,.naraPopupMenu,.naraSideChatPanel,.naraSideChatBackdrop,.naraPopupBackdrop")) return;
+    setTimeout(() => {
+      if (menuEl) return;
+      const s = readSel();
+      if (s) openPopover(s.text, s.rect, s.resp);
+      else if (!markEl) closePopover();
+    }, 10);
+  });
+
+  document.addEventListener("selectionchange", () => {
+    const sel = getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim()) cancelActiveLongPress();
+    if (menuEl) return;
+    if (isPhone()) {
+      const s = readSel();
+      if (s) openPopover(s.text, s.rect, s.resp);
+    }
+  });
+
+  document.addEventListener("scroll", () => {
+    cancelActiveLongPress();
+    if (popoverEl && !markEl) closePopover();
+    else if (popoverEl && markEl?.isConnected) positionPopover(popoverEl, markEl.getBoundingClientRect());
+    placeToast();
+  }, true);
+
+  window.addEventListener("resize", () => { syncRail(); syncViewportVars(); });
+  window.visualViewport?.addEventListener("resize", syncViewportVars);
+  window.visualViewport?.addEventListener("scroll", syncViewportVars);
 
   const boot = () => { refresh(); new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true }); };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true }); else boot();

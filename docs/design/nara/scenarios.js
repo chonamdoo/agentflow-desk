@@ -34,7 +34,7 @@ const SC=[
 {w:'둘 다',t:'봇의 성격과 권한 바꾸기',s:[['봇을 열어요','go:bot1','성격과 권한'],['하는 일과 말투','go:b_look','말투'],['모델','go:b_model','단계마다'],['권한','go:b_perm','늘 물어봐요'],['연결','go:b_link','은행 입금 내역'],['기억을 승인해요','go:b_mem','이것을 기억할까요?'],['기억을 고쳐요','sheet:n_mem1','늘봄은 전화가 빨라요'],['고쳐요','=저장','고쳤어요'],['스킬','go:b_skill','봇이 만든 스킬'],['백업','go:b_back','지금 백업하기','pc'],['백업을 봐요','go:b_back','컴퓨터에서','ph'],['삭제는 더 보기에','sheet:n_b_more','봇 삭제'],['대화·기억 보존과 영향을 알려 줘요','=봇 삭제','대화와 기억은 남아요'],['그만둬요','=취소','']]},
 {w:'둘 다',t:'지하철에서 연결이 끊겼다 이어질 때',s:[['일이 진행 중이에요','at:J05.1','5%에게 먼저 배포할까요?'],['연결이 끊겨요. 읽던 것은 그대로예요','cd:off','에 다시 연결하는 중'],['승인은 잠겨요','!=5% 배포',''],['확인 목록도 읽을 수는 있어요','go:ask','에 다시 연결하는 중'],['다시 연결하지 못했어요','cd:lost','연결이 끊겼어요'],['다시 연결을 눌러요','cnr','에 다시 연결하는 중'],['다시 연결됐어요','cd:','지금 정할 것'],['오래 끊기면 다시 연결하기 화면이 나와요','at:st_exp','다시 연결해 주세요.'],['다시 연결해요','=다시 연결','']]},
 {w:'개발자',t:'다른 AI에게 넘기고 계정 바꾸기',s:[['Claude와 하던 일이에요','at:J05.1','5%에게 먼저 배포할까요?'],['더 보기를 열어요','sheet:n_c_more','다른 AI와 함께'],['다른 AI와 함께를 눌러요','sheet:n_c_ai','다른 모델에게 검토받기'],['넘길 AI를 골라요','sheet:n_c_who','요약과 바뀐 파일만 넘어가요'],['Antigravity로 넘겨요','=Antigravity','넘겼어요']]},
-{w:'개발자',t:'답을 골라 새 작업으로 맡기고 되돌리기',s:[['답이 왔어요','at:J05.1','5%에게 먼저 배포할까요?'],['답 옆의 점을 눌러요','sheet:n_c_msg','이 답으로 이어 묻기'],['파일을 그때로 되돌려 봐요','=파일을 이때로 되돌리기','파일 3개를 이때로 되돌릴까요?'],['확인하고 되돌려요','#aly','되돌렸어요']]},
+{w:'개발자',t:'답을 골라 새 작업으로 맡기고 되돌리기',s:[['답이 왔어요','at:J05.1','5%에게 먼저 배포할까요?'],['답을 길게 누르거나 Shift+F10을 눌러요','sheet:n_c_msg','이 답으로 이어 묻기'],['파일을 그때로 되돌려 봐요','=파일을 이때로 되돌리기','파일 3개를 이때로 되돌릴까요?'],['확인하고 되돌려요','#aly','되돌렸어요']]},
 {w:'개발자',t:'겹친 파일을 풀고 PR 만들기',s:[['Diff를 봐요','pan:diff','브랜치'],['더 하기에서 다른 대화와 비교해요','go:conf','두 작업이 같은 줄을 고쳤어요'],['AI에게 맡겨요','=AI로 합치기','AI가 둘을 합쳐요']]},
 {w:'개발자',t:'재현 계획 승인하고 테스트 공간 정리하기',s:[['문제를 열어요','go:inc1','재현할 계획'],['재현할 계획을 봐요','sheet:n_increp','비교할 커밋'],['승인해요','=승인하고 실행하기','승인했어요','pc'],['결과를 봐요','sheet:n_inc_res','고치기 전'],['정리해요','=테스트 공간 정리','지웠어요','pc']]},
 {w:'개발자',t:'MCP 서버를 골라 넣고 대화에 전달하기',s:[['MCP를 열어요','go:mcp','자동으로 연결되지 않아요'],['목록에서 골라요','sheet:n_mcp_ls','길 찾기','pc'],['서버를 열어요','sheet:n_mcp_1','대화에 전달'],['돌아와서 직접 넣어 봐요','sheet:n_mcpin','누가 쓸까요?','pc'],['넣는 곳을 알려 줘요','go:mcp','컴퓨터에서','ph'],['설치해요','=설치','테스트하고 넣었어요','pc']]},
@@ -65,6 +65,13 @@ const conv0=t=>t.startsWith('go:x_')?'pan:'+t.slice(5):t
 const act0=e=>{e.click();return 1}
 const needFold=t=>{const o=S.xall;S.xall=1;let h='';try{const id=S.sheet?.startsWith?.('n_')?S.sheet.slice(2):!ph()&&S.setOpen&&!S.sheet?S.setPage:S.at=='chat'&&S.pan?'x_'+S.pan:S.at;h=X[id]?.b?.()||''}finally{S.xall=o}const d=document.createElement('div');d.innerHTML=h;return t[0]=='='?[...d.querySelectorAll('button')].some(e=>e.textContent.includes(t.slice(1))||e.getAttribute('aria-label')==t.slice(1)):!!d.querySelector(`[data-a="${t}"]`)}
 const step=s=>{const[,t0,see]=s;let n=0;const log=[];if(t0.startsWith('at:')){const k=t0.slice(3);S.cd='';S.sheet='';S.pan='';Z.al=null;if(/^J\d/.test(k)){const[j,m]=k.split('.');go(j,+m);S.no={}}else HD.view(k);draw()}
+else if(t0==='sheet:n_c_msg'){
+  const row=[...layer().querySelectorAll('[data-answer-menu]')].find(hit0)
+  if(!row)return{ok:0,why:'답변 없음',n,log}
+  row.focus()
+  row.dispatchEvent(new KeyboardEvent('keydown',{key:'F10',shiftKey:true,bubbles:true,cancelable:true}))
+  n++
+}
 else if(t0.startsWith('sx:')){const q=SIT.findIndex(x=>x.t==t0.slice(3));if(q<0)return{ok:0,why:'상황 없음',n,log};HD.sxgo(q);draw()}
 else if(t0.startsWith('sv:')){svE(t0.slice(3));draw()}
 else if(t0.startsWith('cd:')){S.cd=t0.slice(3);draw()}

@@ -164,7 +164,7 @@
   left: 50%;
   bottom: 16px;
   transform: translateX(-50%);
-  z-index: 90;
+  z-index: 120;
   padding: var(--s2u) var(--s3_5u);
   border-radius: var(--r2);
   background: var(--solid);
@@ -187,9 +187,10 @@
 
 .naraSelPopover {
   position: fixed;
-  z-index: 82;
+  z-index: 86;
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   padding: var(--s1u);
   border-radius: var(--r2);
   background: var(--card);
@@ -202,6 +203,7 @@
 .naraSelPopoverBtn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: var(--s1_5u);
   min-height: var(--s7u);
   padding: 0 var(--s2_5u);
@@ -215,14 +217,33 @@
   cursor: pointer;
 }
 
-.phone .naraSelPopoverBtn {
+.naraSelPopover[data-phone="1"] .naraSelPopoverBtn {
   min-height: var(--sz-control-lg, 44px);
+  min-width: var(--sz-control-lg, 44px);
   padding: 0 var(--s3u);
+}
+
+.naraSelPopover[data-android="1"] .naraSelPopoverBtn {
+  min-height: 48px;
+  min-width: 48px;
+  padding: 0 var(--s3u);
+}
+
+@media (max-width: 360px) {
+  .naraSelPopover[data-phone="1"] .naraSelPopoverBtn {
+    padding: 0 var(--s2u);
+    gap: var(--s1u);
+  }
 }
 
 .naraSelPopoverBtn:hover,
 .naraSelPopoverBtn:focus-visible {
   background: var(--hov);
+}
+
+.naraSelPopoverBtn:focus-visible {
+  outline: var(--border-focus, 1.5px) solid var(--fg3);
+  outline-offset: calc(-1 * var(--border-focus, 1.5px));
 }
 
 .naraSelPopoverSep {
@@ -245,6 +266,8 @@
   color: var(--fg2);
   font-size: var(--t2);
   line-height: 1.45;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .naraQuoteBody {
@@ -268,6 +291,7 @@
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .naraIconBtn {
@@ -287,15 +311,85 @@
   flex: none;
 }
 
+.phone .naraComposerQuote .naraIconBtn {
+  width: var(--sz-control-lg, 44px);
+  height: var(--sz-control-lg, 44px);
+  min-width: var(--sz-control-lg, 44px);
+  min-height: var(--sz-control-lg, 44px);
+}
+
+.phone.android .naraComposerQuote .naraIconBtn,
+.phone.and .naraComposerQuote .naraIconBtn {
+  width: 48px;
+  height: 48px;
+  min-width: 48px;
+  min-height: 48px;
+}
+
 .naraIconBtn:hover,
 .naraIconBtn:focus-visible {
   background: var(--hov);
   color: var(--fg);
 }
 
-.naraPopupMenu[data-phone="1"] {
-  max-height: calc(100vh - 168px);
+.naraIconBtn:focus-visible {
+  outline: var(--border-focus, 1.5px) solid var(--fg3);
+  outline-offset: calc(-1 * var(--border-focus, 1.5px));
+}
+
+.naraSheetHandle {
+  width: 36px;
+  height: 4px;
+  border-radius: var(--r-pill);
+  background: var(--edge);
+  margin: var(--s2u) auto var(--s0_5u);
+  flex: none;
+}
+
+.naraPopupBackdrop[data-phone="1"] {
+  background: var(--scrim);
+}
+
+.naraPopupMenu[data-menu-kind="message"][data-phone="1"] {
+  top: auto;
+  left: 0;
+  right: 0;
+  bottom: var(--nara-vv-bottom, 0px);
+  width: 100%;
+  max-width: 100vw;
+  max-height: min(76vh, calc(var(--nara-vv-h, 100vh) - 16px));
   overflow-y: auto;
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  border-radius: var(--r3) var(--r3) 0 0;
+  padding: 0 0 var(--s3u);
+}
+
+.naraPopupMenu[data-menu-kind="message"][data-phone="1"] .naraPopupItem {
+  width: calc(100% - 16px);
+  margin: 0 8px;
+  padding: 10px 12px;
+  min-height: var(--sz-control-lg, 44px);
+  height: auto;
+}
+
+.naraPopupMenu[data-menu-kind="message"][data-android="1"] .naraPopupItem {
+  min-height: 48px;
+  padding: 12px;
+}
+
+.naraPopupMenu[data-menu-kind="message"][data-phone="1"] .naraPopupLabel {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.naraSideChatBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 92;
+  background: var(--scrim);
 }
 
 .naraSideChatPanel {
@@ -303,32 +397,53 @@
   top: 54px;
   right: 0;
   bottom: 0;
-  z-index: 75;
+  z-index: 94;
   width: min(360px, calc(100vw - var(--s8u)));
+  max-width: 100vw;
   display: flex;
   flex-direction: column;
   background: var(--bg);
   border-left: var(--border-hairline) solid var(--line);
   box-shadow: var(--sh2);
   color: var(--fg);
+  overflow: hidden;
 }
 
-.phone .naraSideChatPanel {
+.naraSideChatPanel[data-phone="1"] {
   top: auto;
   left: 0;
+  right: 0;
+  bottom: var(--nara-vv-bottom, 0px);
   width: 100%;
-  max-height: 76vh;
+  max-width: 100vw;
+  max-height: min(76vh, calc(var(--nara-vv-h, 100vh) - 16px));
   border-left: 0;
   border-top: var(--border-hairline) solid var(--edge);
   border-radius: var(--r3) var(--r3) 0 0;
 }
 
+.naraSideChatPanel[data-phone="1"] .naraIconBtn {
+  width: var(--sz-control-lg, 44px);
+  height: var(--sz-control-lg, 44px);
+  min-width: var(--sz-control-lg, 44px);
+  min-height: var(--sz-control-lg, 44px);
+}
+
+.naraSideChatPanel[data-android="1"] .naraIconBtn {
+  width: 48px;
+  height: 48px;
+  min-width: 48px;
+  min-height: 48px;
+}
+
 .naraSideChatHead {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: var(--s2u);
   min-height: 48px;
-  padding: 0 var(--s3u) 0 var(--s4u);
+  padding: 0 var(--s2u) 0 var(--s4u);
   border-bottom: var(--border-hairline) solid var(--line);
 }
 
@@ -336,16 +451,22 @@
   margin: 0;
   font-size: var(--t3);
   font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .naraSideChatBody {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
-  overflow: auto;
-  padding: var(--s4u);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--s3u) var(--s4u);
 }
 
 .naraSideChatFoot {
+  flex: none;
   padding: var(--s3u) var(--s4u) var(--s4u);
 }
 
@@ -359,6 +480,8 @@
 .naraSideChatFoot textarea {
   width: 100%;
   min-height: 44px;
+  max-height: 120px;
+  overflow-y: auto;
   border: 0;
   background: transparent;
   color: var(--fg);
@@ -401,8 +524,80 @@
   cursor: pointer;
 }
 
+.naraSideChatPanel[data-phone="1"] .naraSideChatFoot .send {
+  width: var(--sz-control-lg, 44px);
+  height: var(--sz-control-lg, 44px);
+  min-width: var(--sz-control-lg, 44px);
+  min-height: var(--sz-control-lg, 44px);
+}
+
+.naraSideChatPanel[data-android="1"] .naraSideChatFoot .send {
+  width: 48px;
+  height: 48px;
+  min-width: 48px;
+  min-height: 48px;
+}
+
 .naraSideChatFoot .send:disabled {
   background: var(--s3);
   color: var(--fg3);
   cursor: default;
+}
+
+.naraSideChatFoot .send:focus-visible {
+  outline: var(--border-focus, 1.5px) solid var(--fg3);
+  outline-offset: 2px;
+}
+
+.naraSideChatPanel[data-phone="1"][data-compact="1"] {
+  max-height: calc(var(--nara-vv-h, 100vh) - 8px);
+}
+
+.naraSideChatPanel[data-phone="1"][data-compact="1"] .naraSheetHandle {
+  margin: var(--s1u) auto 0;
+}
+
+.naraSideChatPanel[data-phone="1"][data-compact="1"] .naraSideChatHead {
+  min-height: 44px;
+  padding: 0 var(--s2u) 0 var(--s3u);
+}
+
+.naraSideChatPanel[data-phone="1"][data-compact="1"] .naraSideChatBody {
+  padding: var(--s2u) var(--s3u);
+}
+
+.naraSideChatPanel[data-phone="1"][data-compact="1"] .naraSideChatQuote {
+  margin-bottom: 0;
+  padding: var(--s1_5u) var(--s2u);
+}
+
+.naraSideChatPanel[data-phone="1"][data-compact="1"] .naraQuoteBody p {
+  -webkit-line-clamp: 2;
+}
+
+.naraSideChatPanel[data-phone="1"][data-compact="1"] .naraSideChatFoot {
+  padding: var(--s2u) var(--s3u);
+}
+
+.naraSideChatPanel[data-phone="1"][data-compact="1"] .naraSideChatFoot [data-part="input"] {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  padding: var(--s1_5u) var(--s2u);
+  gap: var(--s2u);
+}
+
+.naraSideChatPanel[data-phone="1"][data-compact="1"] .naraSideChatFoot textarea {
+  min-height: 36px;
+  max-height: 68px;
+}
+
+@media (max-height: 460px) {
+  .naraComposerQuote .naraQuoteBody p {
+    -webkit-line-clamp: 2;
+  }
+
+  .phone .naraComposerQuote {
+    margin: var(--s0_5u) 12px 0;
+    padding: var(--s1_5u) var(--s2u);
+  }
 }

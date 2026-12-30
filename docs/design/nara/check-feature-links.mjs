@@ -413,6 +413,8 @@ try {
           });
           assert.deepEqual(hiddenState, { wrapHidden: "true", headHidden: true, trigHidden: true, wpHidden: true, indexHidden: true, shadeHidden: true }, label);
           if (phone) {
+            await frame.getByTestId("live-surface-chip").waitFor();
+            assert.equal(await frame.locator(".jumpIndex").count(), 0, label);
             const copyBtn = frame.getByTestId("sent-msg-copy-btn").last();
             await copyBtn.waitFor();
             const copyStyle = await copyBtn.evaluate(el => {
@@ -522,6 +524,24 @@ try {
       await drop();
       await frame.locator(".flowScroll[inert]").waitFor();
       assert.ok(await checkBtn.isDisabled(), label);
+    } else if (target === "action949" && new URL(page.url()).searchParams.get("size") === "1280x820") {
+      actionChecks.action949++;
+      await frame.locator('.historyWrap[data-nara-rail-hidden="true"]').waitFor();
+      const width = await frame.locator(".historyLog").evaluate(el => el.clientWidth);
+      assert.ok(width > 0 && width < 792, label);
+      assert.equal(await frame.locator(".waypoints:visible,.historyHead:visible,.jumpIndex").count(), 0, label);
+      assert.equal(await frame.locator("body").evaluate(() => innerWidth), 1280, label);
+    } else if (target === "action949" && new URL(page.url()).searchParams.get("quotePopover") === "1") {
+      actionChecks.action949++;
+      await frame.getByTestId("nara-selection-popover").waitFor();
+      await frame.locator(".questionPeek").waitFor({ state: "detached" });
+      await frame.getByTestId("nara-sel-side-chat").click();
+      const sideInput = frame.getByTestId("nara-side-chat-input");
+      await sideInput.fill("다음 질문");
+      await page.keyboard.press("Escape");
+      await frame.getByTestId("nara-side-chat-panel").waitFor({ state: "hidden" });
+      assert.equal(await frame.getByLabel("메시지", { exact: true }).inputValue(), "작성 중인 초안 유지 확인", label);
+      assert.ok(await frame.getByTestId("nara-composer-demo-atts").isVisible(), label);
     } else if (target === "action949") {
       actionChecks.action949++;
       const log = frame.locator(".historyLog");
@@ -530,12 +550,24 @@ try {
       const trigger = frame.getByTestId("turn-rail-mobile-trigger");
       await frame.getByTestId("turn-rail-slider").waitFor();
       await frame.getByTestId("turn-rail-preview-card").waitFor();
-      await log.waitFor();
       await compose.fill("보존할 초안");
       await frame.getByTestId("turn-rail-preview-card").getByTestId("turn-rail-bookmark-btn").click();
       await frame.getByTestId("live-surface-chip").click();
       await frame.getByTestId("live-surface-canvas").waitFor();
+      await frame.locator('.historyWrap[data-nara-rail-hidden="true"]').waitFor();
+      assert.ok(await log.evaluate(el => el.clientWidth < 792), label);
+      assert.equal(await trigger.isVisible(), false, label);
+      await page.locator("#size").selectOption("1920x1080");
+      await frame.locator('.historyWrap[data-nara-rail-hidden="false"]').waitFor();
+      assert.ok(await log.evaluate(el => el.clientWidth >= 792), label);
+      assert.equal(await compose.inputValue(), "보존할 초안", label);
       assert.ok(await threadDock.isVisible(), label);
+      const mirrorAnswer = frame.locator(".response").last();
+      await mirrorAnswer.press("Shift+F10");
+      await frame.getByTestId("answer-context-menu").waitFor();
+      await page.keyboard.press("Escape");
+      await frame.getByTestId("answer-context-menu").waitFor({ state: "hidden" });
+      assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
       const startTop = await log.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(el.scrollTop)))));
       await trigger.click();
       await frame.locator(".jumpIndex").waitFor();
@@ -648,6 +680,10 @@ try {
       await page.keyboard.press("Escape");
       await frame.getByTestId("nara-side-chat-panel").waitFor({ state: "hidden" });
       assert.ok(await lastResp.evaluate(el => el.ownerDocument.activeElement === el), `${label} side chat Esc focus restore`);
+      await compose.press("Enter");
+      await frame.getByTestId("nara-composer-quote").waitFor({ state: "detached" });
+      const sent = await frame.locator(".historyLog .mine").last().innerText();
+      assert.ok(sent.includes(dragged) && sent.includes("인용 후 유지할 초안"), label);
     } else if (target === "action950") {
       actionChecks.action950++;
       const assertRailCompletelyHidden = async (scopeFrame, ctxLabel) => {
@@ -668,6 +704,10 @@ try {
         assert.deepEqual(res, { wrapHidden: "true", headHidden: true, wpHidden: true, trigHidden: true, indexHidden: true, shadeHidden: true, trigFocusable: false }, ctxLabel);
       };
       await assertRailCompletelyHidden(frame, `${label} mobile hides all rail elements`);
+      await frame.locator(".activityRow .mirDock").waitFor();
+      await frame.locator(".historyLog").evaluate(el => { el.scrollTop = 0; });
+      await frame.locator(".latestAction:enabled").click();
+      await frame.locator(".latestAction:disabled").waitFor({ state: "attached" });
       const compose = frame.getByLabel("메시지", { exact: true });
       await compose.fill("좁은 창 초안");
       const lastResp950 = frame.locator(".response").last();
@@ -693,9 +733,15 @@ try {
         copyUrl.searchParams.set("platform", "phone");
         copyUrl.searchParams.set("layout", "a");
         copyUrl.searchParams.set("size", "390x844");
+        copyUrl.searchParams.set("botContext", "1");
         await copyPage.goto(copyUrl.href, { waitUntil: "domcontentloaded" });
         const cpf = copyPage.frameLocator("iframe");
         const cbtn = cpf.getByTestId("sent-msg-copy-btn").last();
+        await cbtn.waitFor();
+        await cpf.locator(".response").last().press("Shift+F10");
+        await cpf.getByRole("menuitem", { name: "봇 설정 열기" }).waitFor();
+        await cpf.getByRole("menuitem", { name: "봇 ID 복사" }).waitFor();
+        await copyPage.keyboard.press("Escape");
         await cbtn.click();
         await cpf.getByTestId("nara-toast").waitFor();
         const rej = await cpf.locator("body").evaluate(() => ({
@@ -795,13 +841,17 @@ try {
           st: el.scrollTop,
           overflowX: document.documentElement.scrollWidth > innerWidth + 1,
           tabsOk: [...document.querySelectorAll(".phonetabs button")].length === 3 && [...document.querySelectorAll(".phonetabs button")].every(b => b.getBoundingClientRect().height >= 48),
-          mirOk: [...document.querySelectorAll(".activityRow .mirDock button")].every(b => b.getBoundingClientRect().height >= 44),
+          writing: document.activeElement === document.querySelector(".phonewrite textarea") && !document.querySelector(".activityRow")?.getClientRects().length,
           sendOk: !!document.querySelector('.phonewrite button[aria-label="보내기"]')?.getBoundingClientRect().height,
         })))));
         assert.ok(metrics.ch >= 50, `${label} 500x288 ch=${metrics.ch}`);
         assert.ok(Math.abs(metrics.st + metrics.ch - metrics.sh) <= 2, label);
         assert.equal(metrics.overflowX, false, label);
-        assert.ok(metrics.tabsOk && metrics.mirOk && metrics.sendOk, label);
+        assert.ok(metrics.tabsOk && metrics.writing && metrics.sendOk, label);
+        await cCompose.blur();
+        await cf.locator(".activityRow .mirDock").waitFor();
+        const targets = await cf.locator(".activityRow .mirDock button").evaluateAll(buttons => buttons.map(b => b.getBoundingClientRect().height));
+        assert.ok(targets.length >= 2 && targets.every(h => h >= 44), label);
         assert.equal(await cCompose.inputValue(), draft2, label);
       } finally {
         await compactPage.close();
@@ -1792,6 +1842,13 @@ try {
         const sentM = (sentTime.match(/14:(\d{2})/) || [])[1];
         const ackM = (ackTime.match(/14:(\d{2})/) || [])[1];
         assert.ok(Number(ackM) > Number(sentM), `pm clock monotonic ${sentM} -> ${ackM}:${theme}`);
+        await f.getByTestId("pm-work-task-row-slice-copy").click();
+        await f.getByRole("button", { name: "수정 요청", exact: true }).click();
+        assert.match(await f.getByTestId("pm-relay-status-slice-copy").innerText(), /PM에게 전달 대기/);
+        await f.getByTestId("work-task-back-to-pm").click();
+        await f.getByTestId("pm-relay-ack-btn").click();
+        await f.getByTestId("pm-work-task-row-slice-copy").click();
+        assert.equal(await f.getByTestId("pm-relay-status-slice-copy").innerText(), "PM 응답에 포함");
         await p.setViewportSize({ width: 1200, height: 960 });
         await p.setViewportSize({ width: 1600, height: 1120 });
         const pf = await openPm("screen=pmWorkTasks&platform=mac&layout=b&pmDemo=plan", 1440, 900, theme);
@@ -1827,6 +1884,12 @@ try {
         }
         const phf = await openPm("screen=pmWorkTaskDetail&platform=phone&layout=b&pmTask=slice-poster", 390, 844, theme);
         const phTa = phf.locator(".phonewrite textarea");
+        const phAttach = phf.locator('.phonewrite button[aria-label="첨부"], .phonewrite button[title="첨부"]').first();
+        const before = await phTa.evaluate(el => el.getBoundingClientRect().width);
+        await phAttach.click();
+        await phAttach.click();
+        assert.equal(await phf.locator(".naraPmAttachChip").count(), 2);
+        assert.ok(await phTa.evaluate((el, width) => el.getBoundingClientRect().width >= width - 1, before), theme);
         await phTa.fill("줄바꿈 확인");
         await phTa.dispatchEvent("keydown", { key: "Enter" });
         assert.equal(await phTa.inputValue(), "줄바꿈 확인", `pm phone enter:${theme}`);
