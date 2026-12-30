@@ -66,10 +66,11 @@ pub enum IconName {
     Keyboard,
     Maximize,
     Minimize,
+    Camera,
 }
 
 impl IconName {
-    pub const ALL: [IconName; 55] = [
+    pub const ALL: [IconName; 56] = [
         IconName::Home,
         IconName::Folder,
         IconName::File,
@@ -125,6 +126,7 @@ impl IconName {
         IconName::Keyboard,
         IconName::Maximize,
         IconName::Minimize,
+        IconName::Camera,
     ];
 
     pub const BOT_SHAPES: [IconName; 7] = [
@@ -194,6 +196,7 @@ impl IconName {
             IconName::Keyboard => "icons/keyboard.svg",
             IconName::Maximize => "icons/maximize.svg",
             IconName::Minimize => "icons/minimize.svg",
+            IconName::Camera => "icons/camera.svg",
         }
     }
 
@@ -256,6 +259,7 @@ impl IconName {
             IconName::Keyboard => include_bytes!("../../../assets/icons/keyboard.svg"),
             IconName::Maximize => include_bytes!("../../../assets/icons/maximize.svg"),
             IconName::Minimize => include_bytes!("../../../assets/icons/minimize.svg"),
+            IconName::Camera => include_bytes!("../../../assets/icons/camera.svg"),
         }
     }
 }

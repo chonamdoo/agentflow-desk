@@ -990,14 +990,78 @@ impl ProviderAccountsViewState {
         let canonical = self.registry.normalize_or_raw(provider_id);
         self.account_capabilities_by_provider
             .get(&canonical)
-            .is_none_or(|caps| caps.latest_version_check)
+            .map(|caps| caps.latest_version_check)
+            .or_else(|| {
+                self.registry
+                    .resolve(&canonical)
+                    .and_then(|desc| desc.capabilities.latest_version_check)
+            })
+            .unwrap_or(true)
     }
 
     pub fn provider_supports_cli_auto_update(&self, provider_id: &str) -> bool {
         let canonical = self.registry.normalize_or_raw(provider_id);
-        self.account_capabilities_by_provider
-            .get(&canonical)
-            .is_some_and(|caps| caps.opt_in_auto_update)
+        if let Some(caps) = self.account_capabilities_by_provider.get(&canonical) {
+            return caps.opt_in_auto_update;
+        }
+        self.registry
+            .resolve(&canonical)
+            .and_then(|desc| desc.capabilities.opt_in_auto_update)
+            .unwrap_or(false)
+    }
+
+    pub fn provider_per_account_usage_source(&self, provider_id: &str) -> Option<bool> {
+        let canonical = self.registry.normalize_or_raw(provider_id);
+        if let Some(caps) = self.account_capabilities_by_provider.get(&canonical) {
+            return Some(caps.per_account_usage_source);
+        }
+        self.registry
+            .resolve(&canonical)
+            .and_then(|desc| desc.capabilities.per_account_usage_source)
+    }
+
+    pub fn provider_min_usage_interval_secs(&self, provider_id: &str) -> Option<u64> {
+        let canonical = self.registry.normalize_or_raw(provider_id);
+        self.registry
+            .resolve(&canonical)
+            .and_then(|desc| desc.min_usage_interval_secs)
+            .filter(|&secs| secs > 0)
+    }
+
+    pub fn provider_opt_in_auto_update(&self, provider_id: &str) -> Option<bool> {
+        let canonical = self.registry.normalize_or_raw(provider_id);
+        if let Some(caps) = self.account_capabilities_by_provider.get(&canonical) {
+            return Some(caps.opt_in_auto_update);
+        }
+        self.registry
+            .resolve(&canonical)
+            .and_then(|desc| desc.capabilities.opt_in_auto_update)
+    }
+
+    pub fn provider_catalog_meta_parts(&self, provider_id: &str) -> Vec<String> {
+        let lang = self.display_lang;
+        let mut parts = Vec::new();
+        if let Some(per_account) = self.provider_per_account_usage_source(provider_id) {
+            parts.push(
+                if per_account {
+                    lang.text("계정별 사용량", "Per-account usage")
+                } else {
+                    lang.text("계정별 사용량 미지원", "No per-account usage")
+                }
+                .to_owned(),
+            );
+        }
+        if let Some(secs) = self.provider_min_usage_interval_secs(provider_id) {
+            parts.push(lang_format!(
+                lang,
+                "확인 간격 최소 {secs}초",
+                "Min check interval {secs}s"
+            ));
+        }
+        if self.provider_opt_in_auto_update(provider_id) == Some(false) {
+            parts.push(lang.text("수동 업데이트", "Manual updates only").to_owned());
+        }
+        parts
     }
 
     pub fn apply_cli_update_loaded(
@@ -3338,7 +3402,7 @@ fn render_provider_accounts_settings_observed_internal(
             lang.text("사용 가능", "Available")
         };
         let cli_status = visible_provider_cli_update(state, &item.id);
-        let hint = if item.model_count > 0 {
+        let base_hint = if item.model_count > 0 {
             lang_format!(
                 lang,
                 "모델 {}개 · {availability}",
@@ -3349,6 +3413,12 @@ fn render_provider_accounts_settings_observed_internal(
             format!("CLI · {availability}")
         } else {
             availability.to_owned()
+        };
+        let meta_parts = state.provider_catalog_meta_parts(&item.id);
+        let hint = if meta_parts.is_empty() {
+            base_hint
+        } else {
+            format!("{base_hint} · {}", meta_parts.join(" · "))
         };
         let title = div()
             .flex()
@@ -6376,5 +6446,49 @@ exit 1
             vec!["acme-ai".to_string()]
         );
         assert!(state.take_unfetched_cli_update_providers(1).is_empty());
+    }
+
+    #[test]
+    fn provider_catalog_meta_only_emits_server_provided_fields() {
+        let empty = ProviderAccountsViewState {
+            registry: desk_protocol::ProviderRegistry::new(vec![
+                desk_protocol::ProviderDescriptorDto {
+                    id: "claude".into(),
+                    display_name: "Claude".into(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        assert!(empty.provider_catalog_meta_parts("claude").is_empty());
+        assert!(!empty.provider_supports_cli_auto_update("claude"));
+
+        let populated = ProviderAccountsViewState {
+            registry: desk_protocol::ProviderRegistry::new(vec![
+                desk_protocol::ProviderDescriptorDto {
+                    id: "codex".into(),
+                    display_name: "Codex".into(),
+                    capabilities: desk_protocol::ProviderCapabilitiesDto {
+                        per_account_usage_source: Some(true),
+                        opt_in_auto_update: Some(false),
+                        ..Default::default()
+                    },
+                    min_usage_interval_secs: Some(60),
+                    ..Default::default()
+                },
+                desk_protocol::ProviderDescriptorDto {
+                    id: "zero".into(),
+                    display_name: "Zero".into(),
+                    min_usage_interval_secs: Some(0),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            populated.provider_catalog_meta_parts("codex"),
+            vec!["계정별 사용량", "확인 간격 최소 60초", "수동 업데이트"]
+        );
+        assert!(populated.provider_catalog_meta_parts("zero").is_empty());
     }
 }
