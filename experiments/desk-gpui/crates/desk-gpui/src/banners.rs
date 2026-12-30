@@ -50,83 +50,116 @@ pub fn format_disconnect_header_line(connection: &ConnectionHealth) -> Option<St
     Some(format!("{headline} · {detail}"))
 }
 
+pub fn render_connection_status_line(
+    connection: &ConnectionHealth,
+    host_name: Option<&str>,
+    reconnecting: bool,
+    palette: &'static ThemePalette,
+    on_reconnect: impl Fn() + Send + Sync + 'static,
+) -> Option<Div> {
+    if connection.connected {
+        return None;
+    }
+    let received_until = Some(connection.last_connected_at_hms.clone());
+    let state = if reconnecting {
+        crate::ui_components::nara::NaraConnectionLineState::Reconnecting {
+            host_name: host_name.map(str::to_string),
+            received_until,
+        }
+    } else {
+        crate::ui_components::nara::NaraConnectionLineState::Disconnected {
+            received_until,
+            reconnect_label: crate::ui_components::nara::UiCopyKey::ShellStatusReconnectAction
+                .ko()
+                .to_string(),
+        }
+    };
+    Some(crate::ui_components::nara::nara_connection_line(
+        &state,
+        palette,
+        Some(std::sync::Arc::new(on_reconnect)),
+    ))
+}
+
 pub fn render_disconnect_banner(
     connection: &ConnectionHealth,
     palette: &'static ThemePalette,
     on_reconnect: impl Fn() + 'static,
 ) -> Option<Div> {
-    let headline = connection.disconnect_banner_text()?;
-    let detail = disconnect_banner_detail(connection);
-
-    Some(
+    if connection.connected {
+        return None;
+    }
+    let state = crate::ui_components::nara::NaraConnectionLineState::Disconnected {
+        received_until: Some(connection.last_connected_at_hms.clone()),
+        reconnect_label: crate::ui_components::nara::UiCopyKey::ShellStatusReconnectAction
+            .ko()
+            .to_string(),
+    };
+    let on_reconnect_rc = std::rc::Rc::new(on_reconnect);
+    let label = crate::ui_components::nara::format_connection_line_label(&state);
+    let received = crate::ui_components::nara::format_received_until_label(Some(
+        &connection.last_connected_at_hms,
+    ));
+    let mut row = div()
+        .relative()
+        .w_full()
+        .h(px(crate::theme::nara_layout::CONNECTION_LINE_HEIGHT_PX))
+        .flex_shrink_0()
+        .px(px(space::S6U))
+        .bg(rgb(palette.bg))
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_nowrap()
+        .gap(px(space::S2U))
+        .overflow_hidden()
+        .child(div().flex_shrink_0().child(icon_svg(
+            IconName::Alert,
+            crate::theme::component_size::ICON_SM,
+            Hsla::from(rgb(palette.fg3)),
+        )))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .whitespace_nowrap()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .text_color(rgb(palette.fg3))
+                .child(label),
+        );
+    if let Some(until) = received {
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(until),
+        );
+    }
+    row = row.child(
         div()
-            .relative()
-            .w_full()
+            .id("disconnect-banner-reconnect-btn")
             .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_between()
-            .flex_nowrap()
-            .gap(px(space::S2U))
-            .px(px(space::S4U))
-            .py(px(space::S1_5U))
-            .bg(rgb(palette.s1))
-            .border_b_1()
-            .border_color(rgba(palette.line))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S2U))
-                    .overflow_hidden()
-                    .child(div().flex_shrink_0().child(icon_svg(
-                        IconName::Alert,
-                        14.0,
-                        Hsla::from(rgb(palette.text_secondary)),
-                    )))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.text_primary))
-                            .child(headline),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .whitespace_nowrap()
-                            .truncate()
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.text_secondary))
-                            .child(format!("· {detail}")),
-                    ),
-            )
-            .child(
-                div()
-                    .id("disconnect-banner-reconnect-btn")
-                    .relative()
-                    .flex_shrink_0()
-                    .px(px(space::S2_5U))
-                    .py(px(space::S1U))
-                    .rounded(px(radius::SM))
-                    .bg(rgb(palette.s2))
-                    .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .text_color(rgb(palette.text_primary))
-                    .text_size(px(type_scale::legacy::T11_5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .on_click(move |_, _, _| on_reconnect())
-                    .child("다시 연결"),
-            ),
-    )
+            .px(px(space::S2_5U))
+            .py(px(space::S1U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .hover(|s| s.bg(rgb(palette.s3)))
+            .text_size(px(type_scale::UI))
+            .line_height(px(type_scale::LH_UI))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(palette.fg))
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .on_click(move |_, _, _| on_reconnect_rc())
+            .child(crate::ui_components::nara::UiCopyKey::ShellStatusReconnectAction.ko()),
+    );
+    Some(row)
 }
 
 pub(crate) const ADOPT_RETIRED_HOST_COMMAND: &str =
@@ -1553,7 +1586,7 @@ mod tests {
         assert!(detail.contains("실시간 연결이 끊겼습니다"));
         assert!(!detail.contains("realtime disconnected"));
         let line = format_disconnect_header_line(&conn).expect("single line header");
-        assert!(line.contains("연결 끊김 — 12:00:00 기준 · "));
+        assert!(line.contains("연결이 끊겼어요 · 12:00까지 받음"));
         assert!(!line.contains('\n'));
 
         conn.disconnect_reason = Some("IO error: Connection refused (os error 61)".to_string());

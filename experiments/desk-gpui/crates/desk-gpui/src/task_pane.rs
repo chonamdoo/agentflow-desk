@@ -879,6 +879,7 @@ pub struct TaskListPane {
     on_select_health_studio: Option<NavClickHandler>,
     on_open_search: Option<NavClickHandler>,
     on_open_notifications: Option<NavClickHandler>,
+    on_toggle_sidebar: Option<Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
     on_open_projects: Option<NavClickHandler>,
     search_nav_active: bool,
     on_toggle_stop: Option<NavClickHandler>,
@@ -949,6 +950,7 @@ impl TaskListPane {
             on_select_health_studio: None,
             on_open_search: None,
             on_open_notifications: None,
+            on_toggle_sidebar: None,
             on_open_projects: None,
             search_nav_active: false,
             on_toggle_stop: None,
@@ -981,6 +983,13 @@ impl TaskListPane {
 
     pub fn set_on_open_notifications(&mut self, handler: NavClickHandler) {
         self.on_open_notifications = Some(handler);
+    }
+
+    pub fn set_on_toggle_sidebar(
+        &mut self,
+        handler: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>,
+    ) {
+        self.on_toggle_sidebar = Some(handler);
     }
 
     pub fn set_on_open_projects(&mut self, handler: NavClickHandler) {
@@ -2047,13 +2056,9 @@ impl TaskListPane {
         } else {
             space::S2U
         };
-        let on_notifications = self
-            .on_open_notifications
-            .clone()
-            .unwrap_or_else(|| self.callbacks.on_select_confirm.clone());
-        let has_notifications = self.confirm_count > 0;
-        let bell_btn = div()
-            .id("sidebar-notifications-btn")
+        let on_toggle_sidebar = self.on_toggle_sidebar.clone();
+        let collapse_btn = div()
+            .id("sidebar-collapse-btn")
             .tab_index(0)
             .size(px(component_size::CONTROL_MD))
             .flex_shrink_0()
@@ -2061,31 +2066,19 @@ impl TaskListPane {
             .flex()
             .items_center()
             .justify_center()
-            .relative()
             .cursor_pointer()
             .hover(|s| s.bg(rgba(palette.hov)))
             .focus(|s| s.bg(rgba(palette.sel)))
-            .on_click(move |_, _, _| on_notifications())
+            .on_click(move |_, window, cx| {
+                if let Some(handler) = on_toggle_sidebar.as_ref() {
+                    handler(window, cx);
+                }
+            })
             .child(icon_svg(
-                IconName::Bell,
+                IconName::PanelLeft,
                 component_size::ICON_MD,
-                Hsla::from(rgb(if has_notifications {
-                    palette.fg2
-                } else {
-                    palette.fg3
-                })),
-            ))
-            .when(has_notifications, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(space::S2U))
-                        .right(px(space::S2U))
-                        .size(px(space::S1_5U))
-                        .rounded_full()
-                        .bg(rgb(palette.nara_mine())),
-                )
-            });
+                Hsla::from(rgb(palette.fg3)),
+            ));
         let brand_header = div()
             .id("sidebar-brand-header")
             .h(px(nara_layout::HEADER_HEIGHT_PX))
@@ -2129,7 +2122,7 @@ impl TaskListPane {
                                     .child("Nara"),
                             ),
                     )
-                    .child(bell_btn),
+                    .child(collapse_btn),
             );
 
         div()
@@ -2312,12 +2305,13 @@ impl TaskListPane {
             palette,
         };
         let settings_probe = self.layout_probe.clone();
-        let settings = render_primary_sidebar_row(
+        let settings = render_primary_sidebar_row_with_shortcut(
             "sidebar-footer-settings",
             IconName::Settings,
             UiCopyKey::ShellSettings.text(lang),
             settings_active,
             None,
+            Some("⌘ ,"),
             palette,
         )
         .when_some(self.update_notice_version.as_deref(), |el, _version| {
@@ -2471,23 +2465,25 @@ impl TaskListPane {
             .pt(px(space::S1U))
             .pb(px(space::S2U))
             .child(
-                render_primary_sidebar_row(
+                render_primary_sidebar_row_with_shortcut(
                     "sidebar-nav-new",
                     IconName::Pencil,
                     UiCopyKey::SidebarNewChat.text(lang),
                     false,
                     None,
+                    Some("⌘ N"),
                     palette,
                 )
                 .on_click(move |_, _, _| on_new()),
             )
             .child(
-                render_primary_sidebar_row(
+                render_primary_sidebar_row_with_shortcut(
                     "sidebar-nav-search",
                     IconName::Search,
                     UiCopyKey::SidebarSearch.text(lang),
                     self.search_nav_active,
                     None,
+                    Some("⌘ K"),
                     palette,
                 )
                 .on_click(move |_, _, _| {
@@ -2499,7 +2495,7 @@ impl TaskListPane {
             .child(
                 render_primary_sidebar_row(
                     "sidebar-nav-confirm",
-                    IconName::Shield,
+                    IconName::Inbox,
                     UiCopyKey::ShellConfirm.text(lang),
                     confirm_active,
                     (confirm_count > 0)
@@ -2857,6 +2853,7 @@ impl TaskListPane {
         }
 
         let bots_lang = self.display_lang;
+        let on_add_bot_header = on_add_bot.clone();
         flat_nav = flat_nav.child(probe_single_child(
             self.layout_probe.clone(),
             "sidebar-bots-header",
@@ -2866,15 +2863,39 @@ impl TaskListPane {
                 .flex_shrink_0()
                 .mt(px(density.section_top_margin_px))
                 .px(px(space::S2U))
-                .py(px(space::S1U))
+                .py(px(space::S0_5U))
                 .flex()
                 .items_center()
+                .justify_between()
                 .child(
                     div()
                         .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg3))
                         .child(bots_lang.text("봇", "Bots")),
+                )
+                .child(
+                    div()
+                        .id("sidebar-add-bot-btn")
+                        .flex_shrink_0()
+                        .px(px(space::S1_5U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::MD))
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1U))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(palette.hov)).text_color(rgb(palette.fg)))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .on_click(move |_, _, _| on_add_bot_header())
+                        .child(icon_svg(
+                            IconName::Plus,
+                            component_size::ICON_SM,
+                            Hsla::from(rgb(palette.fg3)),
+                        ))
+                        .child(UiCopyKey::ShellNewBot.text(bots_lang)),
                 ),
         ));
 
@@ -2884,7 +2905,7 @@ impl TaskListPane {
             let flush_cell =
                 |cell: AnyElement, rows: &mut Vec<Vec<AnyElement>>, cur: &mut Vec<AnyElement>| {
                     cur.push(cell);
-                    if cur.len() == 3 {
+                    if cur.len() == 4 {
                         rows.push(std::mem::take(cur));
                     }
                 };
@@ -3013,44 +3034,8 @@ impl TaskListPane {
                 };
                 flush_cell(wrapped, &mut bot_grid_rows, &mut current_row);
             }
-            let new_bot_cell = div()
-                .id("sidebar-add-bot-btn")
-                .flex_1()
-                .min_w_0()
-                .py(px(space::S2U))
-                .px(px(space::S1U))
-                .rounded(px(radius::MD))
-                .hover(|s| s.bg(rgba(palette.hov)))
-                .cursor_pointer()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(space::S1U))
-                .on_click(move |_, _, _| on_add_bot())
-                .child(
-                    div()
-                        .size(px(component_size::CONTROL_MD))
-                        .rounded_full()
-                        .bg(rgb(palette.s2))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon_svg(
-                            IconName::Plus,
-                            component_size::ICON_MD,
-                            Hsla::from(rgb(palette.fg3)),
-                        )),
-                )
-                .child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg2))
-                        .child(bots_lang.text("새 봇", "New bot")),
-                )
-                .into_any_element();
-            flush_cell(new_bot_cell, &mut bot_grid_rows, &mut current_row);
             if !current_row.is_empty() {
-                while current_row.len() < 3 {
+                while current_row.len() < 4 {
                     current_row.push(div().flex_1().min_w_0().into_any_element());
                 }
                 bot_grid_rows.push(current_row);
@@ -3922,6 +3907,18 @@ pub(crate) fn render_primary_sidebar_row(
     badge: Option<(String, StatusTone)>,
     palette: &'static ThemePalette,
 ) -> gpui::Stateful<gpui::Div> {
+    render_primary_sidebar_row_with_shortcut(id, icon, label, active, badge, None, palette)
+}
+
+pub(crate) fn render_primary_sidebar_row_with_shortcut(
+    id: &'static str,
+    icon: IconName,
+    label: impl Into<SharedString>,
+    active: bool,
+    badge: Option<(String, StatusTone)>,
+    shortcut: Option<&'static str>,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
     let icon_color = if active {
         rgb(palette.fg)
     } else {
@@ -4009,6 +4006,16 @@ pub(crate) fn render_primary_sidebar_row(
                 })
                 .text_color(count_color)
                 .child(count_text),
+        );
+    } else if let Some(hint) = shortcut {
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(hint),
         );
     }
 

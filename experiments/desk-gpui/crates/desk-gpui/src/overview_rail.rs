@@ -8,10 +8,11 @@ use crate::theme::{
     StatusTone, ThemePalette, component_size, nara_layout, radius, space, target_switcher,
     type_scale,
 };
-use crate::ui_components::choice_menu::{ChoiceMenu, Entry};
+use crate::ui_components::choice_menu::Entry;
 use crate::ui_components::nara::{
     NaraDisplayLang, NaraFlowStep, PartState, RunningServerActions, RunningServerItem, UiCopyKey,
-    nara_flow, nara_rstack, nara_running_servers_section_interactive, running_server_open_url,
+    nara_flow, nara_rstack, nara_running_servers_section_interactive, nara_thread_dock,
+    nara_toggle_switch, running_server_open_url,
 };
 use crate::ui_components::render_toolbar_icon_button;
 use crate::workbench_git_pane::WorkbenchSectionTab;
@@ -852,16 +853,17 @@ impl DeskApp {
             self.last_viewport_height,
             cx,
         );
+        let _ = (confirm_count, unread, items);
         div()
             .flex()
             .flex_shrink_0()
             .items_center()
-            .gap(px(space::S1U))
+            .gap(px(space::S1_5U))
             .when(!sidebar_open, |row| {
                 row.child(
                     render_toolbar_icon_button(
                         "header-usage-btn",
-                        IconName::History,
+                        IconName::BarChart,
                         UiCopyKey::SidebarUsage.text(lang),
                         palette,
                     )
@@ -875,43 +877,65 @@ impl DeskApp {
             })
             .child(
                 render_toolbar_icon_button(
-                    "header-toggle-overview-btn",
+                    "header-work-panel-btn",
                     IconName::PanelRight,
-                    UiCopyKey::ShellRightPanel.text(lang),
+                    UiCopyKey::ShellWorkPanel.text(lang),
                     palette,
                 )
-                .when(overview_toggle_blocked, |button| {
-                    button.opacity(crate::theme::opacity::DISABLED)
-                })
-                .when(overview_open && !overview_toggle_blocked, |button| {
-                    button.bg(rgba(palette.sel))
-                })
-                .when(!overview_toggle_blocked, |button| {
-                    button.on_click(cx.listener(move |this, _, window, cx| {
-                        let vh = f32::from(window.viewport_size().height);
-                        this.toggle_overview(viewport_width, vh, cx);
-                    }))
-                }),
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_diff_pane(window, cx);
+                })),
             )
-            .child(ChoiceMenu {
-                id: "header-more",
-                trigger: render_toolbar_icon_button(
-                    "header-more-btn",
-                    IconName::Dots,
-                    UiCopyKey::SidebarShowMore.text(lang),
-                    palette,
-                )
-                .relative()
-                .when(unread, |button| {
-                    button.child(super::header_notification_dot(
-                        "header-more-dot",
-                        palette.needs,
+            .child(
+                div()
+                    .id("header-toggle-overview-btn")
+                    .flex_shrink_0()
+                    .h(px(nara_layout::HEADER_THREAD_BUTTON_HEIGHT_PX))
+                    .px(px(space::S2_5U))
+                    .rounded(px(radius::MD))
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .bg(if overview_open && !overview_toggle_blocked {
+                        rgba(palette.sel)
+                    } else {
+                        crate::theme::transparent()
+                    })
+                    .when(overview_toggle_blocked, |button| {
+                        button.opacity(crate::theme::opacity::DISABLED)
+                    })
+                    .when(!overview_toggle_blocked, |button| {
+                        button
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(palette.hov)).text_color(rgb(palette.fg)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let vh = f32::from(window.viewport_size().height);
+                                this.toggle_overview(viewport_width, vh, cx);
+                            }))
+                    })
+                    .child(icon_svg(
+                        IconName::Sessions,
+                        component_size::ICON_SM,
+                        Hsla::from(rgb(if overview_open && !overview_toggle_blocked {
+                            palette.fg
+                        } else {
+                            palette.fg3
+                        })),
                     ))
-                }),
-                items,
-                current: None,
-                palette,
-            })
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .line_height(px(type_scale::LH_UI))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(if overview_open && !overview_toggle_blocked {
+                                palette.fg
+                            } else {
+                                palette.fg2
+                            }))
+                            .whitespace_nowrap()
+                            .child(UiCopyKey::ShellThreadPanel.text(lang)),
+                    ),
+            )
     }
 
     fn render_host_row(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
@@ -1118,15 +1142,7 @@ impl DeskApp {
         let lang = self.display_lang;
         let badge = |count: usize, tone| (count > 0).then(|| (count.min(99).to_string(), tone));
         let running_servers_section = if !self.surface_state.connection.connected {
-            div()
-                .id("overview-running-servers-offline")
-                .w_full()
-                .px(px(space::S2U))
-                .py(px(space::S1_5U))
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .text_color(rgb(palette.fg4))
-                .child(lang.text("실행 중인 서버 · 연결 끊김", "Running servers · Offline"))
+            None
         } else if let Some(raw_servers) = self.surface_state.running_servers.as_ref() {
             let mut servers = raw_servers.clone();
             crate::ui_components::nara::sort_running_servers(
@@ -1150,7 +1166,7 @@ impl DeskApp {
                     app_copy.update(cx, |this, cx| this.copy_running_server_url(srv, cx));
                 })),
             };
-            div().id("overview-running-servers").w_full().child(
+            Some(div().id("overview-running-servers").w_full().child(
                 nara_running_servers_section_interactive(
                     &servers,
                     self.running_servers_expanded,
@@ -1158,77 +1174,94 @@ impl DeskApp {
                     lang,
                     palette,
                 ),
-            )
-        } else if self.surface_state.host_resources.is_none() {
-            div()
-                .id("overview-running-servers-loading")
-                .w_full()
-                .px(px(space::S2U))
-                .py(px(space::S1_5U))
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .text_color(rgb(palette.fg4))
-                .child(lang.text("실행 중인 서버 · 불러오는 중", "Running servers · Loading"))
+            ))
         } else {
-            div()
-                .id("overview-running-servers-unavailable")
-                .w_full()
-                .px(px(space::S2U))
-                .py(px(space::S1_5U))
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .text_color(rgb(palette.fg4))
-                .child(lang.text(
-                    "실행 중인 서버 · 확인 불가",
-                    "Running servers · Unavailable",
-                ))
+            None
         };
         let active_sid = self.active_session_id.as_deref();
-        let active_session_status = active_sid
-            .and_then(|sid| {
-                self.task_pane
-                    .read(cx)
-                    .sessions
-                    .iter()
-                    .find(|s| s.id == sid)
-                    .map(|s| crate::task_pane::session_status_label(&s.status))
-            })
-            .filter(|_| holds_conversation(self.center_mode));
+        let active_session_entry = active_sid.and_then(|sid| {
+            self.task_pane
+                .read(cx)
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| {
+                    (
+                        s.id.clone(),
+                        s.title.clone(),
+                        crate::task_pane::session_status_label(&s.status),
+                        crate::task_pane::is_session_pinned(s.pinned_at.as_deref()),
+                    )
+                })
+        });
+        let thread_title = active_session_entry
+            .as_ref()
+            .map(|(_, t, _, _)| t.clone())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| UiCopyKey::SidebarNewChat.text(lang).to_string());
+        let thread_status = active_session_entry
+            .as_ref()
+            .filter(|_| holds_conversation(self.center_mode))
+            .map(|(_, _, status, _)| *status)
+            .unwrap_or_else(|| UiCopyKey::ShellStatusBeforeStart.text(lang));
+        let pin_info = active_session_entry
+            .as_ref()
+            .filter(|(sid, _, _, _)| self.is_session_pin_eligible(sid, cx))
+            .map(|(sid, _, _, pinned)| (sid.clone(), *pinned));
         let mut content = div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(space::S2U))
-            .when_some(active_session_status, |col, status_label| {
-                col.child(
-                    div()
-                        .id("overview-session-status")
-                        .w_full()
-                        .px(px(space::S2U))
-                        .py(px(space::S1_5U))
-                        .rounded(px(radius::MD))
-                        .bg(rgba(palette.hov))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S2U))
-                        .child(
-                            div()
-                                .text_size(px(type_scale::XS2))
-                                .line_height(px(type_scale::LH_XS2))
-                                .text_color(rgb(palette.fg3))
-                                .child(lang.text("상태", "Status")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(type_scale::XS2))
-                                .line_height(px(type_scale::LH_XS2))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.fg))
-                                .child(status_label),
-                        ),
-                )
-            })
+            .child(
+                div()
+                    .id("overview-thread-top")
+                    .w_full()
+                    .px(px(space::S2U))
+                    .pb(px(space::S1U))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(type_scale::BODY))
+                            .line_height(px(type_scale::LH_BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(thread_title),
+                    )
+                    .child(
+                        div()
+                            .id("overview-session-status")
+                            .flex_shrink_0()
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.s2))
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S1U))
+                            .child(
+                                div()
+                                    .size(px(space::S1_5U))
+                                    .rounded_full()
+                                    .bg(rgb(palette.fg3)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_XS2))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.fg3))
+                                    .whitespace_nowrap()
+                                    .child(thread_status),
+                            ),
+                    ),
+            )
             .child(self.render_host_row(palette, cx))
             .child(
                 div()
@@ -1236,13 +1269,14 @@ impl DeskApp {
                     .h(px(nara_layout::ONE_PX))
                     .bg(rgba(palette.line)),
             )
-            .child(running_servers_section)
-            .child(
-                div()
-                    .w_full()
-                    .h(px(nara_layout::ONE_PX))
-                    .bg(rgba(palette.line)),
-            );
+            .when_some(running_servers_section, |col, section| {
+                col.child(section).child(
+                    div()
+                        .w_full()
+                        .h(px(nara_layout::ONE_PX))
+                        .bg(rgba(palette.line)),
+                )
+            });
         let mut has_summary_rows = false;
         let in_conversation = holds_conversation(self.center_mode);
         let data_matches_session =
@@ -1374,6 +1408,51 @@ impl DeskApp {
                         .update(cx, |pane, cx| pane.open_work_items_panel(cx));
                 })),
             );
+        } else {
+            content = content.child(
+                div()
+                    .id("overview-work-items-empty")
+                    .w_full()
+                    .px(px(space::S2U))
+                    .py(px(space::S1_5U))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S2U))
+                            .child(icon_svg(
+                                IconName::Check,
+                                component_size::ICON_SM,
+                                Hsla::from(rgb(palette.fg3)),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::UI))
+                                    .line_height(px(type_scale::LH_UI))
+                                    .text_color(rgb(palette.fg2))
+                                    .child(lang.text("할 일", "Tasks")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S1U))
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg4))
+                            .child(lang.text("없음", "None"))
+                            .child(icon_svg(
+                                IconName::ChevronRight,
+                                component_size::ICON_SM,
+                                Hsla::from(rgb(palette.fg4)),
+                            )),
+                    ),
+            );
         }
         if in_conversation && self.diff_file_count > 0 {
             has_summary_rows = true;
@@ -1470,39 +1549,88 @@ impl DeskApp {
                     .child(lang.text("결과가 나오면 여기에 모여요.", "Results will appear here.")),
             );
         }
-        let stack_height = (viewport_height - nara_layout::HEADER_HEIGHT_PX - space::S4U)
-            .max(nara_layout::ZERO_PX);
-        nara_rstack(
-            content.into_any_element(),
-            pip,
-            stack_height,
-            nara_layout::ZERO_PX,
-            nara_layout::ZERO_PX,
-            pip_collapsed,
-            palette,
-        )
+        let (pin_checked, pin_enabled, pin_target_sid) = match pin_info {
+            Some((sid, pinned)) => (pinned, true, Some(sid)),
+            None => (false, false, None),
+        };
+        let pin_switch =
+            nara_toggle_switch("overview-pin-switch", pin_checked, pin_enabled, palette).when_some(
+                pin_target_sid,
+                |sw, sid| {
+                    let next_pinned = !pin_checked;
+                    sw.on_click(cx.listener(move |this, _, _, cx| {
+                        let _ = this.backend.ui_tx.try_send(
+                            crate::backend::BackendMsg::RequestToggleSessionPin {
+                                session_id: sid.clone(),
+                                pinned: next_pinned,
+                            },
+                        );
+                        cx.notify();
+                    }))
+                },
+            );
+        content = content.child(
+            div()
+                .id("overview-pin-row")
+                .w_full()
+                .px(px(space::S2U))
+                .py(px(space::S2U))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .text_color(rgb(palette.fg2))
+                        .child(UiCopyKey::ShellPinConversation.text(lang)),
+                )
+                .child(pin_switch),
+        );
+        if let Some(pip_el) = pip {
+            let stack_height = (viewport_height - nara_layout::HEADER_HEIGHT_PX - space::S4U)
+                .max(nara_layout::ZERO_PX);
+            nara_rstack(
+                content.into_any_element(),
+                Some(pip_el),
+                stack_height,
+                nara_layout::ZERO_PX,
+                nara_layout::ZERO_PX,
+                pip_collapsed,
+                palette,
+            )
+        } else {
+            content
+        }
     }
 
-    pub(super) fn place_overview(center: Div, overview: Div, placement: OverviewPlacement) -> Div {
+    pub(super) fn place_overview(
+        center: Div,
+        overview: Div,
+        placement: OverviewPlacement,
+        viewport_width: f32,
+        palette: &'static ThemePalette,
+    ) -> Div {
         let rail = div()
             .flex()
             .flex_col()
             .w(px(nara_layout::OVERVIEW_CARD_WIDTH_PX));
         match placement {
-            OverviewPlacement::Side => div()
-                .size_full()
-                .min_h_0()
-                .flex()
-                .overflow_hidden()
-                .child(center)
-                .child(
-                    rail.h_full()
-                        .flex_shrink_0()
-                        .pt(px(nara_layout::ZERO_PX))
-                        .pb(px(space::S4U))
-                        .mr(px(space::S3U))
-                        .child(overview.flex_1()),
-                ),
+            OverviewPlacement::Side => {
+                let dock_width = nara_layout::thread_dock_width_px(viewport_width);
+                div()
+                    .size_full()
+                    .min_h_0()
+                    .flex()
+                    .overflow_hidden()
+                    .child(center)
+                    .child(nara_thread_dock(
+                        overview.flex_1().into_any_element(),
+                        dock_width,
+                        palette,
+                    ))
+            }
             OverviewPlacement::Overlay => div()
                 .relative()
                 .size_full()
@@ -1516,6 +1644,10 @@ impl DeskApp {
                             .top(px(nara_layout::ZERO_PX))
                             .right(px(space::S3U))
                             .max_w(px(nara_layout::NARA_OVERLAY_DRAWER_MAX_WIDTH_PX))
+                            .rounded(px(radius::LG))
+                            .bg(rgb(palette.nara_lift()))
+                            .shadow(palette.lift_2())
+                            .p(px(space::S2U))
                             .occlude()
                             .child(overview.h_auto()),
                     )

@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
+    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    rgb, rgba,
 };
 
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{ThemePalette, component_size, nara_layout, radius, space, type_scale};
+use crate::theme::{ThemePalette, border, component_size, nara_layout, radius, space, type_scale};
 
 use super::{
     ConversationFilter, FilterCapsuleCounts, HostResourceNotice, NaraDisplayLang, PartState,
@@ -1227,6 +1228,186 @@ pub fn nara_running_servers_section_interactive(
         section = section.child(row);
     }
     section
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NaraConnectionLineState {
+    Reconnecting {
+        host_name: Option<String>,
+        received_until: Option<String>,
+    },
+    Disconnected {
+        received_until: Option<String>,
+        reconnect_label: String,
+    },
+}
+
+pub fn format_connection_line_label(state: &NaraConnectionLineState) -> String {
+    match state {
+        NaraConnectionLineState::Reconnecting { host_name, .. } => {
+            let host = host_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("컴퓨터");
+            format!("{host}에 다시 연결하는 중")
+        }
+        NaraConnectionLineState::Disconnected { .. } => "연결이 끊겼어요".to_string(),
+    }
+}
+
+pub fn format_received_until_label(received_until: Option<&str>) -> Option<String> {
+    let raw = received_until?.trim();
+    if raw.is_empty() || raw == "--:--:--" {
+        return None;
+    }
+    let hhmm = if raw.len() >= 5 && raw.as_bytes().get(2) == Some(&b':') {
+        &raw[..5]
+    } else {
+        raw
+    };
+    Some(format!("{hhmm}까지 받음"))
+}
+
+pub fn nara_connection_line(
+    state: &NaraConnectionLineState,
+    palette: &ThemePalette,
+    on_reconnect: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Div {
+    let label = format_connection_line_label(state);
+    let received = match state {
+        NaraConnectionLineState::Reconnecting { received_until, .. }
+        | NaraConnectionLineState::Disconnected { received_until, .. } => {
+            format_received_until_label(received_until.as_deref())
+        }
+    };
+    let icon = match state {
+        NaraConnectionLineState::Reconnecting { .. } => IconName::Refresh,
+        NaraConnectionLineState::Disconnected { .. } => IconName::Alert,
+    };
+    let mut row = div()
+        .relative()
+        .w_full()
+        .h(px(nara_layout::CONNECTION_LINE_HEIGHT_PX))
+        .flex_shrink_0()
+        .px(px(space::S6U))
+        .bg(rgb(palette.bg))
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_nowrap()
+        .gap(px(space::S2U))
+        .overflow_hidden()
+        .child(div().flex_shrink_0().child(icon_svg(
+            icon,
+            component_size::ICON_SM,
+            Hsla::from(rgb(palette.fg3)),
+        )))
+        .child(
+            div()
+                .min_w(px(nara_layout::ZERO_PX))
+                .truncate()
+                .whitespace_nowrap()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .text_color(rgb(palette.fg3))
+                .child(label),
+        );
+    if let Some(until) = received {
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(until),
+        );
+    }
+    if let NaraConnectionLineState::Disconnected {
+        reconnect_label, ..
+    } = state
+    {
+        let on_click = on_reconnect;
+        row = row.child(
+            div()
+                .id("disconnect-banner-reconnect-btn")
+                .flex_shrink_0()
+                .px(px(space::S2_5U))
+                .py(px(space::S1U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg))
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .on_click(move |_, _, _| {
+                    if let Some(handler) = on_click.as_ref() {
+                        handler();
+                    }
+                })
+                .child(reconnect_label.clone()),
+        );
+    }
+    row
+}
+
+pub fn nara_toggle_switch(
+    id: &'static str,
+    checked: bool,
+    enabled: bool,
+    palette: &ThemePalette,
+) -> gpui::Stateful<Div> {
+    let track_bg = if checked {
+        palette.nara_mine()
+    } else {
+        palette.s3
+    };
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .w(px(nara_layout::SWITCH_WIDTH_PX))
+        .h(px(nara_layout::SWITCH_HEIGHT_PX))
+        .p(px(space::S0_5U))
+        .rounded(px(radius::PILL))
+        .bg(rgb(track_bg))
+        .flex()
+        .items_center()
+        .when(checked, |d| d.justify_end())
+        .when(!checked, |d| d.justify_start())
+        .when(!enabled, |d| d.opacity(crate::theme::opacity::DISABLED))
+        .when(enabled, |d| d.cursor_pointer())
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(px(nara_layout::SWITCH_KNOB_PX))
+                .rounded_full()
+                .bg(rgb(palette.action_fg))
+                .shadow(palette.lift_1()),
+        )
+}
+
+pub fn nara_thread_dock(body: AnyElement, width_px: f32, palette: &ThemePalette) -> Div {
+    div()
+        .w(px(width_px))
+        .h_full()
+        .min_h(px(nara_layout::ZERO_PX))
+        .min_w(px(nara_layout::ZERO_PX))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(rgb(palette.nara_lift()))
+        .border_l(px(border::HAIRLINE))
+        .border_color(rgba(palette.line))
+        .px(px(space::S4U))
+        .py(px(space::S4U))
+        .child(body)
 }
 
 #[cfg(test)]

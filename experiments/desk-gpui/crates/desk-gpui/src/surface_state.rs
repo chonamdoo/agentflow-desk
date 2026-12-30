@@ -127,7 +127,21 @@ impl ConnectionHealth {
         if self.connected {
             return None;
         }
-        Some(format!("연결 끊김 — {} 기준", self.last_connected_at_hms))
+        Some(
+            if self.last_connected_at_hms.trim().is_empty()
+                || self.last_connected_at_hms.trim() == "--:--:--"
+            {
+                "연결이 끊겼어요".to_string()
+            } else {
+                let raw = self.last_connected_at_hms.trim();
+                let hhmm = if raw.len() >= 5 && raw.as_bytes().get(2) == Some(&b':') {
+                    &raw[..5]
+                } else {
+                    raw
+                };
+                format!("연결이 끊겼어요 · {hhmm}까지 받음")
+            },
+        )
     }
 }
 
@@ -1317,7 +1331,7 @@ mod tests {
         assert!(!s.can_mutate());
         assert_eq!(
             s.connection.disconnect_banner_text().as_deref(),
-            Some("연결 끊김 — 09:41:12 기준")
+            Some("연결이 끊겼어요 · 09:41까지 받음")
         );
     }
 
@@ -1397,14 +1411,15 @@ mod tests {
             s.visible_host_resource_notice("dev-proto", expired_at)
                 .is_some()
         );
-        let converted_servers = convert_protocol_host_servers(vec![desk_protocol::HostLocalServer {
-            port: 5173,
-            host: "127.0.0.1".into(),
-            url: "http://127.0.0.1:5173".into(),
-            label: "vite".into(),
-            source: desk_protocol::HostServerSource::Project,
-            project_id: Some("proj-1".into()),
-        }]);
+        let converted_servers =
+            convert_protocol_host_servers(vec![desk_protocol::HostLocalServer {
+                port: 5173,
+                host: "127.0.0.1".into(),
+                url: "http://127.0.0.1:5173".into(),
+                label: "vite".into(),
+                source: desk_protocol::HostServerSource::Project,
+                project_id: Some("proj-1".into()),
+            }]);
         assert_eq!(converted_servers[0].source, ServerSourceKind::Project);
         s.set_running_servers(Some(converted_servers));
         assert_eq!(s.running_servers.as_ref().map(Vec::len), Some(1));

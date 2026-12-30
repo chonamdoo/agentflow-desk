@@ -175,8 +175,9 @@ use crate::backend::{
 };
 use crate::banners::{
     REMOTE_LOCAL_ONLY_BADGE, collect_unavailable_capabilities, render_abort_request_banner,
-    render_disconnect_banner, render_host_mode_banner, render_remote_attach_card_with_local_switch,
-    render_remote_local_only_badge, render_surface_capability_banner, render_vm_runtime_notice,
+    render_connection_status_line, render_host_mode_banner,
+    render_remote_attach_card_with_local_switch, render_remote_local_only_badge,
+    render_surface_capability_banner, render_vm_runtime_notice,
 };
 use crate::bench::BenchTracker;
 use crate::bot_import_views::AddBotImportHandlers;
@@ -4607,6 +4608,9 @@ impl DeskApp {
             }));
             pane.set_on_open_notifications(Arc::new(move || {
                 let _ = task_open_notifications_tx.try_send(BackendMsg::NavigateConfirm);
+            }));
+            pane.set_on_toggle_sidebar(Arc::new(|window, cx| {
+                window.dispatch_action(Box::new(ToggleSidebar), cx);
             }));
             pane.set_on_open_projects(Arc::new(move || {
                 let _ = task_open_projects_tx.try_send(BackendMsg::OpenProjectPicker);
@@ -25253,11 +25257,11 @@ impl DeskApp {
         };
         let header_status = self.header_status(cx);
         let status_indicator = match header_status {
-            HeaderStatus::EmergencyStop | HeaderStatus::Reconnecting => {
+            HeaderStatus::EmergencyStop => {
                 let (glyph, label, tone) = header_status.spec();
                 Some(status_pill(palette, glyph, label, tone).flex_shrink_0())
             }
-            HeaderStatus::Running | HeaderStatus::Ready => None,
+            HeaderStatus::Reconnecting | HeaderStatus::Running | HeaderStatus::Ready => None,
         };
 
         let rail_width = self.workspace_rail_width(viewport_width);
@@ -25294,7 +25298,7 @@ impl DeskApp {
             .min_w_0()
             .flex_1()
             .overflow_hidden()
-            .child(sidebar_toggle)
+            .when(!sidebar_open, |row| row.child(sidebar_toggle))
             .child(
                 div()
                     .id("header-title")
@@ -25603,9 +25607,7 @@ impl DeskApp {
             let bound = project_home_starters::DraftConnectionScope::Bound(scope_id.clone());
             let mut drafts = std::mem::take(&mut self.project_home_drafts);
             let cleared = self.thread_pane.update(cx, |pane, cx| {
-                if pane
-                    .wipe_session_html_if_connection_scope_changed(Some(scope_id.as_ref()))
-                {
+                if pane.wipe_session_html_if_connection_scope_changed(Some(scope_id.as_ref())) {
                     cx.notify();
                 }
                 let cleared = drafts.on_connection_scope_changed(
@@ -31341,8 +31343,7 @@ impl DeskApp {
                 p.set_menu_suppressed(modals_open);
             });
             let can_expand = fold_tier == ui_components::nara::NaraDesktopTier::Wide;
-            let mirror_expanded =
-                can_expand && self.live_surface_panel.read(cx).state.expanded;
+            let mirror_expanded = can_expand && self.live_surface_panel.read(cx).state.expanded;
             let panel = self
                 .live_surface_panel
                 .update(cx, |p, cx| p.render_right_panel(palette, can_expand, cx))
@@ -31602,6 +31603,8 @@ impl DeskApp {
                     with_mirror,
                     overview_card,
                     mirror_overview_placement,
+                    viewport_width,
+                    palette,
                 ));
         }
 
@@ -31625,7 +31628,13 @@ impl DeskApp {
         );
         render_fill_row_clip()
             .relative()
-            .child(Self::place_overview(center, overview_card, overview))
+            .child(Self::place_overview(
+                center,
+                overview_card,
+                overview,
+                viewport_width,
+                palette,
+            ))
     }
 
     fn total_working_count(&self) -> usize {
@@ -31722,7 +31731,7 @@ impl DeskApp {
         )
     }
 
-    fn shell_footer_layout(&self, viewport_width: f32, confirm_count: usize) -> ShellFooterLayout {
+    fn shell_footer_layout(&self, viewport_width: f32, _confirm_count: usize) -> ShellFooterLayout {
         let mut meters = self.provider_accounts_state.status_bar_meters();
         let rail_width = self.workspace_rail_width(viewport_width);
         let models_open = self.settings_open
@@ -31740,17 +31749,7 @@ impl DeskApp {
         } else {
             Vec::new()
         };
-        let footer_height = status_bar_height(
-            self.reconnecting()
-                || self.connection_mode.is_remote()
-                || self.bots_estop
-                || self.surface_state.show_quarantine_banner()
-                || self.surface_state.show_boot_hold_banner()
-                || self.refreshing_usage,
-            confirm_count,
-            self.total_working_count(),
-            !meters.is_empty(),
-        );
+        let footer_height = 0.;
         ShellFooterLayout {
             rail_width,
             models_open,
@@ -33033,13 +33032,22 @@ impl Render for DeskApp {
             .overflow_hidden()
             .child(self.render_top_header(viewport_width, palette, confirm_count, cx));
 
-        let disconnect_banner_shown = if let Some(banner) =
-            render_disconnect_banner(&self.surface_state.connection, palette, {
+        let host_label = self
+            .active_host_profile()
+            .map(|p| p.label.clone())
+            .or_else(|| self.active_host_destination().map(str::to_string));
+        let disconnect_banner_shown = if let Some(banner) = render_connection_status_line(
+            &self.surface_state.connection,
+            host_label.as_deref(),
+            self.reconnecting() && self.surface_state.connection.disconnect_reason.is_none(),
+            palette,
+            {
                 let ui_tx = self.backend.ui_tx.clone();
                 move || {
                     let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
                 }
-            }) {
+            },
+        ) {
             workspace_col = workspace_col.child(banner);
             true
         } else {
@@ -35839,10 +35847,7 @@ fn apply_slot_collapse_if_unowned(
     false
 }
 
-fn sort_project_tasks_by_pin(
-    tasks: &mut [ProjectTaskItem],
-    base_orders: &HashMap<String, usize>,
-) {
+fn sort_project_tasks_by_pin(tasks: &mut [ProjectTaskItem], base_orders: &HashMap<String, usize>) {
     tasks.sort_by(|a, b| {
         task_pane::compare_pinned_at_desc_id_asc(
             a.pinned_at.as_deref(),

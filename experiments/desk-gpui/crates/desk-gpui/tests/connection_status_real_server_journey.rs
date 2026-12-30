@@ -317,14 +317,17 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
 }
 
 fn band_clock(screen: &Screen<'_>, started: NaiveTime) -> Result<(), String> {
-    let band = screen.shown()?.band.ok_or("the red band is missing")?;
+    let band = screen
+        .shown()?
+        .band
+        .ok_or("the disconnect line is missing")?;
     let clock = band
-        .strip_prefix("연결 끊김 — ")
-        .and_then(|rest| rest.strip_suffix(" 기준"))
-        .ok_or_else(|| format!("the red band says {band}"))?;
-    let clock = NaiveTime::parse_from_str(clock, "%H:%M:%S").map_err(|err| err.to_string())?;
+        .strip_prefix("연결이 끊겼어요 · ")
+        .and_then(|rest| rest.strip_suffix("까지 받음"))
+        .ok_or_else(|| format!("the disconnect line says {band}"))?;
+    let clock = NaiveTime::parse_from_str(clock, "%H:%M").map_err(|err| err.to_string())?;
     let ago = seconds_after(clock, Local::now().time());
-    let limit = seconds_after(started, Local::now().time()) + WAIT.as_secs() as i64;
+    let limit = seconds_after(started, Local::now().time()) + WAIT.as_secs() as i64 + 60;
     if ago > limit {
         return Err(format!("{band}: {ago} seconds ago on this Mac's clock"));
     }

@@ -43,7 +43,9 @@ pub enum IconName {
     Refresh,
     ChevronRight,
     ChevronDown,
+    PanelLeft,
     PanelRight,
+    BarChart,
     Alert,
     Sparkles,
     Pencil,
@@ -69,7 +71,7 @@ pub enum IconName {
 }
 
 impl IconName {
-    pub const ALL: [IconName; 55] = [
+    pub const ALL: [IconName; 57] = [
         IconName::Home,
         IconName::Folder,
         IconName::File,
@@ -102,7 +104,9 @@ impl IconName {
         IconName::Refresh,
         IconName::ChevronRight,
         IconName::ChevronDown,
+        IconName::PanelLeft,
         IconName::PanelRight,
+        IconName::BarChart,
         IconName::Alert,
         IconName::Sparkles,
         IconName::Pencil,
@@ -171,7 +175,9 @@ impl IconName {
             IconName::Refresh => "icons/refresh.svg",
             IconName::ChevronRight => "icons/chevron-right.svg",
             IconName::ChevronDown => "icons/chevron-down.svg",
+            IconName::PanelLeft => "icons/panel-left.svg",
             IconName::PanelRight => "icons/panel-right.svg",
+            IconName::BarChart => "icons/bar-chart.svg",
             IconName::Alert => "icons/alert.svg",
             IconName::Sparkles => "icons/sparkles.svg",
             IconName::Pencil => "icons/pencil.svg",
@@ -233,7 +239,9 @@ impl IconName {
             IconName::Refresh => include_bytes!("../../../assets/icons/refresh.svg"),
             IconName::ChevronRight => include_bytes!("../../../assets/icons/chevron-right.svg"),
             IconName::ChevronDown => include_bytes!("../../../assets/icons/chevron-down.svg"),
+            IconName::PanelLeft => include_bytes!("../../../assets/icons/panel-left.svg"),
             IconName::PanelRight => include_bytes!("../../../assets/icons/panel-right.svg"),
+            IconName::BarChart => include_bytes!("../../../assets/icons/bar-chart.svg"),
             IconName::Alert => include_bytes!("../../../assets/icons/alert.svg"),
             IconName::Sparkles => include_bytes!("../../../assets/icons/sparkles.svg"),
             IconName::Pencil => include_bytes!("../../../assets/icons/pencil.svg"),
