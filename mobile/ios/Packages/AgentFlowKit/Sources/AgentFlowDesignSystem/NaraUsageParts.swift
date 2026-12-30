@@ -233,17 +233,19 @@ public struct NaraUsageSeriesSliceSummary: Equatable, Sendable {
         self.tokens = tokens
         self.isUnpriced = isUnpriced
         self.isPartial = isPartial
-        self.hasKnownCost = hasKnownCost ?? (!isUnpriced && costUsd > 0)
+        self.hasKnownCost = hasKnownCost ?? (!isUnpriced && (costUsd > 0 || isPartial))
     }
 
     public static func evaluate(
         series: UsageSeriesBreakdown,
-        indices: [Int]
+        indices: [Int],
+        accountHasKnownCost: Bool = false,
+        accountHasUnpriced: Bool = false
     ) -> NaraUsageSeriesSliceSummary {
         var cost = 0.0
         var tokens = 0
-        var hasKnownCost = false
-        var hasUnpricedActivity = false
+        var hasKnownCost = accountHasKnownCost
+        var hasUnpricedActivity = accountHasUnpriced
         let hasDailyResolved = !series.dailyResolvedCostUsd.isEmpty
 
         if indices.isEmpty {
@@ -274,8 +276,12 @@ public struct NaraUsageSeriesSliceSummary: Equatable, Sendable {
             }
         }
 
+        let status = series.costStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if !hasDailyResolved, (status == "reported" || status == "estimated"), tokens > 0 {
+            hasKnownCost = true
+        }
         let legacyUnpriced = !hasDailyResolved
-            && (series.costStatus == "unknown" || series.costStatus == "partial" || series.unpricedTurns > 0)
+            && (status == "unknown" || status == "partial" || series.unpricedTurns > 0)
             && (tokens > 0 || cost > 0)
 
         let anyUnpriced = hasUnpricedActivity || legacyUnpriced

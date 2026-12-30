@@ -539,46 +539,70 @@ struct ComposerModelPreferenceCache: Equatable {
     }
 }
 
+enum ComposerModelLoadOutcome: Equatable {
+    case ignored
+    case success(models: [ComposerModel], preferences: ModelPreferences?, reconciledSelection: ComposerModel?)
+    case notFound
+    case failure(message: String)
+}
+
 struct ComposerModelLoadState: Equatable {
     private(set) var activeScope: ProviderDirectoryScope?
+    private(set) var activeTarget: ComposerModelTarget?
     private(set) var models: [ComposerModel]?
     private(set) var error: String?
 
     mutating func reset() {
         activeScope = nil
+        activeTarget = nil
         models = nil
         error = nil
     }
 
-    mutating func beginLoad(scope: ProviderDirectoryScope?) {
-        if activeScope != scope {
+    mutating func beginLoad(scope: ProviderDirectoryScope?, target: ComposerModelTarget? = nil) {
+        if activeScope != scope || activeTarget != target {
             models = nil
         }
         activeScope = scope
+        activeTarget = target
         error = nil
     }
 
     @discardableResult
-    mutating func applySuccess(scope: ProviderDirectoryScope?, models: [ComposerModel]) -> Bool {
-        guard activeScope == scope else { return false }
+    mutating func applySuccess(scope: ProviderDirectoryScope?, target: ComposerModelTarget? = nil, models: [ComposerModel]) -> Bool {
+        guard activeScope == scope, activeTarget == target else { return false }
         self.models = models
         self.error = nil
         return true
     }
 
     @discardableResult
-    mutating func applyNotFound(scope: ProviderDirectoryScope?) -> Bool {
-        guard activeScope == scope else { return false }
+    mutating func applyNotFound(scope: ProviderDirectoryScope?, target: ComposerModelTarget? = nil) -> Bool {
+        guard activeScope == scope, activeTarget == target else { return false }
         self.models = []
         self.error = nil
         return true
     }
 
     @discardableResult
-    mutating func applyFailure(scope: ProviderDirectoryScope?, message: String) -> Bool {
-        guard activeScope == scope else { return false }
+    mutating func applyFailure(scope: ProviderDirectoryScope?, target: ComposerModelTarget? = nil, message: String) -> Bool {
+        guard activeScope == scope, activeTarget == target else { return false }
         self.error = message
         return true
+    }
+
+    @discardableResult
+    mutating func apply(_ outcome: ComposerModelLoadOutcome, scope: ProviderDirectoryScope?, target: ComposerModelTarget? = nil) -> Bool {
+        switch outcome {
+        case .ignored:
+            return false
+        case .success(let models, _, _):
+            return applySuccess(scope: scope, target: target, models: models)
+        case .notFound:
+            return applyNotFound(scope: scope, target: target)
+        case .failure(let message):
+            return applyFailure(scope: scope, target: target, message: message)
+        }
     }
 }
 
@@ -606,6 +630,49 @@ struct ComposerModelPicker: View {
     @State private var presented = false
     @State private var loadState = ComposerModelLoadState()
     @State private var preferenceCache = ComposerModelPreferenceCache()
+
+    @MainActor
+    static func fetchOutcome(
+        repository: any ComposerModelRepository,
+        scope: ProviderDirectoryScope?,
+        target: ComposerModelTarget,
+        selection: ComposerModel?,
+        currentModel: String?,
+        currentProvider: String?,
+        currentAccountId: String?,
+        cachedPreferences: ModelPreferences,
+        isCurrent: () -> Bool
+    ) async -> ComposerModelLoadOutcome {
+        do {
+            async let modelsTask = repository.fetchComposerModels(for: target)
+            async let preferencesTask: ModelPreferences? = {
+                do {
+                    return try await repository.fetchModelPreferences()
+                } catch {
+                    return nil
+                }
+            }()
+            let loaded = try await modelsTask
+            let fetchedPreferences = await preferencesTask
+            guard !Task.isCancelled, isCurrent() else { return .ignored }
+            let activePreferences = fetchedPreferences ?? cachedPreferences
+            let visible = activePreferences.filteringHiddenModels(
+                in: loaded,
+                selected: selection,
+                currentModel: currentModel,
+                currentProvider: currentProvider,
+                currentAccountId: currentAccountId
+            )
+            let reconciled = ComposerModelFormatters.reconcileSelection(selection, catalog: loaded)
+            return .success(models: visible, preferences: fetchedPreferences, reconciledSelection: reconciled)
+        } catch DomainError.serverRefused(let code, _) where code == "http_404" {
+            guard !Task.isCancelled, isCurrent() else { return .ignored }
+            return .notFound
+        } catch {
+            guard !Task.isCancelled, isCurrent() else { return .ignored }
+            return .failure(message: UserFacingCopy.errorMessageKo(error))
+        }
+    }
 
     var body: some View {
         let chipTitle = ComposerModelFormatters.chipTitle(
@@ -658,41 +725,27 @@ struct ComposerModelPicker: View {
                 )
             ) {
                 let requestScope = connectionScope
+                let requestTarget = target
                 preferenceCache.clearIfDifferent(from: requestScope)
-                loadState.beginLoad(scope: requestScope)
-                do {
-                    async let modelsTask = repository.fetchComposerModels(for: target)
-                    async let preferencesTask: ModelPreferences? = {
-                        do {
-                            return try await repository.fetchModelPreferences()
-                        } catch {
-                            return nil
-                        }
-                    }()
-                    let loaded = try await modelsTask
-                    let fetchedPreferences = await preferencesTask
-                    guard !Task.isCancelled, connectionScope == requestScope else { return }
+                loadState.beginLoad(scope: requestScope, target: requestTarget)
+                let outcome = await Self.fetchOutcome(
+                    repository: repository,
+                    scope: requestScope,
+                    target: requestTarget,
+                    selection: selection,
+                    currentModel: currentModel,
+                    currentProvider: currentProvider,
+                    currentAccountId: currentAccountId,
+                    cachedPreferences: preferenceCache.preferences(for: requestScope),
+                    isCurrent: { connectionScope == requestScope && target == requestTarget }
+                )
+                guard loadState.apply(outcome, scope: requestScope, target: requestTarget) else { return }
+                if case .success(_, let fetchedPreferences, let reconciled) = outcome {
                     if let fetchedPreferences {
                         preferenceCache.store(fetchedPreferences, for: requestScope)
                     }
-                    let activePreferences = preferenceCache.preferences(for: requestScope)
-                    let visible = activePreferences.filteringHiddenModels(
-                        in: loaded,
-                        selected: selection,
-                        currentModel: currentModel,
-                        currentProvider: currentProvider,
-                        currentAccountId: currentAccountId
-                    )
-                    loadState.applySuccess(scope: requestScope, models: visible)
-                    if let reconciled = ComposerModelFormatters.reconcileSelection(selection, catalog: loaded) {
+                    if let reconciled {
                         selection = reconciled
-                    }
-                } catch DomainError.serverRefused(let code, _) where code == "http_404" {
-                    guard !Task.isCancelled, connectionScope == requestScope else { return }
-                    loadState.applyNotFound(scope: requestScope)
-                } catch {
-                    if !Task.isCancelled, connectionScope == requestScope {
-                        loadState.applyFailure(scope: requestScope, message: UserFacingCopy.errorMessageKo(error))
                     }
                 }
             }

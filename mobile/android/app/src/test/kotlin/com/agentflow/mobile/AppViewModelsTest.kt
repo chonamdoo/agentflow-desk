@@ -1374,12 +1374,14 @@ class AppViewModelsTest {
 
             vm.syncSession(connected = true, snapshotSessionId = "sess-b")
             assertEquals("sess-b", vm.state.value.sessionId)
+            assertNull(vm.state.value.currentModel)
             assertNull(vm.state.value.currentProvider)
             assertNull(vm.state.value.currentAccountId)
 
             gate.complete(Result.failure(IOException("timeout")))
             runCurrent()
             assertEquals("sess-b", vm.state.value.sessionId)
+            assertNull(vm.state.value.currentModel)
             assertNull(vm.state.value.currentAccountId)
         } finally {
             vm.setVisible(false)
