@@ -81,6 +81,7 @@ import com.agentflow.mobile.core.model.LimitWindowRow
 import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.UsageSeriesItem
 import com.agentflow.mobile.core.model.UsageSnapshot
+import com.agentflow.mobile.core.model.UsageTokenTotals
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.ui.UiFormat
 import java.time.DayOfWeek
@@ -388,6 +389,9 @@ private fun evaluateSeriesSlice(
     series: UsageSeriesItem,
     sliceIndices: List<Int>,
     totalDays: Int,
+    accountHasKnownCost: Boolean = false,
+    accountHasUnpriced: Boolean = false,
+    isFullRange: Boolean = false,
 ): SliceCostEvaluation {
     if (totalDays > 0 && sliceIndices.isEmpty()) {
         return SliceCostEvaluation(
@@ -399,14 +403,19 @@ private fun evaluateSeriesSlice(
         )
     }
 
+    val status = series.costStatus.trim().lowercase()
+    val fullRangePartialKnown = isFullRange &&
+        status == "partial" &&
+        (series.turns <= 0 || series.turns > series.unpricedTurns)
+
     val hasResolvedDaily = totalDays > 0 &&
         series.dailyResolvedCostUsd.size == totalDays &&
         series.dailyTokens.size == totalDays
     if (hasResolvedDaily) {
         var tokensInSlice = 0L
         var knownCost = 0.0
-        var hasKnownCost = false
-        var hasUnpricedDay = false
+        var hasKnownCost = accountHasKnownCost || fullRangePartialKnown
+        var hasUnpricedDay = accountHasUnpriced || fullRangePartialKnown
         for (idx in sliceIndices) {
             val dayTokens = series.dailyTokens[idx].coerceAtLeast(0L)
             tokensInSlice += dayTokens
@@ -425,7 +434,7 @@ private fun evaluateSeriesSlice(
                 }
             }
         }
-        val hasActivity = tokensInSlice > 0L || hasKnownCost
+        val hasActivity = tokensInSlice > 0L || hasKnownCost || hasUnpricedDay
         val allUnpriced = hasActivity && !hasKnownCost
         return SliceCostEvaluation(
             knownCost = knownCost,
@@ -444,27 +453,41 @@ private fun evaluateSeriesSlice(
         val rawCostInSlice = sliceIndices.sumOf {
             series.dailyCostUsd[it].takeIf(Double::isFinite)?.coerceAtLeast(0.0) ?: 0.0
         }
-        val fullyUnpriced = (series.costStatus == "unknown" || (series.turns > 0 && series.unpricedTurns >= series.turns)) &&
-            rawCostInSlice <= 0.0
+        val hasSliceUsage = tokensInSlice > 0L || rawCostInSlice > 0.0
+        val fullyUnpriced = (status == "unknown" || (series.turns > 0 && series.unpricedTurns >= series.turns)) &&
+            rawCostInSlice <= 0.0 &&
+            !accountHasKnownCost &&
+            !fullRangePartialKnown
+        val hasKnown = rawCostInSlice > 0.0 ||
+            accountHasKnownCost ||
+            fullRangePartialKnown ||
+            (!fullyUnpriced && (status == "reported" || status == "estimated") && tokensInSlice > 0L)
         val knownCost = if (fullyUnpriced) 0.0 else rawCostInSlice
-        val hasActivity = tokensInSlice > 0L || knownCost > 0.0
+        val hasUnpriced = accountHasUnpriced ||
+            fullRangePartialKnown ||
+            (hasSliceUsage && (status == "partial" || status == "unknown" || series.unpricedTurns > 0))
+        val hasActivity = hasSliceUsage || hasKnown || accountHasUnpriced
+        val allUnpriced = hasActivity && !hasKnown && (fullyUnpriced || hasUnpriced)
         return SliceCostEvaluation(
             knownCost = knownCost,
             tokens = tokensInSlice,
-            allUnpriced = fullyUnpriced && hasActivity,
-            hasPartialUnpriced = !fullyUnpriced && series.unpricedTurns > 0 && hasActivity,
+            allUnpriced = allUnpriced,
+            hasPartialUnpriced = !allUnpriced && hasUnpriced && hasActivity,
             hasActivity = hasActivity,
         )
     }
 
     if (totalDays > 0 && series.dailyTokens.size == totalDays) {
         val tokensInSlice = sliceIndices.sumOf { series.dailyTokens[it].coerceAtLeast(0L) }
-        val hasActivity = tokensInSlice > 0L
+        val hasKnown = accountHasKnownCost || fullRangePartialKnown
+        val hasUnpriced = accountHasUnpriced || fullRangePartialKnown
+        val hasActivity = tokensInSlice > 0L || hasKnown || hasUnpriced
+        val allUnpriced = hasActivity && !hasKnown
         return SliceCostEvaluation(
             knownCost = 0.0,
             tokens = tokensInSlice,
-            allUnpriced = hasActivity,
-            hasPartialUnpriced = false,
+            allUnpriced = allUnpriced,
+            hasPartialUnpriced = !allUnpriced && hasUnpriced,
             hasActivity = hasActivity,
         )
     }
@@ -479,14 +502,17 @@ private fun evaluateSeriesSlice(
         )
     }
 
-    val unpriced = series.costStatus == "unknown" || (series.turns > 0 && series.unpricedTurns >= series.turns)
-    val knownCost = if (unpriced) 0.0 else (series.resolvedCostUsd ?: series.costUsd)
-    val hasActivity = series.tokens > 0L || knownCost > 0.0 || unpriced
+    val unpriced = status == "unknown" || status == "partial" || (series.turns > 0 && series.unpricedTurns >= series.turns) || series.unpricedTurns > 0 || accountHasUnpriced
+    val rawKnown = series.resolvedCostUsd ?: series.costUsd
+    val hasKnown = series.resolvedCostUsd != null || rawKnown > 0.0 || accountHasKnownCost || fullRangePartialKnown || (status != "unknown" && series.turns > series.unpricedTurns)
+    val allUnpriced = (unpriced || status == "unknown") && !hasKnown
+    val knownCost = if (allUnpriced) 0.0 else rawKnown
+    val hasActivity = series.tokens > 0L || hasKnown || knownCost > 0.0 || unpriced
     return SliceCostEvaluation(
         knownCost = knownCost,
         tokens = series.tokens,
-        allUnpriced = unpriced && hasActivity,
-        hasPartialUnpriced = !unpriced && series.unpricedTurns > 0 && hasActivity,
+        allUnpriced = allUnpriced && hasActivity,
+        hasPartialUnpriced = !allUnpriced && unpriced && hasActivity,
         hasActivity = hasActivity,
     )
 }
@@ -571,8 +597,28 @@ internal fun computeUsageReportSection(
         providers.entries.firstOrNull { it.id.wire.equals(item.provider.ifBlank { item.key }, ignoreCase = true) }?.displayName
             ?: item.label.ifBlank { item.key }
 
+    val isFullRange = totalDays == 0 || currIndices.size == totalDays
+
+    val accountBreakdown = computeAccountBreakdown(
+        snapshot = snapshot,
+        isCost = isCost,
+        selectedProviderId = selectedProviderId,
+        currDayStrings = currDayStrings.toSet(),
+        hasAllDays = totalDays > 0,
+        isFullRange = isFullRange,
+        providers = providers,
+    )
+
     val providerEvaluations = filteredProviders.map { series ->
-        series to evaluateSeriesSlice(series, currIndices, totalDays)
+        val providerKey = series.provider.ifBlank { series.key }.trim().lowercase()
+        series to evaluateSeriesSlice(
+            series = series,
+            sliceIndices = currIndices,
+            totalDays = totalDays,
+            accountHasKnownCost = providerKey in accountBreakdown.knownCostProviders,
+            accountHasUnpriced = providerKey in accountBreakdown.unpricedProviders,
+            isFullRange = isFullRange,
+        )
     }
 
     val visibleEvaluations = if (totalDays > 0) {
@@ -581,16 +627,54 @@ internal fun computeUsageReportSection(
         providerEvaluations
     }
 
-    val allUnpriced = isCost && visibleEvaluations.isNotEmpty() && visibleEvaluations.all { it.second.allUnpriced }
+    val emptyForFilter = selectedProviderId != null && filteredProviders.isEmpty()
+    val fallbackTotals = snapshot.tokenTotals.takeIf { isFullRange }
+    val overallAmount = snapshot.totalCostUsd?.takeIf { isFullRange && it.isFinite() }
+    val fallbackStatus = fallbackTotals?.costStatus?.trim()?.lowercase().orEmpty()
+    val selectedDays = if (isCost && !isFullRange && selectedProviderId == null && filteredProviders.isEmpty()) {
+        currDayStrings.mapNotNull { snapshot.dailyTotals[it] }
+    } else {
+        emptyList()
+    }
+    val selectedAmounts = selectedDays.mapNotNull { it.knownAmount() }
+    val fallbackKnownCost = when {
+        fallbackTotals?.resolvedCostUsd?.isFinite() == true -> fallbackTotals.resolvedCostUsd
+        overallAmount != null && (fallbackStatus != "unknown" || overallAmount > 0.0) -> overallAmount
+        accountBreakdown.hasKnownCost -> accountBreakdown.knownCostTotal
+        selectedAmounts.isNotEmpty() -> selectedAmounts.sum()
+        else -> fallbackTotals?.knownAmount()
+    }
+    val fallbackHasUnpriced = filteredProviders.isEmpty() && (
+        fallbackTotals?.hasUnpricedAmount() == true ||
+            accountBreakdown.unpricedProviders.isNotEmpty() ||
+            selectedDays.any { it.hasUnpricedAmount() } ||
+            (!isFullRange && currIndices.isNotEmpty() && !accountBreakdown.hasKnownCost &&
+                selectedDays.size < currIndices.size)
+        )
+    val fallbackAllUnpriced = isCost &&
+        !emptyForFilter &&
+        filteredProviders.isEmpty() &&
+        fallbackKnownCost == null &&
+        (totalDays == 0 || fallbackHasUnpriced)
+    val fallbackPartialUnpriced = isCost &&
+        !emptyForFilter &&
+        filteredProviders.isEmpty() &&
+        fallbackKnownCost != null &&
+        fallbackHasUnpriced
+
+    val allUnpriced = isCost && (
+        (visibleEvaluations.isNotEmpty() && visibleEvaluations.all { it.second.allUnpriced }) ||
+            fallbackAllUnpriced
+        )
     val hasPartialUnpriced = isCost && !allUnpriced && (
-        visibleEvaluations.any { it.second.allUnpriced || it.second.hasPartialUnpriced }
+        visibleEvaluations.any { it.second.allUnpriced || it.second.hasPartialUnpriced } ||
+            fallbackPartialUnpriced
         )
 
-    val emptyForFilter = selectedProviderId != null && filteredProviders.isEmpty()
     val grandTotalCost = when {
         emptyForFilter -> 0.0
         filteredProviders.isNotEmpty() -> visibleEvaluations.filterNot { it.second.allUnpriced }.sumOf { it.second.knownCost }
-        totalDays == 0 -> snapshot.totalCostUsd ?: 0.0
+        fallbackKnownCost != null -> fallbackKnownCost
         else -> 0.0
     }
     val grandTotalTokens = when {
@@ -603,7 +687,6 @@ internal fun computeUsageReportSection(
     val totalValueText = when {
         isCost && emptyForFilter -> UiFormat.usd(0.0)
         isCost && allUnpriced -> "가격을 몰라요"
-        isCost && filteredProviders.isEmpty() && totalDays == 0 && snapshot.totalCostUsd == null -> "가격을 몰라요"
         isCost -> UiFormat.usd(grandTotalCost)
         else -> formatTokenCountKo(grandTotalTokens)
     }
@@ -683,7 +766,7 @@ internal fun computeUsageReportSection(
                 it.provider.isNotBlank() && it.provider.equals(providerId, ignoreCase = true)
             }
             val modelRows = modelsForProvider.mapNotNull { model ->
-                val modelEval = evaluateSeriesSlice(model, currIndices, totalDays)
+                val modelEval = evaluateSeriesSlice(model, currIndices, totalDays, isFullRange = isFullRange)
                 if (totalDays > 0 && !modelEval.hasActivity) return@mapNotNull null
                 matchedModelKeys.add(model.key)
                 NaraUsageBreakdownRow(
@@ -731,7 +814,7 @@ internal fun computeUsageReportSection(
         val unmappedRows = filteredModels
             .filter { it.key !in matchedModelKeys }
             .mapNotNull { model ->
-                val modelEval = evaluateSeriesSlice(model, currIndices, totalDays)
+                val modelEval = evaluateSeriesSlice(model, currIndices, totalDays, isFullRange = isFullRange)
                 if (totalDays > 0 && !modelEval.hasActivity) return@mapNotNull null
                 NaraUsageBreakdownRow(
                     label = model.label,
@@ -778,15 +861,9 @@ internal fun computeUsageReportSection(
         null
     }
 
-    val (accountCard, accountEmptyMessage, accountHasPartialUnpriced) = computeAccountBreakdown(
-        snapshot = snapshot,
-        isCost = isCost,
-        selectedProviderId = selectedProviderId,
-        currDayStrings = currDayStrings.toSet(),
-        hasAllDays = totalDays > 0,
-        isFullRange = totalDays == 0 || currIndices.size == totalDays,
-        providers = providers,
-    )
+    val accountCard = accountBreakdown.card
+    val accountEmptyMessage = accountBreakdown.emptyMessage
+    val accountHasPartialUnpriced = accountBreakdown.hasPartialUnpriced
 
     return UsageReportComputed(
         totalValueText = totalValueText,
@@ -807,10 +884,31 @@ internal fun computeUsageReportSection(
     )
 }
 
+private fun UsageTokenTotals.hasUnpricedAmount(): Boolean =
+    costStatus.trim().lowercase() in setOf("partial", "unknown") || unpricedTurns > 0 ||
+        (resolvedCostUsd == null && costUsd == null && (turns > 0 || totalTokens > 0L))
+
+private fun UsageTokenTotals.knownAmount(): Double? {
+    resolvedCostUsd?.takeIf(Double::isFinite)?.let { return it }
+    val status = costStatus.trim().lowercase()
+    val raw = costUsd?.takeIf(Double::isFinite)
+    return when {
+        raw != null && raw > 0.0 -> raw
+        status == "unknown" -> null
+        status == "partial" -> raw ?: 0.0
+        unpricedTurns > 0 && turns <= unpricedTurns -> null
+        else -> raw
+    }
+}
+
 private data class AccountBreakdownResult(
     val card: UsageProviderBreakdownData?,
     val emptyMessage: String?,
     val hasPartialUnpriced: Boolean = false,
+    val hasKnownCost: Boolean = false,
+    val knownCostTotal: Double = 0.0,
+    val knownCostProviders: Set<String> = emptySet(),
+    val unpricedProviders: Set<String> = emptySet(),
 )
 
 private data class AccountAggregateEntry(
@@ -862,7 +960,7 @@ private fun computeAccountBreakdown(
     }
 
     val aggregates = linkedMapOf<String, AccountAggregateEntry>()
-    fun record(provider: String, accountId: String, label: String, totals: com.agentflow.mobile.core.model.UsageTokenTotals) {
+    fun record(provider: String, accountId: String, label: String, totals: UsageTokenTotals) {
         val key = "${provider.trim().lowercase()}:${accountId.trim()}"
         val entry = aggregates.getOrPut(key) {
             AccountAggregateEntry(
@@ -883,7 +981,7 @@ private fun computeAccountBreakdown(
                 if (unpriced) entry.hasUnpriced = true
             }
             unpriced -> {
-                if (rawCost != null && (rawCost > 0.0 || totals.turns > totals.unpricedTurns)) {
+                if (rawCost != null && (rawCost > 0.0 || (status != "unknown" && totals.turns > totals.unpricedTurns))) {
                     entry.knownCost += rawCost
                     entry.hasKnownCost = true
                 }
@@ -968,6 +1066,17 @@ private fun computeAccountBreakdown(
         formatTokenCountKo(entries.sumOf { it.tokens })
     }
 
+    val knownCostProviders = entries
+        .filter { it.hasKnownCost }
+        .map { it.provider.trim().lowercase() }
+        .toSet()
+    val unpricedProviders = entries
+        .filter { it.hasUnpriced }
+        .map { it.provider.trim().lowercase() }
+        .toSet()
+
+    val knownCostTotal = entries.filter { it.hasKnownCost }.sumOf { it.knownCost }
+
     return AccountBreakdownResult(
         card = UsageProviderBreakdownData(
             providerId = "by-account",
@@ -978,6 +1087,10 @@ private fun computeAccountBreakdown(
         ),
         emptyMessage = null,
         hasPartialUnpriced = partialUnpriced,
+        hasKnownCost = anyKnown,
+        knownCostTotal = knownCostTotal,
+        knownCostProviders = knownCostProviders,
+        unpricedProviders = unpricedProviders,
     )
 }
 

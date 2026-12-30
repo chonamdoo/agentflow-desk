@@ -678,6 +678,7 @@ public struct UsageOverview: Sendable, Equatable {
     public let hasStaleWindows: Bool
     public let byAccount: [UsageAccountBucket]?
     public let dailyByAccount: [UsageDailyAccountRow]?
+    package var dailyTotals: [String: UsageTokenTotalsSummary] = [:]
     package var unpricedTurns = 0
 
     package var costLabel: String {

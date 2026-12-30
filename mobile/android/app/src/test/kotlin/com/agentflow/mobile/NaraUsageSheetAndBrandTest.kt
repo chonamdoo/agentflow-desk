@@ -1428,6 +1428,421 @@ class NaraUsageSheetAndBrandTest {
         )
         assertNull(oldServerComputed.accountCard)
         assertEquals("계정별 집계 정보가 없어요.", oldServerComputed.accountEmptyMessage)
+
+        val unknownWithoutUnpricedTurns = multiAccountSnapshot().copy(
+            allDays = listOf("2026-12-24"),
+            dailyByAccount = listOf(
+                UsageDailyAccountRow(
+                    date = "2026-12-24",
+                    provider = "claude",
+                    accountId = "acc-u",
+                    label = "미산정",
+                    totals = UsageTokenTotals(
+                        totalTokens = 2_000L,
+                        costUsd = 0.0,
+                        resolvedCostUsd = null,
+                        costStatus = "unknown",
+                        unpricedTurns = 0,
+                        turns = 2,
+                    ),
+                ),
+            ),
+        )
+        val unknownCostComputed = computeUsageReportSection(
+            snapshot = unknownWithoutUnpricedTurns,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.WEEK,
+            selectedProviderId = "claude",
+            nowEpochMs = nowMs,
+        )
+        assertEquals(
+            listOf("미산정" to "가격 모름"),
+            unknownCostComputed.accountCard?.rows?.map { it.label to it.valueText },
+        )
+        assertEquals("가격을 몰라요", unknownCostComputed.accountCard?.headlineText)
+        assertFalse(unknownCostComputed.hasPartialUnpriced)
+
+        val unknownWithPositiveRawCost = multiAccountSnapshot().copy(
+            allDays = listOf("2026-12-24"),
+            dailyByAccount = listOf(
+                UsageDailyAccountRow(
+                    date = "2026-12-24",
+                    provider = "claude",
+                    accountId = "acc-u",
+                    label = "혼합",
+                    totals = UsageTokenTotals(
+                        totalTokens = 2_000L,
+                        costUsd = 1.25,
+                        resolvedCostUsd = null,
+                        costStatus = "unknown",
+                        unpricedTurns = 1,
+                        turns = 2,
+                    ),
+                ),
+            ),
+        )
+        val unknownPositiveComputed = computeUsageReportSection(
+            snapshot = unknownWithPositiveRawCost,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.WEEK,
+            selectedProviderId = "claude",
+            nowEpochMs = nowMs,
+        )
+        assertEquals(
+            listOf("혼합" to "$1.25 (일부)"),
+            unknownPositiveComputed.accountCard?.rows?.map { it.label to it.valueText },
+        )
+        assertEquals("확인된 비용 $1.25", unknownPositiveComputed.accountCard?.headlineText)
+        assertTrue(unknownPositiveComputed.hasPartialUnpriced)
+
+        val sameDayZeroAndUnpriced = multiAccountSnapshot().copy(
+            allDays = listOf("2026-12-24"),
+            providerSeries = listOf(
+                UsageSeriesItem(
+                    key = "claude",
+                    label = "Claude",
+                    provider = "claude",
+                    costUsd = 0.0,
+                    resolvedCostUsd = null,
+                    costStatus = "partial",
+                    unpricedTurns = 1,
+                    tokens = 2_000L,
+                    turns = 2,
+                    dailyCostUsd = listOf(0.0),
+                    dailyResolvedCostUsd = listOf(null),
+                    dailyTokens = listOf(2_000L),
+                ),
+            ),
+            dailyByAccount = listOf(
+                UsageDailyAccountRow(
+                    date = "2026-12-24",
+                    provider = "claude",
+                    accountId = "acc-z",
+                    label = "무료",
+                    totals = UsageTokenTotals(
+                        totalTokens = 2_000L,
+                        costUsd = 0.0,
+                        resolvedCostUsd = null,
+                        costStatus = "partial",
+                        unpricedTurns = 1,
+                        turns = 2,
+                    ),
+                ),
+            ),
+        )
+        val sameDayComputed = computeUsageReportSection(
+            snapshot = sameDayZeroAndUnpriced,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.DAY,
+            selectedProviderId = "claude",
+            nowEpochMs = nowMs,
+        )
+        assertFalse(sameDayComputed.allUnpriced)
+        assertTrue(sameDayComputed.hasPartialUnpriced)
+        assertEquals("$0.00", sameDayComputed.totalValueText)
+        assertEquals("$0.00", sameDayComputed.providerCards.single().headlineText)
+        assertEquals("확인된 비용 $0.00", sameDayComputed.accountCard?.headlineText)
+        assertEquals(listOf("무료" to "$0.00 (일부)"), sameDayComputed.accountCard?.rows?.map { it.label to it.valueText })
+
+        val sameDayZeroToken = sameDayZeroAndUnpriced.copy(
+            providerSeries = listOf(
+                UsageSeriesItem(
+                    key = "claude",
+                    label = "Claude",
+                    provider = "claude",
+                    costUsd = 0.0,
+                    resolvedCostUsd = null,
+                    costStatus = "partial",
+                    unpricedTurns = 1,
+                    tokens = 0L,
+                    turns = 2,
+                    dailyCostUsd = listOf(0.0),
+                    dailyResolvedCostUsd = listOf(null),
+                    dailyTokens = listOf(0L),
+                ),
+            ),
+            dailyByAccount = listOf(
+                UsageDailyAccountRow(
+                    date = "2026-12-24",
+                    provider = "claude",
+                    accountId = "acc-z",
+                    label = "무료",
+                    totals = UsageTokenTotals(
+                        totalTokens = 0L,
+                        costUsd = 0.0,
+                        resolvedCostUsd = null,
+                        costStatus = "partial",
+                        unpricedTurns = 1,
+                        turns = 2,
+                    ),
+                ),
+            ),
+        )
+        val sameDayZeroTokenComputed = computeUsageReportSection(
+            snapshot = sameDayZeroToken,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.DAY,
+            selectedProviderId = "claude",
+            nowEpochMs = nowMs,
+        )
+        assertFalse(sameDayZeroTokenComputed.allUnpriced)
+        assertTrue(sameDayZeroTokenComputed.hasPartialUnpriced)
+        assertEquals("$0.00", sameDayZeroTokenComputed.totalValueText)
+        assertEquals("$0.00", sameDayZeroTokenComputed.providerCards.single().headlineText)
+
+        val legacyMixed = multiAccountSnapshot().copy(
+            allDays = listOf("2026-12-24"),
+            providerSeries = listOf(
+                UsageSeriesItem(
+                    key = "p1",
+                    label = "P1",
+                    provider = "p1",
+                    costUsd = 0.0,
+                    resolvedCostUsd = 0.0,
+                    costStatus = "reported",
+                    tokens = 1_000L,
+                    turns = 1,
+                    dailyCostUsd = listOf(0.0),
+                    dailyResolvedCostUsd = emptyList(),
+                    dailyTokens = listOf(1_000L),
+                ),
+                UsageSeriesItem(
+                    key = "p2",
+                    label = "P2",
+                    provider = "p2",
+                    costUsd = 0.0,
+                    resolvedCostUsd = null,
+                    costStatus = "unknown",
+                    unpricedTurns = 1,
+                    tokens = 2_000L,
+                    turns = 1,
+                    dailyCostUsd = listOf(0.0),
+                    dailyResolvedCostUsd = emptyList(),
+                    dailyTokens = listOf(2_000L),
+                ),
+            ),
+            dailyByAccount = null,
+            byAccount = null,
+        )
+        val legacyMixedComputed = computeUsageReportSection(
+            snapshot = legacyMixed,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.DAY,
+            selectedProviderId = null,
+            nowEpochMs = nowMs,
+        )
+        assertFalse(legacyMixedComputed.allUnpriced)
+        assertTrue(legacyMixedComputed.hasPartialUnpriced)
+        assertEquals("$0.00", legacyMixedComputed.totalValueText)
+        assertEquals("$0.00", legacyMixedComputed.providerCards[0].headlineText)
+        assertEquals("가격을 몰라요", legacyMixedComputed.providerCards[1].headlineText)
+
+        val legacyZeroDay = multiAccountSnapshot().copy(
+            allDays = listOf("2026-12-23", "2026-12-24"),
+            providerSeries = listOf(
+                UsageSeriesItem(
+                    key = "claude",
+                    label = "Claude",
+                    provider = "claude",
+                    costUsd = 1.0,
+                    resolvedCostUsd = null,
+                    costStatus = "partial",
+                    unpricedTurns = 1,
+                    tokens = 2_000L,
+                    turns = 2,
+                    dailyCostUsd = listOf(1.0, 0.0),
+                    dailyResolvedCostUsd = emptyList(),
+                    dailyTokens = listOf(2_000L, 0L),
+                ),
+            ),
+            dailyByAccount = null,
+            byAccount = null,
+        )
+        val legacyZeroDayComputed = computeUsageReportSection(
+            snapshot = legacyZeroDay,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.DAY,
+            selectedProviderId = null,
+            nowEpochMs = nowMs,
+        )
+        assertTrue(legacyZeroDayComputed.providerCards.isEmpty())
+        assertFalse(legacyZeroDayComputed.allUnpriced)
+        assertFalse(legacyZeroDayComputed.hasPartialUnpriced)
+        assertEquals("$0.00", legacyZeroDayComputed.totalValueText)
+
+        val fallbackPositivePartial = multiAccountSnapshot().copy(
+            allDays = emptyList(),
+            totalCostUsd = null,
+            tokenTotals = UsageTokenTotals(
+                totalTokens = 2_000L,
+                costUsd = 1.50,
+                resolvedCostUsd = null,
+                costStatus = "partial",
+                unpricedTurns = 1,
+                turns = 2,
+            ),
+            providerSeries = emptyList(),
+            modelSeries = emptyList(),
+            dailyByAccount = null,
+            byAccount = listOf(
+                UsageAccountBucket(
+                    key = "claude:acc-a",
+                    provider = "claude",
+                    accountId = "acc-a",
+                    label = "개인",
+                    totals = UsageTokenTotals(
+                        totalTokens = 2_000L,
+                        costUsd = 1.50,
+                        resolvedCostUsd = null,
+                        costStatus = "partial",
+                        unpricedTurns = 1,
+                        turns = 2,
+                    ),
+                ),
+            ),
+        )
+        val fallbackPositiveComputed = computeUsageReportSection(
+            snapshot = fallbackPositivePartial,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.WEEK,
+            selectedProviderId = null,
+            nowEpochMs = nowMs,
+        )
+        assertFalse(fallbackPositiveComputed.allUnpriced)
+        assertTrue(fallbackPositiveComputed.hasPartialUnpriced)
+        assertEquals("$1.50", fallbackPositiveComputed.totalValueText)
+        assertEquals("확인된 비용 $1.50", fallbackPositiveComputed.accountCard?.headlineText)
+
+        val fallbackZeroPartialNoAccounts = multiAccountSnapshot().copy(
+            allDays = emptyList(),
+            totalCostUsd = null,
+            tokenTotals = UsageTokenTotals(
+                totalTokens = 2_000L,
+                costUsd = 0.0,
+                resolvedCostUsd = null,
+                costStatus = "partial",
+                unpricedTurns = 1,
+                turns = 2,
+            ),
+            providerSeries = emptyList(),
+            modelSeries = emptyList(),
+            dailyByAccount = null,
+            byAccount = null,
+        )
+        val fallbackZeroComputed = computeUsageReportSection(
+            snapshot = fallbackZeroPartialNoAccounts,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.WEEK,
+            selectedProviderId = null,
+            nowEpochMs = nowMs,
+        )
+        assertFalse(fallbackZeroComputed.allUnpriced)
+        assertTrue(fallbackZeroComputed.hasPartialUnpriced)
+        assertEquals("$0.00", fallbackZeroComputed.totalValueText)
+
+        val legacyTotals = UsageTokenTotals(costUsd = 5.0, totalTokens = 2000L, turns = 2)
+        val legacyNoSeries = fallbackZeroPartialNoAccounts.copy(
+            allDays = listOf("2026-12-23", "2026-12-24"),
+            tokenTotals = legacyTotals,
+            totalCostUsd = 5.0,
+            dailyTotals = emptyMap(),
+        )
+        fun legacyCost(snapshot: UsageSnapshot, range: NaraUsageRange = NaraUsageRange.DAY) =
+            computeUsageReportSection(snapshot, NaraUsageTab.COST, range, null, nowEpochMs = nowMs)
+        assertEquals("$5.00", legacyCost(legacyNoSeries, NaraUsageRange.WEEK).totalValueText)
+        assertEquals("가격을 몰라요", legacyCost(legacyNoSeries).totalValueText)
+        val legacyWithDays = legacyNoSeries.copy(
+            dailyTotals = mapOf(
+                "2026-12-23" to UsageTokenTotals(costUsd = 3.5, turns = 1),
+                "2026-12-24" to UsageTokenTotals(costUsd = 1.5, turns = 1),
+            ),
+        )
+        assertEquals("$1.50", legacyCost(legacyWithDays).totalValueText)
+        val unknown = legacyNoSeries.copy(
+            allDays = emptyList(),
+            totalCostUsd = 0.0,
+            tokenTotals = legacyTotals.copy(costUsd = 0.0, costStatus = "unknown"),
+        )
+        assertEquals("가격을 몰라요", legacyCost(unknown).totalValueText)
+        assertFalse(legacyCost(unknown).hasPartialUnpriced)
+
+        listOf(listOf<Double?>(null), emptyList()).forEach { resolvedDaily ->
+            val fullRangePartialNoAccounts = multiAccountSnapshot().copy(
+                allDays = listOf("2026-12-24"),
+                providerSeries = listOf(
+                    UsageSeriesItem(
+                        key = "claude",
+                        label = "Claude",
+                        provider = "claude",
+                        costUsd = 0.0,
+                        resolvedCostUsd = null,
+                        costStatus = "partial",
+                        unpricedTurns = 1,
+                        tokens = 1_000L,
+                        turns = 2,
+                        dailyCostUsd = listOf(0.0),
+                        dailyResolvedCostUsd = resolvedDaily,
+                        dailyTokens = listOf(1_000L),
+                    ),
+                ),
+                modelSeries = listOf(
+                    UsageSeriesItem(
+                        key = "m-zero",
+                        label = "M Zero",
+                        provider = "claude",
+                        costUsd = 0.0,
+                        resolvedCostUsd = null,
+                        costStatus = "partial",
+                        unpricedTurns = 1,
+                        tokens = 0L,
+                        turns = 2,
+                        dailyCostUsd = listOf(0.0),
+                        dailyResolvedCostUsd = resolvedDaily,
+                        dailyTokens = listOf(0L),
+                    ),
+                ),
+                dailyByAccount = null,
+                byAccount = null,
+            )
+            val fullRangeComputed = computeUsageReportSection(
+                snapshot = fullRangePartialNoAccounts,
+                tab = NaraUsageTab.COST,
+                range = NaraUsageRange.DAY,
+                selectedProviderId = null,
+                nowEpochMs = nowMs,
+            )
+            assertFalse(fullRangeComputed.allUnpriced)
+            assertTrue(fullRangeComputed.hasPartialUnpriced)
+            assertEquals("$0.00", fullRangeComputed.totalValueText)
+            assertEquals("$0.00", fullRangeComputed.providerCards.single().headlineText)
+            assertEquals("$0.00", fullRangeComputed.providerCards.single().rows.single().valueText)
+        }
+
+        val unknownAccountEmptySeries = multiAccountSnapshot().copy(
+            allDays = listOf("2026-12-24"),
+            totalCostUsd = null,
+            providerSeries = emptyList(),
+            modelSeries = emptyList(),
+            tokenTotals = UsageTokenTotals(totalTokens = 0L, costStatus = "unknown", unpricedTurns = 1, turns = 1),
+            dailyByAccount = listOf(
+                UsageDailyAccountRow(
+                    date = "2026-12-24",
+                    provider = "claude",
+                    accountId = "acc-u",
+                    label = "미산정",
+                    totals = UsageTokenTotals(totalTokens = 0L, costStatus = "unknown", unpricedTurns = 1, turns = 1),
+                ),
+            ),
+        )
+        val unknownAccountEmptyComputed = computeUsageReportSection(
+            snapshot = unknownAccountEmptySeries,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.DAY,
+            selectedProviderId = null,
+            nowEpochMs = nowMs,
+        )
+        assertTrue(unknownAccountEmptyComputed.allUnpriced)
+        assertEquals("가격을 몰라요", unknownAccountEmptyComputed.totalValueText)
     }
 
     private fun captureView(view: View): Bitmap {

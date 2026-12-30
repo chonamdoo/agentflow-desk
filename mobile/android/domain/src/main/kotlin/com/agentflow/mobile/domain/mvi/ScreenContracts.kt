@@ -429,8 +429,8 @@ object BriefingReducer {
         val sessionChanged = state.sessionId != null && state.sessionId != session.sessionId
         return state.copy(
             sessionId = session.sessionId,
-            currentModel = session.model?.takeIf { it.isNotBlank() } ?: state.currentModel,
-            currentProvider = session.provider?.takeIf { it.isNotBlank() } ?: state.currentProvider,
+            currentModel = session.model?.takeIf { it.isNotBlank() } ?: if (sessionChanged) null else state.currentModel,
+            currentProvider = session.provider?.takeIf { it.isNotBlank() } ?: if (sessionChanged) null else state.currentProvider,
             currentAccountId = session.accountId?.takeIf { it.isNotBlank() } ?: if (sessionChanged) null else state.currentAccountId,
             selectedModel = if (sessionChanged) null else state.selectedModel,
             isAwaitingReply = state.isAwaitingReply || session.isActiveTurn,
