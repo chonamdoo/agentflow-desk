@@ -234,41 +234,50 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
     if line.contains('\n') {
         return Err(format!("disconnect header must be single line: {line:?}"));
     }
-    let (ui_conn_label, ui_reconnecting_label, thread_connected, offline_hint_copy) = screen
+    let (thread_connected, thread_can_send_offline) = screen
         .app
         .read_with(screen.cx, |app, cx| {
-            let conn = &app.surface_state.connection;
-            let dis = crate::ui_components::nara::NaraConnectionLineState::Disconnected {
-                received_until: Some(conn.last_connected_at_hms.clone()),
-                reconnect_label:
-                    crate::ui_components::nara::UiCopyKey::ShellStatusReconnectAction
-                        .ko()
-                        .to_string(),
-            };
-            let rec = crate::ui_components::nara::NaraConnectionLineState::Reconnecting {
-                host_name: Some("이 Mac".to_string()),
-                received_until: Some(conn.last_connected_at_hms.clone()),
-            };
-            (
-                crate::ui_components::nara::format_connection_line_label(&dis),
-                crate::ui_components::nara::format_connection_line_label(&rec),
-                app.thread_pane.read(cx).connected,
-                crate::ui_components::nara::UiCopyKey::ComposerOfflineKeepDraft.ko(),
-            )
+            let pane = app.thread_pane.read(cx);
+            (pane.connected, pane.can_send())
         })
         .map_err(|err| err.to_string())?;
-    if !ui_conn_label.contains("연결이 끊겼어요") {
-        return Err(format!("unexpected disconnected line label: {ui_conn_label:?}"));
-    }
-    if !ui_reconnecting_label.contains("다시 연결하는 중") {
-        return Err(format!("unexpected reconnecting line label: {ui_reconnecting_label:?}"));
-    }
-    same("thread pane connected flag synced on disconnect", thread_connected, false)?;
     same(
-        "composer offline hint copy",
-        offline_hint_copy,
-        "글은 남겨 두고, 이어지면 보낼 수 있어요",
+        "thread pane connected flag synced on disconnect",
+        thread_connected,
+        false,
     )?;
+    same(
+        "thread pane can_send disabled while disconnected",
+        thread_can_send_offline,
+        false,
+    )?;
+    #[cfg(feature = "gallery-observe")]
+    screen
+        .window
+        .update(screen.cx, |_, win, cx| -> Result<(), String> {
+            win.refresh();
+            win.observe_begin();
+            win.draw(cx).clear();
+            let nodes = win.observe_take();
+            let has_visible = |id: &str| {
+                nodes.iter().any(|n| {
+                    n.id.as_deref() == Some(id)
+                        && n.bounds.size.width > px(0.)
+                        && n.bounds.size.height > px(0.)
+                })
+            };
+            if !has_visible("disconnect-banner-reconnect-btn") {
+                return Err("disconnect-banner-reconnect-btn not rendered on screen".to_string());
+            }
+            if !has_visible("composer-offline-hint") {
+                return Err("composer-offline-hint not rendered on screen".to_string());
+            }
+            if has_visible("retry-server-btn") {
+                return Err("duplicate retry-server-btn banner rendered while disconnected".to_string());
+            }
+            Ok(())
+        })
+        .map_err(|err| err.to_string())??;
     let sidebar_connected = screen
         .app
         .read_with(screen.cx, |app, cx| app.task_pane.read(cx).connected)
@@ -375,6 +384,16 @@ async fn back_online(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), S
         .wait_for("the app to come back", |app, _| !app.reconnecting())
         .await?;
     same("the screen", screen.shown()?, connected())?;
+    let (thread_connected, can_start_new_work) = screen
+        .app
+        .update(screen.cx, |app, cx| {
+            let connected = app.thread_pane.read(cx).connected;
+            let started = app.begin_new_project_task(None, None, cx);
+            (connected, started)
+        })
+        .map_err(|err| err.to_string())?;
+    same("thread pane connected after reconnect", thread_connected, true)?;
+    same("new work restored after reconnect", can_start_new_work, true)?;
     let stale = screen.with_app(|app| app.server_error.clone())?;
     same("the message from the lost connection", stale, None)?;
     let (stale_usage_refresh, stale_usage_report) = screen.with_app(|app| {

@@ -772,22 +772,37 @@ impl DeskApp {
         };
         let working_count = self.total_working_count();
         let show_sidebar_confirm = !sidebar_open && (confirm_count > 0 || unread);
-        let mut work_panel_btn = render_toolbar_icon_button(
-            "header-work-panel-btn",
-            IconName::PanelRight,
-            UiCopyKey::ShellWorkPanel.text(lang),
-            palette,
-        );
-        if let Some(hint) = work_panel_unavailable_hint {
-            work_panel_btn = work_panel_btn
+        let work_panel_btn = if let Some(hint) = work_panel_unavailable_hint {
+            div()
+                .id("header-work-panel-btn")
+                .size(px(component_size::CONTROL_MD))
+                .rounded(px(radius::MD))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
                 .opacity(crate::theme::opacity::DISABLED)
                 .cursor_default()
-                .tooltip(crate::ui_components::build_room_hint_tooltip(hint, palette));
+                .tooltip(crate::ui_components::build_room_hint_tooltip(hint, palette))
+                .child(icon_svg(
+                    IconName::PanelRight,
+                    component_size::ICON_MD,
+                    Hsla::from(rgb(palette.text_secondary)),
+                ))
         } else {
-            work_panel_btn = work_panel_btn.on_click(cx.listener(|this, _, window, cx| {
+            render_toolbar_icon_button(
+                "header-work-panel-btn",
+                IconName::PanelRight,
+                UiCopyKey::ShellWorkPanel.text(lang),
+                palette,
+            )
+            .when(self.right_panel.diff_open, |button| {
+                button.bg(rgba(palette.sel))
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_diff_pane(window, cx);
-            }));
-        }
+            }))
+        };
         div()
             .flex()
             .flex_shrink_0()
@@ -814,6 +829,16 @@ impl DeskApp {
                 )
             })
             .when(!sidebar_open && working_count > 0, |row| {
+                let compact_header = viewport_width < nara_layout::NARA_COMPACT_MIN_HEIGHT_PX;
+                let full_label = format!(
+                    "{} {working_count}",
+                    UiCopyKey::ShellWorkingCount.text(lang)
+                );
+                let visible_label = if compact_header {
+                    working_count.to_string()
+                } else {
+                    full_label.clone()
+                };
                 row.child(
                     div()
                         .id("header-working-count")
@@ -827,10 +852,12 @@ impl DeskApp {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg2))
                         .whitespace_nowrap()
-                        .child(format!(
-                            "{} {working_count}",
-                            UiCopyKey::ShellWorkingCount.text(lang)
-                        )),
+                        .when(compact_header, |chip| {
+                            chip.tooltip(crate::ui_components::build_room_hint_tooltip(
+                                full_label, palette,
+                            ))
+                        })
+                        .child(visible_label),
                 )
             })
             .when(!sidebar_open, |row| {
@@ -866,7 +893,12 @@ impl DeskApp {
                         crate::theme::transparent()
                     })
                     .when(overview_toggle_blocked, |button| {
-                        button.opacity(crate::theme::opacity::DISABLED)
+                        button
+                            .opacity(crate::theme::opacity::DISABLED)
+                            .tooltip(crate::ui_components::build_room_hint_tooltip(
+                                UiCopyKey::ShellThreadBlockedByMirror.text(lang),
+                                palette,
+                            ))
                     })
                     .when(!overview_toggle_blocked, |button| {
                         button
@@ -874,15 +906,6 @@ impl DeskApp {
                             .cursor_pointer()
                             .hover(|s| s.bg(rgba(palette.hov)).text_color(rgb(palette.fg)))
                             .focus(|s| s.bg(rgba(palette.sel)))
-                            .on_key_down(cx.listener(
-                                move |this, ev: &gpui::KeyDownEvent, window, cx| {
-                                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                                        let vh = f32::from(window.viewport_size().height);
-                                        this.toggle_overview(viewport_width, vh, cx);
-                                        cx.stop_propagation();
-                                    }
-                                },
-                            ))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let vh = f32::from(window.viewport_size().height);
                                 this.toggle_overview(viewport_width, vh, cx);
@@ -1535,22 +1558,7 @@ impl DeskApp {
                 })
                 .when_some(pin_target_sid, |sw, sid| {
                     let next_pinned = !pin_checked;
-                    let sid_key = sid.clone();
-                    sw.on_key_down(cx.listener(
-                        move |this, ev: &gpui::KeyDownEvent, _, cx| {
-                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                                let _ = this.backend.ui_tx.try_send(
-                                    crate::backend::BackendMsg::RequestToggleSessionPin {
-                                        session_id: sid_key.clone(),
-                                        pinned: next_pinned,
-                                    },
-                                );
-                                cx.notify();
-                                cx.stop_propagation();
-                            }
-                        },
-                    ))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    sw.on_click(cx.listener(move |this, _, _, cx| {
                         let _ = this.backend.ui_tx.try_send(
                             crate::backend::BackendMsg::RequestToggleSessionPin {
                                 session_id: sid.clone(),

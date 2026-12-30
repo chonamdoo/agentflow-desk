@@ -2836,14 +2836,6 @@ pub(crate) fn resolve_pending_auth_expired_sessions(
     marked
 }
 
-pub(crate) fn home_start_fresh_button_label(starting_fresh: bool) -> &'static str {
-    if starting_fresh {
-        "초기화 중…"
-    } else {
-        "새 대화"
-    }
-}
-
 pub(crate) fn is_pm_blocking_inbox_kind(kind: &str) -> bool {
     matches!(kind.trim(), "question" | "approval")
 }
@@ -2874,10 +2866,6 @@ fn header_notification_dot(id: &'static str, color: u32) -> gpui::Stateful<gpui:
         .size(px(space::legacy::PX6_5))
         .rounded_full()
         .bg(rgb(color))
-}
-
-fn studios_think_entry_visible() -> bool {
-    false
 }
 
 pub(crate) fn classify_provider_availability(
@@ -3690,6 +3678,7 @@ impl DeskApp {
             }
         }
         self.server_error = None;
+        self.surface_state.connection.reconnecting = true;
         self.backend.retry_discovery(self.args.clone());
         cx.notify();
     }
@@ -4183,6 +4172,7 @@ impl DeskApp {
             (retry_args.remote_attach_port != 0).then_some(retry_args.remote_attach_port);
         self.remote_attach_progress =
             Some(RemoteAttachProgress::checking_destination(dest).with_remote_port(remote_port));
+        self.surface_state.connection.reconnecting = true;
 
         let (ev_tx, ev_rx) = async_channel::unbounded::<RemoteAttachAttemptEvent>();
         let ui_tx = self.backend.ui_tx.clone();
@@ -12884,6 +12874,7 @@ impl DeskApp {
             }
             BackendMsg::RealtimeConnectionChanged(conn_state) => {
                 self.thread_pane.update(cx, |pane, cx| {
+                    pane.connected = matches!(conn_state, ConnectionState::Open);
                     pane.set_subagents_connected(matches!(conn_state, ConnectionState::Open));
                     cx.notify();
                 });
@@ -13036,6 +13027,7 @@ impl DeskApp {
                         }
                     }
                     ConnectionState::Disconnected => {
+                        let was_reconnecting = self.surface_state.connection.reconnecting;
                         self.mcp_marketplace_pane.update(cx, |pane, cx| {
                             pane.connected = false;
                             pane.busy_install_id = None;
@@ -13049,6 +13041,7 @@ impl DeskApp {
                             crate::banners::format_disconnect_reason_ko("realtime disconnected"),
                             cx,
                         );
+                        self.surface_state.connection.reconnecting = was_reconnecting;
                         self.home_project_request_state.dismiss();
                         self.pending_target_suggestion = None;
                         self.factory_stop
@@ -25379,8 +25372,9 @@ impl DeskApp {
                                     .cloud_hosts_load_error
                                     .as_deref()
                                     .is_some_and(|reg_err| reg_err == err)
-                                    || crate::banners::is_actionable_connection_error(err)
                                 {
+                                    err.to_string()
+                                } else if crate::banners::is_actionable_connection_error(err) {
                                     crate::banners::format_connection_error_ko(err)
                                 } else {
                                     format!(
@@ -30760,6 +30754,7 @@ impl DeskApp {
 
     pub(crate) fn resolve_host_notice_center_width(
         workspace_width: f32,
+        viewport_width: f32,
         fold_tier: ui_components::nara::NaraDesktopTier,
         workflow_drawer_open: bool,
         show_diff_drawer: bool,
@@ -30792,7 +30787,7 @@ impl DeskApp {
             };
         }
         if overview_side {
-            return (workspace_width - theme::nara_layout::thread_dock_width_px(workspace_width))
+            return (workspace_width - theme::nara_layout::thread_dock_width_px(viewport_width))
                 .max(theme::nara_layout::ZERO_PX);
         }
         workspace_width
@@ -31162,6 +31157,7 @@ impl DeskApp {
             || active_right_panel == ActiveRightPanel::LiveSurface;
         let host_center_width = Self::resolve_host_notice_center_width(
             workspace_width,
+            viewport_width,
             fold_tier,
             workflow_drawer_open,
             show_diff_drawer,
@@ -37924,11 +37920,6 @@ mod tests {
         assert!(!should_leave_bots_mode_after_delete(
             true, false, false, None
         ));
-    }
-
-    #[test]
-    fn studios_think_entry_is_hidden_while_scope_unfinalized() {
-        assert!(!studios_think_entry_visible());
     }
 
     #[test]

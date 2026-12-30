@@ -3,7 +3,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
     MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px, rgb, rgba,
 };
@@ -1364,8 +1364,7 @@ pub fn nara_connection_line_for_lang(
         reconnect_label, ..
     } = state
     {
-        let on_click = on_reconnect.clone();
-        let on_key = on_reconnect;
+        let on_click = on_reconnect;
         row = row.child(
             div()
                 .id("disconnect-banner-reconnect-btn")
@@ -1383,14 +1382,6 @@ pub fn nara_connection_line_for_lang(
                 .text_color(rgb(palette.fg))
                 .whitespace_nowrap()
                 .cursor_pointer()
-                .on_key_down(move |ev: &KeyDownEvent, _, cx| {
-                    if matches!(ev.keystroke.key.as_str(), "enter" | "space")
-                        && let Some(handler) = on_key.as_ref()
-                    {
-                        handler();
-                        cx.stop_propagation();
-                    }
-                })
                 .on_click(move |_, _, _| {
                     if let Some(handler) = on_click.as_ref() {
                         handler();

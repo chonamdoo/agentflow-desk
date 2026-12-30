@@ -1573,7 +1573,7 @@ async fn capture_product(
     std::fs::create_dir_all(&folder).expect("create evidence directory");
     let original = window.update(cx, |_, w, _| w.viewport_size()).unwrap();
     let original_mode = app.read_with(cx, |app, _| app.theme_mode).unwrap();
-    for (width, height) in [(1280, 800), (1440, 900), (900, 640), (640, 640)] {
+    for (width, height) in [(400, 380), (960, 720), (1440, 900), (1920, 1080)] {
         let wanted = size(px(width as f32), px(height as f32));
         window.update(cx, |_, w, _| w.resize(wanted)).unwrap();
         wait_for_ui(cx, app, "capture target resize", |cx| {

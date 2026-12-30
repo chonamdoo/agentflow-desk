@@ -1286,15 +1286,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                         .child(err.clone()),
                 );
             }
-            if props.lock == QuestionDockEditLock::Offline {
-                body_col = body_col.child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .text_color(rgb(palette.fg3))
-                        .child(QUESTION_OFFLINE_NOTICE_KO),
-                );
-            } else if props.lock == QuestionDockEditLock::ReadOnly {
+            if props.lock == QuestionDockEditLock::ReadOnly {
                 body_col = body_col.child(
                     div()
                         .text_size(px(type_scale::XS2))

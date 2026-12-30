@@ -13581,6 +13581,28 @@ fn centered_reading_row(content: impl IntoElement) -> Div {
         )
 }
 
+fn centered_reading_row_shrinkable(content: impl IntoElement) -> Div {
+    div()
+        .w_full()
+        .flex_shrink()
+        .min_h(px(0.0))
+        .px(px(space::S6U))
+        .flex()
+        .justify_center()
+        .overflow_hidden()
+        .child(
+            div()
+                .w_full()
+                .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .flex_shrink()
+                .min_h(px(0.0))
+                .child(content),
+        )
+}
+
 impl ComposerToolHost for ThreadPane {
     fn prepare_tool_tray(&mut self, cx: &mut Context<Self>) -> &mut bool {
         self.close_model_picker(cx);
@@ -15174,10 +15196,12 @@ impl Render for ThreadPane {
                 palette,
                 is_question_dock: false,
                 text: self.composer.text().to_string(),
-                placeholder: self
-                    .display_lang
-                    .text("이어서 시키기", "Ask to follow up")
-                    .into(),
+                placeholder: if self.items.is_empty() {
+                    self.display_lang.text("메시지 보내기", "Send a message")
+                } else {
+                    self.display_lang.text("이어서 시키기", "Ask to follow up")
+                }
+                .into(),
                 selected: self.composer.selected_range(),
                 cursor_utf8: self.composer.cursor_utf8(),
                 marked: self.composer.marked_range(),
@@ -16186,16 +16210,22 @@ impl Render for ThreadPane {
                 div()
                     .w_full()
                     .when(has_dock, |w| {
-                        w.flex_shrink().min_h(px(0.0)).overflow_hidden()
+                        w.flex()
+                            .flex_col()
+                            .flex_shrink()
+                            .min_h(px(0.0))
+                            .overflow_hidden()
                     })
                     .when(!has_dock, |w| w.flex_shrink_0())
                     .pt(px(spacing::COMPOSER_TOP_GAP_PX))
                     .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
                     .bg(rgb(palette.bg))
-                    .child(centered_reading_row(
-                        div()
+                    .child({
+                        let inner = div()
                             .w_full()
-                            .when(has_dock, |w| w.flex_shrink().min_h(px(0.0)))
+                            .when(has_dock, |w| {
+                                w.flex().flex_col().flex_shrink().min_h(px(0.0))
+                            })
                             .when_some(self.layout_probe.clone(), |el, probe| {
                                 let id = if has_dock {
                                     Some("thread-question-dock")
@@ -16210,8 +16240,13 @@ impl Render for ThreadPane {
                                     }
                                 })
                             })
-                            .child(composer_or_dock),
-                    )),
+                            .child(composer_or_dock);
+                        if has_dock {
+                            centered_reading_row_shrinkable(inner)
+                        } else {
+                            centered_reading_row(inner)
+                        }
+                    }),
             );
 
         if let Some(popup) = self.context_popup(palette, window, cx) {

@@ -2060,7 +2060,6 @@ impl TaskListPane {
             space::S2U
         };
         let on_toggle_sidebar = self.on_toggle_sidebar.clone();
-        let on_toggle_sidebar_key = self.on_toggle_sidebar.clone();
         let collapse_label = UiCopyKey::ShellSidebarCollapse.text(self.display_lang);
         let collapse_btn = div()
             .id("sidebar-collapse-btn")
@@ -2078,14 +2077,6 @@ impl TaskListPane {
                 collapse_label,
                 palette,
             ))
-            .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                if matches!(ev.keystroke.key.as_str(), "enter" | "space")
-                    && let Some(handler) = on_toggle_sidebar_key.as_ref()
-                {
-                    handler(window, cx);
-                    cx.stop_propagation();
-                }
-            })
             .on_click(move |_, window, cx| {
                 if let Some(handler) = on_toggle_sidebar.as_ref() {
                     handler(window, cx);
@@ -2149,6 +2140,8 @@ impl TaskListPane {
             .size_full()
             .overflow_hidden()
             .bg(palette.sidebar_bg())
+            .border_r_1()
+            .border_color(rgba(palette.line))
             .child(brand_header)
     }
 
@@ -2899,8 +2892,7 @@ impl TaskListPane {
                         .text_color(rgb(palette.fg3))
                         .child(bots_lang.text("봇", "Bots")),
                 )
-                .child({
-                    let on_add_bot_key = on_add_bot_header.clone();
+                .child(
                     div()
                         .id("sidebar-add-bot-btn")
                         .tab_index(0)
@@ -2917,20 +2909,14 @@ impl TaskListPane {
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_XS2))
                         .text_color(rgb(palette.fg3))
-                        .on_key_down(move |ev: &KeyDownEvent, _, cx| {
-                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                                on_add_bot_key();
-                                cx.stop_propagation();
-                            }
-                        })
                         .on_click(move |_, _, _| on_add_bot_header())
                         .child(icon_svg(
                             IconName::Plus,
                             component_size::ICON_SM,
                             Hsla::from(rgb(palette.fg3)),
                         ))
-                        .child(UiCopyKey::ShellNewBot.text(bots_lang))
-                }),
+                        .child(UiCopyKey::ShellNewBot.text(bots_lang)),
+                ),
         ));
 
         {

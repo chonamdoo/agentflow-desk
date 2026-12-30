@@ -100,32 +100,56 @@ pub fn render_connection_status_line_for_lang(
     ))
 }
 
-pub fn is_actionable_connection_error(raw: &str) -> bool {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
+pub fn is_plain_disconnect_error(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
     }
-    is_local_server_startup_diagnostic(&lower)
-        || has_http_status_token(&lower, "401")
-        || has_http_status_token(&lower, "403")
-        || lower.contains("unauthorized")
-        || lower.contains("forbidden")
-        || lower.contains("revoked")
-        || lower.contains("sign_in_required")
-        || lower.contains("instance mismatch")
-        || lower.contains("version mismatch")
-        || lower.contains("host key verification failed")
-        || lower.contains("permission denied")
-        || lower.contains("publickey")
-        || lower.contains("migration")
-        || lower.contains("schema")
-        || lower.contains("database")
-        || lower.contains("인증")
-        || lower.contains("권한")
-        || lower.contains("신원")
-        || lower.contains("버전")
-        || lower.contains("로그")
-        || lower.contains("다시 설치")
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "realtime disconnected" | "heartbeat timeout" | "offline" | "not connected" | "not connected to nara server"
+    ) {
+        return true;
+    }
+    if matches!(
+        trimmed,
+        "실시간 연결이 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요."
+            | "서버 응답이 없어 연결이 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요."
+            | "서버가 응답하지 않아 연결이 거부됐습니다. 서버가 켜져 있는지 확인한 뒤 다시 연결해 주세요."
+            | "서버와의 연결이 예기치 않게 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요."
+            | "Nara 서버에 연결되지 않았습니다. 서버를 실행한 뒤 다시 연결해 주세요."
+            | "연결이 끊겨 새 작업을 시작할 수 없습니다."
+    ) {
+        return true;
+    }
+    let is_refused_or_reset = (lower.contains("connection refused")
+        || lower.contains("os error 61")
+        || lower.contains("econnrefused")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("connection closed")
+        || lower.contains("without closing handshake")
+        || lower.contains("os error 54")
+        || lower.contains("os error 32")
+        || lower.contains("channel closed")
+        || lower.contains("connection aborted")
+        || lower.contains("network is unreachable")
+        || lower.contains("host is unreachable")
+        || lower.contains("no route to host"))
+        && !is_local_server_startup_diagnostic(&lower)
+        && !lower.contains("address already in use")
+        && !lower.contains("os error 48")
+        && !has_http_status_token(&lower, "401")
+        && !has_http_status_token(&lower, "403")
+        && !has_http_status_token(&lower, "426");
+    is_refused_or_reset
+}
+
+pub fn is_actionable_connection_error(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && !is_plain_disconnect_error(trimmed)
 }
 
 pub(crate) const ADOPT_RETIRED_HOST_COMMAND: &str =
@@ -1118,10 +1142,21 @@ fn classify_connection_error_ko(raw: &str) -> Option<&'static str> {
             "서버 응답 시간이 초과됐습니다. 네트워크와 서버 상태를 확인한 뒤 다시 시도해 주세요.",
         );
     }
+    if has_http_status_token(&lower, "426")
+        || lower.contains("version mismatch")
+        || lower.contains("incompatible")
+        || lower.contains("upgrade required")
+    {
+        return Some(
+            "앱과 서버 버전이 맞지 않습니다. 앱이나 서버를 최신 버전으로 업데이트해 주세요.",
+        );
+    }
     if has_http_status_token(&lower, "401")
         || lower.contains("unauthorized")
         || lower.contains("revoked")
         || lower.contains("sign_in_required")
+        || lower.contains("session_expired")
+        || lower.contains("token_expired")
     {
         return Some("인증이 만료됐거나 거부됐습니다. 다시 로그인하거나 연결을 재설정해 주세요.");
     }
@@ -1573,27 +1608,43 @@ mod tests {
         for raw in [
             "HTTP error 401 unauthorized",
             "HTTP error 403 forbidden",
+            "HTTP error 426 upgrade required",
+            "bind Address already in use (os error 48)",
+            "session_expired",
+            "token_expired",
+            "incompatible protocol",
             "instance mismatch with remote host",
             "version mismatch",
             "Host key verification failed.",
             "Permission denied (publickey).",
             "local nara server failed to start (log: /tmp/nara.log)",
             "af-desk-server binary not found",
+            "AFDESK_SERVER_BIN is not an executable file",
+            "orphaned Nara server pid 1234 refused to exit during recovery",
             "인증이 만료됐습니다",
             "서버 접근 권한이 없습니다",
+            "로그: /tmp/nara.log",
             "로그 경로를 확인해 주세요",
             "앱을 다시 설치해 주세요",
+            "카탈로그를 불러오지 못했습니다",
         ] {
             assert!(
                 super::is_actionable_connection_error(raw),
                 "expected actionable: {raw}"
             );
         }
+        assert!(format_connection_error_ko("version mismatch").contains("버전"));
+        assert!(format_connection_error_ko("HTTP error 426 upgrade required").contains("버전"));
+        assert!(format_connection_error_ko("session_expired").contains("인증"));
+        assert!(format_connection_error_ko("token_expired").contains("인증"));
         for raw in [
             "",
             "realtime disconnected",
             "heartbeat timeout",
             "IO error: Connection refused (os error 61)",
+            "connection reset by peer",
+            "not connected to nara server",
+            "실시간 연결이 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요.",
         ] {
             assert!(
                 !super::is_actionable_connection_error(raw),

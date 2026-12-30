@@ -71,6 +71,7 @@ define_ui_copy_keys!(
     ShellRightPanel => ("shell.right_panel", "오른쪽 목록", "Right panel"),
     ShellWorkPanel => ("shell.work_panel", "작업 패널", "Work panel"),
     ShellThreadPanel => ("shell.thread_panel", "스레드", "Thread"),
+    ShellThreadBlockedByMirror => ("shell.thread_blocked_by_mirror", "좁은 창에서 실행 화면이 열려 있어 스레드 칸을 닫아 두었어요", "Thread panel is closed while the live screen is open in a narrow window"),
     ShellPinConversation => ("shell.pin_conversation", "대화 고정", "Pin conversation"),
     ShellPinDisabledHint => ("shell.pin_disabled_hint", "대화를 시작하면 고정할 수 있어요", "Start a conversation to pin it"),
     ShellWorkPanelUnavailable => ("shell.work_panel_unavailable", "대화 화면에서만 작업 패널을 열 수 있어요", "Work panel is only available in a conversation"),
