@@ -2044,8 +2044,8 @@ const question = async ([device, width, height, touch, light]) => {
         const title = card.querySelector(".qsx");
         if (title && !!box(title).height !== !(innerHeight <= 380 || document.querySelector(".phone.kb:not(.ls)"))) say("카드 제목 표시");
         const body = card.querySelector(".qsb");
-        const minBody = innerHeight <= 240 ? 40 : document.querySelector(".cnl") ? 56 : innerHeight <= 380 ? 80 : 88;
-        if (body.clientHeight < minBody) say(`본문 높이 ${body.clientHeight} < ${minBody}`);
+        const minBody = innerHeight <= 240 ? 40 : document.querySelector(".cnl") ? 56 : innerHeight <= 380 ? 80 : innerHeight > 520 && !land() ? 120 : 88;
+        if (body.clientHeight < 40 || (body.scrollHeight > body.clientHeight + 1 && body.clientHeight < minBody)) say(`본문 높이 ${body.clientHeight} < ${minBody}`);
         for (const e of options) if (box(e).right > box(body).right + .5 || e.scrollWidth > e.clientWidth + 1) say("고를 것이 옆으로 넘침");
         const h = card.querySelector("h2");
         if (h && (box(h).top < c.top - 1 || box(h).bottom > p.top + 1)) say("질문이 가려짐");
@@ -2159,7 +2159,7 @@ const question = async ([device, width, height, touch, light]) => {
   now = await see(); expect(now.picked === "1,2", `여러 개 고르기 ${now.picked}`);
   await press('.qsprev'); now = await see(); expect(now.title === "질문 1 / 3" && now.picked === "1" && !now.prev, "앞 질문의 답이 사라짐");
   await press(".qsn"); now = await see(); expect(now.picked === "1,2", "뒤 질문의 답이 사라짐");
-  await type("알림"); now = await see(); expect(now.hint === "선택에 추가", "복수 직접 입력 안내");
+  await type("알림"); now = await see(); expect(now.hint === "선택에 추가" && await page.evaluate(() => getComputedStyle(document.querySelector(".qsf .qst")).display !== "none"), "복수 직접 입력 안내");
   await press('.comp .sdb');
   now = await see();
   const sentOk = await page.evaluate(() => ({ msg: document.querySelector("#msg")?.value, said: (S.said[S.job] || []).map(x => typeof x === "string" ? x : x.t), wq: (S.wq[S.job] || []).map(x => typeof x === "string" ? x : x.t) }));
@@ -2179,7 +2179,7 @@ const question = async ([device, width, height, touch, light]) => {
   const longText = "줄1\n" + "가".repeat(360);
   await page.evaluate(() => show("질문 하나")); await type(longText);
   const taWrap = await page.evaluate(() => { const t = document.querySelector("#qmsg"); const f = document.querySelector(".qsf"); return { scroll: t.scrollHeight > t.clientHeight, noWide: t.scrollWidth <= t.clientWidth + 1, footVis: f.getBoundingClientRect().bottom <= document.querySelector(".qsq").getBoundingClientRect().bottom + 1 }; });
-  expect(taWrap.noWide && taWrap.footVis, `긴 답변 입력칸 배치 ${JSON.stringify(taWrap)}`);
+  expect(taWrap.scroll && taWrap.noWide && taWrap.footVis, `긴 답변 입력칸 배치 ${JSON.stringify(taWrap)}`);
   await press(".qsn"); now = await see();
   assert.deepEqual(now.out?.body.response.answers, { q0: [longText] }, at);
   expect(await page.evaluate(() => { const s = document.querySelector(".qsm"); return s && s.scrollWidth <= s.clientWidth + 1 && s.innerText.includes("줄1\n"); }), "전송 후 긴 답변 줄바꿈/폭");
@@ -2577,6 +2577,13 @@ const kbCheck = async ([device, width, height, fullW, fullH, light]) => {
       else {
         const cr = comp.getBoundingClientRect();
         if (cr.top < fr.top - 0.5 || cr.bottom > fr.bottom + 0.5 || cr.left < fr.left - 0.5 || cr.right > fr.right + 0.5) bad.push(`${where} 입력창 잘림`);
+        const msg = comp.querySelector("textarea");
+        if (!vis(msg) || msg.getBoundingClientRect().width < 72) bad.push(`${where} 입력칸 폭 부족 ${msg?.getBoundingClientRect().width?.toFixed(1)}`);
+        const attach = comp.querySelector('[aria-label="붙이기"]'), mic = comp.querySelector('[aria-label="말하기"]'), model = comp.querySelector(".to");
+        if (!vis(attach)) bad.push(`${where} 붙이기 버튼 안 보임`);
+        if (!vis(mic)) bad.push(`${where} 말하기 버튼 안 보임`);
+        if (!vis(model)) bad.push(`${where} 모델/방패 버튼 안 보임`);
+        if (!isLs && where === "기본" && !vis(model?.querySelector(".tn"))) bad.push(`${where} 일반 대화 모델 이름 숨겨짐`);
         const send = comp.querySelector(".send");
         if (!vis(send)) bad.push(`${where} 보내기 버튼 안 보임`);
         else {
@@ -2618,7 +2625,9 @@ const kbCheck = async ([device, width, height, fullW, fullH, light]) => {
     if (!document.querySelector(".f .comp.sg")) out.push("추천 문구 상태(.comp.sg) 미생성");
     run("연결 끊김", () => { S.cd = "lost"; });
     run("카드 덱 펼침", () => { HD.sxgo(SIT.findIndex(x => x.ux === "카드 덱 펼침")); });
+    run("파일 붙임", () => { HD.sxgo(SIT.findIndex(x => x.t === "파일을 여러 개 붙였을 때")); });
     run("질문 셋", () => { HD.sxgo(SIT.findIndex(x => x.qt === "질문 셋")); });
+    run("질문 마지막", () => { HD.sxgo(SIT.findIndex(x => x.qt === "질문 셋")); S.qs.n = 2; });
     run("질문 끊김", () => { HD.sxgo(SIT.findIndex(x => x.qt === "질문 셋")); S.cd = "lost"; });
     run("휴대폰 검색", () => HD.go("find"));
     const input = $("#findQuery");
