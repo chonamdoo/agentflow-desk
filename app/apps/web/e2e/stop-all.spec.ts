@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, type Locator, test } from "@playwright/test";
+import { expect, type Locator, type Page, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
 test("stopping everything says what is on and what stops, on a phone too", async ({
@@ -265,10 +265,20 @@ test("command palette keeps rows under a scrolled view and opens the last sessio
     const { sessions } = await api("GET", "/snapshot");
     const last = sessions.filter((s: { role: string }) => s.role === "agent").at(-1);
 
-    await page.goto(server.launchUrl);
+    await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("app-sidebar")).toBeVisible();
     await page.goto(`${server.url}/inbox`);
     await expect(page.getByTestId("app-sidebar")).toBeVisible();
-    await page.keyboard.press("Control+k");
+    const openPalette = async (target: Page) => {
+      const mac = await target.evaluate(() => {
+        const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+        return /Mac|iPhone|iPad|iPod/i.test(
+          nav.userAgentData?.platform || nav.platform || nav.userAgent,
+        );
+      });
+      await target.keyboard.press(mac ? "Meta+k" : "Control+k");
+    };
+    await openPalette(page);
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
     const input = dialog.getByRole("combobox");
@@ -396,7 +406,7 @@ test("command palette keeps rows under a scrolled view and opens the last sessio
       expect(await touchPage.evaluate(() => window.matchMedia("(pointer: coarse)").matches)).toBe(
         true,
       );
-      await touchPage.keyboard.press("Control+k");
+      await openPalette(touchPage);
       const touchDialog = touchPage.getByRole("dialog");
       const touchInput = touchDialog.getByRole("combobox");
       const touchList = touchPage.locator("[cmdk-list]");
