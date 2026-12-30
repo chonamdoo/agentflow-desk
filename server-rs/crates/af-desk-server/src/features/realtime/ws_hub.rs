@@ -263,8 +263,13 @@ where
             let last_raw_seq = events.last().map(|ev| ev.seq);
             let aliases = std::cell::OnceCell::new();
             if drain_viewer.needs_event_filter(&drain_scope) {
-                let view =
-                    crate::features::read_api::registry::Registry::cached_aliases(d, &aliases)?;
+                let no_aliases;
+                let view = if drain_scope.is_restricted() {
+                    crate::features::read_api::registry::Registry::cached_aliases(d, &aliases)?
+                } else {
+                    no_aliases = drain_scope.aliases_in(d)?;
+                    &no_aliases
+                };
                 events.retain_mut(|ev| {
                     crate::mobile_project_scope::filter_persisted_ws_event_for_viewer(
                         d,
