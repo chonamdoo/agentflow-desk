@@ -50,7 +50,11 @@ import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
 import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
 import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody
@@ -246,6 +250,41 @@ class HostFeatureRepositoriesTest {
             assertEquals("v2", third.session.title)
             assertNull(fourthTags.first())
             assertEquals("v3", fourth.session.title)
+        }
+    }
+
+    @Test
+    fun overlappingSessionPollsKeepEachEtagWithItsOwnDetail() = runTest {
+        MockWebServer().use { server ->
+            val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token", "h", 1L) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val repo = ProjectSessionRepositoryImpl(FakeHostRepository(), api, null, SessionDetailCache(registry))
+            val release = CountDownLatch(1)
+            val calls = AtomicInteger()
+            fun session(title: String) = MockResponse().setHeader("ETag", "\"$title\"")
+                .setBody("""{"session":{"id":"s-1","projectId":"p-1","title":"$title","status":"running","provider":"local-llm"}}""")
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (calls.incrementAndGet()) {
+                    1 -> session("v1")
+                    2 -> MockResponse().setResponseCode(304).also { check(release.await(10, TimeUnit.SECONDS)) }
+                    3 -> session("v2")
+                    else -> MockResponse().setResponseCode(304)
+                }
+            }
+            suspend fun title() = repo.loadSession("s-1").getOrThrow().session.title
+            fun tag() = server.takeRequest(10, TimeUnit.SECONDS)?.getHeader("If-None-Match")
+
+            assertEquals("v1", title())
+            assertNull(tag())
+            val held = async(start = CoroutineStart.UNDISPATCHED) { title() }
+            assertEquals("\"v1\"", tag())
+            assertEquals("v2", title())
+            assertEquals("\"v1\"", tag())
+            release.countDown()
+            assertEquals("v1", held.await())
+            assertEquals("v2", title())
+            assertEquals("\"v2\"", tag())
         }
     }
 

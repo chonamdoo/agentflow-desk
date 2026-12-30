@@ -241,10 +241,11 @@ class SnapshotCoalescing3309Test {
         fun kept() = listOf("a", "b", "c").filter { cache.readCachedEtag(it, 0L) != null }
         cache.storeEtag("a", 0L, "1", "a", 40L)
         cache.storeEtag("b", 0L, "1", "b", 40L)
+        assertEquals("1", cache.readCachedEtag("a", 0L))
         cache.storeEtag("c", 0L, "1", "c", 40L)
-        assertEquals(listOf("b", "c"), kept())
+        assertEquals(listOf("a", "c"), kept())
         cache.storeEtag("c", 0L, "2", "c", 101L)
-        assertEquals(listOf("b"), kept())
+        assertEquals(listOf("a"), kept())
     }
 
     @Test
