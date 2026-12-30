@@ -41,7 +41,7 @@ const isSizeSupported = (platform, preset) => {
   if (platform === "phone") return (w >= 320 && h >= 480) || (w >= 568 && h >= 320) || phoneKeyboardSizes.has(preset);
   return true;
 };
-if (args.length > 0 && !["sizes", "pair", "focused", "approvals"].includes(mode)) {
+if (args.length > 0 && !["sizes", "pair", "focused", "approvals", "onboarding"].includes(mode)) {
   console.error(JSON.stringify({ scope: "invalid-args", fullCheckPassed: false, error: `지원하지 않는 모드입니다: ${mode}` }));
   process.exit(1);
 }
@@ -787,7 +787,7 @@ try {
       await frame.getByText("스케줄 이름을 입력해 주세요.", { exact: true }).waitFor();
     }
     const selector = steps?.length && !target.startsWith("answer") ? '[data-detail="' + target.slice(6) + '"]'
-      : target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : ".stage,.phone";
+      : target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : target.startsWith("onboard") ? ".onb" : ".stage,.phone";
     const content = frame.locator(selector).first();
     await content.waitFor().catch(error => {
       throw new Error([label, target, theme, error.message].join(" · "), { cause: error });
@@ -1168,7 +1168,124 @@ try {
     if (mode === "approvals") console.log(JSON.stringify({ approvalsCases: cases.length, smallSendCases: 18, failures: [] }));
     else await index.goto(catalog.href);
   }
-  if (mode === "approvals") {
+  if (!mode || mode === "onboarding") {
+    const target = new URL("Nara-설정-비교.html", catalog);
+    const scenes = ["Tools", "Checking", "None", "StatusError", "Extras", "Project", "Added", "SaveError", "Reopen"].map(name => "onboard" + name);
+    const matrix = [
+      ["mac", null, ["400x380", "960x720", "1440x900", "1920x1080"], scenes.filter(scene => scene !== "onboardExtras")],
+      ["web", null, ["500x288", "1440x900", "1920x1080"], scenes],
+      ["phone", "web", ["390x844"], ["onboardTools", "onboardExtras", "onboardProject", "onboardSaveError"]],
+    ];
+    const openScene = async (page, platform, device, screen, size, theme) => {
+      const url = new URL(target);
+      url.search = new URLSearchParams({ platform, layout: "b", screen, size, theme }).toString();
+      if (device) url.searchParams.set("device", device);
+      await page.goto(url.href);
+      const frame = page.frameLocator("iframe");
+      await frame.getByTestId("onboarding").waitFor();
+      return frame;
+    };
+    const queue = [];
+    for (const [platform, device, sizes, names] of matrix)
+      for (const size of sizes) for (const theme of themes) for (const screen of names) queue.push([platform, device, screen, size, theme]);
+    const total = queue.length;
+    const inspect = async () => {
+      const page = await context.newPage();
+      while (queue.length) {
+        const [platform, device, screen, size, theme] = queue.shift();
+        const label = [platform, screen, size, theme].join(" ");
+        const frame = await openScene(page, platform, device, screen, size, theme);
+        const expand = frame.locator("[data-tool=grok] button");
+        if (await expand.count()) await expand.click({ timeout: 5000 }).catch(error => assert.fail(`${label}: ${error.message}`));
+        const problems = await frame.locator("body").evaluate(async body => {
+          await body.ownerDocument.fonts.ready;
+          const root = body.querySelector(".onb");
+          const { innerWidth, innerHeight } = body.ownerDocument.defaultView;
+          const found = [];
+          if (body.ownerDocument.documentElement.classList.contains("light") !== (new URLSearchParams(body.ownerDocument.defaultView.naraParams).get("theme") === "light")) found.push("theme");
+          if (!body.querySelector("#root").inert || getComputedStyle(body.querySelector("#root")).visibility !== "hidden") found.push("shell");
+          for (const button of root.querySelectorAll(".onbNav button, .onbFoot .onbAlert button")) {
+            const box = button.getBoundingClientRect();
+            if (getComputedStyle(button).visibility === "hidden") continue;
+            if (box.left < 0 || box.top < 0 || box.right > innerWidth + 1 || box.bottom > innerHeight + 1) found.push("outside " + button.textContent);
+          }
+          for (const node of root.querySelectorAll("button, h1, b, small, p, code, span")) {
+            if (getComputedStyle(node).visibility === "hidden" || !node.offsetParent) continue;
+            if (node.scrollWidth > node.clientWidth + 1 && getComputedStyle(node).display !== "inline") found.push("clipped " + node.textContent);
+            const box = node.getBoundingClientRect();
+            if (box.left < -1 || box.right > innerWidth + 1) found.push("overflow " + node.textContent);
+          }
+          const scroll = root.querySelector(".onbScroll");
+          if (scroll.scrollWidth > scroll.clientWidth + 1) found.push("horizontal scroll");
+          if (scroll.clientHeight < 96) found.push("content " + scroll.clientHeight);
+          scroll.scrollTop = scroll.scrollHeight;
+          const last = scroll.querySelector(".onbColumn").lastElementChild.getBoundingClientRect();
+          if (last.bottom > scroll.getBoundingClientRect().bottom + 1) found.push("last row hidden");
+          if (root.querySelectorAll(".primary").length !== 1) found.push("primary");
+          return found;
+        });
+        assert.deepEqual(problems, [], label);
+      }
+      await page.close();
+    };
+    const focusTo = async (page, frame, action) => {
+      for (let count = 0; count < 30; count++) {
+        if (await frame.locator("body").evaluate((body, wanted) => body.ownerDocument.activeElement?.dataset?.action === wanted, action)) return;
+        await page.keyboard.press("Tab");
+      }
+      assert.fail(`키보드로 ${action}에 갈 수 없습니다.`);
+    };
+    const pressKey = async (page, frame, action, key = "Enter") => {
+      await focusTo(page, frame, action);
+      await page.keyboard.press(key);
+    };
+    const journey = async theme => {
+      const page = await context.newPage();
+      let frame = await openScene(page, "mac", null, "onboardTools", "960x720", theme);
+      assert.deepEqual(await frame.locator("[data-tool]").evaluateAll(rows => rows.map(row => row.dataset.state)), ["ready", "login", "broken", "missing"]);
+      assert.equal(await frame.locator(".onbCommand").count(), 0);
+      await pressKey(page, frame, "tool-claude");
+      await frame.locator(".onbCommand").getByText("npm install -g @anthropic-ai/claude-code").waitFor();
+      await page.keyboard.press("Meta+k");
+      await page.keyboard.press("Meta+n");
+      await frame.getByTestId("onboarding").waitFor();
+      await pressKey(page, frame, "next");
+      await frame.getByRole("heading", { name: "첫 프로젝트를 추가하세요" }).waitFor();
+      await pressKey(page, frame, "back");
+      await frame.getByRole("heading", { name: "사용할 도구를 연결하세요" }).waitFor();
+      await pressKey(page, frame, "next");
+      await pressKey(page, frame, "next");
+      await page.keyboard.type("우리 동네 지도");
+      await page.keyboard.press("Enter");
+      await frame.getByText("우리 동네 지도 프로젝트의 새 대화를 열었어요.").waitFor({ state: "attached" });
+      assert.equal(await frame.getByTestId("onboarding").count(), 0);
+      assert.equal(await frame.locator("#root").evaluate(node => node.inert), false);
+      frame = await openScene(page, "mac", null, "onboardSaveError", "400x380", theme);
+      await pressKey(page, frame, "retry");
+      await frame.getByText(/새 대화를 열었어요/).waitFor({ state: "attached" });
+      frame = await openScene(page, "mac", null, "onboardNone", "960x720", theme);
+      await pressKey(page, frame, "skip");
+      await frame.getByText("새 대화를 열었어요.", { exact: true }).waitFor({ state: "attached" });
+      frame = await openScene(page, "mac", null, "onboardStatusError", "960x720", theme);
+      await pressKey(page, frame, "recheck");
+      await frame.locator("[data-state=ready]").waitFor();
+      frame = await openScene(page, "mac", null, "onboardReopen", "960x720", theme);
+      assert.equal(await frame.getByRole("button", { name: "건너뛰기" }).count(), 0);
+      await page.frameLocator("iframe").getByRole("heading", { name: "사용할 도구를 연결하세요" }).press("Escape");
+      await frame.getByText("설정으로 돌아왔어요.").waitFor({ state: "attached" });
+      await frame.locator("dialog.config").waitFor();
+      frame = await openScene(page, "web", null, "onboardExtras", "1440x900", theme);
+      await pressKey(page, frame, "notify", "Space");
+      assert.equal(await frame.getByRole("switch", { name: "브라우저 알림" }).getAttribute("aria-checked"), "true");
+      await pressKey(page, frame, "skip");
+      await frame.getByText("새 대화를 열었어요.", { exact: true }).waitFor({ state: "attached" });
+      await page.close();
+    };
+    await Promise.all([...Array.from({ length: 6 }, inspect), ...themes.map(journey)]);
+    assert.deepEqual(errors, []);
+    if (mode === "onboarding") console.log(JSON.stringify({ onboardingCases: total, journeys: 6 * themes.length, failures: [] }));
+  }
+  if (mode === "approvals" || mode === "onboarding") {
   } else if (!mode || mode === "sizes") {
     const instructions = readFileSync(new URL("REQUESTS.md", import.meta.url), "utf8")
       .split("\n").filter(line => line.startsWith("| ")).slice(2).map(line => {
@@ -1178,13 +1295,13 @@ try {
     const byTitle = (a, b) => a[1].localeCompare(b[1], "ko");
     assert.deepEqual((await index.evaluate(() => requests)).sort(byTitle), instructions.sort(byTitle));
     const sizes = await index.locator("#size option").evaluateAll(options => options.slice(1).map(o => o.value));
-    assert.equal(sizes.length, 29);
+    assert.equal(sizes.length, 30);
     assert.equal(new Set(sizes).size, sizes.length);
     const routes = await index.evaluate(() => [
       ...[...shots, ...steps, ...details].map(row => row[4]),
       ...map.map(row => row[7]).filter(Boolean),
     ]);
-    assert.equal(routes.length, 1712 + 513);
+    assert.equal(routes.length, 1733 + 518);
     const target = new URL("Nara-설정-비교.html", catalog);
     const previews = new Map();
     for (const href of routes) {
@@ -1618,15 +1735,15 @@ try {
       }));
       process.exitCode = 1;
     }
-  } else if (mode !== "sizes" && mode !== "approvals") {
+  } else if (mode !== "sizes" && mode !== "approvals" && mode !== "onboarding") {
     const { rows, screens, coverage, requestsCount } = await index.evaluate(() => ({
       rows: map,
       screens: [...shots, ...steps, ...details].map(r => [r[3], address(r)]),
       requestsCount: requests.length,
       coverage: audit,
     }));
-    assert.equal(rows.length, 552);
-    assert.equal(requestsCount, 39);
+    assert.equal(rows.length, 557);
+    assert.equal(requestsCount, 40);
     const tabs = index.locator("#tabs button");
     assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈", "동작 대조"]);
     for (const button of await tabs.all()) {
@@ -1635,7 +1752,7 @@ try {
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1712);
+    assert.equal(screens.length, 1733);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -1676,7 +1793,7 @@ try {
       }
     }
     assert.deepEqual(seen, expected, "정본에서 구버전 홈을 제외한 모든 행을 피처맵과 대조합니다.");
-    assert.equal(jobs.length, 513 * themes.length);
+    assert.equal(jobs.length, 518 * themes.length);
     for (const prefix of composerPrefixes) {
       for (const purpose of composerPurposes) {
         const id = "+" + prefix + purpose;

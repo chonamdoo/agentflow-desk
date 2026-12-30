@@ -981,3 +981,15 @@
 | 설정 모델 표시 | `testid:model-visibility-search` | `/settings/providers` 모델 표시 섹션(`providers.length > 0`, `sections-core.tsx:442`, `model-visibility.tsx:51`) | `testid:model-visibility-search`로 표시할 모델을 검색한다. (코드 정적 대조만 완료 · 실행 미검증) |
 | 설정 개인정보·기기 권한 | `testid:privacy-diagnostics-preview-toggle`, `testid:privacy-diagnostics-copy-btn`, `testid:privacy-permissions-toggle`, `testid:privacy-perm-request-notifications` | `/settings/privacy`(`personal` 그룹, `settings.tsx:285-292`, `privacy-settings.tsx:325, 347, 410, 438`) | `testid:privacy-diagnostics-preview-toggle`로 진단 자료 미리보기를 펼치고 `testid:privacy-diagnostics-copy-btn`으로 복사한다. `testid:privacy-permissions-toggle`로 기기 권한을 펼치고 `testid:privacy-perm-request-notifications`로 알림 권한을 요청한다. (코드 정적 대조만 완료 · 실행 미검증) |
 | HTML 결과 카드 확대 보기 (`HtmlResultCard.tsx`) | `testid:html-result-dialog` | 세션 귀속 HTML 산출물(`transcript.tsx:113` → `session-html-artifacts.tsx:311`) 또는 봇 페이지(`BotPagesViewer.tsx:583`, `StoredPage.tsx:117`)의 `HtmlResultCard`가 있을 때 | 카드의 확대 보기를 누르면 `testid:html-result-dialog`가 열리고 닫기/`Esc`로 트리거에 초점이 돌아온다. `genuiBlocks[]`의 `report.*` 인라인 보고서(832행)와는 별도 경로다. (코드 정적 대조만 완료 · 실행 미검증) |
+
+### 13.27 첫 실행 온보딩 (First-run Onboarding)
+
+[시안](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardTools) · [#4643](https://github.com/chonamdoo/agentflow-desk/issues/4643)
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Mac (첫 실행 온보딩) | `gpui-id:setup-refresh-btn`, `gpui-id:setup-skip-btn`, `gpui-id:setup-start-btn` | 새 상태 폴더로 Mac 앱을 처음 연다. | 왼쪽 목록과 머리줄 메뉴 없이 도구 연결과 첫 프로젝트 두 단계만 보인다. 준비된 도구가 없어도 다음 단계로 가거나 건너뛴다. 프로젝트를 추가하면 그 프로젝트의 새 대화를 열고, 아니면 홈을 연다. 다시 실행해도 온보딩이 나오지 않는다. |
+| Mac (도구 상태 확인) | `gpui-id:setup-refresh-btn` | 도구 상태를 확인하는 중이거나 확인에 실패한다. | 확인 중, 준비됨, 로그인 필요, 깨진 설치, 미설치를 구분한다. 준비된 도구가 먼저 온다. 설치 명령은 해당 줄을 펼쳤을 때만 보인다. |
+| Mac (온보딩 저장 실패) | `gpui-id:setup-start-btn` | 추가한 프로젝트가 있고 초기 설정 저장이 실패한다. | 실패 안내와 다시 시도를 화면에 표시한다. 자동으로 다시 저장하지 않는다. 다시 시도하면 추가한 프로젝트의 새 대화를 연다. |
+| Mac (온보딩 다시 열기) | `gpui-id:settings-open-cli-setup` | 초기 설정을 마친 뒤 설정에서 다시 연다. | 닫기나 `Esc`를 누르면 열기 전 화면으로 돌아간다. 완료 상태는 바뀌지 않는다. |
+| Web (첫 실행 온보딩) | `testid:setup-wizard`, `testid:setup-stepper`, `testid:setup-checklist`, `testid:setup-voice-list`, `testid:setup-save-retry` | 새 상태 폴더로 `/setup`을 연다. | 도구 연결, 음성과 알림, 첫 프로젝트 세 단계를 진행한다. 아래 버튼은 언제나 보인다. 준비된 도구가 없으면 건너뛰기로 마친다. 저장에 실패하면 화면에 남아 다시 시도할 수 있다. |
