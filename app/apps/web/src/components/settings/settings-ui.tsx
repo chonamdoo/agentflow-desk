@@ -30,17 +30,35 @@ interface LanguageChange {
   seq: number;
   savedSeq: number;
   confirmed: UiLanguage;
-  snapshotVersion: number | undefined;
+  snapshotLanguage: UiLanguage | undefined;
   failed: boolean;
 }
 
 const languageMutationByClient = new WeakMap<QueryClient, LanguageChange>();
 
+function snapshotLanguage(client: QueryClient) {
+  return client.getQueryData<Snapshot>(snapshotKey)?.settings.appearance.language;
+}
+
 function confirmedLanguage(client: QueryClient) {
   const change = languageMutationByClient.get(client);
-  const snapshot = client.getQueryState<Snapshot>(snapshotKey);
-  if (change && change.snapshotVersion === snapshot?.dataUpdateCount) return change.confirmed;
-  return snapshot?.data?.settings.appearance.language ?? useLocaleStore.getState().language;
+  const language = snapshotLanguage(client);
+  if (change && change.snapshotLanguage === language) return change.confirmed;
+  return language ?? useLocaleStore.getState().language;
+}
+
+function restoreLanguage(client: QueryClient, change: LanguageChange) {
+  const language = confirmedLanguage(client);
+  useLocaleStore.getState().setLanguage(language);
+  const snapshot = client.getQueryData<Snapshot>(snapshotKey);
+  change.confirmed = language;
+  change.snapshotLanguage = snapshot && language;
+  if (!snapshot || snapshot.settings.appearance.language === language) return;
+  const { settings } = snapshot;
+  client.setQueryData<Snapshot>(snapshotKey, {
+    ...snapshot,
+    settings: { ...settings, appearance: { ...settings.appearance, language } },
+  });
 }
 
 function nextSettingsMutationSeq(queryClient: QueryClient): number {
@@ -96,7 +114,7 @@ export function useSettings(): {
         seq,
         savedSeq: languageMutationByClient.get(queryClient)?.savedSeq ?? 0,
         confirmed: confirmedLanguage(queryClient),
-        snapshotVersion: queryClient.getQueryState(snapshotKey)?.dataUpdateCount,
+        snapshotLanguage: snapshotLanguage(queryClient),
         failed: false,
       });
       useLocaleStore.getState().setLanguage(language);
@@ -114,7 +132,7 @@ export function useSettings(): {
       if (patch.appearance?.language !== undefined && change && seq > change.savedSeq) {
         change.savedSeq = seq;
         change.confirmed = next.appearance.language;
-        if (change.failed) useLocaleStore.getState().setLanguage(confirmedLanguage(queryClient));
+        if (change.failed) restoreLanguage(queryClient, change);
       }
       if (!isLatestSettingsMutationSeq(queryClient, seq)) return;
       const staleTheme = getThemeRuntimeMeta().choiceGeneration !== themeGeneration;
@@ -127,6 +145,7 @@ export function useSettings(): {
       ]);
       clearSnapshotCoalesce(client);
       if (!isLatestSettingsMutationSeq(queryClient, seq)) return;
+      if (change?.seq === seq) change.snapshotLanguage = next.appearance.language;
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
         if (!s) return s;
         if (staleTheme) {
@@ -155,7 +174,7 @@ export function useSettings(): {
         const change = languageMutationByClient.get(queryClient);
         if (!change || change.seq !== seq) return;
         change.failed = true;
-        useLocaleStore.getState().setLanguage(confirmedLanguage(queryClient));
+        restoreLanguage(queryClient, change);
       }
       toast.error(t("settings.saveError"), { description: formatSettingsSaveError(e) });
       await Promise.allSettled([

@@ -714,7 +714,7 @@ describe("useSettings mutation sequence", () => {
   }
 
   it("keeps a pending preview and a later successful save when older writes fail", async () => {
-    const { update, error, english, korean, en, snapshot, base, settled } =
+    const { queryClient, update, error, english, korean, en, ko, snapshot, base, settled } =
       await languageSettings();
     const first = Promise.withResolvers<Settings>();
     const second = Promise.withResolvers<Settings>();
@@ -738,6 +738,16 @@ describe("useSettings mutation sequence", () => {
     await settled();
     expect(error).not.toHaveBeenCalled();
     expect(document.documentElement.lang).toBe("en");
+    await act(async () => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, { ...base, settings: ko });
+    });
+    await waitFor(() => expect(document.documentElement.lang).toBe("ko"));
+    snapshot.mockRejectedValue(new Error("offline"));
+    update.mockRejectedValueOnce(new Error("offline"));
+    fireEvent.click(english);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(4));
+    await settled();
+    expect(document.documentElement.lang).toBe("ko");
   });
 
   it("uses the other window's language and keeps the last success if refresh fails", async () => {
@@ -762,6 +772,9 @@ describe("useSettings mutation sequence", () => {
     fireEvent.click(english);
     await waitFor(() => expect(update).toHaveBeenCalledTimes(3));
     await settled(1);
+    await act(async () => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, (s) => s && { ...s, projects: [] });
+    });
     expect(document.documentElement.lang).toBe("en");
     await act(async () => retry.reject(new Error("network down")));
     await settled();
@@ -769,6 +782,23 @@ describe("useSettings mutation sequence", () => {
     expect(korean.getAttribute("aria-pressed")).toBe("true");
     expect(error).toHaveBeenLastCalledWith(t("settings.saveError"), expect.anything());
     expect(JSON.parse(localStorage.getItem("agentflow.locale") ?? "{}").state.language).toBe("ko");
+  });
+
+  it("keeps a delayed success after the latest save failed and refreshed the old language", async () => {
+    const { queryClient, en, update, english, korean, settled } = await languageSettings();
+    const saving = Promise.withResolvers<Settings>();
+    update.mockReturnValueOnce(saving.promise).mockRejectedValueOnce(new Error("rejected"));
+    fireEvent.click(english);
+    fireEvent.click(korean);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    await settled(1);
+    expect(document.documentElement.lang).toBe("ko");
+    await act(async () => saving.resolve(en));
+    await settled();
+    expect(document.documentElement.lang).toBe("en");
+    expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.settings.appearance.language).toBe(
+      "en",
+    );
   });
 
   it("restores the local language if no server snapshot has arrived", async () => {
