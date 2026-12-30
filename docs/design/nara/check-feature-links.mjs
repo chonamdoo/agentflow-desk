@@ -53,7 +53,7 @@ if (mode === "approvals" && args.length > 1) {
   console.error(JSON.stringify({ scope: "approvals", fullCheckPassed: false, error: "approvals는 추가 인자를 받지 않습니다." }));
   process.exit(1);
 }
-if (mode === "onboarding" && (args.length > 2 || query)) {
+if (mode === "onboarding" && args.length > 1) {
   console.error(JSON.stringify({ scope: "onboarding", fullCheckPassed: false, error: "onboarding은 추가 인자를 받지 않습니다." }));
   process.exit(1);
 }
