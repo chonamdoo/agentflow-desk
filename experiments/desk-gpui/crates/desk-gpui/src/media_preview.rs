@@ -2263,16 +2263,11 @@ http://127.0.0.1:9999/ignored
     #[test]
     fn gallery_redraws_reuse_thumbnails_and_the_preview_stays_full_size() {
         let root = unique_temp_dir("gallery-redraw");
-        let source = root.join("0.png");
-        image::GrayImage::from_pixel(2880, 1800, image::Luma([120]))
-            .save(&source)
-            .expect("write large png");
-        let images: Vec<ChatImageRef> = (0..8)
+        let images: Vec<ChatImageRef> = (0..=MAX_CACHED_IMAGES)
             .map(|ix| {
                 let path = root.join(format!("{ix}.png"));
-                if ix > 0 {
-                    std::fs::copy(&source, &path).expect("copy large png");
-                }
+                let (width, height) = if ix == 0 { (800, 500) } else { (8, 8) };
+                write_tiny_png(&path, width, height);
                 ChatImageRef {
                     label: format!("{ix}"),
                     raw_target: path.to_string_lossy().to_string(),
@@ -2308,10 +2303,15 @@ http://127.0.0.1:9999/ignored
             },
         );
         let previews = shared_local_image_cache().lock().expect("preview cache");
-        assert!(previews.entries.get(&source).is_some_and(|entry| matches!(
-            &entry.value,
-            CacheEntryValue::Loaded(decoded) if decoded.image.size(0).width.0 == 2880
-        )));
+        assert!(
+            previews
+                .entries
+                .get(&images[0].path)
+                .is_some_and(|entry| matches!(
+                    &entry.value,
+                    CacheEntryValue::Loaded(decoded) if decoded.image.size(0).width.0 == 800
+                ))
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2328,7 +2328,7 @@ http://127.0.0.1:9999/ignored
             (300, 150, 300, 150),
         ] {
             let path = root.join(format!("{width}x{height}.png"));
-            image::GrayImage::from_pixel(width, height, image::Luma([120]))
+            image::RgbImage::from_pixel(width, height, image::Rgb([200, 120, 40]))
                 .save(&path)
                 .expect("write png");
             let pixel_size = |decoded: &DecodedLocalImage| {
@@ -2347,7 +2347,7 @@ http://127.0.0.1:9999/ignored
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .all(|pixel| *pixel == [120, 120, 120, 255])
+                    .all(|pixel| *pixel == [40, 120, 200, 255])
             );
 
             let preview = previews.load_or_get(&path).expect("decode preview");
@@ -2360,7 +2360,8 @@ http://127.0.0.1:9999/ignored
     #[test]
     fn shrinking_keeps_the_color_of_transparent_edges() {
         let orange = [230, 120, 40];
-        let source = RgbaImage::from_fn(1000, 500, |x, _| match x {
+        let source = RgbaImage::from_fn(1000, 500, |x, y| match x {
+            _ if (200..300).contains(&y) => Rgba([orange[0], orange[1], orange[2], 255]),
             0..300 => Rgba([0, 0, 0, 0]),
             300..700 => Rgba([orange[0], orange[1], orange[2], 255]),
             _ => Rgba([orange[0], orange[1], orange[2], 0]),
@@ -2368,8 +2369,9 @@ http://127.0.0.1:9999/ignored
         let shrunk = shrink_to_inline_card(DynamicImage::ImageRgba8(source));
 
         let visible = || shrunk.pixels().filter(|pixel| pixel[3] > 0);
-        assert!(visible().any(|pixel| pixel[3] < 255));
         assert!(visible().all(|pixel| pixel.0[..3] == orange));
+        assert_eq!(shrunk.get_pixel(274, 0)[3], 102);
+        assert_eq!(shrunk.get_pixel(0, 78)[3], 153);
         assert_eq!(
             shrunk.get_pixel(shrunk.width() - 1, 0).0,
             [orange[0], orange[1], orange[2], 0]
