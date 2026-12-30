@@ -1794,6 +1794,7 @@ class NaraUsageSheetAndBrandTest {
 
         val unknownAccountEmptySeries = multiAccountSnapshot().copy(
             allDays = listOf("2026-12-24"),
+            totalCostUsd = null,
             providerSeries = emptyList(),
             modelSeries = emptyList(),
             tokenTotals = UsageTokenTotals(totalTokens = 0L, costStatus = "unknown", unpricedTurns = 1, turns = 1),
