@@ -1034,7 +1034,7 @@
 
 ### 13.31 갤러리 승인 시안 4종 (Mac, #4314 · #4361)
 
-소유자 승인(2026-12-30 15:26 KST, 모두 구성 A). 화면 키는 Mac 전용(`gallerySwarm`, `galleryDraft`, `galleryFirstRun`, `galleryDecision`)이며 `docs/design/nara/gallery-screens.js`·`gallery-screens.css`에서 기존 `thread-approvals.css`·`common-parts.js`/`.css`·앱 셸을 재사용해 시안 전환만 구현한다. 기존 `action97`·`detail315`·`detail373`·`detail375`·`detail468` 및 구 상세 589경로는 그대로 보존한다. 실제 자동 삭제·실행·서버 호출·설정 저장은 없다. 승인본 기준 차이 및 미포함 사항: `galleryDecision`은 승인 이미지와 맞추려 높이 상한을 `0.66`(좁은 높이 `<=440px`에서는 `0.60`)으로 두었으며 `gallerySwarm`의 `0.45`(`THREAD_ACTIONS_FRACTION`)와 다르다. `galleryDraft`는 `이어 붙이기`를 주 버튼·`바꾸기`를 보조 문구로 쓰고 첨부 2개 대표 상태와 열린 `새 대화` 오른쪽 패널을 유지하며 첨부 전용(`!show_append`) 분기는 포함하지 않았다. `galleryFirstRun` 상단 1줄은 실패(`tools_resolve_error`)와 안내가 섞여 있어도 일반 `info` 톤으로 묶었다.
+소유자 승인(2026-12-30 15:26 KST, 모두 구성 A). 화면 키는 Mac 전용(`gallerySwarm`, `galleryDraft`, `galleryFirstRun`, `galleryDecision`)이며 `docs/design/nara/gallery-screens.js`·`gallery-screens.css`에서 기존 `thread-approvals.css`·`common-parts.js`/`.css`·앱 셸을 재사용해 시안 전환만 구현한다. 기존 `action97`·`detail315`·`detail373`·`detail375`·`detail468` 및 구 상세 589경로는 그대로 보존한다. 실제 자동 삭제·실행·서버 호출·설정 저장은 없다. 승인본 기준 차이 및 미포함 사항: `galleryDecision`은 승인 이미지와 맞추려 높이 상한을 `0.66`(좁은 높이 `<=440px`에서는 `0.60`)으로 두었으며 `gallerySwarm`의 `0.45`(`THREAD_ACTIONS_FRACTION`)와 다르다. `galleryDraft`는 `이어 붙이기`를 주 버튼·`바꾸기`를 보조 문구로 쓰고 첨부 2개를 유지한다. 오른쪽 `새 대화` 패널은 1120×720에서 열린 채로 유지하고 폭 679px 이하에서는 접는다. 첨부 전용(`!show_append`) 분기는 포함하지 않았다. `galleryFirstRun` 상단 1줄은 실패(`tools_resolve_error`)와 안내가 섞여 있어도 일반 `info` 톤으로 묶었다.
 
 | 화면 | 셀렉터 · 갤러리 키 | 사전 조건 | 조작과 확인할 결과 |
 | --- | --- | --- | --- |
