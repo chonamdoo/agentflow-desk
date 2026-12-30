@@ -88,11 +88,11 @@ use crate::model_picker::{
     render_sized_model_picker_trigger_with_options,
 };
 use crate::selectable_text::{
-    ChatTextSelection, ContextMenuItemRects, ContextMenuTarget, SelectableLinkClickHandler,
+    ChatTextSelection, ContextMenuAction, ContextMenuTarget, SelectableLinkClickHandler,
     SelectableText, SharedChatTextSelection, context_menu_divider, context_menu_nav_item,
-    context_menu_scroll_container_with_bounds, context_menu_scroll_to_active,
-    context_menu_section_label, excerpt_for_followup, make_block_id, matches_chat_search,
-    render_copy_chip, render_labeled_copy_chip, selection_highlight_color, wrap_menu_index,
+    context_menu_scroll_container, context_menu_section_label, excerpt_for_followup, make_block_id,
+    matches_chat_search, render_copy_chip, render_labeled_copy_chip, selection_highlight_color,
+    wrap_menu_index,
 };
 use crate::task_pane::normalize_session_title;
 use crate::theme::{
@@ -2784,8 +2784,7 @@ pub struct ThreadPane {
     context_menu: Option<ContextMenuTarget>,
     context_menu_scroll: ScrollHandle,
     context_menu_active_index: usize,
-    context_menu_item_rects: ContextMenuItemRects,
-    context_menu_actions: Rc<std::cell::RefCell<Vec<Rc<dyn Fn(&mut Window, &mut App)>>>>,
+    context_menu_actions: Vec<ContextMenuAction>,
     on_decide_approval: Option<ApproveHandler>,
     on_send: SendMessageHandler,
     capture_start: Box<dyn Fn() -> StartSessionRequest>,
@@ -3167,8 +3166,7 @@ impl ThreadPane {
             context_menu: None,
             context_menu_scroll: ScrollHandle::new(),
             context_menu_active_index: 0,
-            context_menu_item_rects: Rc::new(std::cell::RefCell::new(Vec::new())),
-            context_menu_actions: Rc::new(std::cell::RefCell::new(Vec::new())),
+            context_menu_actions: Vec::new(),
             on_decide_approval: None,
             on_send,
             capture_start: Box::new(StartSessionRequest::default),
@@ -3389,8 +3387,7 @@ impl ThreadPane {
         self.context_menu_active_index = 0;
         self.context_menu_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
-        self.context_menu_item_rects.borrow_mut().clear();
-        self.context_menu_actions.borrow_mut().clear();
+        self.context_menu_actions.clear();
     }
 
     pub(crate) fn open_context_menu(
@@ -4844,32 +4841,37 @@ impl ThreadPane {
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                            cx.stop_propagation();
-                                            if this.work_item_pending_ids.contains(&item_id_more) {
-                                                return;
-                                            }
-                                            this.model_picker.close();
-                                            let already_open = this
-                                                .work_item_menu
-                                                .as_ref()
-                                                .is_some_and(|m| m.item_id == item_id_more);
-                                            if already_open {
-                                                this.close_context_menus();
-                                                cx.notify();
-                                            } else {
-                                                this.open_work_item_menu(
-                                                    WorkItemMenuTarget {
-                                                        item_id: item_id_more.clone(),
-                                                        status: item_status_more.clone(),
-                                                        revision: item_revision,
-                                                        position: event.position,
-                                                    },
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        }),
+                                        cx.listener(
+                                            move |this, event: &MouseDownEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                if this
+                                                    .work_item_pending_ids
+                                                    .contains(&item_id_more)
+                                                {
+                                                    return;
+                                                }
+                                                this.model_picker.close();
+                                                let already_open = this
+                                                    .work_item_menu
+                                                    .as_ref()
+                                                    .is_some_and(|m| m.item_id == item_id_more);
+                                                if already_open {
+                                                    this.close_context_menus();
+                                                    cx.notify();
+                                                } else {
+                                                    this.open_work_item_menu(
+                                                        WorkItemMenuTarget {
+                                                            item_id: item_id_more.clone(),
+                                                            status: item_status_more.clone(),
+                                                            revision: item_revision,
+                                                            position: event.position,
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ),
                                     )
                                     .child("더 보기"),
                             );
@@ -11076,18 +11078,13 @@ impl ThreadPane {
         }
         if self.context_menu.is_some() || self.work_item_menu.is_some() {
             let ks = &event.keystroke;
-            let count = self.context_menu_actions.borrow().len();
+            let count = self.context_menu_actions.len();
             let step =
                 |this: &mut Self, next_ix: usize, window: &mut Window, cx: &mut Context<Self>| {
                     this.context_menu_active_index = next_ix;
-                    let rects = this.context_menu_item_rects.borrow();
-                    context_menu_scroll_to_active(
-                        &this.context_menu_scroll,
-                        next_ix,
-                        count,
-                        (!rects.is_empty()).then_some(rects.as_slice()),
-                    );
-                    drop(rects);
+                    if let Some((child, _)) = this.context_menu_actions.get(next_ix) {
+                        this.context_menu_scroll.scroll_to_item(*child);
+                    }
                     window.prevent_default();
                     cx.stop_propagation();
                     cx.notify();
@@ -11152,11 +11149,10 @@ impl ThreadPane {
                 "enter" | "space" => {
                     let action = self
                         .context_menu_actions
-                        .borrow()
                         .get(self.context_menu_active_index)
-                        .cloned();
+                        .map(|(_, action)| Rc::clone(action));
                     if let Some(action) = action {
-                        action(window, cx);
+                        window.defer(cx, move |window, cx| action(window, cx));
                     }
                     window.prevent_default();
                     cx.stop_propagation();
@@ -16850,7 +16846,7 @@ impl Render for ThreadPane {
         }
         if let Some(menu) = self.context_menu.clone() {
             let has_selection = self.text_selection.borrow().has_selection();
-            let pane_entity = cx.entity().clone();
+            let pane_entity = cx.weak_entity();
             let msg_text = menu.message_text.clone();
             let item_id = menu.item_id.clone();
             let session_or_item_id = self
@@ -16858,20 +16854,16 @@ impl Render for ThreadPane {
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| item_id.clone());
-            let mut actions: Vec<Rc<dyn Fn(&mut Window, &mut App)>> = Vec::new();
-            let mut child_indices: Vec<usize> = Vec::new();
-            let mut child_ix = 0usize;
-            let mut next_ix = 0usize;
+            let mut actions = Vec::new();
             let active_ix = self.context_menu_active_index;
             let viewport_h = f32::from(window.viewport_size().height);
             let mut menu_children: Vec<AnyElement> = Vec::new();
             menu_children.push(context_menu_section_label("복사", palette).into_any_element());
-            child_ix += 1;
 
             if has_selection {
                 let p = pane_entity.clone();
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
-                    p.update(cx, |this, cx| {
+                    let _ = p.update(cx, |this, cx| {
                         if let Some(selected) = this.text_selection.borrow().selected_text() {
                             cx.write_to_clipboard(ClipboardItem::new_string(selected));
                         }
@@ -16879,22 +16871,19 @@ impl Render for ThreadPane {
                         cx.notify();
                     });
                 });
-                actions.push(Rc::clone(&act));
-                child_indices.push(child_ix);
-                child_ix += 1;
+                actions.push((menu_children.len(), Rc::clone(&act)));
                 menu_children.push(
                     context_menu_nav_item(
                         "thread-ctx-copy-selection",
                         "선택 영역 복사",
                         Some(crate::theme::SHORTCUT_COPY_HINT),
-                        next_ix == active_ix,
+                        actions.len() - 1 == active_ix,
                         false,
                         palette,
                         act,
                     )
                     .into_any_element(),
                 );
-                next_ix += 1;
             }
 
             {
@@ -16904,33 +16893,30 @@ impl Render for ThreadPane {
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
                     let t = text.clone();
                     let id = cid.clone();
-                    p.update(cx, |this, cx| {
+                    let _ = p.update(cx, |this, cx| {
                         this.close_context_menus();
                         this.copy_text_with_feedback(id, t, cx);
                     });
                 });
-                actions.push(Rc::clone(&act));
-                child_indices.push(child_ix);
-                child_ix += 1;
+                actions.push((menu_children.len(), Rc::clone(&act)));
                 menu_children.push(
                     context_menu_nav_item(
                         "thread-ctx-copy-message",
                         "메시지 복사",
                         None,
-                        next_ix == active_ix,
+                        actions.len() - 1 == active_ix,
                         false,
                         palette,
                         act,
                     )
                     .into_any_element(),
                 );
-                next_ix += 1;
             }
 
             {
                 let p = pane_entity.clone();
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
-                    p.update(cx, |this, cx| {
+                    let _ = p.update(cx, |this, cx| {
                         let transcript = this.format_transcript();
                         this.close_context_menus();
                         if !transcript.is_empty() {
@@ -16939,106 +16925,92 @@ impl Render for ThreadPane {
                         cx.notify();
                     });
                 });
-                actions.push(Rc::clone(&act));
-                child_indices.push(child_ix);
-                child_ix += 1;
+                actions.push((menu_children.len(), Rc::clone(&act)));
                 menu_children.push(
                     context_menu_nav_item(
                         "thread-ctx-copy-context",
                         "대화 맥락 복사",
                         None,
-                        next_ix == active_ix,
+                        actions.len() - 1 == active_ix,
                         false,
                         palette,
                         act,
                     )
                     .into_any_element(),
                 );
-                next_ix += 1;
             }
 
             {
                 let p = pane_entity.clone();
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
-                    p.update(cx, |this, cx| {
+                    let _ = p.update(cx, |this, cx| {
                         this.close_context_menus();
                         this.trigger_thread_export(ThreadExportFormat::Markdown, cx);
                     });
                 });
-                actions.push(Rc::clone(&act));
-                child_indices.push(child_ix);
-                child_ix += 1;
+                actions.push((menu_children.len(), Rc::clone(&act)));
                 menu_children.push(
                     context_menu_nav_item(
                         "thread-ctx-export-md",
                         "전체 대화 Markdown 복사",
                         None,
-                        next_ix == active_ix,
+                        actions.len() - 1 == active_ix,
                         false,
                         palette,
                         act,
                     )
                     .into_any_element(),
                 );
-                next_ix += 1;
             }
 
             {
                 let p = pane_entity.clone();
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
-                    p.update(cx, |this, cx| {
+                    let _ = p.update(cx, |this, cx| {
                         this.close_context_menus();
                         this.trigger_thread_export(ThreadExportFormat::Json, cx);
                     });
                 });
-                actions.push(Rc::clone(&act));
-                child_indices.push(child_ix);
-                child_ix += 1;
+                actions.push((menu_children.len(), Rc::clone(&act)));
                 menu_children.push(
                     context_menu_nav_item(
                         "thread-ctx-export-json",
                         "전체 대화 JSON 복사",
                         None,
-                        next_ix == active_ix,
+                        actions.len() - 1 == active_ix,
                         false,
                         palette,
                         act,
                     )
                     .into_any_element(),
                 );
-                next_ix += 1;
             }
 
             menu_children.push(context_menu_divider(palette).into_any_element());
-            child_ix += 1;
             menu_children
                 .push(context_menu_section_label("대화 · 작업", palette).into_any_element());
-            child_ix += 1;
 
             {
                 let p = pane_entity.clone();
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |window, cx| {
-                    p.update(cx, |this, cx| {
+                    let _ = p.update(cx, |this, cx| {
                         this.close_context_menus();
                         this.open_search(window, cx);
                     });
                 });
-                actions.push(Rc::clone(&act));
-                child_indices.push(child_ix);
-                child_ix += 1;
+                actions.push((menu_children.len(), Rc::clone(&act)));
                 menu_children.push(
                     context_menu_nav_item(
                         "thread-ctx-find",
                         "대화에서 찾기",
                         Some(crate::theme::SHORTCUT_FIND_HINT),
-                        next_ix == active_ix,
+                        actions.len() - 1 == active_ix,
                         false,
                         palette,
                         act,
                     )
                     .into_any_element(),
                 );
-                next_ix += 1;
             }
 
             {
@@ -17046,87 +17018,76 @@ impl Render for ThreadPane {
                 let text = msg_text.clone();
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |window, cx| {
                     let t = text.clone();
-                    p.update(cx, |this, cx| {
+                    let _ = p.update(cx, |this, cx| {
                         this.close_context_menus();
                         this.insert_followup_quote(&t, window, cx);
                     });
                 });
-                actions.push(Rc::clone(&act));
-                child_indices.push(child_ix);
-                child_ix += 1;
+                actions.push((menu_children.len(), Rc::clone(&act)));
                 menu_children.push(
                     context_menu_nav_item(
                         "thread-ctx-followup",
                         "이 내용으로 이어 묻기",
                         None,
-                        next_ix == active_ix,
+                        actions.len() - 1 == active_ix,
                         false,
                         palette,
                         act,
                     )
                     .into_any_element(),
                 );
-                next_ix += 1;
             }
 
             {
                 let p = pane_entity.clone();
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
-                    p.update(cx, |this, cx| {
+                    let _ = p.update(cx, |this, cx| {
                         this.close_context_menus();
                         (this.on_open_new_session)();
                         cx.notify();
                     });
                 });
-                actions.push(Rc::clone(&act));
-                child_indices.push(child_ix);
-                child_ix += 1;
+                actions.push((menu_children.len(), Rc::clone(&act)));
                 menu_children.push(
                     context_menu_nav_item(
                         "thread-ctx-new-task",
                         "새 작업으로 맡기기",
                         None,
-                        next_ix == active_ix,
+                        actions.len() - 1 == active_ix,
                         false,
                         palette,
                         act,
                     )
                     .into_any_element(),
                 );
-                next_ix += 1;
             }
 
             menu_children.push(context_menu_divider(palette).into_any_element());
-            child_ix += 1;
             menu_children
                 .push(context_menu_section_label("보기 · 유틸리티", palette).into_any_element());
-            child_ix += 1;
 
             {
                 let p = pane_entity.clone();
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
-                    p.update(cx, |this, cx| {
+                    let _ = p.update(cx, |this, cx| {
                         this.close_context_menus();
                         (this.on_toggle_diff)();
                         cx.notify();
                     });
                 });
-                actions.push(Rc::clone(&act));
-                child_indices.push(child_ix);
-                child_ix += 1;
+                actions.push((menu_children.len(), Rc::clone(&act)));
                 menu_children.push(
                     context_menu_nav_item(
                         "thread-ctx-toggle-diff",
                         "변경 내용(Diff) 보기",
                         None,
-                        next_ix == active_ix,
+                        actions.len() - 1 == active_ix,
                         false,
                         palette,
                         act,
                     )
                     .into_any_element(),
                 );
-                next_ix += 1;
             }
 
             {
@@ -17134,36 +17095,31 @@ impl Render for ThreadPane {
                 let copy_id = session_or_item_id.clone();
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
                     let id = copy_id.clone();
-                    p.update(cx, |this, cx| {
+                    let _ = p.update(cx, |this, cx| {
                         this.close_context_menus();
                         cx.write_to_clipboard(ClipboardItem::new_string(id));
                         cx.notify();
                     });
                 });
-                actions.push(Rc::clone(&act));
-                child_indices.push(child_ix);
+                actions.push((menu_children.len(), Rc::clone(&act)));
                 menu_children.push(
                     context_menu_nav_item(
                         "thread-ctx-copy-id",
                         "대화 ID 복사",
                         None,
-                        next_ix == active_ix,
+                        actions.len() - 1 == active_ix,
                         false,
                         palette,
                         act,
                     )
                     .into_any_element(),
                 );
-                next_ix += 1;
             }
-            let _ = next_ix;
-            *self.context_menu_actions.borrow_mut() = actions;
-            let popover = context_menu_scroll_container_with_bounds(
+            self.context_menu_actions = actions;
+            let popover = context_menu_scroll_container(
                 "thread-context-menu",
                 viewport_h,
                 &self.context_menu_scroll,
-                self.context_menu_item_rects.clone(),
-                child_indices,
                 palette,
             )
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -17188,10 +17144,9 @@ impl Render for ThreadPane {
         {
             let transitions = work_item_more_menu_transitions(&menu.status);
             if !transitions.is_empty() {
-                let pane_entity = cx.entity().clone();
+                let pane_entity = cx.weak_entity();
                 let viewport_h = f32::from(window.viewport_size().height);
-                let mut actions: Vec<Rc<dyn Fn(&mut Window, &mut App)>> = Vec::new();
-                let mut child_indices: Vec<usize> = Vec::new();
+                let mut actions = Vec::new();
                 let mut menu_children: Vec<AnyElement> = Vec::new();
                 let active_ix = self.context_menu_active_index;
                 for (ix, (target_status, label)) in transitions.iter().enumerate() {
@@ -17203,7 +17158,7 @@ impl Render for ThreadPane {
                         "work-item-menu-{next_status}"
                     )));
                     let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
-                        p.update(cx, |this, cx| {
+                        let _ = p.update(cx, |this, cx| {
                             this.close_context_menus();
                             this.trigger_work_item_transition(
                                 target_id.clone(),
@@ -17214,8 +17169,7 @@ impl Render for ThreadPane {
                             cx.notify();
                         });
                     });
-                    actions.push(Rc::clone(&act));
-                    child_indices.push(ix);
+                    actions.push((menu_children.len(), Rc::clone(&act)));
                     menu_children.push(
                         context_menu_nav_item(
                             item_el_id,
@@ -17229,13 +17183,11 @@ impl Render for ThreadPane {
                         .into_any_element(),
                     );
                 }
-                *self.context_menu_actions.borrow_mut() = actions;
-                let popover = context_menu_scroll_container_with_bounds(
+                self.context_menu_actions = actions;
+                let popover = context_menu_scroll_container(
                     "work-item-more-menu",
                     viewport_h,
                     &self.context_menu_scroll,
-                    self.context_menu_item_rects.clone(),
-                    child_indices,
                     palette,
                 )
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {

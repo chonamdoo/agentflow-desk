@@ -1437,8 +1437,9 @@ async fn context_menu_keyboard_and_scroll_regressions(
     screen: &mut Screen<'_>,
 ) -> Result<(), String> {
     use gpui::{
-        Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, ParentElement, PlatformInput,
-        Render, Styled, Window, div, point,
+        Context, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
+        ParentElement, PlatformInput, Render, StatefulInteractiveElement, Styled, Window, div,
+        point,
     };
     use std::sync::atomic::AtomicUsize;
 
@@ -1451,6 +1452,8 @@ async fn context_menu_keyboard_and_scroll_regressions(
             }),
             cx,
         );
+        win.refresh();
+        win.draw(cx).clear();
         win.observe_dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
     };
 
@@ -1540,7 +1543,21 @@ async fn context_menu_keyboard_and_scroll_regressions(
                     ));
                 }
 
+                press_key(win, cx, "down");
+                press_key(win, cx, "down");
+                win.draw(cx).clear();
+                same(
+                    "bot menu search index",
+                    bots_entity.read(cx).context_menu_nav_state().1,
+                    2,
+                )?;
                 press_key(win, cx, "enter");
+                Ok(())
+            })
+            .map_err(|err| err.to_string())??;
+        screen
+            .window
+            .update(screen.cx, |_, win, cx| -> Result<(), String> {
                 win.draw(cx).clear();
                 let (after_enter_open, _, _) = bots_entity.read(cx).context_menu_nav_state();
                 same("bot menu enter closes menu", after_enter_open, false)?;
@@ -1606,7 +1623,9 @@ async fn context_menu_keyboard_and_scroll_regressions(
                     ));
                 }
 
-                thread_entity.update(cx, |pane, _| pane.set_context_menu_active_index_for_test(99));
+                thread_entity.update(cx, |pane, _| {
+                    pane.set_context_menu_active_index_for_test(99)
+                });
                 press_key(win, cx, "enter");
                 win.draw(cx).clear();
                 let thread_draft = thread_entity.read(cx).composer.text().to_string();
@@ -1691,7 +1710,7 @@ async fn context_menu_keyboard_and_scroll_regressions(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                     point(px(0.0), px(0.0)),
-                    size(px(400.0), px(200.0)),
+                    size(px(400.0), px(380.0)),
                 ))),
                 show: false,
                 ..Default::default()
@@ -1713,7 +1732,7 @@ async fn context_menu_keyboard_and_scroll_regressions(
         win.refresh();
         win.draw(cx).clear();
     };
-    let result = test_win
+    let result = gpui::AnyWindowHandle::from(test_win)
         .update(screen.cx, |_, win, cx| -> Result<(), String> {
             focus_menu(win, cx);
             press_key(win, cx, "enter");
