@@ -523,6 +523,7 @@ impl Batch2State {
         if ids.is_empty() {
             return;
         }
+        self.defer_revoked_cleanup_ids(ids.iter().cloned());
         let mut pending = self
             .pending_expired_devices
             .lock()
@@ -530,8 +531,6 @@ impl Batch2State {
         for id in ids {
             pending.remove(id);
         }
-        drop(pending);
-        self.defer_revoked_cleanup_ids(ids.iter().cloned());
     }
 
     pub fn has_pending_expired_or_revoked_cleanup(&self, respect_backoff: bool) -> bool {

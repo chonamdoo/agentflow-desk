@@ -2186,8 +2186,58 @@ async fn mobile_device_persistence_atomicity_serialization_and_500_on_write_erro
     let _ = fs::remove_dir_all(&root);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write_error() {
+    struct RemoteAccessLockHold {
+        release_tx: Option<std::sync::mpsc::SyncSender<()>>,
+        released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        holder: Option<tokio::task::JoinHandle<()>>,
+    }
+    impl RemoteAccessLockHold {
+        async fn acquire(
+            b2: std::sync::Arc<af_desk_server::routes_batch2::Batch2State>,
+            hold_for: Duration,
+        ) -> Self {
+            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let released_bg = std::sync::Arc::clone(&released);
+            let holder = tokio::task::spawn_blocking(move || {
+                b2.with_remote_access_lock(|| {
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.recv_timeout(hold_for);
+                    released_bg.store(true, std::sync::atomic::Ordering::Release);
+                });
+            });
+            tokio::time::timeout(Duration::from_secs(2), locked_rx)
+                .await
+                .expect("lock acquire timed out")
+                .expect("lock acquired");
+            Self {
+                release_tx: Some(release_tx),
+                released,
+                holder: Some(holder),
+            }
+        }
+        fn is_released(&self) -> bool {
+            self.released.load(std::sync::atomic::Ordering::Acquire)
+        }
+        async fn release(mut self) {
+            if let Some(tx) = self.release_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(holder) = self.holder.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), holder).await;
+            }
+        }
+    }
+    impl Drop for RemoteAccessLockHold {
+        fn drop(&mut self) {
+            if let Some(tx) = self.release_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
     let root = temp_dir("revoked-lists-restart");
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
@@ -2264,17 +2314,28 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     let port = srv.port();
 
     {
-        let b2 = std::sync::Arc::clone(&srv.state().batch2_state);
-        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let holder = tokio::task::spawn_blocking(move || {
-            b2.with_remote_access_lock(|| {
-                let _ = locked_tx.send(());
-                let _ = release_rx.blocking_recv();
-            });
-        });
-        locked_rx.await.expect("lock acquired");
-        let (st, _) = tokio::time::timeout(
+        let t_base = std::time::Instant::now();
+        let (base_st, base_body) = send_http_with_headers(
+            port,
+            "GET",
+            "/api/snapshot",
+            None,
+            Some("cds_invalid"),
+            &[],
+            None,
+        )
+        .await;
+        let base_ms = t_base.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(base_st, StatusCode::UNAUTHORIZED);
+        assert_eq!(base_body["error"]["code"], "unauthorized");
+
+        let lock = RemoteAccessLockHold::acquire(
+            std::sync::Arc::clone(&srv.state().batch2_state),
+            Duration::from_secs(2),
+        )
+        .await;
+        let t_locked = std::time::Instant::now();
+        let (st, body) = tokio::time::timeout(
             Duration::from_secs(1),
             send_http_with_headers(
                 port,
@@ -2288,9 +2349,17 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
         )
         .await
         .expect("401 must not wait on remote_access_lock when cleanup queues are empty");
+        let locked_ms = t_locked.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
-        let _ = release_tx.send(());
-        holder.await.expect("lock holder join");
+        assert_eq!(body["error"]["code"], "unauthorized");
+        assert!(
+            !lock.is_released(),
+            "401 returned only after remote_access_lock was released"
+        );
+        eprintln!(
+            "401_empty_cleanup: baseline_ms={base_ms:.2} locked_ms={locked_ms:.2} status={st} body={body}"
+        );
+        lock.release().await;
     }
 
     let mut phones = Vec::new();
@@ -2716,37 +2785,70 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
 
     let race_phone = pair_phone(port, "virt-phone-race", "Race Phone", None).await;
     {
-        let b2 = std::sync::Arc::clone(&srv.state().batch2_state);
-        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let holder = tokio::task::spawn_blocking(move || {
-            b2.with_remote_access_lock(|| {
-                let _ = locked_tx.send(());
-                let _ = release_rx.blocking_recv();
-            });
-        });
-        locked_rx.await.expect("race lock acquired");
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let lock = RemoteAccessLockHold::acquire(
+            std::sync::Arc::clone(&srv.state().batch2_state),
+            Duration::from_secs(2),
+        )
+        .await;
+        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel::<()>();
         let put_task = tokio::spawn(async move {
-            send_http_with_headers(
-                port,
-                "PUT",
-                "/api/network",
-                None,
-                Some(TEST_TOKEN),
-                &[],
-                Some(&json!({ "enabled": false })),
-            )
-            .await
+            let mut stream = TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect PUT /api/network");
+            let payload = r#"{"enabled":false}"#;
+            let raw_req = format!(
+                "PUT /api/network HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Authorization: Bearer {TEST_TOKEN}\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\
+                 \r\n\
+                 {payload}",
+                payload.len()
+            );
+            stream
+                .write_all(raw_req.as_bytes())
+                .await
+                .expect("write PUT /api/network");
+            stream.flush().await.expect("flush PUT /api/network");
+            let _ = sent_tx.send(());
+            let mut buf = Vec::new();
+            stream
+                .read_to_end(&mut buf)
+                .await
+                .expect("read PUT /api/network response");
+            buf
         });
+        tokio::time::timeout(Duration::from_secs(1), sent_rx)
+            .await
+            .expect("PUT request send timed out")
+            .expect("PUT request flushed");
         tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !lock.is_released(),
+            "race lock expired before DB revoke committed"
+        );
         let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
         db.disconnect_mobile_devices_and_hold(std::slice::from_ref(&race_phone.0))
             .expect("db revoke race phone");
         drop(db);
-        let _ = release_tx.send(());
-        holder.await.expect("race lock holder join");
-        let (st, put_race) = put_task.await.expect("put race join");
-        assert_eq!(st, StatusCode::OK, "PUT race failed: {put_race}");
+        lock.release().await;
+        let raw_resp = tokio::time::timeout(Duration::from_secs(2), put_task)
+            .await
+            .expect("PUT /api/network timed out")
+            .expect("put race join");
+        let resp_text = String::from_utf8(raw_resp).expect("utf8 PUT response");
+        let (head, body_str) = resp_text
+            .split_once("\r\n\r\n")
+            .expect("HTTP header/body split");
+        assert!(
+            head.starts_with("HTTP/1.1 200 "),
+            "PUT race failed: {resp_text}"
+        );
+        let put_race: Value = serde_json::from_str(body_str).expect("parse PUT race json");
         let race_ids: Vec<&str> = put_race["devices"]
             .as_array()
             .expect("put race devices")
