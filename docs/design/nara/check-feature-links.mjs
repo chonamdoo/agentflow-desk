@@ -973,8 +973,8 @@ try {
         await page.goto(catalog.href);
         await page.locator("#tabs").getByText("피처맵", { exact: true }).click();
         const desc = await page.locator("#desc").innerText();
-        assert.ok(desc.startsWith("565행 중 526행에 시안을 연결했습니다("), `desc count: ${desc}`);
-        assert.ok(desc.includes("세부 동작 469행[462/6/1] 외 57행[48/8/1]"), `desc breakdown: ${desc}`);
+        assert.ok(desc.startsWith("569행 중 530행에 시안을 연결했습니다("), `desc count: ${desc}`);
+        assert.ok(desc.includes("세부 동작 469행[462/6/1] 외 61행[52/8/1]"), `desc breakdown: ${desc}`);
         assert.ok(desc.includes("시안 연결 2행"), `desc linked state: ${desc}`);
         await page.locator("#q").fill("봇 메뉴");
         assert.ok(await page.locator("article").count() >= 1, "normal text filter works");
@@ -1231,6 +1231,257 @@ try {
       ["menuMessage", "mac", 1009, "메시지 메뉴", "menuMessage"],
       ["firstProject", "mac", 1010, "첫 프로젝트 안내", "firstProject"],
     ], true);
+    return checks;
+  };
+  const verifyGallery = async () => {
+    const target = new URL("Nara-설정-비교.html", catalog);
+    const keys = [
+      ["gallerySwarm", "병렬 작업 묶음 (component.swarm-batches)", 1041],
+      ["galleryDraft", "초안 충돌 보호 (modal.project-home-draft)", 1042],
+      ["galleryFirstRun", "작업 도구 설정 안내 (component.first-run-af)", 1043],
+      ["galleryDecision", "보관 방식 선택 (decision.room-card)", 1044],
+    ];
+    let checks = 0;
+    const menuPage = await context.newPage();
+    try {
+      for (const [plat, extra] of [["mac", {}], ["web", {}], ["phone", {}], ["phone", { device: "web" }]]) {
+        const u = new URL(target);
+        u.search = new URLSearchParams({ platform: plat, layout: "b", screen: plat === "phone" ? "paired" : "chat", ...extra }).toString();
+        await menuPage.goto(u.href);
+        const options = await menuPage.locator("#screen option").evaluateAll(els => els.map(e => e.value));
+        for (const [k] of keys) {
+          assert.equal(options.includes(k), plat === "mac", `${plat}${extra.device || ""} menu ${k}`);
+        }
+        checks++;
+      }
+      for (const [k] of keys) {
+        await menuPage.setViewportSize({ width: 400, height: 380 });
+        await menuPage.goto(new URL(`index.html?screen=${k}&dev=iPhone`, catalog).href);
+        await menuPage.waitForURL(u => u.pathname === target.pathname && u.searchParams.get("screen") === k && u.searchParams.get("platform") === "mac");
+        assert.equal(await menuPage.locator("#screen").inputValue(), k, `index route ${k}`);
+        checks++;
+      }
+    } finally {
+      await menuPage.close();
+    }
+    const openGallery = async (page, screen, w, h, theme, extra = {}) => {
+      await page.setViewportSize({ width: Math.max(w + 120, 600), height: Math.max(h + 160, 560) });
+      const u = new URL(target);
+      u.search = new URLSearchParams({ platform: "mac", layout: "b", screen, theme, size: `${w}x${h}`, ...extra }).toString();
+      await page.goto(u.href);
+      return page.frameLocator("iframe");
+    };
+    const p = await context.newPage();
+    try {
+      for (const theme of themes) {
+        for (const [w, h] of [[1120, 720], [400, 380]]) {
+          const tag = `swarm@${w}x${h}:${theme}`;
+          const f = await openGallery(p, "gallerySwarm", w, h, theme);
+          await f.getByTestId("swarm-batches-panel").waitFor();
+          const m = await f.locator("body").evaluate(() => {
+            const d = document.querySelector("[data-testid='swarm-batches-panel']");
+            const sc = d.querySelector(".naraApprovalsScroll");
+            const pane = d.parentElement;
+            const head = document.querySelector(".titlebar");
+            const comp = document.querySelector(".chat > .compose");
+            const dr = d.getBoundingClientRect();
+            const hr = head.getBoundingClientRect();
+            const cr = comp.getBoundingClientRect();
+            return {
+              themeLight: document.documentElement.classList.contains("light"),
+              oldLeft: document.body.innerText.includes("대화 검색 속도 개선"),
+              docOx: document.documentElement.scrollWidth > window.innerWidth + 1,
+              dockOx: d.scrollWidth > d.clientWidth + 1,
+              dockH: dr.height,
+              paneH: pane.getBoundingClientRect().height,
+              hitHead: dr.top < hr.bottom - 1,
+              hitComp: dr.bottom > cr.top + 1,
+              scrollH: sc.scrollHeight,
+              clientH: sc.clientHeight,
+            };
+          });
+          assert.equal(m.themeLight, theme === "light", `${tag} theme`);
+          assert.equal(m.oldLeft, false, `${tag} old topic`);
+          assert.equal(m.docOx, false, `${tag} doc overflow`);
+          assert.equal(m.dockOx, false, `${tag} dock overflow`);
+          assert.equal(m.hitHead, false, `${tag} hit head`);
+          assert.equal(m.hitComp, false, `${tag} hit compose`);
+          assert.ok(m.dockH <= m.paneH * 0.45 + 1, `${tag} fraction ${m.dockH}/${m.paneH}`);
+          if (w === 400) {
+            await f.locator("[data-testid='swarm-batches-panel'] .naraApprovalsScroll").evaluate(el => { el.scrollTop = el.scrollHeight; });
+            assert.ok(await f.getByTestId("swarm-slice-row-batch-demo-1").getByText("node docs/design/nara/check-feature-links.mjs focused menus").isVisible(), tag);
+          }
+          checks++;
+        }
+        const sf = await openGallery(p, "gallerySwarm", 1120, 720, theme);
+        await sf.getByTestId("swarm-batch-revise").click();
+        assert.match(await sf.locator(".naraApprovalsStatus").innerText(), /action97/);
+        await sf.getByTestId("swarm-batch-approve").click();
+        assert.match(await sf.getByTestId("swarm-batches-panel").innerText(), /실행 대기/);
+        await sf.getByTestId("swarm-batch-refresh").click();
+        await sf.getByTestId("swarm-batch-reject").click();
+        assert.match(await sf.getByTestId("swarm-batches-panel").innerText(), /거절됨/);
+        checks++;
+
+        for (const [w, h] of [[1120, 720], [400, 380]]) {
+          const tag = `draft@${w}x${h}:${theme}`;
+          const f = await openGallery(p, "galleryDraft", w, h, theme);
+          await f.getByTestId("starter-overwrite-dialog").waitFor();
+          const m = await f.locator("body").evaluate(() => {
+            const dlg = document.querySelector("[data-testid='starter-overwrite-dialog']");
+            const r = dlg.getBoundingClientRect();
+            const btns = [...dlg.querySelectorAll(".naraGalleryActions button")].map(b => b.getBoundingClientRect());
+            let overlap = false;
+            for (let i = 0; i < btns.length; i++) {
+              for (let j = i + 1; j < btns.length; j++) {
+                if (Math.min(btns[i].right, btns[j].right) > Math.max(btns[i].left, btns[j].left) + 1 &&
+                    Math.min(btns[i].bottom, btns[j].bottom) > Math.max(btns[i].top, btns[j].top) + 1) overlap = true;
+              }
+            }
+            return {
+              themeLight: document.documentElement.classList.contains("light"),
+              clip: r.left < -1 || r.top < -1 || r.right > window.innerWidth + 1 || r.bottom > window.innerHeight + 1,
+              docOx: document.documentElement.scrollWidth > window.innerWidth + 1,
+              chips: document.querySelectorAll("[data-testid='composer-attachment-chip']").length,
+              overlap,
+            };
+          });
+          assert.equal(m.themeLight, theme === "light", tag);
+          assert.equal(m.clip, false, tag);
+          assert.equal(m.docOx, false, tag);
+          assert.equal(m.chips, 2, tag);
+          assert.equal(m.overlap, false, tag);
+          checks++;
+        }
+        const origDraft = "월말 정산 배치가 두 번 연속 지연됐어요. 재시도 정책을 정리해 주세요.";
+        const starter = "아래 글을 더 읽기 쉽게 다듬어 주세요.";
+        for (const [act, expected] of [
+          ["escape", origDraft],
+          ["cancel", origDraft],
+          ["replace", starter],
+          ["append", `${origDraft}\n\n${starter}`],
+        ]) {
+          const df = await openGallery(p, "galleryDraft", 1120, 720, theme);
+          await df.getByTestId("starter-overwrite-dialog").waitFor();
+          if (act === "escape") await df.getByTestId("starter-overwrite-dialog").press("Escape");
+          else await df.locator(`[data-draft-action="${act}"]`).click();
+          await df.getByTestId("starter-overwrite-dialog").waitFor({ state: "detached" });
+          const res = await df.locator("body").evaluate(() => {
+            const ta = document.querySelector('.compose textarea[aria-label="메시지"]');
+            return { val: ta.value, focused: document.activeElement === ta, chips: document.querySelectorAll("[data-testid='composer-attachment-chip']").length };
+          });
+          assert.equal(res.val, expected, `draft:${act}:${theme}`);
+          assert.equal(res.focused, true, `draft:${act}:${theme} focus`);
+          assert.equal(res.chips, 2, `draft:${act}:${theme} chips`);
+          checks++;
+        }
+
+        for (const [w, h] of [[1120, 720], [400, 380]]) {
+          const tag = `firstRun@${w}x${h}:${theme}`;
+          const f = await openGallery(p, "galleryFirstRun", w, h, theme);
+          await f.getByTestId("first-run-af-banner").waitFor();
+          const m = await f.locator("body").evaluate(() => {
+            const b = document.querySelector("[data-testid='first-run-af-banner'] .note0");
+            const head = document.querySelector(".titlebar");
+            return {
+              themeLight: document.documentElement.classList.contains("light"),
+              oldLeft: document.body.innerText.includes("대화 검색 속도 개선"),
+              docOx: document.documentElement.scrollWidth > window.innerWidth + 1,
+              btnCount: b.querySelectorAll("button").length,
+              hitHead: b.getBoundingClientRect().top < head.getBoundingClientRect().bottom - 1,
+              text: b.textContent,
+            };
+          });
+          assert.equal(m.themeLight, theme === "light", `${tag} theme`);
+          assert.equal(m.oldLeft, false, `${tag} old topic`);
+          assert.equal(m.docOx, false, `${tag} doc overflow`);
+          assert.equal(m.btnCount, 1, `${tag} btn count`);
+          assert.equal(m.hitHead, false, `${tag} hit head`);
+          assert.match(m.text, /확인할 항목 3개/, tag);
+          await f.locator("[data-open-details]").click();
+          const dlg = f.getByTestId("first-run-af-dialog");
+          await dlg.waitFor();
+          assert.equal(await dlg.evaluate(el => el.scrollWidth > el.clientWidth + 1), false, `${tag} dlg ox`);
+          await dlg.press("Escape");
+          await dlg.waitFor({ state: "hidden" });
+          assert.equal(await f.locator("[data-open-details]").evaluate(el => document.activeElement === el), true, `${tag} esc focus`);
+          checks++;
+        }
+        const ff = await openGallery(p, "galleryFirstRun", 1120, 720, theme);
+        await ff.locator("[data-open-details]").click();
+        await ff.locator("dialog[open] [data-copy='path']").click();
+        assert.equal(await ff.locator("dialog[open] [data-copy='path']").innerText(), "복사됨");
+        await ff.locator("dialog[open] [data-recheck='scope']").click();
+        assert.equal(await ff.locator("dialog[open] [data-recheck='scope']").innerText(), "확인함");
+        await ff.locator("dialog[open] [data-dismiss='tools']").click();
+        assert.match(await ff.getByTestId("first-run-af-banner").innerText(), /확인할 항목 2개/);
+        await ff.locator("dialog[open] [data-dismiss='path']").click();
+        assert.match(await ff.getByTestId("first-run-af-banner").innerText(), /확인할 항목 1개/);
+        await ff.locator("dialog[open] [data-close-details]").click();
+        await ff.getByTestId("first-run-af-dialog").waitFor({ state: "hidden" });
+        checks++;
+
+        for (const [w, h] of [[1120, 720], [400, 380]]) {
+          const tag = `decision@${w}x${h}:${theme}`;
+          const f = await openGallery(p, "galleryDecision", w, h, theme);
+          await f.getByTestId("decision-room-panel").waitFor();
+          const m = await f.locator("body").evaluate(() => {
+            const d = document.querySelector("[data-testid='decision-room-panel']");
+            const sc = d.querySelector(".naraApprovalsScroll");
+            const head = document.querySelector(".titlebar");
+            const comp = document.querySelector(".chat > .compose");
+            const mine = document.querySelector(".historyLog .mine");
+            const dr = d.getBoundingClientRect();
+            const hr = head.getBoundingClientRect();
+            const cr = comp.getBoundingClientRect();
+            const mr = mine.getBoundingClientRect();
+            return {
+              themeLight: document.documentElement.classList.contains("light"),
+              oldLeft: document.body.innerText.includes("대화 검색 속도 개선"),
+              docOx: document.documentElement.scrollWidth > window.innerWidth + 1,
+              dockOx: d.scrollWidth > d.clientWidth + 1,
+              svgCount: d.querySelectorAll("svg").length,
+              hitHead: dr.top < hr.bottom - 1,
+              hitComp: dr.bottom > cr.top + 1,
+              mineVisible: mr.top >= hr.bottom - 1 && mr.bottom <= dr.top + 1,
+              scrollH: sc.scrollHeight,
+              clientH: sc.clientHeight,
+            };
+          });
+          assert.equal(m.themeLight, theme === "light", `${tag} theme`);
+          assert.equal(m.oldLeft, false, `${tag} old topic`);
+          assert.equal(m.docOx, false, `${tag} doc overflow`);
+          assert.equal(m.dockOx, false, `${tag} dock overflow`);
+          assert.ok(m.svgCount >= 4, `${tag} svg=${m.svgCount}`);
+          assert.equal(m.hitHead, false, `${tag} hit head`);
+          assert.equal(m.hitComp, false, `${tag} hit compose`);
+          if (w >= 860) {
+            assert.equal(m.mineVisible, true, tag);
+            assert.ok(m.scrollH <= m.clientH + 1, `${tag} scroll ${m.scrollH}/${m.clientH}`);
+          }
+          checks++;
+        }
+        const dcf = await openGallery(p, "galleryDecision", 1120, 720, theme);
+        await dcf.locator("[data-testid='decision-option-keep-original'] [role='radio']").click();
+        assert.match(await dcf.getByTestId("decision-approve-btn").innerText(), /원본 유지 승인/);
+        await dcf.getByTestId("decision-triangulate-btn").click();
+        assert.match(await dcf.getByTestId("decision-triangulation-note").innerText(), /같은 선택/);
+        assert.ok(await dcf.getByTestId("decision-unverified").isVisible());
+        await dcf.getByTestId("decision-approve-btn").click();
+        assert.match(await dcf.getByTestId("decision-room-panel").innerText(), /실행됨/);
+        await dcf.getByTestId("decision-copy-prompt").click();
+        assert.match(await dcf.locator('.compose textarea[aria-label="메시지"]').inputValue(), /파일 보관 방식 결정/);
+        await dcf.getByTestId("decision-reopen-btn").click();
+        await dcf.getByTestId("decision-dismiss-btn").click();
+        assert.match(await dcf.getByTestId("decision-room-panel").innerText(), /취소됨/);
+        await dcf.getByTestId("decision-rerequest-btn").click();
+        assert.match(await dcf.getByTestId("decision-room-panel").innerText(), /선택 대기/);
+        checks++;
+      }
+    } finally {
+      await p.close();
+    }
+    await verifyFeatureMapLinks(keys.map(([k, title, row]) => [k, "mac", row, title, k]), true);
     return checks;
   };
   await index.goto(new URL("index.html", import.meta.url).href);
@@ -1797,7 +2048,7 @@ try {
       ...[...shots, ...steps, ...details].map(row => row[4]),
       ...map.map(row => row[7]).filter(Boolean),
     ]);
-    assert.equal(routes.length, 1738 + 526);
+    assert.equal(routes.length, 1742 + 530);
     const target = new URL("Nara-설정-비교.html", catalog);
     const previews = new Map();
     for (const href of routes) {
@@ -2072,7 +2323,7 @@ try {
   if (mode === "focused" && query === "pair") {
     const target = new URL("Nara-설정-비교.html", catalog);
     const { rows } = await index.evaluate(() => ({ rows: map }));
-    assert.equal(rows.length, 565);
+    assert.equal(rows.length, 569);
     for (const [line, dev, layout] of [[1032, "iPhone", "b"], [1033, "Android", "a"]]) {
       const row = rows.find(item => item[0].endsWith(" " + line + "행"));
       assert.ok(row, line + "행 누락");
@@ -2184,6 +2435,30 @@ try {
         scope: "focused-screen",
         fullCheckPassed: false,
         target: "menus",
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [summarizeError(error)],
+      }));
+      process.exitCode = 1;
+    }
+  } else if (hasFocusedTarget && query === "gallery") {
+    try {
+      const checks = await verifyGallery();
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: "gallery",
+        themes,
+        executedRuns: checks,
+        skipped: ["sizes", "routes", "unrelated-screens"],
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [],
+      }));
+    } catch (error) {
+      console.error(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: "gallery",
         elapsedMs: Math.round(performance.now() - startedAt),
         failures: [summarizeError(error)],
       }));
@@ -2349,7 +2624,7 @@ try {
       requestsCount: requests.length,
       coverage: audit,
     }));
-    assert.equal(rows.length, 565);
+    assert.equal(rows.length, 569);
     assert.equal(requestsCount, 43);
     const tabs = index.locator("#tabs button");
     assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈", "동작 대조"]);
@@ -2359,7 +2634,7 @@ try {
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1738);
+    assert.equal(screens.length, 1742);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -2400,7 +2675,7 @@ try {
       }
     }
     assert.deepEqual(seen, expected, "정본에서 구버전 홈을 제외한 모든 행을 피처맵과 대조합니다.");
-    assert.equal(jobs.length, 526 * themes.length);
+    assert.equal(jobs.length, 530 * themes.length);
     for (const prefix of composerPrefixes) {
       for (const purpose of composerPurposes) {
         const id = "+" + prefix + purpose;

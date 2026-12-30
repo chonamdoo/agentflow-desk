@@ -105,13 +105,20 @@ const params=new URLSearchParams(location.search)
 desktop['입력과 확인'].threadApprovals='대화칸 승인 목록 (45%)'
 handheld['입력과 확인'].threadApprovals='대화칸 승인 목록 (45%)'
 const onboarding={onboardTools:'도구 연결',onboardChecking:'도구 연결 · 확인 중',onboardNone:'도구 연결 · 준비된 도구 없음',onboardStatusError:'도구 연결 · 상태 확인 실패',onboardExtras:'음성과 알림 · 웹',onboardProject:'첫 프로젝트',onboardAdded:'첫 프로젝트 · 추가됨',onboardSaveError:'설정 저장 실패',onboardReopen:'설정에서 다시 열기'}
+const galleryScreens={gallerySwarm:'병렬 작업 묶음',galleryDraft:'초안 충돌 보호',galleryFirstRun:'작업 도구 설정 안내',galleryDecision:'보관 방식 선택'}
+const galleryMap={gallerySwarm:['chat','swarm'],galleryDraft:['threadEmpty','draft'],galleryFirstRun:['chat','firstRun'],galleryDecision:['chat','decision']}
 desktop['첫 실행']=onboarding
-const featureRows={"onboardTools":992,"onboardNone":992,"onboardProject":992,"onboardChecking":993,"onboardStatusError":993,"onboardAdded":994,"onboardSaveError":994,"onboardReopen":995,"onboardExtras":996,"menuBot":1006,"menuThread":1007,"menuProject":1008,"menuMessage":1009,"firstProject":1010}
+const featureRows={"onboardTools":992,"onboardNone":992,"onboardProject":992,"onboardChecking":993,"onboardStatusError":993,"onboardAdded":994,"onboardSaveError":994,"onboardReopen":995,"onboardExtras":996,"menuBot":1006,"menuThread":1007,"menuProject":1008,"menuMessage":1009,"firstProject":1010,"gallerySwarm":1041,"galleryDraft":1042,"galleryFirstRun":1043,"galleryDecision":1044}
 desktop['메뉴와 빈 상태']={menuBot:'봇 메뉴',menuThread:'대화 메뉴',menuProject:'프로젝트 메뉴',menuMessage:'메시지 메뉴',firstProject:'첫 프로젝트 안내'}
 handheld['메뉴와 빈 상태']={menuBot:'봇 메뉴',menuThread:'대화 메뉴',menuProject:'프로젝트 메뉴',menuMessage:'메시지 메뉴',firstProject:'첫 프로젝트 안내'}
 if(['action58','action916'].includes(params.get('screen')))params.set('screen','answerOne')
 if(params.get('screen')==='detail552')params.set('screen','answerChoices')
 if(params.get('screen')==='detail165')params.set('screen','answerTask')
+if(Object.hasOwn(galleryScreens,params.get('screen'))){
+ params.set('platform','mac')
+ params.delete('device')
+ if(!params.has('layout'))params.set('layout','b')
+}
 if(!params.has('platform')&&innerWidth<600){
  params.set('platform','phone')
  params.set('layout',/Android/i.test(navigator.userAgent)?'a':'b')
@@ -127,7 +134,7 @@ const reviewDetails={"상세 · 대화 입력":{"detail30":"새 대화","detail3
 function initialize(){
  isPhone=platform.value==='phone'||platform.value==='mobileWeb'
  screenPick.innerHTML=''
- for(const [group,items] of Object.entries({...isPhone?handheld:desktop,...platform.value==='mobileWeb'?{'첫 실행':onboarding}:{},...steps,...reviewDetails})){
+ for(const [group,items] of Object.entries({...isPhone?handheld:desktop,...platform.value==='mac'?{'갤러리 승인 시안':galleryScreens}:{},...platform.value==='mobileWeb'?{'첫 실행':onboarding}:{},...steps,...reviewDetails})){
  const o=document.createElement('optgroup');o.label=group
  for(const [v,t] of Object.entries(items))o.append(new Option(t,v))
  screenPick.append(o)
@@ -142,6 +149,7 @@ function syncLocation(){
  url.searchParams.set('screen',screenPick.value)
  if(screenPick.value!=='listen')url.searchParams.delete('recording')
  if(screenPick.value!=='threadApprovals')url.searchParams.delete('approvals')
+ if(screenPick.value!=='galleryFirstRun')url.searchParams.delete('details')
  const botScene=['menuBot','action579','action822'].includes(screenPick.value)
  if(!botScene&&!['action205','action580','action581','action582','action583','action695'].includes(screenPick.value))url.searchParams.delete('readOnly')
  if(!botScene){for(const k of ['botName','botConfirm','botOpen','botPaused','botApproval'])url.searchParams.delete(k)}
@@ -201,6 +209,12 @@ function draw(){
   options.set('screen',current==='onboardReopen'?isPhone?'prefs':'accounts':isPhone?'paired':'threadEmpty')
  }
  if(current==='threadApprovals'){options.set('approvalsView','1');const count=new URLSearchParams(location.search).get('approvals');if(count==='1'||count==='4')options.set('approvals',count)}
+ if(platform.value==='mac'&&Object.hasOwn(galleryMap,current)){
+  const [baseScreen,galleryId]=galleryMap[current]
+  options.set('screen',baseScreen)
+  options.set('gallery',galleryId)
+  if(current==='galleryFirstRun'&&new URLSearchParams(location.search).get('details')==='1')options.set('details','1')
+ }
  if(current==='listen'&&new URLSearchParams(location.search).get('recording')==='1')options.set('recording','1')
  const _qp=new URLSearchParams(location.search);if(['jump','action949','action950'].includes(current)){if(_qp.get('room')==='1')options.set('room','1');if(_qp.has('turns'))options.set('turns',_qp.get('turns'))}
  if(isPhone)options.set('phone',i?'ios':'android')
@@ -208,7 +222,7 @@ function draw(){
  frames.push({frame,area,shell,caption:fig.querySelector('figcaption span')})
  stage.append(fig)
  fit()
- frame.srcdoc=source.replace('<link rel="stylesheet" href="composer.css"><script src="composer.js"><\/script>','<link rel="stylesheet" href="composer.css"><link rel="stylesheet" href="thread-approvals.css"><link rel="stylesheet" href="popup-menus.css"><link rel="stylesheet" href="common-parts.css"><script src="composer.js"><\/script><script src="thread-approvals.js"><\/script><script src="popup-menus.js"><\/script><script src="icons.js"><\/script><script src="common-parts.js"><\/script><script defer src="onboarding.js"><\/script>').replace('<script>','<script>window.naraParams='+JSON.stringify(options.toString())+';')
+ frame.srcdoc=source.replace('<link rel="stylesheet" href="composer.css"><script src="composer.js"><\/script>','<link rel="stylesheet" href="composer.css"><link rel="stylesheet" href="thread-approvals.css"><link rel="stylesheet" href="popup-menus.css"><link rel="stylesheet" href="common-parts.css"><link rel="stylesheet" href="gallery-screens.css"><script src="composer.js"><\/script><script src="thread-approvals.js"><\/script><script src="popup-menus.js"><\/script><script src="icons.js"><\/script><script src="common-parts.js"><\/script><script defer src="onboarding.js"><\/script><script defer src="gallery-screens.js"><\/script>').replace('<script>','<script>window.naraParams='+JSON.stringify(options.toString())+';')
  }
  $('help').innerHTML=offline?'마지막으로 받은 내용을 유지합니다. 복구 후에도 초안은 직접 보내세요.':isPhone?'<a target="_blank" rel="noopener" href="https://developer.android.com/develop/ui/compose/components/navigation-bar">Material 3</a> · <a target="_blank" rel="noopener" href="https://developer.apple.com/design/human-interface-guidelines/tab-bars">Apple HIG</a>':comparable?'A · 앱으로 돌아가기　 B · 닫기　 Esc · 대화로 복귀':current==='tokens'||current==='cost'?'막대를 누르면 해당 날짜의 내역이 보입니다.':'왼쪽 아래에서 사용량과 설정을 열 수 있습니다.'
  fit()
