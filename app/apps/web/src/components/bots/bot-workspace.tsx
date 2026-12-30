@@ -5101,18 +5101,17 @@ export function BotWorkspace({
             예약 확인
           </DropdownMenuItem>
         ) : null}
-        {onToggleBotState ? (
-          <DropdownMenuItem
-            disabled={viewOnly}
-            onSelect={() =>
-              activeBot.status === "paused"
-                ? onToggleBotState(activeBot.botId, "active")
-                : requestPause(activeBot.botId)
-            }
-          >
-            {activeBot.status === "paused" ? "다시 켜기" : "이 봇 멈추기"}
-          </DropdownMenuItem>
-        ) : null}
+        <DropdownMenuItem
+          onSelect={() => {
+            flushSync(() => {
+              setInspectorOpen(true);
+              setInspectorTab("overview");
+            });
+            scrollInspectorTarget('[data-testid="inspector-toggle-bot-state"]');
+          }}
+        >
+          봇 설정
+        </DropdownMenuItem>
         {onDeleteBot ? (
           <>
             <DropdownMenuSeparator />
@@ -5566,23 +5565,22 @@ export function BotWorkspace({
                   >
                     확인 기준
                   </Button>
-                  {onToggleBotState ? (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      data-testid="bot-guidance-toggle-state-btn"
-                      disabled={viewOnly}
-                      onClick={() =>
-                        activeBot.status === "paused"
-                          ? onToggleBotState(activeBot.botId, "active")
-                          : requestPause(activeBot.botId)
-                      }
-                      className="max-md:min-h-[var(--sz-control-lg)]"
-                    >
-                      {activeBot.status === "paused" ? "다시 켜기" : "이 봇 멈추기"}
-                    </Button>
-                  ) : null}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="bot-guidance-settings-btn"
+                    onClick={() => {
+                      flushSync(() => {
+                        setInspectorOpen(true);
+                        setInspectorTab("overview");
+                      });
+                      scrollInspectorTarget('[data-testid="inspector-toggle-bot-state"]');
+                    }}
+                    className="max-md:min-h-[var(--sz-control-lg)]"
+                  >
+                    {activeBot.status === "paused" ? "봇 설정에서 관리" : "봇 설정 열기"}
+                  </Button>
                 </div>
                 <Button
                   type="button"

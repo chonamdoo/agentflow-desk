@@ -133,7 +133,25 @@ test("bot pause is scoped to the confirmed target and writes nothing on cancella
       const path = new URL(req.url()).pathname;
       if (req.method() === "PATCH" && path.startsWith("/api/bots/")) changes.push(path);
     });
-    const toggle = page.getByTestId("bot-guidance-toggle-state-btn");
+    await expect(page.getByTestId("bot-guidance-toggle-state-btn")).toHaveCount(0);
+    await page.getByTestId("ambient-actions").click();
+    const headerMenu = page.getByRole("menu");
+    await expect(headerMenu.getByText("이 봇 멈추기")).toHaveCount(0);
+    await expect(headerMenu.getByText("다시 켜기")).toHaveCount(0);
+    await expect(headerMenu.getByRole("menuitem", { name: "봇 설정" })).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    await page.locator('a[href="/bots/beta-sheet-bot"]').first().click({ button: "right" });
+    const ctxMenu = page.getByTestId("ds-context-menu");
+    await expect(ctxMenu).toBeVisible();
+    await expect(ctxMenu.getByText("이 봇 멈추기")).toHaveCount(0);
+    await expect(ctxMenu.getByText("다시 켜기")).toHaveCount(0);
+    await expect(ctxMenu.getByText("대화 열기")).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    await page.getByTestId("bot-guidance-settings-btn").click();
+    await expect(page.getByTestId("bot-inspector")).toBeVisible();
+    const toggle = page.getByTestId("inspector-toggle-bot-state");
     const sheet = page.getByTestId("bot-pause-dialog");
     await toggle.click();
     await assertSheetBoundsAndCloseHit(sheet, false);
@@ -169,11 +187,6 @@ test("bot pause is scoped to the confirmed target and writes nothing on cancella
     await sheet.getByRole("button", { name: /^(취소|Cancel)$/ }).click();
     await expect(sheet).toBeHidden();
     await expect(toggle).toBeFocused();
-    await page.locator('a[href="/bots/beta-sheet-bot"]').first().click({ button: "right" });
-    await page.getByTestId("ds-context-menu").getByText("이 봇 멈추기").click();
-    await expect(sheet).toContainText("beta-sheet-bot");
-    await page.keyboard.press("Escape");
-    await expect(sheet).toBeHidden();
     expect(changes).toEqual([]);
 
     await toggle.click();

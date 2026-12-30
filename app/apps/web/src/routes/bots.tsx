@@ -1559,10 +1559,11 @@ function ScopedBotsPage({
             b.botId === botId ? { ...b, status: nextState === "paused" ? "paused" : "idle" } : b,
           ),
         );
+        void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
         triggerRefresh();
       });
     },
-    [setDispatchError, triggerRefresh],
+    [queryClient, setDispatchError, triggerRefresh],
   );
 
   const pageAuthEpochRef = useRef(getComposerDraftAuthEpoch());
