@@ -101,9 +101,8 @@ use crate::room_name_edit::{ROOM_NAME_REQUIRED_MESSAGE, RoomEdit, RoomNameEdit};
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
     SharedChatTextSelection, context_menu_divider, context_menu_item_styled,
-    context_menu_scroll_container, context_menu_scroll_to_active, context_menu_section_label,
-    excerpt_for_followup, make_block_id, matches_chat_search, render_copy_chip,
-    selection_highlight_color, wrap_menu_index,
+    context_menu_scroll_to_active, context_menu_section_label, excerpt_for_followup, make_block_id,
+    matches_chat_search, render_copy_chip, selection_highlight_color, wrap_menu_index,
 };
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, danger_pill_colors,

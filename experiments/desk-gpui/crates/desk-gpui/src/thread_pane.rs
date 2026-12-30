@@ -92,8 +92,7 @@ use crate::selectable_text::{
     SharedChatTextSelection, context_menu_divider, context_menu_item_styled,
     context_menu_scroll_container, context_menu_scroll_to_active, context_menu_section_label,
     excerpt_for_followup, make_block_id, matches_chat_search, render_copy_chip,
-    selection_highlight_color, wrap_menu_index,
-    render_copy_chip, render_labeled_copy_chip, selection_highlight_color,
+    render_labeled_copy_chip, selection_highlight_color, wrap_menu_index,
 };
 use crate::task_pane::normalize_session_title;
 use crate::theme::{
