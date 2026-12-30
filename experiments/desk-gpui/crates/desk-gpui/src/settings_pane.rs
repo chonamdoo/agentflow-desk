@@ -688,10 +688,31 @@ impl NotificationCategoryKey {
 
     fn label(self, lang: NaraDisplayLang) -> &'static str {
         match self {
-            Self::NeedsYou => lang.text("승인 · 질문", "Approvals and questions"),
-            Self::Failure => lang.text("실패 · 오류", "Failures and errors"),
+            Self::NeedsYou => lang.text("확인 필요", "Needs you"),
+            Self::Failure => lang.text("실패", "Failures"),
             Self::Factory => lang.text("팩토리 활동", "Factory activity"),
-            Self::Automation => lang.text("자동화 실행", "Automation runs"),
+            Self::Automation => lang.text("자동화", "Automations"),
+        }
+    }
+
+    fn description(self, lang: NaraDisplayLang) -> &'static str {
+        match self {
+            Self::NeedsYou => lang.text(
+                "병합해야 하는 PR, 확인이 필요한 결정, 충돌, 예산 보류 항목이에요.",
+                "PRs to merge, decisions that need review, conflicts, and items held at budget.",
+            ),
+            Self::Failure => lang.text(
+                "내 대화의 실행 실패, 회귀, 정리하지 못한 작업 폴더예요.",
+                "Failed runs in your conversations, regressions, and worktrees that could not be cleaned up.",
+            ),
+            Self::Factory => lang.text(
+                "자체 결정, 리뷰·병합한 PR, 팩토리 실행 실패, 일일 요약이에요.",
+                "Autonomous decisions, PRs reviewed or merged, factory run failures, and daily digests.",
+            ),
+            Self::Automation => lang.text(
+                "자동화 실행 결과와 분류 결정이에요.",
+                "Automation run results and triage decisions.",
+            ),
         }
     }
 
@@ -6622,97 +6643,120 @@ this.spawn_computer_action(cx, async move {
         let mut col = render_section_stack();
 
         let notif = self.settings.notifications.clone();
-        let mut notif_card = Self::render_section_card(
+        let on_label = UiCopyKey::SettingsToggleOn.text(lang);
+        let off_label = UiCopyKey::SettingsToggleOff.text(lang);
+        let web_notif_card = Self::render_section_card(
             palette,
-            lang.text("알림 설정 (웹 전용)", "Notifications (web only)"),
+            lang.text("웹 알림", "Web notifications"),
+            Some(lang.text(
+                "이 서버에 연결한 웹에서만 적용돼요.",
+                "Applies only to web sessions connected to this server.",
+            )),
+        )
+        .child(Self::render_setting_row(
+            palette,
+            lang.text("앱 안 알림", "In-app notifications"),
             Some(
-                lang.text("웹 콘솔의 토스트, 시스템 알림, 경고음, 알림 카테고리를 설정합니다. Mac 앱에는 아직 적용되지 않으며 서버 설정에만 저장됩니다.", "Set toasts, system notifications, sounds, and notification categories for the web console. They don't apply to the Mac app yet and are only saved in the server settings."),
-            ),
-        );
-        notif_card = notif_card
-            .child(Self::render_setting_row(
-                palette,
-                lang.text("인앱 토스트 알림", "In-app toasts"),
-                None,
-                Self::render_toggle_button(
-                    "settings-notif-toasts",
-                    notif.toasts,
-                    lang.text("켜짐", "On"),
-                    lang.text("꺼짐", "Off"),
-                    palette,
-                    |this, _, cx| {
-                        let next = !this.settings.notifications.toasts;
-                        this.settings.notifications.toasts = next;
-                        this.dispatch_settings_patch(
-                            json!({ "notifications": { "toasts": next } }),
-                        );
-                        cx.notify();
-                    },
-                    cx,
-                ),
-            ))
-            .child(Self::render_setting_row(
-                palette,
                 lang.text(
-                    "시스템 알림 (창 비활성 시 · 웹 전용)",
-                    "System notifications (when the window is inactive · web only)",
-                ),
-                None,
-                Self::render_toggle_button(
-                    "settings-notif-browser",
-                    notif.browser,
-                    lang.text("켜짐", "On"),
-                    lang.text("꺼짐", "Off"),
-                    palette,
-                    |this, _, cx| {
-                        let next = !this.settings.notifications.browser;
-                        this.settings.notifications.browser = next;
-                        this.dispatch_settings_patch(
-                            json!({ "notifications": { "browser": next } }),
-                        );
-                        cx.notify();
-                    },
-                    cx,
-                ),
-            ))
-            .child(Self::render_setting_row(
+                    "웹 화면 안에서 알림을 보여 줘요.",
+                    "Shows notifications inside the web view.",
+                )
+                .to_string(),
+            ),
+            Self::render_toggle_button(
+                "settings-notif-toasts",
+                notif.toasts,
+                on_label,
+                off_label,
                 palette,
-                lang.text("알림음 (웹 전용)", "Notification sound (web only)"),
-                None,
-                Self::render_toggle_button(
-                    "settings-notif-sound",
-                    notif.sound,
-                    lang.text("켜짐", "On"),
-                    lang.text("꺼짐", "Off"),
-                    palette,
-                    |this, _, cx| {
-                        let next = !this.settings.notifications.sound;
-                        this.settings.notifications.sound = next;
-                        this.dispatch_settings_patch(json!({ "notifications": { "sound": next } }));
-                        cx.notify();
-                    },
-                    cx,
-                ),
-            ));
-        let mut cat_row = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
-        for category in NotificationCategoryKey::ALL {
-            let cat_id = category.as_str();
-            let cat_label = category.label(lang);
-            let on = category.get(&notif.categories);
-            cat_row = cat_row.child(Self::render_toggle_button_with_disabled(
-                format!("settings-notif-cat-{cat_id}"),
-                on,
-                (cat_label, cat_label),
-                self.notification_category_disabled(category),
-                palette,
-                move |this, _, cx| {
-                    this.toggle_notification_category(category, cx);
+                |this, _, cx| {
+                    let next = !this.settings.notifications.toasts;
+                    this.settings.notifications.toasts = next;
+                    this.dispatch_settings_patch(json!({ "notifications": { "toasts": next } }));
+                    cx.notify();
                 },
                 cx,
+            ),
+        ))
+        .child(Self::render_setting_row(
+            palette,
+            lang.text("시스템 알림", "System notifications"),
+            Some(
+                lang.text(
+                    "다른 창을 보고 있을 때 브라우저 시스템 알림을 보내요.",
+                    "Sends browser system notifications when the web window is unfocused.",
+                )
+                .to_string(),
+            ),
+            Self::render_toggle_button(
+                "settings-notif-browser",
+                notif.browser,
+                on_label,
+                off_label,
+                palette,
+                |this, _, cx| {
+                    let next = !this.settings.notifications.browser;
+                    this.settings.notifications.browser = next;
+                    this.dispatch_settings_patch(json!({ "notifications": { "browser": next } }));
+                    cx.notify();
+                },
+                cx,
+            ),
+        ))
+        .child(Self::render_setting_row(
+            palette,
+            lang.text("알림음", "Notification sound"),
+            Some(
+                lang.text(
+                    "승인 요청이나 질문이 오면 짧은 알림음을 울려요.",
+                    "Plays a short chime when an approval or question arrives.",
+                )
+                .to_string(),
+            ),
+            Self::render_toggle_button(
+                "settings-notif-sound",
+                notif.sound,
+                on_label,
+                off_label,
+                palette,
+                |this, _, cx| {
+                    let next = !this.settings.notifications.sound;
+                    this.settings.notifications.sound = next;
+                    this.dispatch_settings_patch(json!({ "notifications": { "sound": next } }));
+                    cx.notify();
+                },
+                cx,
+            ),
+        ));
+        let mut cat_card = Self::render_section_card(
+            palette,
+            lang.text("알림 받을 항목", "Notify me about"),
+            Some(lang.text(
+                "웹과 모바일에 함께 쓰이는 분류예요. 항목이나 채널을 꺼도 승인 대기와 확인함은 그대로 남아요.",
+                "Shared by web and mobile. Turning off a category or channel keeps pending approvals and the inbox.",
+            )),
+        );
+        for category in NotificationCategoryKey::ALL {
+            let cat_id = category.as_str();
+            let on = category.get(&notif.categories);
+            cat_card = cat_card.child(Self::render_setting_row(
+                palette,
+                category.label(lang),
+                Some(category.description(lang).to_string()),
+                Self::render_toggle_button_with_disabled(
+                    format!("settings-notif-cat-{cat_id}"),
+                    on,
+                    (on_label, off_label),
+                    self.notification_category_disabled(category),
+                    palette,
+                    move |this, _, cx| {
+                        this.toggle_notification_category(category, cx);
+                    },
+                    cx,
+                ),
             ));
         }
-        notif_card = notif_card.child(cat_row);
-        col = col.child(notif_card);
+        col = col.child(web_notif_card).child(cat_card);
 
         let ig = self.settings.image_generation.clone();
         let mut img_card = Self::render_section_card(

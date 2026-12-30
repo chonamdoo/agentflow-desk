@@ -205,8 +205,9 @@ export const enSettings = {
   "settings.general.themeDark": "Dark",
   "settings.general.themeLight": "Light",
   "settings.general.themeSystem": "System",
-  "settings.general.language": "Language",
-  "settings.general.languageHelp": "Display language for the Nara interface.",
+  "settings.general.language": "Display language",
+  "settings.general.languageHelp":
+    "Applies to menus and notices on screens using this server. Does not change dictation or AI response language.",
   "settings.general.languageEn": "English",
   "settings.general.languageKo": "한국어",
   "settings.general.followupsTitle": "Follow-up prompts",
@@ -479,34 +480,37 @@ export const enSettings = {
   "settings.updates.guideConfirm": "OK",
   "settings.updates.guideClose": "Close",
   "settings.updates.sidebarNotice": "New version {version}",
-  "settings.notifications.title": "Notifications",
-  "settings.notifications.desc": "How Nara tells you something is waiting.",
-  "settings.notifications.toasts": "Toasts",
+  "settings.notifications.title": "Web notification channels",
+  "settings.notifications.desc":
+    "Channel choices are saved on this server. System permission and tests apply only to this browser.",
+  "settings.notifications.toasts": "In-app notifications",
   "settings.notifications.toastsHelp":
-    "In-app toasts for new inbox items in the categories below. Several at once become one toast.",
+    "Shows in-app notifications for new inbox items in the categories below. Several at once are grouped into one.",
   "settings.notifications.notifyAbout": "Notify me about",
   "settings.notifications.notifyAboutHelp":
-    "For toasts and desktop notifications. Approvals and questions always notify; everything still lands in the inbox.",
+    "Shared by web and mobile. Turning off a category or channel keeps pending approvals and the inbox.",
   "settings.notifications.catNeedsYou": "Needs you",
   "settings.notifications.catNeedsYouHelp":
-    "PRs that need a human merge, factory decisions that need review, conflicts, and factory items held at their budget limit.",
+    "PRs to merge, decisions that need review, conflicts, and items held at budget.",
   "settings.notifications.catFailure": "Failures",
   "settings.notifications.catFailureHelp":
-    "Your sessions' failed runs, regressions, and worktrees that could not be removed.",
+    "Failed runs in your conversations, regressions, and worktrees that could not be cleaned up.",
   "settings.notifications.catFactory": "Factory activity",
   "settings.notifications.catFactoryHelp":
-    "What the factory handles itself: its decisions, the PRs it reviews and merges, its sessions' failures, the daily digest.",
+    "Autonomous decisions, PRs reviewed or merged, factory run failures, and daily digests.",
   "settings.notifications.catAutomation": "Automations",
-  "settings.notifications.catAutomationHelp": "Automation results and triage decisions.",
-  "settings.notifications.sound": "Sound when an agent needs you",
-  "settings.notifications.soundHelp":
-    "A short chime when an approval or a question arrives, even in the background.",
+  "settings.notifications.catAutomationHelp": "Automation run results and triage decisions.",
+  "settings.notifications.sound": "Notification sound",
+  "settings.notifications.soundHelp": "Plays a short chime when an approval or question arrives.",
   "settings.notifications.test": "Test",
-  "settings.notifications.browser": "Browser notifications",
-  "settings.notifications.blocked": "Blocked in your browser settings.",
+  "settings.notifications.browser": "System notifications",
+  "settings.notifications.blocked":
+    "Notifications are blocked in this browser. Allow them in your browser settings to use system notifications.",
   "settings.notifications.tabUnfocused": "Shown when the Nara tab isn't focused.",
-  "settings.notifications.allow": "Allow",
+  "settings.notifications.allow": "Allow in this browser",
   "settings.notifications.sendTest": "Send a test notification",
+  "settings.notifications.sendTestHelp":
+    "Checked on this device only. Does not create a real approval or model call.",
   "settings.notifications.testTitle": "Approval needed",
   "settings.github.title": "GitHub",
   "settings.github.desc":

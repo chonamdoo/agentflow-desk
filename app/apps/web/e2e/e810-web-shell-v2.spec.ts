@@ -338,7 +338,7 @@ test("settings overlay restores the saved language offline and persists a retry 
     ).toHaveAttribute("aria-pressed", "true");
     await expect(target.locator("html")).toHaveAttribute("lang", lang);
     await expect(
-      target.getByText(lang === "ko" ? "언어" : "Language", { exact: true }),
+      target.getByText(lang === "ko" ? "표시 언어" : "Display language", { exact: true }),
     ).toBeVisible();
     expect(
       await target.evaluate(
