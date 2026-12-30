@@ -236,6 +236,18 @@ class SnapshotCoalescing3309Test {
     }
 
     @Test
+    fun etagCacheEvictsLeastRecentlyUsedByBytesAndRefusesOversizedEntry() {
+        val cache = SharedSnapshotFetcher<String, String, Unit>(maxCacheBytes = 100L)
+        fun kept() = listOf("a", "b", "c").filter { cache.readCachedEtag(it, 0L) != null }
+        cache.storeEtag("a", 0L, "1", "a", 40L)
+        cache.storeEtag("b", 0L, "1", "b", 40L)
+        cache.storeEtag("c", 0L, "1", "c", 40L)
+        assertEquals(listOf("b", "c"), kept())
+        cache.storeEtag("c", 0L, "2", "c", 101L)
+        assertEquals(listOf("b"), kept())
+    }
+
+    @Test
     fun mutationAndForceFreshNeverJoinPreMutationInFlightRequest() = runTest {
         val h = host()
         val hosts = SwitchableHostRepo(h, "tok_a")

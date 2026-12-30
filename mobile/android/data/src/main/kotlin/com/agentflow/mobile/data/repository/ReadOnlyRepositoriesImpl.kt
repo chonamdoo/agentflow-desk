@@ -546,6 +546,7 @@ class QuickInstructionRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val api: AgentFlowApiService,
     private val registry: ActiveHostRegistry,
+    private val sessionCache: SessionDetailCache = SessionDetailCache(registry),
 ) : QuickInstructionRepository {
 
     override suspend fun recentProjectMaterial(host: HostProfile, projectId: String): Result<RecentProjectMaterial?> = runSuspendCatching {
@@ -617,7 +618,7 @@ class QuickInstructionRepositoryImpl @Inject constructor(
     }
 
     override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = runSuspendCatching {
-        fetchSessionDetailWithSnapshot(hostRepository, api, sessionId)
+        fetchSessionDetailWithSnapshot(hostRepository, api, sessionCache, sessionId)
     }
 
     override suspend fun loadModels(sessionId: String): Result<List<ChatModelOption>> = runSuspendCatching {
@@ -770,12 +771,13 @@ class ProjectSessionRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val api: AgentFlowApiService,
     private val conflictApi: WorktreeConflictApi?,
+    private val sessionCache: SessionDetailCache = SessionDetailCache(ActiveHostRegistry()),
 ) : ProjectSessionRepository {
 
     constructor(hostRepository: HostConnectionRepository, api: AgentFlowApiService) : this(hostRepository, api, null)
 
     override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = runSuspendCatching {
-        fetchSessionDetailWithSnapshot(hostRepository, api, sessionId)
+        fetchSessionDetailWithSnapshot(hostRepository, api, sessionCache, sessionId)
     }
 
     override suspend fun loadSessionAround(sessionId: String, itemId: String): Result<ProjectSessionDetail> = runSuspendCatching {
@@ -792,7 +794,7 @@ class ProjectSessionRepositoryImpl @Inject constructor(
         } catch (_: Throwable) {
             emptyList()
         }
-        withLinkedCardState(api, DeskMappers.mapSessionWindow(body, sessionId, queuedMessages))
+        withLinkedCardState(api, sessionCache, DeskMappers.mapSessionWindow(body, sessionId, queuedMessages))
     }
 
     override suspend fun loadWorktreeConflicts(
@@ -1059,11 +1061,18 @@ class ProjectSessionRepositoryImpl @Inject constructor(
 private suspend fun fetchSessionDetailWithSnapshot(
     hostRepository: HostConnectionRepository,
     api: AgentFlowApiService,
+    cache: SessionDetailCache,
     sessionId: String,
 ): ProjectSessionDetail {
     hostRepository.requireHost()
-    val body = sessionBody(api.getSessionDetail(sessionId))
-    return withLinkedCardState(api, DeskMappers.mapSessionDetail(body, sessionId))
+    val detail = cache.details.revalidate(
+        key = cache.binding()?.let { SessionDetailCache.Key(it, sessionId) },
+        fetch = { api.getSessionDetail(sessionId) },
+        fetchIfNoneMatch = { etag -> api.getSessionDetailIfNoneMatch(sessionId, etag) },
+        weigh = { response -> response.raw().body?.contentLength()?.takeIf { it >= 0L } ?: Long.MAX_VALUE },
+        decode = { response -> DeskMappers.mapSessionDetail(sessionBody(response), sessionId) },
+    )
+    return withLinkedCardState(api, cache, detail)
 }
 
 private fun <T> sessionBody(response: retrofit2.Response<T>): T {
@@ -1081,21 +1090,29 @@ private fun <T> sessionBody(response: retrofit2.Response<T>): T {
     return body
 }
 
-private suspend fun withLinkedCardState(api: AgentFlowApiService, detail: ProjectSessionDetail): ProjectSessionDetail {
+private suspend fun withLinkedCardState(
+    api: AgentFlowApiService,
+    cache: SessionDetailCache,
+    detail: ProjectSessionDetail,
+): ProjectSessionDetail {
     val afRun = detail.session.afRun?.takeIf { it.isNotBlank() }
         ?: return detail.copy(hasResolvedCardState = detail.session.linkedCardState != null)
-    val snapResponse = try {
-        api.getSnapshot()
+    val cardStates = try {
+        cache.cardStates.revalidate(
+            key = cache.binding(),
+            fetch = { api.getSnapshot() },
+            fetchIfNoneMatch = { etag -> api.getSnapshotIfNoneMatch(etag) },
+            decode = { response ->
+                DeskMappers.mapAfRunCardStates(checkNotNull(response.body()?.takeIf { response.isSuccessful }).af)
+            },
+        )
     } catch (e: CancellationException) {
         throw e
     } catch (_: Throwable) {
-        null
+        return detail.copy(hasResolvedCardState = detail.session.linkedCardState != null)
     }
-    val snapBody = snapResponse?.takeIf { it.isSuccessful }?.body()
-        ?: return detail.copy(hasResolvedCardState = detail.session.linkedCardState != null)
-    val resolvedCardState = DeskMappers.mapAfRunCardStates(snapBody.af)[afRun]
     return detail.copy(
-        session = detail.session.copy(linkedCardState = resolvedCardState),
+        session = detail.session.copy(linkedCardState = cardStates[afRun]),
         hasResolvedCardState = true,
     )
 }

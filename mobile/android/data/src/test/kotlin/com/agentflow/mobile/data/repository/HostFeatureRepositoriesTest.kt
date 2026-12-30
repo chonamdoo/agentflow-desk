@@ -13,6 +13,7 @@ import com.agentflow.mobile.core.model.ProviderId
 import kotlinx.collections.immutable.persistentListOf
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
@@ -23,8 +24,10 @@ import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.network.dto.BotChatMessageDto
 import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
@@ -55,6 +58,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
@@ -204,6 +208,82 @@ class HostFeatureRepositoriesTest {
             assertEquals(listOf("t-2"), detail.completionChecks.single().autoTurnIds)
             assertEquals(1, server.requestCount)
             assertEquals("/api/sessions/s-1", server.takeRequest().path)
+        }
+    }
+
+    @Test
+    fun unchangedSessionPollReusesDecodedDetailAndNoStoreDropsIt() = runTest {
+        MockWebServer().use { server ->
+            val hosts = FakeHostRepository()
+            val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token", "h", 1L) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val repo = ProjectSessionRepositoryImpl(hosts, api, null, SessionDetailCache(registry))
+            fun session(title: String) = MockResponse().setHeader("ETag", "\"$title\"").setBody(
+                """{"session":{"id":"s-1","projectId":"p-1","title":"$title","status":"running","provider":"local-llm","afRun":"run-1"},
+                    "items":[{"sessionId":"s-1","turnId":"t-1","position":0,"item":{"id":"m-1","kind":"assistant_message","text":"$title"}}]}""",
+            )
+            fun snapshot() = MockResponse().setHeader("ETag", "W/\"snap\"")
+                .setBody("""{"serverVersion":"1","generatedAt":"t","af":{"runs":[{"run":"run-1","card_state":"BLOCKED"}]}}""")
+            val notModified = MockResponse().setResponseCode(304)
+            suspend fun poll(vararg responses: MockResponse): Pair<ProjectSessionDetail, List<String?>> {
+                responses.forEach(server::enqueue)
+                val detail = repo.loadSession("s-1").getOrThrow()
+                return detail to responses.map { server.takeRequest().getHeader("If-None-Match") }
+            }
+
+            val (first, firstTags) = poll(session("v1"), snapshot())
+            val (second, secondTags) = poll(notModified, notModified)
+            assertEquals(listOf(null, null), firstTags)
+            assertEquals(listOf("\"v1\"", "W/\"snap\""), secondTags)
+            assertSame(first.messages, second.messages)
+            assertEquals(CardState.BLOCKED, second.session.linkedCardState)
+            assertEquals(first, second)
+
+            val (third, thirdTags) = poll(session("v2").setHeader("Cache-Control", "no-store"), notModified)
+            val (fourth, fourthTags) = poll(session("v3"), notModified)
+            assertEquals("\"v1\"", thirdTags.first())
+            assertEquals("v2", third.session.title)
+            assertNull(fourthTags.first())
+            assertEquals("v3", fourth.session.title)
+        }
+    }
+
+    @Test
+    fun changedCredentialOrHostNeverReusesCachedSessionDetail() = runTest {
+        MockWebServer().use { first ->
+            MockWebServer().use { second ->
+                val registry = ActiveHostRegistry()
+                fun connect(server: MockWebServer, token: String) =
+                    registry.update(server.url("/").toString().trimEnd('/'), token, "h", 1L)
+                val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+                val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+                val repo = ProjectSessionRepositoryImpl(FakeHostRepository(), api, null, SessionDetailCache(registry))
+                fun session(title: String) = MockResponse().setHeader("ETag", "\"$title\"")
+                    .setBody("""{"session":{"id":"s-1","projectId":"p-1","title":"$title","status":"idle","provider":"local-llm"}}""")
+                suspend fun title() = repo.loadSession("s-1").getOrThrow().session.title
+
+                connect(first, "token-a")
+                first.enqueue(session("a"))
+                assertEquals("a", title())
+                assertNull(first.takeRequest().getHeader("If-None-Match"))
+
+                connect(first, "token-b")
+                first.enqueue(session("b"))
+                assertEquals("b", title())
+                assertNull(first.takeRequest().getHeader("If-None-Match"))
+
+                first.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        connect(second, "token-b")
+                        return MockResponse().setResponseCode(304)
+                    }
+                }
+                second.enqueue(session("c"))
+                assertEquals("c", title())
+                assertEquals("\"b\"", first.takeRequest().getHeader("If-None-Match"))
+                assertNull(second.takeRequest().getHeader("If-None-Match"))
+            }
         }
     }
 
