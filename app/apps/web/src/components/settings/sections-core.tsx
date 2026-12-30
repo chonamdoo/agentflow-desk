@@ -91,7 +91,7 @@ export function GeneralSettings() {
   const utilityAuto = settings.utilityModel.provider === "auto";
   const preference = useThemeStore((s) => s.preference);
   const setPreference = useThemeStore((s) => s.setPreference);
-  const { lang, setLanguage, t } = useI18n();
+  const { lang, t } = useI18n();
   return (
     <>
       <SettingsSection title={t("settings.general.appearance")}>
@@ -116,10 +116,7 @@ export function GeneralSettings() {
           <Segmented<UiLanguage>
             testId="language-selector"
             value={lang}
-            onChange={(v) => {
-              setLanguage(v);
-              update({ appearance: { language: v } });
-            }}
+            onChange={(v) => update({ appearance: { language: v } })}
             options={[
               { value: "en", label: t("settings.general.languageEn") },
               { value: "ko", label: t("settings.general.languageKo") },

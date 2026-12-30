@@ -682,96 +682,102 @@ describe("useSettings mutation sequence", () => {
     }
   });
 
-  it("keeps the newest confirmed language after late failures or a failed refetch", async () => {
+  async function languageSettings(offline = false) {
     const client = createMockClient();
-    const baseSnap = await client.getSnapshot();
-    const koSettings: Settings = {
-      ...baseSnap.settings,
-      appearance: { ...baseSnap.settings.appearance, language: "ko" },
-    };
-    const enSettings: Settings = {
-      ...baseSnap.settings,
-      appearance: { ...baseSnap.settings.appearance, language: "en" },
-    };
-    let serverSettings: Settings = koSettings;
-    let failSnapshot = false;
-    const toastErrorSpy = vi.spyOn(toast, "error").mockImplementation(() => "");
-    vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
-      if (failSnapshot) throw new Error("network down");
-      return { ...baseSnap, settings: serverSettings };
+    const base = await client.getSnapshot();
+    const settings = (language: "ko" | "en"): Settings => ({
+      ...base.settings,
+      appearance: { ...base.settings.appearance, language },
     });
-
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-    });
-    const root = createRootRoute({
-      component: () => (
-        <>
-          <LiveEffects />
-          <GeneralSettings />
-        </>
-      ),
-    });
-    const router = createRouter({
-      routeTree: root,
-      history: createMemoryHistory({ initialEntries: ["/"], initialIndex: 0 }),
-    });
-    render(
-      <ClientProvider client={client}>
-        <QueryClientProvider client={queryClient}>
-          <TooltipProvider>
-            <RouterProvider router={router} />
-          </TooltipProvider>
-        </QueryClientProvider>
-      </ClientProvider>,
+    const ko = settings("ko");
+    const en = settings("en");
+    const snapshot = vi.spyOn(client, "getSnapshot").mockResolvedValue({ ...base, settings: ko });
+    if (offline) snapshot.mockRejectedValue(new Error("offline"));
+    const update = vi.spyOn(client, "updateSettings");
+    const error = vi.spyOn(toast, "error").mockImplementation(() => "");
+    useLocaleStore.getState().setLanguage("ko");
+    const { queryClient } = renderWithClient(
+      <>
+        <LiveEffects />
+        <GeneralSettings />
+      </>,
+      client,
+      { withRouter: true },
     );
-
     const selector = await screen.findByTestId("language-selector");
-    const enButton = within(selector).getByRole("button", { name: "English" });
-    const koButton = within(selector).getByRole("button", { name: "한국어" });
-    await waitFor(() => expect(koButton.getAttribute("aria-pressed")).toBe("true"));
+    const english = within(selector).getByRole("button", { name: "English" });
+    const korean = within(selector).getByRole("button", { name: "한국어" });
+    await waitFor(() => expect(queryClient.isFetching({ queryKey: snapshotKey })).toBe(0));
+    expect(korean.getAttribute("aria-pressed")).toBe("true");
+    const settled = (count = 0) => waitFor(() => expect(queryClient.isMutating()).toBe(count));
+    return { queryClient, base, ko, en, snapshot, update, error, english, korean, settled };
+  }
 
-    let rejectLanguage!: (err: Error) => void;
-    const pending = () =>
-      new Promise<Settings>((_, reject) => {
-        rejectLanguage = reject;
-      });
-    const update = vi
-      .spyOn(client, "updateSettings")
-      .mockImplementationOnce(pending)
-      .mockResolvedValueOnce(koSettings)
-      .mockImplementationOnce(pending)
-      .mockRejectedValueOnce(new Error("network down"));
-
-    fireEvent.click(enButton);
-    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
-    fireEvent.click(koButton);
-    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
-    await act(async () => {
-      rejectLanguage(new ApiRequestError(409, "conflict", "late save"));
-    });
-    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
-    expect(toastErrorSpy).not.toHaveBeenCalled();
-    expect(document.documentElement.lang).toBe("ko");
-
-    fireEvent.click(enButton);
+  it("keeps a pending preview and a later successful save when older writes fail", async () => {
+    const { update, error, english, korean, en, snapshot, base, settled } =
+      await languageSettings();
+    const first = Promise.withResolvers<Settings>();
+    const second = Promise.withResolvers<Settings>();
+    const last = Promise.withResolvers<Settings>();
+    update
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockReturnValueOnce(last.promise);
+    fireEvent.click(english);
+    expect(document.documentElement.lang).toBe("en");
+    fireEvent.click(korean);
+    fireEvent.click(english);
     await waitFor(() => expect(update).toHaveBeenCalledTimes(3));
+    await act(async () => first.reject(new ApiRequestError(409, "conflict", "late save")));
+    await settled(2);
+    expect(document.documentElement.lang).toBe("en");
+    snapshot.mockResolvedValue({ ...base, settings: en });
+    await act(async () => last.resolve(en));
+    await settled(1);
+    await act(async () => second.reject(new Error("older save")));
+    await settled();
+    expect(error).not.toHaveBeenCalled();
+    expect(document.documentElement.lang).toBe("en");
+  });
+
+  it("uses the other window's language and keeps the last success if refresh fails", async () => {
+    const { queryClient, base, en, ko, update, snapshot, error, english, korean, settled } =
+      await languageSettings();
+    const saving = Promise.withResolvers<Settings>();
+    update.mockReturnValueOnce(saving.promise);
+    fireEvent.click(english);
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
     await act(async () => {
-      serverSettings = enSettings;
-      queryClient.setQueryData<Snapshot>(snapshotKey, { ...baseSnap, settings: enSettings });
-      rejectLanguage(new ApiRequestError(409, "conflict", "saved in another window"));
+      snapshot.mockResolvedValue({ ...base, settings: en });
+      queryClient.setQueryData<Snapshot>(snapshotKey, { ...base, settings: en });
+      saving.reject(new ApiRequestError(409, "conflict", "saved in another window"));
     });
-    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+    await settled();
     expect(document.documentElement.lang).toBe("en");
 
-    failSnapshot = true;
-    fireEvent.click(koButton);
-    await waitFor(() => expect(update).toHaveBeenCalledTimes(4));
-    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
-    expect(enButton.getAttribute("aria-pressed")).toBe("true");
+    snapshot.mockRejectedValue(new Error("network down"));
+    const retry = Promise.withResolvers<Settings>();
+    update.mockResolvedValueOnce(ko).mockReturnValueOnce(retry.promise);
+    fireEvent.click(korean);
+    fireEvent.click(english);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(3));
+    await settled(1);
     expect(document.documentElement.lang).toBe("en");
-    expect(toastErrorSpy).toHaveBeenLastCalledWith(t("settings.saveError"), expect.anything());
-    expect(useLocaleStore.getState().language).toBe("en");
-    expect(JSON.parse(localStorage.getItem("agentflow.locale") ?? "{}").state.language).toBe("en");
+    await act(async () => retry.reject(new Error("network down")));
+    await settled();
+    expect(document.documentElement.lang).toBe("ko");
+    expect(korean.getAttribute("aria-pressed")).toBe("true");
+    expect(error).toHaveBeenLastCalledWith(t("settings.saveError"), expect.anything());
+    expect(JSON.parse(localStorage.getItem("agentflow.locale") ?? "{}").state.language).toBe("ko");
+  });
+
+  it("restores the local language if no server snapshot has arrived", async () => {
+    const { update, english, settled } = await languageSettings(true);
+    update.mockRejectedValueOnce(new Error("offline"));
+    fireEvent.click(english);
+    expect(document.documentElement.lang).toBe("en");
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    await settled();
+    expect(document.documentElement.lang).toBe("ko");
   });
 });

@@ -211,7 +211,7 @@ export function SidebarFooter({
   const openShortcuts = useUiStore((s) => s.setShortcutsOpen);
   const setUsageOverlayOpen = useUiStore((s) => s.setUsageOverlayOpen);
   const updateNotice = useConfirmedUpdateNotice();
-  const { lang, setLanguage, t } = useI18n();
+  const { lang, t } = useI18n();
   const { update } = useSettings();
   const dark = useResolvedTheme() === "dark";
   const connectionLost = useLiveConnectionLost();
@@ -220,7 +220,6 @@ export function SidebarFooter({
   const handleToggleLanguage = () => {
     const next: UiLanguage = lang === "en" ? "ko" : "en";
     setOpen(false);
-    setLanguage(next);
     update({ appearance: { language: next } });
     if (!inDrawer) onAction?.();
   };

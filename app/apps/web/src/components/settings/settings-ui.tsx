@@ -4,6 +4,7 @@ import {
   type Settings,
   type SettingsPatch,
   type Snapshot,
+  type UiLanguage,
 } from "@codeden/contracts";
 import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ReactNode } from "react";
@@ -24,7 +25,23 @@ const fallback = defaultSettings();
 
 const featureStatusKey = ["settings", "feature-status"] as const;
 const settingsMutationSeqByClient = new WeakMap<QueryClient, number>();
-const languageMutationByClient = new WeakMap<QueryClient, number>();
+
+interface LanguageChange {
+  seq: number;
+  savedSeq: number;
+  confirmed: UiLanguage;
+  snapshotVersion: number | undefined;
+  failed: boolean;
+}
+
+const languageMutationByClient = new WeakMap<QueryClient, LanguageChange>();
+
+function confirmedLanguage(client: QueryClient) {
+  const change = languageMutationByClient.get(client);
+  const snapshot = client.getQueryState<Snapshot>(snapshotKey);
+  if (change && change.snapshotVersion === snapshot?.dataUpdateCount) return change.confirmed;
+  return snapshot?.data?.settings.appearance.language ?? useLocaleStore.getState().language;
+}
 
 function nextSettingsMutationSeq(queryClient: QueryClient): number {
   const next = (settingsMutationSeqByClient.get(queryClient) ?? 0) + 1;
@@ -73,7 +90,17 @@ export function useSettings(): {
   const settings = useSnapshotData((s) => s.settings, fallback);
   function prepare(patch: SettingsPatch) {
     const seq = nextSettingsMutationSeq(queryClient);
-    if (patch.appearance?.language !== undefined) languageMutationByClient.set(queryClient, seq);
+    const language = patch.appearance?.language;
+    if (language !== undefined) {
+      languageMutationByClient.set(queryClient, {
+        seq,
+        savedSeq: languageMutationByClient.get(queryClient)?.savedSeq ?? 0,
+        confirmed: confirmedLanguage(queryClient),
+        snapshotVersion: queryClient.getQueryState(snapshotKey)?.dataUpdateCount,
+        failed: false,
+      });
+      useLocaleStore.getState().setLanguage(language);
+    }
     return { patch, seq, themeGeneration: getThemeRuntimeMeta().choiceGeneration };
   }
   const m = useMutation({
@@ -82,7 +109,13 @@ export function useSettings(): {
       const next = await client.updateSettings(patch);
       return { next, hasThemePatch, themeGeneration, seq };
     },
-    onSuccess: async ({ next, hasThemePatch, themeGeneration, seq }) => {
+    onSuccess: async ({ next, hasThemePatch, themeGeneration, seq }, { patch }) => {
+      const change = languageMutationByClient.get(queryClient);
+      if (patch.appearance?.language !== undefined && change && seq > change.savedSeq) {
+        change.savedSeq = seq;
+        change.confirmed = next.appearance.language;
+        if (change.failed) useLocaleStore.getState().setLanguage(confirmedLanguage(queryClient));
+      }
       if (!isLatestSettingsMutationSeq(queryClient, seq)) return;
       const staleTheme = getThemeRuntimeMeta().choiceGeneration !== themeGeneration;
       if (hasThemePatch && !staleTheme) {
@@ -119,15 +152,21 @@ export function useSettings(): {
     },
     onError: async (e, { patch, seq }) => {
       if (patch.appearance?.language !== undefined) {
-        if (languageMutationByClient.get(queryClient) !== seq) return;
-        const confirmed = queryClient.getQueryData<Snapshot>(snapshotKey)?.settings ?? settings;
-        useLocaleStore.getState().setLanguage(confirmed.appearance.language);
+        const change = languageMutationByClient.get(queryClient);
+        if (!change || change.seq !== seq) return;
+        change.failed = true;
+        useLocaleStore.getState().setLanguage(confirmedLanguage(queryClient));
       }
       toast.error(t("settings.saveError"), { description: formatSettingsSaveError(e) });
       await Promise.allSettled([
         queryClient.cancelQueries({ queryKey: snapshotKey }),
         queryClient.cancelQueries({ queryKey: featureStatusKey }),
       ]);
+      if (
+        patch.appearance?.language !== undefined &&
+        languageMutationByClient.get(queryClient)?.seq !== seq
+      )
+        return;
       clearSnapshotCoalesce(client);
       await Promise.allSettled([
         queryClient.refetchQueries({ queryKey: snapshotKey }),
