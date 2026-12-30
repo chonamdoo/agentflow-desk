@@ -2245,49 +2245,61 @@ impl DeskDb {
                 if narrowed_scope {
                     let probe_cap = af_desk_db_core::ITEM_SEARCH_SCOPED_FTS_PROBE_LIMIT;
                     let probe_limit = probe_cap + 1;
-                    let mut p_clauses = vec![format!("{fts_table} MATCH ?1")];
-                    let mut p_args: Vec<SqlValue> = vec![SqlValue::Text(expr.to_owned())];
-                    if let Some(min_exc) = min_inv_exc {
-                        p_args.push(SqlValue::Integer(min_exc));
-                        p_clauses.push(format!("f.rowid > ?{}", p_args.len()));
+                    let max_batches = if scope.session_id.is_none() && scope.project_id.is_some() {
+                        4
+                    } else {
+                        1
+                    };
+                    let mut batch_min_inv_exc = min_inv_exc;
+                    for batch in 0..max_batches {
+                        let mut p_clauses = vec![format!("{fts_table} MATCH ?1")];
+                        let mut p_args: Vec<SqlValue> = vec![SqlValue::Text(expr.to_owned())];
+                        if let Some(min_exc) = batch_min_inv_exc {
+                            p_args.push(SqlValue::Integer(min_exc));
+                            p_clauses.push(format!("f.rowid > ?{}", p_args.len()));
+                        }
+                        if let Some(max_exc) = max_inv_exc {
+                            p_args.push(SqlValue::Integer(max_exc));
+                            p_clauses.push(format!("f.rowid < ?{}", p_args.len()));
+                        }
+                        p_args.push(SqlValue::Integer(probe_limit as i64));
+                        let p_sql = format!(
+                            "SELECT f.rowid FROM {fts_table} f
+                             WHERE {}
+                             ORDER BY f.rowid ASC
+                             LIMIT ?{}",
+                            p_clauses.join(" AND "),
+                            p_args.len()
+                        );
+                        let mut p_stmt = conn.prepare(&p_sql)?;
+                        let inv_ids: Vec<i64> = p_stmt
+                            .query_map(params_from_iter(p_args), |r| r.get(0))?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        drop(p_stmt);
+                        if inv_ids.is_empty() {
+                            return Ok(false);
+                        }
+                        let overflowed = inv_ids.len() >= probe_limit;
+                        let check_count = inv_ids.len().min(probe_cap);
+                        let item_rowids: Vec<i64> = inv_ids[..check_count]
+                            .iter()
+                            .map(|inv_id| af_desk_db_core::MAX_SEARCH_ROWID - *inv_id)
+                            .collect();
+                        let stopped = fetch_rowids_in_order(&item_rowids, visit)?;
+                        if stopped || !overflowed {
+                            return Ok(stopped);
+                        }
+                        let oldest_checked = item_rowids[item_rowids.len() - 1];
+                        let tail_upper = oldest_checked.saturating_sub(1);
+                        if lower_exclusive.is_some_and(|l| tail_upper <= l) || tail_upper <= 0 {
+                            return Ok(false);
+                        }
+                        if batch + 1 == max_batches {
+                            return run_scan(lower_exclusive, Some(tail_upper), visit);
+                        }
+                        batch_min_inv_exc = Some(inv_ids[check_count - 1]);
                     }
-                    if let Some(max_exc) = max_inv_exc {
-                        p_args.push(SqlValue::Integer(max_exc));
-                        p_clauses.push(format!("f.rowid < ?{}", p_args.len()));
-                    }
-                    p_args.push(SqlValue::Integer(probe_limit as i64));
-                    let p_sql = format!(
-                        "SELECT f.rowid FROM {fts_table} f
-                         WHERE {}
-                         ORDER BY f.rowid ASC
-                         LIMIT ?{}",
-                        p_clauses.join(" AND "),
-                        p_args.len()
-                    );
-                    let mut p_stmt = conn.prepare(&p_sql)?;
-                    let inv_ids: Vec<i64> = p_stmt
-                        .query_map(params_from_iter(p_args), |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()?;
-                    drop(p_stmt);
-                    if inv_ids.is_empty() {
-                        return Ok(false);
-                    }
-                    let overflowed = inv_ids.len() >= probe_limit;
-                    let check_count = inv_ids.len().min(probe_cap);
-                    let item_rowids: Vec<i64> = inv_ids[..check_count]
-                        .iter()
-                        .map(|inv_id| af_desk_db_core::MAX_SEARCH_ROWID - *inv_id)
-                        .collect();
-                    let stopped = fetch_rowids_in_order(&item_rowids, visit)?;
-                    if stopped || !overflowed {
-                        return Ok(stopped);
-                    }
-                    let oldest_checked = item_rowids[item_rowids.len() - 1];
-                    let tail_upper = oldest_checked.saturating_sub(1);
-                    if lower_exclusive.is_some_and(|l| tail_upper <= l) || tail_upper <= 0 {
-                        return Ok(false);
-                    }
-                    return run_scan(lower_exclusive, Some(tail_upper), visit);
+                    return Ok(false);
                 }
                 let mut clauses = base_clauses.clone();
                 let mut args = base_args.clone();
