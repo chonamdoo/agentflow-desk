@@ -2,8 +2,12 @@ package com.agentflow.mobile
 
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ModelServiceTier
+import com.agentflow.mobile.core.network.dto.SessionDto
+import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.ui.components.activeServiceTiers
 import com.agentflow.mobile.ui.components.filterHiddenModels
+import com.agentflow.mobile.ui.components.formatDefaultModelCaption
+import com.agentflow.mobile.ui.components.resolveActiveDefaultOption
 import com.agentflow.mobile.ui.components.formatEffortLabelKo
 import com.agentflow.mobile.ui.components.formatEffectiveServiceTierSuffixKo
 import com.agentflow.mobile.ui.components.formatProviderDisplayName
@@ -312,5 +316,19 @@ class ChatModelPickerHelpersTest {
             ).map { "${it.accountId}:${it.model}" }
             assertEquals(case.expected, actual)
         }
+
+        val mappedSession = DeskMappers.mapProjectSession(
+            SessionDto(id = "s-1", provider = "codex", accountId = " acc-2 ", model = "gpt-5.4-mini"),
+        )
+        assertEquals("acc-2", mappedSession.accountId)
+        val defaultWithEfforts = ChatModelOption(
+            accountId = "acc-2",
+            provider = "codex",
+            model = "gpt-5.4-mini",
+            label = "GPT-5.4 Mini",
+            efforts = listOf("low", "high"),
+        )
+        assertEquals("high", resolveActiveDefaultOption(defaultWithEfforts, "HIGH", null).effort)
+        assertEquals("호스트 기본 설정 (gpt-5.4-mini · high)", formatDefaultModelCaption("gpt-5.4-mini", "high"))
     }
 }

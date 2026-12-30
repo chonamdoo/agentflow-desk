@@ -926,6 +926,7 @@ data class ProjectSessionSummary(
     val status: String,
     val role: String = "agent",
     val provider: String? = null,
+    val accountId: String? = null,
     val model: String? = null,
     val updatedAt: String? = null,
     val updatedAtEpochMs: Long = 0L,

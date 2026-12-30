@@ -514,6 +514,38 @@ struct ComposerModelControlLabel: View {
     }
 }
 
+struct ComposerModelPreferenceCache: Equatable {
+    private var loadedScope: ProviderDirectoryScope?
+    private var loadedPreferences: ModelPreferences = .empty
+    private var hasScope = false
+
+    func preferences(for scope: ProviderDirectoryScope?) -> ModelPreferences {
+        guard hasScope, loadedScope == scope else { return .empty }
+        return loadedPreferences
+    }
+
+    mutating func store(_ preferences: ModelPreferences, for scope: ProviderDirectoryScope?) {
+        loadedScope = scope
+        loadedPreferences = preferences
+        hasScope = true
+    }
+
+    mutating func clearIfDifferent(from scope: ProviderDirectoryScope?) {
+        if hasScope && loadedScope != scope {
+            loadedScope = nil
+            loadedPreferences = .empty
+            hasScope = false
+        }
+    }
+}
+
+private struct ComposerModelTaskKey: Equatable {
+    let scope: ProviderDirectoryScope?
+    let target: ComposerModelTarget
+    let providersRevision: UInt64
+    let settingsRevision: UInt64
+}
+
 struct ComposerModelPicker: View {
     let repository: any ComposerModelRepository
     let target: ComposerModelTarget
@@ -527,9 +559,10 @@ struct ComposerModelPicker: View {
 
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.deskRealtimeSignals) private var realtimeSignals
+    @Environment(\.providerDirectoryScope) private var connectionScope
     @State private var presented = false
     @State private var models: [ComposerModel]?
-    @State private var lastPreferences: ModelPreferences = .empty
+    @State private var preferenceCache = ComposerModelPreferenceCache()
     @State private var error: String?
 
     var body: some View {
@@ -575,7 +608,16 @@ struct ComposerModelPicker: View {
             .presentationCornerRadius(AgentFlowRadius.xl)
             .presentationDragIndicator(.hidden)
             .presentationContentInteraction(.scrolls)
-            .task(id: realtimeSignals.providersRevision) {
+            .task(
+                id: ComposerModelTaskKey(
+                    scope: connectionScope,
+                    target: target,
+                    providersRevision: realtimeSignals.providersRevision,
+                    settingsRevision: realtimeSignals.settingsRevision
+                )
+            ) {
+                let requestScope = connectionScope
+                preferenceCache.clearIfDifferent(from: requestScope)
                 do {
                     async let modelsTask = repository.fetchComposerModels(for: target)
                     async let preferencesTask: ModelPreferences? = {
@@ -587,11 +629,11 @@ struct ComposerModelPicker: View {
                     }()
                     let loaded = try await modelsTask
                     let fetchedPreferences = await preferencesTask
-                    guard !Task.isCancelled else { return }
-                    let activePreferences = fetchedPreferences ?? lastPreferences
+                    guard !Task.isCancelled, connectionScope == requestScope else { return }
                     if let fetchedPreferences {
-                        lastPreferences = fetchedPreferences
+                        preferenceCache.store(fetchedPreferences, for: requestScope)
                     }
+                    let activePreferences = preferenceCache.preferences(for: requestScope)
                     let visible = activePreferences.filteringHiddenModels(
                         in: loaded,
                         selected: selection,

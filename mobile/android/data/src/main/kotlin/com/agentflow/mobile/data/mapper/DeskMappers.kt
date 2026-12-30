@@ -1117,6 +1117,7 @@ object DeskMappers {
             status = dto.status,
             role = dto.role?.takeIf { it.isNotBlank() } ?: "agent",
             provider = dto.provider?.takeIf { it.isNotBlank() },
+            accountId = dto.accountId?.trim()?.takeIf { it.isNotEmpty() },
             model = dto.model?.takeIf { it.isNotBlank() },
             updatedAt = dto.updatedAt?.takeIf { it.isNotBlank() },
             updatedAtEpochMs = updatedAtEpochMs,

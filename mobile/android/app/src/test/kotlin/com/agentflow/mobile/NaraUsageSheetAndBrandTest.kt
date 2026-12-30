@@ -1372,7 +1372,7 @@ class NaraUsageSheetAndBrandTest {
         assertNull(costComputed.accountEmptyMessage)
 
         val emptyDailyFallback = multiAccountSnapshot().copy(
-            allDays = listOf("2026-12-24"),
+            allDays = listOf("2026-12-23", "2026-12-24"),
             dailyByAccount = emptyList(),
             byAccount = listOf(
                 UsageAccountBucket(
@@ -1380,7 +1380,14 @@ class NaraUsageSheetAndBrandTest {
                     provider = "claude",
                     accountId = "acc-a",
                     label = "개인",
-                    totals = UsageTokenTotals(totalTokens = 3_000L, resolvedCostUsd = 1.25, costStatus = "partial", unpricedTurns = 1, turns = 2),
+                    totals = UsageTokenTotals(totalTokens = 3_000L, costUsd = 1.25, costStatus = "partial", unpricedTurns = 1, turns = 2),
+                ),
+                UsageAccountBucket(
+                    key = "claude:acc-z",
+                    provider = "claude",
+                    accountId = "acc-z",
+                    label = "무료",
+                    totals = UsageTokenTotals(totalTokens = 1_000L, costUsd = 0.0, costStatus = "partial", unpricedTurns = 1, turns = 2),
                 ),
             ),
         )
@@ -1391,9 +1398,21 @@ class NaraUsageSheetAndBrandTest {
             selectedProviderId = "claude",
             nowEpochMs = nowMs,
         )
-        assertEquals(listOf("개인" to "$1.25 (일부)"), fallbackCost.accountCard?.rows?.map { it.label to it.valueText })
+        assertEquals(
+            listOf("개인" to "$1.25 (일부)", "무료" to "$0.00 (일부)"),
+            fallbackCost.accountCard?.rows?.map { it.label to it.valueText },
+        )
         assertEquals("확인된 비용 $1.25", fallbackCost.accountCard?.headlineText)
         assertTrue(fallbackCost.hasPartialUnpriced)
+        val narrowFallback = computeUsageReportSection(
+            snapshot = emptyDailyFallback,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.DAY,
+            selectedProviderId = "claude",
+            nowEpochMs = nowMs,
+        )
+        assertNull(narrowFallback.accountCard)
+        assertEquals("이 기간의 계정별 집계 정보가 없어요.", narrowFallback.accountEmptyMessage)
 
         val oldServerSnapshot = multiAccountSnapshot().copy(
             allDays = listOf("2026-12-24"),

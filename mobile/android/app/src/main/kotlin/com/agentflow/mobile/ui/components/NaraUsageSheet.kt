@@ -883,7 +883,7 @@ private fun computeAccountBreakdown(
                 if (unpriced) entry.hasUnpriced = true
             }
             unpriced -> {
-                if (rawCost != null && rawCost > 0.0) {
+                if (rawCost != null && (rawCost > 0.0 || totals.turns > totals.unpricedTurns)) {
                     entry.knownCost += rawCost
                     entry.hasKnownCost = true
                 }

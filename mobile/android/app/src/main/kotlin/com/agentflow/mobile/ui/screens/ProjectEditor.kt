@@ -355,6 +355,7 @@ internal fun ProjectEditor(
                 selected = model,
                 currentModel = project?.defaultModel?.takeIf { !changed && it.isNotBlank() },
                 currentProvider = project?.defaultProvider?.takeIf { !changed && it.isNotBlank() },
+                currentEffort = project?.defaultEffort?.takeIf { !changed && it.isNotBlank() },
                 permission = null,
                 refresh = session.refresh,
                 retryEnabled = session.retryEnabled,

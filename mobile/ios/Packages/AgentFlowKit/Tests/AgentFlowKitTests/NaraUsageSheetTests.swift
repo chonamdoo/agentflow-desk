@@ -597,7 +597,8 @@ final class NaraUsageSheetTests: XCTestCase {
           "series": {},
           "billing": {},
           "byAccount": [
-            {"key":"claude:acc-a","provider":"claude","accountId":"acc-a","label":"개인","totals":{"totalTokens":3000,"resolvedCostUsd":1.25,"costStatus":"partial","unpricedTurns":1,"turns":2}}
+            {"key":"claude:acc-a","provider":"claude","accountId":"acc-a","label":"default","totals":{"totalTokens":3000,"costUsd":1.25,"costStatus":"partial","unpricedTurns":1,"turns":2}},
+            {"key":"claude:acc-z","provider":"claude","accountId":"acc-z","label":"무료","totals":{"totalTokens":1000,"costUsd":0.0,"costStatus":"partial","unpricedTurns":1,"turns":2}}
           ],
           "dailyByAccount": []
         }
@@ -618,9 +619,44 @@ final class NaraUsageSheetTests: XCTestCase {
             isFullRange: true,
             providers: directory
         )
-        XCTAssertEqual(fallbackCost.rows, [.init(label: "Claude · 개인", value: "$1.25 (일부)")])
+        XCTAssertEqual(fallbackCost.rows, [
+            .init(label: "Claude · 내 계정", value: "$1.25 (일부)"),
+            .init(label: "Claude · 무료", value: "$0.00 (일부)")
+        ])
         XCTAssertEqual(fallbackCost.totalLabel, "확인된 비용 $1.25")
         XCTAssertTrue(fallbackCost.hasPartialUnpriced)
+        let narrowEmptyFallback = NaraUsageAccountBreakdown.compute(
+            overview: fallbackOverview,
+            isTokens: false,
+            selectedProvider: nil,
+            sliceLabels: ["2026-12-24"],
+            hasAllDays: true,
+            isFullRange: false,
+            providers: directory
+        )
+        XCTAssertTrue(narrowEmptyFallback.rows.isEmpty)
+        XCTAssertEqual(narrowEmptyFallback.emptyMessage, "이 기간의 계정별 집계 정보가 없어요.")
+        XCTAssertFalse(
+            NaraUsageMetricsNotice.shouldShowEmptyNote(
+                matchingSeriesEmpty: true,
+                hasSelectedProvider: true,
+                accountRowsEmpty: fallbackCost.rows.isEmpty
+            )
+        )
+        XCTAssertTrue(
+            NaraUsageMetricsNotice.shouldShowPartialHint(
+                isTokens: false,
+                bodyHasPartial: true,
+                accountHasPartial: true
+            )
+        )
+        XCTAssertFalse(
+            NaraUsageMetricsNotice.shouldShowPartialHint(
+                isTokens: true,
+                bodyHasPartial: true,
+                accountHasPartial: true
+            )
+        )
 
         let oldReportJSON = #"{"timezone":"UTC","days":["2026-12-24"],"totals":{"costUsd":0,"totalTokens":0},"series":{},"billing":{}}"#.data(using: .utf8)!
         let oldOverview = SurfaceMapper.usage(
@@ -715,5 +751,24 @@ final class NaraUsageSheetTests: XCTestCase {
             ).map { "\($0.accountId):\($0.model)" }
             XCTAssertEqual(actual, entry.expected)
         }
+
+        let hostA = ProviderDirectoryScope(
+            ConnectionState(
+                profiles: [RemoteHostProfile(id: "host-a", label: "A", baseURL: URL(string: "https://a.example")!, environmentId: "env-a")],
+                activeProfileId: "host-a"
+            )
+        )
+        let hostB = ProviderDirectoryScope(
+            ConnectionState(
+                profiles: [RemoteHostProfile(id: "host-b", label: "B", baseURL: URL(string: "https://b.example")!, environmentId: "env-b")],
+                activeProfileId: "host-b"
+            )
+        )
+        var cache = ComposerModelPreferenceCache()
+        cache.store(preferences, for: hostA)
+        XCTAssertEqual(cache.preferences(for: hostA), preferences)
+        XCTAssertEqual(cache.preferences(for: hostB), .empty)
+        cache.clearIfDifferent(from: hostB)
+        XCTAssertEqual(cache.preferences(for: hostA), .empty)
     }
 }
