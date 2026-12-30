@@ -1421,7 +1421,7 @@ public struct ProjectSessionView: View {
             && session?.isArchived != true
     }
 
-    nonisolated private static func mappedCompactionPhase(
+    nonisolated static func mappedCompactionPhase(
         for state: ProjectSessionState,
         isTurnInFlight: Bool,
         disconnected: Bool
@@ -1433,9 +1433,8 @@ public struct ProjectSessionView: View {
             case .busy:
                 return disconnected ? .interrupted(message: nil) : .busy
             case .done:
-                if let anchorId = entry.anchorMessageId,
-                   let latestId = state.messages.last?.id,
-                   latestId != anchorId {
+                if (state.messages.isEmpty && (state.isLoading || state.isFetching))
+                    || entry.isDoneSuperseded(by: state.messages) {
                     return nil
                 }
                 return isTurnInFlight ? nil : .done

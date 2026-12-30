@@ -28,6 +28,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import com.agentflow.mobile.core.designsystem.components.nara.NaraCompactionPhase
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -80,6 +81,7 @@ import com.agentflow.mobile.ui.screens.ManagedAccountsSection
 import com.agentflow.mobile.ui.screens.NaraPendingQueueBubble
 import com.agentflow.mobile.ui.screens.NaraQueuedMessageItem
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
+import com.agentflow.mobile.ui.screens.resolveVisibleCompactionPhase
 import com.agentflow.mobile.viewmodel.AccountManagementViewModel
 import com.agentflow.mobile.viewmodel.BriefingViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
@@ -696,14 +698,30 @@ class MobileAccountManagementAndCompactViewModelTest {
             runCurrent()
             assertEquals(SessionCompactionPhase.DONE, vm.state.value.compaction.phase)
             assertEquals("s1-m2", vm.state.value.compaction.anchorMessageId)
+            assertEquals(NaraCompactionPhase.DONE, resolveVisibleCompactionPhase(vm.state.value, effectiveOffline = false))
+            assertEquals(
+                NaraCompactionPhase.IDLE,
+                resolveVisibleCompactionPhase(vm.state.value.copy(messages = persistentListOf(), isLoading = true), effectiveOffline = false),
+            )
+            assertEquals(
+                NaraCompactionPhase.DONE,
+                resolveVisibleCompactionPhase(
+                    vm.state.value.copy(
+                        messages = (s1Messages + ProjectSessionMessage("s1-c1", BotChatRole.USER, "cancelled", turnState = SessionMessageTurnState.CANCELLED)).toImmutableList(),
+                    ),
+                    effectiveOffline = false,
+                ),
+            )
             messagesBySession["s1"] = s1Messages + ProjectSessionMessage("s1-m3", BotChatRole.ASSISTANT, "new reply")
             reopen("s1")
             assertEquals(SessionCompactionPhase.IDLE, vm.state.value.compaction.phase)
+            assertEquals(NaraCompactionPhase.IDLE, resolveVisibleCompactionPhase(vm.state.value, effectiveOffline = false))
 
             compactWhileViewingS2("s0", null, true)
             vm.openSession("s0")
             runCurrent()
             assertEquals(SessionCompactionPhase.DONE, vm.state.value.compaction.phase)
+            assertEquals(NaraCompactionPhase.DONE, resolveVisibleCompactionPhase(vm.state.value, effectiveOffline = false))
             messagesBySession["s0"] = listOf(ProjectSessionMessage("s0-first", BotChatRole.ASSISTANT, "first"))
             reopen("s0")
             assertEquals(SessionCompactionPhase.IDLE, vm.state.value.compaction.phase)
@@ -717,8 +735,8 @@ class MobileAccountManagementAndCompactViewModelTest {
             loadingGate.complete(Unit)
             vm.openSession("s3")
             runCurrent()
-            assertEquals(SessionCompactionPhase.DONE, vm.state.value.compaction.phase)
-            assertEquals(false, vm.state.value.compaction.anchorCaptured)
+            assertEquals(SessionCompactionPhase.IDLE, vm.state.value.compaction.phase)
+            assertEquals(NaraCompactionPhase.IDLE, resolveVisibleCompactionPhase(vm.state.value, effectiveOffline = false))
         } finally {
             loadingGate.complete(Unit)
             vm.closeSession()

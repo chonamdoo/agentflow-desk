@@ -4622,14 +4622,18 @@ class ProjectSessionViewModel internal constructor(
             if (state.messages.isEmpty() && state.isLoading) return null to false
             return state.lastSentMessage?.messageId to true
         }
+    }
+}
 
-        fun isCompactionDoneSuperseded(
-            compaction: SessionCompactionUiState,
-            messages: List<ProjectSessionMessage>,
-        ): Boolean {
-            if (compaction.phase != SessionCompactionPhase.DONE || !compaction.anchorCaptured) return false
-            val latestSentId = messages.lastOrNull { it.turnState.isSent }?.messageId ?: return false
-            return compaction.anchorMessageId == null || latestSentId != compaction.anchorMessageId
-        }
+internal fun isCompactionDoneSuperseded(
+    compaction: SessionCompactionUiState,
+    messages: List<ProjectSessionMessage>,
+): Boolean {
+    if (compaction.phase != SessionCompactionPhase.DONE) return false
+    if (!compaction.anchorCaptured) return true
+    val latestSentId = messages.lastOrNull { it.turnState.isSent }?.messageId
+    return when (val anchorId = compaction.anchorMessageId) {
+        null -> latestSentId != null
+        else -> latestSentId != null && latestSentId != anchorId
     }
 }

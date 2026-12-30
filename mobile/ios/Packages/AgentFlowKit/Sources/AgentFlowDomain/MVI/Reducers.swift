@@ -3218,6 +3218,15 @@ public struct SessionCompactionStatus: Sendable, Equatable {
         self.anchorMessageId = anchorMessageId
         self.anchorCaptured = anchorCaptured || anchorMessageId != nil
     }
+
+    public func isDoneSuperseded(by messages: [ProjectSessionMessage]) -> Bool {
+        guard case .done = phase else { return false }
+        guard anchorCaptured else { return true }
+        let latestSentId = messages.last { $0.turnState.isSent }?.id
+        return anchorMessageId.map { anchorId in
+            latestSentId != nil && latestSentId != anchorId
+        } ?? (latestSentId != nil)
+    }
 }
 
 public struct ProjectSessionState: Sendable, Equatable {
@@ -3834,16 +3843,10 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.messages = detail.messages
             if let entry = next.compactionStatusBySessionId[detail.session.id] {
-                if case .done = entry.phase, entry.anchorCaptured {
-                    let latestSentId = detail.messages.last { $0.turnState.isSent }?.id
-                    let hasNewMessage = entry.anchorMessageId.map { anchorId in
-                        latestSentId != nil && latestSentId != anchorId
-                    } ?? (latestSentId != nil)
-                    if hasNewMessage {
-                        next.compactionStatusBySessionId.removeValue(forKey: detail.session.id)
-                        if next.compactedSessionId == detail.session.id {
-                            next.compactedSessionId = nil
-                        }
+                if entry.isDoneSuperseded(by: detail.messages) {
+                    next.compactionStatusBySessionId.removeValue(forKey: detail.session.id)
+                    if next.compactedSessionId == detail.session.id {
+                        next.compactedSessionId = nil
                     }
                 } else if case .busy(let pendingToken) = entry.phase, !entry.anchorCaptured {
                     next.compactionStatusBySessionId[detail.session.id] = SessionCompactionStatus(

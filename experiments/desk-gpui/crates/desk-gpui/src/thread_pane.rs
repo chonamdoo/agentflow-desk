@@ -2654,6 +2654,7 @@ fn compaction_anchor_for(
 
 fn is_compaction_done_superseded(anchor: &CompactionAnchor, items: &[ThreadItemView]) -> bool {
     match (anchor, items.last()) {
+        (CompactionAnchor::Unknown, _) => true,
         (CompactionAnchor::Item(anchor_id), Some(latest)) => latest.id != *anchor_id,
         (CompactionAnchor::Empty, Some(_)) => true,
         _ => false,
@@ -9653,13 +9654,20 @@ impl ThreadPane {
                 );
             }
         }
-        let clear_done_compaction = self
-            .compact_status_sessions
-            .get(&sid)
-            .is_some_and(|status| {
-                matches!(status.phase, CompactionPhase::Done)
-                    && is_compaction_done_superseded(&status.anchor, &items)
-            });
+        let mut clear_done_compaction = false;
+        if let Some(status) = self.compact_status_sessions.get_mut(&sid) {
+            match status.phase {
+                CompactionPhase::Done if is_compaction_done_superseded(&status.anchor, &items) => {
+                    clear_done_compaction = true;
+                }
+                CompactionPhase::Busy if status.anchor == CompactionAnchor::Unknown => {
+                    status.anchor = items.last().map_or(CompactionAnchor::Empty, |it| {
+                        CompactionAnchor::Item(it.id.clone())
+                    });
+                }
+                _ => {}
+            }
+        }
         if clear_done_compaction {
             self.compact_status_sessions.remove(&sid);
         }
@@ -27288,6 +27296,8 @@ mod tests {
             compaction_anchor_for("s3", Some("s2"), Some("s2"), false, &s2),
         );
         assert_eq!(loading_done.anchor, CompactionAnchor::Unknown);
+        assert!(is_compaction_done_superseded(&loading_done.anchor, &[]));
+        assert!(is_compaction_done_superseded(&loading_done.anchor, &s2));
 
         let mismatched =
             next_compaction_status_on_finish(Some(&busy), 2, None, CompactionAnchor::Unknown);
