@@ -651,10 +651,12 @@ pub fn run() {
     let data_dir = root.join("data");
     let lock_home = root.join("lock");
     let fake_home = root.join("home");
+    let app_home = root.join("app-home");
     let host_mode_file = root.join("host-mode");
     fs::create_dir_all(&data_dir).expect("mkdir data");
     fs::create_dir_all(&lock_home).expect("mkdir lock");
     fs::create_dir_all(&fake_home).expect("mkdir home");
+    fs::create_dir_all(&app_home).expect("mkdir app-home");
     fs::write(&host_mode_file, "boot-hold\n").expect("write host mode file");
     let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
 
@@ -826,6 +828,8 @@ pub fn run() {
 
     let active_args = Args::try_parse_from([
         "desk-gpui",
+        "--home",
+        app_home.to_str().expect("utf8 app home"),
         "--remote-ssh",
         "afdesk@vm-real-e2e.tailnet.ts.net",
         "--remote-attach-port",
@@ -1201,6 +1205,28 @@ pub fn run() {
                             && app.surface_state.host_mode.mode == HostMode::Normal
                             && !app.surface_state.host_mode.restarting
                             && app.action_notice.is_none()
+                            && (app.center_mode == crate::CenterMode::Home
+                                || (app.center_mode == crate::CenterMode::Setup
+                                    && !app.setup_state.reconnecting))
+                    },
+                )
+                .await;
+                app_entity
+                    .update(cx, |app, cx| {
+                        if app.center_mode == crate::CenterMode::Setup {
+                            app.navigate_onboarding(crate::setup_view::SetupAction::Skip, cx);
+                        }
+                    })
+                    .expect("complete initial setup before switching hosts");
+                wait_for_progress_predicate(
+                    &app_entity,
+                    win_handle,
+                    cx,
+                    Duration::from_secs(10),
+                    "home after onboarding",
+                    |app| {
+                        app.center_mode == crate::CenterMode::Home
+                            && app.setup_state.settings_setup_completed
                     },
                 )
                 .await;

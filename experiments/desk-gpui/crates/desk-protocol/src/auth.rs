@@ -117,7 +117,7 @@ impl DeskClient {
             .join("api/auth/device/exchange")
             .map_err(|err| DeskError::InvalidConfig(format!("invalid exchange path: {err}")))?;
         let host = host_header_for_url(&base)?;
-        let http = build_loopback_http_client()?;
+        let http = build_loopback_http_client(false)?;
 
         let response = http
             .post(url)

@@ -962,6 +962,20 @@ node docs/design/nara/check-feature-links.mjs onboarding
 - 프로젝트가 0개일 때 왼쪽 목록에는 `프로젝트` 제목과 `+` 버튼만 두고, 열린 대화가 없으면 가운데에 `첫 프로젝트를 추가하세요`, `프로젝트마다 대화와 작업이 따로 모여요.`, `프로젝트 추가`, `프로젝트 없이 시작`을 보여 준다.
 - `node docs/design/nara/check-feature-links.mjs focused menus`로 새 화면 5종과 키보드·초점 복귀·가장자리 보정을 따로 확인한다.
 
+### 개별 봇 대화 머리줄 목표 A안 (`#4658`, 2026-12-30 22:30 승인)
+
+- 현재 기준(`#4694` `acfbde23ce` · `#4699` `4edc700508`): 왼쪽 목록 `menuBot`과 `action579`·`action822` 공용 메뉴, 개별 일시 정지·재개·삭제(보관) 확인 창, 전체 봇 정지 새 진입 제거.
+- 목표 A안 시안([보통](Nara-설정-비교.html?screen=botHeader&platform=mac&layout=b&botView=normal) · [검색 중](Nara-설정-비교.html?screen=botHeader&platform=mac&layout=b&botView=searching) · [메뉴 열기](Nara-설정-비교.html?screen=botHeader&platform=mac&layout=b&botView=menu)): 개별 봇 대화 머리줄 오른쪽에는 공통 검색과 `⋯` 두 버튼만 둔다. `index.html?at=botHeader`, `index.html?at=botHeaderSearch`, `index.html?at=botHeaderMenu`로도 바로 열 수 있다.
+- 검색 버튼을 한 번 누르면 같은 한 줄 검색창(입력·일치 수·이전·다음·닫기)으로 바뀐다. `Enter`/`Shift+Enter`로 다음/이전 결과를 오가고, `Esc`/닫기 시 이전 스크롤 위치와 찾기 버튼 초점으로 돌아온다. 일치 없음은 `0건`으로 표시한다.
+- `⋯` 메뉴 첫 항목은 `봇 설정`이다. 0건 작업 보드는 메뉴에만 둔다. `확인 기준`(3종 `✓`), `봇 일시 정지`/`봇 재개`, `봇 ID 복사`, `복제`, `작업 폴더 관리`, `봇 삭제`(보관 확인 창), 보기 전용 잠금(`readOnly=1`), 머리줄 우클릭 메뉴를 모두 보존한다. 왼쪽 목록 우클릭 메뉴(`menuBot`)와 일반 대화·그룹방·`#4397` 질문 카드는 바꾸지 않는다.
+- 진행 중·확인할 일은 즉시 표시한다. 오프라인 표시는 한 곳에만 두고 눌러서 다시 연결한다. 검색 중에는 검색창 옆에 두어 알림 줄 수와 대화 위치를 유지한다. 개별 봇 시안에서는 머리줄만 끊김과 복구를 처리한다. 연결이 끊기면 보내기 버튼과 컴퓨터의 Enter 전송을 막는다. 휴대폰의 Enter는 줄을 바꾼다. 복구 후 초안은 직접 보낼 때만 전송한다. 기기 경고(`botWarning=1`)는 오프라인과 겹치지 않게 표시하고 복구할 수 있다. 초안과 원형 전송 버튼(`.send`) 모양은 그대로 유지한다.
+- 상태 조합 파라미터: `botView=normal|searching|menu`, `botState=offline|online`, `botWarning=1|0`, `botRunning=0|1`, `botPending=0|1`, `botBoard=0|2`, `botName=딥+드릴`, `botQuery=점검`, `botDraft=...`, `botDemo=scroll`, `botPaused=0|1`, `botApproval=always|risky|direct`, `readOnly=0|1`.
+- 기본값은 승인 원본과 같게 봇 이름 `딥 드릴`, 검색어 `점검`(2건 일치 `1 / 2`), 오프라인 ON, 기기 경고 ON, 진행 중 0건, 확인할 일 0건, 작업 보드 0건(메뉴 전용)이다. `botDemo=scroll`을 주면 기존 12턴 대화로 긴 스크롤 복원을 함께 확인한다.
+- 헤더 아이콘 버튼(뒤로·검색·`⋯`·이전·다음·닫기)은 모든 플랫폼에서 무배경 아이콘 버튼(`::before` 원형 배경 제거 포함)을 유지한다. 크기는 승인 원본 기준에 맞춰 데스크톱 `654px` 이상 `40px`, `653px` 이하·iPhone·모바일 웹 `44px`, Android `48px`다. 제목과 `● 오프라인`은 한 줄에 두며 긴 이름은 말줄임한다.
+- 시안 단순화 범위(`botHeader=1` 한정): 일반 대화 전용 `.historyHead`(`바로가기`)·`.activityRow`·`.turnRail`·`.netline`과 기본 샘플 모드의 `.mirDock`을 숨겨 승인 원본과 맞춘다. `botDemo=scroll`에서는 기존 12턴과 `.mirDock`을 유지하며, 실제 제품에서 각 요소의 노출 여부는 후속 구현 PR에서 확정한다.
+- 검색창을 다시 열면 이전 검색어를 비운다(`botView=searching` 첫 진입 시에만 기본 `점검` 또는 `botQuery` 표시). `⋯` 메뉴의 `봇 설정`은 기존 `action579` 설정 경로로 이동한다.
+- 검수 크기·테마: Mac `400×380`, 데스크톱 웹 `500×288`, 모바일 `360×640`·`320×480`·`568×320` 이상, 다크/라이트 양 테마, 허용 오차 `1px`.
+
 ## 검사
 
 웹 의존성과 Playwright Chromium을 설치한 뒤 저장소 루트에서 실행합니다.

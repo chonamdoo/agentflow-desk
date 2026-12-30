@@ -419,7 +419,7 @@ async fn real_server_reports_regression_watch_gate_factory_state_and_resume() {
         CapabilityId::FactoryRegressionWatch
     ));
 
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().gzip(false).build().unwrap();
     let enable_resp = http
         .patch(format!("{}/api/settings", srv.base_url))
         .bearer_auth(TEST_TOKEN)
@@ -604,7 +604,7 @@ async fn real_server_enforces_spec_version_conflict_and_persists_dark_factory_sp
 
     let srv = spawn_isolated_server(root, &data_dir, &lock_dir, &home_dir, None).await;
     let client = DeskClient::new(DeskConfig::new(&srv.base_url, TEST_TOKEN).unwrap()).unwrap();
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().gzip(false).build().unwrap();
 
     let enable_resp = http
         .patch(format!("{}/api/settings", srv.base_url))
@@ -1064,7 +1064,7 @@ async fn real_server_persists_factory_tuning_rejects_invalid_keys_and_round_trip
 
     let srv = spawn_isolated_server(root, &data_dir, &lock_dir, &home_dir, None).await;
     let client = DeskClient::new(DeskConfig::new(&srv.base_url, TEST_TOKEN).unwrap()).unwrap();
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().gzip(false).build().unwrap();
 
     let enable_resp = http
         .patch(format!("{}/api/settings", srv.base_url))

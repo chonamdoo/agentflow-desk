@@ -47,7 +47,7 @@ use crate::features::af_cli::cli::{
     worker_pin_from_start_body,
 };
 use crate::features::af_cli::compositions::find_project;
-use crate::features::af_cli::delegation::parse_af_start_output;
+use crate::features::af_cli::delegation::{parse_af_start_output, run_done_event_digest};
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
 use crate::features::af_cli::worker_autonomy::{
     preset_to_autonomy_level, worker_preset_for_autonomy,
@@ -65,6 +65,7 @@ pub use crate::turn_wake::{RoleScopeExec, role_scope_exec_args};
 
 const UNATTRIBUTED_PROVIDER: &str = "unattributed";
 const MAX_DIGEST_PATH_LINES: usize = 40;
+const DIGEST_EVENT_BUDGET: Duration = Duration::from_secs(3);
 
 fn dispatch_error_json(err: &PmToolError) -> serde_json::Value {
     let mut obj = json!({ "code": err.code, "message": err.message });
@@ -828,23 +829,57 @@ enum CardLookup<'a> {
     Missing,
 }
 
-fn card_matches(card: &BoardCard, id: &str) -> bool {
-    card.key == id || card.key.strip_prefix("card:") == Some(id) || card.run.as_deref() == Some(id)
+fn card_key(key: &str) -> &str {
+    key.strip_prefix("card:").unwrap_or(key)
 }
 
-fn run_matches(run: &BoardRun, id: &str) -> bool {
-    run.run == id || run.origin.as_deref().and_then(|o| o.strip_prefix("card:")) == Some(id)
+fn card_origin(card: &BoardCard) -> &str {
+    card_key(card.origin.as_deref().unwrap_or(&card.key))
+}
+
+fn unique_card_link(project: &BoardProject, run: &BoardRun, card: &BoardCard) -> bool {
+    let mut owners = project.cards.iter().filter(|candidate| {
+        candidate.run.as_deref() == Some(run.run.as_str())
+            && run
+                .origin
+                .as_deref()
+                .is_none_or(|origin| card_key(origin) == card_origin(candidate))
+    });
+    owners.next().is_some_and(|owner| owner.key == card.key) && owners.next().is_none()
 }
 
 fn find_in_project<'a>(
     project: &'a BoardProject,
     id: &str,
 ) -> Option<(Option<&'a BoardCard>, Option<&'a BoardRun>)> {
-    let card = project.cards.iter().find(|card| card_matches(card, id));
-    let run = card
-        .and_then(|card| card.run.as_deref())
-        .and_then(|run_id| project.runs.iter().find(|run| run.run == run_id))
-        .or_else(|| project.runs.iter().find(|run| run_matches(run, id)));
+    let mut cards = project
+        .cards
+        .iter()
+        .filter(|card| card_key(&card.key) == card_key(id) || card.run.as_deref() == Some(id));
+    let card = cards.next();
+    if cards.next().is_some() {
+        return None;
+    }
+    let mut runs = project.runs.iter().filter(|run| match card {
+        Some(card) => card.run.as_deref() == Some(run.run.as_str()),
+        None => {
+            run.run == id
+                || run.origin.as_deref().and_then(|o| o.strip_prefix("card:")) == Some(card_key(id))
+        }
+    });
+    let run = runs.next().filter(|run| {
+        runs.next().is_none()
+            && match card {
+                Some(card) => unique_card_link(project, run, card),
+                None => !project.cards.iter().any(|known| {
+                    known.run.as_deref() == Some(run.run.as_str())
+                        || run
+                            .origin
+                            .as_deref()
+                            .is_some_and(|origin| card_key(origin) == card_origin(known))
+                }),
+            }
+    });
     (card.is_some() || run.is_some()).then_some((card, run))
 }
 
@@ -1313,6 +1348,12 @@ impl DeskPmBackend {
     }
 
     async fn collect_digest(&self, query: PmDigestQuery) -> Result<Vec<String>, PmToolError> {
+        if self.project_id != query.project_id {
+            return Err(PmToolError::new(
+                "cross_project_target",
+                "the card belongs to another project",
+            ));
+        }
         let project_root = self.project_root().await?;
         let board = self.read_board(&project_root).await?;
         let (card, run) = match lookup_card(&board, &query.project_id, &query.card_id) {
@@ -1327,12 +1368,37 @@ impl DeskPmBackend {
                 return Err(PmToolError::new("target_not_found", "card was not found"));
             }
         };
-        let mut lines = Vec::new();
-        if let Some(card) = card {
-            lines.push(format!(
-                "- {WORKER_DIGEST_LABEL} card {} state {}",
-                card.key, card.card_state
-            ));
+        let terminal = run.filter(|run| run.is_done() || run.is_merged());
+        let proof = match terminal {
+            Some(run) => {
+                run_done_event_digest(
+                    &self.db,
+                    &self.data_dir,
+                    &project_root,
+                    &self.project_id,
+                    &run.run,
+                    DIGEST_EVENT_BUDGET,
+                )
+                .await
+            }
+            _ => None,
+        };
+        let evidence = proof.as_ref().map_or_else(
+            || "완료 미확인".to_owned(),
+            |hash| format!("기존 실행 완료 근거 run.done sha256={hash}"),
+        );
+        let run_label = match run {
+            Some(run) => run.run.as_str(),
+            None if card.is_some_and(|card| card.run.is_some()) => "연결 미확인",
+            None => "지정 없음",
+        };
+        let mut lines = vec![format!(
+            "- {WORKER_DIGEST_LABEL} 변경 반영 미확인 · {evidence} · card {} state {} run {run_label}",
+            card.map_or("-", |card| card.key.as_str()),
+            card.map_or("-", |card| card.card_state.as_str()),
+        )];
+        if query.max_lines == 1 || run.is_none() || (terminal.is_some() && proof.is_none()) {
+            return Ok(lines);
         }
         if let Some(run) = run {
             lines.push(format!(
@@ -2967,7 +3033,7 @@ impl DeskPmBackend {
                     }
                     CardLookup::InProject { .. } => Err(PmToolError::new(
                         "unsupported_target",
-                        "no af verb delivers a message to a card's worker; message a session instead",
+                        "미전달. 개발 카드에 직접 지시할 수 없습니다. 같은 cardId로 read_worker_digest를 조회하세요. 기존 실행이 끝나도 변경 반영은 미확인입니다. 중복으로 시작하지 마세요. 진행 중인 검토에서 확인하거나, 범위가 달라지면 변경 내용과 확인 방법을 새 계획에 담아 승인을 받으세요.",
                     )),
                 }
             }

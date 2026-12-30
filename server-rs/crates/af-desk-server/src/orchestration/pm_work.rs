@@ -749,7 +749,7 @@ fn is_provider_refusal(error: Option<&PmToolError>) -> bool {
     })
 }
 
-fn chosen_content(result: &Value) -> Option<&str> {
+pub(super) fn chosen_content(result: &Value) -> Option<&str> {
     let content = result.get("content")?;
     let chosen = result.pointer("/choice/id").and_then(Value::as_str);
     match (chosen, content.get("options").and_then(Value::as_array)) {

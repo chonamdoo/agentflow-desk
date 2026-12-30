@@ -1,14 +1,20 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { expectComposerValue } from "./support/composer";
 import { startE2eServer } from "./support/server";
 
 const SCRIPTED_CLI = `#!/bin/sh
 case "$1" in
   --version) echo '2.1.353 (Claude Code)'; exit 0 ;;
   auth)
-    if [ -f "\${0%/*}/signed-in-\${CLAUDE_CONFIG_DIR##*/}" ]; then
-      echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","apiKeySource":"none","subscriptionType":"max","email":"owner@example.invalid","orgId":"org-e2e"}'
+    profile="\${CLAUDE_CONFIG_DIR##*/}"
+    marker="\${0%/*}/signed-in-$profile"
+    if [ -f "$marker" ]; then
+      email=""
+      IFS= read -r email < "$marker" || true
+      [ -n "$email" ] || email="$profile@example.invalid"
+      printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","apiKeySource":"none","subscriptionType":"max","email":"%s","orgId":"org-e2e"}\\n' "$email"
     else
       echo '{"loggedIn":false}'
     fi
@@ -73,7 +79,20 @@ for (const multiAccountLogin of [true, false]) {
         writeFileSync(join(bin, `signed-in-${id}`), "");
         const probed = await api("POST", `/provider-accounts/${id}/probe?refresh=manual`, {});
         expect(probed.status.verificationState).toBe("verified");
+        expect(probed.status.accountEmail).toBe(`${id}@example.invalid`);
       }
+      const duplicate = await addAccount("중복 신원 계정");
+      writeFileSync(join(bin, `signed-in-${duplicate}`), `${own}@example.invalid\n`);
+      const rejected = await api(
+        "POST",
+        `/provider-accounts/${duplicate}/probe?refresh=manual`,
+        {},
+      );
+      expect(rejected.status).toMatchObject({
+        authState: "error",
+        verificationState: "unverified",
+        failureClass: "account_org_mismatch",
+      });
       const created = await api("POST", "/sessions", {
         projectId: project.id,
         role: "agent",
@@ -122,6 +141,7 @@ for (const multiAccountLogin of [true, false]) {
         `(오늘|내일) ${expectedResetClock}에 다시 쓸 수 있어요\\. 자동 이어 하기가 꺼져 있어요\\. 직접 다시 보내 주세요\\.`,
       );
       await expect(outlook).toContainText(expectedResume);
+      await expect(card).not.toContainText("중복 신원 계정");
       await expect(
         card
           .getByRole("group", {
@@ -158,6 +178,9 @@ for (const multiAccountLogin of [true, false]) {
       await page.setViewportSize({ width: 1280, height: 800 });
 
       if (!multiAccountLogin) await page.reload();
+      const draftText = "계정 전환 전 초안";
+      await box.fill(draftText);
+      await expectComposerValue(box, draftText);
       const request = page.waitForRequest((r) => r.url().endsWith("/switch-account"));
       await card
         .getByRole("button", {
@@ -168,11 +191,13 @@ for (const multiAccountLogin of [true, false]) {
       if (!multiAccountLogin) {
         await expect(outlook).toContainText("계정을 바꿨어요: Claude · 밤 계정");
         await expect(outlook).not.toContainText("이어서 해요");
+        await expectComposerValue(box, draftText);
         await page.reload();
         await expect(outlook).toHaveText(
           "계정이나 로그인, 모델이 바뀌어 이어 하지 않아요. 직접 다시 보내 주세요.",
         );
         await expect(outlook).not.toContainText(expectedResetClock);
+        await expectComposerValue(box, draftText);
         await expect(card.getByRole("button", { name: "다시 시도하기" })).toBeVisible();
         await expect(page).toHaveURL(new RegExp(session.id));
         await page.screenshot({ path: info.outputPath("limit-switched.png") });
@@ -182,6 +207,7 @@ for (const multiAccountLogin of [true, false]) {
         await card.getByRole("button", { name: "다시 시도하기" }).click();
         await expect(page.getByTestId("usage-limit-card")).toHaveCount(3);
         await expect(card).toContainText("밤 계정");
+        await expectComposerValue(box, draftText);
 
         await api("POST", "/bots", {
           botId: "limitbot",
@@ -203,6 +229,7 @@ for (const multiAccountLogin of [true, false]) {
       }
       await expect(page.getByText("이전 대화 내용은 넘어가지 않았어요.")).toBeVisible();
       await expect(page).not.toHaveURL(new RegExp(session.id));
+      await expectComposerValue(box, "");
       const next = new URL(page.url()).pathname.split("/").at(-1);
       const { sessions } = await api("GET", "/snapshot");
       expect(sessions.find((s: { id: string }) => s.id === next)).toMatchObject({
@@ -211,10 +238,12 @@ for (const multiAccountLogin of [true, false]) {
       });
       expect((await api("GET", `/sessions/${next}`)).turns).toEqual([]);
       const before = await api("GET", `/sessions/${session.id}`);
+      expect(before.session.accountId).toBe(own);
       expect(before.session.archivedAt ?? null).toBeNull();
       expect(before.turns).toHaveLength(2);
       await page.goto(`${server.url}/sessions/${session.id}`);
       await expect(page.getByTestId("usage-limit-card")).toHaveCount(2);
+      await expectComposerValue(box, draftText);
     } finally {
       await server.stop();
     }
