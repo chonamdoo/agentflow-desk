@@ -16,7 +16,7 @@ use gpui::{
     ObjectFit, ParentElement, Pixels, RenderImage, Stateful, Styled, StyledImage, div, img,
     prelude::*, px, rgb, rgba,
 };
-use image::{Frame, ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, Frame, ImageFormat, ImageReader, Limits, Rgba, RgbaImage};
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{MONO_FONT_FAMILY, ThemePalette, panel_border, radius, space, type_scale};
@@ -26,8 +26,11 @@ pub const MAX_IMAGE_DIMENSION: u32 = 8192;
 pub const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_CACHED_IMAGES: usize = 32;
 pub const MAX_CACHED_DECODED_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_CACHED_THUMBNAILS: usize = 256;
+pub const MAX_CACHED_THUMBNAIL_BYTES: usize = 64 * 1024 * 1024;
 pub const INLINE_THUMB_CARD_WIDTH_PX: f32 = dim::legacy::D196;
 pub const INLINE_THUMB_STAGE_HEIGHT_PX: f32 = dim::legacy::D124;
+pub const INLINE_THUMB_PIXEL_SCALE: f32 = 2.0;
 pub const IMAGE_PREVIEW_PANE_WIDTH_PX: f32 = 440.0;
 pub const MIN_CHAT_COLUMN_WIDTH_PX: f32 = 320.0;
 pub const MIN_RIGHT_DRAWER_SIDE_WIDTH_PX: f32 = 260.0;
@@ -38,6 +41,7 @@ pub const LIVE_SURFACE_RESIZE_STEP_PX: f32 = space::S6U;
 pub const COMPACT_RIGHT_DRAWER_HEIGHT_RATIO: f32 = 0.38;
 
 const FAILED_ENTRY_TTL: Duration = Duration::from_secs(5);
+const TRANSPARENT_PIXEL_COLOR_WEIGHT: f32 = 1.0 / 256.0;
 const ALLOWED_IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
 const SENSITIVE_DIR_NAMES: [&str; 12] = [
     ".ssh",
@@ -168,6 +172,7 @@ pub struct LocalImageCache {
     total_decoded_bytes: usize,
     tick: u64,
     disk_loads: u64,
+    thumbnails: bool,
 }
 
 impl Default for LocalImageCache {
@@ -185,6 +190,14 @@ impl LocalImageCache {
             total_decoded_bytes: 0,
             tick: 0,
             disk_loads: 0,
+            thumbnails: false,
+        }
+    }
+
+    pub fn for_thumbnails() -> Self {
+        Self {
+            thumbnails: true,
+            ..Self::new(MAX_CACHED_THUMBNAILS, MAX_CACHED_THUMBNAIL_BYTES)
         }
     }
 
@@ -228,7 +241,7 @@ impl LocalImageCache {
         let (stamp, result) = match validate_local_image_path(path) {
             Ok((canonical, _)) => {
                 let stamp = read_file_stamp(&canonical);
-                let result = decode_validated_local_image(&canonical);
+                let result = decode_validated_local_image(&canonical, self.thumbnails);
                 (stamp, result)
             }
             Err(
@@ -321,6 +334,18 @@ fn shared_local_image_cache() -> &'static Mutex<LocalImageCache> {
 
 pub fn load_cached_local_image(path: &Path) -> Result<DecodedLocalImage, ImageLoadError> {
     let mut cache = shared_local_image_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.load_or_get(path)
+}
+
+fn shared_thumbnail_cache() -> &'static Mutex<LocalImageCache> {
+    static CACHE: OnceLock<Mutex<LocalImageCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LocalImageCache::for_thumbnails()))
+}
+
+fn load_cached_thumbnail(path: &Path) -> Result<DecodedLocalImage, ImageLoadError> {
+    let mut cache = shared_thumbnail_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.load_or_get(path)
@@ -434,7 +459,112 @@ fn image_format_from_extension(path: &Path) -> Option<ImageFormat> {
     }
 }
 
-fn decode_validated_local_image(canonical: &Path) -> Result<DecodedLocalImage, ImageLoadError> {
+fn area_weights(source: u32, target: u32) -> Vec<Vec<(usize, f32)>> {
+    let ratio = source as f32 / target as f32;
+    (0..target)
+        .map(|ix| {
+            let start = ix as f32 * ratio;
+            let end = (start + ratio).min(source as f32);
+            (start as u32..end.ceil() as u32)
+                .map(|pixel| {
+                    let covered = end.min((pixel + 1) as f32) - start.max(pixel as f32);
+                    (pixel as usize, covered / ratio)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn average_areas<const CHANNELS: usize>(
+    source: &[u8],
+    (width, height): (u32, u32),
+    (target_width, target_height): (u32, u32),
+) -> RgbaImage {
+    const OPAQUE: f32 = u8::MAX as f32;
+    const ALPHA_CHECK_PIXELS: usize = 64;
+    let alpha_of = |pixel: &[u8; CHANNELS]| pixel.get(3).copied().unwrap_or(u8::MAX);
+    let color_weight = |alpha: f32| {
+        (alpha + TRANSPARENT_PIXEL_COLOR_WEIGHT) / (OPAQUE + TRANSPARENT_PIXEL_COLOR_WEIGHT)
+    };
+    let columns = area_weights(width, target_width);
+    let rows = area_weights(height, target_height);
+    let row_bytes = width as usize * CHANNELS;
+    let mut line = vec![[0.0f32; CHANNELS]; width as usize];
+    let mut averaged = RgbaImage::new(target_width, target_height);
+
+    for (row, target_row) in rows.iter().zip(averaged.rows_mut()) {
+        line.fill([0.0; CHANNELS]);
+        for &(source_y, covered) in row {
+            let source_row = &source[source_y * row_bytes..][..row_bytes];
+            let source_pixels = source_row.as_chunks::<CHANNELS>().0;
+            for (sums, pixels) in line
+                .chunks_mut(ALPHA_CHECK_PIXELS)
+                .zip(source_pixels.chunks(ALPHA_CHECK_PIXELS))
+            {
+                let lowest_alpha = pixels
+                    .iter()
+                    .fold(u8::MAX, |lowest, pixel| lowest.min(alpha_of(pixel)));
+                if lowest_alpha == u8::MAX {
+                    let values = pixels.as_flattened();
+                    for (sum, value) in sums.as_flattened_mut().iter_mut().zip(values) {
+                        *sum += covered * f32::from(*value);
+                    }
+                    continue;
+                }
+                for (sum, pixel) in sums.iter_mut().zip(pixels) {
+                    let alpha = f32::from(alpha_of(pixel));
+                    let weight = covered * color_weight(alpha);
+                    sum[0] += weight * f32::from(pixel[0]);
+                    sum[1] += weight * f32::from(pixel[1]);
+                    sum[2] += weight * f32::from(pixel[2]);
+                    sum[CHANNELS - 1] += covered * alpha;
+                }
+            }
+        }
+        for (column, target_pixel) in columns.iter().zip(target_row) {
+            let mut sum = [0.0f32; CHANNELS];
+            for &(source_x, covered) in column {
+                for (total, value) in sum.iter_mut().zip(line[source_x]) {
+                    *total += covered * value;
+                }
+            }
+            let alpha = sum.get(3).copied().unwrap_or(OPAQUE);
+            let [red, green, blue] =
+                [sum[0], sum[1], sum[2]].map(|value| (value / color_weight(alpha)).round() as u8);
+            *target_pixel = Rgba([red, green, blue, alpha.round() as u8]);
+        }
+    }
+    averaged
+}
+
+fn shrink_to_inline_card(decoded: DynamicImage) -> RgbaImage {
+    let scale = (INLINE_THUMB_CARD_WIDTH_PX * INLINE_THUMB_PIXEL_SCALE / decoded.width() as f32)
+        .min(INLINE_THUMB_STAGE_HEIGHT_PX * INLINE_THUMB_PIXEL_SCALE / decoded.height() as f32);
+    shrink_by(decoded, scale)
+}
+
+pub(crate) fn shrink_by(decoded: DynamicImage, scale: f32) -> RgbaImage {
+    let (width, height) = (decoded.width(), decoded.height());
+    if scale >= 1.0 {
+        return decoded.into_rgba8();
+    }
+    let source_size = (width, height);
+    let target_size = (
+        ((width as f32 * scale).round() as u32).max(1),
+        ((height as f32 * scale).round() as u32).max(1),
+    );
+    match decoded {
+        DynamicImage::ImageRgb8(pixels) => {
+            average_areas::<3>(pixels.as_raw(), source_size, target_size)
+        }
+        other => average_areas::<4>(other.into_rgba8().as_raw(), source_size, target_size),
+    }
+}
+
+fn decode_validated_local_image(
+    canonical: &Path,
+    thumbnail: bool,
+) -> Result<DecodedLocalImage, ImageLoadError> {
     let file = File::open(canonical).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             ImageLoadError::Missing
@@ -481,14 +611,16 @@ fn decode_validated_local_image(canonical: &Path) -> Result<DecodedLocalImage, I
     limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
     reader.limits(limits);
 
-    let mut pixels = reader
-        .decode()
-        .map_err(|_| ImageLoadError::DecodeFailed)?
-        .into_rgba8();
-    let (width, height) = pixels.dimensions();
+    let decoded = reader.decode().map_err(|_| ImageLoadError::DecodeFailed)?;
+    let (width, height) = (decoded.width(), decoded.height());
     if width == 0 || height == 0 {
         return Err(ImageLoadError::DecodeFailed);
     }
+    let mut pixels = if thumbnail {
+        shrink_to_inline_card(decoded)
+    } else {
+        decoded.into_rgba8()
+    };
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
@@ -1180,7 +1312,7 @@ pub fn render_chat_image_gallery_observed(
             id_prefix,
             message_ix.saturating_mul(64).saturating_add(img_ix),
         );
-        match load_cached_local_image(&item.path) {
+        match load_cached_thumbnail(&item.path) {
             Ok(decoded) => {
                 let mut card = div()
                     .id(card_id)
@@ -2130,6 +2262,124 @@ http://127.0.0.1:9999/ignored
         assert_eq!(cache.disk_load_count(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gallery_redraws_reuse_thumbnails_and_the_preview_stays_full_size() {
+        let root = unique_temp_dir("gallery-redraw");
+        let images: Vec<ChatImageRef> = (0..=MAX_CACHED_IMAGES)
+            .map(|ix| {
+                let path = root.join(format!("{ix}.png"));
+                let (width, height) = if ix == 0 { (800, 500) } else { (8, 8) };
+                write_tiny_png(&path, width, height);
+                ChatImageRef {
+                    label: format!("{ix}"),
+                    raw_target: path.to_string_lossy().to_string(),
+                    path,
+                }
+            })
+            .collect();
+        let palette = ThemePalette::for_mode(crate::theme::ThemeMode::Dark);
+        let draw = || {
+            let _ = render_chat_image_gallery("gallery-redraw", 0, &images, palette, None);
+            let cache = shared_thumbnail_cache().lock().expect("thumbnail cache");
+            images
+                .iter()
+                .map(|item| match &cache.entries.get(&item.path)?.value {
+                    CacheEntryValue::Loaded(decoded) => Some(decoded.image.id),
+                    CacheEntryValue::Failed { .. } => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .expect("every card image stays cached")
+        };
+
+        let first = draw();
+        assert_eq!(draw(), first);
+
+        let _ = render_image_preview_panel(
+            &ImagePreviewGallery::new(images.clone(), 0).expect("preview gallery"),
+            palette,
+            ImagePreviewPanelCallbacks {
+                on_prev: Arc::new(|| {}),
+                on_next: Arc::new(|| {}),
+                on_select: Arc::new(|_| {}),
+                on_close: Arc::new(|| {}),
+            },
+        );
+        let previews = shared_local_image_cache().lock().expect("preview cache");
+        assert!(
+            previews
+                .entries
+                .get(&images[0].path)
+                .is_some_and(|entry| matches!(
+                    &entry.value,
+                    CacheEntryValue::Loaded(decoded) if decoded.image.size(0).width.0 == 800
+                ))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn thumbnails_fit_the_card_and_report_the_original_size() {
+        let root = unique_temp_dir("thumbnail-size");
+        let mut thumbnails = LocalImageCache::for_thumbnails();
+        let mut previews = LocalImageCache::default();
+        for (width, height, thumb_width, thumb_height) in [
+            (2880, 1800, 392, 245),
+            (8000, 6, 392, 1),
+            (6, 8000, 1, 248),
+            (393, 249, 391, 248),
+            (300, 150, 300, 150),
+        ] {
+            let path = root.join(format!("{width}x{height}.png"));
+            image::RgbImage::from_pixel(width, height, image::Rgb([200, 120, 40]))
+                .save(&path)
+                .expect("write png");
+            let pixel_size = |decoded: &DecodedLocalImage| {
+                let size = decoded.image.size(0);
+                (size.width.0 as u32, size.height.0 as u32)
+            };
+
+            let thumbnail = thumbnails.load_or_get(&path).expect("decode thumbnail");
+            assert_eq!((thumbnail.width, thumbnail.height), (width, height));
+            assert_eq!(pixel_size(&thumbnail), (thumb_width, thumb_height));
+            assert!(
+                thumbnail
+                    .image
+                    .as_bytes(0)
+                    .expect("thumbnail pixels")
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == [40, 120, 200, 255])
+            );
+
+            let preview = previews.load_or_get(&path).expect("decode preview");
+            assert_eq!((preview.width, preview.height), (width, height));
+            assert_eq!(pixel_size(&preview), (width, height));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shrinking_keeps_the_color_of_transparent_edges() {
+        let orange = [230, 120, 40];
+        let source = RgbaImage::from_fn(1000, 500, |x, y| match x {
+            _ if (200..300).contains(&y) => Rgba([orange[0], orange[1], orange[2], 255]),
+            0..300 => Rgba([0, 0, 0, 0]),
+            300..700 => Rgba([orange[0], orange[1], orange[2], 255]),
+            _ => Rgba([orange[0], orange[1], orange[2], 0]),
+        });
+        let shrunk = shrink_to_inline_card(DynamicImage::ImageRgba8(source));
+
+        let visible = || shrunk.pixels().filter(|pixel| pixel[3] > 0);
+        assert!(visible().all(|pixel| pixel.0[..3] == orange));
+        assert_eq!(shrunk.get_pixel(274, 0)[3], 102);
+        assert_eq!(shrunk.get_pixel(0, 78)[3], 153);
+        assert_eq!(
+            shrunk.get_pixel(shrunk.width() - 1, 0).0,
+            [orange[0], orange[1], orange[2], 0]
+        );
     }
 
     #[test]

@@ -28812,11 +28812,7 @@ impl DeskApp {
                         .children(project_ctx_menu)
                 }
             }
-            (_, ProjectTab::Qa) => div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(self.qa_pane.clone()),
+            (_, ProjectTab::Qa) => render_fill_column_clip().child(self.qa_pane.clone()),
         };
 
         let general_notice =

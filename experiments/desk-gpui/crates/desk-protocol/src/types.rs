@@ -198,6 +198,12 @@ pub struct ProviderCapabilitiesDto {
     pub read_only: bool,
     #[serde(default, alias = "managed_cost_unobserved")]
     pub managed_cost_unobserved: Option<bool>,
+    #[serde(default, alias = "per_account_usage_source")]
+    pub per_account_usage_source: Option<bool>,
+    #[serde(default, alias = "latest_version_check")]
+    pub latest_version_check: Option<bool>,
+    #[serde(default, alias = "opt_in_auto_update")]
+    pub opt_in_auto_update: Option<bool>,
 }
 
 impl Default for ProviderCapabilitiesDto {
@@ -209,6 +215,9 @@ impl Default for ProviderCapabilitiesDto {
             af_coding_delegation: false,
             read_only: true,
             managed_cost_unobserved: None,
+            per_account_usage_source: None,
+            latest_version_check: None,
+            opt_in_auto_update: None,
         }
     }
 }
@@ -249,6 +258,8 @@ pub struct ProviderDescriptorDto {
     pub cli_sync_path: Option<String>,
     #[serde(default)]
     pub config_root: Option<String>,
+    #[serde(default, alias = "min_usage_interval_secs")]
+    pub min_usage_interval_secs: Option<u64>,
 }
 
 impl ProviderDescriptorDto {
@@ -307,6 +318,26 @@ impl ProviderRegistry {
                     .get("managedCostUnobserved")
                     .or_else(|| p.capabilities.get("managed_cost_unobserved"))
                     .and_then(Value::as_bool);
+                let per_account_usage_source = p
+                    .capabilities
+                    .get("perAccountUsageSource")
+                    .or_else(|| p.capabilities.get("per_account_usage_source"))
+                    .and_then(Value::as_bool);
+                let latest_version_check = p
+                    .capabilities
+                    .get("latestVersionCheck")
+                    .or_else(|| p.capabilities.get("latest_version_check"))
+                    .and_then(Value::as_bool);
+                let opt_in_auto_update = p
+                    .capabilities
+                    .get("optInAutoUpdate")
+                    .or_else(|| p.capabilities.get("opt_in_auto_update"))
+                    .and_then(Value::as_bool);
+                let min_usage_interval_secs = p
+                    .capabilities
+                    .get("minUsageIntervalSecs")
+                    .or_else(|| p.capabilities.get("min_usage_interval_secs"))
+                    .and_then(Value::as_u64);
                 let usage_mode = p
                     .capabilities
                     .get("usageMode")
@@ -332,11 +363,15 @@ impl ProviderRegistry {
                         af_coding_delegation: false,
                         read_only,
                         managed_cost_unobserved,
+                        per_account_usage_source,
+                        latest_version_check,
+                        opt_in_auto_update,
                     },
                     usage_mode,
                     cli_sync_supported: false,
                     cli_sync_path: None,
                     config_root: None,
+                    min_usage_interval_secs,
                 })
             })
             .collect();
@@ -1816,6 +1851,25 @@ mod tests {
                 .expect("decode null usageMode");
         assert_eq!(null_usage_mode.usage_mode, "");
         assert!(!null_usage_mode.hides_unverified_start_models());
+        assert_eq!(null_usage_mode.min_usage_interval_secs, None);
+        assert_eq!(null_usage_mode.capabilities.per_account_usage_source, None);
+        assert_eq!(null_usage_mode.capabilities.latest_version_check, None);
+        assert_eq!(null_usage_mode.capabilities.opt_in_auto_update, None);
+
+        let with_meta: ProviderDescriptorDto = serde_json::from_value(json!({
+            "id": "codex",
+            "minUsageIntervalSecs": 60,
+            "capabilities": {
+                "perAccountUsageSource": true,
+                "latestVersionCheck": true,
+                "optInAutoUpdate": false
+            }
+        }))
+        .expect("decode provider meta");
+        assert_eq!(with_meta.min_usage_interval_secs, Some(60));
+        assert_eq!(with_meta.capabilities.per_account_usage_source, Some(true));
+        assert_eq!(with_meta.capabilities.latest_version_check, Some(true));
+        assert_eq!(with_meta.capabilities.opt_in_auto_update, Some(false));
     }
 
     #[test]

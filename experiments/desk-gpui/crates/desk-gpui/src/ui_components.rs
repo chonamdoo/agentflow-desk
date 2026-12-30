@@ -2034,7 +2034,7 @@ pub(crate) fn render_settings_section(title: &'static str, palette: &ThemePalett
 }
 
 pub(crate) fn render_icon_button_sm(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     icon: IconName,
     label: &'static str,
     palette: &'static ThemePalette,
