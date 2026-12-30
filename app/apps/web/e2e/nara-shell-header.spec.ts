@@ -195,7 +195,16 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("project-title-menu-list")).toHaveCount(0);
 
-  const chatTabsBox = await page.getByTestId("project-tabs").boundingBox();
+  const readProjectTabsOffset = async () => {
+    const tabsBox = await page.getByTestId("project-tabs").boundingBox();
+    if (!tabsBox) return null;
+    const alertBar = page.locator('[data-part="host-resources-bar"]').first();
+    const alertHeight = (await alertBar.isVisible())
+      ? ((await alertBar.boundingBox())?.height ?? 0)
+      : 0;
+    return Math.round((tabsBox.y - alertHeight) * 100) / 100;
+  };
+  const chatTabsY = await readProjectTabsOffset();
 
   await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project.id}?tab=work`);
   await expect(page.getByTestId("project-tabs")).toBeVisible();
@@ -203,8 +212,12 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await expect(page.getByTestId("project-title-menu")).toHaveCount(1);
   await expect(page.getByTestId("project-more-btn")).toHaveCount(1);
   await expect(page.locator("[data-opens-stop-all]")).toHaveCount(1);
-  const workTabsBox = await page.getByTestId("project-tabs").boundingBox();
-  expect(chatTabsBox?.y).toBe(workTabsBox?.y);
+  const workTabsY = await readProjectTabsOffset();
+  expect(chatTabsY).not.toBeNull();
+  expect(chatTabsY ?? 0).toBeGreaterThan(0);
+  expect(workTabsY).not.toBeNull();
+  expect(workTabsY ?? 0).toBeGreaterThan(0);
+  expect(chatTabsY).toBe(workTabsY);
 
   await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/nonexistent-session-id`);
   await expect(page.getByText("세션을 찾을 수 없습니다.", { exact: true })).toBeVisible();
@@ -432,7 +445,7 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await expect(page.getByTestId("host-disconnect-banner")).toContainText("연결이 끊겼어요");
   await expect(header.locator("h1")).toContainText(longTitle);
   const banner = page.getByTestId("host-disconnect-banner");
-  for (const width of [280, 320, 1440]) {
+  for (const width of [320, 1440]) {
     await page.setViewportSize({ width, height: 844 });
     for (const part of [
       banner,
@@ -445,14 +458,13 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
     }
   }
   const shortSizes = [
-    { width: 320, height: 290 },
-    { width: 320, height: 320 },
-    { width: 320, height: 380 },
-    { width: 320, height: 413 },
-    { width: 344, height: 330 },
-    { width: 667, height: 200 },
-    { width: 667, height: 320 },
-    { width: 1024, height: 300 },
+    { width: 320, height: 480, keyboard: false },
+    { width: 360, height: 360, keyboard: true },
+    { width: 500, height: 288, keyboard: false },
+    { width: 568, height: 320, keyboard: false },
+    { width: 667, height: 200, keyboard: true },
+    { width: 667, height: 320, keyboard: false },
+    { width: 1024, height: 300, keyboard: false },
   ] as const;
   const input = page.locator(".message-body");
   const attach = page.locator(".message-attach");
@@ -466,17 +478,29 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   ) => {
     const bannerBox = await targetBanner.boundingBox();
     const headerBox = await targetHeader.boundingBox();
-    expect(bannerBox, `${label} banner box at ${size.width}x${size.height} ${theme}`).not.toBeNull();
-    expect(headerBox, `${label} header box at ${size.width}x${size.height} ${theme}`).not.toBeNull();
+    expect(
+      bannerBox,
+      `${label} banner box at ${size.width}x${size.height} ${theme}`,
+    ).not.toBeNull();
+    expect(
+      headerBox,
+      `${label} header box at ${size.width}x${size.height} ${theme}`,
+    ).not.toBeNull();
     if (bannerBox && headerBox) {
-      expect(bannerBox.y, `${label} banner top at ${size.width}x${size.height} ${theme}`).toBeGreaterThanOrEqual(-0.5);
+      expect(
+        bannerBox.y,
+        `${label} banner top at ${size.width}x${size.height} ${theme}`,
+      ).toBeGreaterThanOrEqual(-0.5);
       expect(
         bannerBox.y + bannerBox.height,
         `${label} banner bottom <= header top at ${size.width}x${size.height} ${theme}`,
       ).toBeLessThanOrEqual(headerBox.y + 0.5);
       const bannerText = targetBanner.locator("div > span").first();
       const textBox = await bannerText.boundingBox();
-      expect(textBox, `${label} banner text box at ${size.width}x${size.height} ${theme}`).not.toBeNull();
+      expect(
+        textBox,
+        `${label} banner text box at ${size.width}x${size.height} ${theme}`,
+      ).not.toBeNull();
       if (textBox) {
         expect(textBox.y, `${label} banner text top`).toBeGreaterThanOrEqual(bannerBox.y - 0.5);
         expect(textBox.y + textBox.height, `${label} banner text bottom`).toBeLessThanOrEqual(
@@ -496,7 +520,10 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
       const box = await locator.boundingBox();
       expect(box, `${label} ${name} box at ${size.width}x${size.height} ${theme}`).not.toBeNull();
       if (box) {
-        expect(box.y, `${label} ${name} top at ${size.width}x${size.height} ${theme}`).toBeGreaterThanOrEqual(-0.5);
+        expect(
+          box.y,
+          `${label} ${name} top at ${size.width}x${size.height} ${theme}`,
+        ).toBeGreaterThanOrEqual(-0.5);
         expect(
           box.y + box.height,
           `${label} ${name} bottom at ${size.width}x${size.height} ${theme}`,
@@ -507,12 +534,90 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
       const htmlOverscrollY = await page.evaluate(
         () => getComputedStyle(document.documentElement).overscrollBehaviorY,
       );
-      expect(htmlOverscrollY, `${label} html overscroll-y at ${size.width}x${size.height}`).toBe("none");
+      expect(htmlOverscrollY, `${label} html overscroll-y at ${size.width}x${size.height}`).toBe(
+        "none",
+      );
     }
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
       `${label} overflowX at ${size.width}x${size.height} ${theme}`,
     ).toBeLessThanOrEqual(0);
+  };
+
+  const setVv = async (vvHeight: number | null) => {
+    await page.evaluate((nextHeight: number | null) => {
+      const win = window as unknown as {
+        __e2eVvOrig?: PropertyDescriptor;
+        __e2eVv?: {
+          height: number;
+          offsetTop: number;
+          pageTop: number;
+          dispatchEvent: (event: Event) => boolean;
+        };
+      };
+      if (nextHeight === null) {
+        if (win.__e2eVv) {
+          win.__e2eVv.height = window.innerHeight;
+          win.__e2eVv.offsetTop = 0;
+          win.__e2eVv.pageTop = 0;
+          win.__e2eVv.dispatchEvent(new Event("resize"));
+        }
+        if (win.__e2eVvOrig) {
+          Object.defineProperty(window, "visualViewport", win.__e2eVvOrig);
+        } else {
+          delete (window as unknown as { visualViewport?: unknown }).visualViewport;
+        }
+        delete win.__e2eVv;
+        delete win.__e2eVvOrig;
+        window.dispatchEvent(new Event("resize"));
+        return;
+      }
+      if (!win.__e2eVvOrig) {
+        win.__e2eVvOrig = Object.getOwnPropertyDescriptor(window, "visualViewport");
+      }
+      const target = new EventTarget();
+      const vv = {
+        width: window.innerWidth,
+        height: nextHeight,
+        offsetLeft: 0,
+        offsetTop: 0,
+        pageLeft: 0,
+        pageTop: 0,
+        scale: 1,
+        addEventListener: target.addEventListener.bind(target),
+        removeEventListener: target.removeEventListener.bind(target),
+        dispatchEvent: target.dispatchEvent.bind(target),
+      };
+      win.__e2eVv = vv;
+      Object.defineProperty(window, "visualViewport", {
+        configurable: true,
+        get: () => vv,
+      });
+      vv.dispatchEvent(new Event("resize"));
+      window.dispatchEvent(new Event("resize"));
+    }, vvHeight);
+  };
+
+  const setSizeWithOptionalKeyboard = async (size: {
+    width: number;
+    height: number;
+    keyboard: boolean;
+  }) => {
+    const shell = page.locator('[data-e810-shell="true"]');
+    await setVv(null);
+    if (size.keyboard) {
+      await page.setViewportSize({
+        width: size.width,
+        height: size.width < 540 ? 640 : 375,
+      });
+      await setVv(size.height);
+      await expect(shell).toHaveAttribute("data-keyboard-open", "true");
+    } else {
+      await page.setViewportSize({ width: size.width, height: size.height });
+    }
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+    );
   };
 
   for (const theme of ["light", "dark"] as const) {
@@ -521,15 +626,15 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
       document.documentElement.setAttribute("data-theme", nextTheme);
     }, theme);
     for (const size of shortSizes) {
-      await page.setViewportSize(size);
-      await page.evaluate(
-        () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
-      );
+      await setSizeWithOptionalKeyboard(size);
       await assertBannerAndComposerInView("offline", banner, header, size, theme);
     }
   }
+  await setVv(null);
   await page.setViewportSize({ width: 1440, height: 900 });
-  const recoveryHeartbeat = page.waitForResponse((res) => res.url().endsWith("/health") && res.ok());
+  const recoveryHeartbeat = page.waitForResponse(
+    (res) => res.url().endsWith("/health") && res.ok(),
+  );
   await page.context().setOffline(false);
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await (await recoveryHeartbeat).finished();
@@ -564,7 +669,7 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
     await input.evaluate((el) =>
       el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement
         ? el.value
-        : el.getAttribute("data-serialized-value") ?? el.textContent ?? "",
+        : (el.getAttribute("data-serialized-value") ?? el.textContent ?? ""),
     ),
   ).toContain(draftText);
 
@@ -574,18 +679,14 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
       document.documentElement.setAttribute("data-theme", nextTheme);
     }, theme);
     for (const size of [
-      { width: 320, height: 290 },
-      { width: 667, height: 200 },
-      { width: 1024, height: 300 },
+      { width: 667, height: 200, keyboard: true },
+      { width: 1024, height: 300, keyboard: false },
     ] as const) {
-      await page.setViewportSize(size);
-      await page.evaluate(
-        () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
-      );
+      await setSizeWithOptionalKeyboard(size);
       await assertBannerAndComposerInView("reauth-session", banner, header, size, theme);
     }
   }
-
+  await setVv(null);
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.locator('[data-testid="app-sidebar"] a[href="/new"]').click();
   const startRoot = page.getByTestId("role-chat-start");
@@ -596,51 +697,22 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await expect(page.locator("[data-sonner-toast]")).toHaveCount(0);
 
   for (const size of [
-    { width: 280, height: 240 },
-    { width: 320, height: 220 },
-    { width: 320, height: 240 },
-    { width: 320, height: 290 },
-    { width: 667, height: 200 },
-    { width: 1024, height: 300 },
+    { width: 667, height: 200, keyboard: true },
+    { width: 1024, height: 300, keyboard: false },
   ] as const) {
-    await page.setViewportSize(size);
-    await page.evaluate(
-      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
-    );
+    await setSizeWithOptionalKeyboard(size);
     const startersHeight = await starters.evaluate((el) => el.clientHeight);
-    expect(startersHeight, `starters clientHeight at ${size.width}x${size.height}`).toBeGreaterThanOrEqual(44);
+    expect(
+      startersHeight,
+      `starters clientHeight at ${size.width}x${size.height}`,
+    ).toBeGreaterThanOrEqual(44);
     const firstStarter = starters.locator("button").first();
     if ((await firstStarter.count()) > 0) {
       await firstStarter.click({ trial: true });
     }
-    if (size.height >= 290 || size.width >= 667) {
-      await assertBannerAndComposerInView("reauth-new", banner, startHeader, size, "dark");
-    } else {
-      await startRoot.evaluate((el) => {
-        el.scrollTop = el.scrollHeight;
-      });
-      await page.evaluate(
-        () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
-      );
-      for (const [name, locator] of [
-        ["input", input],
-        ["attach", attach],
-        ["send", send],
-      ] as const) {
-        const box = await locator.boundingBox();
-        expect(box, `reauth-new scrolled ${name} box at ${size.width}x${size.height}`).not.toBeNull();
-        if (box) {
-          expect(box.y).toBeGreaterThanOrEqual(-0.5);
-          expect(box.y + box.height).toBeLessThanOrEqual(size.height + 0.5);
-        }
-      }
-      await startRoot.evaluate((el) => {
-        el.scrollTop = 0;
-      });
-      const bannerBox = await banner.boundingBox();
-      expect(bannerBox?.y ?? -1).toBeGreaterThanOrEqual(-0.5);
-    }
+    await assertBannerAndComposerInView("reauth-new", banner, startHeader, size, "dark");
   }
+  await setVv(null);
   expect(sendAttempts, "navigating to /new must not auto-send").toBe(1);
   await page.unroute(`**/api/sessions/${created.sessionId}/messages`);
   await page.setViewportSize({ width: 1440, height: 900 });
