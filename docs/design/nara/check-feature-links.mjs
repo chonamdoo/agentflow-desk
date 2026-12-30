@@ -10,6 +10,16 @@ const args = process.argv.slice(2);
 const [mode, query] = args;
 const hasFocusedTarget = mode === "focused" && args.length >= 2 && query !== "";
 const themes = ["dark", "light"];
+const settingsRoots = new Map([
+  ["permissionScope", ".naraLimitAccessRoot"],
+  ["limitPolicy", ".naraLimitAccessRoot"],
+  ["suggestFollowup", ".nsa-root"],
+  ["readReply", ".nsa-root"],
+  ["forkConfirm", ".naraForkRoot"],
+  ["aboutVersions", ".naraAboutPanel"],
+  ["aboutHelp", ".naraAboutPanel"],
+  ["usageTime", ".nut-shell"],
+]);
 const composerPrefixes = ["", "browser-", "ios-", "android-", "web-"];
 const composerPurposes = ["attach", "listen", "inbox"];
 const phonePrefixes = ["ios-", "android-", "web-"];
@@ -1052,7 +1062,7 @@ try {
     const selector = steps?.length && !target.startsWith("answer") ? '[data-detail="' + target.slice(6) + '"]'
       : target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : target.startsWith("onboard") ? ".npg" : ".stage,.phone";
     const gallery = galleryScreens.find(([key]) => key === target);
-    const content = gallery ? frame.getByTestId(gallery[3]) : frame.locator(selector).first();
+    const content = gallery ? frame.getByTestId(gallery[3]) : frame.locator(settingsRoots.get(target) ?? selector).first();
     await content.waitFor().catch(error => {
       throw new Error([label, target, theme, error.message].join(" · "), { cause: error });
     });

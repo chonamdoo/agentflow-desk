@@ -168,6 +168,11 @@
   gap: var(--s2u);
 }
 
+.nut-lights[hidden],
+.web .nut-lights {
+  display: none;
+}
+
 .nut-lights i {
   width: var(--s3u);
   height: var(--s3u);
@@ -404,6 +409,11 @@
   margin-top: var(--s0_5u);
 }
 
+.nut-note[data-tone="ok"] > .ld {
+  color: var(--green);
+  margin-top: var(--s0_5u);
+}
+
 .nut-note-body {
   flex: 1;
   min-width: 0;
@@ -533,6 +543,10 @@
   inset: 0;
   background: var(--scrim);
   z-index: 20;
+}
+
+.nut-overlay-host {
+  display: contents;
 }
 
 .nut-sheet {

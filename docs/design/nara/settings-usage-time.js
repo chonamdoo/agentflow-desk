@@ -236,6 +236,16 @@
     },
   };
 
+  const FOCUSABLE_SELECTOR = [
+    "button:not(:disabled)",
+    "[href]",
+    "input:not(:disabled)",
+    "select:not(:disabled)",
+    "textarea:not(:disabled)",
+    "summary",
+    "[tabindex]:not([tabindex='-1'])",
+  ].join(",");
+
   const escapeHtml = value =>
     String(value ?? "").replace(/[&<>"]/g, mark => ({
       "&": "&amp;",
@@ -243,6 +253,12 @@
       ">": "&gt;",
       '"': "&quot;",
     }[mark]));
+
+  const formatAttrs = values =>
+    Object.entries(values || {})
+      .filter(([, value]) => value !== undefined && value !== null && value !== false)
+      .map(([name, value]) => (value === true ? ` ${name}` : ` ${name}="${escapeHtml(value)}"`))
+      .join("");
 
   const iconSvg = (name, size = 16) =>
     typeof NaraIcons !== "undefined" && typeof NaraIcons.icon === "function"
@@ -252,7 +268,7 @@
   const partButton = opts =>
     typeof NaraParts !== "undefined" && typeof NaraParts.button === "function"
       ? NaraParts.button(opts)
-      : `<button type="button" class="b${opts.kind === "primary" ? " p" : ""}">${escapeHtml(opts.label)}</button>`;
+      : `<button type="button" class="b${opts.kind === "primary" ? " p" : ""}"${formatAttrs(opts.data)}>${escapeHtml(opts.label)}</button>`;
 
   const partRow = (actions, end) =>
     typeof NaraParts !== "undefined" && typeof NaraParts.row === "function"
@@ -442,7 +458,22 @@
 
   let root = null;
   let shell = null;
+  let toolsEl = null;
+  let sideEl = null;
+  let lightsEl = null;
+  let headEl = null;
+  let titleEl = null;
+  let bodyEl = null;
+  let logEl = null;
+  let footEl = null;
+  let compHintEl = null;
+  let clockEl = null;
+  let overlayEl = null;
   let isStandaloneCover = false;
+  let externalOpener = null;
+  let limitsReturnKey = "head:usage";
+  let detailReturnKey = "limits:detail-claude";
+  let detailOpenedFrom = "limits";
   const waitingDialogs = new Set();
   const nativeShowModal = HTMLDialogElement.prototype.showModal;
 
@@ -459,7 +490,61 @@
     selectedAlt: "work",
     groupMode: "provider",
     expandedExtra: true,
+    proofOpen: false,
+    startedNewChat: false,
+    isWeb: false,
     isPhone: false,
+  };
+
+  const isVisibleFocusable = el => {
+    if (!el || !el.isConnected || el.disabled) return false;
+    if (el.closest("[inert]")) return false;
+    if (el.getClientRects().length === 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.visibility !== "hidden" && cs.display !== "none";
+  };
+
+  const getFocusableList = container => {
+    if (!container) return [];
+    return [...container.querySelectorAll(FOCUSABLE_SELECTOR)].filter(isVisibleFocusable);
+  };
+
+  const getFocusKey = el => {
+    if (!el || !root || !root.contains(el)) return null;
+    const keyed = el.closest("[data-focus-key]");
+    return keyed ? keyed.dataset.focusKey : null;
+  };
+
+  const findByFocusKey = (key, scope = root) => {
+    if (!key || !scope) return null;
+    const nodes = scope.querySelectorAll("[data-focus-key]");
+    for (const node of nodes) {
+      if (node.dataset.focusKey === key && isVisibleFocusable(node)) return node;
+    }
+    return null;
+  };
+
+  const focusNode = node => {
+    if (!node || !node.isConnected) return false;
+    node.focus({ preventScroll: true });
+    return document.activeElement === node;
+  };
+
+  const focusByKeys = (keys, scope = root) => {
+    for (const key of keys) {
+      const target = findByFocusKey(key, scope);
+      if (target && focusNode(target)) return true;
+    }
+    return false;
+  };
+
+  const focusActiveDialog = preferredKeys => {
+    const dialog = overlayEl ? overlayEl.querySelector('[role="dialog"]') : null;
+    if (!dialog) return false;
+    if (preferredKeys && preferredKeys.length && focusByKeys(preferredKeys, dialog)) return true;
+    const items = getFocusableList(dialog);
+    if (items.length && focusNode(items[0])) return true;
+    return focusNode(dialog);
   };
 
   const resetStateFromParams = (params, overrides = {}) => {
@@ -472,7 +557,13 @@
     state.groupMode = (overrides.groupMode || params.get("groupMode")) === "account" ? "account" : "provider";
     state.selectedAlt = "work";
     state.expandedExtra = true;
+    state.proofOpen = false;
+    state.startedNewChat = false;
     state.isPhone = Boolean(params.get("phone"));
+    state.isWeb = !state.isPhone && (params.has("web") || params.get("platform") === "web" || document.documentElement.classList.contains("web"));
+    limitsReturnKey = "head:usage";
+    detailReturnKey = "limits:detail-claude";
+    detailOpenedFrom = "limits";
     if (params.get("theme") === "light") document.documentElement.classList.add("light");
     else if (params.get("theme") === "dark") document.documentElement.classList.remove("light");
   };
@@ -536,7 +627,7 @@
     </article>`;
   };
 
-  const renderThread = preset => {
+  const renderThreadHtml = preset => {
     const ex = preset.exhaustedWindow;
     const nowIso = preset.nowIso;
     const tzDiff = state.deviceTz !== state.serverTz;
@@ -553,10 +644,28 @@
       { id: "unknown", name: "Claude · 예비 계정", desc: "한도 확인 안 됨 · 실측 전 전환 보류", disabled: true },
     ];
 
+    const selectedAltObj = alts.find(alt => alt.id === state.selectedAlt) || alts[0];
     const actions = partRow([
-      partButton({ label: "새 대화 시작하기", kind: "primary", data: { "data-open": "limits" } }),
-      partButton({ label: "한도 상세 보기", kind: "tonal", data: { "data-open": "detail" } }),
+      partButton({ label: "새 대화 시작하기", kind: "primary", data: { "data-start-new-chat": "1", "data-focus-key": "alert:new-chat", "aria-pressed": String(state.startedNewChat) } }),
+      partButton({ label: "한도 상세 보기", kind: "tonal", data: { "data-open": "detail", "data-focus-key": "alert:detail" } }),
     ]);
+
+    const startedCard = state.startedNewChat
+      ? `<div class="note0 nut-note" role="status" data-part="note" data-tone="ok" data-testid="new-chat-started">
+          <i class="ld ok">${iconSvg("ok", 20)}</i>
+          <div class="nut-note-body">
+            <div>
+              <h2>${escapeHtml(selectedAltObj.name)}으로 새 대화를 열었어요</h2>
+              <p>검증된 계정(${escapeHtml(selectedAltObj.desc)})으로 전환했습니다. 이전 대화 기록과 초안은 그대로 보존됩니다.</p>
+            </div>
+            <div class="nut-note-acts">
+              ${partRow([
+                partButton({ label: "원래 대화로 돌아가기", kind: "tonal", data: { "data-reset-new-chat": "1", "data-focus-key": "alert:reset-chat" } }),
+              ])}
+            </div>
+          </div>
+        </div>`
+      : "";
 
     return `
       <div class="nut-me">야간 빌드 실패 로그를 확인하고 수정 PR 초안을 만들어 줘.</div>
@@ -588,7 +697,7 @@
 
           <div class="nut-alt-grid" role="group" aria-label="새 대화에 쓸 검증된 계정">
             ${alts.map(alt => `
-              <button type="button" class="nut-alt-btn" data-alt="${escapeHtml(alt.id)}" aria-pressed="${state.selectedAlt === alt.id}" ${alt.disabled ? "disabled" : ""}>
+              <button type="button" class="nut-alt-btn" data-alt="${escapeHtml(alt.id)}" data-focus-key="alt:${escapeHtml(alt.id)}" aria-pressed="${state.selectedAlt === alt.id}" ${alt.disabled ? "disabled" : ""}>
                 <b>${escapeHtml(alt.name)}</b>
                 <small class="nut-num">${escapeHtml(alt.desc)}</small>
               </button>
@@ -599,13 +708,15 @@
         </div>
       </div>
 
+      ${startedCard}
+
       <div class="nut-adn nut-bad nut-num" role="status">
         ${iconSvg("info", 16)}
         <span>Claude · 내 계정 한도 도달 · 초기화 ${escapeHtml(resetDev)}${resumeDev ? ` · 예약 ${escapeHtml(resumeDev)}` : ""}</span>
       </div>
 
-      <details class="nut-proof">
-        <summary>${iconSvg("info", 15)}<span>실제 데이터 근거와 시안 예시 구분</span></summary>
+      <details class="nut-proof"${state.proofOpen ? " open" : ""}>
+        <summary data-focus-key="proof:summary">${iconSvg("info", 15)}<span>실제 데이터 근거와 시안 예시 구분</span></summary>
         <div class="nut-proof-body">
           <dl class="nut-kv">
             <dt>실제 계약 근거</dt>
@@ -620,7 +731,7 @@
     `;
   };
 
-  const renderLimitsOverlay = preset => {
+  const renderLimitsOverlayHtml = preset => {
     const nowIso = preset.nowIso;
     const primary = preset.primaryWindow;
     const weeklyZero = preset.weeklyZeroUsed;
@@ -687,8 +798,8 @@
 
     const limitsMainHtml = state.groupMode === "account"
       ? `<div class="nut-acc-list">
-          ${accountModeRows.map(item => `
-            <button type="button" class="nut-acc-row-card" data-open="detail">
+          ${accountModeRows.map((item, idx) => `
+            <button type="button" class="nut-acc-row-card" data-open="detail" data-focus-key="limits:acc-row-${idx}">
               <span class="nut-logo" aria-hidden="true">${escapeHtml(item.logo)}</span>
               <span class="nut-acc-row-tx">
                 <span class="nut-acc-row-top"><b>${escapeHtml(item.name)}</b>${item.badge}</span>
@@ -703,14 +814,14 @@
           <div class="nut-acc-bar">
             <span class="nut-acc-name">내 계정</span>
             <span class="nut-acc-sub">이 Mac · 같은 구간·시점 대조</span>
-            <button type="button" class="nut-det" data-open="detail">상세 ${iconSvg("r", 14)}</button>
+            <button type="button" class="nut-det" data-open="detail" data-focus-key="limits:detail-claude">상세 ${iconSvg("r", 14)}</button>
           </div>
           <div class="nut-ucs">
             ${renderLimitCard(primary, nowIso, false)}
             ${renderLimitCard(weeklyZero, nowIso, true)}
           </div>
 
-          <button type="button" class="nut-rw" data-toggle-extra="1" aria-expanded="${state.expandedExtra}">
+          <button type="button" class="nut-rw" data-toggle-extra="1" data-focus-key="limits:toggle-extra" aria-expanded="${state.expandedExtra}">
             <span class="nut-rw-tx"><b>가게 계정</b><small>이 Mac · 소진(0%)과 1% 미만 구분</small></span>
             <em class="nut-wn nut-num">0% 남음</em>
             <span class="nut-chev">${iconSvg("d", 16)}</span>
@@ -735,7 +846,7 @@
           <div class="nut-acc-bar">
             <span class="nut-acc-name">회사 계정</span>
             <span class="nut-acc-sub">이 Mac · 미확인·공유 한도 구분</span>
-            <button type="button" class="nut-det" data-open="detail">상세 ${iconSvg("r", 14)}</button>
+            <button type="button" class="nut-det" data-open="detail" data-focus-key="limits:detail-codex">상세 ${iconSvg("r", 14)}</button>
           </div>
           <div class="nut-ucs">
             ${renderLimitCard(unknownWin, nowIso, true)}
@@ -744,21 +855,21 @@
         </section>`;
 
     return `
-      <div class="nut-scrim" data-open="alert"></div>
-      <div class="nut-sheet" role="dialog" aria-modal="true" aria-label="사용량">
+      <div class="nut-scrim" data-dismiss="1"></div>
+      <div class="nut-sheet" role="dialog" aria-modal="true" aria-label="사용량" tabindex="-1">
         <div class="nut-uhd">
           <h2>사용량</h2>
           <div class="nut-sgm" role="group" aria-label="묶기 기준">
-            <button type="button" data-group="provider" aria-pressed="${state.groupMode === "provider"}">프로바이더별</button>
-            <button type="button" data-group="account" aria-pressed="${state.groupMode === "account"}">계정별</button>
+            <button type="button" data-group="provider" data-focus-key="group:provider" aria-pressed="${state.groupMode === "provider"}">프로바이더별</button>
+            <button type="button" data-group="account" data-focus-key="group:account" aria-pressed="${state.groupMode === "account"}">계정별</button>
           </div>
           <div class="nut-sgm" role="group" aria-label="사용량 보기">
-            <button type="button" aria-pressed="true">한도</button>
+            <button type="button" data-focus-key="metric:limits" aria-pressed="true">한도</button>
             <button type="button" disabled title="이 시안은 한도·시각 표시 범위만 다룹니다">비용</button>
             <button type="button" disabled title="이 시안은 한도·시각 표시 범위만 다룹니다">토큰</button>
           </div>
-          <button type="button" class="nut-ib" data-open="detail" aria-label="계정 상세 보기" title="계정 상세 보기">${iconSvg("r", 18)}</button>
-          <button type="button" class="nut-ib" data-open="alert" aria-label="닫기" title="닫고 대화 알림 보기">${iconSvg("x", 18)}</button>
+          <button type="button" class="nut-ib" data-open="detail" data-focus-key="limits:header-detail" aria-label="계정 상세 보기" title="계정 상세 보기">${iconSvg("r", 18)}</button>
+          <button type="button" class="nut-ib" data-dismiss="1" data-focus-key="limits:close" aria-label="닫기" title="닫고 대화 알림 보기">${iconSvg("x", 18)}</button>
         </div>
         <div class="nut-ulb">
           ${limitsMainHtml}
@@ -774,7 +885,7 @@
     `;
   };
 
-  const renderAccountDetailOverlay = preset => {
+  const renderAccountDetailOverlayHtml = preset => {
     const nowIso = preset.nowIso;
     const primary = preset.primaryWindow;
     const exhausted = preset.exhaustedWindow;
@@ -790,10 +901,10 @@
       : "예약 없음";
 
     return `
-      <div class="nut-scrim" data-open="alert"></div>
-      <div class="nut-sheet" role="dialog" aria-modal="true" aria-label="계정 상세">
+      <div class="nut-scrim" data-dismiss="1"></div>
+      <div class="nut-sheet" role="dialog" aria-modal="true" aria-label="계정 상세" tabindex="-1">
         <div class="nut-uhd">
-          <button type="button" class="b sm" data-open="limits">${iconSvg("back", 15)}<span>목록으로</span></button>
+          <button type="button" class="b sm" data-open="limits" data-focus-key="detail:back">${iconSvg("back", 15)}<span>목록으로</span></button>
           <div class="nut-det-head">
             <span class="nut-logo" aria-hidden="true">C</span>
             <div class="nut-det-head-tx">
@@ -801,7 +912,7 @@
               <div class="nut-cap nut-num">Claude · …8f2a · 이 Mac</div>
             </div>
           </div>
-          <button type="button" class="nut-ib" data-open="alert" aria-label="닫기">${iconSvg("x", 18)}</button>
+          <button type="button" class="nut-ib" data-dismiss="1" data-focus-key="detail:close" aria-label="닫기">${iconSvg("x", 18)}</button>
         </div>
         <div class="nut-ulb">
           <section class="nut-det-section">
@@ -840,75 +951,59 @@
     `;
   };
 
-  const renderToolsBar = () => {
-    const serverLabel = opt => `${opt.serverBase} (${opt.value === state.deviceTz ? "기기와 같음" : "기기와 다름"})`;
-    return `
+  const ensureStructure = () => {
+    if (toolsEl) return;
+    const openUsageBtn = partButton({ label: "사용량 보기", size: "line", data: { "data-open": "limits", "data-focus-key": "head:usage" } });
+    root.innerHTML = `
       <div class="nut-tools" role="region" aria-label="시안 확인 조건">
         <div class="nut-tools-grp">
           <span class="nut-tools-lbl">화면</span>
-          <button type="button" class="nut-tools-btn" data-view="limits" aria-pressed="${state.view === "limits"}">사용량 · 한도</button>
-          <button type="button" class="nut-tools-btn" data-view="detail" aria-pressed="${state.view === "detail"}">계정 상세</button>
-          <button type="button" class="nut-tools-btn" data-view="alert" aria-pressed="${state.view === "alert"}">대화 · 한도 알림</button>
+          <button type="button" class="nut-tools-btn" data-view="limits" data-focus-key="view:limits" aria-pressed="true">사용량 · 한도</button>
+          <button type="button" class="nut-tools-btn" data-view="detail" data-focus-key="view:detail" aria-pressed="false">계정 상세</button>
+          <button type="button" class="nut-tools-btn" data-view="alert" data-focus-key="view:alert" aria-pressed="false">대화 · 한도 알림</button>
         </div>
         <div class="nut-tools-grp">
           <span class="nut-tools-lbl">시나리오</span>
-          <button type="button" class="nut-tools-btn" data-preset="normal" aria-pressed="${state.preset === "normal"}">20% 사용 / 80% 남음</button>
-          <button type="button" class="nut-tools-btn" data-preset="midnight" aria-pressed="${state.preset === "midnight"}">자정·다음 날</button>
-          <button type="button" class="nut-tools-btn" data-preset="dst" aria-pressed="${state.preset === "dst"}">서머타임</button>
-          <button type="button" class="nut-tools-btn" data-preset="scheduled" aria-pressed="${state.preset === "scheduled"}">예약이 더 늦을 때</button>
+          <button type="button" class="nut-tools-btn" data-preset="normal" data-focus-key="preset:normal" aria-pressed="true">20% 사용 / 80% 남음</button>
+          <button type="button" class="nut-tools-btn" data-preset="midnight" data-focus-key="preset:midnight" aria-pressed="false">자정·다음 날</button>
+          <button type="button" class="nut-tools-btn" data-preset="dst" data-focus-key="preset:dst" aria-pressed="false">서머타임</button>
+          <button type="button" class="nut-tools-btn" data-preset="scheduled" data-focus-key="preset:scheduled" aria-pressed="false">예약이 더 늦을 때</button>
         </div>
         <div class="nut-tools-grp">
           <span class="nut-tools-lbl">기기 시간대</span>
-          <select data-tz="device" aria-label="기기 시간대">
-            ${TZ_OPTIONS.map(opt => `<option value="${opt.value}"${opt.value === state.deviceTz ? " selected" : ""}>${escapeHtml(opt.deviceLabel)}</option>`).join("")}
+          <select data-tz="device" data-focus-key="tz:device" aria-label="기기 시간대">
+            ${TZ_OPTIONS.map(opt => `<option value="${opt.value}">${escapeHtml(opt.deviceLabel)}</option>`).join("")}
           </select>
         </div>
         <div class="nut-tools-grp">
           <span class="nut-tools-lbl">서버 시간대</span>
-          <select data-tz="server" aria-label="서버 시간대">
-            ${TZ_OPTIONS.map(opt => `<option value="${opt.value}"${opt.value === state.serverTz ? " selected" : ""}>${escapeHtml(serverLabel(opt))}</option>`).join("")}
+          <select data-tz="server" data-focus-key="tz:server" aria-label="서버 시간대">
+            ${TZ_OPTIONS.map(opt => `<option value="${opt.value}">${escapeHtml(opt.serverBase)}</option>`).join("")}
           </select>
         </div>
         <span class="nut-tools-tag">예시 데이터</span>
-        ${!isStandaloneCover ? `<button type="button" class="nut-tools-btn" data-leave="1">닫기</button>` : ""}
+        <button type="button" class="nut-tools-btn" data-leave="1" data-focus-key="leave" hidden>닫기</button>
       </div>
-    `;
-  };
-
-  const render = () => {
-    if (!root) return;
-    const preset = PRESETS[state.preset];
-    const hasOverlay = state.view === "limits" || state.view === "detail";
-    const overlayHtml = state.view === "limits"
-      ? renderLimitsOverlay(preset)
-      : state.view === "detail"
-        ? renderAccountDetailOverlay(preset)
-        : "";
-    const clockText = formatInstant(preset.nowIso, preset.nowIso, state.deviceTz, { alwaysDate: true });
-    const openUsageBtn = partButton({ label: "사용량 보기", size: "line", data: { "data-open": "limits" } });
-
-    root.innerHTML = `
-      ${renderToolsBar()}
       <div class="nut-frame">
         <aside class="nut-side" aria-label="탐색">
           <div class="nut-brand">
-            <div class="nut-lights" aria-hidden="true"><i></i><i></i><i></i></div>
+            <div class="nut-lights" aria-hidden="true"${state.isWeb || state.isPhone ? " hidden" : ""}><i></i><i></i><i></i></div>
             <div class="nut-mark"><span class="nut-mark-ic" aria-hidden="true">N</span><span>Nara</span></div>
           </div>
-          <button type="button" class="nut-rw" data-open="alert">
+          <button type="button" class="nut-rw" data-sidebar-chat="new" data-focus-key="side:new" aria-current="false">
             <span class="nut-rw-tx"><b>새 대화</b></span>
           </button>
           <div class="nut-lab">프로젝트</div>
-          <button type="button" class="nut-rw" aria-current="${state.view === "alert"}" data-open="alert">
+          <button type="button" class="nut-rw" data-sidebar-chat="limit" data-focus-key="side:thread-limit" aria-current="false">
             <span class="nut-rw-tx"><b>한도 표시 정리</b><small>Claude · 내 계정</small></span>
             <em class="nut-wn nut-num">0% 남음</em>
           </button>
-          <button type="button" class="nut-rw" data-open="limits">
+          <button type="button" class="nut-rw" data-open="limits" data-focus-key="side:thread-batch">
             <span class="nut-rw-tx"><b>야간 배치 점검</b><small>Codex · 회사 계정</small></span>
             <em class="nut-num">80% 남음</em>
           </button>
           <div class="nut-side-foot">
-            <button type="button" class="nut-rw" aria-current="${hasOverlay}" data-open="limits">
+            <button type="button" class="nut-rw" data-open="limits" data-focus-key="side:usage" aria-current="true">
               <span class="nut-rw-tx"><b>사용량</b><small>80% 남음 · 1개 소진</small></span>
               <em class="nut-wn">확인</em>
             </button>
@@ -917,22 +1012,218 @@
 
         <section class="nut-mid" aria-label="대화 및 사용량">
           <header class="nut-head">
-            <h1>한도 표시 정리</h1>
+            <h1 data-thread-title="1">한도 표시 정리</h1>
             ${openUsageBtn}
           </header>
-          <div class="nut-body" data-overlay="${hasOverlay}">
-            <div class="nut-log">${renderThread(preset)}</div>
+          <div class="nut-body" data-overlay="true">
+            <div class="nut-log"></div>
             <div class="nut-foot">
               <div class="nut-comp">
-                <span>할 일을 적어 주세요 (예시 화면)</span>
-                <span class="nut-num">${escapeHtml(clockText)}</span>
+                <span data-comp-hint="1">할 일을 적어 주세요 (예시 화면)</span>
+                <span class="nut-num" data-clock="1"></span>
               </div>
             </div>
-            ${overlayHtml}
+            <div class="nut-overlay-host"></div>
           </div>
         </section>
       </div>
     `;
+
+    toolsEl = root.querySelector(".nut-tools");
+    sideEl = root.querySelector(".nut-side");
+    lightsEl = root.querySelector(".nut-lights");
+    headEl = root.querySelector(".nut-head");
+    titleEl = root.querySelector("[data-thread-title]");
+    bodyEl = root.querySelector(".nut-body");
+    logEl = root.querySelector(".nut-log");
+    footEl = root.querySelector(".nut-foot");
+    compHintEl = root.querySelector("[data-comp-hint]");
+    clockEl = root.querySelector("[data-clock]");
+    overlayEl = root.querySelector(".nut-overlay-host");
+  };
+
+  const syncToolsBar = () => {
+    if (!toolsEl) return;
+    toolsEl.querySelectorAll("button[data-view]").forEach(btn => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.view === state.view));
+    });
+    toolsEl.querySelectorAll("button[data-preset]").forEach(btn => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.preset === state.preset));
+    });
+    const deviceSelect = toolsEl.querySelector('select[data-tz="device"]');
+    if (deviceSelect && deviceSelect.value !== state.deviceTz) deviceSelect.value = state.deviceTz;
+    const serverSelect = toolsEl.querySelector('select[data-tz="server"]');
+    if (serverSelect) {
+      for (const option of serverSelect.options) {
+        const meta = TZ_OPTIONS.find(item => item.value === option.value);
+        if (meta) {
+          option.textContent = `${meta.serverBase} (${meta.value === state.deviceTz ? "기기와 같음" : "기기와 다름"})`;
+        }
+      }
+      if (serverSelect.value !== state.serverTz) serverSelect.value = state.serverTz;
+    }
+    const leaveBtn = toolsEl.querySelector("[data-leave]");
+    if (leaveBtn) leaveBtn.hidden = isStandaloneCover;
+  };
+
+  const syncSideBar = hasOverlay => {
+    if (!sideEl) return;
+    if (lightsEl) lightsEl.hidden = state.isWeb || state.isPhone;
+    const newChatBtn = sideEl.querySelector('[data-focus-key="side:new"]');
+    if (newChatBtn) newChatBtn.setAttribute("aria-current", String(state.view === "alert" && state.startedNewChat));
+    const limitThread = sideEl.querySelector('[data-focus-key="side:thread-limit"]');
+    if (limitThread) limitThread.setAttribute("aria-current", String(state.view === "alert" && !state.startedNewChat));
+    const usageBtn = sideEl.querySelector('[data-focus-key="side:usage"]');
+    if (usageBtn) usageBtn.setAttribute("aria-current", String(hasOverlay));
+  };
+
+  const setBackgroundInert = hasOverlay => {
+    if (sideEl) sideEl.inert = hasOverlay;
+    if (headEl) headEl.inert = hasOverlay;
+    if (logEl) logEl.inert = hasOverlay;
+    if (footEl) footEl.inert = hasOverlay;
+  };
+
+  const render = (focusPlan = { mode: "preserve" }) => {
+    if (!root) return;
+    ensureStructure();
+
+    const activeEl = document.activeElement;
+    const activeInTools = Boolean(toolsEl && toolsEl.contains(activeEl));
+    const activeInSide = Boolean(sideEl && sideEl.contains(activeEl));
+    const activeInHead = Boolean(headEl && headEl.contains(activeEl));
+    const activeInLog = Boolean(logEl && logEl.contains(activeEl));
+    const activeInOverlay = Boolean(overlayEl && overlayEl.contains(activeEl));
+    const prevKey = getFocusKey(activeEl);
+    const prevLogScroll = logEl ? logEl.scrollTop : 0;
+    const prevUlb = overlayEl ? overlayEl.querySelector(".nut-ulb") : null;
+    const prevUlbScroll = prevUlb ? prevUlb.scrollTop : 0;
+
+    const preset = PRESETS[state.preset];
+    const hasOverlay = state.view === "limits" || state.view === "detail";
+
+    syncToolsBar();
+    syncSideBar(hasOverlay);
+    bodyEl.dataset.overlay = String(hasOverlay);
+    if (titleEl) titleEl.textContent = state.startedNewChat ? "새 대화 · Claude · 회사 계정" : "한도 표시 정리";
+    if (compHintEl) compHintEl.textContent = state.startedNewChat ? "Claude · 회사 계정으로 새 대화를 이어서 적어 주세요 (예시 화면)" : "할 일을 적어 주세요 (예시 화면)";
+    clockEl.textContent = formatInstant(preset.nowIso, preset.nowIso, state.deviceTz, { alwaysDate: true });
+
+    const scope = focusPlan.scope || "all";
+    if (scope === "all" || scope === "log") {
+      logEl.innerHTML = renderThreadHtml(preset);
+      logEl.scrollTop = prevLogScroll;
+    }
+
+    if (scope === "all" || scope === "overlay") {
+      if (state.view === "limits") {
+        overlayEl.innerHTML = renderLimitsOverlayHtml(preset);
+      } else if (state.view === "detail") {
+        overlayEl.innerHTML = renderAccountDetailOverlayHtml(preset);
+      } else {
+        overlayEl.innerHTML = "";
+      }
+      const nextUlb = overlayEl.querySelector(".nut-ulb");
+      if (nextUlb && focusPlan.preserveOverlayScroll) nextUlb.scrollTop = prevUlbScroll;
+    }
+
+    setBackgroundInert(hasOverlay);
+
+    if (focusPlan.mode === "dialog") {
+      focusActiveDialog(focusPlan.keys || []);
+      return;
+    }
+    if (focusPlan.mode === "keys") {
+      if (!focusByKeys(focusPlan.keys || [])) {
+        if (hasOverlay) focusActiveDialog([]);
+        else focusByKeys(["head:usage", "alert:new-chat", "view:alert"]);
+      }
+      return;
+    }
+    if (focusPlan.mode === "preserve") {
+      if (activeInTools || activeInSide || activeInHead) {
+        if (activeEl && isVisibleFocusable(activeEl)) return;
+      }
+      if ((activeInLog || activeInOverlay) && prevKey) {
+        if (focusByKeys([prevKey])) return;
+      }
+      if (hasOverlay && !activeInTools) {
+        focusActiveDialog([]);
+      }
+    }
+  };
+
+  const transitionToView = (nextView, triggerKey, source) => {
+    const prevView = state.view;
+    if (nextView === prevView) {
+      if (triggerKey) focusByKeys([triggerKey]);
+      return;
+    }
+
+    if (nextView === "limits") {
+      if (prevView === "alert") {
+        if (triggerKey) limitsReturnKey = triggerKey;
+        state.view = "limits";
+        render({ mode: "dialog", keys: ["group:provider"] });
+        return;
+      }
+      if (prevView === "detail") {
+        const preferred = detailOpenedFrom === "limits" && detailReturnKey && detailReturnKey.startsWith("limits:")
+          ? [detailReturnKey, "group:provider"]
+          : ["group:provider"];
+        state.view = "limits";
+        render({ mode: "dialog", keys: preferred });
+        return;
+      }
+    }
+
+    if (nextView === "detail") {
+      if (prevView === "limits") {
+        detailOpenedFrom = "limits";
+        detailReturnKey = triggerKey && triggerKey.startsWith("limits:") ? triggerKey : "group:provider";
+      } else {
+        detailOpenedFrom = "alert";
+        detailReturnKey = triggerKey || "alert:detail";
+        if (triggerKey) limitsReturnKey = triggerKey;
+      }
+      state.view = "detail";
+      render({ mode: "dialog", keys: ["detail:back"] });
+      return;
+    }
+
+    if (nextView === "alert") {
+      state.view = "alert";
+      if (source === "tools" && triggerKey) {
+        render({ mode: "keys", keys: [triggerKey, "head:usage"] });
+        return;
+      }
+      const restoreKeys = prevView === "detail" && detailOpenedFrom === "alert"
+        ? [detailReturnKey, "alert:detail", "head:usage", "view:alert"]
+        : [limitsReturnKey, "head:usage", "alert:new-chat", "view:alert"];
+      render({ mode: "keys", keys: restoreKeys });
+    }
+  };
+
+  const dismissOverlay = () => {
+    if (state.view === "detail" || state.view === "limits") {
+      transitionToView("alert", null, "dismiss");
+    }
+  };
+
+  const stepBackOverlay = () => {
+    if (state.view === "detail") {
+      if (detailOpenedFrom === "alert") {
+        transitionToView("alert", null, "escape");
+      } else {
+        transitionToView("limits", null, "escape");
+      }
+      return true;
+    }
+    if (state.view === "limits") {
+      transitionToView("alert", null, "escape");
+      return true;
+    }
+    return false;
   };
 
   const hideShell = hidden => {
@@ -949,6 +1240,38 @@
       if (dialog.isConnected) nativeShowModal.call(dialog);
     });
     waitingDialogs.clear();
+    if (externalOpener && externalOpener.isConnected && typeof externalOpener.focus === "function") {
+      externalOpener.focus({ preventScroll: true });
+    }
+    externalOpener = null;
+  };
+
+  const trapModalTab = event => {
+    if (event.key !== "Tab" || !overlayEl) return;
+    const dialog = overlayEl.querySelector('[role="dialog"]');
+    if (!dialog) return;
+    const active = document.activeElement;
+    if (toolsEl && toolsEl.contains(active)) return;
+    const items = getFocusableList(dialog);
+    if (!items.length) {
+      event.preventDefault();
+      focusNode(dialog);
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (!dialog.contains(active)) {
+      event.preventDefault();
+      focusNode(event.shiftKey ? last : first);
+      return;
+    }
+    if (event.shiftKey && (active === first || active === dialog)) {
+      event.preventDefault();
+      focusNode(last);
+    } else if (!event.shiftKey && active === last) {
+      event.preventDefault();
+      focusNode(first);
+    }
   };
 
   const attachEvents = target => {
@@ -958,10 +1281,14 @@
         close();
         return;
       }
+      const dismissEl = event.target.closest("[data-dismiss]");
+      if (dismissEl) {
+        dismissOverlay();
+        return;
+      }
       const viewBtn = event.target.closest("button[data-view]");
       if (viewBtn) {
-        state.view = validView(viewBtn.dataset.view);
-        render();
+        transitionToView(validView(viewBtn.dataset.view), getFocusKey(viewBtn), "tools");
         return;
       }
       const presetBtn = event.target.closest("button[data-preset]");
@@ -971,30 +1298,52 @@
         state.deviceTz = PRESETS[nextPreset].defaultDeviceTz;
         state.serverTz = PRESETS[nextPreset].defaultServerTz;
         if (nextPreset === "scheduled") state.view = "alert";
-        render();
+        render({ mode: "keys", keys: [getFocusKey(presetBtn)], preserveOverlayScroll: true });
+        return;
+      }
+      const startNewChatBtn = event.target.closest("[data-start-new-chat]");
+      if (startNewChatBtn) {
+        state.startedNewChat = true;
+        render({ mode: "keys", keys: [getFocusKey(startNewChatBtn) || "alert:new-chat"], scope: "log" });
+        return;
+      }
+      const resetNewChatBtn = event.target.closest("[data-reset-new-chat]");
+      if (resetNewChatBtn) {
+        state.startedNewChat = false;
+        render({ mode: "keys", keys: ["alert:new-chat"], scope: "log" });
+        return;
+      }
+      const sidebarChatBtn = event.target.closest("[data-sidebar-chat]");
+      if (sidebarChatBtn) {
+        state.startedNewChat = sidebarChatBtn.dataset.sidebarChat === "new";
+        if (state.view === "alert") {
+          render({ mode: "keys", keys: [getFocusKey(sidebarChatBtn)], scope: "log" });
+        } else {
+          transitionToView("alert", getFocusKey(sidebarChatBtn), "app");
+        }
         return;
       }
       const openBtn = event.target.closest("[data-open]");
       if (openBtn) {
-        state.view = validView(openBtn.dataset.open);
-        render();
+        transitionToView(validView(openBtn.dataset.open), getFocusKey(openBtn), "app");
         return;
       }
       const grpBtn = event.target.closest("button[data-group]");
       if (grpBtn) {
         state.groupMode = grpBtn.dataset.group === "account" ? "account" : "provider";
-        render();
+        render({ mode: "keys", keys: [getFocusKey(grpBtn)], scope: "overlay", preserveOverlayScroll: false });
         return;
       }
       const altBtn = event.target.closest("button[data-alt]");
       if (altBtn && !altBtn.disabled) {
         state.selectedAlt = altBtn.dataset.alt;
-        render();
+        render({ mode: "keys", keys: [getFocusKey(altBtn)], scope: "log" });
         return;
       }
-      if (event.target.closest("[data-toggle-extra]")) {
+      const toggleBtn = event.target.closest("[data-toggle-extra]");
+      if (toggleBtn) {
         state.expandedExtra = !state.expandedExtra;
-        render();
+        render({ mode: "keys", keys: [getFocusKey(toggleBtn)], scope: "overlay", preserveOverlayScroll: true });
       }
     });
 
@@ -1003,17 +1352,29 @@
       if (!select) return;
       if (select.dataset.tz === "device") {
         state.deviceTz = validTz(select.value, state.deviceTz);
-        render();
+        render({ mode: "keys", keys: ["tz:device"], preserveOverlayScroll: true });
       } else if (select.dataset.tz === "server") {
         state.serverTz = validTz(select.value, state.serverTz);
-        render();
+        render({ mode: "keys", keys: ["tz:server"], preserveOverlayScroll: true });
       }
     });
+
+    target.addEventListener("toggle", event => {
+      const details = event.target;
+      if (details && details.matches && details.matches("details.nut-proof")) {
+        state.proofOpen = details.open;
+      }
+    }, true);
+
+    target.addEventListener("keydown", trapModalTab);
   };
 
   const open = (overrides = {}, standalone = false) => {
     const params = initParams();
     isStandaloneCover = standalone;
+    if (!standalone && document.activeElement && (!root || !root.contains(document.activeElement))) {
+      externalOpener = document.activeElement;
+    }
     resetStateFromParams(params, overrides);
     shell = document.getElementById("root");
     if (!root) {
@@ -1035,22 +1396,18 @@
       });
     }
     if (!root.isConnected) document.body.append(root);
-    render();
+    const hasOverlay = state.view === "limits" || state.view === "detail";
+    render(hasOverlay
+      ? { mode: "dialog", keys: state.view === "detail" ? ["detail:back"] : ["group:provider"] }
+      : { mode: "keys", keys: ["head:usage", "alert:new-chat", "view:alert"] });
   };
 
   window.addEventListener("keydown", event => {
     if (!root || !root.isConnected) return;
     if (event.key === "Escape") {
-      if (state.view === "detail") {
+      if (stepBackOverlay()) {
         event.preventDefault();
         event.stopImmediatePropagation();
-        state.view = "limits";
-        render();
-      } else if (state.view === "limits") {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        state.view = "alert";
-        render();
       } else if (!isStandaloneCover) {
         event.preventDefault();
         event.stopImmediatePropagation();

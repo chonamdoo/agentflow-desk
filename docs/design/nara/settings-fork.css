@@ -94,6 +94,10 @@
   background: var(--s3);
 }
 
+.naraForkToolBtn[hidden] {
+  display: none;
+}
+
 .naraForkRoot[data-phone="1"] .naraForkTools {
   flex-wrap: nowrap;
   overflow-x: auto;
@@ -637,7 +641,13 @@
   pointer-events: none;
 }
 
-.naraForkOverlayHost > * {
+.naraForkSheetLayer {
+  display: contents;
+}
+
+.naraForkOverlayHost .naraForkScrim,
+.naraForkOverlayHost .naraForkSheet,
+.naraForkOverlayHost .naraForkToast {
   pointer-events: auto;
 }
 
