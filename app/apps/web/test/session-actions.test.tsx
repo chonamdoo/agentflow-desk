@@ -2,7 +2,12 @@ import type { ArchiveSessionResponse, Session } from "@codeden/contracts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ArchivedSessionsList, SessionsList } from "@/components/project/lists";
-import type { RowMenuAction, RowMenuEntry } from "@/components/shell/sidebar/row-menu";
+import {
+  type RowMenuAction,
+  RowMenuButton,
+  type RowMenuEntry,
+  useRowMenu,
+} from "@/components/shell/sidebar/row-menu";
 import { sessionMenuEntries } from "@/components/shell/sidebar/session-menu";
 import { forkableTurn } from "@/components/thread/fork-from-here";
 import { createMockClient } from "@/lib/api/mock";
@@ -565,37 +570,31 @@ describe("session row menu", () => {
     expect(labels(sessionMenuEntries(fake({ canStop: true }), vi.fn()))).toEqual([
       "Open",
       "Pin",
-      "Rename",
-      "Copy link",
-      "Copy as Markdown",
-      "Download as Markdown",
-      "Copy as JSON",
-      "Download as JSON",
-      "Stop",
+      "Rename…",
       "—",
+      "Copy link",
+      "Export",
+      "—",
+      "Stop",
       "Archive",
     ]);
     expect(labels(sessionMenuEntries(fake({}), vi.fn()))).toEqual([
       "Open",
       "Pin",
-      "Rename",
+      "Rename…",
+      "—",
       "Copy link",
-      "Copy as Markdown",
-      "Download as Markdown",
-      "Copy as JSON",
-      "Download as JSON",
+      "Export",
       "—",
       "Archive",
     ]);
     expect(labels(sessionMenuEntries(fake({ pinned: true }), vi.fn()))).toEqual([
       "Open",
       "Unpin",
-      "Rename",
+      "Rename…",
+      "—",
       "Copy link",
-      "Copy as Markdown",
-      "Download as Markdown",
-      "Copy as JSON",
-      "Download as JSON",
+      "Export",
       "—",
       "Archive",
     ]);
@@ -604,18 +603,50 @@ describe("session row menu", () => {
   it("copies and downloads the transcript as Markdown and JSON, saying secrets are redacted", () => {
     const actions = fake({});
     const entries = sessionMenuEntries(actions, vi.fn());
-    action(entries, "Copy as Markdown")?.onSelect();
+    const exportEntry = action(entries, "Export");
+    const exportChildren = exportEntry?.children ?? [];
+    action(exportChildren, "Copy as Markdown")?.onSelect();
     expect(actions.copyMarkdown).toHaveBeenCalled();
-    action(entries, "Download as Markdown")?.onSelect();
+    action(exportChildren, "Download as Markdown")?.onSelect();
     expect(actions.downloadMarkdown).toHaveBeenCalled();
-    action(entries, "Copy as JSON")?.onSelect();
+    action(exportChildren, "Copy as JSON")?.onSelect();
     expect(actions.copyJson).toHaveBeenCalled();
-    action(entries, "Download as JSON")?.onSelect();
+    action(exportChildren, "Download as JSON")?.onSelect();
     expect(actions.downloadJson).toHaveBeenCalled();
-    expect(action(entries, "Copy as Markdown")?.hint).toBe("Secrets redacted");
-    expect(action(entries, "Download as Markdown")?.hint).toBe("Secrets redacted");
-    expect(action(entries, "Copy as JSON")?.hint).toBe("Secrets redacted");
-    expect(action(entries, "Download as JSON")?.hint).toBe("Secrets redacted");
+    expect(exportEntry?.hint).toBe("Secrets redacted");
+    expect(action(exportChildren, "Copy as Markdown")?.hint).toBeUndefined();
+    expect(action(exportChildren, "Download as Markdown")?.hint).toBeUndefined();
+    expect(action(exportChildren, "Copy as JSON")?.hint).toBeUndefined();
+    expect(action(exportChildren, "Download as JSON")?.hint).toBeUndefined();
+  });
+
+  it("opens the Export submenu with keyboard, selects an item with Enter, and closes with Escape", async () => {
+    const actions = fake({});
+    const entries = sessionMenuEntries(actions, vi.fn());
+    function Harness() {
+      const menu = useRowMenu();
+      return <RowMenuButton menu={menu} label="Session actions" entries={entries} />;
+    }
+    renderWithClient(<Harness />);
+    const trigger = screen.getByRole("button", { name: "Session actions" });
+    trigger.focus();
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    const exportItem = await screen.findByRole("menuitem", { name: "Export" });
+    exportItem.focus();
+    fireEvent.keyDown(exportItem, { key: "ArrowRight" });
+    const copyMd = await screen.findByRole("menuitem", { name: "Copy as Markdown" });
+    fireEvent.keyDown(copyMd, { key: "Enter" });
+    expect(actions.copyMarkdown).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    const reopenedExport = await screen.findByRole("menuitem", { name: "Export" });
+    reopenedExport.focus();
+    fireEvent.keyDown(reopenedExport, { key: "ArrowRight" });
+    const reopenedCopyMd = await screen.findByRole("menuitem", { name: "Copy as Markdown" });
+    fireEvent.keyDown(reopenedCopyMd, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByRole("menuitem", { name: "Copy as Markdown" })).toBeNull(),
+    );
   });
 
   it("offers Unarchive for archived sessions and keeps focus for Rename", () => {
@@ -625,15 +656,15 @@ describe("session row menu", () => {
     action(entries, "Unarchive")?.onSelect();
     expect(actions.unarchive).toHaveBeenCalled();
     expect(action(entries, "Archive")).toBeUndefined();
-    expect(action(entries, "Rename")?.keepFocus).toBe(true);
-    action(entries, "Rename")?.onSelect();
+    expect(action(entries, "Rename…")?.keepFocus).toBe(true);
+    action(entries, "Rename…")?.onSelect();
     expect(rename).toHaveBeenCalled();
   });
 
   it("adds Delete permanently only when supported and shows block reason when disabled", () => {
     const onDelete = vi.fn();
     const enabled = sessionMenuEntries(fake({ canDelete: true }), vi.fn(), onDelete);
-    const deleteAction = action(enabled, "Delete permanently");
+    const deleteAction = action(enabled, "Delete permanently…");
     expect(deleteAction?.disabled).toBe(false);
     deleteAction?.onSelect();
     expect(onDelete).toHaveBeenCalledTimes(1);
@@ -643,7 +674,7 @@ describe("session row menu", () => {
       vi.fn(),
       onDelete,
     );
-    const blockedAction = action(blocked, "Delete permanently");
+    const blockedAction = action(blocked, "Delete permanently…");
     expect(blockedAction?.disabled).toBe(true);
     expect(blockedAction?.hint).toBe("보기만 권한에서는 변경할 수 없습니다.");
   });

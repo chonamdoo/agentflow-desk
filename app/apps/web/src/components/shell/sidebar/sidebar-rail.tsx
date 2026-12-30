@@ -1,6 +1,6 @@
 import type { Project } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
-import { Activity, Cpu, PanelLeftOpen, Search, ShieldCheck } from "lucide-react";
+import { Activity, Cpu, Inbox, PanelLeftOpen, Search } from "lucide-react";
 import { Fragment, type ReactNode, useMemo } from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
@@ -72,7 +72,7 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
     <aside
       style={{ width: SIDEBAR.rail }}
       data-testid="app-sidebar-rail"
-      className="flex h-full shrink-0 flex-col items-center bg-[var(--rail,var(--sidebar))]"
+      className="flex h-full shrink-0 flex-col items-center border-r border-[var(--line)] bg-[var(--rail,var(--sidebar))]"
     >
       <div className="flex h-12 items-center">
         <Logo className="size-5.5" small />
@@ -96,7 +96,7 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
         </RailItem>
         <RailItem label={t("nav.railInbox", { count: inboxCount })} active={inboxActive}>
           <Link to="/inbox" aria-label={t("nav.inbox")}>
-            <ShieldCheck className="size-4" />
+            <Inbox className="size-4" />
             {inboxCount > 0 && (
               <span className="absolute top-1 right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-status-waiting px-1 text-[length:var(--t-2xs)] leading-none font-bold text-[var(--bg)]">
                 {inboxCount}

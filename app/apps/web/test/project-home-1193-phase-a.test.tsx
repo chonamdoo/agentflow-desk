@@ -122,7 +122,6 @@ describe("Starter identity boundaries", () => {
   };
 
   it.each([
-    ["starter-todo", <OrchestratorChat key="starter-todo" />, "starter-undo-replace"],
     [
       "pm-starter-writing",
       <PmPage key="pm-starter-writing" projectId="p-storefront" />,
@@ -217,14 +216,14 @@ describe("Issue #1193 Phase A Web: starter drafts", () => {
         const snap = await base.getSnapshot();
         return {
           ...snap,
-          sessions: snap.sessions.filter((s) => s.role !== "orchestrator"),
+          sessions: snap.sessions.filter((s) => s.role !== "orchestrator" && s.role !== "pm"),
           roleSessions: { orchestrator: null, pms: {} },
         };
       },
     };
 
-    renderWithClient(<OrchestratorChat />, client, { withRouter: true });
-    await screen.findByTestId("starter-writing");
+    renderWithClient(<PmPage projectId="p-storefront" />, client, { withRouter: true });
+    await screen.findByTestId("pm-starter-writing");
 
     const box = screen.getByRole("textbox", {
       name: MESSAGES.ko["composer.messageAria"],
@@ -238,7 +237,7 @@ describe("Issue #1193 Phase A Web: starter drafts", () => {
     fireEvent.keyDown(box, { key: "Enter", keyCode: 229 });
     expect(send).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByTestId("starter-todo"));
+    fireEvent.click(screen.getByTestId("pm-starter-todo"));
     const dialog = await screen.findByTestId("starter-overwrite-dialog");
     expect(within(dialog).getByTestId("starter-overwrite-preview").textContent).toBe(
       originalWithChip,
@@ -248,18 +247,18 @@ describe("Issue #1193 Phase A Web: starter drafts", () => {
     );
 
     fireEvent.click(within(dialog).getByTestId("starter-overwrite-append"));
-    const expectedAppended = `${originalWithChip}\n이번 주 미납 정리하기`;
+    const expectedAppended = `${originalWithChip}\n다음에 할 일을 정리해 줘. 지금 확인해야 할 순서와 빠진 점을 먼저 알려 줘.`;
     expect(readComposerText(box)).toBe(expectedAppended);
     expect(readComposerSelection(box).start).toBe(expectedAppended.length);
     expect(readComposerSelection(box).end).toBe(expectedAppended.length);
     expect(
-      getDraft(useComposerStore.getState(), roleDraftKey("orchestrator", null)).attachments,
+      getDraft(useComposerStore.getState(), roleDraftKey("pm", "p-storefront")).attachments,
     ).toHaveLength(1);
 
     fireEvent.click(screen.getByTestId("starter-undo-replace"));
     expect(readComposerText(box)).toBe(originalWithChip);
     expect(
-      getDraft(useComposerStore.getState(), roleDraftKey("orchestrator", null)).attachments,
+      getDraft(useComposerStore.getState(), roleDraftKey("pm", "p-storefront")).attachments,
     ).toHaveLength(1);
     expect(send).not.toHaveBeenCalled();
   });

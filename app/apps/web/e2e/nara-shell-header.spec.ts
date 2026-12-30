@@ -691,7 +691,9 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await page.locator('[data-testid="app-sidebar"] a[href="/new"]').click();
   const startRoot = page.getByTestId("role-chat-start");
   const starters = page.getByTestId("role-chat-starters");
-  const startHeader = startRoot.locator('[data-chat-header="true"]');
+  const startHeader = page
+    .getByTestId("new-session-projectless-page")
+    .locator('[data-chat-header="true"]');
   await expect(startRoot).toBeVisible();
   await expect(banner).toHaveAttribute("data-state", "reauth-required");
   await expect(page.locator("[data-sonner-toast]")).toHaveCount(0);

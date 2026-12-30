@@ -604,10 +604,14 @@ test("unified live activity pill, scroll-to-bottom dock, multi-device switching,
       })
       .toBe(true);
     await actions.click();
+    await page.getByRole("menuitem", { name: /^(?:내보내기|Export)$/ }).hover();
     await expect(page.getByTestId("thread-copy-json")).toBeVisible();
     await page.keyboard.press("Escape");
     await actions.focus();
     await page.keyboard.press("Enter");
+    const exportMenuItem = page.getByRole("menuitem", { name: /^(?:내보내기|Export)$/ });
+    await exportMenuItem.focus();
+    await page.keyboard.press("ArrowRight");
     await expect(page.getByTestId("thread-copy-json")).toBeVisible();
     await page.keyboard.press("Escape");
     await bannerSpace.evaluate((el) => el.parentNode?.removeChild(el));

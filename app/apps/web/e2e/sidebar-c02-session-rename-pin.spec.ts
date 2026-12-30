@@ -36,15 +36,15 @@ async function waitAnimationsSettled(page: Page) {
 
 async function openMobileDrawerIfNeeded(page: Page, isTouch: boolean) {
   if (!isTouch) return;
-  const sidebarFilter = page.getByTestId("sidebar-filter-input");
-  if (await sidebarFilter.isVisible().catch(() => false)) {
+  const drawerClose = page.getByTestId("mobile-nav-close");
+  if (await drawerClose.isVisible().catch(() => false)) {
     await waitAnimationsSettled(page);
-    if (await sidebarFilter.isVisible().catch(() => false)) return;
+    if (await drawerClose.isVisible().catch(() => false)) return;
   }
   const openBtn = page.getByTestId("mobile-nav-button");
   await expect(openBtn).toBeVisible({ timeout: 10_000 });
   await openBtn.tap();
-  await expect(sidebarFilter).toBeVisible({ timeout: 10_000 });
+  await expect(drawerClose).toBeVisible({ timeout: 10_000 });
   await waitAnimationsSettled(page);
 }
 
@@ -296,7 +296,12 @@ test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, 
           })
           .toBe(expectedPinnedAfter);
 
+        if (!surface.isTouch) {
+          await page.getByTestId("sidebar-add-project-btn").hover();
+        }
+        await activateControl(page.getByTestId("sidebar-project-filter-btn"), surface.isTouch);
         const filterInput = page.getByTestId("sidebar-filter-input");
+        await expect(filterInput).toBeVisible({ timeout: 10_000 });
         await filterInput.fill(projectName);
         await expect(taskLink).toBeVisible();
         await filterInput.fill("");
@@ -379,7 +384,7 @@ test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, 
               .first();
             if (await closeDrawerBtn.isVisible().catch(() => false)) {
               await closeDrawerBtn.tap();
-              await expect(page.getByTestId("sidebar-filter-input")).toHaveCount(0, {
+              await expect(page.getByTestId("mobile-nav-close")).toHaveCount(0, {
                 timeout: 10_000,
               });
             }
