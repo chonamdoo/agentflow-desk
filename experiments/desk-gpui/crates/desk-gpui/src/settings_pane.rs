@@ -1793,13 +1793,20 @@ impl SettingsPane {
         accepted
     }
 
+    fn notification_category_disabled(&self, category: NotificationCategoryKey) -> bool {
+        !self.settings_loaded
+            || self
+                .pending_patch_kinds
+                .has(PendingSettingsPatchKind::NotificationCategory(category))
+    }
+
     pub(crate) fn toggle_notification_category(
         &mut self,
         category: NotificationCategoryKey,
         cx: &mut Context<Self>,
     ) -> bool {
         let kind = PendingSettingsPatchKind::NotificationCategory(category);
-        if self.pending_patch_kinds.has(kind) {
+        if self.notification_category_disabled(category) {
             return false;
         }
         let next = !category.get(&self.settings.notifications.categories);
@@ -6696,8 +6703,7 @@ this.spawn_computer_action(cx, async move {
                 format!("settings-notif-cat-{cat_id}"),
                 on,
                 (cat_label, cat_label),
-                self.pending_patch_kinds
-                    .has(PendingSettingsPatchKind::NotificationCategory(category)),
+                self.notification_category_disabled(category),
                 palette,
                 move |this, _, cx| {
                     this.toggle_notification_category(category, cx);
@@ -10469,9 +10475,24 @@ mod tests {
         queue.resolve_patch_error(&mut current, &confirmed, &mut style);
         assert!(current.notifications.categories.needs_you);
         assert!(!current.notifications.categories.failure);
-        assert!(queue.has(PendingSettingsPatchKind::NotificationCategory(
-            NotificationCategoryKey::Failure
-        )));
+        let first =
+            PendingSettingsPatchKind::NotificationCategory(NotificationCategoryKey::NeedsYou);
+        let second =
+            PendingSettingsPatchKind::NotificationCategory(NotificationCategoryKey::Failure);
+        assert!(!queue.has(first) && queue.has(second));
+        current.notifications.categories.needs_you = false;
+        queue.push(first);
+        queue.resolve_patch_success(
+            &mut current,
+            &confirmed,
+            &mut style,
+            ResponseStyleSettings::default(),
+            None,
+            &mut ComposerBuffer::new(),
+        );
+        assert!(current.notifications.categories.failure);
+        assert!(!current.notifications.categories.needs_you);
+        assert!(queue.has(first) && !queue.has(second));
     }
 
     #[test]

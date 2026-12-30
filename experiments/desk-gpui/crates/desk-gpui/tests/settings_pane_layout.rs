@@ -3325,6 +3325,10 @@ fn verify_notification_category_single_key_real_server_e2e(cx: &mut App) -> Resu
             },
         )
     });
+    pane.update(cx, |p, cx| {
+        assert!(!p.toggle_notification_category(NotificationCategoryKey::Failure, cx));
+    });
+    assert!(received.try_recv().is_err());
     let mut accounts = ProviderAccountsViewState::default();
     let mut pump = BackendPump::new(&rx, &pane, &mut accounts);
     let timeout = Duration::from_secs(10);
@@ -3372,7 +3376,12 @@ fn verify_notification_category_single_key_real_server_e2e(cx: &mut App) -> Resu
     pane.update(cx, |p, cx| {
         p.notice = None;
         assert!(p.toggle_notification_category(NotificationCategoryKey::Failure, cx));
+        assert!(p.settings.notifications.categories.failure);
     });
+    assert_eq!(
+        received.try_recv().expect("offline request"),
+        json!({"notifications":{"categories":{"failure":true}}})
+    );
     pump.wait_until("notification rollback", cx, timeout, |_, _, c| {
         c.settings_patches_err > 0
     })?;
@@ -3382,6 +3391,16 @@ fn verify_notification_category_single_key_real_server_e2e(cx: &mut App) -> Resu
         p.notice
             .as_ref()
             .is_some_and(|(msg, error)| *error && !msg.trim().is_empty())
+    );
+    pane.update(cx, |p, cx| {
+        assert!(p.toggle_notification_category(NotificationCategoryKey::Failure, cx));
+    });
+    pump.wait_until("notification retry", cx, timeout, |_, _, c| {
+        c.settings_patches_err == 2
+    })?;
+    assert_eq!(
+        pane.read(cx).settings.notifications,
+        final_doc.notifications
     );
     let (url, mut restarted) = start();
     let saved = runtime
