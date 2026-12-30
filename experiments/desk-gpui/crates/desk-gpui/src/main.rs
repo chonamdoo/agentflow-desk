@@ -3558,6 +3558,8 @@ pub struct DeskApp {
     project_task_base_orders: HashMap<String, HashMap<String, usize>>,
     project_detail_context_menu: Option<(String, bool, gpui::Point<gpui::Pixels>)>,
     project_detail_context_menu_focus: FocusHandle,
+    project_detail_context_menu_return_focus: Option<FocusHandle>,
+    project_detail_context_menu_scroll: ScrollHandle,
     is_standalone_server: bool,
 }
 
@@ -7329,6 +7331,8 @@ impl DeskApp {
             project_task_base_orders: HashMap::new(),
             project_detail_context_menu: None,
             project_detail_context_menu_focus: cx.focus_handle(),
+            project_detail_context_menu_return_focus: None,
+            project_detail_context_menu_scroll: ScrollHandle::new(),
             is_standalone_server: initial_is_standalone,
         };
 
@@ -13150,6 +13154,12 @@ impl DeskApp {
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.clear_all_failover_notices();
                             pane.on_work_items_connection_reset();
+                            if pane.error_message.as_deref().is_some_and(|err| {
+                                !crate::banners::is_actionable_connection_error(err)
+                                    || err.to_ascii_lowercase().contains("transport error")
+                            }) {
+                                pane.error_message = None;
+                            }
                             cx.notify();
                         });
                         self.mobile_pairing_view.update(cx, |view, cx| {
@@ -13482,10 +13492,62 @@ impl DeskApp {
                 } else if Self::is_room_auth_revoked_error(&err) {
                     self.clear_turn_rails_on_auth_loss(false, None, cx);
                 }
+                let formatted = crate::banners::format_connection_error_ko(&err);
                 self.task_pane.update(cx, |pane, cx| {
-                    pane.error_message = Some(crate::banners::format_connection_error_ko(&err));
+                    pane.error_message = Some(formatted);
                     cx.notify();
                 });
+            }
+            BackendMsg::RealtimeStartFailed { connection, error } => {
+                if connection != generation {
+                    return;
+                }
+                if Self::is_auth_locked_reason(&error) {
+                    self.clear_turn_rails_on_auth_loss(true, None, cx);
+                } else if Self::is_room_auth_revoked_error(&error) {
+                    self.clear_turn_rails_on_auth_loss(false, None, cx);
+                }
+                let formatted = crate::banners::format_connection_error_ko(&error);
+                let is_plain_disconnect =
+                    !crate::banners::is_actionable_connection_error(&formatted);
+                if is_plain_disconnect && self.surface_state.connection.connected {
+                    self.server_error = Some(formatted.clone());
+                    self.handle_transport_closed(formatted.clone(), cx);
+                    self.qa_pane.update(cx, |pane, cx| {
+                        pane.connected = false;
+                        cx.notify();
+                    });
+                    self.mcp_marketplace_pane.update(cx, |pane, cx| {
+                        pane.connected = false;
+                        pane.busy_install_id = None;
+                        cx.notify();
+                    });
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.on_work_items_connection_reset();
+                        if pane.error_message.as_deref().is_some_and(|msg| {
+                            !crate::banners::is_actionable_connection_error(msg)
+                                || msg.to_ascii_lowercase().contains("transport error")
+                        }) {
+                            pane.error_message = None;
+                        }
+                        cx.notify();
+                    });
+                    self.sync_diff_pane_guard_context(cx);
+                    self.sync_thread_work_items_writable(cx);
+                    self.sync_pre_send_readiness_slot(cx);
+                    self.sync_swarm_submit_guard();
+                }
+                let hide_sidebar_duplicate =
+                    is_plain_disconnect && !self.surface_state.connection.connected;
+                self.task_pane.update(cx, |pane, cx| {
+                    pane.error_message = if hide_sidebar_duplicate {
+                        None
+                    } else {
+                        Some(formatted)
+                    };
+                    cx.notify();
+                });
+                cx.notify();
             }
             BackendMsg::RealtimeConnectionBound => {}
             BackendMsg::RealtimeGapResynced => {
@@ -15539,6 +15601,9 @@ impl DeskApp {
                         let should_wipe_html = Self::is_room_auth_revoked_error(&err)
                             || crate::banners::has_http_status_token(&err_lower, "401")
                             || crate::banners::has_http_status_token(&err_lower, "404");
+                        let formatted = crate::banners::format_connection_error_ko(&err);
+                        let suppress_disconnect_card = !self.surface_state.connection.connected
+                            && !crate::banners::is_actionable_connection_error(&formatted);
                         self.thread_pane.update(cx, |pane, cx| {
                             if should_wipe_html {
                                 pane.wipe_session_html();
@@ -15546,7 +15611,11 @@ impl DeskApp {
                             pane.loading = false;
                             pane.awaiting_turn_confirmation = false;
                             pane.sync_working_timer(cx);
-                            pane.error_message = Some(err);
+                            pane.error_message = if suppress_disconnect_card {
+                                None
+                            } else {
+                                Some(formatted)
+                            };
                             cx.notify();
                         });
                     }
@@ -28249,6 +28318,10 @@ impl DeskApp {
                                         MouseButton::Right,
                                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                                             cx.stop_propagation();
+                                            this.project_detail_context_menu_return_focus =
+                                                window.focused(cx);
+                                            this.project_detail_context_menu_scroll
+                                                .set_offset(gpui::point(px(0.0), px(0.0)));
                                             this.project_detail_context_menu = Some((
                                                 sid_ctx.clone(),
                                                 is_task_pinned,
@@ -28438,119 +28511,100 @@ impl DeskApp {
                     let project_ctx_menu =
                         self.project_detail_context_menu.clone().map(|(menu_sid, menu_pinned, pos)| {
                             let lang = self.display_lang;
-                            let sid_click = menu_sid.clone();
-                            let sid_key = menu_sid;
                             let next_pinned = !menu_pinned;
                             let label = if menu_pinned {
                                 lang.text("고정 해제", "Unpin")
                             } else {
                                 lang.text("고정하기", "Pin")
                             };
-                            div()
-                                .id("project-detail-context-backdrop")
-                                .absolute()
-                                .inset_0()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                            let app_entity = cx.entity().clone();
+                            let action: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)> =
+                                std::rc::Rc::new(move |window, cx| {
+                                    let sid = menu_sid.clone();
+                                    app_entity.update(cx, |this, cx| {
                                         this.project_detail_context_menu = None;
+                                        if let Some(ret) =
+                                            this.project_detail_context_menu_return_focus.take()
+                                        {
+                                            ret.focus(window);
+                                        }
+                                        let _ = this.backend.ui_tx.try_send(
+                                            BackendMsg::RequestToggleSessionPin {
+                                                session_id: sid,
+                                                pinned: next_pinned,
+                                            },
+                                        );
                                         cx.notify();
-                                    }),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.project_detail_context_menu = None;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .id("project-detail-context-menu")
-                                        .occlude()
-                                        .absolute()
-                                        .top(pos.y.min(px(crate::theme::dim::legacy::D540)))
-                                        .left(px(space::S4U))
-                                        .min_w(px(crate::theme::dim::legacy::D140))
-                                        .p(px(space::S1U))
-                                        .rounded(px(radius::MD))
-                                        .bg(rgb(palette.surface_card))
-                                        .border_1()
-                                        .border_color(rgba(palette.line2))
-                                        .shadow(palette.lift_2())
-                                        .child(
-                                            div()
-                                                .id("project-detail-context-pin")
-                                                .w_full()
-                                                .px(px(space::S2U))
-                                                .py(px(space::S1_5U))
-                                                .rounded(px(radius::SM))
-                                                .track_focus(&self.project_detail_context_menu_focus)
-                                                .tab_index(0)
-                                                .focus(|s| s.bg(rgba(palette.hov)))
-                                                .hover(|s| s.bg(rgba(palette.hov)))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(space::S2U))
-                                                .text_size(px(type_scale::XS2))
-                                                .text_color(rgb(palette.fg))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .on_key_down(cx.listener(
-                                                    move |this, ev: &KeyDownEvent, _, cx| {
-                                                        match ev.keystroke.key.as_str() {
-                                                            "enter" | "space" => {
-                                                                cx.stop_propagation();
-                                                                this.project_detail_context_menu =
-                                                                    None;
-                                                                let _ = this.backend.ui_tx.try_send(
-                                                                    BackendMsg::RequestToggleSessionPin {
-                                                                        session_id: sid_key.clone(),
-                                                                        pinned: next_pinned,
-                                                                    },
-                                                                );
-                                                                cx.notify();
-                                                            }
-                                                            "escape" => {
-                                                                cx.stop_propagation();
-                                                                this.project_detail_context_menu =
-                                                                    None;
-                                                                cx.notify();
-                                                            }
-                                                            _ => {}
-                                                        }
-                                                    },
-                                                ))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.project_detail_context_menu = None;
-                                                    let _ = this.backend.ui_tx.try_send(
-                                                        BackendMsg::RequestToggleSessionPin {
-                                                            session_id: sid_click.clone(),
-                                                            pinned: next_pinned,
-                                                        },
-                                                    );
-                                                    cx.notify();
-                                                }))
-                                                .child(icon_svg(
-                                                    IconName::Pin,
-                                                    space::S3U,
-                                                    Hsla::from(rgb(palette.fg2)),
-                                                ))
-                                                .child(label),
-                                        ),
-                                )
+                                    });
+                                });
+                            let item = crate::selectable_text::context_menu_item_styled(
+                                "project-detail-context-pin",
+                                label,
+                                None,
+                                true,
+                                false,
+                                palette,
+                                action,
+                            )
+                            .track_focus(&self.project_detail_context_menu_focus)
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                if ev.keystroke.key.as_str() == "escape" {
+                                    cx.stop_propagation();
+                                    this.project_detail_context_menu = None;
+                                    if let Some(ret) =
+                                        this.project_detail_context_menu_return_focus.take()
+                                    {
+                                        ret.focus(window);
+                                    }
+                                    cx.notify();
+                                }
+                            }));
+                            let popover = crate::selectable_text::context_menu_scroll_container(
+                                "project-detail-context-menu",
+                                viewport_height,
+                                &self.project_detail_context_menu_scroll,
+                                palette,
+                            )
+                            .occlude()
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.project_detail_context_menu = None;
+                                this.project_detail_context_menu_return_focus = None;
+                                cx.notify();
+                            }))
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                if ev.keystroke.key.as_str() == "escape" {
+                                    cx.stop_propagation();
+                                    this.project_detail_context_menu = None;
+                                    if let Some(ret) =
+                                        this.project_detail_context_menu_return_focus.take()
+                                    {
+                                        ret.focus(window);
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(item);
+                            gpui::deferred(
+                                gpui::anchored()
+                                    .position(pos)
+                                    .snap_to_window_with_margin(px(space::S2U))
+                                    .child(popover),
+                            )
+                            .with_priority(1)
                         });
 
                     render_fill_column_clip()
                         .relative()
-                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                             if this.project_detail_context_menu.is_some()
                                 && ev.keystroke.key.as_str() == "escape"
                             {
                                 this.project_detail_context_menu = None;
+                                if let Some(ret) =
+                                    this.project_detail_context_menu_return_focus.take()
+                                {
+                                    ret.focus(window);
+                                }
                                 cx.stop_propagation();
                                 cx.notify();
                             }
@@ -33774,6 +33828,9 @@ impl Render for DeskApp {
                 }
                 if this.project_detail_context_menu.is_some() && event.keystroke.key == "escape" {
                     this.project_detail_context_menu = None;
+                    if let Some(ret) = this.project_detail_context_menu_return_focus.take() {
+                        ret.focus(window);
+                    }
                     cx.stop_propagation();
                     cx.notify();
                     return;

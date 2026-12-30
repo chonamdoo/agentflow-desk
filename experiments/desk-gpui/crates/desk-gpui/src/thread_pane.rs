@@ -88,10 +88,11 @@ use crate::model_picker::{
     render_sized_model_picker_trigger_with_options,
 };
 use crate::selectable_text::{
-    ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
-    SharedChatTextSelection, context_menu_container, context_menu_divider, context_menu_header,
-    context_menu_item, context_menu_section_label, excerpt_for_followup, make_block_id,
+    ChatTextSelection, ContextMenuAction, ContextMenuTarget, SelectableLinkClickHandler,
+    SelectableText, SharedChatTextSelection, context_menu_divider, context_menu_nav_item,
+    context_menu_scroll_container, context_menu_section_label, excerpt_for_followup, make_block_id,
     matches_chat_search, render_copy_chip, render_labeled_copy_chip, selection_highlight_color,
+    wrap_menu_index,
 };
 use crate::task_pane::normalize_session_title;
 use crate::theme::{
@@ -1784,7 +1785,6 @@ struct WorkItemDraftKey {
 #[derive(Debug, Clone)]
 struct WorkItemMenuTarget {
     item_id: String,
-    title: String,
     status: String,
     revision: i64,
     position: Point<Pixels>,
@@ -2782,6 +2782,9 @@ pub struct ThreadPane {
     search_match_indices: Vec<usize>,
     search_list_state: Option<ListState>,
     context_menu: Option<ContextMenuTarget>,
+    context_menu_scroll: ScrollHandle,
+    context_menu_active_index: usize,
+    context_menu_actions: Vec<ContextMenuAction>,
     on_decide_approval: Option<ApproveHandler>,
     on_send: SendMessageHandler,
     capture_start: Box<dyn Fn() -> StartSessionRequest>,
@@ -3161,6 +3164,9 @@ impl ThreadPane {
             search_match_indices: Vec::new(),
             search_list_state: None,
             context_menu: None,
+            context_menu_scroll: ScrollHandle::new(),
+            context_menu_active_index: 0,
+            context_menu_actions: Vec::new(),
             on_decide_approval: None,
             on_send,
             capture_start: Box::new(StartSessionRequest::default),
@@ -3373,6 +3379,72 @@ impl ThreadPane {
             return None;
         }
         self.followup_state.active()
+    }
+
+    fn close_context_menus(&mut self) {
+        self.context_menu = None;
+        self.work_item_menu = None;
+        self.context_menu_active_index = 0;
+        self.context_menu_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.context_menu_actions.clear();
+    }
+
+    pub(crate) fn open_context_menu(
+        &mut self,
+        target: ContextMenuTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window);
+        self.close_context_menus();
+        self.context_menu = Some(target);
+        cx.notify();
+    }
+
+    pub(crate) fn open_work_item_menu(
+        &mut self,
+        target: WorkItemMenuTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window);
+        self.close_context_menus();
+        self.work_item_menu = Some(target);
+        cx.notify();
+    }
+
+    #[cfg(feature = "gallery-observe")]
+    pub(crate) fn context_menu_nav_state(&self) -> (bool, usize, f32) {
+        (
+            self.context_menu.is_some() || self.work_item_menu.is_some(),
+            self.context_menu_active_index,
+            f32::from(self.context_menu_scroll.offset().y),
+        )
+    }
+
+    #[cfg(feature = "gallery-observe")]
+    pub(crate) fn set_context_menu_active_index_for_test(&mut self, ix: usize) {
+        self.context_menu_active_index = ix;
+    }
+
+    #[cfg(feature = "gallery-observe")]
+    pub(crate) fn open_sample_work_item_menu_for_test(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_work_item_menu(
+            WorkItemMenuTarget {
+                item_id: "wi-test".to_string(),
+                status: "open".to_string(),
+                revision: 1,
+                position,
+            },
+            window,
+            cx,
+        );
     }
 
     fn insert_active_followup_draft(&mut self, cx: &mut Context<Self>) -> bool {
@@ -4657,7 +4729,6 @@ impl ThreadPane {
                         let is_pending = self.work_item_pending_ids.contains(&item.id);
                         let item_revision = item.revision;
                         let item_id_more = item.id.clone();
-                        let item_title_more = item.title.clone();
                         let item_status_more = item.status.clone();
                         let mut row_actions = div()
                             .flex()
@@ -4770,30 +4841,37 @@ impl ThreadPane {
                                     })
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            if this.work_item_pending_ids.contains(&item_id_more) {
-                                                return;
-                                            }
-                                            this.context_menu = None;
-                                            this.model_picker.close();
-                                            let already_open = this
-                                                .work_item_menu
-                                                .as_ref()
-                                                .is_some_and(|m| m.item_id == item_id_more);
-                                            if already_open {
-                                                this.work_item_menu = None;
-                                            } else {
-                                                this.work_item_menu = Some(WorkItemMenuTarget {
-                                                    item_id: item_id_more.clone(),
-                                                    title: item_title_more.clone(),
-                                                    status: item_status_more.clone(),
-                                                    revision: item_revision,
-                                                    position: event.position,
-                                                });
-                                            }
-                                            cx.notify();
-                                        }),
+                                        cx.listener(
+                                            move |this, event: &MouseDownEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                if this
+                                                    .work_item_pending_ids
+                                                    .contains(&item_id_more)
+                                                {
+                                                    return;
+                                                }
+                                                this.model_picker.close();
+                                                let already_open = this
+                                                    .work_item_menu
+                                                    .as_ref()
+                                                    .is_some_and(|m| m.item_id == item_id_more);
+                                                if already_open {
+                                                    this.close_context_menus();
+                                                    cx.notify();
+                                                } else {
+                                                    this.open_work_item_menu(
+                                                        WorkItemMenuTarget {
+                                                            item_id: item_id_more.clone(),
+                                                            status: item_status_more.clone(),
+                                                            revision: item_revision,
+                                                            position: event.position,
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ),
                                     )
                                     .child("더 보기"),
                             );
@@ -10998,6 +11076,91 @@ impl ThreadPane {
             cx.stop_propagation();
             return;
         }
+        if self.context_menu.is_some() || self.work_item_menu.is_some() {
+            let ks = &event.keystroke;
+            let count = self.context_menu_actions.len();
+            let step =
+                |this: &mut Self, next_ix: usize, window: &mut Window, cx: &mut Context<Self>| {
+                    this.context_menu_active_index = next_ix;
+                    if let Some((child, _)) = this.context_menu_actions.get(next_ix) {
+                        this.context_menu_scroll.scroll_to_item(*child);
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    cx.notify();
+                };
+            match ks.key.as_str() {
+                "escape" => {
+                    self.close_context_menus();
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    if count > 0 {
+                        let next_ix = wrap_menu_index(self.context_menu_active_index, 1, count);
+                        step(self, next_ix, window, cx);
+                    } else {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "up" => {
+                    if count > 0 {
+                        let next_ix = wrap_menu_index(self.context_menu_active_index, -1, count);
+                        step(self, next_ix, window, cx);
+                    } else {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "tab" if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform => {
+                    if count > 0 {
+                        let delta = if ks.modifiers.shift { -1 } else { 1 };
+                        let next_ix = wrap_menu_index(self.context_menu_active_index, delta, count);
+                        step(self, next_ix, window, cx);
+                    } else {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "home" => {
+                    if count > 0 {
+                        step(self, 0, window, cx);
+                    } else {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "end" => {
+                    if count > 0 {
+                        step(self, count - 1, window, cx);
+                    } else {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "enter" | "space" => {
+                    let action = self
+                        .context_menu_actions
+                        .get(self.context_menu_active_index)
+                        .map(|(_, action)| Rc::clone(action));
+                    if let Some(action) = action {
+                        window.defer(cx, move |window, cx| action(window, cx));
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.session_html.has_expanded() {
             match crate::session_html_view::expanded_overlay_key_action(
                 event.keystroke.key.as_str(),
@@ -11657,7 +11820,8 @@ impl ThreadPane {
                     cx.stop_propagation();
                     return;
                 }
-                if self.work_item_menu.take().is_some() || self.context_menu.take().is_some() {
+                if self.work_item_menu.is_some() || self.context_menu.is_some() {
+                    self.close_context_menus();
                     cx.stop_propagation();
                     cx.notify();
                 } else if self.search_open {
@@ -14143,7 +14307,7 @@ impl Render for ThreadPane {
                     .border_color(danger_border)
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
-                    .child(err.clone());
+                    .child(crate::banners::format_connection_error_ko(err));
                 let err_row =
                     if f32::from(window.viewport_size().height) < crate::theme::dim::legacy::D600 {
                         div()
@@ -15633,7 +15797,9 @@ impl Render for ThreadPane {
             && !compact_short_height
             && active_question_payload.is_some()
             && has_pending_approval_cards;
-        let offline_hint = (!self.connected && !compact_short_height).then(|| {
+        let hide_offline_hint_for_compact_cards = compact_short_height
+            && (active_question_payload.is_some() || has_pending_approval_cards);
+        let offline_hint = (!self.connected && !hide_offline_hint_for_compact_cards).then(|| {
             div()
                 .id("composer-offline-hint")
                 .w_full()
@@ -16680,7 +16846,7 @@ impl Render for ThreadPane {
         }
         if let Some(menu) = self.context_menu.clone() {
             let has_selection = self.text_selection.borrow().has_selection();
-            let pane_entity = cx.entity().clone();
+            let pane_entity = cx.weak_entity();
             let msg_text = menu.message_text.clone();
             let item_id = menu.item_id.clone();
             let session_or_item_id = self
@@ -16688,201 +16854,279 @@ impl Render for ThreadPane {
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| item_id.clone());
-            let header_title = normalize_session_title(&self.session_title);
-
-            let mut popover = context_menu_container("thread-context-menu", palette)
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.context_menu = None;
-                    cx.notify();
-                }))
-                .child(context_menu_header(
-                    header_title,
-                    Some(session_or_item_id.clone()),
-                    palette,
-                ))
-                .child(context_menu_section_label("복사", palette));
+            let mut actions = Vec::new();
+            let active_ix = self.context_menu_active_index;
+            let viewport_h = f32::from(window.viewport_size().height);
+            let mut menu_children: Vec<AnyElement> = Vec::new();
+            menu_children.push(context_menu_section_label("복사", palette).into_any_element());
 
             if has_selection {
                 let p = pane_entity.clone();
-                popover = popover.child(context_menu_item(
-                    "thread-ctx-copy-selection",
-                    "선택 영역 복사",
-                    Some(crate::theme::SHORTCUT_COPY_HINT),
-                    palette,
-                    move |_, cx| {
-                        p.update(cx, |this, cx| {
-                            if let Some(selected) = this.text_selection.borrow().selected_text() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(selected));
-                            }
-                            this.context_menu = None;
-                            cx.notify();
-                        });
-                    },
-                ));
+                let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+                    let _ = p.update(cx, |this, cx| {
+                        if let Some(selected) = this.text_selection.borrow().selected_text() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                        }
+                        this.close_context_menus();
+                        cx.notify();
+                    });
+                });
+                actions.push((menu_children.len(), Rc::clone(&act)));
+                menu_children.push(
+                    context_menu_nav_item(
+                        "thread-ctx-copy-selection",
+                        "선택 영역 복사",
+                        Some(crate::theme::SHORTCUT_COPY_HINT),
+                        actions.len() - 1 == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
             }
 
             {
                 let p = pane_entity.clone();
                 let text = msg_text.clone();
                 let cid = item_id.clone();
-                popover = popover.child(context_menu_item(
-                    "thread-ctx-copy-message",
-                    "메시지 복사",
-                    None,
-                    palette,
-                    move |_, cx| {
-                        let t = text.clone();
-                        let id = cid.clone();
-                        p.update(cx, |this, cx| {
-                            this.context_menu = None;
-                            this.copy_text_with_feedback(id, t, cx);
-                        });
-                    },
-                ));
+                let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+                    let t = text.clone();
+                    let id = cid.clone();
+                    let _ = p.update(cx, |this, cx| {
+                        this.close_context_menus();
+                        this.copy_text_with_feedback(id, t, cx);
+                    });
+                });
+                actions.push((menu_children.len(), Rc::clone(&act)));
+                menu_children.push(
+                    context_menu_nav_item(
+                        "thread-ctx-copy-message",
+                        "메시지 복사",
+                        None,
+                        actions.len() - 1 == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
             }
 
             {
                 let p = pane_entity.clone();
-                popover = popover.child(context_menu_item(
-                    "thread-ctx-copy-context",
-                    "대화 맥락 복사",
-                    None,
-                    palette,
-                    move |_, cx| {
-                        p.update(cx, |this, cx| {
-                            let transcript = this.format_transcript();
-                            this.context_menu = None;
-                            if !transcript.is_empty() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(transcript));
-                            }
-                            cx.notify();
-                        });
-                    },
-                ));
+                let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+                    let _ = p.update(cx, |this, cx| {
+                        let transcript = this.format_transcript();
+                        this.close_context_menus();
+                        if !transcript.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(transcript));
+                        }
+                        cx.notify();
+                    });
+                });
+                actions.push((menu_children.len(), Rc::clone(&act)));
+                menu_children.push(
+                    context_menu_nav_item(
+                        "thread-ctx-copy-context",
+                        "대화 맥락 복사",
+                        None,
+                        actions.len() - 1 == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
             }
 
             {
                 let p = pane_entity.clone();
-                popover = popover.child(context_menu_item(
-                    "thread-ctx-export-md",
-                    "전체 대화 Markdown 복사",
-                    None,
-                    palette,
-                    move |_, cx| {
-                        p.update(cx, |this, cx| {
-                            this.trigger_thread_export(ThreadExportFormat::Markdown, cx);
-                        });
-                    },
-                ));
+                let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+                    let _ = p.update(cx, |this, cx| {
+                        this.close_context_menus();
+                        this.trigger_thread_export(ThreadExportFormat::Markdown, cx);
+                    });
+                });
+                actions.push((menu_children.len(), Rc::clone(&act)));
+                menu_children.push(
+                    context_menu_nav_item(
+                        "thread-ctx-export-md",
+                        "전체 대화 Markdown 복사",
+                        None,
+                        actions.len() - 1 == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
             }
 
             {
                 let p = pane_entity.clone();
-                popover = popover.child(context_menu_item(
-                    "thread-ctx-export-json",
-                    "전체 대화 JSON 복사",
-                    None,
-                    palette,
-                    move |_, cx| {
-                        p.update(cx, |this, cx| {
-                            this.trigger_thread_export(ThreadExportFormat::Json, cx);
-                        });
-                    },
-                ));
+                let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+                    let _ = p.update(cx, |this, cx| {
+                        this.close_context_menus();
+                        this.trigger_thread_export(ThreadExportFormat::Json, cx);
+                    });
+                });
+                actions.push((menu_children.len(), Rc::clone(&act)));
+                menu_children.push(
+                    context_menu_nav_item(
+                        "thread-ctx-export-json",
+                        "전체 대화 JSON 복사",
+                        None,
+                        actions.len() - 1 == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
             }
 
-            popover = popover
-                .child(context_menu_divider(palette))
-                .child(context_menu_section_label("대화 · 작업", palette));
+            menu_children.push(context_menu_divider(palette).into_any_element());
+            menu_children
+                .push(context_menu_section_label("대화 · 작업", palette).into_any_element());
 
             {
                 let p = pane_entity.clone();
-                popover = popover.child(context_menu_item(
-                    "thread-ctx-find",
-                    "대화에서 찾기",
-                    Some(crate::theme::SHORTCUT_FIND_HINT),
-                    palette,
-                    move |window, cx| {
-                        p.update(cx, |this, cx| {
-                            this.open_search(window, cx);
-                        });
-                    },
-                ));
+                let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |window, cx| {
+                    let _ = p.update(cx, |this, cx| {
+                        this.close_context_menus();
+                        this.open_search(window, cx);
+                    });
+                });
+                actions.push((menu_children.len(), Rc::clone(&act)));
+                menu_children.push(
+                    context_menu_nav_item(
+                        "thread-ctx-find",
+                        "대화에서 찾기",
+                        Some(crate::theme::SHORTCUT_FIND_HINT),
+                        actions.len() - 1 == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
             }
 
             {
                 let p = pane_entity.clone();
                 let text = msg_text.clone();
-                popover = popover.child(context_menu_item(
-                    "thread-ctx-followup",
-                    "이 내용으로 이어 묻기",
-                    None,
-                    palette,
-                    move |window, cx| {
-                        let t = text.clone();
-                        p.update(cx, |this, cx| {
-                            this.insert_followup_quote(&t, window, cx);
-                        });
-                    },
-                ));
+                let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |window, cx| {
+                    let t = text.clone();
+                    let _ = p.update(cx, |this, cx| {
+                        this.close_context_menus();
+                        this.insert_followup_quote(&t, window, cx);
+                    });
+                });
+                actions.push((menu_children.len(), Rc::clone(&act)));
+                menu_children.push(
+                    context_menu_nav_item(
+                        "thread-ctx-followup",
+                        "이 내용으로 이어 묻기",
+                        None,
+                        actions.len() - 1 == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
             }
 
             {
                 let p = pane_entity.clone();
-                popover = popover.child(context_menu_item(
-                    "thread-ctx-new-task",
-                    "새 작업으로 맡기기",
-                    None,
-                    palette,
-                    move |_, cx| {
-                        p.update(cx, |this, cx| {
-                            this.context_menu = None;
-                            (this.on_open_new_session)();
-                            cx.notify();
-                        });
-                    },
-                ));
+                let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+                    let _ = p.update(cx, |this, cx| {
+                        this.close_context_menus();
+                        (this.on_open_new_session)();
+                        cx.notify();
+                    });
+                });
+                actions.push((menu_children.len(), Rc::clone(&act)));
+                menu_children.push(
+                    context_menu_nav_item(
+                        "thread-ctx-new-task",
+                        "새 작업으로 맡기기",
+                        None,
+                        actions.len() - 1 == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
             }
 
-            popover = popover
-                .child(context_menu_divider(palette))
-                .child(context_menu_section_label("보기 · 유틸리티", palette));
+            menu_children.push(context_menu_divider(palette).into_any_element());
+            menu_children
+                .push(context_menu_section_label("보기 · 유틸리티", palette).into_any_element());
 
             {
                 let p = pane_entity.clone();
-                popover = popover.child(context_menu_item(
-                    "thread-ctx-toggle-diff",
-                    "변경 내용(Diff) 보기",
-                    None,
-                    palette,
-                    move |_, cx| {
-                        p.update(cx, |this, cx| {
-                            this.context_menu = None;
-                            (this.on_toggle_diff)();
-                            cx.notify();
-                        });
-                    },
-                ));
+                let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+                    let _ = p.update(cx, |this, cx| {
+                        this.close_context_menus();
+                        (this.on_toggle_diff)();
+                        cx.notify();
+                    });
+                });
+                actions.push((menu_children.len(), Rc::clone(&act)));
+                menu_children.push(
+                    context_menu_nav_item(
+                        "thread-ctx-toggle-diff",
+                        "변경 내용(Diff) 보기",
+                        None,
+                        actions.len() - 1 == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
             }
 
             {
                 let p = pane_entity.clone();
                 let copy_id = session_or_item_id.clone();
-                popover = popover.child(context_menu_item(
-                    "thread-ctx-copy-id",
-                    "대화 ID 복사",
-                    None,
-                    palette,
-                    move |_, cx| {
-                        let id = copy_id.clone();
-                        p.update(cx, |this, cx| {
-                            this.context_menu = None;
-                            cx.write_to_clipboard(ClipboardItem::new_string(id));
-                            cx.notify();
-                        });
-                    },
-                ));
+                let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+                    let id = copy_id.clone();
+                    let _ = p.update(cx, |this, cx| {
+                        this.close_context_menus();
+                        cx.write_to_clipboard(ClipboardItem::new_string(id));
+                        cx.notify();
+                    });
+                });
+                actions.push((menu_children.len(), Rc::clone(&act)));
+                menu_children.push(
+                    context_menu_nav_item(
+                        "thread-ctx-copy-id",
+                        "대화 ID 복사",
+                        None,
+                        actions.len() - 1 == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
             }
+            self.context_menu_actions = actions;
+            let popover = context_menu_scroll_container(
+                "thread-context-menu",
+                viewport_h,
+                &self.context_menu_scroll,
+                palette,
+            )
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.close_context_menus();
+                cx.notify();
+            }))
+            .children(menu_children);
 
             out = out.child(
                 deferred(
@@ -16900,23 +17144,12 @@ impl Render for ThreadPane {
         {
             let transitions = work_item_more_menu_transitions(&menu.status);
             if !transitions.is_empty() {
-                let pane_entity = cx.entity().clone();
-                let subtitle = match menu.status.as_str() {
-                    "verified_done" => "끝난 할 일",
-                    "dropped_by_user" => "제외한 할 일",
-                    _ => "상태 바꾸기",
-                };
-                let mut popover = context_menu_container("work-item-more-menu", palette)
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.work_item_menu = None;
-                        cx.notify();
-                    }))
-                    .child(context_menu_header(
-                        menu.title.clone(),
-                        Some(subtitle.to_string()),
-                        palette,
-                    ));
-                for (target_status, label) in transitions {
+                let pane_entity = cx.weak_entity();
+                let viewport_h = f32::from(window.viewport_size().height);
+                let mut actions = Vec::new();
+                let mut menu_children: Vec<AnyElement> = Vec::new();
+                let active_ix = self.context_menu_active_index;
+                for (ix, (target_status, label)) in transitions.iter().enumerate() {
                     let p = pane_entity.clone();
                     let target_id = menu.item_id.clone();
                     let target_rev = menu.revision;
@@ -16924,25 +17157,44 @@ impl Render for ThreadPane {
                     let item_el_id = ElementId::Name(SharedString::from(format!(
                         "work-item-menu-{next_status}"
                     )));
-                    popover = popover.child(context_menu_item(
-                        item_el_id,
-                        *label,
-                        None,
-                        palette,
-                        move |_, cx| {
-                            p.update(cx, |this, cx| {
-                                this.work_item_menu = None;
-                                this.trigger_work_item_transition(
-                                    target_id.clone(),
-                                    next_status,
-                                    None,
-                                    target_rev,
-                                );
-                                cx.notify();
-                            });
-                        },
-                    ));
+                    let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+                        let _ = p.update(cx, |this, cx| {
+                            this.close_context_menus();
+                            this.trigger_work_item_transition(
+                                target_id.clone(),
+                                next_status,
+                                None,
+                                target_rev,
+                            );
+                            cx.notify();
+                        });
+                    });
+                    actions.push((menu_children.len(), Rc::clone(&act)));
+                    menu_children.push(
+                        context_menu_nav_item(
+                            item_el_id,
+                            *label,
+                            None,
+                            ix == active_ix,
+                            false,
+                            palette,
+                            act,
+                        )
+                        .into_any_element(),
+                    );
                 }
+                self.context_menu_actions = actions;
+                let popover = context_menu_scroll_container(
+                    "work-item-more-menu",
+                    viewport_h,
+                    &self.context_menu_scroll,
+                    palette,
+                )
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.close_context_menus();
+                    cx.notify();
+                }))
+                .children(menu_children);
                 out = out.child(
                     deferred(
                         anchored()
@@ -17189,9 +17441,7 @@ fn render_todo_row(
                         item_id: item_id.clone(),
                     };
                     pane.update(cx, |this, cx| {
-                        this.focus_handle.focus(window);
-                        this.context_menu = Some(target);
-                        cx.notify();
+                        this.open_context_menu(target, window, cx);
                     });
                 }),
         ),
@@ -17222,9 +17472,7 @@ fn render_completion_check_row(
                         item_id: item_id.clone(),
                     };
                     pane.update(cx, |this, cx| {
-                        this.focus_handle.focus(window);
-                        this.context_menu = Some(target);
-                        cx.notify();
+                        this.open_context_menu(target, window, cx);
                     });
                 }),
         ),
@@ -17394,13 +17642,15 @@ fn render_user_message(
                 let id = ctx_id.clone();
                 let pos = event.position;
                 pane.update(cx, |this, cx| {
-                    this.focus_handle.focus(window);
-                    this.context_menu = Some(ContextMenuTarget {
-                        position: pos,
-                        message_text: body,
-                        item_id: id,
-                    });
-                    cx.notify();
+                    this.open_context_menu(
+                        ContextMenuTarget {
+                            position: pos,
+                            message_text: body,
+                            item_id: id,
+                        },
+                        window,
+                        cx,
+                    );
                 });
             })
             .child(col),
@@ -18054,13 +18304,15 @@ fn render_assistant_message(
                 let id = ctx_id.clone();
                 let pos = event.position;
                 pane.update(cx, |this, cx| {
-                    this.focus_handle.focus(window);
-                    this.context_menu = Some(ContextMenuTarget {
-                        position: pos,
-                        message_text: body,
-                        item_id: id,
-                    });
-                    cx.notify();
+                    this.open_context_menu(
+                        ContextMenuTarget {
+                            position: pos,
+                            message_text: body,
+                            item_id: id,
+                        },
+                        window,
+                        cx,
+                    );
                 });
             })
             .child(content),
@@ -19121,13 +19373,15 @@ fn render_tool_row(
             let id = ctx_id.clone();
             let pos = event.position;
             pane_for_ctx.update(cx, |this, cx| {
-                this.focus_handle.focus(window);
-                this.context_menu = Some(ContextMenuTarget {
-                    position: pos,
-                    message_text: body,
-                    item_id: id,
-                });
-                cx.notify();
+                this.open_context_menu(
+                    ContextMenuTarget {
+                        position: pos,
+                        message_text: body,
+                        item_id: id,
+                    },
+                    window,
+                    cx,
+                );
             });
         })
         .on_click(move |_, _, cx| {
@@ -19231,13 +19485,15 @@ fn render_error_row(
                 let id = ctx_id.clone();
                 let pos = event.position;
                 pane.update(cx, |this, cx| {
-                    this.focus_handle.focus(window);
-                    this.context_menu = Some(ContextMenuTarget {
-                        position: pos,
-                        message_text: body,
-                        item_id: id,
-                    });
-                    cx.notify();
+                    this.open_context_menu(
+                        ContextMenuTarget {
+                            position: pos,
+                            message_text: body,
+                            item_id: id,
+                        },
+                        window,
+                        cx,
+                    );
                 });
             })
             .child(
@@ -19403,13 +19659,15 @@ fn render_other_row(
                     let id = ctx_id.clone();
                     let pos = event.position;
                     pane_for_ctx.update(cx, |this, cx| {
-                        this.focus_handle.focus(window);
-                        this.context_menu = Some(ContextMenuTarget {
-                            position: pos,
-                            message_text: body,
-                            item_id: id,
-                        });
-                        cx.notify();
+                        this.open_context_menu(
+                            ContextMenuTarget {
+                                position: pos,
+                                message_text: body,
+                                item_id: id,
+                            },
+                            window,
+                            cx,
+                        );
                     });
                 })
                 .on_click(move |_, _, cx| {

@@ -12,13 +12,14 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { InputGroup, InputGroupAddon } from "@/components/ui/input-group";
+import { useVirtualViewport } from "@/lib/viewport";
 
 function Command({ className, ...props }: React.ComponentProps<typeof CommandPrimitive>) {
   return (
     <CommandPrimitive
       data-slot="command"
       className={cn(
-        "flex size-full flex-col overflow-hidden rounded-[var(--r-xl)]! bg-popover p-1 text-fg",
+        "flex min-h-0 w-full flex-col overflow-hidden rounded-[var(--r-xl)]! bg-popover p-1 text-fg",
         className,
       )}
       {...props}
@@ -41,6 +42,13 @@ function CommandDialog({
   showCloseButton?: boolean;
   onCloseAutoFocus?: React.ComponentProps<typeof DialogContent>["onCloseAutoFocus"];
 }) {
+  const virtualViewport = useVirtualViewport();
+  const viewportStyle = virtualViewport.keyboardOpen
+    ? ({
+        top: `calc(${virtualViewport.visualViewportOffsetTop}px + var(--s4u))`,
+        maxHeight: `max(0px, calc(${virtualViewport.visualViewportHeight}px - var(--s7u)))`,
+      } as React.CSSProperties)
+    : undefined;
   return (
     <Dialog {...props}>
       <DialogHeader className="sr-only">
@@ -48,7 +56,11 @@ function CommandDialog({
         <DialogDescription>{description}</DialogDescription>
       </DialogHeader>
       <DialogContent
-        className={cn("top-1/3 translate-y-0 overflow-hidden rounded-xl! p-0", className)}
+        style={viewportStyle}
+        className={cn(
+          "top-1/3 flex max-h-[calc(66.666dvh-var(--s4u))] translate-y-0 flex-col overflow-hidden rounded-xl! p-0 short-viewport:top-[var(--s4u)] short-viewport:max-h-[calc(100dvh-var(--s7u))]",
+          className,
+        )}
         showCloseButton={showCloseButton}
         onCloseAutoFocus={onCloseAutoFocus}
       >
@@ -63,8 +75,8 @@ function CommandInput({
   ...props
 }: React.ComponentProps<typeof CommandPrimitive.Input>) {
   return (
-    <div data-slot="command-input-wrapper" className="p-1 pb-0">
-      <InputGroup className="h-8! rounded-lg! border-input/30 bg-input/30 shadow-none! *:data-[slot=input-group-addon]:pl-2!">
+    <div data-slot="command-input-wrapper" className="shrink-0 p-1 pb-0">
+      <InputGroup className="h-8! rounded-lg! border-input/30 bg-input/30 shadow-none! pointer-coarse:h-auto! pointer-coarse:min-h-[var(--sz-control-lg)]! *:data-[slot=input-group-addon]:pl-2!">
         <CommandPrimitive.Input
           data-slot="command-input"
           className={cn(
@@ -86,7 +98,7 @@ function CommandList({ className, ...props }: React.ComponentProps<typeof Comman
     <CommandPrimitive.List
       data-slot="command-list"
       className={cn(
-        "no-scrollbar max-h-72 scroll-py-1 overflow-x-hidden overflow-y-auto outline-none",
+        "no-scrollbar min-h-0 max-h-72 scroll-py-1 overflow-x-hidden overflow-y-auto outline-none",
         className,
       )}
       {...props}
