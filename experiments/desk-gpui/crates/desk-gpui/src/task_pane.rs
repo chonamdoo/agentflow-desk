@@ -4,7 +4,8 @@ use crate::ui_components::nara::{
 };
 use crate::ui_components::render_fill_column_clip;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -30,6 +31,8 @@ use crate::theme::{
     badge_for_session_status, border, danger_pill_colors, radius, sidebar_scroll, space,
     type_scale,
 };
+
+mod project_window;
 
 actions!(desk_tasks, [TaskFilterPaste]);
 
@@ -895,6 +898,7 @@ pub struct TaskListPane {
     filter_caret_x: Option<Pixels>,
     scroll_handle: UniformListScrollHandle,
     pub sidebar_scroll: ScrollHandle,
+    pub(crate) project_window: project_window::ProjectWindow,
     sidebar_nav_height: Rc<Cell<Option<f32>>>,
     sidebar_body_measure: Rc<Cell<Option<SidebarBodyMeasure>>>,
     sidebar_painted_offset_y: Rc<Cell<Option<Pixels>>>,
@@ -977,6 +981,7 @@ impl TaskListPane {
             filter_caret_x: None,
             scroll_handle: UniformListScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
+            project_window: Default::default(),
             sidebar_nav_height: Rc::new(Cell::new(None)),
             sidebar_body_measure: Rc::new(Cell::new(None)),
             sidebar_painted_offset_y: Rc::new(Cell::new(None)),
@@ -1490,6 +1495,70 @@ impl TaskListPane {
                 .contains(session.id.as_str()),
             project_archived,
         })
+    }
+
+    fn can_pin_task(
+        &self,
+        task: &ProjectTaskSidebarItem,
+        session_by_id: &HashMap<&str, &TaskSessionItem>,
+    ) -> bool {
+        !task.is_draft
+            && task
+                .session_id
+                .as_deref()
+                .and_then(|sid| session_by_id.get(sid))
+                .is_some_and(|session| self.is_session_item_pin_eligible(session))
+    }
+
+    fn project_geometry_key(
+        &self,
+        pinned_session_ids: &HashSet<String>,
+        session_by_id: &HashMap<&str, &TaskSessionItem>,
+        projectless_count: usize,
+        window: &Window,
+    ) -> u64 {
+        let mut key = DefaultHasher::new();
+        let density = sidebar_density_for_viewport(window.viewport_size().height.into());
+        let selected_room = match &self.active_selection {
+            SidebarSelection::Room(id) => Some(id),
+            _ => None,
+        };
+        (
+            window.scale_factor().to_bits(),
+            f32::from(window.rem_size()).to_bits(),
+            f32::from(self.sidebar_scroll.bounds().size.width).to_bits(),
+            density.section_top_margin_px.to_bits(),
+            self.sidebar_rendered_layout == Some(SidebarBodyLayout::SingleScroll),
+            self.filter_focused,
+        )
+            .hash(&mut key);
+        (
+            (pinned_session_ids.len(), self.pinned_section_collapsed),
+            self.bots.len(),
+            (self.rooms.len(), self.rooms_section_collapsed),
+            (self.rooms_overflow_expanded, selected_room),
+            (projectless_count, self.general_sessions_section_collapsed),
+        )
+            .hash(&mut key);
+        for project in &self.projects {
+            let collapsed = self.collapsed_projects.contains(&project.id);
+            let expanded = self.expanded_overflow_projects.contains(&project.id);
+            (&project.id, &project.name, collapsed, expanded).hash(&mut key);
+            let mut shown = 0;
+            for task in &project.tasks {
+                let session_id = task.session_id.as_deref();
+                (session_id, task.is_draft).hash(&mut key);
+                if session_id.is_some_and(|sid| pinned_session_ids.contains(sid)) {
+                    continue;
+                }
+                shown += 1;
+                if !collapsed && (expanded || shown <= SIDEBAR_TASK_PREVIEW_LIMIT) {
+                    (&task.title, self.can_pin_task(task, session_by_id)).hash(&mut key);
+                }
+            }
+            shown.hash(&mut key);
+        }
+        key.finish()
     }
 
     pub fn sync_sessions(
@@ -3581,11 +3650,46 @@ impl TaskListPane {
                 .child(add_project_btn),
         );
 
+        let projectless_sessions: Vec<TaskSessionItem> = filtered_sessions
+            .iter()
+            .filter(|s| {
+                s.project_id
+                    .as_deref()
+                    .is_none_or(|pid| pid.trim().is_empty())
+                    && !s.status.trim().eq_ignore_ascii_case("archived")
+                    && !self.side_chat_session_ids.contains(&s.id)
+                    && !pinned_session_ids.contains(&s.id)
+            })
+            .cloned()
+            .collect();
         if !self.projects_section_collapsed && !self.projects.is_empty() {
             let active_sid = self.active_session_id.clone();
             let active_draft_pid = self.active_draft_project_id.clone();
-            let projects_snapshot = self.projects.clone();
-            for (ix, project) in projects_snapshot.iter().enumerate() {
+            let shown_pending = self.shown_session.as_ref().is_some_and(|s| !s.scrolled);
+            let geometry_key = (self.projects.len() > project_window::MIN_PROJECTS).then(|| {
+                self.project_geometry_key(
+                    &pinned_session_ids,
+                    &session_by_id,
+                    projectless_sessions.len(),
+                    window,
+                )
+            });
+            let build_all = shown_pending
+                || (reveal.needed && reveal.fallback_needed)
+                || (!is_focused && self.focus_handle.contains_focused(window, cx));
+            let near_view = geometry_key.filter(|_| !build_all).and_then(|key| {
+                self.project_window.near_view(
+                    key,
+                    &self.sidebar_scroll,
+                    window.viewport_size().height,
+                )
+            });
+            let indexes = near_view
+                .as_ref()
+                .map_or(0..self.projects.len(), |near| near.indexes.clone());
+            let built_projects = self.projects[indexes.clone()].to_vec();
+            let mut blocks = Vec::with_capacity(built_projects.len());
+            for (ix, project) in indexes.zip(&built_projects) {
                 let is_active = matches!(&self.active_selection, SidebarSelection::Project(id) if id == &project.id);
                 let is_collapsed = self.collapsed_projects.contains(&project.id);
                 let overflow_expanded = self.expanded_overflow_projects.contains(&project.id);
@@ -3664,21 +3768,18 @@ impl TaskListPane {
                 } else {
                     reveal.wrap_if(is_active && !has_visible_active_child, project_row)
                 };
-                flat_nav = if ix == 0 {
-                    flat_nav.child(probe_single_child(
-                        self.layout_probe.clone(),
-                        "sidebar-project-0",
-                        project_row,
-                    ))
+                let row = if ix == 0 {
+                    probe_single_child(self.layout_probe.clone(), "sidebar-project-0", project_row)
+                        .into_any_element()
                 } else {
-                    flat_nav.child(project_row)
+                    project_row.into_any_element()
                 };
+                let mut block = project_window::Block { row, tasks: None };
 
                 if !is_collapsed && !unpinned_project_tasks.is_empty() {
                     let mut child_stack = div()
                         .ml(px(space::S4U))
                         .mt(px(space::S0_5U))
-                        .mb(px(space::S1U))
                         .flex()
                         .flex_col()
                         .gap(px(space::S0_5U));
@@ -3690,12 +3791,7 @@ impl TaskListPane {
                                 active_sid.as_deref(),
                                 active_draft_pid.as_deref(),
                             );
-                        let can_pin = task.session_id.as_deref().is_some_and(|sid| {
-                            !task.is_draft
-                                && session_by_id
-                                    .get(sid)
-                                    .is_some_and(|s| self.is_session_item_pin_eligible(s))
-                        });
+                        let can_pin = self.can_pin_task(task, &session_by_id);
                         let is_unread = task
                             .session_id
                             .as_deref()
@@ -3762,23 +3858,23 @@ impl TaskListPane {
                         );
                     }
 
-                    flat_nav = flat_nav.child(child_stack);
+                    block.tasks = Some(child_stack);
                 }
+                blocks.push(block);
             }
+            let revealing = shown_pending || reveal.emitted.get() || reveal.fallback_emitted.get();
+            flat_nav = if geometry_key.is_some() {
+                flat_nav.child(self.project_window.list(
+                    near_view,
+                    geometry_key.filter(|_| !revealing),
+                    &self.sidebar_scroll,
+                    blocks,
+                ))
+            } else {
+                flat_nav.children(project_window::rows(blocks))
+            };
         }
 
-        let projectless_sessions: Vec<TaskSessionItem> = filtered_sessions
-            .iter()
-            .filter(|s| {
-                s.project_id
-                    .as_deref()
-                    .is_none_or(|pid| pid.trim().is_empty())
-                    && !s.status.trim().eq_ignore_ascii_case("archived")
-                    && !self.side_chat_session_ids.contains(&s.id)
-                    && !pinned_session_ids.contains(&s.id)
-            })
-            .cloned()
-            .collect();
         if !projectless_sessions.is_empty() {
             let lang = self.display_lang;
             flat_nav = flat_nav.child(
