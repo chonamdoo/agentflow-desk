@@ -639,7 +639,11 @@
         noticeBtn.hidden = !state.warning;
         runningBtn.hidden = !state.running;
         pendingBtn.hidden = !state.pending;
-        events.hidden = eventsOfflineBtn.hidden && noticeBtn.hidden && runningBtn.hidden && pendingBtn.hidden;
+        events.hidden = noticeBtn.hidden && runningBtn.hidden && pendingBtn.hidden;
+        if (!eventsOfflineBtn.hidden) {
+          const offlineRow = events.hidden || (state.running && state.pending) ? searchRow : events;
+          if (eventsOfflineBtn.parentElement !== offlineRow) offlineRow.prepend(eventsOfflineBtn);
+        }
         if (state.archived) {
           stateBadge.textContent = "보관됨";
           stateBadge.hidden = false;
