@@ -181,6 +181,7 @@ test("empty composer shows one tappable follow-up suggestion with Tab, arrows, E
       expect(Math.abs(box.inputBoxLeftInset - box.expectedBoxInset)).toBeLessThanOrEqual(1);
       expect(Math.abs(box.inputBoxRightInset - box.expectedBoxInset)).toBeLessThanOrEqual(1);
       expect(Math.abs(box.rowBoxLeftInset - box.inputBoxLeftInset)).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.rowBoxRightInset - box.inputBoxRightInset)).toBeLessThanOrEqual(1);
       expect(box.inputTextLeftInset).toBeGreaterThanOrEqual(16);
       expect(box.inputTextRightInset).toBeGreaterThanOrEqual(16);
       expect(Math.abs(box.inputTextLeftInset - (box.expectedBoxInset + 4))).toBeLessThanOrEqual(1);
@@ -188,6 +189,7 @@ test("empty composer shows one tappable follow-up suggestion with Tab, arrows, E
       expect(Math.abs(box.rowTextLeftInset - (box.expectedBoxInset + 12))).toBeLessThanOrEqual(1);
       expect(Math.abs(box.rowTextRightInset - (box.expectedBoxInset + 12))).toBeLessThanOrEqual(1);
       expect(Math.abs(box.rowTextLeftInset - box.inputTextLeftInset - 8)).toBeLessThanOrEqual(1);
+      expect(Math.abs(box.rowTextRightInset - box.inputTextRightInset - 8)).toBeLessThanOrEqual(1);
       expect(box.rowClipped).toBeLessThanOrEqual(0);
       expect(box.overflowX).toBe(0);
       if (evidenceDir) await page.screenshot({ path: join(evidenceDir, `followup-${label}.png`) });
@@ -207,6 +209,18 @@ test("empty composer shows one tappable follow-up suggestion with Tab, arrows, E
         await expect(row).toBeVisible();
         await measure(`${theme}-${width}`);
       }
+      await page.setViewportSize({ width: 844, height: 390 });
+      await expect(page.locator('[data-e810-shell="true"]')).toHaveAttribute(
+        "data-phone-landscape",
+        "true",
+      );
+      const gap = await row.evaluate((el) => {
+        const input = el.closest(".message-box")?.querySelector(".message-body");
+        if (!input) throw new Error("Missing composer");
+        return el.getBoundingClientRect().top - input.getBoundingClientRect().bottom;
+      });
+      expect(gap).toBeGreaterThanOrEqual(8);
+      expect(gap).toBeLessThanOrEqual(9);
     }
 
     await page.setViewportSize({ width: 320, height: 700 });
@@ -225,6 +239,9 @@ test("empty composer shows one tappable follow-up suggestion with Tab, arrows, E
     await expectComposerValue(composer, LONG_PROMPT);
     await expect(composer).toBeFocused();
     await expect(bar).toHaveCount(0);
+    const frame = page.locator(".message-box").filter({ has: composer });
+    await expect(frame).not.toHaveAttribute("data-has-suggestion", "true");
+    await expect(frame).toHaveCSS("padding-top", "4px");
 
     await composer.fill("");
     await expect(row).toHaveText(LONG_PROMPT);
