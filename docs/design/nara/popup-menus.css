@@ -786,6 +786,10 @@
     padding-inline: 8px;
   }
 
+  .naraBotSearchRow:has(.naraBotOffline:not([hidden])) .naraBotSk0 > svg {
+    display: none;
+  }
+
   .naraBotSk0 > svg {
     width: 14px;
     height: 14px;

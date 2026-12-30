@@ -570,13 +570,9 @@
       events.className = "naraBotEvents";
       events.dataset.testid = "bot-header-events";
 
-      const eventsOfflineBtn = document.createElement("button");
-      eventsOfflineBtn.type = "button";
-      eventsOfflineBtn.className = "naraBotOffline";
+      const eventsOfflineBtn = headOfflineBtn.cloneNode(true);
       eventsOfflineBtn.dataset.testid = "bot-header-events-offline";
-      eventsOfflineBtn.setAttribute("aria-label", "오프라인, 다시 연결");
-      eventsOfflineBtn.title = "오프라인 · 눌러서 다시 연결";
-      eventsOfflineBtn.textContent = "오프라인";
+      searchRow.prepend(eventsOfflineBtn);
 
       const noticeBtn = document.createElement("button");
       noticeBtn.type = "button";
@@ -595,7 +591,7 @@
       pendingBtn.dataset.testid = "bot-header-pending";
       pendingBtn.innerHTML = `확인 필요 1 ${icon("r", 14)}`;
 
-      events.append(eventsOfflineBtn, noticeBtn, runningBtn, pendingBtn);
+      events.append(noticeBtn, runningBtn, pendingBtn);
 
       const confirmHost = document.createElement("div");
       confirmHost.className = "naraBotConfirmHost";
@@ -640,10 +636,6 @@
         runningBtn.hidden = !state.running;
         pendingBtn.hidden = !state.pending;
         events.hidden = noticeBtn.hidden && runningBtn.hidden && pendingBtn.hidden;
-        if (!eventsOfflineBtn.hidden) {
-          const offlineRow = events.hidden || (state.running && state.pending) ? searchRow : events;
-          if (eventsOfflineBtn.parentElement !== offlineRow) offlineRow.prepend(eventsOfflineBtn);
-        }
         if (state.archived) {
           stateBadge.textContent = "보관됨";
           stateBadge.hidden = false;
@@ -948,6 +940,7 @@
           return;
         }
         if (
+          !isPhone &&
           event.key === "Enter" &&
           !event.shiftKey &&
           !event.isComposing &&
@@ -975,11 +968,12 @@
         }
       }, true);
 
-      window.addEventListener("nara-drop", () => {
+      window.addEventListener("nara-drop", event => {
+        event.stopImmediatePropagation();
         state.offline = true;
         syncChrome();
         showToast("연결이 끊겼어요. 초안은 그대로 유지돼요.");
-      });
+      }, true);
 
       const attach = () => {
         const head = document.querySelector(".stage > .titlebar, .phoneMain > .phoneheader");
