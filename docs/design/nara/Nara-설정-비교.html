@@ -108,9 +108,9 @@ const onboarding={onboardTools:'도구 연결',onboardChecking:'도구 연결 ·
 const galleryScreens={gallerySwarm:'병렬 작업 묶음',galleryDraft:'초안 충돌 보호',galleryFirstRun:'작업 도구 설정 안내',galleryDecision:'보관 방식 선택'}
 const galleryMap={gallerySwarm:['chat','swarm'],galleryDraft:['threadEmpty','draft'],galleryFirstRun:['chat','firstRun'],galleryDecision:['chat','decision']}
 desktop['첫 실행']=onboarding
-const featureRows={"onboardTools":992,"onboardNone":992,"onboardProject":992,"onboardChecking":993,"onboardStatusError":993,"onboardAdded":994,"onboardSaveError":994,"onboardReopen":995,"onboardExtras":996,"menuBot":1006,"menuThread":1007,"menuProject":1008,"menuMessage":1009,"firstProject":1010,"gallerySwarm":1041,"galleryDraft":1042,"galleryFirstRun":1043,"galleryDecision":1044}
-desktop['메뉴와 빈 상태']={menuBot:'봇 메뉴',menuThread:'대화 메뉴',menuProject:'프로젝트 메뉴',menuMessage:'메시지 메뉴',firstProject:'첫 프로젝트 안내'}
-handheld['메뉴와 빈 상태']={menuBot:'봇 메뉴',menuThread:'대화 메뉴',menuProject:'프로젝트 메뉴',menuMessage:'메시지 메뉴',firstProject:'첫 프로젝트 안내'}
+const featureRows={"onboardTools":992,"onboardNone":992,"onboardProject":992,"onboardChecking":993,"onboardStatusError":993,"onboardAdded":994,"onboardSaveError":994,"onboardReopen":995,"onboardExtras":996,"menuBot":1006,"menuThread":1007,"menuProject":1008,"menuMessage":1009,"firstProject":1010,"botHeader":823,"gallerySwarm":1041,"galleryDraft":1042,"galleryFirstRun":1043,"galleryDecision":1044}
+desktop['메뉴와 빈 상태']={menuBot:'봇 메뉴',menuThread:'대화 메뉴',menuProject:'프로젝트 메뉴',menuMessage:'메시지 메뉴',firstProject:'첫 프로젝트 안내',botHeader:'개별 봇 대화 머리줄 (목표 A안)'}
+handheld['메뉴와 빈 상태']={menuBot:'봇 메뉴',menuThread:'대화 메뉴',menuProject:'프로젝트 메뉴',menuMessage:'메시지 메뉴',firstProject:'첫 프로젝트 안내',botHeader:'개별 봇 대화 머리줄 (목표 A안)'}
 if(['action58','action916'].includes(params.get('screen')))params.set('screen','answerOne')
 if(params.get('screen')==='detail552')params.set('screen','answerChoices')
 if(params.get('screen')==='detail165')params.set('screen','answerTask')
@@ -150,10 +150,11 @@ function syncLocation(){
  if(screenPick.value!=='listen')url.searchParams.delete('recording')
  if(screenPick.value!=='threadApprovals')url.searchParams.delete('approvals')
  if(screenPick.value!=='galleryFirstRun')url.searchParams.delete('details')
- const botScene=['menuBot','action579','action822'].includes(screenPick.value)
+ const botScene=['menuBot','action579','action822','botHeader'].includes(screenPick.value)
  if(!botScene&&!['action205','action580','action581','action582','action583','action695'].includes(screenPick.value))url.searchParams.delete('readOnly')
- if(!botScene){for(const k of ['botName','botConfirm','botOpen','botPaused','botApproval'])url.searchParams.delete(k)}
+ if(!botScene){for(const k of ['botName','botConfirm','botOpen','botPaused','botApproval','botView','botState','botWarning','botRunning','botPending','botBoard','botQuery'])url.searchParams.delete(k)}
  else if(screenPick.value==='menuBot'){url.searchParams.delete('botConfirm');url.searchParams.delete('botOpen')}
+ if(screenPick.value!=='botHeader'){for(const k of ['botView','botState','botWarning','botRunning','botPending','botBoard','botQuery'])url.searchParams.delete(k)}
  if(!['jump','action949','action950'].includes(screenPick.value)){url.searchParams.delete('room');url.searchParams.delete('turns')}
  url.searchParams.set('layout',mode)
  url.searchParams.set('theme',theme.value)
@@ -203,6 +204,7 @@ function draw(){
  if(_lp.get('botOpen'))options.set('botOpen',_lp.get('botOpen'))
  if(_lp.get('botPaused'))options.set('botPaused',_lp.get('botPaused'))
  if(_lp.get('botApproval'))options.set('botApproval',_lp.get('botApproval'))
+ for(const k of ['botView','botState','botWarning','botRunning','botPending','botBoard','botQuery']){if(_lp.has(k))options.set(k,_lp.get(k))}
  if(Object.hasOwn(onboarding,current)){
   const scene=current.slice(7)
   options.set('onboarding',scene[0].toLowerCase()+scene.slice(1))
