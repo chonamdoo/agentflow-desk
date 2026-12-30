@@ -861,6 +861,26 @@ async fn run_fork_git_current_branch_or_head(workdir: &Path) -> Option<String> {
     run_fork_git_resolve_commit(workdir, "HEAD").await
 }
 
+async fn run_fork_git_branch_head(workdir: &Path) -> Option<(String, String)> {
+    let head = run_fork_git_env(workdir, &["symbolic-ref", "-q", "HEAD"], &[], None)
+        .await
+        .ok()?;
+    let full_ref = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    if !head.status.success() || !full_ref.starts_with("refs/heads/") {
+        return None;
+    }
+    let format = "--format=%(objectname) %(refname:short)";
+    let out = run_fork_git_env(workdir, &["for-each-ref", format, &full_ref], &[], None)
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let listed = String::from_utf8_lossy(&out.stdout);
+    let (commit, branch) = listed.trim().split_once(' ')?;
+    Some((branch.to_string(), commit.to_string()))
+}
+
 async fn fork_snapshot_tree(top: &Path, session_id: &str) -> Result<String, String> {
     let tmp = TempIndexDir::create(session_id)?;
     let idx = tmp.index_file();
@@ -1804,6 +1824,58 @@ fn update_cleanup_slot(
     update(&mut guard);
 }
 
+async fn wait_for_fork_lease(
+    repo_top: &Path,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    lease_timeout: std::time::Duration,
+) -> Result<crate::workspace_isolation::WorkspaceWriteLease, (StatusCode, &'static str, String)> {
+    let (mut cancel_rx, _bridge_guard) = match shutdown_rx {
+        Some(mut rx) => {
+            let (tx, rx_oneshot) = tokio::sync::oneshot::channel::<()>();
+            let handle = tokio::spawn(async move {
+                let _ = rx.wait_for(|stopping| *stopping).await;
+                let _ = tx.send(());
+            });
+            (Some(rx_oneshot), Some(handle))
+        }
+        None => (None, None),
+    };
+    let lease = match crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
+        repo_top,
+        cancel_rx.as_mut(),
+        lease_timeout,
+        || {},
+    )
+    .await
+    {
+        crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => lease,
+        crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
+            if let Some(handle) = _bridge_guard {
+                handle.abort();
+            }
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shutting_down",
+                "Nara server is shutting down".to_string(),
+            ));
+        }
+        crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
+            if let Some(handle) = _bridge_guard {
+                handle.abort();
+            }
+            return Err((
+                StatusCode::CONFLICT,
+                "workspace_lease_timeout",
+                "작업 폴더 사용 대기 시간이 초과되었습니다.".to_string(),
+            ));
+        }
+    };
+    if let Some(handle) = _bridge_guard {
+        handle.abort();
+    }
+    Ok(lease)
+}
+
 pub(super) async fn prepare_fork_worktree_detached(
     params: PrepareForkWorktreeParams<'_>,
 ) -> Result<PreparedForkWorktree, (StatusCode, &'static str, String)> {
@@ -1850,60 +1922,32 @@ pub(super) async fn prepare_fork_worktree_detached(
             "Nara server is shutting down".to_string(),
         ));
     }
-    let (mut cancel_rx, _bridge_guard) = match shutdown_rx {
-        Some(mut rx) => {
-            let (tx, rx_oneshot) = tokio::sync::oneshot::channel::<()>();
-            let handle = tokio::spawn(async move {
-                let _ = rx.wait_for(|stopping| *stopping).await;
-                let _ = tx.send(());
-            });
-            (Some(rx_oneshot), Some(handle))
-        }
-        None => (None, None),
+    let may_skip_lease = checkpoint_commit.is_some() && source.worktree_removed_at.is_none();
+    let free_lease = may_skip_lease
+        .then(|| crate::workspace_isolation::try_acquire_workspace_write_lease(&repo_top))
+        .flatten();
+    let busy_head = if may_skip_lease && free_lease.is_none() {
+        run_fork_git_branch_head(&repo_top).await
+    } else {
+        None
     };
-    let lease = match crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
-        &repo_top,
-        cancel_rx.as_mut(),
-        lease_timeout,
-        || {},
-    )
-    .await
-    {
-        crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => lease,
-        crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
-            if let Some(handle) = _bridge_guard {
-                handle.abort();
-            }
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "shutting_down",
-                "Nara server is shutting down".to_string(),
-            ));
-        }
-        crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
-            if let Some(handle) = _bridge_guard {
-                handle.abort();
-            }
-            return Err((
-                StatusCode::CONFLICT,
-                "workspace_lease_timeout",
-                "작업 폴더 사용 대기 시간이 초과되었습니다.".to_string(),
-            ));
-        }
+    let _lease = if free_lease.is_some() || busy_head.is_some() {
+        free_lease
+    } else {
+        Some(wait_for_fork_lease(&repo_top, shutdown_rx, lease_timeout).await?)
     };
-    if let Some(handle) = _bridge_guard {
-        handle.abort();
+    let (busy_branch, busy_commit) = busy_head.unzip();
+    let source_branch = match busy_branch {
+        Some(branch) => Some(branch),
+        None => run_fork_git_current_branch_or_head(&repo_top).await,
     }
-    let _lease = lease;
-    let source_branch = run_fork_git_current_branch_or_head(&repo_top)
-        .await
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                "fork_unsupported",
-                "Source repository has no commits or branch yet".to_string(),
-            )
-        })?;
+    .ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "fork_unsupported",
+            "Source repository has no commits or branch yet".to_string(),
+        )
+    })?;
     if !is_safe_git_ref(&source_branch) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1911,15 +1955,17 @@ pub(super) async fn prepare_fork_worktree_detached(
             "Source branch name is invalid".to_string(),
         ));
     }
-    let base_commit = run_fork_git_resolve_commit(&repo_top, "HEAD")
-        .await
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                "fork_unsupported",
-                "Source repository has no commits yet".to_string(),
-            )
-        })?;
+    let base_commit = match busy_commit {
+        Some(commit) => Some(commit),
+        None => run_fork_git_resolve_commit(&repo_top, "HEAD").await,
+    }
+    .ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "fork_unsupported",
+            "Source repository has no commits yet".to_string(),
+        )
+    })?;
     let base_branch = source
         .base_branch
         .clone()

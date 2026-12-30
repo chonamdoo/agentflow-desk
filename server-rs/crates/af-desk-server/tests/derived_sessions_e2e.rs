@@ -4690,3 +4690,122 @@ async fn fork_creates_dedicated_worktree_with_snapshot_checkpoint_guards_and_cle
 
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn fork_from_turn_skips_a_busy_folder_only_while_head_is_on_a_branch() {
+    let harness = DerivedHarness::start("fork-busy-folder").await;
+    let repo = harness.repo_dir.clone();
+    init_git_repo(&repo);
+    let (st, project) = harness
+        .call(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "fork-busy", "path": repo.display().to_string() })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{project}");
+    let (st, source) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project["project"]["id"],
+                "role": "agent",
+                "provider": "claude",
+                "cwd": repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{source}");
+    let source_id = source["sessionId"].as_str().expect("source id").to_string();
+
+    fs::write(repo.join("at-turn.txt"), "checkpoint\n").expect("write checkpoint file");
+    run_git_sync(&repo, &["add", "-A"]);
+    let checkpoint_tree = run_git_sync(&repo, &["write-tree"]);
+    let checkpoint = run_git_sync(
+        &repo,
+        &["commit-tree", &checkpoint_tree, "-p", "HEAD", "-m", "turn"],
+    );
+    let db =
+        af_desk_db::DeskDb::open(&harness.data_dir.join("agentflow.db"), None).expect("open db");
+    let thread_id = db.get_session(&source_id).expect("source").root_thread_id;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+             VALUES (?1, 'turn-1', ?2, 'completed', '2026-12-27T00:00:00.000Z', '2026-12-27T00:00:01.000Z')",
+            af_desk_db::rusqlite::params![source_id, thread_id],
+        )?;
+        Ok(())
+    })
+    .expect("insert turn");
+    let checkpoint_ref =
+        af_desk_server::routes_batch3::derived_sessions::checkpoint_ref(&source_id, 0);
+    run_git_sync(&repo, &["update-ref", &checkpoint_ref, &checkpoint]);
+    db.insert_session_checkpoint(
+        &source_id,
+        0,
+        &checkpoint_ref,
+        &checkpoint,
+        Some("turn-1"),
+        "2026-12-27T00:00:01.000Z",
+    )
+    .expect("insert checkpoint");
+
+    fs::write(repo.join("at-turn.txt"), "later commit\n").expect("write later commit");
+    run_git_sync(&repo, &["commit", "-am", "later"]);
+    let branch_tip = run_git_sync(&repo, &["rev-parse", "refs/heads/main"]);
+    fs::write(repo.join("src/lib.rs"), "half-written\n").expect("write live edit");
+    fs::write(repo.join("live.txt"), "live\n").expect("write live file");
+
+    let state = harness.server().state();
+    state
+        .batch3_state
+        .set_workspace_write_lease_timeout(Some(Duration::from_millis(80)));
+    let fork_path = format!("/api/sessions/{source_id}/fork");
+    let from_turn = json!({ "turnId": "turn-1" });
+    let busy = af_desk_server::workspace_isolation::acquire_workspace_write_lease(&repo).await;
+
+    let (st, fork) = harness
+        .call(Method::POST, &fork_path, Some(from_turn.clone()))
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "busy folder, HEAD on main: {fork}");
+    let fork_dir = PathBuf::from(fork["session"]["worktreePath"].as_str().expect("worktree"));
+    assert_eq!(run_git_sync(&fork_dir, &["rev-parse", "HEAD"]), branch_tip);
+    run_git_sync(&fork_dir, &["add", "-A"]);
+    assert_eq!(
+        run_git_sync(&fork_dir, &["write-tree"]),
+        checkpoint_tree,
+        "the fork must hold the checkpoint, not the live folder"
+    );
+
+    let (st, latest) = harness
+        .call(Method::POST, &fork_path, Some(json!({})))
+        .await;
+    assert_eq!(
+        (st, latest["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("workspace_lease_timeout")),
+        "busy folder, no turnId: {latest}"
+    );
+
+    run_git_sync(&repo, &["checkout", "--detach"]);
+    let (st, detached) = harness
+        .call(Method::POST, &fork_path, Some(from_turn.clone()))
+        .await;
+    assert_eq!(
+        (st, detached["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("workspace_lease_timeout")),
+        "busy folder, detached HEAD: {detached}"
+    );
+
+    drop(busy);
+    let (st, after_wait) = harness
+        .call(Method::POST, &fork_path, Some(from_turn))
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "free folder, detached HEAD: {after_wait}"
+    );
+
+    harness.shutdown().await;
+}
