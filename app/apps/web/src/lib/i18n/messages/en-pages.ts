@@ -25,10 +25,14 @@ export const enPages = {
     "You asked for a deep look, so it uses the model twice: first to refine the request, then to run it.",
   "bots.say.failed":
     "Could not read the schedule sentence. Try again, or fill in the fields below yourself.",
-  "bots.pauseTitle": "Pause this bot",
+  "bots.pauseTitle": "Pause bot",
   "bots.pauseScope":
-    "Only {name} will pause. Other bots and schedule settings will stay unchanged.",
-  "bots.pauseAction": "Pause",
+    "Stops future runs for {name}. Pending requests are denied, pending and granted approvals are voided, and open document drafts are cancelled. To stop an in-progress reply, use Stop reply in the conversation. Other bots and schedules stay unchanged.",
+  "bots.pauseAction": "Pause bot",
+  "bots.archiveTitle": "Delete bot",
+  "bots.archiveScope":
+    "Archives {name} and hides it from the list. Chat history and memory are kept. Pending requests are denied, pending and granted approvals are voided, and open document drafts are cancelled. Only group rooms where this bot holds the current turn are halted; membership and other bots' turns stay unchanged.",
+  "bots.archiveAction": "Delete bot",
   "bots.stoppedRun":
     "This run stopped during a computer move or a backup restore. To continue, ask the bot again.",
   "bots.cancelStoppedRun": "Cancel run",
@@ -2953,6 +2957,12 @@ export const enPages = {
   "botMenu.confirmAlways": "Always ask",
   "botMenu.confirmRisky": "Ask when risky",
   "botMenu.confirmAuto": "Run immediately",
+  "botMenu.settings": "Bot settings",
+  "botMenu.pause": "Pause bot",
+  "botMenu.resume": "Resume bot",
+  "botMenu.delete": "Delete bot",
+  "botMenu.menuLabel": "{name} menu",
+  "botMenu.offline": "Can't change while offline",
   "botMenu.updateFailed": "Couldn't save bot settings",
   "automationMenu.export": "Export",
   "automationMenu.downloadMd": "Download .md",

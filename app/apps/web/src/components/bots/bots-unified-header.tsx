@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ArrowLeft,
   ChevronDown,
-  ChevronRight,
   Ellipsis,
   MessagesSquare,
   Monitor,
@@ -96,7 +95,6 @@ export function BotsUnifiedHeader({
   }, [registerUnifiedHeader]);
   const [connectionOpen, setConnectionOpen] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
-  const [statusMenuOpen, setStatusMenuOpen] = useState(false);
   const internalActionsTriggerRef = useRef<HTMLButtonElement>(null);
   const actionsTriggerRef = externalActionsTriggerRef ?? internalActionsTriggerRef;
   const internalOpeningDialogRef = useRef(false);
@@ -113,9 +111,6 @@ export function BotsUnifiedHeader({
     limitedGrade,
   } = useWorkspaceBarState();
   const estopActive = status?.estop === true || shellEstopActive;
-  if (status?.estop && statusMenuOpen) {
-    setStatusMenuOpen(false);
-  }
   const roomNeedsMoreBots = botsCount < 2;
   const roomDisabled = viewOnly || status?.estop === true || roomNeedsMoreBots;
   const createBotDisabled = viewOnly || status?.estop === true;
@@ -378,7 +373,7 @@ export function BotsUnifiedHeader({
                 variant="ghost"
                 size="icon"
                 data-testid="ambient-actions"
-                data-opens-stop-all=""
+                data-opens-stop-all={estopActive ? "" : undefined}
                 aria-label={t("ambient.actions")}
                 className="size-[var(--sz-control-md)] max-md:size-[var(--sz-control-lg)]"
               >
@@ -490,80 +485,55 @@ export function BotsUnifiedHeader({
                   </DropdownMenuItem>
                 </>
               ) : null}
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                data-testid="ambient-estop-btn"
-                variant="destructive"
-                onSelect={openEstopDialog}
-                className="max-md:min-h-[var(--sz-control-lg)]"
-              >
-                <span>{estopActive ? t("ambient.releaseEstop") : t("ambient.estop")}</span>
-              </DropdownMenuItem>
+              {estopActive ? (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    data-testid="ambient-estop-btn"
+                    variant="destructive"
+                    onSelect={openEstopDialog}
+                    className="max-md:min-h-[var(--sz-control-lg)]"
+                  >
+                    <span>{t("ambient.releaseEstop")}</span>
+                  </DropdownMenuItem>
+                </>
+              ) : null}
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
       </header>
 
-      <div
-        className={cn(
-          "flex min-w-0 shrink-0 flex-wrap items-center gap-[var(--s2u)] text-[length:var(--t-2xs)] max-md:border-b max-md:border-line max-md:px-[var(--s3u)] max-md:py-[var(--s1u)]",
-          stackHeaderRows ? "w-full" : "max-xl:w-full",
-          status?.estop ? "text-failed" : "text-fg3",
-        )}
-        data-testid="bots-status-bar"
-      >
-        <span className="inline-flex shrink-0 items-center gap-[var(--s1_5u)] whitespace-nowrap tabular-nums">
-          <MessagesSquare aria-hidden="true" className="size-[var(--sz-icon-sm)] shrink-0" />
-          <span className="sr-only">등록된 봇 수</span>
-          <span>{botsCount}</span>
-        </span>
-        {status ? (
-          <span className="font-semibold">
-            {status.estop ? "전체 봇 멈춤 활성" : "정상 동작 중"}
+      {status?.estop ? (
+        <div
+          className={cn(
+            "flex min-w-0 shrink-0 flex-wrap items-center gap-[var(--s2u)] text-[length:var(--t-2xs)] text-failed max-md:border-b max-md:border-line max-md:px-[var(--s3u)] max-md:py-[var(--s1u)]",
+            stackHeaderRows ? "w-full" : "max-xl:w-full",
+          )}
+          data-testid="bots-status-bar"
+        >
+          <span className="inline-flex shrink-0 items-center gap-[var(--s1_5u)] whitespace-nowrap tabular-nums">
+            <MessagesSquare aria-hidden="true" className="size-[var(--sz-icon-sm)] shrink-0" />
+            <span className="sr-only">등록된 봇 수</span>
+            <span>{botsCount}</span>
           </span>
-        ) : null}
-        {status?.estop ? (
-          <>
-            <span>모든 봇 실행이 멈췄습니다.</span>
-            <details
-              ref={statusMenuRef}
-              data-diagnostics-drawer="true"
-              className="text-[length:var(--t-2xs)] text-fg3"
-            >
-              <summary className="cursor-pointer select-none font-medium">문제 해결 정보</summary>
-              <div className="mt-[var(--s1u)] flex flex-wrap gap-[var(--s3u)] font-mono">
-                <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
-                <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>
-                {status.arbiterOwner ? <span>Arbiter: {status.arbiterOwner}</span> : null}
-                {lastDispatchedTicket ? <span>Last Ticket: {lastDispatchedTicket}</span> : null}
-              </div>
-            </details>
-            {estopButton}
-          </>
-        ) : (
-          <Popover open={statusMenuOpen} onOpenChange={setStatusMenuOpen}>
-            <PopoverTrigger asChild>
-              <Button
-                ref={statusMenuRef}
-                type="button"
-                variant="ghost"
-                size="sm"
-                aria-label="운영 상태 더보기"
-                className="group ml-auto h-7 shrink-0 gap-[var(--s1u)] whitespace-nowrap px-[var(--s2u)] max-md:min-h-[var(--sz-control-lg)]"
-              >
-                더보기
-                <ChevronRight
-                  aria-hidden="true"
-                  className="size-[var(--sz-icon-sm)] shrink-0 transition-transform group-data-[state=open]:rotate-90"
-                />
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent align="end" className="w-auto p-[var(--s2u)]">
-              {estopButton}
-            </PopoverContent>
-          </Popover>
-        )}
-      </div>
+          <span className="font-semibold">전체 봇 멈춤 활성</span>
+          <span>모든 봇 실행이 멈췄습니다.</span>
+          <details
+            ref={statusMenuRef}
+            data-diagnostics-drawer="true"
+            className="text-[length:var(--t-2xs)] text-fg3"
+          >
+            <summary className="cursor-pointer select-none font-medium">문제 해결 정보</summary>
+            <div className="mt-[var(--s1u)] flex flex-wrap gap-[var(--s3u)] font-mono">
+              <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
+              <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>
+              {status.arbiterOwner ? <span>Arbiter: {status.arbiterOwner}</span> : null}
+              {lastDispatchedTicket ? <span>Last Ticket: {lastDispatchedTicket}</span> : null}
+            </div>
+          </details>
+          {estopButton}
+        </div>
+      ) : null}
     </div>
   );
 }

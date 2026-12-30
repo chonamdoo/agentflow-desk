@@ -1345,6 +1345,7 @@ impl Render for ConnectionsPane {
                     .child(back);
                 root = root.child(
                     crate::ui_components::decision::Decision {
+                        kind: crate::ui_components::decision::DecisionKind::Standard,
                         title: "연결을 해제할까요?",
                         submit: "연결 해제",
                         enabled: true,

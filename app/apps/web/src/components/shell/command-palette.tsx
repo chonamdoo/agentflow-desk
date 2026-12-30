@@ -51,6 +51,7 @@ import { useLayoutStore } from "@/stores/layout";
 import { toggleSidebarRespectingMirror } from "@/stores/live-surface";
 import { useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
+import { useBotsStatus } from "./bots-status";
 import { PaletteTranscripts, paletteFilter } from "./palette-transcripts";
 import { usePaletteWindow, useRankedRows, windowGroupProps } from "./palette-window";
 import { ProjectTile } from "./sidebar/project-group";
@@ -246,6 +247,9 @@ function CommandPaletteContent({
   onSearchChange: (search: string) => void;
 }) {
   const { data } = useSnapshot();
+  const botsStatus = useBotsStatus();
+  const estopActive = botsStatus.data?.estop === true;
+  const estopUnavailable = botsStatus.isError;
   const utilityModelAvailable = isCapabilityAvailable(data?.capabilities, "settings.utility_model");
   const visibleSettings = utilityModelAvailable
     ? SETTINGS
@@ -448,14 +452,16 @@ function CommandPaletteContent({
                 }),
             )}
           />
-          <Row
-            testId="palette-global-estop"
-            icon={<Square className="fill-current text-[var(--failed,var(--status-failed))]" />}
-            label={t("palette.globalEstop")}
-            hint={t("palette.globalEstopHint")}
-            value="global estop emergency stop halt all bots"
-            onSelect={run(() => useUiStore.getState().setStopAllOpen(true))}
-          />
+          {estopActive || estopUnavailable ? (
+            <Row
+              testId="palette-global-estop"
+              icon={<Square className="fill-current text-[var(--failed,var(--status-failed))]" />}
+              label={t(estopActive ? "ambient.releaseEstop" : "stopAll.statusFailed")}
+              hint={t(estopActive ? "stopAll.activeTitle" : "stopAll.retry")}
+              value="global estop emergency stop release retry halt all bots"
+              onSelect={run(() => useUiStore.getState().setStopAllOpen(true))}
+            />
+          ) : null}
           <Row
             icon={<FolderPlus />}
             label={t("palette.addProject")}

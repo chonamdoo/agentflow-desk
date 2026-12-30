@@ -1952,6 +1952,28 @@ fn append_bot_handoff(composer: &mut ComposerBuffer, prefill: &str) {
     }
 }
 
+pub(crate) fn bot_pause_impact_copy(bot_name: &str) -> String {
+    let target = if bot_name.trim().is_empty() {
+        "이 봇"
+    } else {
+        bot_name.trim()
+    };
+    format!(
+        "{target}의 새 실행을 멈춥니다. 대기 요청은 거절되고, 대기 중이거나 승인된 항목은 무효가 되며 열린 문서 초안은 취소됩니다. 진행 중인 답변은 대화에서 답변 멈추기를 눌러 멈추세요. 다른 봇과 예약 설정은 유지됩니다."
+    )
+}
+
+pub(crate) fn bot_archive_impact_copy(bot_name: &str) -> String {
+    let target = if bot_name.trim().is_empty() {
+        "이 봇"
+    } else {
+        bot_name.trim()
+    };
+    format!(
+        "{target}을(를) 보관 처리해 활성 목록과 멘션 후보에서 숨깁니다. 대화와 기억은 보존됩니다. 대기 요청은 거절되고, 대기 중이거나 승인된 항목은 무효가 되며 열린 문서 초안은 취소됩니다. 이 봇이 현재 차례를 맡은 그룹방 실행만 멈춥니다."
+    )
+}
+
 fn pause_candidate<'a>(
     id: &str,
     active: Option<&'a BotListItemView>,
@@ -8892,6 +8914,9 @@ impl BotsPane {
     }
 
     fn pause_available(&self) -> Option<&BotListItemView> {
+        if !crate::surface_state::can_mutate_in_host(self.connected, self.host_mode) {
+            return None;
+        }
         pause_candidate(
             self.pause_target.as_deref()?,
             self.active_bot(),
@@ -8901,6 +8926,7 @@ impl BotsPane {
     }
 
     fn finish_pause(&mut self, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let can_mutate = crate::surface_state::can_mutate_in_host(self.connected, self.host_mode);
         let valid = self.pause_focus.is_focused(window) && self.pause_available().is_some();
         let request = take_pause_request(&mut self.pause_target, confirm, valid);
         if self.pause_focus.is_focused(window) {
@@ -8908,6 +8934,9 @@ impl BotsPane {
         }
         if let Some(id) = request {
             (self.callbacks.on_toggle_state)(id, "paused".to_owned());
+        } else if confirm && !can_mutate {
+            self.error_message =
+                Some("지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string());
         }
         cx.notify();
     }
@@ -13445,14 +13474,14 @@ impl Render for BotsPane {
                 .pause_available()
                 .filter(|_| self.pause_focus.is_focused(window))
             {
-                let content = div().py(px(space::legacy::PX3)).child(format!(
-                    "{}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.",
-                    display_bot_title(bot)
-                ));
+                let content = div()
+                    .py(px(space::legacy::PX3))
+                    .child(bot_pause_impact_copy(display_bot_title(bot)));
                 root = root.child(
                     crate::ui_components::decision::Decision {
-                        title: "이 봇 멈추기",
-                        submit: "멈추기",
+                        kind: crate::ui_components::decision::DecisionKind::Standard,
+                        title: "봇 일시 정지",
+                        submit: "봇 일시 정지",
                         enabled: true,
                     }
                     .render(
@@ -14270,15 +14299,142 @@ impl BotsPane {
         };
         let subtitle = format!("{} · {}", bot_role_subtitle(bot), status_text);
         let paused = is_bot_paused(bot);
-        let toggle_target = bot.bot_id.clone();
-        let toggle_label = if paused {
-            "다시 켜기"
-        } else {
-            "이 봇 멈추기"
-        };
+        let archived = is_bot_archived(bot);
         let busy = self.busy;
+        let can_mutate_host =
+            crate::surface_state::can_mutate_in_host(self.connected, self.host_mode);
+        let can_mutate_bot = can_mutate_host && !busy && !archived;
+        let can_resume_bot = crate::surface_state::can_resume_bot_in_host(
+            self.connected,
+            self.host_mode,
+            self.estop_active,
+        ) && !busy
+            && !archived;
         let inspector_open = self.inspector_open;
         let state_tone = badge_spec.tone;
+        let approval_mode =
+            BotApprovalMode::from_bot(bot.approval_mode.as_deref(), bot.autonomy_level);
+        let bot_id_for_menu = bot.bot_id.clone();
+        let pane_weak = cx.weak_entity();
+        let mut bot_menu_items = Vec::new();
+        let copy_id = bot_id_for_menu.clone();
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Action {
+            id: "bots-menu-copy-id",
+            label: "봇 ID 복사".to_string(),
+            checked: false,
+            disabled: false,
+            destructive: false,
+            action: std::rc::Rc::new(move |_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_id.clone()));
+            }),
+        });
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Separator);
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Header(
+            "확인 기준",
+        ));
+        for mode in BotApprovalMode::ALL {
+            let mode_id = match mode {
+                BotApprovalMode::AskEveryTime => "bots-menu-approval-ask",
+                BotApprovalMode::DraftOnly => "bots-menu-approval-draft",
+                BotApprovalMode::AllowListed => "bots-menu-approval-allow",
+                BotApprovalMode::AskDangerousOnly => "bots-menu-approval-dangerous",
+            };
+            let bid = bot_id_for_menu.clone();
+            let on_set = self.callbacks.on_set_approval_mode.clone();
+            bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Action {
+                id: mode_id,
+                label: mode.label().to_string(),
+                checked: approval_mode == mode,
+                disabled: !can_mutate_bot,
+                destructive: false,
+                action: std::rc::Rc::new(move |_, _| {
+                    on_set(
+                        bid.clone(),
+                        mode.wire_value().to_string(),
+                        mode.autonomy_level(),
+                    );
+                }),
+            });
+        }
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Separator);
+        let settings_pane = pane_weak.clone();
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Action {
+            id: "bots-menu-settings",
+            label: "봇 설정".to_string(),
+            checked: false,
+            disabled: false,
+            destructive: false,
+            action: std::rc::Rc::new(move |_, cx| {
+                let _ = settings_pane.update(cx, |this, cx| {
+                    this.inspector_open = true;
+                    cx.notify();
+                });
+            }),
+        });
+        let toggle_bid = bot_id_for_menu.clone();
+        let toggle_pane = pane_weak.clone();
+        let on_toggle_state = self.callbacks.on_toggle_state.clone();
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Action {
+            id: "bots-menu-toggle-state",
+            label: if paused {
+                "봇 재개".to_string()
+            } else {
+                "봇 일시 정지".to_string()
+            },
+            checked: false,
+            disabled: if paused {
+                !can_resume_bot
+            } else {
+                !can_mutate_bot
+            },
+            destructive: false,
+            action: std::rc::Rc::new(move |window, cx| {
+                if paused {
+                    on_toggle_state(toggle_bid.clone(), "active".to_owned());
+                } else {
+                    let target = toggle_bid.clone();
+                    let _ = toggle_pane.update(cx, |this, cx| {
+                        if this.busy
+                            || target.trim().is_empty()
+                            || !this
+                                .active_bot()
+                                .is_some_and(|b| b.bot_id == target && !is_bot_paused(b))
+                            || this.selection.active_room_id().is_some()
+                        {
+                            return;
+                        }
+                        this.pause_target = Some(target);
+                        this.pause_focus.root.focus(window);
+                        cx.notify();
+                    });
+                }
+            }),
+        });
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Separator);
+        let delete_bid = bot_id_for_menu.clone();
+        let on_delete_bot = self.callbacks.on_delete_bot.clone();
+        bot_menu_items.push(crate::ui_components::choice_menu::MenuItem::Action {
+            id: "bots-menu-delete",
+            label: "봇 삭제".to_string(),
+            checked: false,
+            disabled: !can_mutate_bot,
+            destructive: true,
+            action: std::rc::Rc::new(move |_, _| {
+                on_delete_bot(delete_bid.clone());
+            }),
+        });
+        let bot_header_menu = crate::ui_components::choice_menu::ActionMenu {
+            id: "bot-header-more-menu",
+            trigger: crate::ui_components::render_toolbar_icon_button(
+                "bots-header-more-btn",
+                IconName::Dots,
+                "봇 메뉴",
+                palette,
+            ),
+            items: bot_menu_items,
+            palette,
+            anchor_left: false,
+        };
 
         let avatar_target = bot.clone();
         let avatar_picker_trigger =
@@ -14387,10 +14543,9 @@ impl BotsPane {
                             .text_color(rgb(palette.fg3))
                             .child(subtitle),
                     ),
-            );
+            )
+            .child(bot_header_menu);
 
-        let approval_mode =
-            BotApprovalMode::from_bot(bot.approval_mode.as_deref(), bot.autonomy_level);
         let on_toggle_estop = self.callbacks.on_toggle_estop.clone();
         let estop_active = self.estop_active;
         let next_estop = !estop_active;
@@ -14529,53 +14684,9 @@ impl BotsPane {
                 approval_mode.label(),
                 approval_mode.tone(),
             ))
-            .child(
-                div()
-                    .id("bots-toggle-state-btn")
-                    .tab_index(0)
-                    .min_h(px(crate::theme::nara_layout::FILTER_CAPSULE_HEIGHT_PX))
-                    .px(px(space::S2_5U))
-                    .py(px(space::S1U))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s2))
-                    .hover(|s| s.bg(rgb(palette.s3)))
-                    .focus(|s| s.bg(rgba(palette.sel)))
-                    .flex()
-                    .items_center()
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if busy {
-                        rgb(palette.fg4)
-                    } else {
-                        rgb(palette.fg)
-                    })
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.busy
-                            || toggle_target.trim().is_empty()
-                            || !this.active_bot().is_some_and(|b| {
-                                b.bot_id == toggle_target && is_bot_paused(b) == paused
-                            })
-                            || this.selection.active_room_id().is_some()
-                        {
-                            return;
-                        }
-                        if paused {
-                            (this.callbacks.on_toggle_state)(
-                                toggle_target.clone(),
-                                "active".to_owned(),
-                            );
-                        } else {
-                            this.pause_target = Some(toggle_target.clone());
-                            this.pause_focus.root.focus(window);
-                            cx.notify();
-                        }
-                    }))
-                    .child(toggle_label),
-            )
             .when(estop_active, |d| {
                 let toggle_estop = on_toggle_estop.clone();
+                let can_clear = can_mutate_host;
                 d.child(
                     div()
                         .id("bots-estop-btn")
@@ -14584,17 +14695,29 @@ impl BotsPane {
                         .px(px(space::S2_5U))
                         .py(px(space::S1U))
                         .rounded(px(radius::PILL))
-                        .bg(rgb(palette.failed))
+                        .bg(if can_clear {
+                            rgb(palette.failed)
+                        } else {
+                            rgb(palette.s2)
+                        })
                         .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
                         .flex()
                         .items_center()
                         .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(palette.bg))
+                        .text_color(if can_clear {
+                            rgb(palette.bg)
+                        } else {
+                            rgb(palette.fg4)
+                        })
                         .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| {
-                            toggle_estop(next_estop);
+                        .when(!can_clear, |btn| btn.opacity(opacity::MUTED))
+                        .when(can_clear, |btn| {
+                            btn.cursor_pointer().on_click(move |_, _, _| {
+                                if !next_estop {
+                                    toggle_estop(false);
+                                }
+                            })
                         })
                         .child("⊘ 전체 정지 해제"),
                 )
@@ -19593,6 +19716,7 @@ impl BotsPane {
                                     }),
                                 )
                                 .flex_shrink_0()
+                                .tooltip(build_room_hint_tooltip("답변 멈추기", palette))
                             } else {
                                 let pane_for_send = cx.entity().clone();
                                 let spec = ComposerSendButton::standard(
@@ -21035,7 +21159,7 @@ impl BotsPane {
                 .child(self.render_workflows_card(bot, palette))
                 .child(render_inspector_description_card(bot, pack_copy, palette))
                 .child(self.render_diagnostics_card(bot, runs, palette, cx))
-                .child(self.render_delete_bot_card(bot, palette)),
+                .child(self.render_delete_bot_card(bot, palette, cx)),
             BotsInspectorTab::Permissions => body_col
                 .child(self.render_approval_mode_card(bot, palette))
                 .child(self.render_write_mode_card(bot, palette))
@@ -21081,9 +21205,22 @@ impl BotsPane {
         &self,
         bot: &BotListItemView,
         palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-        let busy = self.busy;
+        let paused = is_bot_paused(bot);
+        let archived = is_bot_archived(bot);
+        let can_mutate = crate::surface_state::can_mutate_in_host(self.connected, self.host_mode)
+            && !self.busy
+            && !archived;
+        let can_resume = crate::surface_state::can_resume_bot_in_host(
+            self.connected,
+            self.host_mode,
+            self.estop_active,
+        ) && !self.busy
+            && !archived;
+        let toggle_enabled = if paused { can_resume } else { can_mutate };
+        let toggle_target = bot.bot_id.clone();
         let bot_id = bot.bot_id.clone();
         let on_delete_bot = self.callbacks.on_delete_bot.clone();
 
@@ -21103,14 +21240,74 @@ impl BotsPane {
                     .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(danger_fg)
-                    .child("위험 영역"),
+                    .child("상태 및 보관"),
             )
             .child(
                 div()
                     .text_size(px(type_scale::XS2))
                     .line_height(px(type_scale::legacy::LH_17))
                     .text_color(rgb(palette.fg3))
-                    .child("이 봇을 삭제하면 활성 봇 목록과 멘션 후보에서 제거됩니다."),
+                    .child(bot_archive_impact_copy(display_bot_title(bot))),
+            )
+            .child(
+                div()
+                    .id("bots-toggle-state-btn")
+                    .tab_index(0)
+                    .w_full()
+                    .h(px(component_size::INLINE_ACTION_HEIGHT))
+                    .px(px(space::S3U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .hover(|s| {
+                        if !toggle_enabled {
+                            s
+                        } else {
+                            s.bg(rgb(palette.s3))
+                        }
+                    })
+                    .focus(|s| s.bg(rgba(palette.sel)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(type_scale::legacy::T12))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if toggle_enabled {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg4)
+                    })
+                    .when(!toggle_enabled, |d| d.opacity(opacity::MUTED))
+                    .when(toggle_enabled, |d| {
+                        d.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.busy
+                                    || toggle_target.trim().is_empty()
+                                    || !this.active_bot().is_some_and(|b| {
+                                        b.bot_id == toggle_target && is_bot_paused(b) == paused
+                                    })
+                                    || this.selection.active_room_id().is_some()
+                                {
+                                    return;
+                                }
+                                if paused {
+                                    (this.callbacks.on_toggle_state)(
+                                        toggle_target.clone(),
+                                        "active".to_owned(),
+                                    );
+                                } else {
+                                    this.pause_target = Some(toggle_target.clone());
+                                    this.pause_focus.root.focus(window);
+                                    cx.notify();
+                                }
+                            }))
+                    })
+                    .child(if paused {
+                        "봇 재개"
+                    } else {
+                        "봇 일시 정지"
+                    }),
             )
             .child(
                 div()
@@ -21122,8 +21319,20 @@ impl BotsPane {
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .hover(|s| if busy { s } else { s.shadow(palette.lift_2()) })
-                    .active(|s| if busy { s } else { s.shadow(palette.lift_1()) })
+                    .hover(|s| {
+                        if !can_mutate {
+                            s
+                        } else {
+                            s.shadow(palette.lift_2())
+                        }
+                    })
+                    .active(|s| {
+                        if !can_mutate {
+                            s
+                        } else {
+                            s.shadow(palette.lift_1())
+                        }
+                    })
                     .shadow(palette.lift_1())
                     .flex()
                     .items_center()
@@ -21132,13 +21341,17 @@ impl BotsPane {
                     .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(danger_fg)
-                    .when(busy, |d| d.opacity(opacity::MUTED))
-                    .when(!busy, |d| {
+                    .when(!can_mutate, |d| d.opacity(opacity::MUTED))
+                    .when(can_mutate, |d| {
                         d.cursor_pointer().on_click(move |_, _, _| {
                             on_delete_bot(bot_id.clone());
                         })
                     })
-                    .child(icon_svg(IconName::Trash, 12.0, danger_fg.into()))
+                    .child(icon_svg(
+                        IconName::Trash,
+                        component_size::ICON_SM,
+                        danger_fg.into(),
+                    ))
                     .child("봇 삭제"),
             )
     }
@@ -27418,6 +27631,16 @@ mod tests {
             );
             assert!(pending.is_none());
         }
+        let pause_copy = bot_pause_impact_copy("알파 봇");
+        assert!(pause_copy.contains("알파 봇"));
+        assert!(pause_copy.contains("승인"));
+        assert!(pause_copy.contains("답변 멈추기"));
+        let archive_copy = bot_archive_impact_copy("베타 봇");
+        assert!(archive_copy.contains("베타 봇"));
+        assert!(archive_copy.contains("보관"));
+        assert!(archive_copy.contains("보존"));
+        assert!(archive_copy.contains("현재 차례를 맡은 그룹방"));
+
         bot.state = "paused".into();
         assert_eq!(pause_candidate("p", Some(&bot), false, false), None);
         for confirmed in [false, true] {
