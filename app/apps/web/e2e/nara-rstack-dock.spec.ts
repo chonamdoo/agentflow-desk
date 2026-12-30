@@ -211,7 +211,8 @@ test("nara rstack header width, dock width alignment, live browser pip flow, and
     const actions = document.querySelector('[data-testid="ambient-actions"]');
     const ov = document.querySelector('[data-testid="nara-overview-card"]');
     const p = document.querySelector('[data-testid="nara-pip"]');
-    if (!header || !actions || !ov || !p) return null;
+    const body = document.querySelector('[data-testid="thread-body-below-header"]');
+    if (!header || !actions || !ov || !p || !body) return null;
     const h = header.getBoundingClientRect();
     const a = actions.getBoundingClientRect();
     const o = ov.getBoundingClientRect();
@@ -220,6 +221,9 @@ test("nara rstack header width, dock width alignment, live browser pip flow, and
       headerRight: h.right,
       headerBottom: h.bottom,
       actionsRight: a.right,
+      bodyContentRight:
+        body.getBoundingClientRect().right - parseFloat(getComputedStyle(body).paddingRight),
+      overviewLeft: o.left,
       overviewTop: o.top,
       overviewBottom: o.bottom,
       pipTop: pr.top,
@@ -236,6 +240,9 @@ test("nara rstack header width, dock width alignment, live browser pip flow, and
     );
     expect(stackCheck.actionsRight, "header actions stay inside viewport").toBeLessThanOrEqual(
       stackCheck.innerWidth,
+    );
+    expect(stackCheck.bodyContentRight, "thread body ends left of overview").toBeLessThanOrEqual(
+      stackCheck.overviewLeft,
     );
     expect(stackCheck.overviewTop, "overview starts below header").toBeGreaterThanOrEqual(
       stackCheck.headerBottom - 1,

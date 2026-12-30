@@ -12,6 +12,10 @@ pub(crate) mod file_viewer;
 pub(crate) mod home_project_request;
 #[path = "ui_components/media_lightbox.rs"]
 pub(crate) mod media_lightbox;
+#[path = "ui_components/page.rs"]
+pub(crate) mod page;
+#[path = "ui_components/page_text.rs"]
+pub(crate) mod page_text;
 #[path = "ui_components/self_improvement.rs"]
 pub(crate) mod self_improvement;
 #[path = "ui_components/turn_jump_rail.rs"]
@@ -2030,7 +2034,7 @@ pub(crate) fn render_settings_section(title: &'static str, palette: &ThemePalett
 }
 
 pub(crate) fn render_icon_button_sm(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     icon: IconName,
     label: &'static str,
     palette: &'static ThemePalette,

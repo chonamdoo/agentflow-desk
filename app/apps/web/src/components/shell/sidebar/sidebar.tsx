@@ -6,36 +6,43 @@ import {
   BarChart2,
   ChevronDown,
   ChevronRight,
-  Copy,
-  FolderPlus,
+  Ellipsis,
   LayoutGrid,
-  MessageSquare,
+  ListFilter,
+  PanelLeft,
   Plus,
-  Search,
   Settings,
   Users,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
 import { useAnsweringBotIds } from "@/components/bots/bot-chat-progress";
-import type { BotApiSummaryRow } from "@/components/bots/bots-api";
+import { buildBotContextMenuEntries } from "@/components/bots/bot-menu-entries";
+import { useBotStateConfirmations } from "@/components/bots/bot-pause-dialog";
+import { type BotApiSummaryRow, deleteBot, patchBot } from "@/components/bots/bots-api";
 import { SectionLabel } from "@/components/common/bits";
 import { computeSidebarUsageAlert } from "@/components/nara/usage-overlay-model";
+import { useBotsStatus } from "@/components/shell/bots-status";
 import { Button } from "@/components/ui/button";
-import { DsContextMenu, type DsContextMenuEntry } from "@/components/ui/context-menu";
+import { DsContextMenu } from "@/components/ui/context-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useRateLimits } from "@/components/usage/api";
-import { serverOrigin, useClient } from "@/lib/api";
+import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { useClientDisconnected } from "@/lib/offline-guard";
 import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
 import { isActiveConversation, isSessionPinned } from "@/lib/session-filter";
 import { sidebarPalette } from "@/lib/shell-metrics";
+import { formatComboParts, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
+import { useTurnBookmarksStore } from "@/stores/turn-bookmarks";
 import { useUiStore } from "@/stores/ui";
 import { NavRow, rowBase } from "./nav-row";
 import {
@@ -154,9 +161,24 @@ export function Sidebar({
   const openAddProject = useUiStore((s) => s.setAddProjectOpen);
   const setUsageOverlayOpen = useUiStore((s) => s.setUsageOverlayOpen);
   const attemptedPmEnsureRef = useRef<Set<string>>(new Set());
-  const { projectId, sessionId } = useParams({ strict: false });
+  const {
+    projectId,
+    sessionId,
+    botId: routeBotId,
+  } = useParams({ strict: false }) as {
+    projectId?: string;
+    sessionId?: string;
+    botId?: string;
+  };
   const [filter, setFilter] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
+  const filterFocusRef = useRef(false);
+  const bindFilterInput = useCallback((input: HTMLInputElement | null) => {
+    if (!input || !filterFocusRef.current) return;
+    filterFocusRef.current = false;
+    input.focus();
+    input.select();
+  }, []);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [showProjects, setShowProjects] = useState(false);
   const [generalChatsCollapsed, setGeneralChatsCollapsed] = useState(false);
@@ -168,24 +190,25 @@ export function Sidebar({
   const [roomsCollapsed, setRoomsCollapsed] = useState(false);
   const [listFades, setListFades] = useState({ up: false, down: false });
   const [botCtxMenu, setBotCtxMenu] = useState<{
-    bot: BotApiSummaryRow;
+    botId: string;
     x: number;
     y: number;
   } | null>(null);
+  const lastBotMenuTriggerRef = useRef<HTMLElement | null>(null);
 
   const bindFilterEvent = useCallback((node: HTMLElement | null) => {
     if (!node) return;
-    const focusInput = () => {
-      requestAnimationFrame(() => {
-        const input = node.querySelector<HTMLInputElement>('[data-testid="sidebar-filter-input"]');
-        input?.focus();
-        input?.select();
-      });
-    };
     const onOpen = () => {
       useUiStore.getState().setSidebarFilterPending(false);
+      const existing = node.querySelector<HTMLInputElement>('[data-testid="sidebar-filter-input"]');
+      if (existing) {
+        filterFocusRef.current = false;
+        existing.focus();
+        existing.select();
+        return;
+      }
+      filterFocusRef.current = true;
       setFilterOpen(true);
-      focusInput();
     };
     if (useUiStore.getState().sidebarFilterPending) {
       onOpen();
@@ -242,26 +265,51 @@ export function Sidebar({
     }
   }, [client, data]);
 
-  const patchSidebarBot = async (botId: string, body: Record<string, unknown>) => {
-    try {
-      await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}`, {
-        method: "PATCH",
-        credentials: "include",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      await queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
-    } catch {
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const disconnected = useClientDisconnected();
+
+  const patchSidebarBot = async (botId: string, body: Parameters<typeof patchBot>[1]) => {
+    const result = await patchBot(botId, body);
+    if (!result.ok) {
+      toast.error(result.error || t("botMenu.updateFailed"));
       return;
+    }
+    await queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
+  };
+
+  const archiveSidebarBot = async (botId: string) => {
+    const result = await deleteBot(botId);
+    if (!result.ok) {
+      toast.error(result.error || t("botMenu.updateFailed"));
+      return;
+    }
+    useTurnBookmarksStore.getState().deleteBot(botId);
+    await queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
+    if (routeBotId === botId) {
+      void navigate({ to: "/bots", replace: true });
     }
   };
 
   const botsQuery = useSidebarBots(enableLiveBots);
+  const estopActive = useBotsStatus(enableLiveBots, 15_000).data?.estop === true;
   const totalConfirmCount = useConfirmCount(enableLiveBots);
   const rateLimits = useRateLimits(enableLiveBots);
   const usageAlert = useMemo(
     () => computeSidebarUsageAlert(rateLimits.data, Date.now()),
     [rateLimits.data],
+  );
+  const sidebarBotsForMenu = botsQuery.data?.bots ?? [];
+  const { requestPause, requestArchive, confirmDialog } = useBotStateConfirmations(
+    (id) => sidebarBotsForMenu.find((item) => item.botId === id)?.displayName,
+    {
+      pause: (id) => {
+        void patchSidebarBot(id, { state: "paused" });
+      },
+      archive: (id) => {
+        void archiveSidebarBot(id);
+      },
+    },
+    { returnFocusTo: lastBotMenuTriggerRef },
   );
 
   const fixedOrder = Boolean(data?.af?.projects.length);
@@ -339,6 +387,12 @@ export function Sidebar({
       </span>
       <span className="min-w-0 flex-1 truncate">{t("footer.settings")}</span>
       <SidebarUpdateNotice />
+      <span
+        aria-hidden="true"
+        className="ml-auto shrink-0 font-mono text-[length:var(--t-2xs)] tracking-wider text-[var(--fg4)] max-md:hidden pointer-coarse:hidden"
+      >
+        {formatComboParts(shortcut("settings").combo).join(" ")}
+      </span>
     </NavRow>
   );
 
@@ -395,7 +449,7 @@ export function Sidebar({
         "flex h-full min-h-0 shrink-0 flex-col overflow-hidden bg-[var(--bg)] text-sidebar-foreground scroll-thin",
         isDrawer
           ? "overscroll-none pt-[max(8px,env(safe-area-inset-top))] pr-3 pb-[max(12px,env(safe-area-inset-bottom))] pl-[max(12px,env(safe-area-inset-left))]"
-          : "px-2 py-2 [@media(max-height:479.98px)]:overflow-y-auto",
+          : "border-r border-[var(--line)] px-2 py-2 [@media(max-height:479.98px)]:overflow-y-auto",
       )}
     >
       <div data-testid="sidebar-pinned-header" className="shrink-0">
@@ -413,30 +467,12 @@ export function Sidebar({
           ) : (
             <button
               type="button"
-              aria-label={t("nav.filterProjects")}
-              aria-expanded={filterOpen || filter.length > 0}
-              data-testid="sidebar-filter-toggle"
-              onMouseDown={(e) => {
-                if (filterOpen && !filter.trim()) e.preventDefault();
-              }}
-              onClick={() => {
-                setFilterOpen((prev) => {
-                  const next = !prev;
-                  if (next) {
-                    requestAnimationFrame(() => {
-                      const input = document.querySelector<HTMLInputElement>(
-                        '[data-testid="sidebar-filter-input"]',
-                      );
-                      input?.focus();
-                      input?.select();
-                    });
-                  }
-                  return next;
-                });
-              }}
+              aria-label={t("nav.collapseSidebar")}
+              data-testid="sidebar-collapse-btn"
+              onClick={toggleSidebar}
               className="grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] outline-none transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11"
             >
-              <Search className="size-4" aria-hidden="true" />
+              <PanelLeft className="size-4" aria-hidden="true" />
             </button>
           )}
         </SidebarBrand>
@@ -452,7 +488,11 @@ export function Sidebar({
             <SidebarFilter
               filter={filter}
               setFilter={setFilter}
-              onBlurEmpty={() => setFilterOpen(false)}
+              inputRef={bindFilterInput}
+              onBlurEmpty={() => {
+                setFilterOpen(false);
+                if (filter) setFilter("");
+              }}
             />
           )}
         </>
@@ -549,7 +589,11 @@ export function Sidebar({
                     filter={filter}
                     setFilter={setFilter}
                     hideShortcut
-                    onBlurEmpty={() => setFilterOpen(false)}
+                    inputRef={bindFilterInput}
+                    onBlurEmpty={() => {
+                      setFilterOpen(false);
+                      if (filter) setFilter("");
+                    }}
                   />
                 )}
               </div>
@@ -613,76 +657,211 @@ export function Sidebar({
                   countTestId="sidebar-bots-collapsed-count"
                   onToggle={() => setBotsCollapsed((prev) => !prev)}
                 />
+                <Link
+                  to="/bots"
+                  search={{ create: true }}
+                  aria-label={t("nav.addBot")}
+                  data-testid="sidebar-add-bot-btn"
+                  className="nara-focus-inset ml-auto inline-flex min-h-7 shrink-0 items-center gap-1 rounded-[var(--r-sm)] px-[var(--s1_5u)] text-[length:var(--t-2xs)] font-medium text-[var(--fg3)] transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)] pointer-coarse:min-h-11"
+                >
+                  <Plus className="size-3.5" aria-hidden="true" />
+                  <span>{t("nav.newBot")}</span>
+                </Link>
               </div>
 
-              {!botsCollapsed && (
-                <div className="grid grid-cols-3 gap-1 px-1 pt-2 pb-3">
+              {!botsCollapsed && bots.length > 0 && (
+                <div
+                  className={cn(
+                    "gap-1 px-1 pt-2 pb-3",
+                    isDrawer
+                      ? "flex flex-col"
+                      : "grid grid-cols-3 pointer-coarse:flex pointer-coarse:flex-col",
+                  )}
+                >
                   {bots.map((bot) => {
                     const status = sidebarBotStatus(bot, rooms, waitingBotIds, answering);
                     const hasUnread = status === "needs" || status === "working";
-                    const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
-                    return (
-                      <Link
-                        key={bot.botId}
-                        to="/bots/$botId"
-                        params={{ botId: bot.botId }}
-                        title={
-                          status === "paused"
-                            ? `${bot.displayName} · ${t("nav.botStatusPaused")}`
-                            : bot.displayName
-                        }
-                        data-ctx-open={isCtxOpen ? "" : undefined}
-                        onContextMenu={(event) => {
-                          event.preventDefault();
-                          setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
-                        }}
-                        className="nara-focus-inset relative flex min-w-0 flex-col items-center gap-1 rounded-[var(--r-md)] px-1 py-1.5 text-center transition-colors hover:bg-[var(--hov)]"
-                      >
-                        <span className="relative inline-flex size-9 items-center justify-center">
-                          <BotCharacter
-                            seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
-                            state={BOT_CHARACTER[status]}
-                            size={36}
-                            ground="var(--bg)"
-                            showPip={false}
-                          />
-                          {hasUnread && (
-                            <span
-                              aria-hidden="true"
-                              className={cn(
-                                "absolute -top-0.5 -right-0.5 size-2 rounded-full",
-                                status === "needs" ? "bg-[var(--needs)]" : "bg-[var(--fg3)]",
-                              )}
-                            />
-                          )}
-                        </span>
-                        <span
+                    const stoppedPill =
+                      status === "paused" || status === "stopped"
+                        ? botRowStatusPill(status, t)
+                        : null;
+                    const botAccessibleName = stoppedPill
+                      ? `${bot.displayName} · ${t("nav.botStatusPaused")}`
+                      : bot.displayName;
+                    const isCtxOpen = botCtxMenu?.botId === bot.botId;
+                    const isSelectedBot = routeBotId === bot.botId;
+                    const openMenuAtPoint = (anchor: HTMLElement, x: number, y: number) => {
+                      lastBotMenuTriggerRef.current = anchor;
+                      setBotCtxMenu({ botId: bot.botId, x, y });
+                    };
+                    const openMenuFromElement = (anchor: HTMLElement) => {
+                      const rect = anchor.getBoundingClientRect();
+                      openMenuAtPoint(anchor, rect.left, rect.bottom + 4);
+                    };
+                    const handleRowKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+                      if ((event.shiftKey && event.key === "F10") || event.key === "ContextMenu") {
+                        event.preventDefault();
+                        openMenuFromElement(event.currentTarget);
+                      }
+                    };
+                    if (isDrawer) {
+                      return (
+                        <div
+                          key={bot.botId}
+                          data-ctx-open={isCtxOpen ? "" : undefined}
                           className={cn(
-                            "w-full text-[length:var(--t-2xs)] leading-tight font-medium text-[var(--fg2)]",
-                            isDrawer
-                              ? "min-w-0 line-clamp-2 break-words [overflow-wrap:anywhere]"
-                              : "truncate",
+                            "flex min-w-0 items-center gap-1 rounded-[var(--r-md)] transition-colors hover:bg-[var(--hov)]",
+                            isSelectedBot && "bg-[var(--sel)]",
                           )}
                         >
-                          {bot.displayName}
-                        </span>
-                      </Link>
+                          <Link
+                            to="/bots/$botId"
+                            params={{ botId: bot.botId }}
+                            aria-label={botAccessibleName}
+                            aria-current={isSelectedBot ? "page" : undefined}
+                            title={botAccessibleName}
+                            onContextMenu={(event) => {
+                              event.preventDefault();
+                              openMenuAtPoint(event.currentTarget, event.clientX, event.clientY);
+                            }}
+                            onKeyDown={handleRowKeyDown}
+                            className="nara-focus-inset flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-[var(--r-md)] px-2 py-1 text-left"
+                          >
+                            <span className="relative inline-flex size-8 shrink-0 items-center justify-center">
+                              <BotCharacter
+                                seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
+                                state={BOT_CHARACTER[status]}
+                                size={32}
+                                ground="var(--bg)"
+                                showPip={false}
+                              />
+                              {hasUnread && (
+                                <span
+                                  aria-hidden="true"
+                                  className={cn(
+                                    "absolute -top-0.5 -right-0.5 size-2 rounded-full",
+                                    status === "needs" ? "bg-[var(--needs)]" : "bg-[var(--fg3)]",
+                                  )}
+                                />
+                              )}
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-[length:var(--t-2xs)] leading-tight font-medium text-[var(--fg2)]">
+                                {bot.displayName}
+                              </span>
+                              {stoppedPill && (
+                                <span
+                                  data-testid="sidebar-bot-status-pill"
+                                  className={cn(
+                                    "mt-0.5 inline-flex shrink-0 items-center rounded-full px-[var(--s1_5u)] py-0 text-[length:var(--t-3xs)] leading-tight font-medium whitespace-nowrap",
+                                    stoppedPill.className,
+                                  )}
+                                >
+                                  {stoppedPill.text}
+                                </span>
+                              )}
+                            </span>
+                          </Link>
+                          <button
+                            type="button"
+                            data-testid={`sidebar-bot-menu-btn-${bot.botId}`}
+                            aria-label={t("botMenu.menuLabel", { name: bot.displayName })}
+                            aria-haspopup="menu"
+                            aria-expanded={isCtxOpen}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              openMenuFromElement(event.currentTarget);
+                            }}
+                            className="nara-focus-inset grid size-11 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+                          >
+                            <Ellipsis className="size-4" aria-hidden="true" />
+                          </button>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div
+                        key={bot.botId}
+                        data-ctx-open={isCtxOpen ? "" : undefined}
+                        className="group/bot-tile relative min-w-0 pointer-coarse:flex pointer-coarse:items-center pointer-coarse:gap-1"
+                      >
+                        <Link
+                          to="/bots/$botId"
+                          params={{ botId: bot.botId }}
+                          aria-label={botAccessibleName}
+                          aria-current={isSelectedBot ? "page" : undefined}
+                          title={botAccessibleName}
+                          data-ctx-open={isCtxOpen ? "" : undefined}
+                          onContextMenu={(event) => {
+                            event.preventDefault();
+                            openMenuAtPoint(event.currentTarget, event.clientX, event.clientY);
+                          }}
+                          onKeyDown={handleRowKeyDown}
+                          className={cn(
+                            "nara-focus-inset relative flex min-w-0 flex-col items-center gap-1 rounded-[var(--r-md)] px-1 py-1.5 text-center transition-colors hover:bg-[var(--hov)] pointer-coarse:min-h-11 pointer-coarse:flex-1 pointer-coarse:flex-row pointer-coarse:gap-2 pointer-coarse:px-2 pointer-coarse:text-left",
+                            isSelectedBot && "bg-[var(--sel)]",
+                          )}
+                        >
+                          <span className="relative inline-flex size-9 shrink-0 items-center justify-center">
+                            <BotCharacter
+                              seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
+                              state={BOT_CHARACTER[status]}
+                              size={36}
+                              ground="var(--bg)"
+                              showPip={false}
+                            />
+                            {hasUnread && (
+                              <span
+                                aria-hidden="true"
+                                className={cn(
+                                  "absolute -top-0.5 -right-0.5 size-2 rounded-full",
+                                  status === "needs" ? "bg-[var(--needs)]" : "bg-[var(--fg3)]",
+                                )}
+                              />
+                            )}
+                          </span>
+                          <span
+                            className={cn(
+                              "w-full text-[length:var(--t-2xs)] leading-tight font-medium text-[var(--fg2)] pointer-coarse:min-w-0 pointer-coarse:flex-1",
+                              "truncate",
+                            )}
+                          >
+                            {bot.displayName}
+                          </span>
+                          {stoppedPill && (
+                            <span
+                              data-testid="sidebar-bot-status-pill"
+                              className={cn(
+                                "inline-flex shrink-0 items-center rounded-full px-[var(--s1_5u)] py-0 text-[length:var(--t-3xs)] leading-tight font-medium whitespace-nowrap",
+                                stoppedPill.className,
+                              )}
+                            >
+                              {stoppedPill.text}
+                            </span>
+                          )}
+                        </Link>
+                        <button
+                          type="button"
+                          data-testid={`sidebar-bot-menu-btn-${bot.botId}`}
+                          aria-label={t("botMenu.menuLabel", { name: bot.displayName })}
+                          aria-haspopup="menu"
+                          aria-expanded={isCtxOpen}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            openMenuFromElement(event.currentTarget);
+                          }}
+                          className={cn(
+                            "nara-focus-inset absolute top-0.5 right-0.5 grid size-6 place-items-center rounded-[var(--r-sm)] text-[var(--fg3)] transition-opacity hover:bg-[var(--s2)] hover:text-[var(--fg)] focus-visible:opacity-100 pointer-coarse:static pointer-coarse:size-11 pointer-coarse:shrink-0 pointer-coarse:opacity-100",
+                            isCtxOpen
+                              ? "opacity-100"
+                              : "opacity-0 group-hover/bot-tile:opacity-100 group-focus-within/bot-tile:opacity-100",
+                          )}
+                        >
+                          <Ellipsis className="size-3.5 pointer-coarse:size-4" aria-hidden="true" />
+                        </button>
+                      </div>
                     );
                   })}
-                  <Link
-                    to="/bots"
-                    search={{ create: true }}
-                    aria-label={t("nav.addBot")}
-                    data-testid="sidebar-add-bot-btn"
-                    className="nara-focus-inset flex min-w-0 flex-col items-center gap-1 rounded-[var(--r-md)] px-1 py-1.5 text-center transition-colors hover:bg-[var(--hov)]"
-                  >
-                    <span className="grid size-9 place-items-center rounded-full bg-[var(--s2)] text-[var(--fg2)]">
-                      <Plus className="size-4" />
-                    </span>
-                    <span className="w-full truncate text-[length:var(--t-2xs)] leading-tight font-medium text-[var(--fg3)]">
-                      {t("nav.newBot")}
-                    </span>
-                  </Link>
                 </div>
               )}
             </section>
@@ -793,44 +972,71 @@ export function Sidebar({
             )}
 
             <section aria-label={t("nav.projects")} className="flex flex-col gap-0.5">
-              <div className="flex min-h-7 items-center px-2">
+              <div className="group/projects-header flex min-h-7 items-center px-2">
                 <SectionLabel className="font-sans text-[length:var(--t-ui)] font-medium tracking-normal text-[var(--fg3)] normal-case">
                   <span>{t("nav.projects")}</span>
                   {others.length > 0 ? ` · ${others.length}` : ""}
                 </SectionLabel>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="icon-xs"
-                      className="ml-auto text-muted-foreground pointer-coarse:size-11"
-                      aria-label={t("nav.addProject")}
-                      onClick={() => openAddProject(true)}
-                    >
-                      <Plus />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>{t("nav.addAProject")}</TooltipContent>
-                </Tooltip>
-              </div>
-              {allProjects.length === 0 && !term && (
-                <div
-                  data-testid="sidebar-projects-empty"
-                  className="flex flex-col items-start gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-3 py-3 text-[length:var(--t-ui)] text-[var(--fg3)]"
-                >
-                  <span>{t("nav.emptyProjects")}</span>
-                  <Button
-                    type="button"
-                    size="sm"
-                    data-testid="sidebar-add-first-project"
-                    className="min-h-9 px-3 pointer-coarse:min-h-11"
-                    onClick={() => openAddProject(true)}
-                  >
-                    <FolderPlus className="size-4" aria-hidden="true" />
-                    <span>{t("nav.addFirstProject")}</span>
-                  </Button>
+                <div className="ml-auto flex shrink-0 items-center gap-0.5">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        data-testid="sidebar-project-filter-btn"
+                        aria-label={t("nav.filterProjects")}
+                        aria-pressed={filterOpen || filter.length > 0}
+                        className={cn(
+                          "text-muted-foreground transition-opacity pointer-coarse:size-11 pointer-coarse:opacity-100",
+                          filterOpen || filter.length > 0
+                            ? "opacity-100"
+                            : "opacity-0 group-hover/projects-header:opacity-100 group-focus-within/projects-header:opacity-100",
+                        )}
+                        onMouseDown={(event) => {
+                          if (filterOpen && !filter.trim()) event.preventDefault();
+                        }}
+                        onClick={() => {
+                          if (filterOpen && !filter.trim()) {
+                            filterFocusRef.current = false;
+                            setFilterOpen(false);
+                            if (filter) setFilter("");
+                            return;
+                          }
+                          const existing = document.querySelector<HTMLInputElement>(
+                            '[data-testid="sidebar-filter-input"]',
+                          );
+                          if (existing) {
+                            filterFocusRef.current = false;
+                            existing.focus();
+                            existing.select();
+                            return;
+                          }
+                          filterFocusRef.current = true;
+                          setFilterOpen(true);
+                        }}
+                      >
+                        <ListFilter className="size-3.5" aria-hidden="true" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>{t("nav.filterProjects")}</TooltipContent>
+                  </Tooltip>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        data-testid="sidebar-add-project-btn"
+                        className="text-muted-foreground pointer-coarse:size-11"
+                        aria-label={t("nav.addProject")}
+                        onClick={() => openAddProject(true)}
+                      >
+                        <Plus />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>{t("nav.addProject")}</TooltipContent>
+                  </Tooltip>
                 </div>
-              )}
+              </div>
               <SortableProjectGroup
                 projects={others}
                 sessions={visibleSessions}
@@ -951,75 +1157,62 @@ export function Sidebar({
           {settingsRow}
         </div>
       )}
-      {botCtxMenu && (
-        <DsContextMenu
-          open
-          x={botCtxMenu.x}
-          y={botCtxMenu.y}
-          header={{
-            title: botCtxMenu.bot.displayName,
-            subtitle:
-              botCtxMenu.bot.state === "paused"
-                ? `${botCtxMenu.bot.botId} · ${t("nav.botStatusPaused")}`
-                : botCtxMenu.bot.botId,
-          }}
-          entries={((): DsContextMenuEntry[] => {
-            const target = botCtxMenu.bot;
-            const level = target.autonomyLevel ?? 0;
-            return [
-              {
-                kind: "item",
-                id: "open-chat",
-                label: "대화 열기",
-                icon: <MessageSquare className="size-3.5" />,
-                onSelect: () => {
+      {botCtxMenu &&
+        (() => {
+          const target = bots.find((item) => item.botId === botCtxMenu.botId);
+          if (!target) return null;
+          return (
+            <DsContextMenu
+              open
+              x={botCtxMenu.x}
+              y={botCtxMenu.y}
+              entries={buildBotContextMenuEntries({
+                target: {
+                  botId: target.botId,
+                  name: target.displayName,
+                  autonomyLevel: target.autonomyLevel ?? 0,
+                  paused: target.state === "paused",
+                  estopped: target.state === "estopped",
+                  archived: target.state === "archived",
+                },
+                t,
+                viewOnly,
+                offline: disconnected,
+                estopActive,
+                onOpenChat: () => {
+                  onClose?.();
                   void navigate({ to: "/bots/$botId", params: { botId: target.botId } });
                 },
-              },
-              { kind: "separator" },
-              { kind: "group", label: "확인 기준" },
-              {
-                kind: "item",
-                id: "tier-0",
-                label: "매번 확인",
-                checked: level === 0,
-                onSelect: () => {
-                  void patchSidebarBot(target.botId, { autonomyLevel: 0 });
-                },
-              },
-              {
-                kind: "item",
-                id: "tier-1",
-                label: "위험할 때만 확인",
-                checked: level === 1,
-                onSelect: () => {
-                  void patchSidebarBot(target.botId, { autonomyLevel: 1 });
-                },
-              },
-              {
-                kind: "item",
-                id: "tier-2",
-                label: "바로 실행",
-                checked: level >= 2,
-                onSelect: () => {
-                  void patchSidebarBot(target.botId, { autonomyLevel: 2 });
-                },
-              },
-              { kind: "separator" },
-              {
-                kind: "item",
-                id: "copy-id",
-                label: "봇 ID 복사",
-                icon: <Copy className="size-3.5" />,
-                onSelect: () => {
+                onCopyId: () => {
                   void navigator.clipboard?.writeText(target.botId);
                 },
-              },
-            ];
-          })()}
-          onClose={() => setBotCtxMenu(null)}
-        />
-      )}
+                onSetAutonomy: (level) => {
+                  void patchSidebarBot(target.botId, { autonomyLevel: level });
+                },
+                onOpenSettings: () => {
+                  onClose?.();
+                  void navigate({
+                    to: "/bots/$botId",
+                    params: { botId: target.botId },
+                    search: { settings: true },
+                  });
+                },
+                onTogglePause: () => {
+                  if (target.state === "paused" || target.state === "estopped") {
+                    void patchSidebarBot(target.botId, { state: "active" });
+                  } else {
+                    requestPause(target.botId);
+                  }
+                },
+                onDelete: () => {
+                  requestArchive(target.botId);
+                },
+              })}
+              onClose={() => setBotCtxMenu(null)}
+            />
+          );
+        })()}
+      {confirmDialog}
     </aside>
   );
 }

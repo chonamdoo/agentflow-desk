@@ -1,7 +1,7 @@
 import type { AutonomyLevel, NewTaskHeadroomSelection, UserInputInit } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { FolderX } from "lucide-react";
+import { ClipboardList, FolderX, MessageSquareText, PanelRight } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
 import { Composer } from "@/components/composer/composer";
@@ -15,10 +15,13 @@ import {
 import {
   effectiveEffort,
   resolvedEfforts,
+  resolveModel,
+  speedTierLabel,
+  speedTiers,
 } from "@/components/composer/model-picker/logic";
-import { resolveModel, speedTierLabel, speedTiers } from "@/components/composer/model-picker/logic";
 import { NaraOverviewCard, NaraRightStack } from "@/components/nara";
 import { NewSessionStarters } from "@/components/new-session-starters";
+import { useRoleSession } from "@/components/orchestration/role-chat";
 import { ConflictCard } from "@/components/project/conflict-card";
 import { NewSessionHeader } from "@/components/project/new-session-header";
 import {
@@ -30,7 +33,10 @@ import { useStartDraft } from "@/components/project/use-start-draft";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { NextChatMemories, QuoteDraftBanner } from "@/components/recall/recall-panels";
 import { HostLocationRow } from "@/components/shell/host-location-row";
+import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { WorktreeConflictNotice } from "@/components/thread/worktree-conflict-notice";
+import { Switch } from "@/components/ui/switch";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isBillingInactive } from "@/lib/account-rotation";
 import { useClient } from "@/lib/api";
 import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
@@ -59,9 +65,9 @@ import {
   useRecallMemories,
   verifyRecallForSend,
 } from "@/lib/recall";
+import { cn } from "@/lib/utils";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import { OrchestratorChatView } from "@/routes/session";
-import { useLayoutStore } from "@/stores/layout";
 import {
   draftActionAllowed,
   getDraft,
@@ -70,6 +76,7 @@ import {
 } from "@/stores/composer";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
+import { useLayoutStore } from "@/stores/layout";
 import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
 
 /**
@@ -82,33 +89,158 @@ export function ProjectlessNewSessionPage() {
   const { phone } = useViewport();
   const viewportWidth = useWindowWidth();
   const rightOpen = useLayoutStore((s) => s.rightOpen);
-  const showRightHost = !phone && viewportWidth >= 1180 && rightOpen;
+  const toggleRight = useLayoutStore((s) => s.toggleRight);
+  const hasSession = Boolean(useRoleSession("orchestrator", null));
+  const [narrowThreadOpen, setNarrowThreadOpen] = useState(false);
+  const canDockRight = !phone && viewportWidth >= 1180;
+  const threadOpen = canDockRight ? rightOpen : narrowThreadOpen;
+
+  if (hasSession) {
+    return (
+      <div
+        data-testid="new-session-projectless-page"
+        className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+      >
+        <OrchestratorChatView />
+      </div>
+    );
+  }
+
+  const toggleThread = () => {
+    if (canDockRight) toggleRight();
+    else setNarrowThreadOpen((prev) => !prev);
+  };
+
+  const threadLabel = t("newChat.thread");
+  const panelLabel = t("newChat.workPanel");
+  const panelDisabledReason = t("newChat.workPanelDisabled");
+  const pinLabel = t("newChat.pin");
+  const pinDisabledReason = t("newChat.pinDisabled");
+
+  const threadColumn = (
+    <aside
+      data-testid="new-chat-thread-column"
+      aria-label={threadLabel}
+      className={cn(
+        "flex min-h-0 flex-col overflow-y-auto border-l border-[var(--line)] bg-[var(--bg)] scroll-thin",
+        canDockRight
+          ? "w-[280px] shrink-0"
+          : "absolute inset-y-0 right-0 z-30 w-[min(280px,100%)] shadow-[var(--lift-3)]",
+      )}
+    >
+      <div className="flex flex-col gap-[var(--s1_5u)] p-[var(--s4u)]">
+        <div className="flex items-center justify-between gap-[var(--s2u)]">
+          <span className="truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)]">
+            {t("nav.newChat")}
+          </span>
+          <span className="inline-flex shrink-0 items-center gap-[var(--s1_5u)] text-[length:var(--t-2xs)] text-[var(--fg3)]">
+            <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--fg3)]" />
+            <span>{t("newChat.beforeStart")}</span>
+          </span>
+        </div>
+        <HostLocationRow hideKind className="px-0" />
+      </div>
+
+      <div className="flex flex-col gap-[var(--s2u)] border-t border-[var(--line)] p-[var(--s4u)]">
+        <div className="flex items-center gap-[var(--s2u)]">
+          <ClipboardList className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+          <span className="text-[length:var(--t-body)] font-medium text-[var(--fg)]">
+            {t("newChat.tasks")}
+          </span>
+          <span className="ml-auto text-[length:var(--t-2xs)] text-[var(--fg3)]">
+            {t("newChat.tasksNone")}
+          </span>
+        </div>
+        <p className="text-[length:var(--t-ui)] text-[var(--fg3)]">{t("newChat.tasksEmpty")}</p>
+      </div>
+
+      <div className="flex items-center justify-between gap-[var(--s2u)] border-t border-[var(--line)] p-[var(--s4u)]">
+        <label
+          htmlFor="new-chat-pin-switch"
+          className="text-[length:var(--t-body)] text-[var(--fg3)]"
+        >
+          {pinLabel}
+        </label>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="inline-flex rounded-full" title={pinDisabledReason}>
+              <Switch id="new-chat-pin-switch" checked={false} disabled aria-label={pinLabel} />
+            </span>
+          </TooltipTrigger>
+          <TooltipContent>{pinDisabledReason}</TooltipContent>
+        </Tooltip>
+      </div>
+    </aside>
+  );
+
   return (
     <div
       data-testid="new-session-projectless-page"
-      data-nara-stack-host={showRightHost ? "true" : undefined}
-      className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+      className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg)]"
     >
-      <div data-nara-content-slot="true" className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        <OrchestratorChatView />
-      </div>
-      {showRightHost && (
-        <NaraRightStack>
-          <NaraOverviewCard
-            headerContent={
-              <section
-                data-overview-section="host-resources"
-                className="flex flex-col gap-[var(--s2u)]"
+      <header
+        data-chat-header="true"
+        data-mobile-topbar="true"
+        className="flex h-[52px] shrink-0 items-center gap-[var(--s2u)] border-b border-[var(--line)] bg-[var(--bg)] px-[var(--s2u)] max-md:h-12 md:pr-[var(--s3u)] md:pl-[var(--s6u)]"
+      >
+        <MobileNavButton />
+        <h1 className="truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)] max-md:flex-1 max-md:text-center max-md:text-[length:var(--t-title)]">
+          {t("role.newChat")}
+        </h1>
+        <div className="ml-auto flex shrink-0 items-center gap-[var(--s1_5u)]">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-disabled="true"
+                data-testid="new-chat-panel-btn"
+                aria-label={panelLabel}
+                title={panelDisabledReason}
+                onClick={(e) => e.preventDefault()}
+                className="nara-focus-inset grid size-8 shrink-0 cursor-not-allowed place-items-center rounded-[var(--r-md)] text-[var(--fg4)] opacity-60 max-md:size-[var(--sz-control-lg)]"
               >
-                <HostLocationRow />
-              </section>
-            }
-            sections={[]}
-            expandLabel={(count) => t("newSession.overviewExpand", { count })}
-            collapseLabel={t("newSession.overviewCollapse")}
+                <PanelRight className="size-4" aria-hidden="true" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>{panelDisabledReason}</TooltipContent>
+          </Tooltip>
+          <button
+            type="button"
+            data-testid="new-chat-thread-toggle"
+            aria-label={threadLabel}
+            title={threadLabel}
+            aria-pressed={threadOpen}
+            onClick={toggleThread}
+            className={cn(
+              "nara-focus-inset inline-flex h-8 shrink-0 items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border px-[var(--s2_5u)] text-[length:var(--t-ui)] font-medium transition-colors max-md:h-[var(--sz-control-lg)] max-md:min-w-[var(--sz-control-lg)] max-sm:px-0",
+              threadOpen
+                ? "border-[var(--line)] bg-[var(--s2)] text-[var(--fg)]"
+                : "border-transparent text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
+            )}
+          >
+            <MessageSquareText className="size-4 shrink-0" aria-hidden="true" />
+            <span className="max-sm:hidden">{threadLabel}</span>
+          </button>
+        </div>
+      </header>
+
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        <div
+          data-nara-content-slot="true"
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+        >
+          <OrchestratorChatView hideHeader />
+        </div>
+        {!canDockRight && narrowThreadOpen && (
+          <button
+            type="button"
+            aria-label={t("newChat.closeThread")}
+            onClick={() => setNarrowThreadOpen(false)}
+            className="absolute inset-0 z-20 cursor-default bg-[var(--sheet-scrim)]"
           />
-        </NaraRightStack>
-      )}
+        )}
+        {threadOpen && threadColumn}
+      </div>
     </div>
   );
 }

@@ -2480,14 +2480,30 @@ class ConnectionViewModel @Inject constructor(
             dispatch(ConnectionUiIntent.IncomingPairingDeepLink(savedPayload))
         }
         viewModelScope.launch {
-            combine(
-                hostRepository.profiles,
-                hostRepository.activeProfile,
-                hostRepository.vpnState,
-            ) { profiles, active, vpn ->
-                Triple(profiles, active, vpn)
-            }.collect { (profiles, active, vpn) ->
-                dispatch(ConnectionUiIntent.ProfilesUpdated(profiles, active, vpn))
+            val snapshotFlow = hostRepository.profilesSnapshot
+                ?: combine(
+                    hostRepository.profiles,
+                    hostRepository.activeProfile,
+                    hostRepository.profilesLoaded,
+                ) { profiles, active, loaded ->
+                    com.agentflow.mobile.domain.repository.HostProfilesSnapshot(
+                        profiles = profiles,
+                        activeProfile = active,
+                        isLoaded = loaded,
+                    )
+                }
+            combine(snapshotFlow, hostRepository.vpnState) { snapshot, vpn ->
+                snapshot to vpn
+            }.collect { (snapshot, vpn) ->
+                val active = snapshot.activeProfile
+                dispatch(
+                    ConnectionUiIntent.ProfilesUpdated(
+                        profiles = snapshot.profiles,
+                        active = active,
+                        vpn = vpn,
+                        loaded = snapshot.isLoaded,
+                    ),
+                )
                 val activeUrl = active?.baseUrl
                 if (active != null && activeUrl != lastAutoProbedHostUrl) {
                     lastAutoProbedHostUrl = activeUrl

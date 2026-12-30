@@ -1,4 +1,4 @@
-import type { InboxItem, RateLimitsResponse } from "@codeden/contracts";
+import type { InboxItem, RateLimitsResponse, Snapshot } from "@codeden/contracts";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
@@ -33,6 +33,33 @@ afterEach(() => {
   useConnectionStore.setState({ viewOnly: false, viewOnlyPeriod: 0 });
 });
 
+async function openPaletteWithSessions(count: number) {
+  const client = createMockClient();
+  const snapshot = await client.getSnapshot();
+  const base = snapshot.sessions.find((s) => s.role === "agent");
+  if (!base) throw new Error("Expected an agent session in mock snapshot");
+  const titles = [
+    ...Array.from({ length: count - 1 }, (_, i) => `Chunked ${1000 + i}`),
+    "Zebra stripes",
+  ];
+  vi.spyOn(client, "getSnapshot").mockResolvedValue({
+    ...snapshot,
+    sessions: titles.map((title, i) => ({ ...base, id: `s-chunk-${i}`, workKey: `k-${i}`, title })),
+  });
+  act(() => {
+    useUiStore.setState({ paletteOpen: true });
+  });
+  const { queryClient } = renderWithClient(<CommandPalette />, client, { withRouter: true });
+  await screen.findByText(titles[0] ?? "");
+  const selected = () => {
+    const value = document
+      .querySelector('[cmdk-item][aria-selected="true"]')
+      ?.getAttribute("data-value");
+    return titles.find((title) => value?.startsWith(`${title} `));
+  };
+  return { titles, input: screen.getByRole("combobox"), selected, queryClient };
+}
+
 describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () => {
   it("fits the default sidebar to the window without overwriting a resized width", () => {
     expect(resolveSidebarWidth(null, 1024)).toBe(shellMetrics.sidebar.minWidth);
@@ -59,9 +86,9 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     }
   });
 
-  it("renders AmbientTopBar needs-you pill, opens palette, and enforces 2-step E-Stop release", async () => {
+  it("hides global E-Stop trigger when inactive and enforces 2-step release when already latched", async () => {
     const estopCalls: Array<{ active: boolean; reason?: string }> = [];
-    let stopped = false;
+    let stopped = true;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
@@ -80,8 +107,8 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
 
     renderWithClient(
       <>
-        <AmbientTopBar enableLiveEstopStatus={false} />
-        <StopAllDialog live={false} />
+        <AmbientTopBar enableLiveEstopStatus />
+        <StopAllDialog live />
       </>,
       createMockClient(),
       {
@@ -90,21 +117,11 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     );
 
     expect(await screen.findByTestId("ambient-needs-you")).toBeTruthy();
+    expect(await screen.findByTestId("ambient-estop-latched")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("ambient-palette-trigger"));
     expect(useUiStore.getState().paletteOpen).toBe(true);
 
-    expect(screen.queryByTestId("ambient-estop-btn")).toBeNull();
-    fireEvent.click(screen.getByTestId("ambient-actions"));
-    fireEvent.click(await screen.findByTestId("ambient-estop-btn"));
-    const dialog = await screen.findByTestId("ambient-estop-dialog");
-    fireEvent.click(within(dialog).getByTestId("ambient-estop-confirm"));
-
-    await waitFor(() => expect(estopCalls).toHaveLength(1));
-    expect(estopCalls[0]?.active).toBe(true);
-    expect(await screen.findByTestId("ambient-estop-latched")).toBeTruthy();
-
-    expect(screen.queryByTestId("ambient-estop-btn")).toBeNull();
     fireEvent.click(screen.getByTestId("ambient-actions"));
     fireEvent.click(await screen.findByTestId("ambient-estop-btn"));
     const releaseDialog = await screen.findByTestId("ambient-estop-dialog");
@@ -112,12 +129,13 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
 
     fireEvent.click(within(releaseDialog).getByTestId("ambient-estop-step1"));
     fireEvent.click(within(releaseDialog).getByTestId("ambient-estop-step2"));
-    await waitFor(() => expect(estopCalls).toHaveLength(2));
-    expect(estopCalls[1]?.active).toBe(false);
+    await waitFor(() => expect(estopCalls).toHaveLength(1));
+    expect(estopCalls[0]?.active).toBe(false);
     await waitFor(() => expect(screen.queryByTestId("ambient-estop-latched")).toBeNull());
+    await waitFor(() => expect(screen.queryByTestId("ambient-actions")).toBeNull());
   });
 
-  it("shows the oldest waiting inbox item first in CommandPalette and keeps Bots & Channels links", async () => {
+  it("shows the oldest waiting inbox item first in CommandPalette and keeps Bots & Channels links without new global stop", async () => {
     act(() => {
       useUiStore.setState({ paletteOpen: true });
     });
@@ -127,7 +145,7 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(nextWaiting.textContent).toContain("Next item needing your attention");
     expect(screen.getByText("Bots")).toBeTruthy();
     expect(screen.getByText("Connections & channels")).toBeTruthy();
-    expect(screen.getByText("Global E-Stop")).toBeTruthy();
+    expect(screen.queryByTestId("palette-global-estop")).toBeNull();
   });
 
   it("skips snapshot subscription and row computation while CommandPalette is closed and shows latest rows on open", async () => {
@@ -222,6 +240,49 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(getSnapshotSpy).not.toHaveBeenCalled();
   });
 
+  it("walks every session in CommandPalette by keyboard past the first chunk", async () => {
+    const { titles, input, selected } = await openPaletteWithSessions(120);
+    const seen: string[] = [];
+    for (let i = 0; i < 200; i++) {
+      const title = selected();
+      if (title) seen.push(title);
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+    }
+    expect([...new Set(seen)]).toEqual(titles);
+  });
+
+  it("finds a session beyond the first chunk and reaches the last one upward from the end", async () => {
+    const { titles, input, selected } = await openPaletteWithSessions(120);
+    const last = titles.at(-1);
+    expect(screen.queryByText(last ?? "")).toBeNull();
+    fireEvent.change(input, { target: { value: "Zebra" } });
+    expect(selected()).toBe(last);
+    fireEvent.change(input, { target: { value: "" } });
+    fireEvent.keyDown(input, { key: "End" });
+    expect(selected()).toBeUndefined();
+    for (let i = 0; i < 60 && !selected(); i++) fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(selected()).toBe(last);
+  });
+
+  it("keeps the selected session when a refetch inserts sessions above it", async () => {
+    const { titles, input, selected, queryClient } = await openPaletteWithSessions(60);
+    for (let i = 0; i < 80 && selected() !== titles[48]; i++) {
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+    }
+    act(() => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, (old) => {
+        const base = old?.sessions[0];
+        if (!old || !base) return old;
+        const arrived = [1, 2].map((n) => ({ ...base, id: `s-new-${n}`, title: `Arrived ${n}` }));
+        return { ...old, sessions: [...arrived, ...old.sessions] };
+      });
+    });
+    await screen.findByText("Arrived 1");
+    expect(selected()).toBe(titles[48]);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(useUiStore.getState().paletteOpen).toBe(false);
+  });
+
   it("opens StopAllDialog from CommandPalette, keeps failures unlatched, and reflects already-stopped state", async () => {
     const estopCalls: Array<{ active: boolean; reason?: string }> = [];
     const stoppedAt = Date.parse("2026-12-25T02:00:00Z");
@@ -277,36 +338,43 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     act(() => {
       useUiStore.setState({ paletteOpen: true });
     });
-    fireEvent.click(await screen.findByTestId("palette-global-estop"));
-    expect(useUiStore.getState().paletteOpen).toBe(false);
-
-    const dialog = await screen.findByTestId("ambient-estop-dialog");
-    fireEvent.click(within(dialog).getByTestId("ambient-estop-confirm"));
-    expect((await within(dialog).findByRole("alert")).textContent).toContain(
-      "보기만 권한에서는 변경할 수 없습니다.",
-    );
+    expect(screen.queryByTestId("palette-global-estop")).toBeNull();
+    expect(estopCalls).toEqual([]);
     expect(stopped).toBe(false);
-    expect(screen.queryByTestId("ambient-estop-latched")).toBeNull();
-
-    failStatus = null;
-    fireEvent.click(within(dialog).getByTestId("ambient-estop-confirm"));
-    await waitFor(() => expect(screen.queryByTestId("ambient-estop-dialog")).toBeNull());
-    expect(stopped).toBe(true);
-    expect(await screen.findByTestId("ambient-estop-latched")).toBeTruthy();
 
     act(() => {
-      useUiStore.setState({ paletteOpen: true });
+      useUiStore.setState({ stopAllOpen: true });
     });
-    fireEvent.click(await screen.findByTestId("palette-global-estop"));
+    const inactiveDialog = await screen.findByTestId("ambient-estop-dialog");
+    await waitFor(() => {
+      expect(inactiveDialog.textContent).toContain("Global E-Stop is off");
+    });
+    expect(within(inactiveDialog).queryByTestId("ambient-estop-confirm")).toBeNull();
+    fireEvent.keyDown(inactiveDialog, { key: "Escape" });
+
+    stopped = true;
+    act(() => {
+      useUiStore.setState({ stopAllOpen: true });
+    });
     const halted = await screen.findByTestId("ambient-estop-dialog");
-    expect(await within(halted).findByTestId("ambient-estop-step1")).toBeTruthy();
     await waitFor(() => {
       expect(halted.textContent).toContain("Global E-Stop is on");
       expect(halted.textContent).toContain("Stopped ");
     });
+    fireEvent.click(await within(halted).findByTestId("ambient-estop-step1"));
+    fireEvent.click(await within(halted).findByTestId("ambient-estop-step2"));
+    expect((await within(halted).findByRole("alert")).textContent).toContain(
+      "보기만 권한에서는 변경할 수 없습니다.",
+    );
+    expect(stopped).toBe(true);
+
+    failStatus = null;
+    fireEvent.click(within(halted).getByTestId("ambient-estop-step2"));
+    await waitFor(() => expect(screen.queryByTestId("ambient-estop-dialog")).toBeNull());
+    expect(stopped).toBe(false);
     expect(estopCalls).toEqual([
-      { active: true, reason: "shell_ambient_estop_engage" },
-      { active: true, reason: "shell_ambient_estop_engage" },
+      { active: false, reason: "shell_ambient_estop_release" },
+      { active: false, reason: "shell_ambient_estop_release" },
     ]);
   });
 

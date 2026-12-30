@@ -186,6 +186,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getSessionWindow(sessionId: String, itemId: String): Response<SessionWindowResponseDto> = unused()
     override suspend fun getSessionQueue(sessionId: String): Response<SessionQueueResponseDto> = Response.success(SessionQueueResponseDto())
     override suspend fun getSessionDetail(sessionId: String): Response<SessionDetailResponseDto> = unused()
+    override suspend fun getSessionDetailIfNoneMatch(sessionId: String, ifNoneMatch: String): Response<SessionDetailResponseDto> = unused()
     override suspend fun sendSessionMessage(sessionId: String, request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
     override suspend fun interruptSession(sessionId: String, body: EmptyJsonBodyDto): Response<SendMessageResponseDto> = unused()
     override suspend fun sendQueuedMessageNow(sessionId: String, messageId: String, body: EmptyJsonBodyDto): Response<JsonObject> = unused()

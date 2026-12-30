@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 let server: E2eServer;
@@ -76,6 +76,7 @@ test.describe("provider CLI manual update (§32)", () => {
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/setup`);
     await expect(page).toHaveURL(/\/setup$/);
+    await page.locator("[data-check=claude]").getByTestId("setup-tool-toggle").click();
 
     const row = page.getByTestId("provider-cli-update-row-claude");
     await expect(row).toBeVisible({ timeout: 30_000 });
@@ -88,6 +89,9 @@ test.describe("provider CLI manual update (§32)", () => {
     expect(callsBefore).not.toContain("update");
 
     await page.getByTestId("provider-cli-update-btn-claude").click();
+    await expect(page.getByTestId("provider-cli-confirm-install-dialog-claude")).toBeVisible();
+    expect(readFileSync(callLogFile, "utf8")).not.toContain("update");
+    await page.getByTestId("provider-cli-confirm-install-confirm-claude").click();
 
     await expect(page.getByTestId("provider-cli-outcome-badge-claude")).toHaveText("업데이트됨", {
       timeout: 30_000,
@@ -101,16 +105,23 @@ test.describe("provider CLI manual update (§32)", () => {
     expect(callsAfter.split("\n").filter((l) => l.trim() === "update")).toHaveLength(1);
 
     await page.setViewportSize({ width: 320, height: 720 });
-    const rowBox = await row.boundingBox();
-    const textBox = await row.locator(":scope > div").first().boundingBox();
-    expect(rowBox).not.toBeNull();
-    expect(textBox).not.toBeNull();
-    expect(textBox?.width ?? 0).toBeGreaterThanOrEqual((rowBox?.width ?? Infinity) * 0.6);
+    await expect
+      .poll(() =>
+        row.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          const text = el.querySelector(":scope > div")?.getBoundingClientRect();
+          return box.width > 0 && box.width <= window.innerWidth && text ? text.width / box.width : 0;
+        }),
+      )
+      .toBeGreaterThanOrEqual(0.6);
+
+    await test.step("check the updated version in settings without another install", async () => {
+      const settings = await page.context().newPage();
+      await checkUpdatedSettings(settings);
+    });
   });
 
-  test("routes from updates settings to unified model-account CLI updates tab with zero unsolicited installs", async ({
-    page,
-  }) => {
+  async function checkUpdatedSettings(page: Page) {
     const callsBefore = readFileSync(callLogFile, "utf8")
       .split("\n")
       .filter((l) => l.trim() === "update").length;
@@ -159,5 +170,5 @@ test.describe("provider CLI manual update (§32)", () => {
       .split("\n")
       .filter((l) => l.trim() === "update").length;
     expect(callsAfter).toBe(callsBefore);
-  });
+  }
 });

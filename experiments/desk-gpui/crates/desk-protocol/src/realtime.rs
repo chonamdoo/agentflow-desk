@@ -24,7 +24,7 @@ use crate::remote_continuity_lifecycle::{
 };
 use crate::resilience::jittered_backoff_for_attempt;
 use crate::rooms::{RoomMemberRef, RoomMessage};
-use crate::state::{ConnectionState, DeskState, apply_domain_event};
+use crate::state::{AppliedEvent, ConnectionState, DeskState, apply_domain_event};
 use crate::types::{
     HostMode, RawEventEnvelope, ResyncReason, Snapshot, WsClientMessage, WsServerMessage,
 };
@@ -419,9 +419,7 @@ impl RealtimeHandle {
                 }
             }
         });
-        if should_update_caps
-            && let Ok(mut c) = self.continuity.lock()
-        {
+        if should_update_caps && let Ok(mut c) = self.continuity.lock() {
             c.update_availability(None, Some(applied_caps.as_ref()), None);
         }
         self.state_rx.borrow().clone()
@@ -797,7 +795,8 @@ impl RealtimeLoop {
                 let mut inbox_changed = false;
                 let mut open_inbox_count = 0usize;
                 let mut extra_notices: Vec<RealtimeNotice> = Vec::new();
-                self.state_tx.send_modify(|state| {
+                self.state_tx.send_if_modified(|state| {
+                    let mut snapshot_changed = false;
                     for raw in &events {
                         state.last_seq = state.last_seq.max(raw.seq);
                         if let Some(session_id) = transcript_session_id(raw) {
@@ -812,7 +811,8 @@ impl RealtimeLoop {
                                 .as_ref()
                                 .map(|snapshot| factory_stop_marker(&snapshot.settings));
                             if let Some(snapshot) = state.snapshot.as_mut() {
-                                apply_domain_event(snapshot, raw);
+                                snapshot_changed |=
+                                    apply_domain_event(snapshot, raw) == AppliedEvent::Applied;
                             }
                             let next_stop = state
                                 .snapshot
@@ -823,7 +823,8 @@ impl RealtimeLoop {
                             }
                             auto_retry_changed = true;
                         } else if let Some(snapshot) = state.snapshot.as_mut() {
-                            apply_domain_event(snapshot, raw);
+                            snapshot_changed |=
+                                apply_domain_event(snapshot, raw) == AppliedEvent::Applied;
                         }
                         extra_notices.extend(classify_realtime_event_notices(raw));
                         if matches!(
@@ -846,6 +847,7 @@ impl RealtimeLoop {
                             .count();
                     }
                     next_last_seq = state.last_seq;
+                    snapshot_changed || inbox_changed
                 });
                 if let Ok(mut c) = self.continuity.lock() {
                     c.record_read_cursor(Some(next_last_seq), None, None, true);

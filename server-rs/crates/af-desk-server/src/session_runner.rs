@@ -2147,7 +2147,7 @@ pub fn extract_cli_error(
     stderr: &str,
     exit_code: Option<i32>,
 ) -> (&'static str, String) {
-    let error = classify_cli_turn_error(provider, stdout, stderr, exit_code);
+    let error = classify_cli_turn_error(provider, stdout, stderr, exit_code, &[]);
     (error.code, error.message)
 }
 
@@ -7376,6 +7376,7 @@ mod file_stream_tests {
                 crate::providers::StartupTimeout::Standard,
                 crate::providers::drivers::TurnHandles {
                     provider_label: "claude",
+                    disabled_providers: &[],
                     heartbeat_interval: std::time::Duration::from_secs(1),
                     usage_sink: None,
                     file_sink: None,
@@ -8672,6 +8673,8 @@ async fn run_gated_session_turn_attempt(
             "session_turn_attempt",
         )
         .unwrap_or_else(|| read_settings_json(&gate_data_dir));
+        let disabled_providers =
+            af_desk_db::settings::disabled_providers_from_settings(&fresh_settings);
         let fresh_raw = resolve_raw_session_autonomy_on_db(d, &fresh_settings, &fresh_session);
         let fresh_autonomy = crate::policy_shadow::build_session_autonomy_input(
             d,
@@ -8707,40 +8710,43 @@ async fn run_gated_session_turn_attempt(
             &gate_provider,
             gate_account.as_deref(),
         )?;
-        Ok(crate::policy_shadow::enforce_provider_policy_with_stop(
-            crate::policy_shadow::ProviderPolicyStopParams {
-                stop: af_protocol::policy::StopInput {
-                    host_mode,
-                    estop: estop_fenced,
-                    scope_paused,
-                    project_paused,
+        Ok((
+            crate::policy_shadow::enforce_provider_policy_with_stop(
+                crate::policy_shadow::ProviderPolicyStopParams {
+                    stop: af_protocol::policy::StopInput {
+                        host_mode,
+                        estop: estop_fenced,
+                        scope_paused,
+                        project_paused,
+                    },
+                    data_dir: &gate_data_dir,
+                    provider_contract: crate::policy_shadow::provider_contract_input_on_db(
+                        d,
+                        &gate_provider,
+                        gate_account.as_deref(),
+                    ),
+                    requested_provider: &gate_provider,
+                    requested_model: gate_model.as_deref(),
+                    requested_account: gate_account.as_deref(),
+                    account_ready,
+                    backup_accounts: Vec::new(),
+                    write_targets,
+                    autonomy: fresh_autonomy,
                 },
-                data_dir: &gate_data_dir,
-                provider_contract: crate::policy_shadow::provider_contract_input_on_db(
-                    d,
-                    &gate_provider,
-                    gate_account.as_deref(),
-                ),
-                requested_provider: &gate_provider,
-                requested_model: gate_model.as_deref(),
-                requested_account: gate_account.as_deref(),
-                account_ready,
-                backup_accounts: Vec::new(),
-                write_targets,
-                autonomy: fresh_autonomy,
-            },
+            ),
+            disabled_providers,
         ))
     })
     .await;
-    let enforced = match policy_check {
-        Ok(Ok(enforced)) => enforced,
-        Ok(Err(reason)) if !reason.is_stop_reason() => {
+    let (enforced, disabled_providers) = match policy_check {
+        Ok((Ok(enforced), disabled_providers)) => (enforced, disabled_providers),
+        Ok((Err(reason), _)) if !reason.is_stop_reason() => {
             return GatedSessionAttemptOutcome::Finished(Box::new(Err(CliTurnError::new(
                 reason.as_str(),
                 crate::policy_shadow::stop_deny_message(reason),
             ))));
         }
-        Ok(Err(reason)) => {
+        Ok((Err(reason), _)) => {
             return GatedSessionAttemptOutcome::PolicyDenied(
                 crate::policy_shadow::StopEnforceError::Denied(reason),
             );
@@ -8787,6 +8793,7 @@ async fn run_gated_session_turn_attempt(
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let handles = TurnHandles {
         provider_label: ctx.provider_label,
+        disabled_providers: &disabled_providers,
         heartbeat_interval: ctx.heartbeat_interval,
         usage_sink: Some(Arc::clone(ctx.usage_sink)),
         file_sink: Some(Arc::clone(ctx.file_sink)),
@@ -9080,7 +9087,7 @@ fn sync_subagent_item_search_on_conn(
     item_id: &str,
     item: &Value,
 ) -> Result<(), DbError> {
-    use af_desk_db::rusqlite::{OptionalExtension, params};
+    use af_desk_db::rusqlite::OptionalExtension;
 
     let has_table: bool = conn
         .query_row(
@@ -9103,41 +9110,7 @@ fn sync_subagent_item_search_on_conn(
         }
     }
     let text = parts.join("\n");
-    if text.is_empty() {
-        return Ok(());
-    }
-    let existing_id: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM item_search WHERE session_id = ?1 AND item_id = ?2 LIMIT 1",
-            params![session_id, item_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(id) = existing_id {
-        conn.execute(
-            "UPDATE item_search SET text = ?2 WHERE id = ?1 AND text IS NOT ?2",
-            params![id, text],
-        )?;
-        return Ok(());
-    }
-    let item_rowid: Option<i64> = conn
-        .query_row(
-            "SELECT rowid FROM items WHERE session_id = ?1 AND id = ?2 LIMIT 1",
-            params![session_id, item_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(rowid) = item_rowid {
-        conn.execute(
-            "INSERT INTO item_search (id, session_id, item_id, text) \
-             SELECT CASE WHEN EXISTS (SELECT 1 FROM item_search WHERE id = ?1) \
-                         THEN (SELECT COALESCE(MAX(id), 0) + 1 FROM item_search) \
-                         ELSE ?1 END, \
-                    ?2, ?3, ?4",
-            params![rowid, session_id, item_id, text],
-        )?;
-    }
-    Ok(())
+    af_desk_db::write_sessions::upsert_item_search_text_on_conn(conn, session_id, item_id, &text)
 }
 
 fn parse_persisted_subagent_stats(val: &Value) -> Option<NormalizedSubagentStats> {
@@ -11293,7 +11266,9 @@ pub fn spawn_session_turn_with_provenance(
                                 scope: "session",
                                 reason,
                                 from: &from_meta,
-                                to: Some(&to_meta),
+                                to: crate::account_failover::FailoverEventTarget::Switched(
+                                    &to_meta,
+                                ),
                                 resets_at: None,
                                 target_id: &sid_ev,
                                 project_id: proj_ev.as_deref(),
@@ -11311,6 +11286,7 @@ pub fn spawn_session_turn_with_provenance(
                     earliest_resets_at,
                     from_account_id,
                     from_label,
+                    disabled_providers,
                 }) => {
                     if code == "usage_limit_reached" {
                         let sid_ev = session.id.clone();
@@ -11329,7 +11305,9 @@ pub fn spawn_session_turn_with_provenance(
                                     scope: "session",
                                     reason: "all_exhausted",
                                     from: &from_meta,
-                                    to: None,
+                                    to: crate::account_failover::FailoverEventTarget::Exhausted {
+                                        disabled_providers: &disabled_providers,
+                                    },
                                     resets_at: rst_ev.as_deref(),
                                     target_id: &sid_ev,
                                     project_id: proj_ev.as_deref(),
@@ -13274,7 +13252,9 @@ pub fn spawn_session_turn_with_provenance(
                                 scope: "session",
                                 reason: "usage_limit_reached_next_turn_reseed",
                                 from: &from_meta,
-                                to: Some(&to_meta),
+                                to: crate::account_failover::FailoverEventTarget::Switched(
+                                    &to_meta,
+                                ),
                                 resets_at: rst.as_deref(),
                                 target_id: &sid,
                                 project_id: proj_ev.as_deref(),
@@ -13318,6 +13298,7 @@ pub fn spawn_session_turn_with_provenance(
                 let mut cur_scope = first_limit_scope.clone();
                 let mut cur_earliest_reset = first_reset.clone();
                 let mut cur_label: Option<String> = None;
+                let mut cur_disabled_providers: Vec<String> = Vec::new();
                 let mut all_limited = false;
                 let mut first_from_meta: Option<crate::account_failover::FailoverEndpointMeta> =
                     None;
@@ -13369,6 +13350,7 @@ pub fn spawn_session_turn_with_provenance(
                         break;
                     };
                     cur_label = plan.current_label.clone();
+                    cur_disabled_providers = plan.disabled_providers.clone();
                     match plan.selection {
                         crate::account_failover::BackupSelectionOutcome::Selected(backup) => {
                             let ver_check = run_db(&db, {
@@ -13799,7 +13781,7 @@ pub fn spawn_session_turn_with_provenance(
                                                                         scope: "session",
                                                                         reason: "usage_limit_reached_next_turn_reseed",
                                                                         from: &from_meta,
-                                                                        to: Some(&to_meta),
+                                                                        to: crate::account_failover::FailoverEventTarget::Switched(&to_meta),
                                                                         resets_at: rst_ns.as_deref(),
                                                                         target_id: &sid_ns,
                                                                         project_id: proj_ns.as_deref(),
@@ -13823,7 +13805,9 @@ pub fn spawn_session_turn_with_provenance(
                                                                     scope: "session",
                                                                     reason: "all_exhausted",
                                                                     from: &from_meta,
-                                                                    to: None,
+                                                                    to: crate::account_failover::FailoverEventTarget::Exhausted {
+                                                                        disabled_providers: &next_plan.disabled_providers,
+                                                                    },
                                                                     resets_at: earliest_resets_at.as_deref().or(rst_ns.as_deref()),
                                                                     target_id: &sid_ns,
                                                                     project_id: proj_ns.as_deref(),
@@ -13833,16 +13817,17 @@ pub fn spawn_session_turn_with_provenance(
                                                         }
                                                         _ => {}
                                                     }
-                                                    Ok(next_plan.selection)
+                                                    Ok((next_plan.selection, next_plan.disabled_providers))
                                                 })
                                                 .await;
-                                                if let Ok(crate::account_failover::BackupSelectionOutcome::AllBackupsLimited {
+                                                if let Ok((crate::account_failover::BackupSelectionOutcome::AllBackupsLimited {
                                                     attempted_account_ids,
                                                     earliest_resets_at,
-                                                }) = post_se_plan
+                                                }, next_disabled)) = post_se_plan
                                                 {
                                                     all_limited = true;
                                                     attempted = attempted_account_ids;
+                                                    cur_disabled_providers = next_disabled;
                                                     cur_earliest_reset = crate::account_failover::earliest_rfc3339(
                                                         cur_earliest_reset.as_deref(),
                                                         earliest_resets_at.as_deref(),
@@ -13900,13 +13885,16 @@ pub fn spawn_session_turn_with_provenance(
                             let sid_ev = session.id.clone();
                             let proj_ev = session.project_id.clone();
                             let rst_ev = cur_earliest_reset.clone();
+                            let disabled_ev = cur_disabled_providers.clone();
                             let _ = run_db(&db, move |d| {
                                 let payload = crate::account_failover::build_failover_event_payload(
                                     &crate::account_failover::FailoverEventInput {
                                         scope: "session",
                                         reason: "all_exhausted",
                                         from: &from_meta,
-                                        to: None,
+                                        to: crate::account_failover::FailoverEventTarget::Exhausted {
+                                            disabled_providers: &disabled_ev,
+                                        },
                                         resets_at: rst_ev.as_deref(),
                                         target_id: &sid_ev,
                                         project_id: proj_ev.as_deref(),
@@ -13952,6 +13940,7 @@ pub fn spawn_session_turn_with_provenance(
                         crate::account_failover::format_all_backups_limited_message(
                             provider.id(),
                             cur_earliest_reset.as_deref(),
+                            &cur_disabled_providers,
                         )
                     });
                     limit_failover_terminal = Some((
@@ -14583,7 +14572,7 @@ pub fn spawn_session_turn_with_provenance(
                                                 scope: "session",
                                                 reason: "usage_limit_reached",
                                                 from: &origin_meta,
-                                                to: Some(&to_meta),
+                                                to: crate::account_failover::FailoverEventTarget::Switched(&to_meta),
                                                 resets_at: origin_reset.as_deref(),
                                                 target_id: &sid,
                                                 project_id: proj.as_deref(),
@@ -15028,6 +15017,7 @@ enum PreTurnRotationDecision {
         earliest_resets_at: Option<String>,
         from_account_id: Option<String>,
         from_label: Option<String>,
+        disabled_providers: Vec<String>,
     },
 }
 
@@ -15059,7 +15049,9 @@ fn prepare_owner_rotation_at_turn_start(
     let probes = crate::account_selection::read_probes_map(data_dir);
     crate::account_failover::merge_probe_snapshots_into_accounts(&mut accounts, &probes);
     let windows = d.usage_limits().map(|r| r.windows).unwrap_or_default();
-    let settings = af_desk_db::settings::read_account_failover_settings_from_dir(data_dir);
+    let settings_json = af_desk_db::read_settings_json(data_dir);
+    let settings = af_desk_db::settings::read_account_failover_settings(&settings_json);
+    let disabled_providers = af_desk_db::settings::disabled_providers_from_settings(&settings_json);
     let caps = crate::account_failover::provider_account_capabilities_for(provider);
     let now_ms = chrono::Utc::now().timestamp_millis();
     let class_b_disabled = crate::account_failover::is_class_b_account_failover_disabled();
@@ -15165,10 +15157,12 @@ fn prepare_owner_rotation_at_turn_start(
                     message: crate::account_failover::format_all_backups_limited_message(
                         provider,
                         earliest_resets_at.as_deref(),
+                        &disabled_providers,
                     ),
                     earliest_resets_at,
                     from_account_id: current_account_id.map(ToString::to_string),
                     from_label: current_label,
+                    disabled_providers,
                 });
             }
             _ => {
@@ -15191,10 +15185,12 @@ fn prepare_owner_rotation_at_turn_start(
                             message: crate::account_failover::format_all_backups_limited_message(
                                 provider,
                                 rst.as_deref(),
+                                &disabled_providers,
                             ),
                             earliest_resets_at: rst,
                             from_account_id: current_account_id.map(ToString::to_string),
                             from_label: current_label,
+                            disabled_providers,
                         });
                     }
                     return Ok(PreTurnRotationDecision::StopHonest {
@@ -15203,6 +15199,7 @@ fn prepare_owner_rotation_at_turn_start(
                         earliest_resets_at: None,
                         from_account_id: current_account_id.map(ToString::to_string),
                         from_label: current_label,
+                        disabled_providers,
                     });
                 }
             }
@@ -15578,10 +15575,11 @@ mod tests {
             r#"{"error":{"status":429,"message":"rate limit","resets_at":"2026-11-30T00:00:00Z"}}"#,
             "",
             Some(0),
+            &[],
         );
         assert_eq!(error.code, "usage_limit_reached");
         assert_eq!(error.resets_at.as_deref(), Some("2026-11-30T00:00:00Z"));
-        let unknown = classify_cli_turn_error("agy", "", "quota exceeded", Some(1));
+        let unknown = classify_cli_turn_error("agy", "", "quota exceeded", Some(1), &[]);
         assert_eq!(unknown.code, "usage_limit_reached");
         assert_eq!(unknown.resets_at, None);
     }
@@ -16495,6 +16493,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             &transport,
             crate::providers::drivers::TurnHandles {
                 provider_label: "codex",
+                disabled_providers: &[],
                 heartbeat_interval: std::time::Duration::from_millis(30),
                 usage_sink: None,
                 file_sink: None,
@@ -16597,6 +16596,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 &transport,
                 crate::providers::drivers::TurnHandles {
                     provider_label: "codex",
+                    disabled_providers: &[],
                     heartbeat_interval: std::time::Duration::from_millis(25),
                     usage_sink: None,
                     file_sink: None,
@@ -16746,6 +16746,7 @@ done
             &transport,
             crate::providers::drivers::TurnHandles {
                 provider_label: "agy",
+                disabled_providers: &[],
                 heartbeat_interval: std::time::Duration::from_millis(20),
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: None,
@@ -16889,6 +16890,7 @@ done
             &transport,
             crate::providers::drivers::TurnHandles {
                 provider_label: "agy",
+                disabled_providers: &[],
                 heartbeat_interval: std::time::Duration::from_millis(50),
                 usage_sink: None,
                 file_sink: None,
@@ -18320,6 +18322,7 @@ exit 0\n",
                 &transport,
                 crate::providers::drivers::TurnHandles {
                     provider_label: "claude",
+                    disabled_providers: &[],
                     heartbeat_interval: std::time::Duration::from_millis(50),
                     usage_sink: None,
                     file_sink: None,
@@ -21318,13 +21321,17 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     "",
                     stderr,
                     Some(1),
+                    &[],
                 ))
             };
             assert_eq!(real.map(retried), [true, true], "{provider}");
             assert!(!retried(path), "{provider}");
         }
         let acp_retried = |raw: &str| {
-            super::is_transient_retryable_turn_error(&crate::agy_acp::classify_acp_error_text(raw))
+            super::is_transient_retryable_turn_error(&crate::agy_acp::classify_acp_error_text(
+                raw,
+                &[],
+            ))
         };
         assert_eq!(real.map(acp_retried), [true, true]);
         assert!(!acp_retried(path));
@@ -21402,7 +21409,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
     fn classify_cli_turn_error_detects_codex_unsupported_model() {
         let stderr =
             "The 'gpt-6.2-astra' model is not supported when using Codex with a ChatGPT account.";
-        let err = super::classify_cli_turn_error("codex", "", stderr, Some(1));
+        let err = super::classify_cli_turn_error("codex", "", stderr, Some(1), &[]);
         assert_eq!(err.code, "unsupported_model");
         assert!(
             err.message.contains("gpt-6.2-astra") && err.message.contains("지원되지 않습니다"),
@@ -21415,6 +21422,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "User text discussing model not found in docs",
             "",
             Some(1),
+            &[],
         );
         assert_eq!(stdout_only.code, "cli_exit_nonzero");
     }
@@ -21422,7 +21430,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
     #[test]
     fn classify_cli_turn_error_auth_fixtures() {
         let codex_logged_out =
-            super::classify_cli_turn_error("codex", "Not logged in", "", Some(1));
+            super::classify_cli_turn_error("codex", "Not logged in", "", Some(1), &[]);
         assert_eq!(codex_logged_out.code, "auth_required");
 
         let rate_limit_wins_over_auth = super::classify_cli_turn_error(
@@ -21430,11 +21438,17 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "Not logged in",
             "HTTP 429 rate limit exceeded",
             Some(1),
+            &[],
         );
         assert_eq!(rate_limit_wins_over_auth.code, "usage_limit_reached");
 
-        let generic =
-            super::classify_cli_turn_error("codex", "", "unexpected internal failure", Some(1));
+        let generic = super::classify_cli_turn_error(
+            "codex",
+            "",
+            "unexpected internal failure",
+            Some(1),
+            &[],
+        );
         assert_eq!(generic.code, "cli_exit_nonzero");
     }
 

@@ -9,6 +9,7 @@ import { providerAvailability } from "@/components/composer/model-picker/logic";
 import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { KillSwitchButton } from "@/components/factory/kill-switch";
 import { ProviderCliUpdatePanel } from "@/components/setup/provider-cli-update-panel";
+import { useBotsStatus } from "@/components/shell/bots-status";
 import { Button, Input } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -65,10 +66,17 @@ function GlobalStopSettingRow() {
 function StopAllSettingRow() {
   const { t } = useI18n();
   const open = useUiStore((s) => s.setStopAllOpen);
+  const botsStatus = useBotsStatus();
+  const estopActive = botsStatus.data?.estop === true;
+  const statusFailed = botsStatus.isError;
+  if (!estopActive && !statusFailed) return null;
   return (
-    <SettingRow label={t("stopAll.title")} help={t("stopAll.help")}>
+    <SettingRow
+      label={t(estopActive ? "stopAll.activeTitle" : "stopAll.statusFailed")}
+      help={t(statusFailed ? "stopAll.statusFailedBody" : "stopAll.activeBody")}
+    >
       <Button type="button" variant="outline" size="xs" onClick={() => open(true)}>
-        {t("stopAll.open")}
+        {t(estopActive ? "ambient.releaseEstop" : "stopAll.retry")}
       </Button>
     </SettingRow>
   );

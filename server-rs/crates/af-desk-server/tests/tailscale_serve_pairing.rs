@@ -64,6 +64,31 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
     }
 }
 
+async fn spawn_server_with_port_retry(
+    data_dir: &Path,
+    lock_dir: &Path,
+    port: u16,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    const MAX_ATTEMPTS: usize = 20;
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut restart_cfg = test_config(data_dir, lock_dir);
+        restart_cfg.port = port;
+        match spawn_server(restart_cfg, None).await {
+            Ok(server) => return Ok(server),
+            Err(err)
+                if attempt + 1 < MAX_ATTEMPTS
+                    && err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop returns on success, non-AddrInUse error, or final attempt")
+}
+
 fn write_executable_script(path: &Path, script: &str) {
     fs::write(path, script).expect("write stub script");
     let mut perms = fs::metadata(path).expect("stat").permissions();
@@ -2161,8 +2186,58 @@ async fn mobile_device_persistence_atomicity_serialization_and_500_on_write_erro
     let _ = fs::remove_dir_all(&root);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write_error() {
+    struct RemoteAccessLockHold {
+        release_tx: Option<std::sync::mpsc::SyncSender<()>>,
+        released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        holder: Option<tokio::task::JoinHandle<()>>,
+    }
+    impl RemoteAccessLockHold {
+        async fn acquire(
+            b2: std::sync::Arc<af_desk_server::routes_batch2::Batch2State>,
+            hold_for: Duration,
+        ) -> Self {
+            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let released_bg = std::sync::Arc::clone(&released);
+            let holder = tokio::task::spawn_blocking(move || {
+                b2.with_remote_access_lock(|| {
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.recv_timeout(hold_for);
+                    released_bg.store(true, std::sync::atomic::Ordering::Release);
+                });
+            });
+            tokio::time::timeout(Duration::from_secs(2), locked_rx)
+                .await
+                .expect("lock acquire timed out")
+                .expect("lock acquired");
+            Self {
+                release_tx: Some(release_tx),
+                released,
+                holder: Some(holder),
+            }
+        }
+        fn is_released(&self) -> bool {
+            self.released.load(std::sync::atomic::Ordering::Acquire)
+        }
+        async fn release(mut self) {
+            if let Some(tx) = self.release_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(holder) = self.holder.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(3), holder).await;
+            }
+        }
+    }
+    impl Drop for RemoteAccessLockHold {
+        fn drop(&mut self) {
+            if let Some(tx) = self.release_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
     let root = temp_dir("revoked-lists-restart");
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
@@ -2238,6 +2313,48 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
         .expect("spawn server 1");
     let port = srv.port();
 
+    {
+        let (base_st, base_body) = send_http_with_headers(
+            port,
+            "GET",
+            "/api/snapshot",
+            None,
+            Some("cds_invalid"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(base_st, StatusCode::UNAUTHORIZED);
+        assert_eq!(base_body["error"]["code"], "unauthorized");
+
+        let lock = RemoteAccessLockHold::acquire(
+            std::sync::Arc::clone(&srv.state().batch2_state),
+            Duration::from_secs(2),
+        )
+        .await;
+        let (st, body) = tokio::time::timeout(
+            Duration::from_secs(1),
+            send_http_with_headers(
+                port,
+                "GET",
+                "/api/snapshot",
+                None,
+                Some("cds_invalid"),
+                &[],
+                None,
+            ),
+        )
+        .await
+        .expect("401 must not wait on remote_access_lock when cleanup queues are empty");
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["error"]["code"], "unauthorized");
+        assert!(
+            !lock.is_released(),
+            "401 returned only after remote_access_lock was released"
+        );
+        lock.release().await;
+    }
+
     let mut phones = Vec::new();
     for idx in 0..4 {
         let bio = (idx == 0).then_some("test-pub-key-old");
@@ -2274,6 +2391,9 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     readonly_dir.set_mode(0o555);
     fs::set_permissions(&data_dir, readonly_dir).expect("chmod readonly");
 
+    srv.state()
+        .batch2_state
+        .record_expired_mobile_device_ids(vec![phones[0].0.clone()]);
     let (st, revoke_one_err) = send_http_with_headers(
         port,
         "DELETE",
@@ -2286,6 +2406,16 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     .await;
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(revoke_one_err["error"]["code"], "storage_write_failed");
+    assert!(
+        !srv.state()
+            .batch2_state
+            .has_pending_expired_or_revoked_cleanup(true)
+    );
+    assert!(
+        srv.state()
+            .batch2_state
+            .has_pending_expired_or_revoked_cleanup(false)
+    );
 
     let (st, _) = send_http_with_headers(
         port,
@@ -2380,9 +2510,7 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     )
     .expect("write remote-access with legacy");
 
-    let mut restart_cfg = test_config(&data_dir, &lock_dir);
-    restart_cfg.port = port;
-    let srv: RunningServer = spawn_server(restart_cfg, None)
+    let srv: RunningServer = spawn_server_with_port_retry(&data_dir, &lock_dir, port)
         .await
         .expect("spawn server 2");
     let port = srv.port();
@@ -2569,9 +2697,7 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     );
 
     srv.shutdown().await;
-    let mut restart_cfg_ro = test_config(&data_dir, &lock_dir);
-    restart_cfg_ro.port = port;
-    let ro_boot_err = spawn_server(restart_cfg_ro, None)
+    let ro_boot_err = spawn_server_with_port_retry(&data_dir, &lock_dir, port)
         .await
         .err()
         .expect("readonly data_dir blocks server.json write on restart");
@@ -2599,9 +2725,7 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
             .any(|d| d["id"].as_str() == Some(legacy_id.as_str()))
     );
 
-    let mut restart_cfg_2 = test_config(&data_dir, &lock_dir);
-    restart_cfg_2.port = port;
-    let srv: RunningServer = spawn_server(restart_cfg_2, None)
+    let srv: RunningServer = spawn_server_with_port_retry(&data_dir, &lock_dir, port)
         .await
         .expect("spawn server 3");
     let port = srv.port();
@@ -2651,6 +2775,81 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
         listed_device_ids(port, "/api/mobile/devices").await,
         vec![fresh.0.clone()]
     );
+
+    let race_phone = pair_phone(port, "virt-phone-race", "Race Phone", None).await;
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+        let lock = RemoteAccessLockHold::acquire(
+            std::sync::Arc::clone(&srv.state().batch2_state),
+            Duration::from_secs(2),
+        )
+        .await;
+        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel::<()>();
+        let put_task = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect PUT /api/network");
+            let payload = r#"{"enabled":false}"#;
+            let raw_req = format!(
+                "PUT /api/network HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Authorization: Bearer {TEST_TOKEN}\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\
+                 \r\n\
+                 {payload}",
+                payload.len()
+            );
+            stream
+                .write_all(raw_req.as_bytes())
+                .await
+                .expect("write PUT /api/network");
+            stream.flush().await.expect("flush PUT /api/network");
+            let _ = sent_tx.send(());
+            let mut buf = Vec::new();
+            stream
+                .read_to_end(&mut buf)
+                .await
+                .expect("read PUT /api/network response");
+            buf
+        });
+        tokio::time::timeout(Duration::from_secs(1), sent_rx)
+            .await
+            .expect("PUT request send timed out")
+            .expect("PUT request flushed");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        db.disconnect_mobile_devices_and_hold(std::slice::from_ref(&race_phone.0))
+            .expect("db revoke race phone");
+        drop(db);
+        assert!(
+            !lock.is_released(),
+            "race lock expired before DB revoke committed"
+        );
+        lock.release().await;
+        let raw_resp = tokio::time::timeout(Duration::from_secs(2), put_task)
+            .await
+            .expect("PUT /api/network timed out")
+            .expect("put race join");
+        let resp_text = String::from_utf8(raw_resp).expect("utf8 PUT response");
+        let (head, body_str) = resp_text
+            .split_once("\r\n\r\n")
+            .expect("HTTP header/body split");
+        assert!(
+            head.starts_with("HTTP/1.1 200 "),
+            "PUT race failed: {resp_text}"
+        );
+        let put_race: Value = serde_json::from_str(body_str).expect("parse PUT race json");
+        let race_ids: Vec<&str> = put_race["devices"]
+            .as_array()
+            .expect("put race devices")
+            .iter()
+            .filter_map(|d| d["id"].as_str())
+            .collect();
+        assert_eq!(race_ids, vec![fresh.0.as_str()]);
+    }
 
     let mut readonly_dir = fs::metadata(&data_dir).expect("stat").permissions();
     readonly_dir.set_mode(0o555);
@@ -2794,29 +2993,11 @@ async fn server_boot_defers_remote_access_cleanup_when_file_is_immutable() {
 
     srv.shutdown().await;
 
-    let mut srv_opt = None;
-    for attempt in 0..20 {
-        let mut restart_cfg = test_config(&data_dir, &lock_dir);
-        restart_cfg.port = port;
-        match spawn_server(restart_cfg, None).await {
-            Ok(s) => {
-                srv_opt = Some(s);
-                break;
-            }
-            Err(err)
-                if attempt < 19
-                    && err
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) =>
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(err) => {
-                panic!("boot must succeed when only remote-access.json is immutable: {err}")
-            }
-        }
-    }
-    let srv: RunningServer = srv_opt.expect("restarted server");
+    let srv: RunningServer = spawn_server_with_port_retry(&data_dir, &lock_dir, port)
+        .await
+        .unwrap_or_else(|err| {
+            panic!("boot must succeed when only remote-access.json is immutable: {err}")
+        });
     let port = srv.port();
 
     let server_json: Value = serde_json::from_str(

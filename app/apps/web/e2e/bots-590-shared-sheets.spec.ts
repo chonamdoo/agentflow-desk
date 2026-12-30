@@ -115,9 +115,13 @@ async function seedTwoBots(page: Page, server: Awaited<ReturnType<typeof startE2
       instructionsMd: "Answer briefly.",
     });
   }
+  await api("bots/rooms", {
+    name: "보존 그룹방",
+    members: ["alpha-sheet-bot", "beta-sheet-bot"],
+  });
 }
 
-test("bot pause is scoped to the confirmed target and writes nothing on cancellation", async ({
+test("bot pause and delete are scoped to the confirmed target and preserve non-target bots and rooms", async ({
   page,
 }) => {
   const server = await startE2eServer({
@@ -134,10 +138,13 @@ test("bot pause is scoped to the confirmed target and writes nothing on cancella
       if (req.method() === "PATCH" && path.startsWith("/api/bots/")) changes.push(path);
     });
     await expect(page.getByTestId("bot-guidance-toggle-state-btn")).toHaveCount(0);
+    await expect(page.getByTestId("ambient-estop-btn")).toHaveCount(0);
     await page.getByTestId("ambient-actions").click();
     const headerMenu = page.getByRole("menu");
     await expect(headerMenu.getByText("이 봇 멈추기")).toHaveCount(0);
-    await expect(headerMenu.getByText("다시 켜기")).toHaveCount(0);
+    await expect(headerMenu.getByText("전체 봇 멈춤")).toHaveCount(0);
+    await expect(headerMenu.getByRole("menuitem", { name: "봇 일시 정지" })).toBeVisible();
+    await expect(headerMenu.getByRole("menuitem", { name: "봇 삭제" })).toBeVisible();
     await expect(headerMenu.getByRole("menuitem", { name: "봇 설정" })).toBeVisible();
     await headerMenu.getByRole("menuitem", { name: "봇 설정" }).click();
     await expect(page.getByTestId("bot-inspector")).toBeVisible();
@@ -145,19 +152,47 @@ test("bot pause is scoped to the confirmed target and writes nothing on cancella
     await page.getByTestId("toggle-inspector-btn").click();
     await expect(page.getByTestId("bot-inspector")).toBeHidden();
 
-    await page.locator('a[href="/bots/beta-sheet-bot"]').first().click({ button: "right" });
+    const betaLink = page.locator('a[href="/bots/beta-sheet-bot"]').first();
+    await betaLink.click({ button: "right" });
     const ctxMenu = page.getByTestId("ds-context-menu");
     await expect(ctxMenu).toBeVisible();
-    await expect(ctxMenu.getByText("이 봇 멈추기")).toHaveCount(0);
-    await expect(ctxMenu.getByText("다시 켜기")).toHaveCount(0);
+    await expect(ctxMenu.getByRole("menuitem", { name: "봇 설정" })).toBeVisible();
+    await expect(ctxMenu.getByRole("menuitem", { name: "봇 일시 정지" })).toBeVisible();
+    await expect(ctxMenu.getByRole("menuitem", { name: "봇 삭제" })).toBeVisible();
     await expect(ctxMenu.getByText("대화 열기")).toBeVisible();
-    await page.keyboard.press("Escape");
+    await ctxMenu.getByRole("menuitem", { name: "봇 일시 정지" }).click();
+    const sheet = page.getByTestId("bot-pause-dialog");
+    await expect(sheet).toContainText("beta-sheet-bot");
+    await sheet.getByTestId("bot-pause-cancel").click();
+    await expect(sheet).toBeHidden();
+    expect(changes).toEqual([]);
+
+    await betaLink.focus();
+    await page.keyboard.press("Shift+F10");
+    await expect(ctxMenu).toBeVisible();
+    await ctxMenu.getByRole("menuitem", { name: "봇 일시 정지" }).click();
+    await expect(sheet).toContainText("beta-sheet-bot");
+    await sheet.getByTestId("bot-pause-confirm").click();
+    await expect(sheet).toBeHidden();
+    await expect(
+      page.locator('a[href="/bots/beta-sheet-bot"] [data-bot-state]').first(),
+    ).toHaveAttribute("data-bot-state", "PAUSED");
+    await expect(
+      page.locator('a[href="/bots/alpha-sheet-bot"] [data-bot-state]').first(),
+    ).toHaveAttribute("data-bot-state", "IDLE");
+    expect(changes).toEqual(["/api/bots/beta-sheet-bot"]);
+
+    await betaLink.click({ button: "right" });
+    await ctxMenu.getByRole("menuitem", { name: "봇 재개" }).click();
+    await expect(
+      page.locator('a[href="/bots/beta-sheet-bot"] [data-bot-state]').first(),
+    ).toHaveAttribute("data-bot-state", "IDLE");
+    changes.length = 0;
 
     await page.getByTestId("bot-guidance-settings-btn").click();
     await expect(page.getByTestId("bot-inspector")).toBeVisible();
     const toggle = page.getByTestId("inspector-toggle-bot-state");
     await expect(toggle).toBeFocused();
-    const sheet = page.getByTestId("bot-pause-dialog");
     await toggle.click();
     await assertSheetBoundsAndCloseHit(sheet, false);
     const initialTheme = await page.evaluate(() => ({
@@ -196,7 +231,7 @@ test("bot pause is scoped to the confirmed target and writes nothing on cancella
 
     await toggle.click();
     await sheet.getByTestId("bot-pause-confirm").click();
-    await expect(toggle).toHaveText("다시 켜기");
+    await expect(toggle).toHaveText("봇 재개");
     expect(changes).toEqual(["/api/bots/alpha-sheet-bot"]);
     const response = await page.request.get(`${server.url}/api/bots`, {
       headers: { authorization: `Bearer ${server.token}` },
@@ -208,11 +243,13 @@ test("bot pause is scoped to the confirmed target and writes nothing on cancella
         expect.objectContaining({ botId: "beta-sheet-bot", state: "active" }),
       ]),
     );
-    const alphaSidebarState = page.locator('a[href="/bots/alpha-sheet-bot"] [data-bot-state]').first();
+    const alphaSidebarState = page
+      .locator('a[href="/bots/alpha-sheet-bot"] [data-bot-state]')
+      .first();
     await expect(alphaSidebarState).toHaveAttribute("data-bot-state", "PAUSED");
 
     await toggle.click();
-    await expect(toggle).toHaveText("이 봇 멈추기");
+    await expect(toggle).toHaveText("봇 일시 정지");
     expect(changes).toEqual(["/api/bots/alpha-sheet-bot", "/api/bots/alpha-sheet-bot"]);
     const resumedResponse = await page.request.get(`${server.url}/api/bots`, {
       headers: { authorization: `Bearer ${server.token}` },
@@ -225,6 +262,58 @@ test("bot pause is scoped to the confirmed target and writes nothing on cancella
       ]),
     );
     await expect(alphaSidebarState).toHaveAttribute("data-bot-state", "IDLE");
+
+    const alphaSidebarLink = page.locator('a[href="/bots/alpha-sheet-bot"]').first();
+    await alphaSidebarLink.click({ button: "right" });
+    await ctxMenu.getByRole("menuitem", { name: "봇 설정" }).click();
+    await expect(page.getByTestId("bot-inspector")).toBeVisible();
+    await expect.poll(() => new URL(page.url()).searchParams.has("settings")).toBe(false);
+    await page.getByTestId("toggle-inspector-btn").click();
+    await expect(page.getByTestId("bot-inspector")).toBeHidden();
+
+    await alphaSidebarLink.click({ button: "right" });
+    await ctxMenu.getByRole("menuitem", { name: "봇 설정" }).click();
+    await expect(page.getByTestId("bot-inspector")).toBeVisible();
+    await expect.poll(() => new URL(page.url()).searchParams.has("settings")).toBe(false);
+    await page.getByTestId("toggle-inspector-btn").click();
+    await expect(page.getByTestId("bot-inspector")).toBeHidden();
+
+    await betaLink.click({ button: "right" });
+    await ctxMenu.getByRole("menuitem", { name: "봇 설정" }).click();
+    await expect(page).toHaveURL(/\/bots\/beta-sheet-bot$/);
+    await expect(page.getByTestId("bot-inspector")).toBeVisible();
+    await page.getByTestId("toggle-inspector-btn").click();
+    await expect(page.getByTestId("bot-inspector")).toBeHidden();
+    await page.reload();
+    await expect(page.getByTestId("bot-inspector")).toBeHidden();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${server.url}/`);
+    await page.getByTestId("mobile-nav-button").click();
+    const drawer = page.getByTestId("mobile-nav");
+    await expect(drawer).toBeVisible();
+    await drawer.getByTestId("sidebar-bot-menu-btn-beta-sheet-bot").click();
+    await expect(ctxMenu).toBeVisible();
+    await ctxMenu.getByRole("menuitem", { name: "봇 일시 정지" }).click();
+    await expect(sheet).toContainText("beta-sheet-bot");
+    await sheet.getByTestId("bot-pause-confirm").click();
+    await expect(sheet).toBeHidden();
+    await expect(
+      drawer.locator('a[href="/bots/beta-sheet-bot"] [data-bot-state]').first(),
+    ).toHaveAttribute("data-bot-state", "PAUSED");
+    await expect(
+      drawer.locator('a[href="/bots/alpha-sheet-bot"] [data-bot-state]').first(),
+    ).toHaveAttribute("data-bot-state", "IDLE");
+
+    const roomsRes = await page.request.get(`${server.url}/api/bots/rooms`, {
+      headers: { authorization: `Bearer ${server.token}` },
+    });
+    expect(roomsRes.status()).toBe(200);
+    expect((await roomsRes.json()).rooms).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "보존 그룹방", activeChainStatus: "idle" }),
+      ]),
+    );
   } finally {
     await server.stop();
   }

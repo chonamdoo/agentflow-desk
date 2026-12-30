@@ -110,6 +110,12 @@ path = "tests/entrypoints/run_ux_reliability_layout.rs"
 harness = false
 
 [[test]]
+name = "setup_first_run_real_server_journey"
+path = "tests/entrypoints/run_setup_first_run_real_server_journey.rs"
+harness = false
+required-features = ["gallery-observe"]
+
+[[test]]
 name = "setup_onboarding_layout"
 path = "tests/entrypoints/run_setup_onboarding_layout.rs"
 harness = false
@@ -360,4 +366,9 @@ harness = false
 [[test]]
 name = "nara_wave3_real_server_journey"
 path = "tests/entrypoints/run_nara_wave3_real_server_journey.rs"
+harness = false
+
+[[test]]
+name = "turn_jump_rail_layout"
+path = "tests/entrypoints/run_turn_jump_rail_layout.rs"
 harness = false
