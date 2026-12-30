@@ -54,8 +54,7 @@ use crate::session_runner::{CliInvocation, CliTurnInvocationInput};
 use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, InvocationTrace,
     ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsagePersistenceTarget,
-    UsageSnapshotSink, classify_cli_turn_error_with_disabled, compute_static_prefix_sha256,
-    emit_turn_progress,
+    UsageSnapshotSink, classify_cli_turn_error, compute_static_prefix_sha256, emit_turn_progress,
     format_conversation_handoff, format_utc_date_instruction, merge_activity_events,
     persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
 };
@@ -471,7 +470,7 @@ where
         Some(record) if out.stdout_truncated => record,
         _ => out.stdout.as_str(),
     };
-    let mut err = classify_cli_turn_error_with_disabled(
+    let mut err = classify_cli_turn_error(
         provider_label,
         error_output,
         &String::from_utf8_lossy(&out.stderr_bytes),
@@ -5075,6 +5074,7 @@ struct SubagentPoolResolution {
     max_concurrency: u8,
     failover_on_limit: bool,
     default_account_by_provider: BTreeMap<String, String>,
+    disabled_providers: Vec<String>,
 }
 
 impl SubagentPoolResolution {
@@ -5492,6 +5492,7 @@ fn resolve_subagent_pool_on_db(
         max_concurrency: config.max_concurrency.clamp(1, SUBAGENT_MAX_SLOTS as u8),
         failover_on_limit: config.failover_on_limit,
         default_account_by_provider,
+        disabled_providers: disabled,
     })
 }
 
@@ -5962,12 +5963,18 @@ async fn emit_bot_failover_realtime_event(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let target = match to_meta.as_ref() {
+        Some(to) => crate::account_failover::FailoverEventTarget::Switched(to),
+        None => crate::account_failover::FailoverEventTarget::Exhausted {
+            disabled_providers: &pool.disabled_providers,
+        },
+    };
     let payload = crate::account_failover::build_failover_event_payload(
         &crate::account_failover::FailoverEventInput {
             scope: "bot",
             reason,
             from: &from_meta,
-            to: to_meta.as_ref(),
+            to: target,
             resets_at,
             target_id: turn.bot_id(),
             project_id,

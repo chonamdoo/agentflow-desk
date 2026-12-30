@@ -1721,22 +1721,23 @@ fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
 
 #[tokio::test]
 async fn claude_429_json_on_exit_one_and_exit_zero_fails_cleanly_without_raw_json_leak() {
-    use af_desk_server::providers::SupportedProvider;
-
     let payload = r#"{"type":"result","subtype":"success","is_error":true,"duration_ms":25,"duration_api_ms":19,"num_turns":1,"result":"You've hit your weekly limit · resets Dec 1 at 1pm (Asia/Seoul)","session_id":"sess-429-leak","usage":{"input_tokens":0},"api_error_status":429,"api_error_type":"rate_limit_error","api_error":"usage_limit_reached","credential_expires_at":"2026-12-01T00:00:00Z"}"#;
-    let all_other_ids: Vec<&str> = SupportedProvider::ALL
-        .into_iter()
-        .map(SupportedProvider::id)
-        .filter(|id| *id != "claude")
-        .collect();
-    let cases: [(&str, i32, &[&str]); 4] = [
-        ("exit1", 1, &[]),
-        ("exit0", 0, &[]),
-        ("exit1-disabled-codex", 1, &["codex"]),
-        ("exit1-all-others-disabled", 1, &all_other_ids),
+    #[cfg(not(feature = "synthetic-provider"))]
+    const ALL_OTHER_IDS: &[&str] = &["codex", "agy", "grok"];
+    #[cfg(feature = "synthetic-provider")]
+    const ALL_OTHER_IDS: &[&str] = &["codex", "agy", "grok", "synthetic"];
+    #[cfg(not(feature = "synthetic-provider"))]
+    const CODEX_DISABLED_IDS: &[&str] = &["agy", "grok"];
+    #[cfg(feature = "synthetic-provider")]
+    const CODEX_DISABLED_IDS: &[&str] = &["agy", "grok", "synthetic"];
+    let cases: [(&str, i32, &[&str], &[&str]); 4] = [
+        ("exit1", 1, &[], ALL_OTHER_IDS),
+        ("exit0", 0, &[], ALL_OTHER_IDS),
+        ("exit1-disabled-codex", 1, &["codex"], CODEX_DISABLED_IDS),
+        ("exit1-all-others-disabled", 1, ALL_OTHER_IDS, &[]),
     ];
 
-    for (label, exit_code, disabled) in cases {
+    for (label, exit_code, disabled, expected_alternatives) in cases {
         let root = unique_temp_dir(&format!("claude-429-{label}"));
         let lock_dir = root.join("lock");
         let data_dir = root.join("data");
@@ -1813,11 +1814,6 @@ async fn claude_429_json_on_exit_one_and_exit_zero_fails_cleanly_without_raw_jso
         assert_eq!(items[1]["item"]["status"], "failed");
         assert_eq!(items[1]["item"]["error"]["code"], "usage_limit_reached");
 
-        let expected_alternatives: Vec<&str> = all_other_ids
-            .iter()
-            .copied()
-            .filter(|id| !disabled.contains(id))
-            .collect();
         let (st_api_snap, api_snap) = http_req(port, Method::GET, "/api/snapshot", None)
             .await
             .expect("get snapshot");
@@ -1842,7 +1838,7 @@ async fn claude_429_json_on_exit_one_and_exit_zero_fails_cleanly_without_raw_jso
                 !err_msg.contains("다른 프로바이더("),
                 "impossible switch hint in: {err_msg}"
             );
-            for id in &all_other_ids {
+            for id in ALL_OTHER_IDS {
                 assert!(
                     !err_msg.contains(*id),
                     "disabled provider {id} must not be suggested in: {err_msg}"

@@ -22,8 +22,8 @@ use crate::agy_account::resolve_user_home_dir;
 use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
 use crate::cli_output::{
     MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL,
-    classify_cli_turn_error_with_disabled, codex_startup_timeout_duration,
-    collect_rate_limits_from_value, extract_claude_or_agy_tool_events, inactivity_timeout_duration,
+    classify_cli_turn_error, codex_startup_timeout_duration, collect_rate_limits_from_value,
+    extract_claude_or_agy_tool_events, inactivity_timeout_duration,
 };
 use crate::cli_turn_types::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ParsedCliOutput,
@@ -1369,7 +1369,7 @@ where
             }
             let safe_result = claude_terminal.map(|v| v.to_string()).unwrap_or_default();
             let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-            let base = classify_cli_turn_error_with_disabled(
+            let base = classify_cli_turn_error(
                 provider_label,
                 &safe_result,
                 &stderr_text,
@@ -1414,7 +1414,7 @@ where
                 _ => stdout.as_str(),
             };
             let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-            let base = classify_cli_turn_error_with_disabled(
+            let base = classify_cli_turn_error(
                 provider_label,
                 error_output,
                 &stderr_text,

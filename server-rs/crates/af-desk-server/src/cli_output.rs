@@ -829,20 +829,17 @@ fn provider_display_label(provider: &str) -> &str {
 
 fn provider_switch_alternatives(provider: &str, disabled: &[String]) -> String {
     let current = SupportedProvider::from_id(provider).ok();
-    let mut alternatives = Vec::new();
-    for candidate in SupportedProvider::ALL {
-        if Some(candidate) == current {
-            continue;
-        }
-        let id = candidate.id();
-        if af_desk_db::is_provider_disabled(id, disabled) {
-            continue;
-        }
-        if !alternatives.contains(&id) {
-            alternatives.push(id);
-        }
-    }
-    alternatives.join(", ")
+    SupportedProvider::ALL
+        .into_iter()
+        .filter(|candidate| Some(*candidate) != current)
+        .map(SupportedProvider::id)
+        .filter(|id| !af_desk_db::is_provider_disabled(id, disabled))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(crate) fn has_provider_switch_alternative(provider: &str, disabled: &[String]) -> bool {
+    !provider_switch_alternatives(provider, disabled).is_empty()
 }
 
 fn provider_login_hint(provider: &str) -> Option<&'static str> {
@@ -1064,15 +1061,6 @@ pub fn classify_cli_turn_error(
     stdout: &str,
     stderr: &str,
     exit_code: Option<i32>,
-) -> CliTurnError {
-    classify_cli_turn_error_with_disabled(provider, stdout, stderr, exit_code, &[])
-}
-
-pub fn classify_cli_turn_error_with_disabled(
-    provider: &str,
-    stdout: &str,
-    stderr: &str,
-    exit_code: Option<i32>,
     disabled_providers: &[String],
 ) -> CliTurnError {
     let structured = find_structured_error_object(stdout)
@@ -1245,6 +1233,7 @@ mod tests {
             r#"{"type":"error","error":{"status":402,"code":"billing_error","message":"no subscription allowance / quota unavailable"}}"#,
             "",
             Some(1),
+            &[],
         );
         assert_eq!(billing_402.code, "billing_inactive");
 
@@ -1253,6 +1242,7 @@ mod tests {
             r#"{"type":"error","error":{"code":"no_allowance","message":"No subscription allowance for this CLI account"}}"#,
             "",
             Some(1),
+            &[],
         );
         assert_eq!(no_allowance.code, "billing_inactive");
 
@@ -1261,6 +1251,7 @@ mod tests {
             r#"{"type":"error","error":{"status":429,"code":"billing_error","message":"rate limit exceeded"}}"#,
             "",
             Some(1),
+            &[],
         );
         assert_eq!(rate_429.code, "usage_limit_reached");
 
@@ -1269,6 +1260,7 @@ mod tests {
             r#"{"type":"error","error":{"code":"billing_error","message":"HTTP 429 too many requests"}}"#,
             "",
             Some(1),
+            &[],
         );
         assert_eq!(plain_429.code, "usage_limit_reached");
 
@@ -1277,6 +1269,7 @@ mod tests {
             r#"{"type":"error","error":{"code":"billing_error","message":"quota api unavailable"}}"#,
             "",
             Some(1),
+            &[],
         );
         assert_eq!(combined_quota_unavail.code, "billing_inactive");
 
@@ -1293,6 +1286,7 @@ mod tests {
             r#"{"type":"error","error":{"status":400,"code":"unsupported_model","message":"The requested model is not supported"}}"#,
             "",
             Some(1),
+            &[],
         );
         assert_eq!(tagged.code, "unsupported_model");
 
@@ -1301,6 +1295,7 @@ mod tests {
             r#"{"type":"error","error":{"status":400,"code":"unsupported_model","message":"The requested model is not supported on your plan"}}"#,
             "",
             Some(1),
+            &[],
         );
         assert_eq!(tagged_plan_phrase.code, "unsupported_model");
 
@@ -1309,32 +1304,30 @@ mod tests {
             "",
             "The requested model is not supported",
             Some(1),
+            &[],
         );
         assert_eq!(plain_stderr.code, "unsupported_model");
     }
 
     #[test]
     fn usage_limit_message_excludes_disabled_providers_and_avoids_empty_parens() {
-        let all_others: Vec<String> = crate::providers::SupportedProvider::ALL
-            .into_iter()
-            .map(crate::providers::SupportedProvider::id)
-            .filter(|id| *id != "claude")
-            .map(ToString::to_string)
-            .collect();
+        #[cfg(not(feature = "synthetic-provider"))]
+        let expected_partial = "agy, grok";
+        #[cfg(feature = "synthetic-provider")]
+        let expected_partial = "agy, grok, synthetic";
+        #[cfg(not(feature = "synthetic-provider"))]
+        let all_others = ["codex", "agy", "grok"];
+        #[cfg(feature = "synthetic-provider")]
+        let all_others = ["codex", "agy", "grok", "synthetic"];
+
         let disabled_one = vec!["codex".to_string(), "codex".to_string()];
-        let expected_partial: Vec<&str> = all_others
-            .iter()
-            .map(String::as_str)
-            .filter(|id| *id != "codex")
-            .collect();
         let partial = super::format_usage_limit_message("claude-code", "limit", &disabled_one);
-        let expected_hint = format!(
-            "하단 모델 선택에서 다른 프로바이더({})나 계정으로 전환",
-            expected_partial.join(", ")
-        );
+        let expected_hint =
+            format!("하단 모델 선택에서 다른 프로바이더({expected_partial})나 계정으로 전환");
         assert!(partial.contains(&expected_hint), "unexpected: {partial}");
 
-        let empty = super::format_usage_limit_message("claude", "limit", &all_others);
+        let all_disabled: Vec<String> = all_others.into_iter().map(ToString::to_string).collect();
+        let empty = super::format_usage_limit_message("claude", "limit", &all_disabled);
         assert!(!empty.contains("()"), "empty parens in: {empty}");
         assert!(
             !empty.contains("다른 프로바이더("),
