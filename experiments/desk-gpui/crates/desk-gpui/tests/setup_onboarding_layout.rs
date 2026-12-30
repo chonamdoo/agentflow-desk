@@ -278,7 +278,7 @@ fn sample_setup_states() -> Vec<(&'static str, SetupViewState)> {
         status: Some(mixed_status.clone()),
         expanded_details: expanded_set,
         notice_message: Some("터미널에서 `claude login` 명령을 열었습니다.".to_string()),
-        error_message: Some("일시적인 네트워크 오류가 발생했습니다.".to_string()),
+        status_error: Some("일시적인 네트워크 오류가 발생했습니다.".to_string()),
         ..Default::default()
     };
 
@@ -371,7 +371,7 @@ fn sample_setup_states() -> Vec<(&'static str, SetupViewState)> {
         status: Some(ok_warning_error_korean),
         expanded_details: korean_expanded_set,
         notice_message: Some("명령을 클립보드에 복사했습니다. 좁은 창에서도 안내 배너가 카드 경계를 넘지 않고 줄바꿈되는지 확인합니다.".to_string()),
-        error_message: Some("네트워크 연결이 불안정하거나 원격 서버 응답이 지연되어 상태 확인에 일부 오류가 발생했습니다.".to_string()),
+        status_error: Some("네트워크 연결이 불안정하거나 원격 서버 응답이 지연되어 상태 확인에 일부 오류가 발생했습니다.".to_string()),
         ..Default::default()
     };
 

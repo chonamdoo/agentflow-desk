@@ -2,7 +2,7 @@ import type { SetupStatus, Snapshot } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { Check, FolderOpen, Loader2, Mic, Volume2, X } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { localSttCanRun, useLocalStt } from "@/components/settings/local-whisper";
 import { useSettings } from "@/components/settings/settings-ui";
 import { ProjectSourcePicker } from "@/components/setup/add-project-dialog";
@@ -22,6 +22,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { isImeComposingEvent } from "@/lib/project-navigation-state";
 import { setupKey, snapshotKey, useSnapshotData } from "@/lib/queries";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
@@ -169,6 +170,7 @@ export function SetupPage() {
   const primaryRef = useRef<HTMLButtonElement>(null);
   const status = useSetupStatus({ staleTime: 60_000 });
   const ready = status.data?.ready ?? false;
+  const statusUnavailable = status.isError && !status.data;
   const claudeInstalled = status.data?.checks.some((c) => c.sdkRequired === true && c.installed);
   const sdk = useClaudeSdkStatus(claudeInstalled === true).data;
   const installSdk = useInstallClaudeSdk();
@@ -231,17 +233,31 @@ export function SetupPage() {
     );
     const target = createdProjectIdRef.current;
     void navigate(
-      target ? { to: "/projects/$projectId/new", params: { projectId: target } } : { to: "/" },
+      target ? { to: "/projects/$projectId/new", params: { projectId: target } } : { to: "/new" },
     );
   };
   const back = () => {
     setStep(step - 1);
     primaryRef.current?.focus();
   };
-  const close = () => {
+  const close = useCallback(() => {
     if (router.history.canGoBack()) router.history.back();
     else void navigate({ to: "/" });
-  };
+  }, [router, navigate]);
+  const escapeCloses = reopened && !busy && !addingProject;
+  const bindEscape = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node || !escapeCloses) return;
+      const onKeyDown = (event: KeyboardEvent) => {
+        if (event.key !== "Escape" || event.defaultPrevented || isImeComposingEvent(event)) return;
+        event.preventDefault();
+        close();
+      };
+      window.addEventListener("keydown", onKeyDown);
+      return () => window.removeEventListener("keydown", onKeyDown);
+    },
+    [escapeCloses, close],
+  );
   const current = STEPS[step] ?? STEPS[0];
   const lastStep = step === STEPS.length - 1;
   const visibleProjects = projects.filter((project) => !project.archivedAt);
@@ -255,7 +271,7 @@ export function SetupPage() {
             step === 0 && claudeInstalled && sdk?.state === "failed"
               ? t("setup.continueAnyway")
               : t("setup.continue"),
-          disabled: busy || (step === 0 && !ready),
+          disabled: busy || (step === 0 && !ready && !statusUnavailable && !reopened),
           run: () => void next(),
         }
       : canStart
@@ -267,7 +283,11 @@ export function SetupPage() {
           };
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-background" data-testid="setup-wizard">
+    <div
+      ref={bindEscape}
+      className="flex h-dvh flex-col overflow-hidden bg-background"
+      data-testid="setup-wizard"
+    >
       <main className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
         {reopened ? (
           <div className="flex shrink-0 justify-end px-4 pt-3">
@@ -294,7 +314,10 @@ export function SetupPage() {
             <p className="t-body ink3 mt-2 [@media(max-height:560px)]:hidden">{t(current.hint)}</p>
           </div>
 
-          <ol className="step my-6 [@media(max-height:560px)]:my-3" data-testid="setup-stepper">
+          <ol
+            className="step my-6 max-[359px]:-mx-2 [@media(max-height:560px)]:my-3"
+            data-testid="setup-stepper"
+          >
             {STEPS.map(({ label }, i) => (
               <li key={label} className="flex min-w-0 items-center">
                 <button
@@ -303,15 +326,18 @@ export function SetupPage() {
                   aria-current={i === step ? "step" : undefined}
                   disabled={busy || waitingForSdk || i > step}
                   onClick={() => setStep(i)}
-                  className="step-i gap-1.5 border-0 bg-transparent px-1 py-1 shadow-none"
+                  className="step-i gap-1.5 border-0 bg-transparent px-1 py-1 shadow-none max-[359px]:gap-1 max-[359px]:px-0.5 max-[359px]:text-[length:var(--t-2xs)]"
                 >
-                  <span className="step-n">
+                  <span className="step-n max-[359px]:size-5">
                     {i < step ? <Check className="size-3.5" strokeWidth={2.5} /> : i + 1}
                   </span>
                   <span>{t(label)}</span>
                 </button>
                 {i < STEPS.length - 1 && (
-                  <span className="step-l mx-2 w-5 max-sm:mx-0.5 max-sm:w-2" aria-hidden="true" />
+                  <span
+                    className="step-l mx-2 w-5 max-sm:mx-0.5 max-sm:w-2 max-[359px]:mx-0 max-[359px]:w-1"
+                    aria-hidden="true"
+                  />
                 )}
               </li>
             ))}
@@ -340,7 +366,7 @@ export function SetupPage() {
             >
               <div className="min-w-0">
                 <p className="t-ui font-medium text-foreground">{t("setup.saveError")}</p>
-                <p className="t-2xs mt-0.5 break-words text-muted-foreground">
+                <p className="t-2xs mt-0.5 break-words text-muted-foreground [@media(max-height:560px)]:hidden">
                   {t("setup.saveErrorHint")}
                 </p>
               </div>

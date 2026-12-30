@@ -6,7 +6,9 @@ use gpui::{
 
 use crate::backend::BackendMsg;
 use crate::settings_pane::SettingsTab;
-use crate::setup_view::{SetupAction, SetupProject, SetupStep, render_onboarding};
+use crate::setup_view::{
+    CHECK_CONNECTION_AND_RETRY, SetupAction, SetupProject, SetupStep, render_onboarding,
+};
 use crate::theme::ThemePalette;
 use crate::ui_components::render_modal_scrim;
 use crate::{
@@ -20,6 +22,37 @@ pub struct SetupReturn {
 }
 
 impl DeskApp {
+    pub(crate) fn enter_first_run(&mut self, cx: &mut Context<Self>) {
+        self.setup_state.entry_deferred = self.root_modal_open();
+        if !self.setup_state.entry_deferred {
+            self.enter_onboarding(false, cx);
+        }
+    }
+
+    pub(crate) fn resume_first_run(&mut self, cx: &mut Context<Self>) {
+        if !self.setup_state.entry_deferred || self.root_modal_open() {
+            return;
+        }
+        self.setup_state.entry_deferred = false;
+        if matches!(
+            self.center_mode,
+            CenterMode::Home | CenterMode::WorkspaceEmpty
+        ) && !self.setup_state.settings_setup_completed
+        {
+            self.enter_onboarding(false, cx);
+        }
+    }
+
+    pub(crate) fn settle_onboarding_scope(&mut self, generation: u64) {
+        let scope = self.backend.draft_connection_scope(generation);
+        if self.setup_state.moves_to_scope(scope) {
+            self.setup_return = None;
+            if self.center_mode == CenterMode::Setup {
+                self.center_mode = CenterMode::Home;
+            }
+        }
+    }
+
     pub(crate) fn enter_onboarding(&mut self, reopened: bool, cx: &mut Context<Self>) {
         if self.center_mode != CenterMode::Setup {
             self.setup_return = reopened.then_some(SetupReturn {
@@ -54,6 +87,11 @@ impl DeskApp {
             return;
         }
         self.setup_state.skipping = !start;
+        if self.setup_state.reconnecting {
+            self.setup_state
+                .fail_save(CHECK_CONNECTION_AND_RETRY.to_owned());
+            return;
+        }
         let generation = self.quota_connection_generation.load(Ordering::Acquire);
         match self
             .backend
@@ -74,14 +112,19 @@ impl DeskApp {
             .and_then(|project| project.id)
         {
             let _ = self.backend.ui_tx.try_send(BackendMsg::SelectProject(id));
+        } else {
+            self.navigate_home(&self.session_slot.clone(), cx);
         }
     }
 
     pub(crate) fn add_onboarding_project(&mut self, id: String, created_path: Option<String>) {
         let known = self.projects.iter().find(|project| project.id == id);
+        let known_path = self.project_paths.get(&id);
         self.setup_state.project = Some(SetupProject {
             name: known.map_or_else(|| id.clone(), |project| project.name.clone()),
-            path: created_path.unwrap_or_default(),
+            path: created_path
+                .or_else(|| known_path.map(|path| path.display().to_string()))
+                .unwrap_or_default(),
             id: Some(id),
         });
         self.setup_state.step = SetupStep::Project;
@@ -140,7 +183,9 @@ impl DeskApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<gpui::Div> {
-        if std::mem::take(&mut self.pending_setup_focus) && !self.non_settings_modal_open() {
+        if self.non_settings_modal_open() {
+            self.pending_setup_focus = true;
+        } else if std::mem::take(&mut self.pending_setup_focus) {
             self.setup_focus.focus(window);
         }
         let ui_tx = self.backend.ui_tx.clone();
@@ -170,5 +215,6 @@ impl DeskApp {
         }
         root.children(self.render_remote_access_modals(palette, cx))
             .children(self.render_remote_attach_progress(palette))
+            .children(self.render_limit_switch_modal(palette, window, cx))
     }
 }

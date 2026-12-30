@@ -2,6 +2,7 @@ use crate::theme::dim;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -98,6 +99,8 @@ impl SetupStep {
     }
 }
 
+pub const CHECK_CONNECTION_AND_RETRY: &str = "연결을 확인한 뒤 다시 시도하세요.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupProject {
     pub id: Option<String>,
@@ -127,25 +130,39 @@ pub struct SetupViewState {
     pub existing_projects: usize,
     pub save_error: Option<String>,
     pub skipping: bool,
+    pub status_error: Option<String>,
+    pub entry_deferred: bool,
+    pub connection_scope: Option<Arc<str>>,
+    pub reconnecting: bool,
 }
 
 impl SetupViewState {
     pub fn reset_for_new_connection(&mut self) {
-        self.registry = ProviderRegistry::default();
-        self.status = None;
-        self.loading = false;
-        self.completing = false;
-        self.opening_terminal_tool = None;
-        self.error_message = None;
-        self.notice_message = None;
-        self.expanded_details.clear();
-        self.auto_entry_evaluated = false;
-        self.settings_setup_completed = false;
-        self.recovery = None;
-        self.ready_provider_names.clear();
-        self.role_model_previews.clear();
-        self.model_preview_collapsed = false;
-        self.begin_onboarding(false);
+        let previous = std::mem::take(self);
+        self.reopened = previous.reopened;
+        self.connection_scope = previous.connection_scope;
+        if self.connection_scope.is_some() {
+            self.reconnecting = true;
+            self.step = previous.step;
+            self.project = previous.project;
+            self.existing_projects = previous.existing_projects;
+            self.skipping = previous.skipping;
+            self.save_error = previous.save_error.or_else(|| {
+                previous
+                    .completing
+                    .then(|| CHECK_CONNECTION_AND_RETRY.to_owned())
+            });
+        }
+    }
+
+    pub fn moves_to_scope(&mut self, scope: Option<Arc<str>>) -> bool {
+        self.reconnecting = false;
+        let moved = self.connection_scope.is_some() && self.connection_scope != scope;
+        self.connection_scope = scope;
+        if moved {
+            self.begin_onboarding(false);
+        }
+        moved
     }
 
     pub fn begin_onboarding(&mut self, reopened: bool) {
@@ -164,10 +181,10 @@ impl SetupViewState {
     }
 
     pub fn save_failure(&self) -> Option<&str> {
-        self.error_message.as_deref().filter(|message| {
-            self.save_error.as_deref() == Some(message)
-                || crate::setup_recovery::is_banner_message(Some(message))
-        })
+        self.error_message
+            .as_deref()
+            .filter(|message| crate::setup_recovery::is_banner_message(Some(message)))
+            .or(self.save_error.as_deref())
     }
 
     pub fn toggle_model_preview(&mut self) {
@@ -224,20 +241,11 @@ impl SetupViewState {
 
 pub fn should_auto_enter_setup(
     status: &SetupStatusResponse,
-    registry: &ProviderRegistry,
     settings_setup_completed: bool,
     already_evaluated: bool,
     user_navigated_away: bool,
 ) -> bool {
-    if already_evaluated
-        || user_navigated_away
-        || settings_setup_completed
-        || status.is_completed()
-        || status.ready
-    {
-        return false;
-    }
-    status.ready_primary_provider_count(registry) == 0
+    !(already_evaluated || user_navigated_away || settings_setup_completed || status.is_completed())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1025,7 +1033,10 @@ fn onboarding_tool_detail(
                 .filter(|text| !text.is_empty())
                 .map(|text| mono(text.to_string())),
         );
-    if command.trim().is_empty() {
+    if command.trim().is_empty()
+        || setup_tool_status(spec.login_deferred_to_session, Some(check), state.loading)
+            == SetupToolStatus::Ready
+    {
         return detail;
     }
     let copy = on_action.clone();
@@ -1255,23 +1266,21 @@ fn onboarding_tools(
     probe: Option<&LayoutProbe>,
 ) -> Vec<Div> {
     let mut parts = Vec::new();
-    let status_failed = state.status.is_none() && !state.loading && state.error_message.is_some();
-    if let Some(error) = state
+    let status_failed = state.status.is_none() && !state.loading && state.status_error.is_some();
+    let command_error = state
         .error_message
-        .clone()
-        .filter(|_| state.save_failure().is_none())
-    {
-        parts.push(onboarding_alert(
-            if status_failed {
-                "도구 상태를 확인하지 못했어요"
-            } else {
-                "명령을 열지 못했어요"
-            }
-            .to_string(),
-            Some(error),
-            None,
-            palette,
-        ));
+        .as_deref()
+        .filter(|message| state.save_failure() != Some(message));
+    for (title, error) in [
+        (
+            "도구 상태를 확인하지 못했어요",
+            state.status_error.as_deref(),
+        ),
+        ("명령을 열지 못했어요", command_error),
+    ] {
+        parts.extend(error.map(|error| {
+            onboarding_alert(title.to_string(), Some(error.to_string()), None, palette)
+        }));
     }
 
     let mut rows: Vec<_> = state
@@ -1735,139 +1744,63 @@ mod tests {
     }
 
     #[test]
-    fn auto_entry_triggers_only_when_incomplete_and_zero_providers_ready() {
-        let registry = sample_registry();
-        let none_ready = SetupStatusResponse {
+    fn auto_entry_follows_completion_even_when_tools_are_ready() {
+        let ready = SetupStatusResponse {
             checked_at: None,
             setup_completed: false,
             setup: None,
-            ready: false,
-            checks: vec![
-                make_check(
-                    "claude",
-                    SetupCheckState::Missing,
-                    true,
-                    Some(false),
-                    false,
-                    "로그인 필요",
-                ),
-                make_check(
-                    "codex",
-                    SetupCheckState::Missing,
-                    false,
-                    None,
-                    false,
-                    "미설치",
-                ),
-                make_check("agy", SetupCheckState::Missing, false, None, true, "미설치"),
-            ],
+            ready: true,
+            checks: Vec::new(),
             warnings: Vec::new(),
         };
-        assert!(should_auto_enter_setup(
-            &none_ready,
-            &registry,
-            false,
-            false,
-            false
-        ));
-        assert!(!should_auto_enter_setup(
-            &none_ready,
-            &registry,
-            true,
-            false,
-            false
-        ));
-        assert!(!should_auto_enter_setup(
-            &none_ready,
-            &registry,
-            false,
-            true,
-            false
-        ));
-        assert!(!should_auto_enter_setup(
-            &none_ready,
-            &registry,
-            false,
-            false,
-            true
-        ));
-
+        let not_ready = SetupStatusResponse {
+            ready: false,
+            ..ready.clone()
+        };
+        assert!(should_auto_enter_setup(&ready, false, false, false));
+        assert!(should_auto_enter_setup(&not_ready, false, false, false));
+        assert!(!should_auto_enter_setup(&ready, true, false, false));
+        assert!(!should_auto_enter_setup(&ready, false, true, false));
+        assert!(!should_auto_enter_setup(&ready, false, false, true));
         let completed = SetupStatusResponse {
             setup_completed: true,
-            ..none_ready.clone()
+            ..ready
         };
-        assert!(!should_auto_enter_setup(
-            &completed, &registry, false, false, false
-        ));
+        assert!(!should_auto_enter_setup(&completed, false, false, false));
+    }
 
-        let claude_ready = SetupStatusResponse {
-            ready: true,
-            checks: vec![
-                make_check(
-                    "claude",
-                    SetupCheckState::Ok,
-                    true,
-                    Some(true),
-                    false,
-                    "준비됨",
-                ),
-                make_check(
-                    "codex",
-                    SetupCheckState::Missing,
-                    false,
-                    None,
-                    false,
-                    "미설치",
-                ),
-                make_check("agy", SetupCheckState::Missing, false, None, true, "미설치"),
-            ],
-            ..none_ready.clone()
+    #[test]
+    fn reconnect_keeps_progress_only_for_the_same_scope() {
+        let scope: Option<Arc<str>> = Some(Arc::from("server-a#acct:1"));
+        let progress = SetupViewState {
+            connection_scope: scope.clone(),
+            step: SetupStep::Project,
+            reopened: true,
+            project: Some(SetupProject {
+                id: Some("proj-alpha".to_string()),
+                name: "alpha".to_string(),
+                path: "/work/alpha".to_string(),
+            }),
+            save_error: Some("저장 실패".to_string()),
+            ..Default::default()
         };
-        assert!(!should_auto_enter_setup(
-            &claude_ready,
-            &registry,
-            false,
-            false,
-            false
-        ));
 
-        let agy_installed_neutral = SetupStatusResponse {
-            ready: true,
-            checks: vec![
-                make_check(
-                    "claude",
-                    SetupCheckState::Missing,
-                    false,
-                    None,
-                    false,
-                    "미설치",
-                ),
-                make_check(
-                    "codex",
-                    SetupCheckState::Missing,
-                    false,
-                    None,
-                    false,
-                    "미설치",
-                ),
-                make_check(
-                    "agy",
-                    SetupCheckState::Unknown,
-                    true,
-                    None,
-                    true,
-                    "세션 시작 시 확인",
-                ),
-            ],
-            ..none_ready
-        };
-        assert!(!should_auto_enter_setup(
-            &agy_installed_neutral,
-            &registry,
-            false,
-            false,
-            false
-        ));
+        let mut same = progress.clone();
+        same.reset_for_new_connection();
+        same.reset_for_new_connection();
+        assert!(!same.moves_to_scope(scope));
+        assert_eq!(same.step, SetupStep::Project);
+        assert_eq!(same.project, progress.project);
+        assert_eq!(same.save_failure(), Some("저장 실패"));
+        assert!(same.reopened);
+
+        let mut moved = progress;
+        moved.reset_for_new_connection();
+        assert!(moved.moves_to_scope(Some(Arc::from("server-a#acct:2"))));
+        assert_eq!(moved.step, SetupStep::Tools);
+        assert_eq!(moved.project, None);
+        assert_eq!(moved.save_failure(), None);
+        assert!(!moved.reopened);
     }
 
     #[test]

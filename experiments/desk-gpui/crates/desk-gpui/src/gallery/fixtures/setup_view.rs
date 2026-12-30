@@ -165,7 +165,7 @@ fn loading(fx: &mut FixtureCx) -> GalleryView {
 fn error(fx: &mut FixtureCx) -> GalleryView {
     let state = SetupViewState {
         registry: sample_registry(),
-        error_message: Some("CLI 상태 점검에 실패했습니다.".into()),
+        status_error: Some("CLI 상태 점검에 실패했습니다.".into()),
         ..Default::default()
     };
     view_from_state(fx, state)

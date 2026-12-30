@@ -21,11 +21,22 @@ async function savedOnServer(): Promise<boolean> {
   return ((await res.json()) as { setupCompleted: boolean }).setupCompleted;
 }
 
+async function setLanguage(language: "ko" | "en") {
+  const res = await fetch(`${server.url}/api/settings`, {
+    method: "PATCH",
+    headers: { authorization: `Bearer ${server.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ appearance: { language, theme: "system" } }),
+  });
+  expect(res.status).toBe(200);
+}
+
 const SIZES = [
   [500, 288],
   [1440, 900],
   [1920, 1080],
   [390, 844],
+  [320, 480],
+  [568, 320],
 ] as const;
 
 async function expectFits(page: Page, stage: string) {
@@ -48,6 +59,12 @@ async function expectFits(page: Page, stage: string) {
           if (el.children.length > 0 || !el.textContent?.trim()) continue;
           if (el.clientWidth && el.scrollWidth > el.clientWidth + 1)
             out.push(`clipped: ${el.textContent}`);
+          const box = el.getBoundingClientRect();
+          if (box.width && (box.left < 0 || box.right > innerWidth))
+            out.push(`outside sideways: ${el.textContent}`);
+        }
+        for (const el of root.querySelectorAll('[data-testid="setup-stepper"] > li')) {
+          if (el.scrollWidth > el.clientWidth + 1) out.push(`steps overlap: ${el.textContent}`);
         }
         return out;
       });
@@ -111,12 +128,7 @@ test.describe("setup save failure", () => {
       if (body.includes('"setup"')) setupPatches.push(body);
     });
 
-    const language = await fetch(`${server.url}/api/settings`, {
-      method: "PATCH",
-      headers: { authorization: `Bearer ${server.token}`, "content-type": "application/json" },
-      body: JSON.stringify({ appearance: { language: "ko", theme: "system" } }),
-    });
-    expect(language.status).toBe(200);
+    await setLanguage("ko");
     await page.goto(server.launchUrl);
     await expect(page).toHaveURL(/\/setup$/);
     await expect(page.getByTestId("setup-wizard")).toBeVisible();
@@ -173,23 +185,42 @@ test.describe("setup save failure", () => {
     expect(acceptedSaves).toEqual([]);
     await tabTo(page, "setup-save-retry");
     await page.keyboard.press("Enter");
-    await expect(page).toHaveURL(`${server.url}/`);
+    await expect(page).toHaveURL(`${server.url}/new`);
+    await expect(page.getByTestId("new-session-projectless-page")).toBeVisible();
+    await expect(page.getByTestId("home-target-bar")).toHaveCount(0);
     await expect(failure).toHaveCount(0);
     expect(await savedOnServer()).toBe(true);
     expect(acceptedSaves).toEqual([200]);
     expect(setupPatches).toEqual([]);
-    await page.reload();
+    await page.goto(`${server.url}/`);
     await expect(page.getByTestId("first-project")).toBeVisible({ timeout: 30_000 });
-    await expect(page).toHaveURL(`${server.url}/`);
     await expect(page.getByTestId("setup-wizard")).toHaveCount(0);
 
-    await page.goto(`${server.url}/settings`);
+    await page.getByTestId("first-project-new-chat").click();
+    const draft = page.getByTestId("new-session-projectless-page").getByRole("textbox");
+    await draft.fill("이어서 쓸 내용");
+    await setLanguage("en");
+    await page.locator('a[href="/settings"]').first().click();
     await page.locator('a[href="/setup"]').first().click();
     await expect(page.getByTestId("setup-wizard")).toBeVisible();
     await expect(page.getByTestId("setup-skip")).toHaveCount(0);
+    await expect(primary).toHaveText("Continue");
     await expectFits(page, "reopened");
-    await page.getByTestId("setup-close").click();
+    await primary.click();
+    await expect(page.getByTestId("setup-voice-list")).toBeVisible();
+    await expectFits(page, "reopened-extras");
+    await primary.click();
+    await expect(page.getByTestId("setup-project")).toBeVisible();
+    await expectFits(page, "reopened-project");
+    await primary.click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(page.getByTestId("setup-wizard")).toBeVisible();
+    await page.keyboard.press("Escape");
     await expect(page).toHaveURL(/\/settings/);
+    await page.goBack();
+    await expect(draft).toHaveText("이어서 쓸 내용");
     expect(acceptedSaves).toEqual([200]);
     expect(setupPatches).toEqual([]);
   });

@@ -14465,6 +14465,7 @@ impl DeskApp {
             }
             BackendMsg::OpenGlobalSearch => {
                 if self.show_global_search_modal
+                    || (self.center_mode == CenterMode::Setup && !self.settings_open)
                     || self.thread_pane.read(cx).session_html.has_expanded()
                 {
                     return;
@@ -20948,6 +20949,7 @@ impl DeskApp {
             }
             BackendMsg::SetupStatusLoaded(_, request, res) => {
                 self.setup_state.loading = false;
+                self.settle_onboarding_scope(generation);
                 self.thread_pane.update(cx, |pane, cx| {
                     pane.finish_login_again_request(
                         thread_pane::login_again::LoginOpenRequest::SetupStatus(request),
@@ -20956,6 +20958,7 @@ impl DeskApp {
                 });
                 match res {
                     Ok((status, scope)) => {
+                        self.setup_state.status_error = None;
                         let user_navigated_away = !matches!(
                             self.center_mode,
                             CenterMode::Home | CenterMode::WorkspaceEmpty
@@ -20963,7 +20966,6 @@ impl DeskApp {
                         let should_enter = reconcile_setup_entry(
                             &mut self.setup_state,
                             &status,
-                            &self.provider_registry,
                             setup_recovery::Store::resolve(
                                 self.cloud_registry_path.as_deref(),
                                 scope.as_deref(),
@@ -20991,7 +20993,7 @@ impl DeskApp {
                             self.backend.load_usage_server_limits();
                         }
                         if should_enter {
-                            self.enter_onboarding(false, cx);
+                            self.enter_first_run(cx);
                         }
                         self.sync_picker_auth_needed(cx);
                         for provider in signed_in_providers {
@@ -21000,7 +21002,7 @@ impl DeskApp {
                     }
                     Err(err) => {
                         self.setup_state.auto_entry_evaluated = true;
-                        self.setup_state.error_message = Some(err);
+                        self.setup_state.status_error = Some(err);
                     }
                 }
                 cx.notify();
@@ -33118,6 +33120,7 @@ impl Render for DeskApp {
             }
         }
 
+        self.resume_first_run(cx);
         if self.center_mode == CenterMode::Setup && !self.settings_open {
             return self.render_onboarding_window(palette, window, cx);
         }
@@ -35391,6 +35394,7 @@ fn begin_setup_refresh(state: &mut SetupViewState) {
     if !preserve_recovery {
         state.error_message = None;
     }
+    state.status_error = None;
     state.notice_message = None;
 }
 
@@ -35402,7 +35406,6 @@ fn open_setup_view(state: &mut SetupViewState, center_mode: &mut CenterMode) {
 fn evaluate_startup_setup_entry(
     state: &mut SetupViewState,
     status: &desk_protocol::SetupStatusResponse,
-    registry: &desk_protocol::ProviderRegistry,
     recovery_outcome: setup_recovery::ReconcileOutcome,
     user_navigated_away: bool,
 ) -> bool {
@@ -35414,7 +35417,6 @@ fn evaluate_startup_setup_entry(
     recover_entry
         || should_auto_enter_setup(
             status,
-            registry,
             state.settings_setup_completed,
             already_evaluated,
             user_navigated_away,
@@ -35424,7 +35426,6 @@ fn evaluate_startup_setup_entry(
 fn reconcile_setup_entry(
     state: &mut SetupViewState,
     status: &desk_protocol::SetupStatusResponse,
-    registry: &desk_protocol::ProviderRegistry,
     store: Option<setup_recovery::Store>,
     user_navigated_away: bool,
 ) -> bool {
@@ -35435,12 +35436,13 @@ fn reconcile_setup_entry(
         store,
         complete,
     );
-    evaluate_startup_setup_entry(state, status, registry, outcome, user_navigated_away)
+    evaluate_startup_setup_entry(state, status, outcome, user_navigated_away)
 }
 
 fn begin_setup_completion(state: &mut SetupViewState) {
     state.completing = true;
     state.error_message = None;
+    state.save_error = None;
     state.notice_message = None;
 }
 
@@ -35466,6 +35468,7 @@ fn apply_setup_completed(
                 status.setup_completed = true;
             }
             state.error_message = None;
+            state.save_error = None;
             if *center_mode == CenterMode::Setup {
                 *center_mode = CenterMode::Home;
                 *last_workspace_mode = CenterMode::Home;
