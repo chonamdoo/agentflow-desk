@@ -34,6 +34,7 @@ import {
 import { invalidateGithubQueries } from "@/lib/github-checks";
 import { pmWorkTasksKeys, type WorkTaskListResponse } from "@/lib/pm-work-tasks";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
+import { useBotDraftStore } from "@/stores/bot-drafts";
 import { discardPersistedComposerDrafts, purgePersistedComposerDrafts } from "@/stores/composer";
 import {
   getComposerDraftAuthEpoch,
@@ -365,6 +366,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
   };
 
+  const purgeIdentityDrafts = () => {
+    purgePersistedComposerDrafts();
+    useBotDraftStore.getState().purgeAll();
+  };
+
   const verifyDrafts = async (expectedInstance?: string) => {
     if (
       !identity ||
@@ -402,7 +408,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         identityState = "invalid";
         knownHostInstanceId = null;
         knownUnknownFingerprint = null;
-        purgePersistedComposerDrafts();
+        purgeIdentityDrafts();
         useConnectionStore.setState({ checkingDrafts: false });
         return;
       }
@@ -420,7 +426,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         knownHostInstanceId = verified.instanceId;
         knownUnknownFingerprint = verified.fingerprint;
         if (shouldPurge) {
-          purgePersistedComposerDrafts();
+          purgeIdentityDrafts();
         } else {
           discardPersistedComposerDrafts();
         }
@@ -434,7 +440,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         identityState = "invalid";
         knownHostInstanceId = null;
         knownUnknownFingerprint = null;
-        purgePersistedComposerDrafts();
+        purgeIdentityDrafts();
         useConnectionStore.setState({ checkingDrafts: false });
         return;
       }
@@ -443,7 +449,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       knownHostInstanceId = verified.instanceId;
       knownUnknownFingerprint = null;
       if (mustPurge) {
-        purgePersistedComposerDrafts();
+        purgeIdentityDrafts();
       }
       useConnectionStore.setState({
         draftScope: verified.scope,
@@ -464,7 +470,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   if (identity) {
     if (conn().draftScope && conn().draftScope?.origin !== identity.origin) {
-      purgePersistedComposerDrafts();
+      purgeIdentityDrafts();
     }
     useConnectionStore.setState({ auth: "unknown", draftScope: null, checkingDrafts: true });
   }

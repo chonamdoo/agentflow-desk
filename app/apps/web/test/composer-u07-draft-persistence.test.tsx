@@ -1498,6 +1498,8 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
       expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
 
       useComposerStore.getState().setText(key, "fp-a draft");
+      const botHandleFpA = useBotDraftStore.getState().issueHandle("bot-fp");
+      useBotDraftStore.getState().writeDraft(botHandleFpA, "fp-a bot draft", 1);
       const epochFpA = getComposerDraftAuthEpoch();
       readResult = { unknown: true, instanceId: "boot-a", fingerprint: "fp-b" };
       onConnChange?.("closed");
@@ -1505,6 +1507,7 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
       await waitFor(() => expect(getComposerDraftAuthEpoch()).toBeGreaterThan(epochFpA));
       await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
       expect(getDraft(useComposerStore.getState(), key).text).toBe("");
+      expect(useBotDraftStore.getState().readDraft(botHandleFpA)).toBeUndefined();
       expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
 
       useComposerStore.getState().setText(key, "boot-a draft");
@@ -1615,6 +1618,8 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
     try {
       await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
       useComposerStore.getState().setText(key, "invalid-period draft");
+      const botHandleInvalid = useBotDraftStore.getState().issueHandle("bot-invalid");
+      useBotDraftStore.getState().writeDraft(botHandleInvalid, "invalid-period bot draft", 1);
       const epochInvalid = getComposerDraftAuthEpoch();
 
       readResult = { unknown: true, instanceId: "boot-b", fingerprint: "fp-b" };
@@ -1623,6 +1628,7 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
       await waitFor(() => expect(getComposerDraftAuthEpoch()).toBeGreaterThan(epochInvalid));
       await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
       expect(getDraft(useComposerStore.getState(), key).text).toBe("");
+      expect(useBotDraftStore.getState().readDraft(botHandleInvalid)).toBeUndefined();
       expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
     } finally {
       stopFirst();
