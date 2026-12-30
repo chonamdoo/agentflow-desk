@@ -2042,11 +2042,25 @@ const question = async ([device, width, height, touch, light]) => {
         if (keys.length !== (fineDesktop ? Math.min(9, options.length) : 0)) say(`단축키 표시 ${keys.length}개`);
         if (keys.some((e, n) => e.textContent !== String(n + 1) || Math.abs(box(e).right - box(keys[0]).right) > .5 || box(options[n]).right - box(e).right > 9)) say("단축키가 오른쪽에 맞지 않음");
         const title = card.querySelector(".qsx");
-        if (title && !!box(title).height !== !(innerHeight <= 380)) say("카드 제목 표시");
+        if (title && !!box(title).height !== !(innerHeight <= 380 || document.querySelector(".phone.kb:not(.ls)"))) say("카드 제목 표시");
         const body = card.querySelector(".qsb");
+        const minBody = innerHeight <= 240 ? 40 : document.querySelector(".cnl") ? 56 : innerHeight <= 380 ? 80 : 88;
+        if (body.clientHeight < minBody) say(`본문 높이 ${body.clientHeight} < ${minBody}`);
         for (const e of options) if (box(e).right > box(body).right + .5 || e.scrollWidth > e.clientWidth + 1) say("고를 것이 옆으로 넘침");
+        const h = card.querySelector("h2");
+        if (h && (box(h).top < c.top - 1 || box(h).bottom > p.top + 1)) say("질문이 가려짐");
+        const qmsg = card.querySelector("#qmsg");
+        if (qmsg) {
+          if (body.contains(qmsg)) say("직접 입력칸이 본문과 함께 스크롤됨");
+          if (box(qmsg).bottom > box(card).bottom + 1 || box(qmsg).top < c.top - 1) say("직접 입력칸이 카드 밖");
+          if (getComputedStyle(qmsg).backgroundColor === getComputedStyle(card).backgroundColor) say("직접 입력칸 배경 구분 없음");
+        }
+        body.scrollTop = body.scrollHeight; ovf();
+        if (options.length && box(options.at(-1)).bottom > box(body).bottom + 1.5) say(`마지막 줄이 본문 밖 ${box(options.at(-1)).bottom} ${box(body).bottom}`);
+        if (options.length && box(options.at(-1)).bottom > p.top + 1) say(`마지막 줄이 입력창에 가림 ${box(options.at(-1)).bottom} ${p.top}`);
+        body.scrollTop = 0; ovf();
         const footer = card.querySelector(".qsf");
-        if (!footer || box(footer).bottom > c.bottom + 1) say("하단 버튼이 카드 밖");
+        if (!footer || box(footer).bottom > c.bottom + 1 || box(footer).top < c.top - 1) say("하단 버튼이 카드 밖");
         if (box(card.querySelector(".qsh")).top < c.top - 1 || box(card.querySelector('[data-a="qsc"]')).right > c.right + 1) say("접기 버튼이 카드 밖");
       } else if (c.height > 52 || !/(남음|고름)/.test(card.innerText)) say(`접은 줄 ${c.height}`);
       const found = CHECK();
@@ -2057,7 +2071,18 @@ const question = async ([device, width, height, touch, light]) => {
     const look = where => { count += 1; out.push(...audit(where)); };
     for (const qt of ["질문 하나", "질문 셋", "여러 개 고르기", "접은 질문", "긴 질문"]) { show(qt); look(qt); }
     show("질문 셋"); S.qs.n = 2; draw(); look("마지막 질문");
-    for (const cd of ["off", "lost"]) { show("질문 셋", { cd }); look(cd); if (!$$(".qsn")[0].disabled) out.push(`${cd} 끊겼는데 보낼 수 있음`); }
+    for (const cd of ["off", "lost"]) {
+      show("질문 셋", { cd }); look(cd);
+      if (!$$(".qsn")[0].disabled) out.push(`${cd} 빈 답인데 다음 가능`);
+      S.qs.v = { 0: ["web"] }; draw();
+      if ($$(".qsn")[0].disabled) out.push(`${cd} 끊겼는데 다음 이동 차단`);
+      HD.qsn(); draw();
+      if (S.qs.n !== 1) out.push(`${cd} 끊겼는데 다음으로 안 넘어감`);
+      S.qs.n = 2; S.qs.v = { 0: ["web"], 1: ["chat"], 2: ["all"] }; draw();
+      if (!$$(".qsn")[0].disabled) out.push(`${cd} 끊겼는데 보낼 수 있음`);
+      HD.qsn();
+      if (S.qs.out) out.push(`${cd} 끊겼는데 전송됨`);
+    }
     for (const [qt, q, n] of [["답한 뒤", ".log .qsm", 1], ["닫힌 질문", '.log [data-shape="닫힌 질문"]', 1]]) {
       show(qt); count += 1;
       if ($$(q).length !== n || $$(".qdk").length || !document.querySelector("#msg")) out.push(`${qt} 모양이 다름`);
@@ -2087,6 +2112,7 @@ const question = async ([device, width, height, touch, light]) => {
     caught(".qsq{margin-bottom:0!important}", "간격");
     caught(".qso{width:140%!important}", "넘침");
     caught(".qsq{background:transparent!important}", "면");
+    caught(".qsb{height:0!important;min-height:0!important;flex:none!important}", "본문 높이");
     caught(".comp{width:60%!important}", "입력창 폭");
     if (ph() || touch) { caught(".qso{min-height:0!important;padding-block:0!important}", "누르는 곳"); }
     if (innerHeight <= 380 && ph()) caught(".tabs{display:flex!important}", "아래 탭");
@@ -2123,8 +2149,10 @@ const question = async ([device, width, height, touch, light]) => {
 
   await page.evaluate(() => { plain(); show("질문 셋"); }); now = await see();
   expect(now.title === "질문 1 / 3" && now.mode === "하나 선택" && now.send === "다음" && now.off && !now.prev && !now.stop, `질문 셋 첫 모습 ${JSON.stringify(now)}`);
+  await page.locator("#msg").fill("추가 질문");
   await press('[data-a="qsp:web"]'); await press('[data-a="qsc"]');
   now = await see(); expect(now.bar === "질문 2개 남음", `남은 질문 수 ${now.bar}`);
+  expect(await page.evaluate(() => document.querySelector("#msg")?.value) === "추가 질문", "접어도 일반 초안 보존");
   await press('[data-a="qsc"]'); await press(".qsn");
   now = await see(); expect(now.title === "질문 2 / 3" && now.mode === "여러 개 선택" && now.roles === "checkbox" && now.send === "다음" && now.prev === 1, `둘째 질문 ${JSON.stringify(now)}`);
   await press('[data-a="qsp:chat"]'); await press('[data-a="qsp:usage"]'); await press('[data-a="qsp:ask"]'); await press('[data-a="qsp:usage"]');
@@ -2132,26 +2160,47 @@ const question = async ([device, width, height, touch, light]) => {
   await press('.qsprev'); now = await see(); expect(now.title === "질문 1 / 3" && now.picked === "1" && !now.prev, "앞 질문의 답이 사라짐");
   await press(".qsn"); now = await see(); expect(now.picked === "1,2", "뒤 질문의 답이 사라짐");
   await type("알림"); now = await see(); expect(now.hint === "선택에 추가", "복수 직접 입력 안내");
+  await press('.comp .sdb');
+  now = await see();
+  const sentOk = await page.evaluate(() => ({ msg: document.querySelector("#msg")?.value, said: (S.said[S.job] || []).map(x => typeof x === "string" ? x : x.t), wq: (S.wq[S.job] || []).map(x => typeof x === "string" ? x : x.t) }));
+  expect(!now.out && now.picked === "1,2" && now.text === "알림" && sentOk.msg === "" && (sentOk.said.includes("추가 질문") || sentOk.wq.includes("추가 질문")), `추가 질문 전송 시 카드 상태가 깨짐 ${JSON.stringify({ now, sentOk })}`);
+  await page.locator("#msg").fill("남길 초안");
   await press(".qsn"); now = await see();
   expect(now.title === "질문 3 / 3" && now.send === "답변 보내기" && now.off && now.text === "", `마지막 질문 ${JSON.stringify(now)}`);
   await press('[data-a="qsp:all"]'); await press(".qsn"); now = await see();
   assert.deepEqual(now.out, { path: "/api/sessions/:id/messages", body: { input: { text: "앱 화면 맞추기\n어느 앱부터 맞출까요?: 웹\n어느 화면을 넣을까요?: 대화, 확인, 알림\n결과는 언제 알려 드릴까요?: 모두 끝난 뒤 한 번에" } } }, at);
+  expect(await page.evaluate(() => document.querySelector("#msg")?.value) === "남길 초안", "답변 전송 후 일반 초안 사라짐");
 
   await page.evaluate(() => { plain(); show("질문 셋"); S.qs.n = 2; draw(); }); await press('[data-a="qsp:each"]'); await press(".qsn");
   now = await see(); expect(!now.end && now.title === "질문 1 / 3" && now.toast === "1번 질문에 아직 답하지 않았어요", `빈 질문으로 가지 않음 ${JSON.stringify(now)}`);
 
   await page.evaluate(() => { plain(); document.querySelector("#msg").value = ""; show("질문 하나"); }); await press(".comp .stb"); now = await see();
   expect(now.end === "exp" && !now.out && await page.evaluate(() => !$$(".qdk").length && $$('.log [data-shape="닫힌 질문"]').length === 1 && !!document.querySelector("#msg")), "멈춰도 질문이 닫히지 않음");
+  const longText = "줄1\n" + "가".repeat(360);
+  await page.evaluate(() => show("질문 하나")); await type(longText);
+  const taWrap = await page.evaluate(() => { const t = document.querySelector("#qmsg"); const f = document.querySelector(".qsf"); return { scroll: t.scrollHeight > t.clientHeight, noWide: t.scrollWidth <= t.clientWidth + 1, footVis: f.getBoundingClientRect().bottom <= document.querySelector(".qsq").getBoundingClientRect().bottom + 1 }; });
+  expect(taWrap.noWide && taWrap.footVis, `긴 답변 입력칸 배치 ${JSON.stringify(taWrap)}`);
+  await press(".qsn"); now = await see();
+  assert.deepEqual(now.out?.body.response.answers, { q0: [longText] }, at);
+  expect(await page.evaluate(() => { const s = document.querySelector(".qsm"); return s && s.scrollWidth <= s.clientWidth + 1 && s.innerText.includes("줄1\n"); }), "전송 후 긴 답변 줄바꿈/폭");
   for (const text of ["10개", "2번으로"]) {
     await page.evaluate(() => show("질문 하나")); await page.locator("#qmsg").focus();
     await page.keyboard.type(text); now = await see();
     expect(now.text === text && !now.picked && !now.off, `숫자로 시작하는 답 ${JSON.stringify(now)}`);
     await page.keyboard.press("Enter"); now = await see();
-    assert.deepEqual(now.out?.body.response.answers, { q0: [text] }, at);
+    if (phone) {
+      expect(!now.end && !now.out && now.text === text + "\n", `휴대폰 Enter 줄바꿈 ${JSON.stringify(now)}`);
+    } else {
+      assert.deepEqual(now.out?.body.response.answers, { q0: [text] }, at);
+    }
   }
+  await page.evaluate(() => show("질문 하나"));
+  const noFree = await page.evaluate(() => { QSD.one.questions[0].allowFreeText = false; draw(); const absent = !document.querySelector("#qmsg"); QSD.one.questions[0].allowFreeText = true; draw(); return absent; });
+  expect(noFree, "allowFreeText false인데 입력칸 표시");
   await page.evaluate(() => show("질문 셋")); await page.locator(".f .qso").first().focus();
   await page.keyboard.press("2"); now = await see();
   if (!keys) {
+    if (touch) expect(await page.evaluate(() => matchMedia("(pointer: coarse)").matches), "터치 기기 설정이 다름");
     expect(!now.picked && !now.text && now.off, "휴대폰이나 터치 기기에서 숫자로 골라짐");
   } else {
     expect(now.picked === "2" && !now.text, `숫자로 고르기 ${JSON.stringify(now)}`);
@@ -2164,6 +2213,8 @@ const question = async ([device, width, height, touch, light]) => {
     now = await see(); expect(now.picked === "1,3,4", `화살표와 Space ${now.picked}`);
     await page.locator("#qmsg").focus(); await page.keyboard.press("Enter");
     expect(await page.evaluate(() => S.qs.n === 2 && document.activeElement === $$(".qso")[0]), "입력창에서 Enter를 눌러도 다음 질문 첫 항목에 초점이 안 감");
+    await press('[data-a="qsc"]'); await page.locator("#msg").fill(""); await page.locator("#msg").focus(); await page.keyboard.press("2");
+    expect(await page.evaluate(() => document.querySelector("#msg")?.value === "2"), "접었는데 숫자가 고르기로 쓰임");
   }
   expect(keys === await page.evaluate(() => { show("질문 셋"); return $$(".qk").some(e => box(e).width > 0); }), "단축키 표시가 기기와 다름");
   await page.close();
@@ -2272,7 +2323,7 @@ const tiers = async ([device, light]) => {
     bad.push(...found.out);
     count += found.count;
   }
-  const at = (width, height = 900) => page.setViewportSize({ width, height }).then(() => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done({ pan: S.pan, kept: S.pw, sheet: S.sheet, rail: !!document.querySelector(".f > .side"), list: $$(".rstack").length, ph: ph(), text: document.querySelector("#msg, #qmsg")?.value, title: $$(".qsh [role=status]")[0]?.textContent, picked: $$('.qso[aria-checked="true"]').length }))))));
+  const at = (width, height = 900) => page.setViewportSize({ width, height }).then(() => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done({ pan: S.pan, kept: S.pw, sheet: S.sheet, rail: !!document.querySelector(".f > .side"), list: $$(".rstack").length, ph: ph(), text: document.querySelector("#msg")?.value, qtext: document.querySelector("#qmsg")?.value, title: $$(".qsh [role=status]")[0]?.textContent, picked: $$('.qso[aria-checked="true"]').length }))))));
   const expect = (ok, text) => { count += 1; if (!ok) bad.push(text); };
   let now;
   await at(1440); await page.evaluate(() => { plain({ pan: "diff" }); document.querySelector("#msg").value = "쓰던 글"; });
@@ -2305,10 +2356,10 @@ const tiers = async ([device, light]) => {
   await page.evaluate(() => plain()); now = await at(1440); expect(now.list === 1, "넓은 화면에 오른쪽 목록이 없음");
   now = await at(960, 720); expect(!now.list, "좁히면 오른쪽 목록이 안 접힘");
   now = await at(1180); expect(now.list === 1, "넓히면 오른쪽 목록이 안 돌아옴");
-  await page.evaluate(() => { show("여러 개 고르기"); }); await page.locator("#qmsg").fill("알림");
-  for (const [w, h] of [[960, 720], [680, 720], [1440, 900]]) { now = await at(w, h); expect(now.title === "질문 2 / 3" && now.picked === 2 && now.text === "알림", `${w}에서 답하던 질문이 바뀜 ${JSON.stringify(now)}`); }
+  await page.evaluate(() => { show("여러 개 고르기"); }); await page.locator("#msg").fill("일반 초안"); await page.locator("#qmsg").fill("알림");
+  for (const [w, h] of [[960, 720], [680, 720], [1440, 900]]) { now = await at(w, h); expect(now.title === "질문 2 / 3" && now.picked === 2 && now.text === "일반 초안" && now.qtext === "알림", `${w}에서 답하던 질문이 바뀜 ${JSON.stringify(now)}`); }
   now = await at(599, 800); expect(now.ph === (device === "웹"), "599에서 휴대폰 화면인지");
-  if (device === "웹") expect(now.title === "질문 2 / 3" && now.picked === 2 && now.text === "알림", `휴대폰 폭에서 답하던 질문이 바뀜 ${JSON.stringify(now)}`);
+  if (device === "웹") expect(now.title === "질문 2 / 3" && now.picked === 2 && now.text === "일반 초안" && now.qtext === "알림", `휴대폰 폭에서 답하던 질문이 바뀜 ${JSON.stringify(now)}`);
   await page.close();
   assert.deepEqual(errors, []);
   assert.deepEqual([...new Set(bad)], [], `${device} ${light ? "라이트" : "다크"}`);
@@ -2526,12 +2577,21 @@ const kbCheck = async ([device, width, height, fullW, fullH, light]) => {
       else {
         const cr = comp.getBoundingClientRect();
         if (cr.top < fr.top - 0.5 || cr.bottom > fr.bottom + 0.5 || cr.left < fr.left - 0.5 || cr.right > fr.right + 0.5) bad.push(`${where} 입력창 잘림`);
-        const send = comp.querySelector(".send, .qsn");
+        const send = comp.querySelector(".send");
         if (!vis(send)) bad.push(`${where} 보내기 버튼 안 보임`);
         else {
           const sr = send.getBoundingClientRect();
           if (sr.top < fr.top - 0.5 || sr.bottom > fr.bottom + 0.5 || sr.left < fr.left - 0.5 || sr.right > fr.right + 0.5) bad.push(`${where} 보내기 버튼 잘림`);
         }
+      }
+      const qsq = f.querySelector(".foot .qsq");
+      if (qsq && !qsq.classList.contains("cl")) {
+        const qr = qsq.getBoundingClientRect(), qb = qsq.querySelector(".qsb"), qm = qsq.querySelector("#qmsg"), qf = qsq.querySelector(".qsf"), qn = qsq.querySelector(".qsn"), qp = qsq.querySelector(".qsprev");
+        if (!vis(qsq) || qr.bottom > fr.bottom + 0.5 || qr.top < fr.top - 0.5) bad.push(`${where} 질문 카드 잘림`);
+        if (!qb || qb.getBoundingClientRect().height < 40) bad.push(`${where} 질문 본문 높이 부족 ${qb?.getBoundingClientRect().height?.toFixed(1)}`);
+        if (qm && (!vis(qm) || qm.getBoundingClientRect().bottom > qr.bottom + 1 || qm.getBoundingClientRect().top < qr.top - 1)) bad.push(`${where} 기타 답변 칸 잘림`);
+        if (!qf || !vis(qn) || qn.getBoundingClientRect().bottom > qr.bottom + 1 || qn.getBoundingClientRect().right > qr.right + 1) bad.push(`${where} 질문 하단 버튼 잘림`);
+        if (qp && (!vis(qp) || qp.getBoundingClientRect().bottom > qr.bottom + 1)) bad.push(`${where} 질문 이전 버튼 잘림`);
       }
       const dkl = f.querySelector(".dks.op .dkl");
       if (dkl && getComputedStyle(dkl).display !== "none" && getComputedStyle(dkl).visibility !== "hidden") {
