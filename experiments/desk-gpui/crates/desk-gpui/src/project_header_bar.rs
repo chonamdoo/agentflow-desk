@@ -139,6 +139,24 @@ pub fn render_project_header_tab_bar(
     actions: ProjectHeaderBarActions,
     probe: Option<Rc<RefCell<ProjectHeaderLayoutProbe>>>,
 ) -> Div {
+    render_project_header_tab_bar_inner(props, actions, probe, false)
+}
+
+pub fn render_project_header_tab_bar_compact(
+    props: ProjectHeaderBarProps<'_>,
+    actions: ProjectHeaderBarActions,
+    probe: Option<Rc<RefCell<ProjectHeaderLayoutProbe>>>,
+    compact_height: bool,
+) -> Div {
+    render_project_header_tab_bar_inner(props, actions, probe, compact_height)
+}
+
+fn render_project_header_tab_bar_inner(
+    props: ProjectHeaderBarProps<'_>,
+    actions: ProjectHeaderBarActions,
+    probe: Option<Rc<RefCell<ProjectHeaderLayoutProbe>>>,
+    compact_height: bool,
+) -> Div {
     let palette = props.palette;
     let lang = props.lang;
     let chat_active = props.active_tab == ProjectHeaderTab::Chat;
@@ -317,10 +335,18 @@ pub fn render_project_header_tab_bar(
 
     let mut bar = div()
         .w_full()
-        .min_h(px(nara_layout::HEADER_HEIGHT_PX))
+        .min_h(px(if compact_height {
+            component_size::CONTROL_MD
+        } else {
+            nara_layout::HEADER_HEIGHT_PX
+        }))
         .flex_shrink_0()
         .px(px(space::S4U))
-        .py(px(space::S2U))
+        .py(px(if compact_height {
+            space::S1U
+        } else {
+            space::S2U
+        }))
         .bg(palette.workspace_header_bg(false))
         .border_b_1()
         .border_color(rgba(palette.line))

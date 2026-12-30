@@ -1618,7 +1618,8 @@ impl MinFrameSnapshot {
     }
 
     fn require(&self, id: &str, label: &str) -> Result<&gpui::observe::ObservedNode, String> {
-        self.find(id).ok_or_else(|| format!("{label}: missing node {id}"))
+        self.find(id)
+            .ok_or_else(|| format!("{label}: missing node {id}"))
     }
 
     fn assert_fully_visible(
@@ -1849,13 +1850,11 @@ async fn verify_min_window_project_thread_frames(
         )?;
         let label = format!("400x380-offline-qdock-multiline-{theme_name}");
         snap.assert_fully_visible("project-chrome-scroll", 380.0, &label)?;
-        snap.require("project-tab-chat", &label)?;
+        snap.assert_fully_visible("project-tab-chat", 380.0, &label)?;
+        snap.assert_fully_visible("project-header-delete-btn", 380.0, &label)?;
         snap.require("project-overview", &label)?;
         snap.require("project-switch", &label)?;
-        let (_, _, card_h) = snap.assert_fully_visible(&card_id, 380.0, &label)?;
-        if card_h <= 0.0 {
-            return Err(format!("{label}: qdock card height must be > 0"));
-        }
+        snap.assert_fully_visible(&card_id, 380.0, &label)?;
         snap.require(&opt0_id, &label)?;
         snap.assert_fully_visible(&submit_id, 380.0, &label)?;
         snap.assert_fully_visible("thread-composer-card", 380.0, &label)?;
@@ -2018,8 +2017,11 @@ async fn verify_min_window_project_thread_frames(
                 "project-archive",
                 "project-switch",
             ] {
-                w_snap.require(wide_id, &w_label)?;
+                w_snap.assert_fully_visible(wide_id, wh, &w_label)?;
             }
+            w_snap.assert_fully_visible(&card_id, wh, &w_label)?;
+            w_snap.assert_fully_visible("thread-composer-card", wh, &w_label)?;
+            w_snap.assert_fully_visible("thread-send-btn", wh, &w_label)?;
             println!(
                 "MIN_FRAME {w_label} tabs={} card={} composer={}",
                 w_snap.rect_summary("project-tab-chat"),
@@ -2084,6 +2086,16 @@ async fn verify_min_window_project_thread_frames(
                 "resize roundtrip failed at {stage}: text={actual_text:?} att={att_count} selected={selected:?}"
             ));
         }
+        if (rh - 380.0).abs() < 1.0 {
+            let rt_snap = capture_min_frame(
+                window,
+                &format!("r1-{stage}-with-att"),
+                capture_dir.as_deref(),
+                cx,
+            )?;
+            rt_snap.assert_fully_visible("thread-composer-card", 380.0, stage)?;
+            rt_snap.assert_fully_visible("thread-send-btn", 380.0, stage)?;
+        }
     }
 
     let orig_error_message = app_entity
@@ -2114,6 +2126,8 @@ async fn verify_min_window_project_thread_frames(
             d.selected_by_question.clear();
             pane.question_dock
                 .scroll_handle(&dock_key)
+                .set_offset(gpui::point(px(0.0), px(0.0)));
+            pane.stacked_cards_scroll_handle
                 .set_offset(gpui::point(px(0.0), px(0.0)));
             pane.set_composer_prefill("", cx);
             cx.notify();
@@ -2146,26 +2160,108 @@ async fn verify_min_window_project_thread_frames(
         })
         .collect();
 
+    for (both_mode, both_name) in [
+        (crate::theme::ThemeMode::Dark, "dark"),
+        (crate::theme::ThemeMode::Light, "light"),
+    ] {
+        app_entity
+            .update(cx, |app, cx| {
+                qa_reset(app, cx);
+                app.project_chrome_scroll
+                    .set_offset(gpui::point(px(0.0), px(0.0)));
+                app.set_theme_mode(both_mode, cx);
+                let dev_id = app.host_alert_device_id();
+                app.surface_state.set_host_resources(
+                    &dev_id,
+                    Some(crate::ui_components::nara::HostResourcesSnapshot {
+                        host_name: Some("QA MacBook".to_string()),
+                        cpu_busy_ratio: Some(0.95),
+                        overloaded: true,
+                        pressure_kind: Some(crate::ui_components::nara::HostPressureKind::Cpu),
+                        memory_total_bytes: None,
+                        memory_used_bytes: None,
+                        disk_free_bytes: None,
+                        disk_low: false,
+                        waiting_tasks_count: Some(2),
+                    }),
+                    chrono::Utc::now().timestamp_millis(),
+                );
+                app.thread_pane.update(cx, |pane, cx| {
+                    pane.pending_approvals = long_approvals.clone();
+                    pane.question_dock.active_payload = free_text_payload.clone();
+                    pane.set_composer_prefill(multiline_draft, cx);
+                    cx.notify();
+                });
+            })
+            .map_err(|e| e.to_string())?;
+        resize_min_window(window, app_entity, 400.0, 380.0, cx).await?;
+        let both_lbl = format!("400x380-both-{both_name}");
+        let host_snap = capture_min_frame(
+            window,
+            &format!("fix-400x380-host-alert-and-both-{both_name}"),
+            qa_dir,
+            cx,
+        )?;
+        host_snap.assert_fully_visible("project-tab-chat", 380.0, &both_lbl)?;
+        host_snap.assert_fully_visible("project-header-delete-btn", 380.0, &both_lbl)?;
+        host_snap.assert_fully_visible("thread-composer-card", 380.0, &both_lbl)?;
+        host_snap.assert_fully_visible("thread-send-btn", 380.0, &both_lbl)?;
+        let pane_h = host_snap
+            .require("thread-pane", &both_lbl)
+            .map(|n| f32::from(n.bounds.size.height))?;
+        let approvals_h = host_snap
+            .require("thread-pending-approvals-dock", &both_lbl)
+            .map(|n| f32::from(n.bounds.size.height))?;
+        let cap_45 = pane_h * crate::theme::spacing::THREAD_ACTIONS_FRACTION;
+        if approvals_h > cap_45 + 1.0 {
+            return Err(format!(
+                "{both_lbl}: approvals dock {approvals_h:.1}px > 45% cap {cap_45:.1}px (pane_h={pane_h:.1})"
+            ));
+        }
+        host_snap.require("thread-stacked-cards-scroll", &both_lbl)?;
+        if both_mode == crate::theme::ThemeMode::Dark {
+            let chrome_max = app_entity
+                .read_with(cx, |app, _| app.project_chrome_scroll.max_offset())
+                .map_err(|e| e.to_string())?;
+            if f32::from(chrome_max.height) <= 0.0 {
+                return Err("400x380 project-chrome-scroll must scroll to host alert".to_string());
+            }
+            let chrome_top = host_snap
+                .require("project-chrome-scroll", &both_lbl)
+                .map(|n| f32::from(n.bounds.top()))?;
+            let alert_top = host_snap
+                .require("host-alert-more", &both_lbl)
+                .map(|n| f32::from(n.bounds.top()))?;
+            let scroll_y =
+                -((alert_top - chrome_top - 4.0).clamp(0.0, f32::from(chrome_max.height)));
+            app_entity
+                .update(cx, |app, cx| {
+                    app.project_chrome_scroll
+                        .set_offset(gpui::point(px(0.0), px(scroll_y)));
+                    cx.notify();
+                })
+                .map_err(|e| e.to_string())?;
+            settle_min_window(window, cx)?;
+            let chrome_snap =
+                capture_min_frame(window, "r1-400x380-chrome-host-alert-dark", qa_dir, cx)?;
+            chrome_snap.assert_fully_visible(
+                "host-alert-more",
+                380.0,
+                "400x380-chrome-host-alert",
+            )?;
+            app_entity
+                .update(cx, |app, cx| {
+                    app.project_chrome_scroll
+                        .set_offset(gpui::point(px(0.0), px(0.0)));
+                    cx.notify();
+                })
+                .map_err(|e| e.to_string())?;
+            settle_min_window(window, cx)?;
+        }
+    }
     app_entity
         .update(cx, |app, cx| {
-            qa_reset(app, cx);
             app.set_theme_mode(crate::theme::ThemeMode::Dark, cx);
-            let dev_id = app.host_alert_device_id();
-            app.surface_state.set_host_resources(
-                &dev_id,
-                Some(crate::ui_components::nara::HostResourcesSnapshot {
-                    host_name: Some("QA MacBook".to_string()),
-                    cpu_busy_ratio: Some(0.95),
-                    overloaded: true,
-                    pressure_kind: Some(crate::ui_components::nara::HostPressureKind::Cpu),
-                    memory_total_bytes: None,
-                    memory_used_bytes: None,
-                    disk_free_bytes: None,
-                    disk_low: false,
-                    waiting_tasks_count: Some(2),
-                }),
-                chrono::Utc::now().timestamp_millis(),
-            );
             app.thread_pane.update(cx, |pane, cx| {
                 pane.pending_approvals = long_approvals.clone();
                 pane.question_dock.active_payload = free_text_payload.clone();
@@ -2174,28 +2270,15 @@ async fn verify_min_window_project_thread_frames(
             });
         })
         .map_err(|e| e.to_string())?;
-    resize_min_window(window, app_entity, 400.0, 380.0, cx).await?;
-    let host_snap = capture_min_frame(window, "fix-400x380-host-alert-and-both-dark", qa_dir, cx)?;
-    host_snap.require("host-alert-more", "400x380 host alert must remain reachable")?;
-    host_snap.assert_fully_visible("thread-composer-card", 380.0, "400x380-both-pinned-composer")?;
-    host_snap.assert_fully_visible("thread-send-btn", 380.0, "400x380-both-pinned-send")?;
-    let (_, _, q_card_h_400) = host_snap.require(&card_id, "400x380-both-qdock").map(|n| {
-        (
-            f32::from(n.bounds.top()),
-            f32::from(n.bounds.bottom()),
-            f32::from(n.bounds.size.height),
-        )
-    })?;
-    if q_card_h_400 < 120.0 {
-        return Err(format!("400x380 both: qdock card squished h={q_card_h_400:.1}"));
-    }
-    host_snap.require("thread-stacked-cards-scroll", "400x380 both stacked scroll")?;
-    host_snap.require("thread-pending-approvals-dock", "400x380 both approvals dock")?;
+    settle_min_window(window, cx)?;
 
     let (app_max_off, _) = app_entity
         .read_with(cx, |app, cx| {
             let p = app.thread_pane.read(cx);
-            (p.approvals_scroll_handle.max_offset(), p.approvals_scroll_handle.bounds())
+            (
+                p.approvals_scroll_handle.max_offset(),
+                p.approvals_scroll_handle.bounds(),
+            )
         })
         .map_err(|e| e.to_string())?;
     app_entity
@@ -2227,7 +2310,10 @@ async fn verify_min_window_project_thread_frames(
         .find("thread-pending-approvals-toggle")
         .map(|n| gpui::point(n.bounds.center().x, n.bounds.center().y))
         .ok_or_else(|| "400x380 toggle missing".to_string())?;
-    let click_at = |window: AnyWindowHandle, pt: gpui::Point<gpui::Pixels>, cx: &mut AsyncApp| -> Result<(), String> {
+    let click_at = |window: AnyWindowHandle,
+                    pt: gpui::Point<gpui::Pixels>,
+                    cx: &mut AsyncApp|
+     -> Result<(), String> {
         window
             .update(cx, |_, win, cx| {
                 win.observe_dispatch_event(
@@ -2256,33 +2342,47 @@ async fn verify_min_window_project_thread_frames(
     };
     click_at(window, toggle_pt, cx)?;
     let click1_col = app_entity
-        .read_with(cx, |app, cx| app.thread_pane.read(cx).pending_approvals_collapsed)
+        .read_with(cx, |app, cx| {
+            app.thread_pane.read(cx).pending_approvals_collapsed
+        })
         .map_err(|e| e.to_string())?;
     click_at(window, toggle_pt, cx)?;
     let click2_col = app_entity
-        .read_with(cx, |app, cx| app.thread_pane.read(cx).pending_approvals_collapsed)
+        .read_with(cx, |app, cx| {
+            app.thread_pane.read(cx).pending_approvals_collapsed
+        })
         .map_err(|e| e.to_string())?;
     if !click1_col || click2_col {
-        return Err(format!("approvals toggle click failed: c1={click1_col} c2={click2_col}"));
+        return Err(format!(
+            "approvals toggle click failed: c1={click1_col} c2={click2_col}"
+        ));
     }
-    let key_toggle = |window: AnyWindowHandle, app_entity: &Entity<DeskApp>, key: &str, cx: &mut AsyncApp| -> Result<bool, String> {
+    let key_toggle = |window: AnyWindowHandle,
+                      app_entity: &Entity<DeskApp>,
+                      key: &str,
+                      cx: &mut AsyncApp|
+     -> Result<bool, String> {
         let focus = app_entity
-            .read_with(cx, |app, cx| app.thread_pane.read(cx).pending_approvals_toggle_focus.clone())
+            .read_with(cx, |app, cx| {
+                app.thread_pane
+                    .read(cx)
+                    .pending_approvals_toggle_focus
+                    .clone()
+            })
             .map_err(|e| e.to_string())?;
         window
             .update(cx, |_, win, cx| {
                 focus.focus(win);
                 win.draw(cx).clear();
-                win.dispatch_keystroke(
-                    gpui::Keystroke::parse(key).expect("toggle key"),
-                    cx,
-                );
+                win.dispatch_keystroke(gpui::Keystroke::parse(key).expect("toggle key"), cx);
                 win.refresh();
                 win.draw(cx).clear();
             })
             .map_err(|e| e.to_string())?;
         app_entity
-            .read_with(cx, |app, cx| app.thread_pane.read(cx).pending_approvals_collapsed)
+            .read_with(cx, |app, cx| {
+                app.thread_pane.read(cx).pending_approvals_collapsed
+            })
             .map_err(|e| e.to_string())
     };
     let enter_col = key_toggle(window, app_entity, "enter", cx)?;
@@ -2293,17 +2393,19 @@ async fn verify_min_window_project_thread_frames(
         ));
     }
 
-    let (q_max_off, _) = app_entity
+    let (q_max_off, stack_max_off) = app_entity
         .update(cx, |app, cx| {
             app.thread_pane.update(cx, |p, _| {
                 let h = p.question_dock.scroll_handle(&dock_key);
-                (h.max_offset(), h.bounds())
+                (h.max_offset(), p.stacked_cards_scroll_handle.max_offset())
             })
         })
         .map_err(|e| e.to_string())?;
     app_entity
         .update(cx, |app, cx| {
             app.thread_pane.update(cx, |pane, cx| {
+                pane.stacked_cards_scroll_handle
+                    .set_offset(gpui::point(px(0.0), -stack_max_off.height));
                 pane.question_dock
                     .scroll_handle(&dock_key)
                     .set_offset(gpui::point(px(0.0), -q_max_off.height));
@@ -2314,11 +2416,15 @@ async fn verify_min_window_project_thread_frames(
     settle_min_window(window, cx)?;
     let q_well_snap = capture_min_frame(window, "fix-400x380-qdock-well-bottom-dark", qa_dir, cx)?;
     let well_id = format!("qdock-well-{}", dock_key.dom_slug());
-    if f32::from(q_max_off.height) <= 0.0 {
-        return Err("400x380 qdock with free-text well must scroll".to_string());
+    if f32::from(q_max_off.height) <= 0.0 || f32::from(stack_max_off.height) <= 0.0 {
+        return Err(format!(
+            "400x380 stacked+qdock must scroll (stack_max={:.1} q_max={:.1})",
+            f32::from(stack_max_off.height),
+            f32::from(q_max_off.height)
+        ));
     }
-    q_well_snap.require(&well_id, "400x380 qdock free-text well")?;
-    q_well_snap.require(&submit_id, "400x380 qdock submit button")?;
+    q_well_snap.assert_fully_visible(&well_id, 380.0, "400x380-qdock-well-scrolled")?;
+    q_well_snap.assert_fully_visible(&submit_id, 380.0, "400x380-qdock-submit-scrolled")?;
 
     app_entity
         .update(cx, |app, cx| {
@@ -2341,20 +2447,30 @@ async fn verify_min_window_project_thread_frames(
                 });
                 let count = pane.items.len();
                 pane.list_state.reset(count);
-                pane.list_state.scroll_to_reveal_item(count.saturating_sub(1));
+                pane.list_state
+                    .scroll_to_reveal_item(count.saturating_sub(1));
                 cx.notify();
             });
         })
         .map_err(|e| e.to_string())?;
     settle_min_window(window, cx)?;
     let auto_col = app_entity
-        .read_with(cx, |app, cx| app.thread_pane.read(cx).pending_approvals_collapsed)
+        .read_with(cx, |app, cx| {
+            app.thread_pane.read(cx).pending_approvals_collapsed
+        })
         .map_err(|e| e.to_string())?;
     if !auto_col {
-        return Err("400x380 send-check must auto-collapse approvals when tall user msg is obscured".to_string());
+        return Err(
+            "400x380 send-check must auto-collapse approvals when tall user msg is obscured"
+                .to_string(),
+        );
     }
     let auto_snap = capture_min_frame(window, "fix-400x380-after-send-dark", qa_dir, cx)?;
-    auto_snap.require("thread-pending-approvals-toggle", "400x380 auto-collapsed toggle")?;
+    auto_snap.assert_fully_visible(
+        "thread-pending-approvals-toggle",
+        380.0,
+        "400x380 auto-collapsed toggle",
+    )?;
     app_entity
         .update(cx, |app, cx| {
             app.thread_pane.update(cx, |pane, cx| {
@@ -2369,6 +2485,48 @@ async fn verify_min_window_project_thread_frames(
     if zero_snap.find("thread-pending-approvals-dock").is_some() {
         return Err("400x380 empty approvals dock must be removed".to_string());
     }
+
+    let reset_ok = cx
+        .new(|cx| {
+            let mut pane = crate::thread_pane::ThreadPane::new(
+                cx,
+                Arc::new(|_| {}),
+                Arc::new(|| {}),
+                Arc::new(|| {}),
+            );
+            pane.pending_approvals_collapsed = true;
+            pane.pending_approvals = long_approvals.clone();
+            pane.pending_scroll_into_send_check();
+            pane.begin_session_load("r1-session-b");
+            pane
+        })
+        .map_err(|e| e.to_string())?
+        .read_with(cx, |pane, _| !pane.pending_approvals_collapsed)
+        .map_err(|e| e.to_string())?;
+    if !reset_ok {
+        return Err("begin_session_load must reset pending_approvals_collapsed".to_string());
+    }
+
+    resize_min_window(window, app_entity, 500.0, 500.0, cx).await?;
+    app_entity
+        .update(cx, |app, cx| {
+            qa_reset(app, cx);
+            app.set_theme_mode(crate::theme::ThemeMode::Dark, cx);
+            app.thread_pane.update(cx, |pane, cx| {
+                pane.question_dock.active_payload = free_text_payload.clone();
+                pane.set_composer_prefill(multiline_draft, cx);
+                pane.add_attachment_paths(&[sample_png.clone()], cx);
+                pane.error_message = Some("긴 오류 확인 문구입니다. ".repeat(10));
+                cx.notify();
+            });
+        })
+        .map_err(|e| e.to_string())?;
+    settle_min_window(window, cx)?;
+    let s500 = capture_min_frame(window, "r1-500x500-qdock-att-err-dark", qa_dir, cx)?;
+    s500.assert_fully_visible("project-tab-chat", 500.0, "500x500-qdock-att-err")?;
+    s500.assert_fully_visible("thread-composer-card", 500.0, "500x500-qdock-att-err")?;
+    s500.assert_fully_visible("thread-send-btn", 500.0, "500x500-qdock-att-err")?;
+    s500.require("thread-error-banner-scroll", "500x500-qdock-att-err")?;
 
     for (mode, mname) in [
         (crate::theme::ThemeMode::Dark, "dark"),
@@ -2403,22 +2561,28 @@ async fn verify_min_window_project_thread_frames(
         settle_min_window(window, cx)?;
         let s640_q = capture_min_frame(window, &format!("fix-640x560-qdock-{mname}"), qa_dir, cx)?;
         s640_q.require(&well_id, &format!("640x560-q-{mname} free-text well"))?;
-        s640_q.assert_fully_visible("qdock-header", 560.0, &format!("640x560-q-{mname}"))
-            .or_else(|_| {
-                s640_q.assert_fully_visible(
-                    &format!("qdock-header-{}", dock_key.dom_slug()),
-                    560.0,
-                    &format!("640x560-q-{mname}"),
-                )
-            })?;
+        let header_id = format!("qdock-header-{}", dock_key.dom_slug());
+        s640_q.assert_fully_visible("project-tab-chat", 560.0, &format!("640x560-q-{mname}"))?;
+        s640_q.assert_fully_visible(
+            "project-header-delete-btn",
+            560.0,
+            &format!("640x560-q-{mname}"),
+        )?;
+        s640_q.assert_fully_visible(&header_id, 560.0, &format!("640x560-q-{mname}"))?;
         s640_q.assert_fully_visible(&submit_id, 560.0, &format!("640x560-q-{mname}"))?;
-        s640_q.assert_fully_visible("thread-composer-card", 560.0, &format!("640x560-q-{mname}"))?;
+        s640_q.assert_fully_visible(
+            "thread-composer-card",
+            560.0,
+            &format!("640x560-q-{mname}"),
+        )?;
         s640_q.assert_fully_visible("thread-send-btn", 560.0, &format!("640x560-q-{mname}"))?;
         let card_h_q = s640_q
             .require(&card_id, &format!("640x560-q-{mname}"))
             .map(|n| f32::from(n.bounds.size.height))?;
         if card_h_q < 180.0 {
-            return Err(format!("640x560-q-{mname}: qdock card squished h={card_h_q:.1}"));
+            return Err(format!(
+                "640x560-q-{mname}: qdock card squished h={card_h_q:.1}"
+            ));
         }
         let body_id = format!("qdock-body-{}", dock_key.dom_slug());
         let opt1_id = format!("qdock-opt-{}-1", dock_key.dom_slug());
@@ -2435,12 +2599,15 @@ async fn verify_min_window_project_thread_frames(
         }
         let q640_max_off = app_entity
             .update(cx, |app, cx| {
-                app.thread_pane
-                    .update(cx, |p, _| p.question_dock.scroll_handle(&dock_key).max_offset())
+                app.thread_pane.update(cx, |p, _| {
+                    p.question_dock.scroll_handle(&dock_key).max_offset()
+                })
             })
             .map_err(|e| e.to_string())?;
         if f32::from(q640_max_off.height) <= 0.0 {
-            return Err(format!("640x560-q-{mname}: body with free-text well must scroll"));
+            return Err(format!(
+                "640x560-q-{mname}: body with free-text well must scroll"
+            ));
         }
         app_entity
             .update(cx, |app, cx| {
@@ -2453,8 +2620,12 @@ async fn verify_min_window_project_thread_frames(
             })
             .map_err(|e| e.to_string())?;
         settle_min_window(window, cx)?;
-        let s640_q_bot =
-            capture_min_frame(window, &format!("fix-640x560-qdock-bottom-{mname}"), qa_dir, cx)?;
+        let s640_q_bot = capture_min_frame(
+            window,
+            &format!("fix-640x560-qdock-bottom-{mname}"),
+            qa_dir,
+            cx,
+        )?;
         let body_bot_q = s640_q_bot
             .require(&body_id, &format!("640x560-q-bot-{mname}"))
             .map(|n| (f32::from(n.bounds.top()), f32::from(n.bounds.bottom())))?;
@@ -2497,15 +2668,33 @@ async fn verify_min_window_project_thread_frames(
             .map_err(|e| e.to_string())?;
         settle_min_window(window, cx)?;
         let s640 = capture_min_frame(window, &format!("fix-640x560-both-{mname}"), qa_dir, cx)?;
-        s640.require("thread-stacked-cards-scroll", &format!("640x560-both-{mname}"))?;
-        s640.require("thread-pending-approvals-dock", &format!("640x560-both-{mname}"))?;
+        s640.require(
+            "thread-stacked-cards-scroll",
+            &format!("640x560-both-{mname}"),
+        )?;
+        let s640_pane_h = s640
+            .require("thread-pane", &format!("640x560-both-{mname}"))
+            .map(|n| f32::from(n.bounds.size.height))?;
+        let s640_app_h = s640
+            .require(
+                "thread-pending-approvals-dock",
+                &format!("640x560-both-{mname}"),
+            )
+            .map(|n| f32::from(n.bounds.size.height))?;
+        if s640_app_h > s640_pane_h * crate::theme::spacing::THREAD_ACTIONS_FRACTION + 1.0 {
+            return Err(format!(
+                "640x560-both-{mname}: approvals {s640_app_h:.1}px > 45% of {s640_pane_h:.1}px"
+            ));
+        }
         s640.assert_fully_visible("thread-composer-card", 560.0, &format!("640x560-{mname}"))?;
         s640.assert_fully_visible("thread-send-btn", 560.0, &format!("640x560-{mname}"))?;
         let card_h_640 = s640
             .require(&card_id, &format!("640x560-{mname}"))
             .map(|n| f32::from(n.bounds.size.height))?;
         if card_h_640 < 180.0 {
-            return Err(format!("640x560-{mname}: qdock card squished h={card_h_640:.1}"));
+            return Err(format!(
+                "640x560-{mname}: qdock card squished h={card_h_640:.1}"
+            ));
         }
     }
 
@@ -2840,7 +3029,13 @@ async fn run_journey(
         |cx| {
             let in_inbox = find_inbox_question_meta(app_entity, "req-q-keep-1", cx)?.is_some();
             let in_thread = find_thread_question_meta(app_entity, "req-q-keep-1", cx)?.is_some();
-            Ok(!in_inbox && !in_thread)
+            let settled = app_entity
+                .read_with(cx, |app, cx| {
+                    let p = app.inbox_pane.read(cx);
+                    p.status_notice.is_some() || p.error_message.is_some()
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(!in_inbox && !in_thread && settled)
         },
     )
     .await?;

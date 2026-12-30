@@ -928,7 +928,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
 
     let card_scroll = props.window_height.is_finite()
         && props.window_height > 0.0
-        && props.window_height <= nara_layout::LANDSCAPE_COMPACT_MAX_HEIGHT_PX;
+        && props.window_height < nara_layout::NARA_COMPACT_MIN_HEIGHT_PX;
     let action_btn_size = if card_scroll {
         component_size::CONTROL_SM
     } else {
@@ -1425,9 +1425,9 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                     .min_h(px(
                         nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX + space::S2U
                     ))
-                    .max_h(px(
-                        nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX + space::S4U + space::S0_5U
-                    ))
+                    .max_h(px(nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX
+                        + space::S4U
+                        + space::S0_5U))
                     .overflow_y_scroll()
                     .track_scroll(props.scroll_handle)
                     .flex()

@@ -848,10 +848,9 @@ fn measure_fixed_height_scroll_containers(
     for (pane_w, pane_h, label) in [
         (760.0_f32, 640.0_f32, "760x640-full"),
         (760.0_f32, 586.0_f32, "760x640-pane586"),
-        (400.0_f32, 326.0_f32, "400x380-pane326"),
+        (400.0_f32, 326.0_f32, "pane-400x326"),
     ] {
-        let expected_cap =
-            pane_h * desk_ui_kit::theme::spacing::THREAD_ACTIONS_FRACTION;
+        let expected_cap = pane_h * desk_ui_kit::theme::spacing::THREAD_ACTIONS_FRACTION;
         for count in [1usize, 4] {
             let thread_pane = cx.new(|cx| {
                 let mut p = ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
