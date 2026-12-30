@@ -4,7 +4,7 @@ use af_desk_db::history_paging::{CONVERSATION_SUMMARY_MAX_BYTES, PromptCheckpoin
 use af_desk_db::migrate::{DbError, DeskDb};
 use af_desk_db::rusqlite::{Connection, OptionalExtension, params};
 use af_desk_db::validation::truncate_utf8_bytes;
-use af_redact::{RedactedText, sha256_hex};
+use af_redact::{RedactedText, is_bidi_or_invisible_control, is_sensitive_key, sha256_hex};
 use serde_json::Value;
 
 /// Stored format marker written on line 1 of structured `prompt_checkpoint.summary` rows.
@@ -456,20 +456,82 @@ impl StructuredCheckpoint {
         if max_bytes == 0 {
             return RedactedText::redact("");
         }
-        let full = RedactedText::redact(&self.render_raw(false));
+        let raw = self.render_raw(false);
+        let full = RedactedText::redact(&raw);
         if full.len() <= max_bytes {
             return full;
         }
         let mut working = self.clone();
+        if full.as_str() == raw && working.is_eviction_redaction_invariant() {
+            working.evict_until_raw_fits(max_bytes);
+        }
+        working.evict_until_redacted_fits(max_bytes)
+    }
+
+    fn evict_until_redacted_fits(mut self, max_bytes: usize) -> RedactedText {
         loop {
-            let redacted = RedactedText::redact(&working.render_raw(true));
+            let redacted = RedactedText::redact(&self.render_raw(true));
             if redacted.len() <= max_bytes {
                 return redacted;
             }
-            if !evict_lowest_priority_entry(&mut working) {
+            if evict_lowest_priority_entry(&mut self).is_none() {
                 let clipped = truncate_utf8_bytes(redacted.as_str(), max_bytes);
                 return RedactedText::redact(clipped);
             }
+        }
+    }
+
+    fn is_eviction_redaction_invariant(&self) -> bool {
+        let prefix = self.static_prefix_sha256.as_deref().unwrap_or("none");
+        let fields = std::iter::once(prefix)
+            .chain(self.goal.iter().map(String::as_str))
+            .chain(self.constraints_and_decisions.iter().map(String::as_str))
+            .chain(self.current_state_and_evidence.iter().map(String::as_str))
+            .chain(self.open_risks_and_next_steps.iter().map(String::as_str))
+            .chain(self.file_and_identifier_anchors.iter().map(String::as_str))
+            .chain(self.earlier_summary.iter().map(String::as_str));
+
+        let mut has_at = false;
+        let mut has_trailing_authority_prefix = false;
+        for field in fields {
+            if !field_is_single_line_safe(field)
+                || contains_percent_hex(field)
+                || contains_ascii_ignore_case(field, "remote-image")
+                || has_quoted_sensitive_key_hazard(field)
+            {
+                return false;
+            }
+            if field.contains('@') {
+                has_at = true;
+                if contains_special_url_scheme_colon(field) {
+                    return false;
+                }
+            }
+            if !has_trailing_authority_prefix && ends_with_authority_start(field) {
+                has_trailing_authority_prefix = true;
+            }
+            if has_at && has_trailing_authority_prefix {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn evict_until_raw_fits(&mut self, max_bytes: usize) {
+        let trim_len = |cp: &Self| {
+            trailing_trim_bytes(
+                cp.earlier_summary
+                    .last()
+                    .or_else(|| cp.file_and_identifier_anchors.last())
+                    .map(String::as_str),
+            )
+        };
+        let mut untrimmed = self.render_raw(true).len() + trim_len(self);
+        while untrimmed - trim_len(self) > max_bytes {
+            let Some(removed) = evict_lowest_priority_entry(self) else {
+                break;
+            };
+            untrimmed -= removed;
         }
     }
 
@@ -1244,68 +1306,149 @@ fn is_user_correction(line: &str) -> bool {
             || text.to_ascii_lowercase().starts_with("correction:"))
 }
 
-fn evict_lowest_priority_entry(cp: &mut StructuredCheckpoint) -> bool {
-    if !cp.earlier_summary.is_empty() {
-        cp.earlier_summary.remove(0);
+const SPECIAL_URL_SCHEME_COLONS: &[&str] = &["http:", "https:", "ws:", "wss:", "ftp:", "file:"];
+const QUOTED_KEY_SCAN_LIMIT: usize = 256;
+
+fn trailing_trim_bytes(last_entry: Option<&str>) -> usize {
+    match last_entry {
+        Some(entry) => {
+            let trimmed = entry.trim_end();
+            if trimmed.is_empty() {
+                entry.len() + 2
+            } else {
+                1 + (entry.len() - trimmed.len())
+            }
+        }
+        None => 1,
+    }
+}
+
+fn field_is_single_line_safe(field: &str) -> bool {
+    !field.chars().any(|ch| {
+        (ch.is_whitespace() && ch != ' ') || ch.is_control() || is_bidi_or_invisible_control(ch)
+    })
+}
+
+fn contains_percent_hex(field: &str) -> bool {
+    field
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit())
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn has_quoted_sensitive_key_hazard(field: &str) -> bool {
+    if !field.contains('"') || !field.contains(':') {
+        return false;
+    }
+    if field.contains('\\') {
         return true;
+    }
+    let bytes = field.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'"' {
+            continue;
+        }
+        let key_start = i + 1;
+        let limit = bytes.len().min(key_start + QUOTED_KEY_SCAN_LIMIT);
+        if let Some(rel_end) = bytes[key_start..limit].iter().position(|&b| b == b'"') {
+            let key_end = key_start + rel_end;
+            let mut colon = key_end + 1;
+            while colon < bytes.len() && bytes[colon] == b' ' {
+                colon += 1;
+            }
+            if bytes.get(colon) == Some(&b':') && is_sensitive_key(&field[key_start..key_end]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_special_url_scheme_colon(field: &str) -> bool {
+    SPECIAL_URL_SCHEME_COLONS
+        .iter()
+        .any(|scheme| contains_ascii_ignore_case(field, scheme))
+}
+
+fn ends_with_authority_start(field: &str) -> bool {
+    let trimmed = field.trim_end();
+    if let [.., prev, last] = trimmed.as_bytes()
+        && matches!(prev, b'/' | b'\\')
+        && matches!(last, b'/' | b'\\')
+    {
+        return true;
+    }
+    let stem = trimmed.trim_end_matches(['/', '\\']);
+    SPECIAL_URL_SCHEME_COLONS.iter().any(|scheme| {
+        stem.len()
+            .checked_sub(scheme.len())
+            .is_some_and(|start| stem.as_bytes()[start..].eq_ignore_ascii_case(scheme.as_bytes()))
+    })
+}
+
+fn evict_lowest_priority_entry(cp: &mut StructuredCheckpoint) -> Option<usize> {
+    let line_bytes = |entry: String| "- ".len() + entry.len() + 1;
+    if !cp.earlier_summary.is_empty() {
+        let bytes = line_bytes(cp.earlier_summary.remove(0));
+        return Some(if cp.earlier_summary.is_empty() {
+            bytes + SECTION_EARLIER_SUMMARY.len() + 1
+        } else {
+            bytes
+        });
     }
     if let Some(pos) = cp
         .current_state_and_evidence
         .iter()
         .position(|line| line.starts_with("[assistant #"))
     {
-        cp.current_state_and_evidence.remove(pos);
-        return true;
+        return Some(line_bytes(cp.current_state_and_evidence.remove(pos)));
     }
     if let Some(pos) = cp
         .file_and_identifier_anchors
         .iter()
         .position(|anchor| !looks_like_file_line_anchor(anchor))
     {
-        cp.file_and_identifier_anchors.remove(pos);
-        return true;
+        return Some(line_bytes(cp.file_and_identifier_anchors.remove(pos)));
     }
     if let Some(pos) = cp
         .current_state_and_evidence
         .iter()
         .position(|line| !line.starts_with("[failure #") && !is_user_correction(line))
     {
-        cp.current_state_and_evidence.remove(pos);
-        return true;
+        return Some(line_bytes(cp.current_state_and_evidence.remove(pos)));
     }
     if let Some(pos) = cp
         .current_state_and_evidence
         .iter()
         .position(|line| !line.starts_with("[failure #"))
     {
-        cp.current_state_and_evidence.remove(pos);
-        return true;
+        return Some(line_bytes(cp.current_state_and_evidence.remove(pos)));
     }
     if cp.goal.len() > 1 {
-        cp.goal.remove(1);
-        return true;
+        return Some(line_bytes(cp.goal.remove(1)));
     }
     if !cp.file_and_identifier_anchors.is_empty() {
-        cp.file_and_identifier_anchors.remove(0);
-        return true;
+        return Some(line_bytes(cp.file_and_identifier_anchors.remove(0)));
     }
     if !cp.open_risks_and_next_steps.is_empty() {
-        cp.open_risks_and_next_steps.remove(0);
-        return true;
+        return Some(line_bytes(cp.open_risks_and_next_steps.remove(0)));
     }
     if !cp.constraints_and_decisions.is_empty() {
-        cp.constraints_and_decisions.remove(0);
-        return true;
+        return Some(line_bytes(cp.constraints_and_decisions.remove(0)));
     }
     if !cp.current_state_and_evidence.is_empty() {
-        cp.current_state_and_evidence.remove(0);
-        return true;
+        return Some(line_bytes(cp.current_state_and_evidence.remove(0)));
     }
     if !cp.goal.is_empty() {
-        cp.goal.remove(0);
-        return true;
+        return Some(line_bytes(cp.goal.remove(0)));
     }
-    false
+    None
 }
 
 fn write_section(out: &mut String, heading: &str, entries: &[String], compact: bool) {

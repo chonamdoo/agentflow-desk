@@ -8,11 +8,11 @@ use super::{
     LiveOpenItemRef, OPEN_ITEMS_HEADER, SECTION_CONSTRAINTS_DECISIONS,
     SECTION_CURRENT_STATE_EVIDENCE, SECTION_EARLIER_SUMMARY, SECTION_FILE_IDENTIFIER_ANCHORS,
     SECTION_GOAL, SECTION_OPEN_RISKS_NEXT_STEPS, STRUCTURED_CHECKPOINT_FORMAT_VERSION,
-    adjust_cutoff_for_tool_pair_boundary, compact_bot_conversation_checkpoint_structured,
-    compact_structured_checkpoint, compact_structured_checkpoint_with_options,
-    compute_static_prefix_sha256, parse_structured_checkpoint, parse_tool_events_json,
-    partition_messages_for_compaction, render_bot_checkpoint_handoff_prefix,
-    render_handoff_summary_block,
+    StructuredCheckpoint, adjust_cutoff_for_tool_pair_boundary,
+    compact_bot_conversation_checkpoint_structured, compact_structured_checkpoint,
+    compact_structured_checkpoint_with_options, compute_static_prefix_sha256,
+    parse_structured_checkpoint, parse_tool_events_json, partition_messages_for_compaction,
+    render_bot_checkpoint_handoff_prefix, render_handoff_summary_block,
 };
 use crate::bot_chat_runner::{
     BotResumeDecisionInput, compact_bot_conversation_checkpoint, resolve_bot_resume_decision,
@@ -26,7 +26,7 @@ use crate::session_runner::ToolProfile;
 use af_desk_db::history_paging::{CONVERSATION_SUMMARY_MAX_BYTES, roll_checkpoint_summary};
 use af_desk_db::migrate::DeskDb;
 use af_desk_db::rusqlite::params;
-use af_redact::{RedactedText, inspect_text_clean};
+use af_redact::{RedactedText, inspect_text_clean, is_exact_redacted_marker};
 use serde_json::json;
 
 fn migrations_dir() -> PathBuf {
@@ -1439,6 +1439,103 @@ fn priority_eviction_order_drops_earlier_summary_and_assistant_notes_before_cons
 
     let legacy_redacted = RedactedText::redact(&rendered);
     assert!(inspect_text_clean(legacy_redacted.as_str()).is_ok());
+}
+
+#[test]
+fn bounded_render_matches_redacting_every_eviction_pass() {
+    let plain = StructuredCheckpoint {
+        watermark_seq: 9,
+        goal: vec!["[user #1] goal one".into(), "[user #2] goal 둘".into()],
+        constraints_and_decisions: vec!["[user #3] must keep MIIEcanarybody".into()],
+        current_state_and_evidence: vec![
+            "[assistant #4 note] first note".into(),
+            "[failure #5] tool=cargo err=E0432 loc=src/a.rs:7".into(),
+            "[user #6] 정정: use port 8080".into(),
+            "[assistant #7 note] second note".into(),
+        ],
+        open_risks_and_next_steps: vec!["[user-open #8] TODO check latency 50%".into()],
+        file_and_identifier_anchors: vec!["AF-12".into(), format!("src/a.rs:7{}", " ".repeat(40))],
+        ..StructuredCheckpoint::default()
+    };
+    let mut with_earlier = plain.clone();
+    with_earlier.earlier_summary = vec!["old line".into(), format!("older{}", " ".repeat(40))];
+    let mut with_secret = with_earlier.clone();
+    with_secret
+        .file_and_identifier_anchors
+        .push(format!("logs/token={}", "canary7".repeat(12)));
+    let mut with_open_key = plain.clone();
+    with_open_key.current_state_and_evidence[0] =
+        "[assistant #4 note] -----BEGIN PRIVATE KEY-----".into();
+    let multiline_netrc = StructuredCheckpoint {
+        watermark_seq: 2,
+        goal: vec!["x\nmachine".into(), format!("middle{}", "a".repeat(80))],
+        constraints_and_decisions: vec![format!("password {}", "s".repeat(80))],
+        ..StructuredCheckpoint::default()
+    };
+    let quoted_pwd_swallow = StructuredCheckpoint {
+        watermark_seq: 3,
+        current_state_and_evidence: vec![
+            "[assistant #1 note] \"PWD\": \"/tmp/dir".into(),
+            format!("[user #2] \"key\": {}\"", "9".repeat(72)),
+        ],
+        ..StructuredCheckpoint::default()
+    };
+    let userinfo_swallow = StructuredCheckpoint {
+        watermark_seq: 4,
+        current_state_and_evidence: vec![
+            "[assistant #1 note] see http: spec".into(),
+            format!("[user #2] http:alice:{}@host.example", "p".repeat(72)),
+        ],
+        ..StructuredCheckpoint::default()
+    };
+    let userinfo_cross_line_fuse = StructuredCheckpoint {
+        watermark_seq: 5,
+        current_state_and_evidence: vec![
+            "[user #1] protocol http:".into(),
+            "[assistant #2 note] see src/a.rs".into(),
+            format!("[user #3] contact {}@example.com", "u".repeat(72)),
+        ],
+        ..StructuredCheckpoint::default()
+    };
+    let mut oversized = plain.clone();
+    oversized.current_state_and_evidence = (4..2_400)
+        .map(|seq| format!("[user #{seq}] {}", "word ".repeat(96)))
+        .collect();
+
+    assert!(plain.is_eviction_redaction_invariant());
+    assert!(with_earlier.is_eviction_redaction_invariant());
+    assert!(!multiline_netrc.is_eviction_redaction_invariant());
+    assert!(!quoted_pwd_swallow.is_eviction_redaction_invariant());
+    assert!(!userinfo_swallow.is_eviction_redaction_invariant());
+    assert!(!userinfo_cross_line_fuse.is_eviction_redaction_invariant());
+
+    for cp in [
+        plain,
+        with_earlier,
+        with_secret,
+        with_open_key,
+        multiline_netrc,
+        quoted_pwd_swallow,
+        userinfo_swallow,
+        userinfo_cross_line_fuse,
+    ] {
+        let full = RedactedText::redact(&cp.render_raw(false));
+        for budget in (0..=full.len() + 1).step_by(3) {
+            let expected = if budget == 0 {
+                RedactedText::redact("")
+            } else if full.len() <= budget {
+                full.clone()
+            } else {
+                cp.clone().evict_until_redacted_fits(budget)
+            };
+            assert_eq!(cp.render_bounded_redacted(budget), expected, "{budget}");
+        }
+    }
+    let collapsed = RedactedText::redact(&oversized.render_raw(false));
+    assert!(is_exact_redacted_marker(collapsed.as_str()));
+    for budget in [30, 4_096, 8_192] {
+        assert_eq!(oversized.render_bounded_redacted(budget), collapsed);
+    }
 }
 
 #[test]
