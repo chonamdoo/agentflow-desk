@@ -1959,7 +1959,7 @@ pub(crate) fn bot_pause_impact_copy(bot_name: &str) -> String {
         bot_name.trim()
     };
     format!(
-        "{target}의 새 실행과 예약을 멈춥니다. 대기 중인 승인과 문서 초안은 취소되고 대기 요청은 거절됩니다. 이미 진행 중인 답변은 개별 중지 버튼으로 멈춰야 하며, 다른 봇과 그룹방은 그대로 유지됩니다."
+        "{target}의 새 실행과 예약을 멈춥니다. 대기 중인 승인과 문서 초안은 취소되고 대기 요청은 거절됩니다. 이미 진행 중인 답변은 답변 멈추기 버튼으로 멈춰야 하며, 다른 봇과 그룹방은 그대로 유지됩니다."
     )
 }
 
@@ -14096,7 +14096,9 @@ impl BotsPane {
         let paused = is_bot_paused(bot);
         let archived = is_bot_archived(bot);
         let busy = self.busy;
-        let can_mutate_bot = self.connected && !busy && !archived;
+        let can_mutate_host =
+            crate::surface_state::can_mutate_in_host(self.connected, self.host_mode);
+        let can_mutate_bot = can_mutate_host && !busy && !archived;
         let can_resume_bot =
             can_mutate_bot && !self.estop_active && self.host_mode == HostMode::Normal;
         let inspector_open = self.inspector_open;
@@ -14475,6 +14477,7 @@ impl BotsPane {
             ))
             .when(estop_active, |d| {
                 let toggle_estop = on_toggle_estop.clone();
+                let can_clear = can_mutate_host;
                 d.child(
                     div()
                         .id("bots-estop-btn")
@@ -14483,17 +14486,29 @@ impl BotsPane {
                         .px(px(space::S2_5U))
                         .py(px(space::S1U))
                         .rounded(px(radius::PILL))
-                        .bg(rgb(palette.failed))
+                        .bg(if can_clear {
+                            rgb(palette.failed)
+                        } else {
+                            rgb(palette.s2)
+                        })
                         .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
                         .flex()
                         .items_center()
                         .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(palette.bg))
+                        .text_color(if can_clear {
+                            rgb(palette.bg)
+                        } else {
+                            rgb(palette.fg4)
+                        })
                         .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| {
-                            toggle_estop(next_estop);
+                        .when(!can_clear, |btn| btn.opacity(opacity::MUTED))
+                        .when(can_clear, |btn| {
+                            btn.cursor_pointer().on_click(move |_, _, _| {
+                                if !next_estop {
+                                    toggle_estop(false);
+                                }
+                            })
                         })
                         .child("⊘ 전체 정지 해제"),
                 )
@@ -19492,6 +19507,7 @@ impl BotsPane {
                                     }),
                                 )
                                 .flex_shrink_0()
+                                .tooltip(build_room_hint_tooltip("답변 멈추기", palette))
                             } else {
                                 let pane_for_send = cx.entity().clone();
                                 let spec = ComposerSendButton::standard(
@@ -20985,7 +21001,10 @@ impl BotsPane {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let paused = is_bot_paused(bot);
         let archived = is_bot_archived(bot);
-        let can_mutate = self.connected && !self.busy && !archived;
+        let can_mutate =
+            crate::surface_state::can_mutate_in_host(self.connected, self.host_mode)
+                && !self.busy
+                && !archived;
         let can_resume = can_mutate && !self.estop_active && self.host_mode == HostMode::Normal;
         let toggle_enabled = if paused { can_resume } else { can_mutate };
         let toggle_target = bot.bot_id.clone();
@@ -21019,7 +21038,7 @@ impl BotsPane {
             )
             .child(
                 div()
-                    .id("bots-inspector-toggle-state-btn")
+                    .id("bots-toggle-state-btn")
                     .tab_index(0)
                     .w_full()
                     .h(px(component_size::INLINE_ACTION_HEIGHT))
@@ -27375,7 +27394,7 @@ mod tests {
         let pause_copy = bot_pause_impact_copy("알파 봇");
         assert!(pause_copy.contains("알파 봇"));
         assert!(pause_copy.contains("승인"));
-        assert!(pause_copy.contains("개별 중지"));
+        assert!(pause_copy.contains("답변 멈추기"));
         let archive_copy = bot_archive_impact_copy("베타 봇");
         assert!(archive_copy.contains("베타 봇"));
         assert!(archive_copy.contains("보관"));

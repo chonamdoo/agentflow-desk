@@ -3583,6 +3583,7 @@ pub struct DeskApp {
     bot_roster_snapshot_at: Option<Instant>,
     startup_legacy_bot_sync_checked: HashSet<String>,
     bots_estop: bool,
+    can_mutate_slot: Arc<AtomicBool>,
     initial_session_loaded: bool,
     server_error: Option<String>,
     pending_pin_states: HashMap<String, PendingPinState>,
@@ -4704,6 +4705,7 @@ impl DeskApp {
                 let _ = task_toggle_pin_tx
                     .try_send(BackendMsg::RequestToggleSessionPin { session_id, pinned });
             }));
+            pane.external_context_menu = true;
             pane.set_on_bot_menu_action(Arc::new(move |action, cx| {
                 let _ = task_bot_menu_app.update(cx, |this, cx| match action {
                     task_pane::BotMenuAction::OpenSettings(bot_id) => {
@@ -5480,6 +5482,8 @@ impl DeskApp {
         let backend_for_bot_run = backend.clone();
         let backend_for_bot_state = backend.clone();
         let backend_for_bot_approval = backend.clone();
+        let can_mutate_slot = Arc::new(AtomicBool::new(false));
+        let can_mutate_for_bot_estop = can_mutate_slot.clone();
         let backend_for_bot_estop = backend.clone();
         let backend_for_bot_refresh = backend.clone();
         let backend_for_bot_resync = backend.clone();
@@ -5545,7 +5549,9 @@ impl DeskApp {
                         );
                     }),
                     on_toggle_estop: Arc::new(move |active| {
-                        backend_for_bot_estop.toggle_bots_estop(active);
+                        if !active && can_mutate_for_bot_estop.load(Ordering::Acquire) {
+                            backend_for_bot_estop.toggle_bots_estop(false);
+                        }
                     }),
                     on_refresh: Arc::new(move || {
                         backend_for_bot_refresh.refresh_bots();
@@ -7388,6 +7394,7 @@ impl DeskApp {
             bot_roster_snapshot_at: None,
             startup_legacy_bot_sync_checked: HashSet::new(),
             bots_estop: false,
+            can_mutate_slot,
             initial_session_loaded: initial_session_id.is_some(),
             server_error: initial_server_error.clone(),
             pending_pin_states: HashMap::new(),
@@ -7907,6 +7914,14 @@ impl DeskApp {
     }
 
     fn open_bot_delete_confirm(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        if !self.surface_state.can_mutate() {
+            self.action_notice = Some((
+                "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
         let bot_name = self
             .bots_pane
             .read(cx)
@@ -7929,6 +7944,14 @@ impl DeskApp {
     }
 
     fn open_bot_pause_confirm(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        if !self.surface_state.can_mutate() {
+            self.action_notice = Some((
+                "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
         let bot_name = self
             .bots_pane
             .read(cx)
@@ -8034,7 +8057,9 @@ impl DeskApp {
                 self.backend.archive_session(project_id, session_id);
             }
             DeleteConfirmBackendAction::DeleteBot { bot_id } => {
-                self.backend.delete_bot(bot_id);
+                if self.surface_state.can_mutate() {
+                    self.backend.delete_bot(bot_id);
+                }
             }
         }
         self.schedule_workspace_focus();
@@ -8179,8 +8204,11 @@ impl DeskApp {
                         this.delete_confirm_focus_handle.focus(window);
                     }),
                 )
-                .w(px(dim::legacy::D400))
-                .max_w(px(dim::legacy::D420))
+                .w_full()
+                .max_w(px(dim::legacy::D400))
+                .max_h_full()
+                .min_h_0()
+                .overflow_hidden()
                 .p(px(space::legacy::PX22))
                 .rounded(px(radius::legacy::R14))
                 .bg(rgb(palette.s1))
@@ -8192,6 +8220,7 @@ impl DeskApp {
                 .gap(px(space::S3_5U))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_size(px(type_scale::MESSAGE))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.fg))
@@ -8199,25 +8228,36 @@ impl DeskApp {
                 )
                 .child(
                     div()
-                        .text_size(px(type_scale::legacy::T13_5))
-                        .line_height(px(type_scale::legacy::LH_21))
-                        .text_color(rgb(palette.fg2))
+                        .id("delete-confirm-body")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S2U))
                         .child(
-                            StyledText::new(copy.body)
-                                .with_highlights([(copy.highlight_range, highlight_style)]),
-                        ),
+                            div()
+                                .text_size(px(type_scale::legacy::T13_5))
+                                .line_height(px(type_scale::legacy::LH_21))
+                                .text_color(rgb(palette.fg2))
+                                .child(
+                                    StyledText::new(copy.body)
+                                        .with_highlights([(copy.highlight_range, highlight_style)]),
+                                ),
+                        )
+                        .when_some(copy.secondary_body, |d, extra| {
+                            d.child(
+                                div()
+                                    .text_size(px(type_scale::legacy::T13_5))
+                                    .line_height(px(type_scale::legacy::LH_20))
+                                    .text_color(rgb(palette.fg2))
+                                    .child(extra),
+                            )
+                        }),
                 )
-                .when_some(copy.secondary_body, |d, extra| {
-                    d.child(
-                        div()
-                            .text_size(px(type_scale::legacy::T13_5))
-                            .line_height(px(type_scale::legacy::LH_20))
-                            .text_color(rgb(palette.fg2))
-                            .child(extra),
-                    )
-                })
                 .child(
                     div()
+                        .flex_shrink_0()
                         .mt(px(space::S1_5U))
                         .flex()
                         .items_center()
@@ -24848,8 +24888,10 @@ impl DeskApp {
             pane.set_personal_action_capability(self.capabilities.as_ref(), cx);
         });
         let active_pid = self.active_project_id.clone();
+        let can_mutate = self.surface_state.can_mutate();
+        self.can_mutate_slot.store(can_mutate, Ordering::Release);
         self.task_pane.update(cx, |pane, cx| {
-            pane.set_can_mutate_bots(self.surface_state.can_mutate(), cx);
+            pane.set_can_mutate_bots(can_mutate, cx);
         });
         self.bots_pane.update(cx, |pane, cx| {
             pane.set_parity_context(self.capabilities.as_ref(), active_pid, cx);
@@ -34097,6 +34139,12 @@ impl Render for DeskApp {
                     cx,
                 ))
             });
+        if let Some(menu_overlay) = self
+            .task_pane
+            .update(cx, |pane, cx| pane.render_sidebar_context_menu(palette, window, cx))
+        {
+            root = root.child(gpui::deferred(menu_overlay).with_priority(2));
+        }
         if let Some(overlay) =
             self.render_settings_overlay(palette, viewport_width, viewport_height, window, cx)
         {
@@ -37158,7 +37206,7 @@ mod tests {
             &pause_copy.body[pause_copy.highlight_range.clone()],
             "딥 드릴"
         );
-        assert!(pause_copy.body.contains("개별 중지"));
+        assert!(pause_copy.body.contains("답변 멈추기"));
         assert_eq!(
             resolve_delete_confirm_action(pause_confirm),
             DeleteConfirmBackendAction::PauseBot {

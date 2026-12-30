@@ -864,9 +864,11 @@ pub struct TaskListPane {
     pub session_pin_purposes: BTreeMap<String, String>,
     known_pinned_session_ids: BTreeSet<String>,
     sidebar_context_menu: Option<SidebarContextMenu>,
-    bot_menu_focus: FocusHandle,
+    pub external_context_menu: bool,
+    pub(crate) bot_menu_focus: FocusHandle,
     bot_menu_index: Option<usize>,
     bot_menu_scroll: ScrollHandle,
+    bot_cell_bounds: Rc<std::cell::RefCell<BTreeMap<String, Bounds<Pixels>>>>,
     on_toggle_session_pin: Option<Arc<dyn Fn(String, bool) + Send + Sync>>,
     on_bot_menu_action: Option<Arc<dyn Fn(BotMenuAction, &mut App) + Send + Sync>>,
     pub can_mutate_bots: bool,
@@ -939,9 +941,11 @@ impl TaskListPane {
             session_pin_purposes: BTreeMap::new(),
             known_pinned_session_ids: BTreeSet::new(),
             sidebar_context_menu: None,
+            external_context_menu: false,
             bot_menu_focus: cx.focus_handle(),
             bot_menu_index: None,
             bot_menu_scroll: ScrollHandle::new(),
+            bot_cell_bounds: Rc::new(std::cell::RefCell::new(BTreeMap::new())),
             on_toggle_session_pin: None,
             on_bot_menu_action: None,
             can_mutate_bots: true,
@@ -1223,7 +1227,7 @@ impl TaskListPane {
         cx.notify();
     }
 
-    fn open_bot_context_menu(
+    pub(crate) fn open_bot_context_menu(
         &mut self,
         bot_id: String,
         position: Point<Pixels>,
@@ -2794,7 +2798,11 @@ impl TaskListPane {
                     .into_any_element()
             };
 
-            let ctx_menu = self.render_sidebar_context_menu(palette, window, cx);
+            let ctx_menu = if self.external_context_menu {
+                None
+            } else {
+                self.render_sidebar_context_menu(palette, window, cx)
+            };
             return root
                 .child(
                     render_fill_column_clip()
@@ -3143,6 +3151,9 @@ impl TaskListPane {
                 let bot_id = bot.bot_id.clone();
                 let bot_id_ctx = bot.bot_id.clone();
                 let bot_id_key = bot.bot_id.clone();
+                let bot_id_bounds = bot.bot_id.clone();
+                let bot_cell_bounds_for_key = Rc::clone(&self.bot_cell_bounds);
+                let bot_cell_bounds_for_paint = Rc::clone(&self.bot_cell_bounds);
                 let bot_id_enter = bot.bot_id.clone();
                 let on_bot = self.callbacks.on_select_bot.clone();
                 let seed = bot
@@ -3244,12 +3255,13 @@ impl TaskListPane {
                         if open_menu {
                             cx.stop_propagation();
                             window.prevent_default();
-                            this.open_bot_context_menu(
-                                bot_id_key.clone(),
-                                gpui::point(px(space::S4U), px(space::S8U)),
-                                window,
-                                cx,
-                            );
+                            let pos = bot_cell_bounds_for_key
+                                .borrow()
+                                .get(&bot_id_key)
+                                .copied()
+                                .map(|b| gpui::point(b.left(), b.bottom() + px(space::S1U)))
+                                .unwrap_or_else(|| gpui::point(px(space::S4U), px(space::S8U)));
+                            this.open_bot_context_menu(bot_id_key.clone(), pos, window, cx);
                         } else if matches!(key, "enter" | "space") {
                             cx.stop_propagation();
                             window.prevent_default();
@@ -3279,23 +3291,37 @@ impl TaskListPane {
                     });
                 let wrapped = if ix == 0 {
                     let probe = self.layout_probe.clone();
+                    let bounds_map = Rc::clone(&bot_cell_bounds_for_paint);
+                    let bid_paint = bot_id_bounds.clone();
                     let inner = reveal.wrap_if_flex(is_active, cell);
                     div()
                         .flex_1()
                         .min_w_0()
-                        .when_some(probe, |el, probe| {
-                            el.on_children_prepainted(move |children, _, _| {
-                                if let Some(bounds) = children.first().copied()
+                        .on_children_prepainted(move |children, _, _| {
+                            if let Some(bounds) = children.first().copied() {
+                                bounds_map.borrow_mut().insert(bid_paint.clone(), bounds);
+                                if let Some(probe) = probe.as_ref()
                                     && let Ok(mut map) = probe.lock()
                                 {
                                     map.insert("sidebar-bot-0", bounds);
                                 }
-                            })
+                            }
                         })
                         .child(inner)
                         .into_any_element()
                 } else {
-                    reveal.wrap_if_flex(is_active, cell)
+                    let bounds_map = Rc::clone(&bot_cell_bounds_for_paint);
+                    let bid_paint = bot_id_bounds.clone();
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .on_children_prepainted(move |children, _, _| {
+                            if let Some(bounds) = children.first().copied() {
+                                bounds_map.borrow_mut().insert(bid_paint.clone(), bounds);
+                            }
+                        })
+                        .child(reveal.wrap_if_flex(is_active, cell))
+                        .into_any_element()
                 };
                 flush_cell(wrapped, &mut bot_grid_rows, &mut current_row);
             }
@@ -3913,14 +3939,18 @@ impl TaskListPane {
             ),
         };
 
-        let ctx_menu = self.render_sidebar_context_menu(palette, window, cx);
+        let ctx_menu = if self.external_context_menu {
+            None
+        } else {
+            self.render_sidebar_context_menu(palette, window, cx)
+        };
 
         root.child(body).child(footer).children(ctx_menu)
     }
 }
 
 impl TaskListPane {
-    fn render_sidebar_context_menu(
+    pub(crate) fn render_sidebar_context_menu(
         &self,
         palette: &'static ThemePalette,
         window: &Window,
@@ -4099,7 +4129,9 @@ impl TaskListPane {
                                 {
                                     let action = action.clone();
                                     this.close_sidebar_context_menu(window, cx);
-                                    action(window, cx);
+                                    window.defer(cx, move |window, cx| {
+                                        action(window, cx);
+                                    });
                                 }
                             }
                             _ => {}

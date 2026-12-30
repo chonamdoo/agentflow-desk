@@ -33,9 +33,9 @@ use desk_protocol::{
     ScheduleUpcomingItem, SessionWorkItem,
 };
 use gpui::{
-    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity, IntoElement,
-    ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point,
-    px, size,
+    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Render, StatefulInteractiveElement,
+    Styled, Window, WindowBounds, WindowOptions, canvas, div, point, px, size,
 };
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
@@ -8087,6 +8087,492 @@ fn measure_regular_thread_floating_dock(
     }
 }
 
+fn measure_bot_controls(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) -> Option<(gpui::AnyWindowHandle, Arc<Mutex<Vec<String>>>)> {
+    let selected_bots = Arc::new(Mutex::new(Vec::<String>::new()));
+    let menu_actions = Arc::new(Mutex::new(Vec::<crate::task_pane::BotMenuAction>::new()));
+    let sel_for_cb = selected_bots.clone();
+    let act_for_cb = menu_actions.clone();
+    let task_pane = cx.new(|cx| {
+        let callbacks = SidebarCallbacks {
+            on_select_session: Arc::new(|_| {}),
+            on_new_session: Arc::new(|| {}),
+            on_select_project: Arc::new(|_| {}),
+            on_select_project_task: Arc::new(|_, _| {}),
+            on_new_task_for_project: Arc::new(|_| {}),
+            on_delete_project: Arc::new(|_| {}),
+            on_delete_project_task: Arc::new(|_, _| {}),
+            on_discard_draft: Arc::new(|_| {}),
+            on_add_project: Arc::new(|| {}),
+            on_select_bot: Arc::new(move |id| {
+                sel_for_cb.lock().expect("sel").push(id);
+            }),
+            on_delete_bot: Arc::new(|_| {}),
+            on_select_room: Arc::new(|_| {}),
+            on_create_room: Arc::new(|| {}),
+            on_add_bot: Arc::new(|| {}),
+            on_select_home: Arc::new(|| {}),
+            on_select_confirm: Arc::new(|| {}),
+            on_select_connections: Arc::new(|| {}),
+            on_open_workflows: Arc::new(|| {}),
+            on_select_schedule: Arc::new(|| {}),
+            on_select_settings: Arc::new(|| {}),
+            on_open_web: Arc::new(|| {}),
+            on_toggle_theme: Arc::new(|| {}),
+            on_open_task_qa: Arc::new(|_| {}),
+        };
+        let mut pane = TaskListPane::new(cx, callbacks);
+        pane.set_on_bot_menu_action(Arc::new(move |action, _| {
+            act_for_cb.lock().expect("act").push(action);
+        }));
+        pane.bots = vec![
+            BotSidebarItem {
+                bot_id: "bot-a".into(),
+                title: "알파 봇".into(),
+                working: false,
+                needs_confirm: false,
+                paused: false,
+                estopped: false,
+                is_primary: true,
+                permission_hint: None,
+                avatar_seed: None,
+                approval_mode: Some("ask_every_time".into()),
+                autonomy_level: 0,
+                archived: false,
+            },
+            BotSidebarItem {
+                bot_id: "bot-b".into(),
+                title: "아주 긴 한글 이름 봇".into(),
+                working: false,
+                needs_confirm: false,
+                paused: false,
+                estopped: false,
+                is_primary: false,
+                permission_hint: None,
+                avatar_seed: None,
+                approval_mode: Some("auto_review".into()),
+                autonomy_level: 1,
+                archived: false,
+            },
+        ];
+        pane
+    });
+
+    struct B1Host(Entity<TaskListPane>);
+    impl Render for B1Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.clone()
+        }
+    }
+    let _ = window.resize(size(px(400.0), px(380.0)));
+    let task_pane_for_b1 = task_pane.clone();
+    let b1_handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(400.0), px(380.0)),
+                ))),
+                show: false,
+                focus: true,
+                ..Default::default()
+            },
+            |w, cx| {
+                let tp = task_pane_for_b1.clone();
+                tp.update(cx, |pane, cx| {
+                    pane.open_bot_context_menu(
+                        "bot-b".into(),
+                        point(px(170.0), px(220.0)),
+                        w,
+                        cx,
+                    );
+                });
+                cx.new(|_| B1Host(tp))
+            },
+        )
+        .expect("b1 window");
+    let b1_any: gpui::AnyWindowHandle = b1_handle.into();
+    let b1_enter = catch_unwind(AssertUnwindSafe(|| {
+        b1_any
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                window.dispatch_keystroke(gpui::Keystroke::parse("enter").expect("enter"), cx);
+                window.draw(cx).clear();
+            })
+            .expect("b1 enter");
+    }));
+    match b1_enter {
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic");
+            failures.push(format!("B1 panic on Enter in bot context menu: {msg}"));
+        }
+        Ok(_) => {
+            println!("[bot_controls] B1 Enter dispatched without panic");
+        }
+    }
+    let tp_for_space = task_pane.clone();
+    let b1_space = catch_unwind(AssertUnwindSafe(|| {
+        b1_any
+            .update(cx, |_, window, cx| {
+                tp_for_space.update(cx, |pane, cx| {
+                    pane.open_bot_context_menu(
+                        "bot-b".into(),
+                        point(px(170.0), px(220.0)),
+                        window,
+                        cx,
+                    );
+                });
+                window.draw(cx).clear();
+                window.dispatch_keystroke(gpui::Keystroke::parse("space").expect("space"), cx);
+                window.draw(cx).clear();
+            })
+            .expect("b1 space");
+    }));
+    match b1_space {
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic");
+            failures.push(format!("B1 panic on Space in bot context menu: {msg}"));
+        }
+        Ok(_) => {
+            println!("[bot_controls] B1 Space dispatched without panic");
+        }
+    }
+
+    drop(menu_actions);
+
+    struct M1Host {
+        task_pane: Entity<TaskListPane>,
+        palette: &'static ThemePalette,
+        win_w: f32,
+        win_h: f32,
+        sidebar_w: f32,
+        click_x: f32,
+        menu_probe: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    }
+    impl Render for M1Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let probe = self.menu_probe.clone();
+            let viewport = size(px(self.win_w), px(self.win_h));
+            let inset = px(crate::theme::space::S2U);
+            let max_h = (viewport.height - inset - inset)
+                .min(px(crate::theme::settings_layout::MENU_HEIGHT));
+            let card_w = px(crate::theme::settings_layout::MENU_WIDTH)
+                .min(viewport.width - inset - inset);
+            let clamped = crate::ui_components::choice_menu::clamp_popup_origin(
+                point(px(self.click_x), px(220.0)),
+                viewport,
+                card_w,
+                max_h.min(px(crate::theme::dim::legacy::D360)),
+            );
+            let scroll = gpui::ScrollHandle::new();
+            let card = crate::ui_components::choice_menu::render_menu_card(
+                "audit-bot-menu",
+                vec![
+                    crate::ui_components::choice_menu::MenuItem::Action {
+                        id: "m1-open",
+                        label: "대화 열기".into(),
+                        checked: false,
+                        disabled: false,
+                        destructive: false,
+                        action: Rc::new(|_, _| {}),
+                    },
+                    crate::ui_components::choice_menu::MenuItem::Action {
+                        id: "m1-copy",
+                        label: "봇 ID 복사".into(),
+                        checked: false,
+                        disabled: false,
+                        destructive: false,
+                        action: Rc::new(|_, _| {}),
+                    },
+                    crate::ui_components::choice_menu::MenuItem::Separator,
+                    crate::ui_components::choice_menu::MenuItem::Header("확인 기준"),
+                    crate::ui_components::choice_menu::MenuItem::Action {
+                        id: "m1-mode",
+                        label: "맡김 — 위험한 것만 물어봄".into(),
+                        checked: true,
+                        disabled: false,
+                        destructive: false,
+                        action: Rc::new(|_, _| {}),
+                    },
+                    crate::ui_components::choice_menu::MenuItem::Separator,
+                    crate::ui_components::choice_menu::MenuItem::Action {
+                        id: "m1-delete",
+                        label: "봇 삭제".into(),
+                        checked: false,
+                        disabled: false,
+                        destructive: true,
+                        action: Rc::new(|_, _| {}),
+                    },
+                ],
+                Some(0),
+                viewport.width,
+                max_h,
+                &scroll,
+                self.palette,
+                Rc::new(|_, _| {}),
+            );
+            let _ = window;
+            let _ = cx;
+            div()
+                .relative()
+                .w(px(self.win_w))
+                .h(px(self.win_h))
+                .child(
+                    div()
+                        .w(px(self.sidebar_w))
+                        .h_full()
+                        .overflow_hidden()
+                        .child(self.task_pane.clone()),
+                )
+                .child(
+                    gpui::deferred(
+                        div()
+                            .id("audit-narrow-drawer")
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .bottom(px(0.0))
+                            .w(px(self.sidebar_w))
+                            .overflow_hidden(),
+                    )
+                    .with_priority(1),
+                )
+                .child(
+                    gpui::deferred(
+                        div()
+                            .absolute()
+                            .top(clamped.y)
+                            .left(clamped.x)
+                            .child(card)
+                            .on_children_prepainted(move |children, _, _| {
+                                if let Some(b) = children.first().copied() {
+                                    *probe.lock().expect("mp") = Some(b);
+                                }
+                            }),
+                    )
+                    .with_priority(2),
+                )
+        }
+    }
+
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        let palette = ThemePalette::for_mode(theme);
+        for (win_w, win_h, sidebar_w, click_x) in [
+            (900.0f32, 640.0f32, 248.0f32, 170.0f32),
+            (400.0f32, 380.0f32, 216.0f32, 170.0f32),
+        ] {
+            task_pane.update(cx, |pane, _| {
+                pane.theme_mode = theme;
+                pane.external_context_menu = true;
+            });
+            let menu_probe = Arc::new(Mutex::new(None::<Bounds<Pixels>>));
+            let tp_clone = task_pane.clone();
+            let mp_clone = menu_probe.clone();
+            let m1_win = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(win_w), px(win_h)),
+                        ))),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    |_, cx| {
+                        cx.new(|_| M1Host {
+                            task_pane: tp_clone,
+                            palette,
+                            win_w,
+                            win_h,
+                            sidebar_w,
+                            click_x,
+                            menu_probe: mp_clone,
+                        })
+                    },
+                )
+                .expect("m1 window");
+            let m1_any: gpui::AnyWindowHandle = m1_win.into();
+            m1_any
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                    window.remove_window();
+                })
+                .expect("m1 draw");
+            let mb = menu_probe.lock().expect("mp").unwrap_or_default();
+            println!(
+                "[bot_controls] M1 root overlay {win_w:.0}x{win_h:.0} sidebar={sidebar_w:.0} ({theme:?}): card=({:.1}..{:.1}, {:.1}..{:.1}) w={:.1} h={:.1}",
+                px_f(mb.origin.x),
+                right_of(mb),
+                px_f(mb.origin.y),
+                bottom_of(mb),
+                px_f(mb.size.width),
+                px_f(mb.size.height),
+            );
+            let expected_w = crate::theme::settings_layout::MENU_WIDTH.min(win_w - 16.0);
+            if px_f(mb.size.width) + EPS < expected_w {
+                failures.push(format!(
+                    "M1 root overlay {win_w:.0}x{win_h:.0} ({theme:?}): menu width {:.1} < expected {:.1}",
+                    px_f(mb.size.width),
+                    expected_w
+                ));
+            }
+            if px_f(mb.origin.x) < 8.0 - EPS
+                || right_of(mb) > win_w - 8.0 + EPS
+                || px_f(mb.origin.y) < 8.0 - EPS
+                || bottom_of(mb) > win_h - 8.0 + EPS
+            {
+                failures.push(format!(
+                    "M1 root overlay {win_w:.0}x{win_h:.0} ({theme:?}): menu out of viewport bounds"
+                ));
+            }
+        }
+    }
+
+    struct M5Host {
+        palette: &'static ThemePalette,
+        card_probe: Arc<Mutex<Option<Bounds<Pixels>>>>,
+        footer_probe: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    }
+    impl Render for M5Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let copy = crate::bots_pane::bot_archive_impact_copy(
+                "아주아주 긴 한글 이름을 가진 임시 테스트 봇 확인용",
+            );
+            let card_probe_cb = self.card_probe.clone();
+            let footer_probe_cb = self.footer_probe.clone();
+            let palette = self.palette;
+            let scrim = crate::ui_components::render_modal_scrim(
+                palette,
+                div()
+                    .w_full()
+                    .max_w(px(crate::theme::dim::legacy::D400))
+                    .max_h_full()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .p(px(crate::theme::space::legacy::PX22))
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::space::S3_5U))
+                    .child(div().flex_shrink_0().child("봇을 삭제할까요?"))
+                    .child(
+                        div()
+                            .id("audit-delete-body")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(copy),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .gap(px(crate::theme::space::S2_5U))
+                            .on_children_prepainted(move |children, _, _| {
+                                if let Some(b) = children.last().copied() {
+                                    *footer_probe_cb.lock().expect("fp") = Some(b);
+                                }
+                            })
+                            .child(crate::ui_components::render_secondary_button(
+                                "audit-cancel",
+                                "취소",
+                                palette,
+                            ))
+                            .child(crate::ui_components::render_primary_button(
+                                "audit-submit",
+                                "봇 삭제",
+                                palette,
+                                true,
+                            )),
+                    ),
+            )
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(b) = children.first().copied() {
+                    *card_probe_cb.lock().expect("cp") = Some(b);
+                }
+            });
+            div().w(px(400.0)).h(px(380.0)).relative().child(scrim)
+        }
+    }
+
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        let palette = ThemePalette::for_mode(theme);
+        let card_probe = Arc::new(Mutex::new(None::<Bounds<Pixels>>));
+        let footer_probe = Arc::new(Mutex::new(None::<Bounds<Pixels>>));
+        let cp = card_probe.clone();
+        let fp = footer_probe.clone();
+        let m5_win = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(400.0), px(380.0)),
+                    ))),
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|_| M5Host {
+                        palette,
+                        card_probe: cp,
+                        footer_probe: fp,
+                    })
+                },
+            )
+            .expect("m5 window");
+        let m5_any: gpui::AnyWindowHandle = m5_win.into();
+        m5_any
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                window.remove_window();
+            })
+            .expect("m5 draw");
+        let cb = card_probe.lock().expect("cp").unwrap_or_default();
+        let fb = footer_probe.lock().expect("fp").unwrap_or_default();
+        println!(
+            "[bot_controls] M5 modal 400x380 ({theme:?}): card={:.1}x{:.1} x=({:.1}..{:.1}) y=({:.1}..{:.1}) submit_b={:.1}",
+            px_f(cb.size.width),
+            px_f(cb.size.height),
+            px_f(cb.origin.x),
+            right_of(cb),
+            px_f(cb.origin.y),
+            bottom_of(cb),
+            bottom_of(fb),
+        );
+        if px_f(cb.size.width) > 352.0 + EPS {
+            failures.push(format!(
+                "M5 modal 400x380 ({theme:?}): card width {:.1} > available 352.0",
+                px_f(cb.size.width)
+            ));
+        }
+        if px_f(cb.size.height) > 332.0 + EPS {
+            failures.push(format!(
+                "M5 modal 400x380 ({theme:?}): card height {:.1} > available 332.0",
+                px_f(cb.size.height)
+            ));
+        }
+        if bottom_of(fb) > bottom_of(cb) + EPS || right_of(fb) > right_of(cb) + EPS {
+            failures.push(format!(
+                "M5 modal 400x380 ({theme:?}): submit button clipped outside card"
+            ));
+        }
+    }
+    Some((b1_any, selected_bots))
+}
+
 fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     let mut failures = Vec::new();
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
@@ -8125,6 +8611,10 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
         measure_sidebar_scroll_regions(window, cx, theme, &mut failures);
     }
     if std::env::args().skip(1).any(|arg| arg == "sidebar_scroll") {
+        return failures;
+    }
+    if std::env::args().skip(1).any(|arg| arg == "bot_controls") {
+        let _ = measure_bot_controls(window, cx, &mut failures);
         return failures;
     }
     check_schedule_load_states(cx, &mut failures);
@@ -8202,6 +8692,9 @@ impl Render for AuditRoot {
                     }
                     return;
                 }
+                if std::env::args().skip(1).any(|arg| arg == "bot_controls_only") {
+                    return;
+                }
                 let outcome = catch_unwind(AssertUnwindSafe(|| run_audit(window, cx)));
                 match outcome {
                     Ok(failures) if failures.is_empty() => {
@@ -8228,6 +8721,46 @@ impl Render for AuditRoot {
 
 pub fn run() {
     Application::new().run(|cx: &mut App| {
+        if std::env::args().skip(1).any(|arg| arg == "bot_controls_only") {
+            let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
+            let handle = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| AuditRoot),
+                )
+                .expect("audit window");
+            let any: gpui::AnyWindowHandle = handle.into();
+            let mut failures = Vec::new();
+            let deferred_check = any
+                .update(cx, |_, window, cx| measure_bot_controls(window, cx, &mut failures))
+                .expect("measure");
+            cx.defer(move |cx| {
+                if let Some((_b1_any, selected_bots)) = deferred_check {
+                    let sel = selected_bots.lock().expect("sel").clone();
+                    println!("[bot_controls] B1 deferred selected={sel:?}");
+                    if sel != vec!["bot-b".to_string(), "bot-b".to_string()] {
+                        failures.push(format!(
+                            "B1 deferred Enter/Space expected [bot-b, bot-b], got {sel:?}"
+                        ));
+                    }
+                }
+                if failures.is_empty() {
+                    println!("pane_layout_audit bot_controls_only: all checks passed");
+                    cx.quit();
+                } else {
+                    for f in &failures {
+                        eprintln!("FAIL: {f}");
+                    }
+                    std::process::exit(1);
+                }
+            });
+            return;
+        }
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
         if let Err(err) = cx.open_window(
             WindowOptions {
