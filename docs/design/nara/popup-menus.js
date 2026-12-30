@@ -406,9 +406,10 @@
 
     const mountBotHeader = () => {
       const icon = (name, size = 18) => NaraIcons.icon(name, size);
-      const botName = params.get("botName") || "한결";
+      const botName = params.get("botName") || "딥 드릴";
       const initialView = params.get("botView") || "normal";
-      const initialQuery = params.get("botQuery") ?? (initialView === "searching" ? "위치" : "");
+      const scrollDemo = params.get("botDemo") === "scroll";
+      const initialQuery = params.get("botQuery") ?? (initialView === "searching" ? (scrollDemo ? "위치" : "점검") : "");
       const initialDraft = params.get("botDraft") ?? "이번 주 변경 사항도 포함해 줘.";
       const parsedBoard = Number.parseInt(params.get("botBoard") || "0", 10);
       const state = {
@@ -426,6 +427,7 @@
         activeHit: 0,
         savedScrollTop: 0,
         draftSeeded: false,
+        sampleMounted: false,
         initialOpened: false,
         boundHead: null,
         boundLog: null,
@@ -656,6 +658,7 @@
               if (!val.trim()) return NodeFilter.FILTER_REJECT;
               const p = node.parentElement;
               if (!p || p.closest("script, style, button, svg, mark, .sr-only, .historyHead")) return NodeFilter.FILTER_REJECT;
+              if (!scrollDemo && !p.closest("[data-bot-sample]")) return NodeFilter.FILTER_REJECT;
               return val.toLocaleLowerCase().includes(q) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
             },
           });
@@ -912,6 +915,7 @@
           }
           state.boundHead = head;
           head.classList.add("naraBotHeaderHost");
+          document.body.classList.add("naraBotActive");
           if (head.classList.contains("phoneheader")) head.parentElement?.classList.add("naraBotPhoneMain");
           head.append(slot);
           head.after(events);
@@ -919,6 +923,37 @@
         if (!avatarHost.childElementCount) {
           const av = log.querySelector(".avatar.preset");
           if (av) avatarHost.append(av.cloneNode(true));
+        }
+        if (!scrollDemo) {
+          const article = log.querySelector("article");
+          if (article && !article.querySelector("[data-bot-sample]")) {
+            article.classList.add("naraBotSampleMode");
+            const sample = document.createElement("div");
+            sample.className = "turnPair";
+            sample.tabIndex = -1;
+            sample.dataset.botSample = "1";
+            const mine = document.createElement("div");
+            mine.className = "mine";
+            mine.textContent = "이번 주 점검할 항목을 정리해 줘.";
+            const resp = document.createElement("div");
+            resp.className = "response";
+            const spk = document.createElement("div");
+            spk.className = "speaker";
+            const av = log.querySelector(".avatar.preset");
+            if (av) spk.append(av.cloneNode(true));
+            const nm = document.createElement("span");
+            nm.textContent = botName;
+            spk.append(nm);
+            const prose = document.createElement("div");
+            prose.className = "prose";
+            const body = document.createElement("p");
+            body.textContent = "먼저 변경 파일을 확인하고 점검하겠습니다.";
+            prose.append(body);
+            resp.append(spk, prose);
+            sample.append(mine, resp);
+            article.append(sample);
+            state.sampleMounted = true;
+          }
         }
         const compSlot = comp.classList.contains("phonewrite") ? comp : (comp.closest(".compose") || comp);
         if (confirmHost.nextElementSibling !== compSlot) {

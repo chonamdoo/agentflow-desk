@@ -152,9 +152,9 @@ function syncLocation(){
  if(screenPick.value!=='galleryFirstRun')url.searchParams.delete('details')
  const botScene=['menuBot','action579','action822','botHeader'].includes(screenPick.value)
  if(!botScene&&!['action205','action580','action581','action582','action583','action695'].includes(screenPick.value))url.searchParams.delete('readOnly')
- if(!botScene){for(const k of ['botName','botConfirm','botOpen','botPaused','botApproval','botView','botState','botWarning','botRunning','botPending','botBoard','botQuery','botDraft'])url.searchParams.delete(k)}
+ if(!botScene){for(const k of ['botName','botConfirm','botOpen','botPaused','botApproval','botView','botState','botWarning','botRunning','botPending','botBoard','botQuery','botDraft','botDemo'])url.searchParams.delete(k)}
  else if(screenPick.value==='menuBot'){url.searchParams.delete('botConfirm');url.searchParams.delete('botOpen')}
- if(screenPick.value!=='botHeader'){for(const k of ['botView','botState','botWarning','botRunning','botPending','botBoard','botQuery','botDraft'])url.searchParams.delete(k)}
+ if(screenPick.value!=='botHeader'){for(const k of ['botView','botState','botWarning','botRunning','botPending','botBoard','botQuery','botDraft','botDemo'])url.searchParams.delete(k)}
  if(!['jump','action949','action950'].includes(screenPick.value)){url.searchParams.delete('room');url.searchParams.delete('turns')}
  url.searchParams.set('layout',mode)
  url.searchParams.set('theme',theme.value)
@@ -205,7 +205,7 @@ function draw(){
  if(_lp.get('botPaused'))options.set('botPaused',_lp.get('botPaused'))
  if(_lp.get('botApproval'))options.set('botApproval',_lp.get('botApproval'))
  if(current==='botHeader')options.set('botHeader','1')
- for(const k of ['botView','botState','botWarning','botRunning','botPending','botBoard','botQuery','botDraft']){if(_lp.has(k))options.set(k,_lp.get(k))}
+ for(const k of ['botView','botState','botWarning','botRunning','botPending','botBoard','botQuery','botDraft','botDemo']){if(_lp.has(k))options.set(k,_lp.get(k))}
  if(Object.hasOwn(onboarding,current)){
   const scene=current.slice(7)
   options.set('onboarding',scene[0].toLowerCase()+scene.slice(1))

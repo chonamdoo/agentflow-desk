@@ -436,8 +436,19 @@
   display: none;
 }
 
-.naraBotAction,
-.naraBotBack {
+.naraBotActive .historyHead,
+.naraBotActive .activityRow,
+.naraBotActive .turnRail,
+.naraBotActive [data-testid^="turn-rail"] {
+  display: none !important;
+}
+
+.naraBotActive .naraBotSampleMode > :not([data-bot-sample]) {
+  display: none !important;
+}
+
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotAction,
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotBack {
   flex: none;
   width: 34px;
   height: 34px;
@@ -446,10 +457,27 @@
   padding: 0;
   display: grid;
   place-items: center;
+  border: 0 !important;
+  border-radius: var(--r2) !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--fg3);
+}
+
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotAction:hover:not(:disabled),
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotAction[aria-expanded="true"],
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotBack:hover:not(:disabled) {
+  background: var(--s2) !important;
+  color: var(--fg);
+}
+
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotAction:disabled {
+  opacity: 0.38;
+  cursor: default;
 }
 
 .naraBotBack[hidden] {
-  display: none;
+  display: none !important;
 }
 
 .naraBotAvatarHost {
@@ -681,16 +709,16 @@
   z-index: 120;
 }
 
-.naraBotHeaderSlot[data-phone="1"] .naraBotAction,
-.naraBotHeaderSlot[data-phone="1"] .naraBotBack {
+.naraBotHeaderHost .naraBotHeaderSlot[data-phone="1"] .naraBotAction,
+.naraBotHeaderHost .naraBotHeaderSlot[data-phone="1"] .naraBotBack {
   width: 44px;
   height: 44px;
   min-width: 44px;
   min-height: 44px;
 }
 
-.naraBotHeaderSlot[data-android="1"] .naraBotAction,
-.naraBotHeaderSlot[data-android="1"] .naraBotBack {
+.naraBotHeaderHost .naraBotHeaderSlot[data-android="1"] .naraBotAction,
+.naraBotHeaderHost .naraBotHeaderSlot[data-android="1"] .naraBotBack {
   width: 48px;
   height: 48px;
   min-width: 48px;
@@ -698,29 +726,20 @@
 }
 
 @media (max-width: 653px) {
-  .naraBotTitle {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 1px;
-    line-height: 1.2;
-  }
-
-  .naraBotTitle h1 {
-    max-width: 100%;
-  }
-
   .naraBotEvents {
     padding: 4px 12px;
   }
 }
 
 @media (max-width: 375px) {
-  .naraBotSk0 > svg {
-    display: none;
+  .naraBotSk0 {
+    gap: 5px;
+    padding-inline: 8px;
   }
 
-  .naraBotSk0 {
-    padding-inline: 8px;
+  .naraBotSk0 > svg {
+    width: 14px;
+    height: 14px;
   }
 }
 

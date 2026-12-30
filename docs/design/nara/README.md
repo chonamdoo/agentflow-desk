@@ -969,8 +969,10 @@ node docs/design/nara/check-feature-links.mjs onboarding
 - 검색 버튼을 한 번 누르면 같은 한 줄 검색창(입력·일치 수·이전·다음·닫기)으로 바뀐다. `Enter`/`Shift+Enter`로 다음/이전 결과를 오가고, `Esc`/닫기 시 이전 스크롤 위치와 찾기 버튼 초점으로 돌아온다. 일치 없음은 `0건`으로 표시한다.
 - `⋯` 메뉴 첫 항목은 `봇 설정`이다. 0건 작업 보드는 메뉴에만 둔다. `확인 기준`(3종 `✓`), `봇 일시 정지`/`봇 재개`, `봇 ID 복사`, `복제`, `작업 폴더 관리`, `봇 삭제`(보관 확인 창), 보기 전용 잠금(`readOnly=1`), 머리줄 우클릭 메뉴를 모두 보존한다. 왼쪽 목록 우클릭 메뉴(`menuBot`)와 일반 대화·그룹방·`#4397` 질문 카드는 바꾸지 않는다.
 - 진행 중·확인할 일은 즉시 표시한다. 오프라인은 평소 머리줄에, 검색 중에는 알림 줄에 한 번만 표시하고 눌러서 복구할 수 있다. 기기 경고(`botWarning=1`)는 오프라인과 겹치지 않게 표시하고 복구할 수 있다. 초안과 원형 전송 버튼(`.send`) 모양은 그대로 유지한다.
-- 상태 조합 파라미터: `botView=normal|searching|menu`, `botState=offline|online`, `botWarning=1|0`, `botRunning=0|1`, `botPending=0|1`, `botBoard=0|2`, `botQuery=점검`, `botPaused=0|1`, `botApproval=always|risky|direct`, `readOnly=0|1`.
-- 검수 크기·테마: Mac `400×380`, 데스크톱 웹 `500×288`, 모바일 `320×480`·`568×320` 이상, 다크/라이트 양 테마, 허용 오차 `1px`.
+- 상태 조합 파라미터: `botView=normal|searching|menu`, `botState=offline|online`, `botWarning=1|0`, `botRunning=0|1`, `botPending=0|1`, `botBoard=0|2`, `botName=딥+드릴`, `botQuery=점검`, `botDraft=...`, `botDemo=scroll`, `botPaused=0|1`, `botApproval=always|risky|direct`, `readOnly=0|1`.
+- 기본값은 승인 원본과 같게 봇 이름 `딥 드릴`, 검색어 `점검`(2건 일치 `1 / 2`), 오프라인 ON, 기기 경고 ON, 진행 중 0건, 확인할 일 0건, 작업 보드 0건(메뉴 전용)이다. `botDemo=scroll`을 주면 기존 12턴 대화로 긴 스크롤 복원을 함께 확인한다.
+- 헤더 아이콘 버튼(뒤로·검색·`⋯`·이전·다음·닫기)은 모든 플랫폼에서 무배경 아이콘 버튼(`44px` 이상, Android `48px`)을 유지하고, 제목과 `● 오프라인`은 한 줄에 두며 긴 이름은 말줄임한다.
+- 검수 크기·테마: Mac `400×380`, 데스크톱 웹 `500×288`, 모바일 `360×640`·`320×480`·`568×320` 이상, 다크/라이트 양 테마, 허용 오차 `1px`.
 
 ## 검사
 
