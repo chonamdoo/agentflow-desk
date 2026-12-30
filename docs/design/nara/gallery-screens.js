@@ -762,8 +762,8 @@
     const openDialog = () => {
       if (!state.items.length) return;
       const d = ensureDialog();
-      renderDialogContent("[data-dismiss],[data-copy],[data-recheck],[data-close-details]");
       if (!d.open) d.showModal();
+      renderDialogContent("[data-dismiss],[data-copy],[data-recheck]");
     };
 
     observeConversation({

@@ -1292,6 +1292,23 @@ try {
       assert.equal(real.ih, h, `${screen} real innerHeight=${real.ih} expected=${h}`);
       return frame;
     };
+    const checkScrollEnd = async (target, container, tag) => {
+      const bounds = await target.evaluate((node, selector) => {
+        const scroller = node.closest(selector);
+        scroller.scrollTop = scroller.scrollHeight;
+        const top = scroller.getBoundingClientRect().top + scroller.clientTop;
+        const r = node.getBoundingClientRect();
+        return {
+          overflow: getComputedStyle(scroller).overflowY,
+          offset: scroller.scrollTop,
+          height: r.height,
+          start: r.top - top,
+          end: top + scroller.clientHeight - r.bottom,
+        };
+      }, container);
+      assert.match(bounds.overflow, /^(auto|scroll)$/, tag);
+      assert.ok(bounds.offset > 0 && bounds.height > 0 && bounds.start >= -1 && bounds.end >= -1, `${tag} end ${JSON.stringify(bounds)}`);
+    };
     const p = await context.newPage();
     try {
       for (const theme of themes) {
@@ -1335,8 +1352,8 @@ try {
           assert.equal(m.btnsReachable, true, `${tag} btns`);
           assert.ok(m.dockH <= m.paneH * 0.45 + 1, `${tag} fraction ${m.dockH}/${m.paneH}`);
           if (w === 400) {
-            await f.locator("[data-testid='swarm-batches-panel'] .naraApprovalsScroll").evaluate(el => { el.scrollTop = el.scrollHeight; });
-            assert.ok(await f.getByTestId("swarm-slice-row-batch-demo-1").getByText("node docs/design/nara/check-feature-links.mjs focused menus").isVisible(), tag);
+            const command = f.getByTestId("swarm-slice-row-batch-demo-1").getByText("node docs/design/nara/check-feature-links.mjs focused menus");
+            await checkScrollEnd(command, ".naraApprovalsScroll", tag);
           }
           checks++;
         }
@@ -1398,6 +1415,9 @@ try {
           assert.equal(m.docOx, false, tag);
           assert.equal(m.chips, 2, tag);
           assert.equal(m.overlap, false, tag);
+          const draft = f.getByTestId("starter-overwrite-dialog");
+          await draft.click({ position: { x: 6, y: 18 } });
+          assert.equal(await draft.isVisible(), true, `${tag} inner padding`);
           if (w === 400) {
             await f.getByTestId("starter-overwrite-keep").click();
             await f.getByTestId("starter-overwrite-dialog").waitFor({ state: "hidden" });
@@ -1477,16 +1497,18 @@ try {
           await dlg.waitFor();
           const dm = await dlg.evaluate(el => {
             const r = el.getBoundingClientRect();
-            const body = el.querySelector(".naraGalleryFirstRunBody");
             return {
               ox: el.scrollWidth > el.clientWidth + 1,
               clip: r.left < -1 || r.top < -1 || r.right > window.innerWidth + 1 || r.bottom > window.innerHeight + 1,
-              bodyScrollable: body.scrollHeight >= body.clientHeight,
+              initialFocus: document.activeElement === el.querySelector("[data-dismiss],[data-copy],[data-recheck]"),
             };
           });
           assert.equal(dm.ox, false, `${tag} dlg ox`);
           assert.equal(dm.clip, false, `${tag} dlg clip`);
-          assert.equal(dm.bodyScrollable, true, `${tag} dlg scroll`);
+          assert.equal(dm.initialFocus, true, `${tag} dlg focus`);
+          if (w === 400) {
+            await checkScrollEnd(dlg.locator("[data-recheck='scope']"), ".naraGalleryFirstRunBody", tag);
+          }
           await p.keyboard.press("Escape");
           await dlg.waitFor({ state: "hidden" });
           assert.equal(await f.locator("[data-open-details]").evaluate(el => document.activeElement === el), true, `${tag} esc focus`);
@@ -1587,8 +1609,7 @@ try {
             assert.ok(m.scrollH <= m.clientH + 1, `${tag} scroll ${m.scrollH}/${m.clientH}`);
           } else {
             assert.ok(m.dockH <= m.paneH * 0.60 + 1, `${tag} fraction ${m.dockH}/${m.paneH}`);
-            await f.locator("[data-testid='decision-room-panel'] .naraApprovalsScroll").evaluate(el => { el.scrollTop = el.scrollHeight; });
-            assert.ok(await f.getByTestId("decision-unverified").isVisible(), `${tag} unverified scroll`);
+            await checkScrollEnd(f.getByTestId("decision-unverified"), ".naraApprovalsScroll", tag);
           }
           checks++;
         }

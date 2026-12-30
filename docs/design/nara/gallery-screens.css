@@ -298,7 +298,7 @@
   border: var(--border-hairline) solid var(--line);
   border-radius: var(--r4);
   box-shadow: var(--sh2);
-  padding: var(--s5u);
+  padding: 0;
   color: var(--fg);
   text-align: left;
   outline: none;
@@ -309,6 +309,7 @@
 }
 
 .naraGalleryDraftInner {
+  padding: var(--s5u);
   display: flex;
   flex-direction: column;
   gap: var(--s3u);
@@ -427,10 +428,10 @@
   .naraGalleryDraftDialog {
     width: min(376px, calc(100% - 24px));
     max-height: calc(100% - 20px);
-    padding: var(--s4u);
   }
 
   .naraGalleryDraftInner {
+    padding: var(--s4u);
     gap: var(--s2_5u);
   }
 
