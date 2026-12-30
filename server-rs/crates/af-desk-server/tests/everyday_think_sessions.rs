@@ -489,25 +489,13 @@ fn assert_call_mcp(raw: &str, acct: &str, servers: &[&str], mcp_tools: &[&str]) 
         fields.get("TOKEN_UNIQUE") == Some(&"1"),
         "TOKEN_UNIQUE != 1"
     );
-    let actual_servers: Vec<&str> = fields["MCP_SERVERS"]
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .collect();
     assert!(
-        actual_servers == servers,
-        "MCP_SERVERS count={} expected={}",
-        actual_servers.len(),
-        servers.len()
+        fields["MCP_SERVERS"] == servers.join(","),
+        "MCP_SERVERS mismatch"
     );
-    let actual_tools: Vec<&str> = fields["MCP_TOOLS"]
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .collect();
     assert!(
-        actual_tools == mcp_tools,
-        "MCP_TOOLS count={} expected={}",
-        actual_tools.len(),
-        mcp_tools.len()
+        fields["MCP_TOOLS"] == mcp_tools.join(","),
+        "MCP_TOOLS mismatch"
     );
 }
 
@@ -781,13 +769,11 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
 
     let migrations_dir = af_desk_db::test_support::migrations_dir();
     let sanitized_env = build_sanitized_server_env(&root, &migrations_dir);
-    let stderr_path = root.join("server.stderr");
-    let stderr = fs::File::create(&stderr_path).expect("stderr");
     let mut cmd =
         af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.env_clear().envs(&sanitized_env);
 
-    let mut child = cmd
+    let child = cmd
         .args(["--host", "127.0.0.1", "--port", "0"])
         .args(["--token-file", token_path.to_str().expect("token path")])
         .args([
@@ -801,16 +787,21 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::from(stderr))
+        .stderr(Stdio::null())
         .spawn()
         .expect("spawn real af-desk-server");
 
-    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut guard = RealServerGuard {
+        child,
+        root: root.clone(),
+    };
+    let mut reader = BufReader::new(guard.child.stdout.take().expect("stdout"));
     let port = loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).expect("ready line");
         if n == 0 {
-            panic!("af-desk-server exited before ready");
+            let status = guard.child.try_wait().expect("check early exit");
+            panic!("af-desk-server closed stdout before ready: {status:?}");
         }
         if let Ok(v) = serde_json::from_str::<Value>(line.trim())
             && v["ready"] == true
@@ -821,12 +812,8 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         }
     };
     std::thread::spawn(move || {
-        let _ = std::io::Read::read_to_end(&mut reader, &mut Vec::new());
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
     });
-    let _guard = RealServerGuard {
-        child,
-        root: root.clone(),
-    };
     fs::write(&main_port_file, port.to_string()).expect("write main port");
 
     tokio::time::timeout(Duration::from_secs(15), async {
