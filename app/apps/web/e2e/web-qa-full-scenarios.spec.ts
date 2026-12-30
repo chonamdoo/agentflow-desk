@@ -102,7 +102,7 @@ koQA("S-01: first-run setup checklist and full navigation across core routes", a
     for (const id of ["claude", "codex", "agy", "gh", "git", "node"]) {
       await expect(checklist.locator(`[data-check=${id}]`)).toBeVisible();
     }
-    await page.getByRole("button", { name: /설정 건너뛰기|Skip setup/ }).click();
+    await page.getByRole("button", { name: /건너뛰기|Skip setup|닫기|Close/ }).click();
     await expect(page).not.toHaveURL(/\/setup$/);
     await page.goto(`${env("CODEDEN_E2E_URL")}/home`);
     await expect(page).not.toHaveURL(/\/home$/);

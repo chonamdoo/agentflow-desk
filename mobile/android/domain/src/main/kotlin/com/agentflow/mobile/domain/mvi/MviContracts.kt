@@ -1174,6 +1174,7 @@ data class ConnectionUiState(
     val isBusy: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
+    val hasLoadedProfiles: Boolean = false,
 ) {
     fun isHostReachable(baseUrl: String?): Boolean =
         baseUrl != null && lastProbeHostUrl == baseUrl && lastProbe?.reachable == true
@@ -1186,16 +1187,38 @@ data class ConnectionUiState(
         }
 }
 
+object FirstRunPairingPolicy {
+    fun shouldAutoPresent(
+        hasLoadedProfiles: Boolean,
+        profilesIsEmpty: Boolean,
+        hasActiveProfile: Boolean,
+        hasEverRegistered: Boolean,
+        hasSkippedFirstRun: Boolean,
+        hasEvaluatedThisLaunch: Boolean,
+        hasPendingDeepLink: Boolean,
+        isPairingOpen: Boolean,
+    ): Boolean = hasLoadedProfiles &&
+        profilesIsEmpty &&
+        !hasActiveProfile &&
+        !hasEverRegistered &&
+        !hasSkippedFirstRun &&
+        !hasEvaluatedThisLaunch &&
+        !hasPendingDeepLink &&
+        !isPairingOpen
+}
+
 sealed interface ConnectionUiIntent {
     data class ProfilesUpdated(
         val profiles: List<HostProfile>,
         val active: HostProfile?,
         val vpn: VpnTransportState,
+        val loaded: Boolean = true,
     ) : ConnectionUiIntent
     data class UpdateManualHost(val value: String) : ConnectionUiIntent
     data class UpdateManualName(val value: String) : ConnectionUiIntent
     data class UpdateManualToken(val value: String) : ConnectionUiIntent
     data class UpdatePairingInput(val value: String) : ConnectionUiIntent
+    data object ClearPairingError : ConnectionUiIntent
     data class IncomingPairingDeepLink(val rawPayload: String) : ConnectionUiIntent
     data object ConfirmQrSummary : ConnectionUiIntent
     data class HostPreviewLoaded(val preview: HostPreview) : ConnectionUiIntent
@@ -1231,22 +1254,35 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                     profiles = intent.profiles,
                     activeProfile = intent.active,
                     vpnState = intent.vpn,
+                    hasLoadedProfiles = intent.loaded,
                 ),
             )
             is ConnectionUiIntent.UpdateManualHost -> Reduction(state.copy(manualHostInput = intent.value, errorMessage = null))
             is ConnectionUiIntent.UpdateManualName -> Reduction(state.copy(manualNameInput = intent.value))
-            is ConnectionUiIntent.UpdateManualToken -> Reduction(state.copy(manualTokenInput = intent.value))
+            is ConnectionUiIntent.UpdateManualToken -> Reduction(state.copy(manualTokenInput = intent.value, errorMessage = null))
             is ConnectionUiIntent.UpdatePairingInput -> Reduction(state.copy(pairingInput = intent.value, errorMessage = null))
+            ConnectionUiIntent.ClearPairingError -> Reduction(state.copy(errorMessage = null))
             is ConnectionUiIntent.IncomingPairingDeepLink -> {
                 when (val parsed = PairingUriParser.parse(intent.rawPayload)) {
-                    is PairingParseResult.Failure -> Reduction(
-                        state.copy(
-                            pendingPairingConfirmation = null,
-                            errorMessage = parsed.reason,
-                            statusMessage = null,
-                        ),
-                        listOf(ConnectionUiEffect.Notify(parsed.reason, isError = true)),
-                    )
+                    is PairingParseResult.Failure -> {
+                        val nextState = if (state.inFlightPayload != null) {
+                            state
+                        } else {
+                            state.copy(
+                                isBusy = false,
+                                pendingPairingConfirmation = null,
+                                pairingFailure = null,
+                                hostPreview = null,
+                                pairingStep = PairingStep.ENTRY,
+                                errorMessage = parsed.reason,
+                                statusMessage = null,
+                            )
+                        }
+                        Reduction(
+                            nextState,
+                            listOf(ConnectionUiEffect.Notify(parsed.reason, isError = true)),
+                        )
+                    }
                     is PairingParseResult.Success -> {
                         val payload = parsed.payload
                         val hostName = payload.primaryBaseUrl.substringAfter("://").substringBefore("/")
@@ -1323,6 +1359,7 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                     pairingFailure = null,
                     inFlightPayload = null,
                     pairingInput = "",
+                    errorMessage = null,
                 ),
             )
             ConnectionUiIntent.FinishPairing -> Reduction(state.copy(pairingStep = PairingStep.DONE))

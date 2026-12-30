@@ -88,7 +88,12 @@ public final class AppRouter {
     private var hostProjectsLoaded: Set<String> = []
     private var pendingColdStartSession: (hostId: String, sessionId: String)?
     private let lastSessionDefaults: UserDefaults
+    private var hasEvaluatedFirstRunPairing = false
+    public var isFirstRunPairingActive = false
     public var activeHostId: String?
+
+    private static let everRegisteredKey = "pairing.hasEverRegistered"
+    private static let skippedFirstRunKey = "pairing.hasSkippedFirstRun"
 
     private var _isPairingPresented: Bool = false
     public var isPairingPresented: Bool {
@@ -395,6 +400,8 @@ public final class AppRouter {
     }
 
     public func openQaAnchor(_ anchor: QaResumeAnchor) {
+        hasEvaluatedFirstRunPairing = true
+        isFirstRunPairingActive = false
         isPairingPresented = false
         sheetCoordinator.reset()
         markStartupRestoreHandled(for: activeHostId)
@@ -411,19 +418,91 @@ public final class AppRouter {
         }
     }
 
-    public func handleDeepLink(_ url: URL) {
+    public var hasEverRegisteredMac: Bool {
+        get { lastSessionDefaults.bool(forKey: Self.everRegisteredKey) }
+        set { lastSessionDefaults.set(newValue, forKey: Self.everRegisteredKey) }
+    }
+
+    public var hasSkippedFirstRunPairing: Bool {
+        get { lastSessionDefaults.bool(forKey: Self.skippedFirstRunKey) }
+        set { lastSessionDefaults.set(newValue, forKey: Self.skippedFirstRunKey) }
+    }
+
+    @discardableResult
+    public func evaluateFirstRunPairing(connection: ConnectionState) -> Bool {
+        if !connection.profiles.isEmpty || connection.activeProfile != nil {
+            hasEverRegisteredMac = true
+            isFirstRunPairingActive = false
+            hasEvaluatedFirstRunPairing = true
+            return false
+        }
+        let hasPendingLink = pendingAppLink != nil || pendingDeepLinkURI != nil || linkNotice != nil
+        if hasPendingLink {
+            hasEvaluatedFirstRunPairing = true
+            return false
+        }
+        guard FirstRunPairingPolicy.shouldAutoPresent(
+            hasLoadedProfiles: connection.hasLoadedProfiles,
+            profilesIsEmpty: connection.profiles.isEmpty,
+            hasActiveProfile: connection.activeProfile != nil,
+            hasEverRegistered: hasEverRegisteredMac,
+            hasSkippedFirstRun: hasSkippedFirstRunPairing,
+            hasEvaluatedThisLaunch: hasEvaluatedFirstRunPairing,
+            hasPendingDeepLink: hasPendingLink,
+            isPairingPresented: isPairingPresented
+        ) else {
+            return false
+        }
+        isPairingPresented = true
+        guard isPairingPresented else {
+            return false
+        }
+        hasEvaluatedFirstRunPairing = true
+        isFirstRunPairingActive = true
+        return true
+    }
+
+    public func skipFirstRunPairing() {
+        hasEvaluatedFirstRunPairing = true
+        hasSkippedFirstRunPairing = true
+        isFirstRunPairingActive = false
+        isPairingPresented = false
+    }
+
+    public func markDeviceRegistered() {
+        hasEverRegisteredMac = true
+        hasEvaluatedFirstRunPairing = true
+        isFirstRunPairingActive = false
+    }
+
+    public func handleDeepLink(_ url: URL, currentPairingStage: PairingStage = .idle) {
         if let anchor = QaPushNotificationPayload.parseDeepLink(url) {
             openQaAnchor(anchor)
             return
         }
         let scheme = url.scheme?.lowercased()
         guard scheme == "agentflow" || scheme == "afdesk-pair" else { return }
+        hasEvaluatedFirstRunPairing = true
         if AppLink.isPairing(url) {
-            pendingDeepLinkURI = url.absoluteString
-            isPairingPresented = true
+            if !isPairingPresented {
+                isUsagePresented = false
+                sheetCoordinator.reset()
+                linkNavigationEpoch &+= 1
+                isPairingPresented = true
+            }
+            if isPairingPresented {
+                pendingDeepLinkURI = url.absoluteString
+            }
         } else if let link = AppLink.parse(url) {
             receive(link)
         } else {
+            if currentPairingStage == .idle {
+                if isFirstRunPairingActive {
+                    skipFirstRunPairing()
+                } else {
+                    isPairingPresented = false
+                }
+            }
             linkNotice = "링크 주소가 올바르지 않아 화면을 열지 않았습니다."
         }
     }
@@ -436,6 +515,7 @@ public final class AppRouter {
     }
 
     func receive(_ link: AppLink) {
+        hasEvaluatedFirstRunPairing = true
         linkNotice = nil
         pendingAppLink = link
         appLinkRequests += 1
@@ -443,12 +523,17 @@ public final class AppRouter {
 
     func openPendingAppLink(connection: ConnectionState, bots: [BotSummary], projects: [ProjectSummary]) {
         guard let link = pendingAppLink else { return }
+        guard !isPairingPresented || !connection.stage.isActive else { return }
         guard let profile = connection.activeProfile else {
             if connection.hasLoadedProfiles {
+                if isFirstRunPairingActive {
+                    skipFirstRunPairing()
+                }
                 linkNotice = "연결된 컴퓨터가 없습니다. 컴퓨터를 연결하면 이 링크를 엽니다."
             }
             return
         }
+        isFirstRunPairingActive = false
         let currentDeviceId = connection.devices.first(where: \.isCurrent)?.id
         let needsDevice = link.deviceId != nil && currentDeviceId == nil
             && link.isAddressed(to: profile, deviceId: link.deviceId)

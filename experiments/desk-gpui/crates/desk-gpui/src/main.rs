@@ -62,6 +62,7 @@ pub(crate) mod media_preview;
 pub(crate) mod mobile_pairing_view;
 pub(crate) mod model_picker;
 pub(crate) mod new_session_modal;
+mod onboarding;
 mod overview_rail;
 pub(crate) mod parity_panels;
 pub(crate) mod personal_connections_view;
@@ -267,7 +268,7 @@ use crate::settings_pane::{
 };
 use crate::setup_view::{
     SetupAction, SetupRoleModelPreview, SetupViewState, open_command_in_external_terminal,
-    render_setup_body, should_auto_enter_setup,
+    should_auto_enter_setup,
 };
 use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane};
 use crate::surface_state::SurfaceState;
@@ -3606,6 +3607,9 @@ pub struct DeskApp {
     settings_scroll: ScrollHandle,
     setup_state: SetupViewState,
     setup_scroll: ScrollHandle,
+    setup_focus: FocusHandle,
+    pending_setup_focus: bool,
+    setup_return: Option<onboarding::SetupReturn>,
     factory_settings: Option<desk_protocol::FactorySettings>,
     workflow_records: workflow_progress::WorkflowRecords,
     workflow_drawer: workflow_progress::WorkflowDrawer,
@@ -7434,6 +7438,9 @@ impl DeskApp {
             settings_scroll: ScrollHandle::new(),
             setup_state: SetupViewState::default(),
             setup_scroll: ScrollHandle::new(),
+            setup_focus: cx.focus_handle(),
+            pending_setup_focus: false,
+            setup_return: None,
             factory_settings: None,
             workflow_records: Default::default(),
             workflow_drawer: Default::default(),
@@ -7717,6 +7724,9 @@ impl DeskApp {
             }
             CenterMode::Bots => {
                 self.pending_bot_focus = true;
+            }
+            CenterMode::Setup => {
+                self.pending_setup_focus = true;
             }
             _ => {}
         }
@@ -10586,14 +10596,10 @@ impl DeskApp {
             let setup_unready =
                 provider_id.trim().is_empty() || self.setup_unready_for_provider(&provider_id);
             if setup_unready {
-                self.dismiss_settings_for_navigation(cx);
-                open_setup_view(&mut self.setup_state, &mut self.center_mode);
-                let req = self
-                    .backend
+                self.enter_onboarding(true, cx);
+                self.backend
                     .fetch_setup_status_request(generation, true)
-                    .map(thread_pane::login_again::LoginOpenRequest::SetupStatus);
-                self.sync_sidebar_selection(cx);
-                req
+                    .map(thread_pane::login_again::LoginOpenRequest::SetupStatus)
             } else {
                 self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::Models), cx);
                 None
@@ -14676,6 +14682,7 @@ impl DeskApp {
             }
             BackendMsg::OpenGlobalSearch => {
                 if self.show_global_search_modal
+                    || (self.center_mode == CenterMode::Setup && !self.settings_open)
                     || self.thread_pane.read(cx).session_html.has_expanded()
                 {
                     return;
@@ -21110,11 +21117,9 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenSetupView => {
-                self.dismiss_settings_for_navigation(cx);
-                open_setup_view(&mut self.setup_state, &mut self.center_mode);
+                self.enter_onboarding(true, cx);
                 self.sync_setup_model_preview();
                 self.backend.fetch_setup_status(generation, true);
-                self.sync_sidebar_selection(cx);
                 cx.notify();
             }
             BackendMsg::OpenSessionLogin {
@@ -21170,6 +21175,7 @@ impl DeskApp {
             }
             BackendMsg::SetupStatusLoaded(_, request, res) => {
                 self.setup_state.loading = false;
+                self.settle_onboarding_scope(generation);
                 self.thread_pane.update(cx, |pane, cx| {
                     pane.finish_login_again_request(
                         thread_pane::login_again::LoginOpenRequest::SetupStatus(request),
@@ -21178,6 +21184,7 @@ impl DeskApp {
                 });
                 match res {
                     Ok((status, scope)) => {
+                        self.setup_state.status_error = None;
                         let user_navigated_away = !matches!(
                             self.center_mode,
                             CenterMode::Home | CenterMode::WorkspaceEmpty
@@ -21185,7 +21192,6 @@ impl DeskApp {
                         let should_enter = reconcile_setup_entry(
                             &mut self.setup_state,
                             &status,
-                            &self.provider_registry,
                             setup_recovery::Store::resolve(
                                 self.cloud_registry_path.as_deref(),
                                 scope.as_deref(),
@@ -21213,9 +21219,7 @@ impl DeskApp {
                             self.backend.load_usage_server_limits();
                         }
                         if should_enter {
-                            self.dismiss_settings_for_navigation(cx);
-                            self.center_mode = CenterMode::Setup;
-                            self.sync_sidebar_selection(cx);
+                            self.enter_first_run(cx);
                         }
                         self.sync_picker_auth_needed(cx);
                         for provider in signed_in_providers {
@@ -21224,7 +21228,7 @@ impl DeskApp {
                     }
                     Err(err) => {
                         self.setup_state.auto_entry_evaluated = true;
-                        self.setup_state.error_message = Some(err);
+                        self.setup_state.status_error = Some(err);
                     }
                 }
                 cx.notify();
@@ -21244,7 +21248,7 @@ impl DeskApp {
                     &mut self.pending_thread_focus,
                     res,
                 ) {
-                    self.sync_sidebar_selection(cx);
+                    self.open_finished_onboarding(cx);
                 }
                 cx.notify();
             }
@@ -21333,23 +21337,7 @@ impl DeskApp {
                         self.setup_state.toggle_model_preview();
                         self.sync_setup_model_preview();
                     }
-                    SetupAction::OpenModelSettings => {
-                        self.navigate_to_settings(Some(SettingsTab::Models), cx);
-                    }
-                    SetupAction::Complete | SetupAction::Skip => {
-                        if !self.setup_state.completing {
-                            match self.backend.complete_setup(
-                                generation,
-                                self.setup_state.recovery.as_ref(),
-                                action == SetupAction::Complete,
-                            ) {
-                                Ok(()) => begin_setup_completion(&mut self.setup_state),
-                                Err(message) => {
-                                    self.setup_state.error_message = Some(message.to_owned())
-                                }
-                            }
-                        }
-                    }
+                    action => self.navigate_onboarding(action, cx),
                 }
                 cx.notify();
             }
@@ -21479,12 +21467,19 @@ impl DeskApp {
                                     ));
                                 }
                                 if let Some(pid) = added.id {
-                                    if let Some(prefill_text) = starter_prefill {
-                                        self.pending_project_draft_prefill =
-                                            Some((pid.clone(), prefill_text));
+                                    if self.center_mode == CenterMode::Setup {
+                                        self.add_onboarding_project(pid, added.created_path);
+                                        cx.notify();
+                                    } else {
+                                        if let Some(prefill_text) = starter_prefill {
+                                            self.pending_project_draft_prefill =
+                                                Some((pid.clone(), prefill_text));
+                                        }
+                                        let _ = self
+                                            .backend
+                                            .ui_tx
+                                            .try_send(BackendMsg::SelectProject(pid));
                                     }
-                                    let _ =
-                                        self.backend.ui_tx.try_send(BackendMsg::SelectProject(pid));
                                 } else {
                                     self.sync_sidebar_selection(cx);
                                     cx.notify();
@@ -24642,6 +24637,32 @@ impl DeskApp {
             self.active_draft_project_id().as_deref(),
             owner,
         )
+    }
+
+    fn quit(&mut self, cx: &mut Context<Self>) {
+        self.bench.lock().expect("bench").flush();
+        self.backend.shutdown_managed_server();
+        self.backend.shutdown();
+        cx.quit();
+    }
+
+    fn render_remote_attach_progress(&self, palette: &'static ThemePalette) -> Option<gpui::Div> {
+        let progress = self.remote_attach_progress.as_ref()?;
+        let ui_tx = self.backend.ui_tx.clone();
+        let switch_tx = self.backend.ui_tx.clone();
+        Some(render_modal_scrim(
+            palette,
+            render_remote_attach_card_with_local_switch(
+                progress,
+                palette,
+                move || {
+                    let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
+                },
+                Some(Box::new(move || {
+                    let _ = switch_tx.try_send(BackendMsg::SwitchToLocalTarget);
+                })),
+            ),
+        ))
     }
 
     fn non_settings_modal_open(&self) -> bool {
@@ -30307,6 +30328,16 @@ impl DeskApp {
                     .child(self.settings_pane.update(cx, |pane, cx| {
                         pane.render_primary_roles(palette, wide_content, cx)
                     }))
+                    .child(setup_view::render_setup_model_preview(
+                        &self.setup_state,
+                        palette,
+                        {
+                            let ui_tx = self.backend.ui_tx.clone();
+                            move |action| {
+                                let _ = ui_tx.try_send(BackendMsg::SetupUiAction(action));
+                            }
+                        },
+                    ))
                     .child(
                         div()
                             .flex()
@@ -31394,18 +31425,9 @@ impl DeskApp {
         }
         let center = match self.center_mode {
             CenterMode::Home => self.render_home_body(palette, viewport_height, cx),
-            CenterMode::Setup => {
-                let ui_tx = self.backend.ui_tx.clone();
-                render_setup_body(
-                    &self.setup_state,
-                    &self.setup_scroll,
-                    palette,
-                    move |action| {
-                        let _ = ui_tx.try_send(BackendMsg::SetupUiAction(action));
-                    },
-                )
+            CenterMode::WorkspaceEmpty | CenterMode::Setup => {
+                self.render_workspace_empty_body(palette, cx)
             }
-            CenterMode::WorkspaceEmpty => self.render_workspace_empty_body(palette, cx),
             CenterMode::Confirm => render_fill_clip().child(self.inbox_pane.clone()),
             CenterMode::Project => {
                 self.render_project_body(palette, mode_workspace_width, viewport_height, cx)
@@ -33394,6 +33416,11 @@ impl Render for DeskApp {
             }
         }
 
+        self.resume_first_run(cx);
+        if self.center_mode == CenterMode::Setup && !self.settings_open {
+            return self.render_onboarding_window(palette, window, cx);
+        }
+
         let mut workspace_col = div()
             .relative()
             .flex_1()
@@ -34144,12 +34171,7 @@ impl Render for DeskApp {
             .on_action(|_: &CloseWindow, window, _| {
                 window.remove_window();
             })
-            .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
-                this.bench.lock().expect("bench").flush();
-                this.backend.shutdown_managed_server();
-                this.backend.shutdown();
-                cx.quit();
-            }))
+            .on_action(cx.listener(|this, _: &QuitApp, _, cx| this.quit(cx)))
             .relative()
             .flex()
             .flex_col()
@@ -34417,23 +34439,7 @@ impl Render for DeskApp {
             );
         }
 
-        if let Some(progress) = &self.remote_attach_progress {
-            let ui_tx = self.backend.ui_tx.clone();
-            let switch_tx = self.backend.ui_tx.clone();
-            root = root.child(render_modal_scrim(
-                palette,
-                render_remote_attach_card_with_local_switch(
-                    progress,
-                    palette,
-                    move || {
-                        let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
-                    },
-                    Some(Box::new(move || {
-                        let _ = switch_tx.try_send(BackendMsg::SwitchToLocalTarget);
-                    })),
-                ),
-            ));
-        }
+        root = root.children(self.render_remote_attach_progress(palette));
 
         if let Some(modal) = self.render_limit_switch_modal(palette, window, cx) {
             root = root.child(modal);
@@ -35686,6 +35692,7 @@ fn begin_setup_refresh(state: &mut SetupViewState) {
     if !preserve_recovery {
         state.error_message = None;
     }
+    state.status_error = None;
     state.notice_message = None;
 }
 
@@ -35697,7 +35704,6 @@ fn open_setup_view(state: &mut SetupViewState, center_mode: &mut CenterMode) {
 fn evaluate_startup_setup_entry(
     state: &mut SetupViewState,
     status: &desk_protocol::SetupStatusResponse,
-    registry: &desk_protocol::ProviderRegistry,
     recovery_outcome: setup_recovery::ReconcileOutcome,
     user_navigated_away: bool,
 ) -> bool {
@@ -35709,7 +35715,6 @@ fn evaluate_startup_setup_entry(
     recover_entry
         || should_auto_enter_setup(
             status,
-            registry,
             state.settings_setup_completed,
             already_evaluated,
             user_navigated_away,
@@ -35719,7 +35724,6 @@ fn evaluate_startup_setup_entry(
 fn reconcile_setup_entry(
     state: &mut SetupViewState,
     status: &desk_protocol::SetupStatusResponse,
-    registry: &desk_protocol::ProviderRegistry,
     store: Option<setup_recovery::Store>,
     user_navigated_away: bool,
 ) -> bool {
@@ -35730,12 +35734,13 @@ fn reconcile_setup_entry(
         store,
         complete,
     );
-    evaluate_startup_setup_entry(state, status, registry, outcome, user_navigated_away)
+    evaluate_startup_setup_entry(state, status, outcome, user_navigated_away)
 }
 
 fn begin_setup_completion(state: &mut SetupViewState) {
     state.completing = true;
     state.error_message = None;
+    state.save_error = None;
     state.notice_message = None;
 }
 
@@ -35750,7 +35755,7 @@ fn apply_setup_completed(
     match res {
         Ok(done) => {
             if !done.is_completed() {
-                state.error_message = Some(
+                state.fail_save(
                     "초기 설정 완료 상태를 저장하지 못했습니다. 다시 시도해 주세요.".to_string(),
                 );
                 return false;
@@ -35761,6 +35766,7 @@ fn apply_setup_completed(
                 status.setup_completed = true;
             }
             state.error_message = None;
+            state.save_error = None;
             if *center_mode == CenterMode::Setup {
                 *center_mode = CenterMode::Home;
                 *last_workspace_mode = CenterMode::Home;
@@ -35770,8 +35776,7 @@ fn apply_setup_completed(
             false
         }
         Err(err) => {
-            state.notice_message = None;
-            state.error_message = Some(err);
+            state.fail_save(err);
             false
         }
     }
