@@ -79,6 +79,13 @@ impl ConnectionDisplayCache {
         }
     }
 
+    pub fn forget_login(&self) {
+        for entry in self.entries().values_mut() {
+            let order = entry.start();
+            entry.record(order, &Value::Null);
+        }
+    }
+
     pub async fn recheck(&self, gh: &GhCli) -> Value {
         let Ok(bin) = gh.resolve_binary() else {
             return gh.connection_status().await;

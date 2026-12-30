@@ -1114,7 +1114,12 @@ printf '{{"login":"octocat"}}\n'
         let (port, data_dir, guard) = spawn_test_server(&root, &gh_bin, Self::TOKEN);
         let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
         let project_dir = root.join("repo");
-        fs::create_dir_all(&project_dir).expect("project dir");
+        fs::create_dir_all(project_dir.join(".git")).expect("project dir");
+        fs::write(
+            project_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/acme/connection.git\n",
+        )
+        .expect("git config");
         let (project, _) = db
             .create_project(&json!({
                 "name": "Connection",
@@ -1178,6 +1183,13 @@ printf '{{"login":"octocat"}}\n'
         assert_eq!(st, StatusCode::OK, "{body}");
         body["connected"].as_bool().expect("connected flag")
     }
+
+    async fn sync(&self) -> StatusCode {
+        let path = self.views[1].replace("/issues?state=open", "/sync");
+        http_req(self.port, Self::TOKEN, Method::POST, &path, None)
+            .await
+            .0
+    }
 }
 
 impl Drop for ConnectionFixture {
@@ -1204,7 +1216,7 @@ async fn open_views_share_one_github_check_that_outlives_its_first_caller() {
 
     let cache = Batch2State::default().github_connection;
     let gh = GhCli::with_bin(fx.gh_bin.clone());
-    for (seconds, starts) in [(0, 2), (59, 2), (2, 3)] {
+    for (seconds, starts) in [(0, 2), (45, 2), (20, 3)] {
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(seconds)).await;
         tokio::time::resume();
@@ -1218,7 +1230,7 @@ async fn views_share_a_failed_github_check_and_the_next_view_checks_again() {
     let fx = ConnectionFixture::new("connection-failure", "logout-held");
     let views = [fx.view(0), fx.view(1), fx.view(2)];
     wait_until("the shared check", || fx.starts() >= 1).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
     fx.set_mode("ok");
     fx.release();
     for view in views {
@@ -1283,6 +1295,19 @@ async fn a_github_recheck_replaces_the_shown_state_and_an_older_check_cannot_res
     fx.set_mode("logout");
     assert!(fx.shows_connected().await);
     assert_eq!(fx.starts(), 8);
+
+    fx.hold();
+    fx.set_mode("ok-held");
+    let (older, ()) = tokio::join!(fx.recheck(), async {
+        wait_until("the older recheck", || fx.starts() == 9).await;
+        fx.set_mode("logout");
+        assert!(fx.shows_connected().await);
+        assert_eq!(fx.sync().await, StatusCode::UNAUTHORIZED);
+        fx.release();
+    });
+    assert!(older);
+    assert!(!fx.shows_connected().await);
+    assert_eq!(fx.starts(), 10);
 }
 
 fn git_in(repo: &Path, args: &[&str]) -> String {

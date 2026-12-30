@@ -2702,6 +2702,9 @@ fn github_port_error_response(
     ctx: &Batch2Context<'_>,
 ) -> Response<Full<Bytes>> {
     use crate::factory::ports::PortError;
+    if matches!(err, PortError::GhUnauthenticated(..)) {
+        ctx.state.github_connection.forget_login();
+    }
     let (st, code, msg) = match err {
         PortError::GhNotFound => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3162,12 +3165,15 @@ async fn handle_github(
             };
             return Some(match gh.view_pr_diff(&repo, number).await {
                 Ok(diff) => gh_json(StatusCode::OK, &diff, ctx),
-                Err(PortError::GhUnauthenticated(_, message)) => gh_err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "gh_unauthenticated",
-                    &message,
-                    ctx,
-                ),
+                Err(PortError::GhUnauthenticated(_, message)) => {
+                    ctx.state.github_connection.forget_login();
+                    gh_err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "gh_unauthenticated",
+                        &message,
+                        ctx,
+                    )
+                }
                 Err(err) => github_port_error_response(err, ctx),
             });
         }
