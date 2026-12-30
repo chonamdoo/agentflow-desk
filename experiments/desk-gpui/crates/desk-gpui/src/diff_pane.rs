@@ -1093,9 +1093,11 @@ impl DiffPane {
     }
 
     pub fn toggle_dir(&mut self, path: &str, cx: &mut Context<Self>) {
-        let norm = normalize_path(path);
-        if !self.expanded_dirs.remove(&norm) {
-            self.expanded_dirs.insert(norm);
+        if path.is_empty() {
+            return;
+        }
+        if !self.expanded_dirs.remove(path) {
+            self.expanded_dirs.insert(path.to_string());
         }
         cx.notify();
     }
@@ -2406,14 +2408,6 @@ pub fn is_markdown_path(path: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".mdx")
 }
 
-fn normalize_path(path: &str) -> String {
-    path.trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_end_matches('/')
-        .to_string()
-}
-
 fn path_basename(path: &str) -> Option<&str> {
     let trimmed = path.trim().trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
@@ -2724,13 +2718,10 @@ pub fn build_tree_rows(
     let mut changed_map: HashMap<String, (DiffChange, bool)> = HashMap::new();
     let mut dirty_dirs: HashSet<String> = HashSet::new();
     for c in changed {
-        let (key, openable) = match c.session_path.as_deref() {
-            Some(sp) if !sp.is_empty() => (sp, c.change != DiffChange::Delete),
-            None if c.change == DiffChange::Delete && !c.path.is_empty() => {
-                (c.path.as_str(), false)
-            }
-            _ => continue,
+        let Some(key) = c.session_path.as_deref().filter(|sp| !sp.is_empty()) else {
+            continue;
         };
+        let openable = c.change != DiffChange::Delete;
         changed_map.insert(key.to_string(), (c.change, openable));
         let mut cursor = key;
         while let Some((parent, _)) = cursor.rsplit_once('/') {
@@ -7887,6 +7878,33 @@ mod tests {
                 deletions: 1,
                 stats_measured: true,
             },
+            ChangedFileSummary {
+                path: "src/lib.rs".to_string(),
+                session_path: None,
+                project_path: None,
+                change: DiffChange::Delete,
+                additions: 0,
+                deletions: 3,
+                stats_measured: true,
+            },
+            ChangedFileSummary {
+                path: "packages/api/deleted_in_proj.txt".to_string(),
+                session_path: Some("deleted_in_proj.txt".to_string()),
+                project_path: None,
+                change: DiffChange::Delete,
+                additions: 0,
+                deletions: 2,
+                stats_measured: true,
+            },
+            ChangedFileSummary {
+                path: "packages/api-v2/src/gone.rs".to_string(),
+                session_path: None,
+                project_path: None,
+                change: DiffChange::Delete,
+                additions: 0,
+                deletions: 4,
+                stats_measured: true,
+            },
         ];
         let expanded = HashSet::from([
             "src".to_string(),
@@ -7902,7 +7920,7 @@ mod tests {
         );
         assert!(
             rows.iter()
-                .any(|r| r.path == "src/lib.rs" && !r.dirty && r.openable)
+                .any(|r| r.path == "src/lib.rs" && !r.dirty && r.change.is_none() && r.openable)
         );
         assert!(
             rows.iter()
@@ -7912,8 +7930,9 @@ mod tests {
             rows.iter()
                 .any(|r| r.path == "back/slash.txt" && !r.dirty && r.openable)
         );
+        assert!(!rows.iter().any(|r| r.path == "old_gone.txt"));
         assert!(rows.iter().any(|r| {
-            r.path == "old_gone.txt"
+            r.path == "deleted_in_proj.txt"
                 && r.dirty
                 && r.change == Some(DiffChange::Delete)
                 && !r.openable

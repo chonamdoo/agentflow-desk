@@ -503,3 +503,149 @@ test("FilesPanel (#4630): monorepo subdirectory uses server-verified projectPath
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test("FilesPanel (#4630): separate worktree session opens worktree file via session API", async ({
+  browser,
+}) => {
+  test.setTimeout(120_000);
+  const server = await startE2eServer({ useAfStub: true });
+  const tempRoot = mkdtempSync(join(tmpdir(), "af-e2e-4630-wt-"));
+  const mono = join(tempRoot, "mono");
+  const wtDir = join(tempRoot, "wt");
+
+  const runGit = (args: string[]) => {
+    execFileSync("git", args, {
+      cwd: mono,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "t",
+        GIT_AUTHOR_EMAIL: "t@example.com",
+        GIT_COMMITTER_NAME: "t",
+        GIT_COMMITTER_EMAIL: "t@example.com",
+      },
+      stdio: "pipe",
+    });
+  };
+
+  try {
+    mkdirSync(join(mono, "packages", "api", "src"), { recursive: true });
+    runGit(["init", "-b", "main"]);
+    writeFileSync(join(mono, "packages", "api", "src", "lib.rs"), "REAL-API-BASE-4630\n", "utf8");
+    runGit(["add", "."]);
+    runGit(["commit", "-m", "base"]);
+    runGit(["worktree", "add", "-b", "wt-4630", wtDir]);
+
+    writeFileSync(join(mono, "packages", "api", "src", "lib.rs"), "REAL-API-MOD-4630\n", "utf8");
+    writeFileSync(join(wtDir, "packages", "api", "src", "lib.rs"), "WT-ONLY-MOD-4630\n", "utf8");
+
+    const authHeaders = {
+      authorization: `Bearer ${server.token}`,
+      "content-type": "application/json",
+    };
+    expect(
+      (
+        await fetch(`${server.url}/api/setup/complete`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({}),
+        })
+      ).status,
+    ).toBeLessThan(300);
+
+    const projRes = await fetch(`${server.url}/api/projects`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ source: { type: "local", path: mono } }),
+    });
+    expect(projRes.status).toBeLessThan(300);
+    const projJson = (await projRes.json()) as { project?: { id: string }; id?: string };
+    const projectId = projJson.project?.id ?? projJson.id ?? "";
+    expect(projectId).not.toBe("");
+
+    const sessRes = await fetch(`${server.url}/api/sessions`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        projectId,
+        role: "agent",
+        provider: "claude",
+        cwd: wtDir,
+        worktreePath: wtDir,
+        purpose: "FilesPanel 4630 Worktree Integration",
+        title: "FilesPanel 4630 Worktree Integration",
+        workKey: `task:files-4630-wt-${Date.now()}`,
+      }),
+    });
+    expect(sessRes.status).toBeLessThan(300);
+    const sessJson = (await sessRes.json()) as {
+      session?: { id: string };
+      sessionId?: string;
+    };
+    const sessionId = sessJson.session?.id ?? sessJson.sessionId ?? "";
+    expect(sessionId).not.toBe("");
+
+    const gitRes = await fetch(
+      `${server.url}/api/sessions/${encodeURIComponent(sessionId)}/git/status`,
+      { headers: authHeaders },
+    );
+    expect(gitRes.status).toBe(200);
+    const gitJson = (await gitRes.json()) as {
+      files: { path: string; sessionPath?: string; projectPath?: string }[];
+    };
+    const wtStatus = gitJson.files.find((f) => f.path === "packages/api/src/lib.rs");
+    expect(wtStatus?.sessionPath).toBe("packages/api/src/lib.rs");
+    expect(wtStatus?.projectPath).toBeUndefined();
+
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await ctx.newPage();
+    const projectFileCalls: string[] = [];
+    page.on("request", (req) => {
+      if (req.url().includes(`/api/projects/${encodeURIComponent(projectId)}/files/`)) {
+        projectFileCalls.push(req.url());
+      }
+    });
+    await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+    await page.waitForURL((u) => !u.pathname.startsWith("/auth/callback"), { timeout: 15_000 });
+    await assertUnlocked(page);
+
+    await page.goto(`${server.url}/sessions/${encodeURIComponent(sessionId)}`, {
+      waitUntil: "domcontentloaded",
+    });
+    await assertUnlocked(page);
+
+    const filesTab = page.getByRole("tab", { name: "폴더", exact: true }).first();
+    if (!(await filesTab.isVisible())) {
+      await page.keyboard.press("Alt+2");
+    }
+    await expect(filesTab).toBeVisible({ timeout: 15_000 });
+    await filesTab.click();
+
+    const changedCard = page.getByTestId("changed-files-card");
+    await expect(changedCard).toBeVisible({ timeout: 15_000 });
+    const wtBtn = changedCard.locator('button[data-changed-path="packages/api/src/lib.rs"]');
+    await expect(wtBtn).toBeVisible({ timeout: 10_000 });
+    await expect(wtBtn).toHaveAttribute("data-open-origin", "session");
+    await expect(wtBtn).toHaveAttribute("data-open-path", "packages/api/src/lib.rs");
+
+    const contentPromise = page.waitForResponse((res) => {
+      if (
+        !res.url().includes(`/api/sessions/${encodeURIComponent(sessionId)}/files/content`) ||
+        res.request().method() !== "GET"
+      ) {
+        return false;
+      }
+      return new URL(res.url()).searchParams.get("path") === "packages/api/src/lib.rs";
+    });
+    await wtBtn.click();
+    const contentRes = await contentPromise;
+    expect(contentRes.status()).toBe(200);
+    await expect(page.getByText("WT-ONLY-MOD-4630")).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText("REAL-API-MOD-4630")).toHaveCount(0);
+    expect(projectFileCalls).toEqual([]);
+
+    await ctx.close();
+  } finally {
+    await server.stop();
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});

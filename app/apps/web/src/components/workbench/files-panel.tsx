@@ -574,6 +574,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       lastHandledFileSeqRef.current = 0;
       setSelected(null);
       setSelectedOrigin(null);
+      setExecGuard(null);
       setConfirmedExecKey(null);
       setRevealedDir(null);
       setSearchQuery("");

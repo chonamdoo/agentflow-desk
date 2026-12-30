@@ -507,7 +507,7 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
       cwd: "/repo/packages/api",
     };
     const client: CodeDenClient = {
-      ...makeClient([directSession], {
+      ...makeClient([directSession, IN_PLACE_SESSION], {
         entries,
         gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
           branch: "main",
@@ -533,7 +533,7 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
       readFile: readFileSpy,
     };
 
-    renderWithClient(<FilesPanel sessionId={directSession.id} />, client);
+    const view = renderWithClient(<FilesPanel sessionId={directSession.id} />, client);
     const card = await screen.findByTestId("changed-files-card");
     const buttons = within(card).getAllByRole("button");
     const bsBtn = buttons.find(
@@ -557,6 +557,21 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
       expect(screen.queryByRole("alertdialog")).toBeNull();
     });
     expect(await screen.findByText("content:back\\slash.txt")).toBeTruthy();
+
+    fireEvent.click(shBtn as HTMLButtonElement);
+    await screen.findByRole("alertdialog");
+    view.rerender(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <FilesPanel sessionId={IN_PLACE_SESSION.id} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+    });
   });
 
   it("clears stale selectedFile in layout store when switching sessions", () => {
