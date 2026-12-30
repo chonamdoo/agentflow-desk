@@ -91,11 +91,59 @@ const WEEKDAY_TO_CRON: Record<string, string> = {
 const COMMON_TIMEZONES = [
   "Asia/Seoul",
   "UTC",
-  "America/Los_Angeles",
   "America/New_York",
   "Europe/London",
+  "Asia/Kolkata",
+  "America/Los_Angeles",
   "Asia/Tokyo",
 ] as const;
+
+const TIMEZONE_ALIASES: Readonly<Record<string, string>> = {
+  "Asia/Calcutta": "Asia/Kolkata",
+  "Asia/Saigon": "Asia/Ho_Chi_Minh",
+  "Asia/Katmandu": "Asia/Kathmandu",
+  "Europe/Kiev": "Europe/Kyiv",
+};
+
+function canonicalizeTimezoneAlias(tz: string): string {
+  const trimmed = tz.trim();
+  return TIMEZONE_ALIASES[trimmed] ?? trimmed;
+}
+
+function timezoneDisplayLabel(tz: string, lang: "ko" | "en"): string {
+  if (lang === "en") {
+    switch (tz) {
+      case "Asia/Seoul":
+        return "Korea Time (Seoul)";
+      case "America/New_York":
+        return "US Eastern (New York)";
+      case "Europe/London":
+        return "UK (London)";
+      case "Asia/Kolkata":
+        return "India (Kolkata)";
+      default:
+        return tz;
+    }
+  }
+  switch (tz) {
+    case "Asia/Seoul":
+      return "한국 시간(서울)";
+    case "America/New_York":
+      return "미국 동부(뉴욕)";
+    case "Europe/London":
+      return "영국(런던)";
+    case "Asia/Kolkata":
+      return "인도(콜카타)";
+    default:
+      return tz;
+  }
+}
+
+function zoneObservesDst(intlTz: string): boolean {
+  const jan = timezoneOffsetMinutes(intlTz, new Date(Date.UTC(2026, 0, 15, 12, 0, 0)));
+  const jul = timezoneOffsetMinutes(intlTz, new Date(Date.UTC(2026, 6, 15, 12, 0, 0)));
+  return jan !== jul;
+}
 
 const STRICT_TIME_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
 const UTC_OFFSET_RE = /^UTC([+-])(\d{2}):(\d{2})$/i;
@@ -136,9 +184,10 @@ export function normalizeRoutineTimezone(
   raw: string | null | undefined,
   fallback: string = localTimezone(),
 ): string {
-  const trimmed = raw?.trim() ?? "";
+  const trimmed = canonicalizeTimezoneAlias(raw ?? "");
   if (trimmed && isValidTimezone(trimmed)) return trimmed;
-  return isValidTimezone(fallback) ? fallback : "UTC";
+  const normFallback = canonicalizeTimezoneAlias(fallback);
+  return isValidTimezone(normFallback) ? normFallback : "UTC";
 }
 
 function nextIntervalRuns(
@@ -439,7 +488,7 @@ export function RoutineDraftForm({
       return { error: "스케줄 이름을 입력해 주세요." as const };
     }
     if (!tzValid) {
-      return { error: "유효한 시간대를 선택해 주세요." as const };
+      return { error: "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요." as const };
     }
     if (scheduleChanged) {
       if (scheduleMode === "daily" || scheduleMode === "weekly" || scheduleMode === "monthly") {
@@ -591,14 +640,14 @@ export function RoutineDraftForm({
             >
               {tzChoices.map((tz) => (
                 <option key={tz} value={tz}>
-                  {tz}
+                  {timezoneDisplayLabel(tz, lang)}
                 </option>
               ))}
             </select>
           </label>
         </div>
 
-        {mode === "edit" ? (
+        {mode === "edit" && needsPreview ? (
           <label className="flex flex-col gap-1">
             <span className="font-semibold text-muted-foreground">시간대 계산 규칙</span>
             <select
@@ -614,6 +663,17 @@ export function RoutineDraftForm({
               바꾸면 실행 기준 시각이 새로 잡혀 놓친 실행은 다시 돌지 않습니다.
             </span>
           </label>
+        ) : null}
+
+        {needsPreview && intlTimeZone && zoneObservesDst(intlTimeZone) ? (
+          <div
+            data-testid="routine-dst-note"
+            className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
+          >
+            {lang === "en"
+              ? "DST transition: skipped times run at the first valid time after the gap; repeated times run once (first occurrence)."
+              : "서머타임 전환일: 사라진 시각은 전환 직후 첫 유효 시각에, 반복 시각은 첫 1회만 실행됩니다."}
+          </div>
         ) : null}
 
         {scheduleMode === "interval" ? (
@@ -1170,6 +1230,14 @@ export function RoutineEditor({
                   >
                     {isPaused ? "멈춤" : "활성"}
                   </ToneBadge>
+                  {routine.scheduleMode !== "off" && routine.scheduleMode !== "first_chat" ? (
+                    <span
+                      data-testid={`routine-detail-timezone-rule-${routine.routineId}`}
+                      className="text-[length:var(--t-2xs)] text-muted-foreground"
+                    >
+                      {routine.timezoneRule === "local" ? "지역 시간대" : "기존 규칙"}
+                    </span>
+                  ) : null}
                 </div>
                 {routine.cron ? (
                   <p className="mt-0.5 text-[length:var(--t-2xs)] text-muted-foreground">

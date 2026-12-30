@@ -8413,6 +8413,26 @@ async fn handle_bot_subroute(
                 )? {
                     return Err(agy_ro_conflict(&err));
                 }
+                let body_rule = body
+                    .get("timezoneRule")
+                    .and_then(Value::as_str)
+                    .and_then(af_desk_db::workflow_routine_webhook::parse_timezone_rule);
+                let is_local_create =
+                    body_rule != Some(af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LEGACY);
+                if is_local_create
+                    && let Some(tz_raw) = body
+                        .get("timezone")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && crate::timezone::CronTimezone::resolve_local(Some(tz_raw)).is_none()
+                {
+                    return Err(af_desk_db::DbError::InvalidInput {
+                        code: "invalid_timezone",
+                        message: "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요."
+                            .to_string(),
+                    });
+                }
                 db.create_bot_routine(&bid, &body)
             })
             .await;
@@ -8536,7 +8556,62 @@ async fn handle_bot_subroute(
                 }
                 let bid = bot_id.clone();
                 let rid_for_resp = rid.clone();
-                let res = run_db(ctx.db, move |db| db.patch_bot_routine(&bid, &rid, &body)).await;
+                let res = run_db(ctx.db, move |db| {
+                    let touches_tz = body
+                        .get("timezone")
+                        .is_some_and(|v| !v.is_null());
+                    let switches_to_local = body
+                        .get("timezoneRule")
+                        .and_then(Value::as_str)
+                        .and_then(af_desk_db::workflow_routine_webhook::parse_timezone_rule)
+                        == Some(af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL);
+                    if touches_tz || switches_to_local {
+                        let existing_meta = db
+                            .list_bot_routines(&bid)?
+                            .into_iter()
+                            .find(|r| {
+                                let r_id = r.get("routineId").and_then(Value::as_str);
+                                let scoped = if rid.starts_with(&format!("{bid}:")) {
+                                    rid.clone()
+                                } else {
+                                    format!("{bid}:{rid}")
+                                };
+                                r_id == Some(rid.as_str()) || r_id == Some(scoped.as_str())
+                            })
+                            .and_then(|r| r.get("meta").cloned());
+                        if let Some(meta) = existing_meta {
+                            let effective_rule = body
+                                .get("timezoneRule")
+                                .and_then(Value::as_str)
+                                .and_then(af_desk_db::workflow_routine_webhook::parse_timezone_rule)
+                                .unwrap_or_else(|| {
+                                    af_desk_db::workflow_routine_webhook::resolve_routine_timezone_rule(&meta)
+                                });
+                            if effective_rule
+                                == af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL
+                            {
+                                let effective_tz = body
+                                    .get("timezone")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| meta.get("timezone").and_then(Value::as_str))
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                if let Some(tz_raw) = effective_tz
+                                    && crate::timezone::CronTimezone::resolve_local(Some(tz_raw))
+                                        .is_none()
+                                {
+                                    return Err(af_desk_db::DbError::InvalidInput {
+                                        code: "invalid_timezone",
+                                        message: "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요."
+                                            .to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    db.patch_bot_routine(&bid, &rid, &body)
+                })
+                .await;
                 return Some(match res {
                     Ok(routine) => {
                         crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;

@@ -346,10 +346,136 @@ impl ParsedCron {
         tz_name: Option<&str>,
         limit: usize,
     ) -> Vec<i64> {
+        if end_ms < start_ms || limit == 0 {
+            return Vec::new();
+        }
         let Some(tz) = CronTimezone::resolve_local(tz_name) else {
             return Vec::new();
         };
-        self.expand_in_range_with_tz(start_ms, end_ms, tz, limit)
+        let mut out = Vec::new();
+        self.for_each_local_cron_instant(start_ms, end_ms, tz, |ts| {
+            out.push(ts);
+            out.len() < limit
+        });
+        out
+    }
+
+    pub(crate) fn latest_due_in_range_tz_local(
+        &self,
+        start_ms_exclusive: i64,
+        end_ms_inclusive: i64,
+        tz_name: Option<&str>,
+    ) -> (Option<i64>, usize) {
+        if end_ms_inclusive <= start_ms_exclusive {
+            return (None, 0);
+        }
+        let Some(tz) = CronTimezone::resolve_local(tz_name) else {
+            return (None, 0);
+        };
+        let mut latest = None;
+        let mut count = 0usize;
+        self.for_each_local_cron_instant(
+            start_ms_exclusive.saturating_add(1),
+            end_ms_inclusive,
+            tz,
+            |ts| {
+                latest = Some(ts);
+                count += 1;
+                true
+            },
+        );
+        (latest, count)
+    }
+
+    fn for_each_local_cron_instant(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        tz: CronTimezone,
+        mut on_match: impl FnMut(i64) -> bool,
+    ) {
+        let Some(start_utc) = DateTime::from_timestamp_millis(start_ms) else {
+            return;
+        };
+        let Some(end_utc) = DateTime::from_timestamp_millis(end_ms) else {
+            return;
+        };
+        let mut cur_naive = tz.naive_local(start_utc) - chrono::Duration::hours(3);
+        if cur_naive.second() > 0 || cur_naive.nanosecond() > 0 {
+            cur_naive = match cur_naive
+                .with_second(0)
+                .and_then(|dt| dt.with_nanosecond(0))
+            {
+                Some(dt) => dt + chrono::Duration::minutes(1),
+                None => return,
+            };
+        }
+        let end_naive = tz.naive_local(end_utc) + chrono::Duration::hours(3);
+        let max_year = end_naive.year().saturating_add(8);
+        let mut last_ts: Option<i64> = None;
+        let mut steps = 0usize;
+        while cur_naive <= end_naive && steps < MAX_CRON_EXPAND_STEPS {
+            steps += 1;
+            if cur_naive.year() > max_year {
+                break;
+            }
+            let month = cur_naive.month() as usize;
+            if !self.months[month] {
+                let Some(next) = advance_to_next_month(cur_naive, &self.months) else {
+                    break;
+                };
+                cur_naive = next;
+                continue;
+            }
+            let dom = cur_naive.day();
+            let dow = cur_naive.weekday().num_days_from_sunday();
+            if !self.matches_day(dom, dow) {
+                let Some(next) = advance_to_next_day(cur_naive) else {
+                    break;
+                };
+                cur_naive = next;
+                continue;
+            }
+            let hour = cur_naive.hour() as usize;
+            if !self.hours[hour] {
+                if let Some(next_h) = ((hour + 1)..24).find(|&h| self.hours[h]) {
+                    let Some(next) = cur_naive.date().and_hms_opt(next_h as u32, 0, 0) else {
+                        break;
+                    };
+                    cur_naive = next;
+                } else {
+                    let Some(next) = advance_to_next_day(cur_naive) else {
+                        break;
+                    };
+                    cur_naive = next;
+                }
+                continue;
+            }
+            let minute = cur_naive.minute() as usize;
+            if !self.minutes[minute] {
+                if let Some(next_m) = ((minute + 1)..60).find(|&m| self.minutes[m]) {
+                    let Some(next) = cur_naive.date().and_hms_opt(hour as u32, next_m as u32, 0)
+                    else {
+                        break;
+                    };
+                    cur_naive = next;
+                } else {
+                    cur_naive += chrono::Duration::minutes((60 - minute) as i64);
+                }
+                continue;
+            }
+            if let Some(ts) = resolve_local_cron_instant(tz, cur_naive)
+                && ts >= start_ms
+                && ts <= end_ms
+                && last_ts != Some(ts)
+            {
+                last_ts = Some(ts);
+                if !on_match(ts) {
+                    break;
+                }
+            }
+            cur_naive += chrono::Duration::minutes(1);
+        }
     }
 
     fn expand_in_range_with_tz(
@@ -412,18 +538,6 @@ impl ParsedCron {
             end_ms_inclusive,
             CronTimezone::resolve(tz_name),
         )
-    }
-
-    pub(crate) fn latest_due_in_range_tz_local(
-        &self,
-        start_ms_exclusive: i64,
-        end_ms_inclusive: i64,
-        tz_name: Option<&str>,
-    ) -> (Option<i64>, usize) {
-        let Some(tz) = CronTimezone::resolve_local(tz_name) else {
-            return (None, 0);
-        };
-        self.latest_due_in_range_with_tz(start_ms_exclusive, end_ms_inclusive, tz)
     }
 
     fn latest_due_in_range_with_tz(
@@ -975,6 +1089,38 @@ pub fn latest_routine_occurrence_in_window(
     } else {
         let offset = resolve_timezone_offset(tz_name, fallback_tz_offset_minutes);
         parsed.latest_in_range(start_ms, end_ms, offset)
+    }
+}
+
+fn resolve_local_cron_instant(tz: CronTimezone, naive: chrono::NaiveDateTime) -> Option<i64> {
+    match tz {
+        CronTimezone::Iana(iana) => resolve_tz_local_instant(&iana, naive),
+        CronTimezone::Local => resolve_tz_local_instant(&chrono::Local, naive),
+        CronTimezone::Fixed(offset) => offset
+            .from_local_datetime(&naive)
+            .single()
+            .map(|dt| dt.timestamp_millis()),
+    }
+}
+
+fn resolve_tz_local_instant<Tz: TimeZone>(tz: &Tz, naive: chrono::NaiveDateTime) -> Option<i64> {
+    match tz.from_local_datetime(&naive) {
+        chrono::LocalResult::Single(dt) => Some(dt.timestamp_millis()),
+        chrono::LocalResult::Ambiguous(earliest, _) => Some(earliest.timestamp_millis()),
+        chrono::LocalResult::None => {
+            let mut probe = naive;
+            for _ in 0..180 {
+                probe += chrono::Duration::minutes(1);
+                match tz.from_local_datetime(&probe) {
+                    chrono::LocalResult::Single(dt) => return Some(dt.timestamp_millis()),
+                    chrono::LocalResult::Ambiguous(earliest, _) => {
+                        return Some(earliest.timestamp_millis());
+                    }
+                    chrono::LocalResult::None => continue,
+                }
+            }
+            None
+        }
     }
 }
 
@@ -8374,18 +8520,71 @@ mod tests {
             "2026-03-07T23:59:00Z",
             json!({"timeOfDay": "02:30", "timezone": ny, "timezoneRule": "local"}),
             "30 2 * * *",
-            Some(slots(["03-09", "03-10", "03-11"], "06:30")),
+            Some([
+                ts_ms("2026-03-08T07:00:00Z"),
+                ts_ms("2026-03-09T06:30:00Z"),
+                ts_ms("2026-03-10T06:30:00Z"),
+            ]),
         );
-        let fall = [
-            ts_ms("2026-11-01T05:30:00Z"),
-            ts_ms("2026-11-01T06:30:00Z"),
-            ts_ms("2026-11-02T06:30:00Z"),
-        ];
         compare_local(
             "2026-10-31T23:59:00Z",
             json!({"timeOfDay": "01:30", "timezone": ny, "timezoneRule": "local"}),
             "30 1 * * *",
-            Some(fall),
+            Some([
+                ts_ms("2026-11-01T05:30:00Z"),
+                ts_ms("2026-11-02T06:30:00Z"),
+                ts_ms("2026-11-03T06:30:00Z"),
+            ]),
+        );
+
+        let gap_cron = ParsedCron::parse("*/15 2 * * *").expect("gap cron");
+        let gap_hits = gap_cron.expand_in_range_tz_local(
+            ts_ms("2026-03-08T06:00:00Z"),
+            ts_ms("2026-03-08T08:00:00Z"),
+            Some(ny),
+            10,
+        );
+        assert_eq!(gap_hits, vec![ts_ms("2026-03-08T07:00:00Z")]);
+
+        let spring_cron = ParsedCron::parse("30 2 * * *").expect("spring cron");
+        assert_eq!(
+            spring_cron.latest_due_in_range_tz_local(
+                ts_ms("2026-03-07T23:59:00Z"),
+                ts_ms("2026-03-08T06:59:00Z"),
+                Some(ny),
+            ),
+            (None, 0)
+        );
+        assert_eq!(
+            spring_cron.latest_due_in_range_tz_local(
+                ts_ms("2026-03-07T23:59:00Z"),
+                ts_ms("2026-03-08T07:00:00Z"),
+                Some(ny),
+            ),
+            (Some(ts_ms("2026-03-08T07:00:00Z")), 1)
+        );
+
+        let fall_cron = ParsedCron::parse("30 1 * * *").expect("fall cron");
+        assert_eq!(
+            fall_cron.latest_due_in_range_tz_local(
+                ts_ms("2026-10-31T23:59:00Z"),
+                ts_ms("2026-11-01T06:30:00Z"),
+                Some(ny),
+            ),
+            (Some(ts_ms("2026-11-01T05:30:00Z")), 1)
+        );
+
+        let calcutta =
+            json!({"timeOfDay": "09:00", "timezone": "Asia/Calcutta", "timezoneRule": "local"});
+        assert_eq!(
+            expand_routine_occurrences(
+                &calcutta,
+                ts_ms("2026-07-14T23:59:00Z") + 1,
+                ts_ms("2026-07-18T00:00:00Z"),
+                540,
+                3,
+            ),
+            india
         );
     }
 

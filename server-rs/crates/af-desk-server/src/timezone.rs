@@ -37,15 +37,22 @@ impl CronTimezone {
     pub fn resolve_local(tz_name: Option<&str>) -> Option<Self> {
         let trimmed = tz_name.map(str::trim).filter(|s| !s.is_empty());
         if let Some(name) = trimmed {
-            if let Ok(tz) = name.parse::<chrono_tz::Tz>() {
+            let canonical = match name {
+                "Asia/Calcutta" => "Asia/Kolkata",
+                "Asia/Saigon" => "Asia/Ho_Chi_Minh",
+                "Asia/Katmandu" => "Asia/Kathmandu",
+                "Europe/Kiev" => "Europe/Kyiv",
+                other => other,
+            };
+            if let Ok(tz) = canonical.parse::<chrono_tz::Tz>() {
                 return Some(Self::Iana(tz));
             }
-            if let Some(mins) = parse_utc_offset_minutes(name)
+            if let Some(mins) = parse_utc_offset_minutes(canonical)
                 && let Some(off) = FixedOffset::east_opt(mins * 60)
             {
                 return Some(Self::Fixed(off));
             }
-            if let Some(mins) = named_timezone_offset_minutes(name)
+            if let Some(mins) = named_timezone_offset_minutes(canonical)
                 && let Some(off) = FixedOffset::east_opt(mins * 60)
             {
                 return Some(Self::Fixed(off));
@@ -58,6 +65,14 @@ impl CronTimezone {
             return Some(Self::Iana(tz));
         }
         Some(Self::Local)
+    }
+
+    pub fn naive_local(self, dt_utc: DateTime<Utc>) -> chrono::NaiveDateTime {
+        match self {
+            Self::Iana(tz) => dt_utc.with_timezone(&tz).naive_local(),
+            Self::Local => dt_utc.with_timezone(&chrono::Local).naive_local(),
+            Self::Fixed(offset) => dt_utc.with_timezone(&offset).naive_local(),
+        }
     }
 
     pub fn offset_seconds(self, dt_utc: DateTime<Utc>) -> i32 {

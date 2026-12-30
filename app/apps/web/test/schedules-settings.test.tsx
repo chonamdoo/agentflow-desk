@@ -839,4 +839,96 @@ describe("SchedulesSettings (#4288)", () => {
       expect(JSON.parse(String(patchCall?.[1]?.body))).toEqual({ timezoneRule: "local" });
     });
   });
+
+  it("shows DST note only for DST zones, normalizes Asia/Calcutta, allows Asia/Seoul, and hides rule controls on off/first_chat", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      json({
+        routine: {
+          routineId: "rt-seoul",
+          title: "한국 아침",
+          paused: true,
+          cron: "0 9 * * *",
+          timezone: "Asia/Seoul",
+          timezoneRule: "local",
+        },
+      }),
+    );
+
+    const { rerender } = renderWithClient(
+      <RoutineEditor
+        botId="bot-alpha"
+        routines={[
+          {
+            routineId: "rt-legacy-dst",
+            name: "기존 규칙 점검",
+            triggerKind: "cron",
+            paused: true,
+            scheduleMode: "daily",
+            timeOfDay: "09:00",
+            timezone: "Asia/Calcutta",
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByTestId("routine-detail-timezone-rule-rt-legacy-dst").textContent).toBe(
+      "기존 규칙",
+    );
+    fireEvent.click(screen.getByTestId("routine-edit-btn-rt-legacy-dst"));
+    const tzSelect = screen.getByTestId("routine-timezone-select") as HTMLSelectElement;
+    expect(tzSelect.value).toBe("Asia/Kolkata");
+    expect(screen.queryByTestId("routine-dst-note")).toBeNull();
+
+    fireEvent.change(tzSelect, { target: { value: "Asia/Seoul" } });
+    expect(screen.queryByTestId("routine-dst-note")).toBeNull();
+
+    fireEvent.change(tzSelect, { target: { value: "UTC" } });
+    expect(screen.queryByTestId("routine-dst-note")).toBeNull();
+
+    fireEvent.change(tzSelect, { target: { value: "America/New_York" } });
+    expect(screen.getByTestId("routine-dst-note").textContent).toContain("서머타임");
+
+    fireEvent.change(tzSelect, { target: { value: "Europe/London" } });
+    expect(screen.getByTestId("routine-dst-note").textContent).toContain("서머타임");
+
+    fireEvent.change(screen.getByTestId("routine-mode-select"), { target: { value: "off" } });
+    expect(screen.queryByTestId("routine-timezone-rule-select")).toBeNull();
+    expect(screen.queryByTestId("routine-dst-note")).toBeNull();
+
+    fireEvent.change(screen.getByTestId("routine-mode-select"), {
+      target: { value: "first_chat" },
+    });
+    expect(screen.queryByTestId("routine-timezone-rule-select")).toBeNull();
+    expect(screen.queryByTestId("routine-dst-note")).toBeNull();
+
+    rerender(<RoutineEditor botId="bot-alpha" routines={[]} />);
+    fireEvent.click(screen.getByTestId("routine-create-btn"));
+    fireEvent.change(screen.getByTestId("routine-title-input"), { target: { value: "한국 아침" } });
+    fireEvent.change(screen.getByTestId("routine-timezone-select"), {
+      target: { value: "Asia/Seoul" },
+    });
+    fireEvent.click(screen.getByTestId("routine-save-btn"));
+    await waitFor(() => {
+      const postCall = fetchSpy.mock.calls.find(([, init]) => init?.method === "POST");
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(String(postCall?.[1]?.body))).toMatchObject({
+        title: "한국 아침",
+        timezone: "Asia/Seoul",
+        timezoneRule: "local",
+      });
+    });
+
+    const { nextRuns } = await import("@/lib/cron");
+    const spring = nextRuns("30 2 * * *", "America/New_York", 3, new Date("2026-03-07T23:59:00Z"));
+    expect(spring.map((d) => d.toISOString())).toEqual([
+      "2026-03-08T07:00:00.000Z",
+      "2026-03-09T06:30:00.000Z",
+      "2026-03-10T06:30:00.000Z",
+    ]);
+    const fall = nextRuns("30 1 * * *", "America/New_York", 3, new Date("2026-10-31T23:59:00Z"));
+    expect(fall.map((d) => d.toISOString())).toEqual([
+      "2026-11-01T05:30:00.000Z",
+      "2026-11-02T06:30:00.000Z",
+      "2026-11-03T06:30:00.000Z",
+    ]);
+  });
 });
