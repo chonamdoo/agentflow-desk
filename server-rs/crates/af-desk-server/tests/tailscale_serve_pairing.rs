@@ -2780,6 +2780,7 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
         let lock = RemoteAccessLockHold::acquire(
             std::sync::Arc::clone(&srv.state().batch2_state),
             Duration::from_secs(2),
@@ -2820,14 +2821,13 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
             .expect("PUT request send timed out")
             .expect("PUT request flushed");
         tokio::time::sleep(Duration::from_millis(80)).await;
+        db.disconnect_mobile_devices_and_hold(std::slice::from_ref(&race_phone.0))
+            .expect("db revoke race phone");
+        drop(db);
         assert!(
             !lock.is_released(),
             "race lock expired before DB revoke committed"
         );
-        let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
-        db.disconnect_mobile_devices_and_hold(std::slice::from_ref(&race_phone.0))
-            .expect("db revoke race phone");
-        drop(db);
         lock.release().await;
         let raw_resp = tokio::time::timeout(Duration::from_secs(2), put_task)
             .await
