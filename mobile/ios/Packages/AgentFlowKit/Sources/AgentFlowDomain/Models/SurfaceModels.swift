@@ -549,6 +549,106 @@ public struct UsageBudgetRow: Identifiable, Sendable, Equatable, Hashable {
     }
 }
 
+public struct UsageTokenTotalsSummary: Sendable, Equatable, Hashable {
+    public let inputTokens: Int
+    public let outputTokens: Int
+    public let cacheReadTokens: Int
+    public let cacheWriteTokens: Int
+    public let reasoningTokens: Int
+    public let totalTokens: Int
+    public let costUsd: Double?
+    public let resolvedCostUsd: Double?
+    public let costStatus: String
+    public let unpricedTurns: Int
+    public let turns: Int
+
+    public init(
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        cacheReadTokens: Int = 0,
+        cacheWriteTokens: Int = 0,
+        reasoningTokens: Int = 0,
+        totalTokens: Int = 0,
+        costUsd: Double? = nil,
+        resolvedCostUsd: Double? = nil,
+        costStatus: String = "",
+        unpricedTurns: Int = 0,
+        turns: Int = 0
+    ) {
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.reasoningTokens = reasoningTokens
+        self.totalTokens = totalTokens
+        self.costUsd = costUsd
+        self.resolvedCostUsd = resolvedCostUsd
+        self.costStatus = costStatus
+        self.unpricedTurns = unpricedTurns
+        self.turns = turns
+    }
+}
+
+public struct UsageAccountBucket: Identifiable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let key: String
+    public let hostId: String?
+    public let provider: String
+    public let accountId: String
+    public let label: String
+    public let accountSource: String?
+    public let totals: UsageTokenTotalsSummary
+
+    public init(
+        key: String,
+        hostId: String? = nil,
+        provider: String,
+        accountId: String,
+        label: String,
+        accountSource: String? = nil,
+        totals: UsageTokenTotalsSummary
+    ) {
+        self.id = key.isEmpty ? "\(provider):\(accountId)" : key
+        self.key = key
+        self.hostId = hostId
+        self.provider = provider
+        self.accountId = accountId
+        self.label = label
+        self.accountSource = accountSource
+        self.totals = totals
+    }
+}
+
+public struct UsageDailyAccountRow: Identifiable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let date: String
+    public let hostId: String?
+    public let provider: String
+    public let accountId: String
+    public let label: String
+    public let accountSource: String?
+    public let totals: UsageTokenTotalsSummary
+
+    public init(
+        date: String,
+        hostId: String? = nil,
+        provider: String,
+        accountId: String,
+        label: String,
+        accountSource: String? = nil,
+        totals: UsageTokenTotalsSummary
+    ) {
+        self.id = "\(date):\(provider):\(accountId)"
+        self.date = date
+        self.hostId = hostId
+        self.provider = provider
+        self.accountId = accountId
+        self.label = label
+        self.accountSource = accountSource
+        self.totals = totals
+    }
+}
+
 public struct UsageOverview: Sendable, Equatable {
     public let rangeFrom: String
     public let rangeTo: String
@@ -576,6 +676,8 @@ public struct UsageOverview: Sendable, Equatable {
     public let providerSummaries: [UsageProviderAccountSummary]
     public let billingByProvider: [String: String]
     public let hasStaleWindows: Bool
+    public let byAccount: [UsageAccountBucket]?
+    public let dailyByAccount: [UsageDailyAccountRow]?
     package var unpricedTurns = 0
 
     package var costLabel: String {
@@ -618,7 +720,9 @@ public struct UsageOverview: Sendable, Equatable {
         modelSeries: [UsageSeriesBreakdown] = [],
         providerSummaries: [UsageProviderAccountSummary] = [],
         billingByProvider: [String: String] = [:],
-        hasStaleWindows: Bool = false
+        hasStaleWindows: Bool = false,
+        byAccount: [UsageAccountBucket]? = nil,
+        dailyByAccount: [UsageDailyAccountRow]? = nil
     ) {
         self.rangeFrom = rangeFrom
         self.rangeTo = rangeTo
@@ -646,6 +750,8 @@ public struct UsageOverview: Sendable, Equatable {
         self.providerSummaries = providerSummaries
         self.billingByProvider = billingByProvider
         self.hasStaleWindows = hasStaleWindows
+        self.byAccount = byAccount
+        self.dailyByAccount = dailyByAccount
     }
 }
 

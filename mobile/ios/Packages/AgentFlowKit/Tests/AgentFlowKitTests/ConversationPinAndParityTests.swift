@@ -117,8 +117,8 @@ final class ConversationPinAndParityTests: XCTestCase {
     }
 
     func testCrossPlatformParityTokensAndLabels() {
-        XCTAssertEqual(NaraUsageTab.allCases, [.limits, .cost, .tokens])
-        XCTAssertEqual(NaraUsageTab.allCases.map(\.labelKo), ["한도", "비용", "토큰"])
+        XCTAssertEqual(NaraUsageTab.allCases, [.limits, .tokens, .cost])
+        XCTAssertEqual(NaraUsageTab.allCases.map(\.labelKo), ["한도", "토큰", "비용"])
 
         XCTAssertEqual(ComposerModelFormatters.localizedModelLabel("Default (recommended)"), "기본 (권장)")
         XCTAssertEqual(ComposerModelFormatters.localizedModelLabel("default (recommended)"), "기본 (권장)")

@@ -102,6 +102,8 @@ import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.TemplateConnectorSlot
 import com.agentflow.mobile.core.model.TemplateTriggerSummary
 import com.agentflow.mobile.core.model.ThreadBot
+import com.agentflow.mobile.core.model.UsageAccountBucket
+import com.agentflow.mobile.core.model.UsageDailyAccountRow
 import com.agentflow.mobile.core.model.UsageProviderEntry
 import com.agentflow.mobile.core.model.UsageSeriesItem
 import com.agentflow.mobile.core.model.UsageSnapshot
@@ -1115,6 +1117,7 @@ object DeskMappers {
             status = dto.status,
             role = dto.role?.takeIf { it.isNotBlank() } ?: "agent",
             provider = dto.provider?.takeIf { it.isNotBlank() },
+            accountId = dto.accountId?.trim()?.takeIf { it.isNotEmpty() },
             model = dto.model?.takeIf { it.isNotBlank() },
             updatedAt = dto.updatedAt?.takeIf { it.isNotBlank() },
             updatedAtEpochMs = updatedAtEpochMs,
@@ -1935,6 +1938,28 @@ object DeskMappers {
             dailyTotals = report.byDay
                 .filter { it.key.isNotBlank() }
                 .associate { it.key to mapUsageTotals(it.totals) },
+            byAccount = report.byAccount?.map { bucket ->
+                UsageAccountBucket(
+                    key = bucket.key.ifBlank { "${bucket.provider}:${bucket.accountId}" },
+                    hostId = bucket.hostId,
+                    provider = bucket.provider,
+                    accountId = bucket.accountId,
+                    label = bucket.label.ifBlank { bucket.accountId },
+                    accountSource = bucket.accountSource,
+                    totals = mapUsageTotals(bucket.totals),
+                )
+            },
+            dailyByAccount = report.dailyByAccount?.map { row ->
+                UsageDailyAccountRow(
+                    date = row.date,
+                    hostId = row.hostId,
+                    provider = row.provider,
+                    accountId = row.accountId,
+                    label = row.label.ifBlank { row.accountId },
+                    accountSource = row.accountSource,
+                    totals = mapUsageTotals(row.totals),
+                )
+            },
         )
     }
 
