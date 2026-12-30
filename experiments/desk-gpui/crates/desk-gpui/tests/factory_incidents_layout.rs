@@ -377,10 +377,16 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
         })
     });
 
-    for (expected_state, expected_count) in [
-        (StopState::Off, 2usize),
-        (StopState::On(2), 3usize),
-        (StopState::Unknown, 3usize),
+    for (expected_state, expected_action_ids) in [
+        (StopState::Off, &["factory-global-stop"][..]),
+        (
+            StopState::On(2),
+            &["factory-global-stop", "factory-global-resume"][..],
+        ),
+        (
+            StopState::Unknown,
+            &["factory-global-stop", "factory-global-read"][..],
+        ),
     ] {
         factory_stop.update(cx, |ctrl, cx| match expected_state {
             StopState::Off => {
@@ -427,34 +433,55 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
         }
 
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let state_tag = format!("factory_stop/{expected_state:?}/{mode:?}");
             let stop_div = factory_stop.update(cx, |ctrl, cx| {
                 ctrl.theme_mode = mode;
                 ctrl.controls(cx)
             });
-            let (_, stop_items) = measure_direct_children(stop_div, 420.0, window, cx);
-            if stop_items.len() != expected_count {
-                failures.push(format!(
-                    "factory_stop {expected_state:?}/{mode:?}: expected {expected_count} controls, got {}",
-                    stop_items.len()
-                ));
-            }
-            for (ix, item) in stop_items.iter().enumerate() {
-                check_heading_or_button(
-                    &format!("factory_stop[{ix}]/{expected_state:?}/{mode:?}"),
-                    *item,
-                    if ix == 0 { 60.0 } else { 42.0 },
-                    38.0,
-                    420.0,
-                    &mut failures,
-                );
-                for prev in &stop_items[..ix] {
-                    if rects_intersect(*prev, *item) {
-                        failures.push(format!(
-                            "factory_stop {expected_state:?}/{mode:?}: control[{ix}] overlaps previous"
-                        ));
+            #[cfg(feature = "gallery-observe")]
+            window.observe_begin();
+            let (_, parts) = measure_direct_children(stop_div, 420.0, window, cx);
+            #[cfg(feature = "gallery-observe")]
+            let observed = window.observe_take();
+            assert_eq!(parts.len(), 2, "{state_tag}: expected status and actions");
+            let status = parts[0];
+            let actions = parts[1];
+            check_heading_or_button(&state_tag, status, 60.0, 38.0, 420.0, &mut failures);
+            assert!(
+                !rects_intersect(status, actions),
+                "{state_tag}: actions overlap status"
+            );
+            #[cfg(feature = "gallery-observe")]
+            {
+                let buttons: Vec<_> = observed
+                    .iter()
+                    .filter_map(|node| Some((node.id.as_deref()?, node.bounds)))
+                    .filter(|(id, _)| id.starts_with("factory-global-"))
+                    .collect();
+                let ids: Vec<_> = buttons.iter().map(|(id, _)| *id).collect();
+                assert_eq!(ids, expected_action_ids, "{state_tag}");
+                for (ix, &(id, bounds)) in buttons.iter().enumerate() {
+                    let label = format!("{state_tag}/{id}");
+                    check_heading_or_button(&label, bounds, 42.0, 38.0, 420.0, &mut failures);
+                    assert!(
+                        bounds.left() >= actions.left() - px(1.)
+                            && bounds.right() <= actions.right() + px(1.)
+                            && bounds.top() >= actions.top() - px(1.)
+                            && bounds.bottom() <= actions.bottom() + px(1.),
+                        "{label}: outside actions"
+                    );
+                    for (_, previous) in &buttons[..ix] {
+                        assert!(
+                            !rects_intersect(*previous, bounds),
+                            "{label}: overlapping buttons"
+                        );
                     }
                 }
             }
+            #[cfg(not(feature = "gallery-observe"))]
+            failures.push(format!(
+                "{state_tag}: gallery-observe required for {expected_action_ids:?}"
+            ));
         }
     }
 
