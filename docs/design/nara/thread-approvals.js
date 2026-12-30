@@ -70,7 +70,23 @@
   const heldKeys = new Set();
   let repeatBlocked = false;
 
-  const isSmallScreen = () => window.innerHeight <= 520 || window.innerWidth < 600;
+  const isLastMineFullyVisible = () => {
+    const hl = document.querySelector(".historyLog, .scroll");
+    if (!hl) return true;
+    const mines = hl.querySelectorAll(".mine");
+    if (!mines.length) return true;
+    const lastMine = mines[mines.length - 1];
+    const hlRect = hl.getBoundingClientRect();
+    if (hlRect.height <= 0) return false;
+    const mineRect = lastMine.getBoundingClientRect();
+    const range = document.createRange();
+    range.selectNodeContents(lastMine);
+    const textRect = range.getBoundingClientRect();
+    const targetTop = textRect.height > 0 ? Math.min(mineRect.top, textRect.top) : mineRect.top;
+    const targetBottom = textRect.height > 0 ? Math.max(mineRect.bottom, textRect.bottom) : mineRect.bottom;
+    const needHeight = targetBottom - targetTop;
+    return hlRect.height >= needHeight - 1 && targetTop >= hlRect.top - 1 && targetBottom <= hlRect.bottom + 1;
+  };
 
   const outerVerticalHeight = el => {
     if (!el) return 0;
@@ -344,17 +360,19 @@
   };
 
   const scheduleCollapseOnSend = () => {
-    if (!items.length || collapsed || !isSmallScreen()) return;
+    if (!items.length || collapsed) return;
     const before = countMineMessages();
     if (pendingSendCheck) cancelAnimationFrame(pendingSendCheck);
     pendingSendCheck = requestAnimationFrame(() => {
-      pendingSendCheck = null;
-      const after = countMineMessages();
-      if (after > before && items.length && !collapsed && isSmallScreen()) {
-        collapsed = true;
-        renderDock();
-        updatePhonePaneHeight();
-      }
+      pendingSendCheck = requestAnimationFrame(() => {
+        pendingSendCheck = null;
+        const after = countMineMessages();
+        if (after > before && items.length && !collapsed && !isLastMineFullyVisible()) {
+          collapsed = true;
+          renderDock();
+          updatePhonePaneHeight();
+        }
+      });
     });
   };
 
@@ -384,12 +402,7 @@
     pane.dataset.approvalsMode = "1";
     ensureLiveRegion(pane);
 
-    const mineNow = countMineMessages();
-    if (mineNow > lastMineCount && items.length && !collapsed && isSmallScreen()) {
-      collapsed = true;
-      renderDock();
-    }
-    lastMineCount = mineNow;
+    lastMineCount = countMineMessages();
 
     if (!items.length) {
       if (dockEl && dockEl.parentElement) dockEl.remove();

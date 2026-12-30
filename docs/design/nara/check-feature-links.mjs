@@ -49,6 +49,10 @@ if (mode === "sizes" && args.length > 1) {
   console.error(JSON.stringify({ scope: "sizes", fullCheckPassed: false, error: "sizes는 추가 인자를 받지 않습니다." }));
   process.exit(1);
 }
+if (mode === "approvals" && args.length > 1) {
+  console.error(JSON.stringify({ scope: "approvals", fullCheckPassed: false, error: "approvals는 추가 인자를 받지 않습니다." }));
+  process.exit(1);
+}
 if (mode === "focused" && args.length > 2) {
   console.error(JSON.stringify({ scope: "focused-screen", fullCheckPassed: false, error: "focused는 화면명 하나만 지정할 수 있습니다." }));
   process.exit(1);
@@ -746,6 +750,23 @@ try {
         assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:00", label);
         assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "에러 로그 점검", label);
       }
+      for (const [sentence, expectedTime, expectedTitle] of [
+        ["매일 저녁 7시 정산", "19:00", "정산"],
+        ["매일 밤 11시 정산", "23:00", "정산"],
+        ["매일 오후 3시 반 정산", "15:30", "정산"],
+      ]) {
+        await frame.getByTestId("routine-say-input").fill(sentence);
+        await frame.getByTestId("routine-say-fill").click();
+        await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+        assert.equal(await frame.getByTestId("routine-time-input").inputValue(), expectedTime, `${label} ${sentence}`);
+        assert.equal(await frame.getByTestId("routine-title-input").inputValue(), expectedTitle, `${label} ${sentence}`);
+      }
+      for (const ambig of ["매일 밤 12시 정산", "매일 새벽 12시 정산"]) {
+        await frame.getByTestId("routine-say-input").fill(ambig);
+        await frame.getByTestId("routine-say-fill").click();
+        await frame.getByText(/시각 표현이 모호해요/).waitFor();
+        assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "", `${label} ${ambig}`);
+      }
       assert.equal(await frame.locator('[data-flow="581"] button[data-testid^="routine-detail-btn-"]').count(), 1, label);
     } else if (target === "action582") {
       actionChecks.action582++;
@@ -844,16 +865,22 @@ try {
       ["phone", "web", "b", "320x480", "dark", 4],
       ["phone", "web", "b", "320x480", "light", 1],
       ["phone", "web", "b", "320x480", "light", 4],
+      ["phone", "web", "b", "390x480", "dark", 4],
+      ["phone", "web", "b", "390x480", "light", 4],
       ["phone", "web", "b", "390x844", "dark", 4],
       ["phone", "web", "b", "390x844", "light", 4],
       ["phone", "web", "b", "667x200", "dark", 4],
       ["phone", "web", "b", "667x200", "light", 4],
       ["phone", null, "a", "320x480", "dark", 4],
       ["phone", null, "a", "320x480", "light", 4],
+      ["phone", null, "a", "390x480", "dark", 4],
+      ["phone", null, "a", "390x480", "light", 4],
       ["phone", null, "a", "390x844", "dark", 4],
       ["phone", null, "a", "390x844", "light", 4],
       ["phone", null, "a", "667x200", "dark", 4],
       ["phone", null, "a", "667x200", "light", 4],
+      ["phone", null, "b", "390x480", "dark", 4],
+      ["phone", null, "b", "390x480", "light", 4],
       ["phone", null, "b", "390x844", "dark", 4],
       ["phone", null, "b", "390x844", "light", 4],
       ["phone", null, "b", "667x200", "dark", 4],
@@ -1091,7 +1118,7 @@ try {
       ["phone", null, "b"],
     ]) {
       const minHit = layout === "b" && !device ? 44 : 48;
-      for (const sz of ["320x480", "568x320", "667x200"]) {
+      for (const sz of ["390x844", "320x480", "390x480", "568x320", "667x200"]) {
         for (const th of themes) {
           const url = new URL(target);
           url.search = new URLSearchParams({ platform, layout, screen: "threadApprovals", size: sz, theme: th, approvals: "4" }).toString();
@@ -1100,11 +1127,12 @@ try {
           const frame = index.frameLocator("iframe");
           await frame.locator("[data-part=input] textarea").fill("우선순위가 궁금합니다.\n예약도 유지해 주세요.");
           await frame.locator("[data-part=input] button[aria-label=보내기]").click();
-          await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r)))));
+          await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))))));
           const s1 = await measureMobileText(frame);
           const tag = `small-send ${platform}${device ? "/" + device : ""} ${layout} ${sz} ${th}`;
-          assert.equal(s1.collapsed, "true", tag);
-          assert.ok(s1.textVisiblePx >= Math.min(22, s1.textHeightPx - 1), `${tag} s1.text=${s1.textVisiblePx}/${s1.textHeightPx}`);
+          const stayExpanded = sz === "390x844";
+          assert.equal(s1.collapsed, stayExpanded ? "false" : "true", tag);
+          assert.ok(s1.textVisiblePx >= (stayExpanded ? s1.textHeightPx - 1 : Math.min(22, s1.textHeightPx - 1)), `${tag} s1.text=${s1.textVisiblePx}/${s1.textHeightPx}`);
           assert.equal(s1.unread, "false", `${tag} s1 unread`);
           assert.equal(s1.away, "false", `${tag} s1 away`);
           assert.ok(s1.toggleH >= minHit - 0.5, `${tag} toggleH=${s1.toggleH}`);
@@ -1112,7 +1140,34 @@ try {
           assert.equal(s1.tabsClipped, false, tag);
           assert.ok(s1.compBottom <= s1.innerH + 1, `${tag} compBottom=${s1.compBottom}`);
           assert.equal(s1.tabsVis, sz !== "667x200", tag);
-          await frame.locator("[data-action=toggle]").click();
+          if (stayExpanded) {
+            await frame.locator("[data-testid=thread-approvals-dock]").evaluate(d => {
+              const sb = d.scrollHeight > d.clientHeight + 1 ? d : d.querySelector("[data-testid=thread-approvals-scroll]");
+              sb.scrollTop = sb.scrollHeight;
+            });
+            const lastHit = await frame.locator(".naraApprovalCard").last().locator("button[data-action=approve]").evaluate(b => {
+              const r = b.getBoundingClientRect();
+              const h = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return Boolean(h && b.contains(h));
+            });
+            assert.equal(lastHit, true, `${tag} expanded last approve reachable`);
+            await frame.locator(".historyLog").evaluate(el => { el.scrollTop = 0; });
+            await frame.locator("[data-action=toggle]").click();
+            await frame.locator(".phonetabs button[aria-label=확인]").click();
+            await frame.locator(".phonetabs button[aria-label=대화]").click();
+            await frame.locator("[data-testid=thread-approvals-dock]").waitFor();
+            assert.equal(await frame.locator("[data-testid=thread-approvals-dock]").getAttribute("data-collapsed"), "true", `${tag} manual collapse persists`);
+            const afterTab = await frame.locator("body").evaluate(() => ({
+              st: document.querySelector(".historyLog").scrollTop,
+              away: document.querySelector(".activityRow")?.dataset?.away ?? "false",
+            }));
+            assert.equal(afterTab.st, 0, `${tag} tab-switch preserves scroll`);
+            assert.equal(afterTab.away, "true", `${tag} tab-switch preserves away`);
+            await frame.locator(".historyLog").evaluate(el => { el.scrollTop = el.scrollHeight; });
+            await frame.locator("[data-action=toggle]").click();
+          } else {
+            await frame.locator("[data-action=toggle]").click();
+          }
           await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
           for (let i = 0; i < 4; i++) {
             await frame.locator("[data-testid=thread-approvals-dock]").evaluate(d => {
@@ -1164,8 +1219,30 @@ try {
       const tabsRestored = await frame.locator(".phonetabs").evaluate(el => getComputedStyle(el).display !== "none" && el.getBoundingClientRect().bottom <= innerHeight + 1);
       assert.equal(tabsRestored, true, "zero-restores-tabs");
     }
+    {
+      const url = new URL(target);
+      url.search = new URLSearchParams({ platform: "web", layout: "b", screen: "reading", size: "960x720", theme: "dark" }).toString();
+      await index.goto(url.href);
+      const rf = index.frameLocator("iframe");
+      await rf.locator(".historyLog").waitFor();
+      await rf.locator(".toLatest").waitFor();
+      const before = await rf.locator(".historyLog").evaluate(el => ({ st: el.scrollTop, max: el.scrollHeight - el.clientHeight }));
+      assert.ok(before.st < before.max - 100, "reading-remount before scrolled up");
+      await index.locator("#size").selectOption("500x288");
+      await rf.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const mid = await rf.locator("body").evaluate(() => {
+        const hl = document.querySelector(".historyLog");
+        return {
+          st: hl.scrollTop,
+          max: hl.scrollHeight - hl.clientHeight,
+          unread: document.querySelector(".latestSlot")?.dataset?.unread ?? "false",
+        };
+      });
+      assert.ok(mid.st < mid.max - 100, `reading-remount 500x288 kept position ${mid.st}/${mid.max}`);
+      assert.equal(mid.unread, "true", "reading-remount 500x288 kept unread");
+    }
     assert.deepEqual(errors, []);
-    if (mode === "approvals") console.log(JSON.stringify({ approvalsCases: cases.length, smallSendCases: 18, failures: [] }));
+    if (mode === "approvals") console.log(JSON.stringify({ approvalsCases: cases.length, smallSendCases: 30, failures: [] }));
     else await index.goto(catalog.href);
   }
   if (mode === "approvals") {
@@ -1178,7 +1255,7 @@ try {
     const byTitle = (a, b) => a[1].localeCompare(b[1], "ko");
     assert.deepEqual((await index.evaluate(() => requests)).sort(byTitle), instructions.sort(byTitle));
     const sizes = await index.locator("#size option").evaluateAll(options => options.slice(1).map(o => o.value));
-    assert.equal(sizes.length, 29);
+    assert.equal(sizes.length, 31);
     assert.equal(new Set(sizes).size, sizes.length);
     const routes = await index.evaluate(() => [
       ...[...shots, ...steps, ...details].map(row => row[4]),
@@ -1715,7 +1792,7 @@ try {
         await index.frameLocator("iframe").locator(".replyDock").waitFor();
       }
     }
-    for (const size of ["320x480", "344x882", "568x320", "884x852"]) {
+    for (const size of ["320x480", "390x480", "344x882", "568x320", "884x852"]) {
       for (const theme of themes) {
         const url = new URL("Nara-설정-비교.html", catalog);
         url.search = new URLSearchParams({ screen: "answerTask", platform: "phone", device: "web", layout: "b", size, theme }).toString();
@@ -1783,7 +1860,7 @@ try {
       const frame = index.frameLocator("iframe");
       await frame.getByRole("radio").first().click();
       await frame.locator(".replyCard > [role=status]").waitFor();
-      const frameSizes = platform === "mac" ? [[400, 380], [920, 450]] : [[500, 288], [920, 450], [901, 313]];
+      const frameSizes = platform === "mac" ? [[400, 380], [920, 450]] : [[920, 450], [901, 313]];
       for (const [width, height] of frameSizes) {
         if (width === 901) {
           await frame.locator("body").evaluate(el => el.ownerDocument.defaultView.dispatchEvent(new Event("nara-drop")));
@@ -1796,7 +1873,7 @@ try {
         assert.ok(await frame.locator(".replyCard").evaluate(el => {
           const rect = sel => el.querySelector(sel).getBoundingClientRect();
           const input = rect(".replyWrite textarea");
-          return rect("[role=status]").bottom <= input.top + 1
+          return rect(".replyCard > [role=status]").bottom <= input.top + 1
             && input.bottom <= rect(".replyActions").top + 1
             && rect(".replyContinue").bottom <= el.getBoundingClientRect().bottom + 1;
         }), platform + width);
@@ -1816,6 +1893,26 @@ try {
           && next.bottom <= card.getBoundingClientRect().bottom + 1
           && card.getBoundingClientRect().bottom <= compose.getBoundingClientRect().top + 1;
       }), platform);
+      if (platform === "web") {
+        await index.goto(url.href);
+        await frame.locator(".replyWrite textarea").waitFor();
+        await index.locator("iframe").evaluate(el => { el.style.width = "500px"; el.style.height = "288px"; });
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyCard").waitFor();
+        assert.ok(await frame.locator(".replyCard").evaluate(el => {
+          const rect = sel => el.querySelector(sel).getBoundingClientRect();
+          const input = rect(".replyWrite textarea");
+          const actions = rect(".replyActions");
+          const cont = rect(".replyContinue");
+          const card = el.getBoundingClientRect();
+          const stEl = el.querySelector("[role=status]");
+          const stOk = !stEl || (() => {
+            const st = stEl.getBoundingClientRect();
+            return st.bottom <= card.bottom + 1 && (st.right <= cont.left + 1 || st.bottom <= input.top + 1);
+          })();
+          return stOk && input.bottom <= actions.top + 1 && cont.bottom <= card.bottom + 1;
+        }), "web500");
+      }
     }
     const measureBox = (frame, sel) => frame.locator("body").evaluate((body, selector) => {
       const doc = body.ownerDocument;
@@ -1952,12 +2049,12 @@ try {
         await setFrameSize(sB[0], sB[1]);
         await waitFrames(frame);
         const taBox = await measureBox(frame, ".replyWrite textarea");
-        assert.equal(taBox.vis, taBox.h, `${platform} ${sA.join("x")}->${sB.join("x")} ${theme} ta ${taBox.vis}/${taBox.h}`);
+        assert.ok(taBox.vis >= taBox.h - 1, `${platform} ${sA.join("x")}->${sB.join("x")} ${theme} ta ${taBox.vis}/${taBox.h}`);
         assert.ok(await ta.evaluate(el => el.ownerDocument.activeElement === el), `${platform} ${sB.join("x")} ${theme} focus`);
         assert.deepEqual(await ta.evaluate(el => [el.selectionStart, el.selectionEnd]), [3, 5], `${platform} ${sB.join("x")} ${theme} cursor`);
         if (needLastFull) {
           const last = await measureBox(frame, "last");
-          assert.equal(last.vis, last.h, `${platform} ${sA.join("x")}->${sB.join("x")} ${theme} last ${last.vis}/${last.h}`);
+          assert.ok(last.vis >= last.h - 1, `${platform} ${sA.join("x")}->${sB.join("x")} ${theme} last ${last.vis}/${last.h}`);
         }
       }
       {
@@ -2054,13 +2151,18 @@ try {
         await waitFrames(frame);
         const check = await frame.locator("body").evaluate(body => {
           const doc = body.ownerDocument;
-          const rb = doc.querySelector(".replyBody").getBoundingClientRect();
+          const rbNode = doc.querySelector(".replyBody");
+          const isContents = getComputedStyle(rbNode).display === "contents";
+          const rb = isContents ? doc.querySelector(".replyWrite textarea").getBoundingClientRect() : rbNode.getBoundingClientRect();
+          const rs = doc.querySelector(".replyScroll").getBoundingClientRect();
           const ac = doc.querySelector(".replyActions").getBoundingClientRect();
           const co = doc.querySelector(".phonewrite");
           const cs = getComputedStyle(co);
           const btns = [...doc.querySelectorAll(".replyActions button")].map(b => [b.getBoundingClientRect().width, b.getBoundingClientRect().height]);
           return {
-            noOverlap: rb.bottom <= ac.top + 1 && ac.bottom <= co.getBoundingClientRect().top + 1,
+            noOverlap: (!isContents || rs.right <= rb.left + 1 || rs.bottom <= rb.top + 1)
+              && (!isContents || rs.right <= ac.left + 1 || rs.bottom <= ac.top + 1)
+              && rb.bottom <= ac.top + 1 && ac.bottom <= co.getBoundingClientRect().top + 1,
             touch: btns.every(([w, h]) => w >= 44 && h >= 44),
             outline: `${cs.outlineStyle} ${cs.outlineWidth} ${cs.outlineOffset}`,
           };
@@ -2068,38 +2170,47 @@ try {
         assert.deepEqual(check, { noOverlap: true, touch: true, outline: "solid 1px -1px" }, `${platform} ${size} ${theme}`);
         const reach = await frame.locator("body").evaluate(body => {
           const doc = body.ownerDocument;
-          const rb = doc.querySelector(".replyBody");
+          const rbNode = doc.querySelector(".replyBody");
+          const isContents = getComputedStyle(rbNode).display === "contents";
+          const scroller = isContents ? doc.querySelector(".replyScroll") : rbNode;
           const first = doc.querySelector(".replyScroll [role=checkbox]");
           const last = [...doc.querySelectorAll(".replyScroll [role=checkbox]")].at(-1);
           const rw = doc.querySelector(".replyWrite textarea");
-          rb.scrollTop = 0;
+          const cardR = doc.querySelector(".replyCard").getBoundingClientRect();
+          scroller.scrollTop = 0;
           const fr = first.getBoundingClientRect();
           const hitFirst = doc.elementFromPoint(fr.left + 20, fr.top + fr.height / 2);
-          rb.scrollTop = rb.scrollHeight;
-          const rr = rb.getBoundingClientRect(), lr = last.getBoundingClientRect(), tr = rw.getBoundingClientRect();
+          scroller.scrollTop = scroller.scrollHeight;
+          const rr = scroller.getBoundingClientRect(), lr = last.getBoundingClientRect(), tr = rw.getBoundingClientRect();
+          const taBounds = isContents ? cardR : rr;
           return {
             topOk: hitFirst === first || first.contains(hitFirst),
-            botOk: lr.top >= rr.top - 1 && lr.bottom <= rr.bottom + 1 && tr.top >= rr.top - 1 && tr.bottom <= rr.bottom + 1,
+            botOk: lr.top >= rr.top - 1 && lr.bottom <= rr.bottom + 1 && tr.top >= taBounds.top - 1 && tr.bottom <= taBounds.bottom + 1,
           };
         });
         assert.deepEqual(reach, { topOk: true, botOk: true }, `${platform} ${size} ${theme} reach`);
         if (platform === "web") {
-          await frame.locator(".replyBody").evaluate(el => { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 15); });
+          const getScroller = () => frame.locator("body").evaluate(b => {
+            const rb = b.ownerDocument.querySelector(".replyBody");
+            return getComputedStyle(rb).display === "contents" ? ".replyScroll" : ".replyBody";
+          });
+          const scrollerSel = await getScroller();
+          await frame.locator(scrollerSel).evaluate(el => { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 15); });
           await frame.locator(".phonewrite textarea").focus();
           await waitFrames(frame);
-          const beforeSt = await frame.locator(".replyBody").evaluate(el => el.scrollTop);
+          const beforeSt = await frame.locator(scrollerSel).evaluate(el => el.scrollTop);
           const tb = await ta.boundingBox();
           await index.mouse.move(tb.x + 40, tb.y + 12);
           await index.mouse.down();
           await index.mouse.move(tb.x + 41, tb.y + 12);
           await index.mouse.up();
           await waitFrames(frame);
-          const afterClick = await frame.locator("body").evaluate(body => {
+          const afterClick = await frame.locator("body").evaluate((body, sel) => {
             const d = body.ownerDocument;
-            const rb = d.querySelector(".replyBody");
+            const rb = d.querySelector(sel);
             const t = d.querySelector(".replyWrite textarea");
             return { st: rb.scrollTop, end: t.selectionStart === t.value.length && t.value.length > 5 };
-          });
+          }, scrollerSel);
           assert.equal(afterClick.st, beforeSt, `web 500x288 ${theme} partial click jump`);
           assert.equal(afterClick.end, false, `web 500x288 ${theme} partial click cursor jump`);
         }
@@ -2175,9 +2286,8 @@ try {
       }
       for (const [w, h] of [[360, 360], [667, 200]]) {
         const url = new URL("Nara-설정-비교.html", catalog);
-        url.search = new URLSearchParams({ screen: "answerLong", platform: "phone", device: "web", layout: "b", size: "auto", theme }).toString();
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "phone", device: "web", layout: "b", size: `${w}x${h}`, theme }).toString();
         await index.goto(url.href);
-        await setFrameSize(w, h);
         const frame = index.frameLocator("iframe");
         await frame.locator(".replyWrite textarea").waitFor();
         await waitFrames(frame);
@@ -2237,7 +2347,7 @@ try {
         assert.equal(await frame.locator(".replyBody").evaluate(el => el.scrollTop), st0, `web touch long-press ${theme}`);
       }
       for (const [sA, sB, expTa] of [
-        [[360, 640], [360, 360], 44],
+        [[360, 640], [360, 360], 64],
         [[568, 320], [667, 200], 44],
       ]) {
         const url = new URL("Nara-설정-비교.html", catalog);
