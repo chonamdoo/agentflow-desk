@@ -2483,7 +2483,7 @@ try {
       ...[...shots, ...steps, ...details].map(row => row[4]),
       ...map.map(row => row[7]).filter(Boolean),
     ]);
-    assert.equal(routes.length, 1757 + 536);
+    assert.equal(routes.length, 1785 + 544);
     const target = new URL("Nara-설정-비교.html", catalog);
     const previews = new Map();
     for (const href of routes) {
@@ -3214,7 +3214,7 @@ try {
   if (mode === "focused" && query === "pair") {
     const target = new URL("Nara-설정-비교.html", catalog);
     const { rows } = await index.evaluate(() => ({ rows: map }));
-    assert.equal(rows.length, 575);
+    assert.equal(rows.length, 583);
     for (const [line, dev, layout] of [[1032, "iPhone", "b"], [1033, "Android", "a"]]) {
       const row = rows.find(item => item[0].endsWith(" " + line + "행"));
       assert.ok(row, line + "행 누락");
@@ -3566,7 +3566,7 @@ try {
       requestsCount: requests.length,
       coverage: audit,
     }));
-    assert.equal(rows.length, 575);
+    assert.equal(rows.length, 583);
     assert.equal(requestsCount, 44);
     const tabs = index.locator("#tabs button");
     assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈", "동작 대조"]);
@@ -3576,7 +3576,7 @@ try {
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1757);
+    assert.equal(screens.length, 1785);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -3597,7 +3597,7 @@ try {
       assert.equal(label.split(" · ")[1], section, label);
       assert.ok(!seen.has(line) && /^\| [^ |:-].*\|$/.test(source[line - 1]), label);
       assert.ok(!/^\|[ :|-]+$/.test(source[line]), label);
-      if ([56, 58, 59, 65, 67, 221, 229, 579, 580, 583, 645, 691, 704, 823, 833, 894, 895, 917, 943, 950, 951, 1006].includes(line)) {
+      if ([56, 58, 59, 65, 67, 221, 229, 579, 580, 583, 645, 691, 704, 823, 833, 894, 895, 917, 943, 950, 951, 1006, 1083, 1084, 1085, 1086, 1087, 1088, 1089, 1090].includes(line)) {
         const cell = source[line - 1].split("|").at(-2).trim().replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
         assert.equal(criteria, cell, label);
       }
@@ -3617,7 +3617,7 @@ try {
       }
     }
     assert.deepEqual(seen, expected, "정본에서 구버전 홈을 제외한 모든 행을 피처맵과 대조합니다.");
-    assert.equal(jobs.length, 536 * themes.length);
+    assert.equal(jobs.length, 544 * themes.length);
     for (const prefix of composerPrefixes) {
       for (const purpose of composerPurposes) {
         const id = "+" + prefix + purpose;
