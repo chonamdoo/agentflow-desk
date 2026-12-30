@@ -11,6 +11,7 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -53,11 +54,11 @@ class NaraUsageSheetRealServerE2eTest {
         composeRule.withRealServerMainActivity(launchIntent) {
             completeInitialPairing()
 
+            waitForTag("home-welcome-header", timeoutMs = 20_000L)
             waitForContentDescription("빠른 메뉴 열기", timeoutMs = 20_000L)
             composeRule.onNodeWithContentDescription("빠른 메뉴 열기").performClick()
 
-            waitForTag("drawer-usage-row", timeoutMs = 10_000L)
-            composeRule.onNodeWithTag("drawer-usage-row").performScrollTo().assertIsDisplayed().performClick()
+            openUsageSheetFromDrawer()
 
             waitForTag("nara-usage-screen", timeoutMs = 10_000L)
             composeRule.onNodeWithTag("nara-usage-screen").assertIsDisplayed()
@@ -128,11 +129,11 @@ class NaraUsageSheetRealServerE2eTest {
         composeRule.withRealServerMainActivity(launchIntent) {
             completeInitialPairing()
 
+            waitForTag("home-welcome-header", timeoutMs = 20_000L)
             waitForContentDescription("빠른 메뉴 열기", timeoutMs = 20_000L)
             composeRule.onNodeWithContentDescription("빠른 메뉴 열기").performClick()
 
-            waitForTag("drawer-usage-row", timeoutMs = 10_000L)
-            composeRule.onNodeWithTag("drawer-usage-row").performScrollTo().assertIsDisplayed().performClick()
+            openUsageSheetFromDrawer()
 
             waitForTag("nara-usage-screen", timeoutMs = 10_000L)
             composeRule.onNodeWithTag("nara-usage-tab-비용").assertIsDisplayed().performClick()
@@ -351,6 +352,19 @@ class NaraUsageSheetRealServerE2eTest {
     }
 
     private fun formatUsd(value: Double): String = String.format(Locale.US, "$%,.2f", value)
+
+    private fun openUsageSheetFromDrawer() {
+        waitForTag("drawer-usage-row", timeoutMs = 10_000L)
+        val row = composeRule.onNodeWithTag("drawer-usage-row")
+        val drawer = composeRule.onNodeWithTag("drawer-scroll-content")
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            row.performScrollTo()
+            val viewport = drawer.fetchSemanticsNode().boundsInRoot
+            val bounds = row.fetchSemanticsNode().boundsInRoot
+            row.isDisplayed() && !bounds.isEmpty && viewport.contains(bounds.center)
+        }
+        row.assertIsDisplayed().performClick()
+    }
 
     private fun completeInitialPairing() {
         waitForText("호스트 확인", timeoutMs = 20_000L)
