@@ -344,8 +344,8 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
           ahead: 0,
           behind: 0,
           files: [
-            { path: '"\\"report.md\\""', status: "M" },
-            { path: '" lead.md"', status: "M" },
+            { path: '"\\"report.md\\""', status: "M", sessionPath: '"report.md"' },
+            { path: '" lead.md"', status: "M", sessionPath: " lead.md" },
           ],
         })),
       }),
@@ -393,6 +393,206 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     } finally {
       store.clear(WORKTREE_SESSION.id);
     }
+  });
+
+  it("opens only server-verified sessionPath/projectPath and disables unverified siblings", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => ({
+      path,
+      content: `content:${path}`,
+      sizeBytes: path.length + 8,
+      binary: false,
+      truncated: false,
+    }));
+    const entries: SessionFileEntry[] = [
+      { path: "src", kind: "dir", sizeBytes: 0 },
+      { path: "src/lib.rs", kind: "file", sizeBytes: 12, isExecutable: false },
+      { path: "packages", kind: "dir", sizeBytes: 0 },
+      { path: "packages/api", kind: "dir", sizeBytes: 0 },
+      { path: "packages/api/src", kind: "dir", sizeBytes: 0 },
+      { path: "packages/api/src/lib.rs", kind: "file", sizeBytes: 16, isExecutable: false },
+      { path: "back\\slash.txt", kind: "file", sizeBytes: 14, isExecutable: false },
+    ];
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION], {
+        entries,
+        gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+          branch: "main",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          pathEncoding: "raw",
+          files: [
+            {
+              path: "packages/api/src/lib.rs",
+              status: "M",
+              sessionPath: "src/lib.rs",
+            },
+            {
+              path: "packages/api/packages/api/src/lib.rs",
+              status: "M",
+              sessionPath: "packages/api/src/lib.rs",
+            },
+            {
+              path: "packages/api-v2/src/lib.rs",
+              status: "M",
+            },
+            {
+              path: "packages/api/back\\slash.txt",
+              status: "??",
+              sessionPath: "back\\slash.txt",
+            },
+          ],
+        })),
+      }),
+      readFile: readFileSpy,
+    };
+
+    renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+    const card = await screen.findByTestId("changed-files-card");
+    const buttons = within(card).getAllByRole("button");
+    const apiBtn = buttons.find(
+      (b) => b.getAttribute("data-changed-path") === "packages/api/src/lib.rs",
+    );
+    const nestedBtn = buttons.find(
+      (b) => b.getAttribute("data-changed-path") === "packages/api/packages/api/src/lib.rs",
+    );
+    const siblingBtn = buttons.find(
+      (b) => b.getAttribute("data-changed-path") === "packages/api-v2/src/lib.rs",
+    );
+    const backslashBtn = buttons.find(
+      (b) => b.getAttribute("data-changed-path") === "packages/api/back\\slash.txt",
+    );
+    expect(apiBtn).toBeTruthy();
+    expect(nestedBtn).toBeTruthy();
+    expect((siblingBtn as HTMLButtonElement).disabled).toBe(true);
+    expect(backslashBtn).toBeTruthy();
+
+    fireEvent.click(apiBtn as HTMLButtonElement);
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "src/lib.rs");
+    });
+
+    fireEvent.click(nestedBtn as HTMLButtonElement);
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "packages/api/src/lib.rs");
+    });
+
+    fireEvent.click(backslashBtn as HTMLButtonElement);
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "back\\slash.txt");
+    });
+
+    const callsBeforeSibling = readFileSpy.mock.calls.length;
+    fireEvent.click(siblingBtn as HTMLButtonElement);
+    expect(readFileSpy.mock.calls.length).toBe(callsBeforeSibling);
+  });
+
+  it("keeps selectedOrigin intact when cancelling the executable file alert", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => ({
+      path,
+      content: `content:${path}`,
+      sizeBytes: path.length + 8,
+      binary: false,
+      truncated: false,
+    }));
+    const entries: SessionFileEntry[] = [
+      { path: "config.json", kind: "file", sizeBytes: 14, isExecutable: false },
+      { path: "scripts", kind: "dir", sizeBytes: 0 },
+      { path: "scripts/deploy.sh", kind: "file", sizeBytes: 24, isExecutable: true },
+    ];
+    const directSession: Session = {
+      ...WORKTREE_SESSION,
+      id: "s-direct-cancel-origin",
+      worktreePath: undefined,
+      cwd: "/repo/packages/api",
+    };
+    const client: CodeDenClient = {
+      ...makeClient([directSession, IN_PLACE_SESSION], {
+        entries,
+        gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+          branch: "main",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          pathEncoding: "raw",
+          files: [
+            {
+              path: "packages/api/config.json",
+              status: "??",
+              sessionPath: "config.json",
+            },
+            {
+              path: "packages/api/scripts/deploy.sh",
+              status: "??",
+              sessionPath: "scripts/deploy.sh",
+              projectPath: "scripts/deploy.sh",
+            },
+          ],
+        })),
+      }),
+      readFile: readFileSpy,
+    };
+    const fileViewerClient: FileViewerClient = {
+      getMeta: vi.fn(),
+      getGallery: vi.fn(),
+      getPreview: vi.fn(),
+      getRawText: vi.fn(),
+      getRawBlob: vi.fn(),
+    };
+
+    const view = renderWithClient(<FilesPanel sessionId={directSession.id} />, client);
+    view.rerender(
+      <ClientProvider client={client} fileViewerClient={fileViewerClient}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <FilesPanel sessionId={directSession.id} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    const card = await screen.findByTestId("changed-files-card");
+    const buttons = within(card).getAllByRole("button");
+    const jsonBtn = buttons.find(
+      (b) => b.getAttribute("data-changed-path") === "packages/api/config.json",
+    );
+    const shBtn = buttons.find(
+      (b) => b.getAttribute("data-changed-path") === "packages/api/scripts/deploy.sh",
+    );
+    fireEvent.click(jsonBtn as HTMLButtonElement);
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(directSession.id, "config.json");
+    });
+
+    fireEvent.click(shBtn as HTMLButtonElement);
+    const dialog = await screen.findByRole("alertdialog");
+    const closeBtn = within(dialog)
+      .getAllByRole("button", { name: /^(닫기|Close)$/ })
+      .at(-1);
+    fireEvent.click(closeBtn as HTMLButtonElement);
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+    });
+    expect(await screen.findByText("content:config.json")).toBeTruthy();
+    expect(fileViewerClient.getMeta).not.toHaveBeenCalled();
+    expect(fileViewerClient.getGallery).not.toHaveBeenCalled();
+    expect(fileViewerClient.getPreview).not.toHaveBeenCalled();
+    expect(fileViewerClient.getRawText).not.toHaveBeenCalled();
+    expect(fileViewerClient.getRawBlob).not.toHaveBeenCalled();
+
+    fireEvent.click(shBtn as HTMLButtonElement);
+    await screen.findByRole("alertdialog");
+    view.rerender(
+      <ClientProvider client={client} fileViewerClient={fileViewerClient}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <FilesPanel sessionId={IN_PLACE_SESSION.id} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+    });
   });
 
   it("clears stale selectedFile in layout store when switching sessions", () => {

@@ -21577,6 +21577,8 @@ Idle: 2
         let file = DiffFile {
             path: "a.rs".to_string(),
             previous_path: None,
+            session_path: None,
+            project_path: None,
             change: DiffChange::Modify,
             additions: 1,
             deletions: 0,

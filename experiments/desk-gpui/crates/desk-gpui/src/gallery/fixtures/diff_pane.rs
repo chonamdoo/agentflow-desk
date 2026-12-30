@@ -142,6 +142,8 @@ fn seed_diff(p: &mut DiffPane, sid: &str, extra: bool, paths: &[(&str, u64, u64)
         .map(|&(path, additions, deletions)| DiffFile {
             path: path.into(),
             previous_path: None,
+            session_path: Some(path.into()),
+            project_path: Some(path.into()),
             change: DiffChange::Modify,
             additions,
             deletions,
