@@ -2501,13 +2501,12 @@ try {
         assert.equal(await frame.locator(".replyBody").evaluate(el => el.scrollTop), st0, `web touch long-press ${theme}`);
       }
       for (const [sA, sB, expTa] of [
-        [[360, 640], [360, 360], 64],
-        [[568, 320], [667, 200], 44],
+        ["360x640", "360x360", 64],
+        ["568x320", "667x200", 44],
       ]) {
         const url = new URL("Nara-설정-비교.html", catalog);
-        url.search = new URLSearchParams({ screen: "answerLong", platform: "phone", device: "web", layout: "b", size: "auto", theme }).toString();
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "phone", device: "web", layout: "b", size: sA, theme }).toString();
         await index.goto(url.href);
-        await setFrameSize(sA[0], sA[1]);
         const frame = index.frameLocator("iframe");
         await frame.locator(".replyWrite textarea").waitFor();
         await waitFrames(frame);
@@ -2517,12 +2516,12 @@ try {
         await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
         await frame.locator(".phonewrite textarea").focus();
         await waitFrames(frame);
-        await setFrameSize(sB[0], sB[1]);
+        await index.locator("#size").selectOption(sB);
         await waitFrames(frame);
         const lb = await measureBox(frame, "last");
         const tb = await measureBox(frame, ".replyWrite textarea");
-        assert.equal(lb.vis, 48, `step shrink last ${sA.join("x")}->${sB.join("x")} ${theme} ${lb.vis}/${lb.h}`);
-        assert.equal(tb.vis, expTa, `step shrink ta ${sA.join("x")}->${sB.join("x")} ${theme} ${tb.vis}/${tb.h}`);
+        assert.equal(lb.vis, 48, `step shrink last ${sA}->${sB} ${theme} ${lb.vis}/${lb.h}`);
+        assert.equal(tb.vis, expTa, `step shrink ta ${sA}->${sB} ${theme} ${tb.vis}/${tb.h}`);
       }
       for (const [sA, sB] of [[[700, 300], [500, 288]], [[700, 300], [580, 300]]]) {
         const url = new URL("Nara-설정-비교.html", catalog);
