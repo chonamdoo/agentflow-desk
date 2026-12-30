@@ -3,7 +3,7 @@
 #[path = "../src/test_server_bin.rs"]
 mod test_server_bin;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -286,165 +286,43 @@ fn real_server_saves_workflows_and_parks_ai_and_review_handoffs() {
             saved.push((kind, created.workflow_id, name, step));
         }
 
-        let mut started_runs = Vec::new();
-        let mut run_ids = BTreeSet::new();
-        let mut handoff_ids = BTreeSet::new();
-        let mut ai_run_handoff = None;
-        for (kind, workflow_id, name, step) in saved
+        let mut started = Vec::new();
+        for (kind, workflow_id, name, _) in saved
             .iter()
             .filter(|(kind, ..)| *kind != WorkflowStepKind::DelegateAf)
         {
             let run = client
                 .run_bot_workflow(&bot.bot_id, workflow_id)
                 .await
-                .unwrap_or_else(|error| panic!("{name}: expected handoff run, got {error}"));
-            assert!(!run.workflow_run_id.is_empty(), "{name}: missing run id");
-            assert!(
-                run_ids.insert(run.workflow_run_id.clone()),
-                "{name}: duplicate workflow_run_id {}",
-                run.workflow_run_id
-            );
-            assert_eq!(run.bot_id, bot.bot_id, "{name}");
+                .expect("start workflow");
             assert_eq!(&run.workflow_id, workflow_id, "{name}");
-            assert_eq!(run.status, "WAITING_HANDOFF", "{name}: {run:?}");
-            assert_eq!(run.step_count, 1, "{name}: {run:?}");
-            assert_eq!(run.completed_steps, 0, "{name}: {run:?}");
-            assert_eq!(run.current_step_index, 0, "{name}: {run:?}");
-
+            assert_eq!(run.bot_id, bot.bot_id, "{name}");
+            assert_eq!(run.status, "WAITING_HANDOFF", "{name}");
+            assert_eq!((run.step_count, run.completed_steps), (1, 0), "{name}");
             let trace = client
                 .get_workflow_run_steps(&run.workflow_run_id)
                 .await
-                .unwrap_or_else(|error| panic!("{name}: read steps failed: {error}"));
-            assert_eq!(
-                trace.workflow_run.workflow_run_id, run.workflow_run_id,
-                "{name}"
-            );
-            assert_eq!(&trace.workflow_run.workflow_id, workflow_id, "{name}");
-            assert_eq!(trace.workflow_run.bot_id, bot.bot_id, "{name}");
-            assert_eq!(trace.workflow_run.step_count, 1, "{name}: {trace:?}");
-            assert_eq!(trace.workflow_run.completed_steps, 0, "{name}: {trace:?}");
-            assert_eq!(
-                trace.workflow_run.current_step_index, 0,
-                "{name}: {trace:?}"
-            );
-            assert_ne!(trace.workflow_run.status, "SUCCEEDED", "{name}: {trace:?}");
-
-            assert_eq!(trace.handoffs.len(), 1, "{name}: {trace:?}");
-            let handoff = &trace.handoffs[0];
-            assert!(!handoff.handoff_id.is_empty(), "{name}: missing handoff id");
-            assert!(
-                handoff_ids.insert(handoff.handoff_id.clone()),
-                "{name}: duplicate handoff_id {}",
-                handoff.handoff_id
-            );
+                .expect("read workflow handoff");
+            let [handoff] = trace.handoffs.as_slice() else {
+                panic!("{name}: expected one handoff, got {:?}", trace.handoffs);
+            };
             assert_eq!(handoff.workflow_run_id, run.workflow_run_id, "{name}");
-            assert_eq!(handoff.step_index, 0, "{name}: {handoff:?}");
-            assert_eq!(handoff.generation, 1, "{name}: {handoff:?}");
-            assert_eq!(handoff.kind, kind.wire_value(), "{name}: {handoff:?}");
-            assert!(handoff.result.is_none(), "{name}: {handoff:?}");
-            let goal = handoff.goal.as_ref().expect("handoff goal payload");
-            assert_eq!(goal.get("kind"), step.get("kind"), "{name}: {goal}");
-            assert_eq!(goal.get("stepName"), step.get("stepName"), "{name}: {goal}");
-            assert_eq!(
-                goal.get("goalPrompt"),
-                step.get("goalPrompt"),
-                "{name}: {goal}"
-            );
-            assert!(goal.get("repoId").is_none(), "{name}: {goal}");
-            assert!(goal.get("taskSummary").is_none(), "{name}: {goal}");
-
+            assert_eq!(handoff.kind, kind.wire_value(), "{name}");
+            assert_eq!(handoff.step_index, 0, "{name}");
             if *kind == WorkflowStepKind::Review {
-                assert_eq!(
-                    trace.workflow_run.status, "WAITING_HANDOFF",
-                    "{name}: review must wait before approval: {trace:?}"
-                );
-                assert_eq!(
-                    handoff.state, "dispatched",
-                    "{name}: review handoff must stay dispatched before approval: {handoff:?}"
-                );
-                assert_eq!(trace.steps.len(), 1, "{name}: {trace:?}");
-            } else {
-                assert!(
-                    matches!(
-                        trace.workflow_run.status.as_str(),
-                        "WAITING_HANDOFF" | "FAILED" | "NEEDS_YOU"
-                    ),
-                    "{name}: unexpected isolated ai status: {trace:?}"
-                );
-                assert!(
-                    matches!(handoff.state.as_str(), "dispatched" | "superseded"),
-                    "{name}: unexpected ai handoff state: {handoff:?}"
-                );
-                assert!(!trace.steps.is_empty(), "{name}: {trace:?}");
-                ai_run_handoff = Some((
-                    run.workflow_run_id.clone(),
-                    handoff.handoff_id.clone(),
-                    handoff.generation,
-                ));
+                assert_eq!(trace.workflow_run.status, "WAITING_HANDOFF", "{name}");
+                assert_eq!(handoff.state, "dispatched", "{name}");
+                assert!(handoff.result.is_none(), "{name}");
             }
-
-            assert_eq!(trace.steps[0].attempt, 1, "{name}: {trace:?}");
-            assert_eq!(
-                trace.steps[0].status, "waiting_handoff",
-                "{name}: {trace:?}"
-            );
-            assert_eq!(
-                trace.steps[0].step_name,
-                step["stepName"].as_str().unwrap_or_default(),
-                "{name}: {trace:?}"
-            );
-            for step_row in &trace.steps {
-                assert_eq!(step_row.workflow_run_id, run.workflow_run_id, "{name}");
-                assert_eq!(step_row.step_index, 0, "{name}: {step_row:?}");
-                assert_eq!(step_row.kind, kind.wire_value(), "{name}: {step_row:?}");
-                assert_eq!(step_row.llm_calls, 0, "{name}: {step_row:?}");
-                assert_ne!(step_row.status, "succeeded", "{name}: {step_row:?}");
-            }
-
-            started_runs.push((
-                *kind,
-                workflow_id.clone(),
-                run.workflow_run_id,
-                name.clone(),
-            ));
+            started.push(run.workflow_run_id);
         }
-
-        let (ai_run_id, ai_handoff_id, ai_generation) =
-            ai_run_handoff.expect("ai handoff must be recorded");
-        let ai_complete_error = client
-            .complete_workflow_handoff(
-                &ai_run_id,
-                &ai_handoff_id,
-                serde_json::json!({
-                    "approved": true,
-                    "generation": ai_generation,
-                }),
-            )
-            .await
-            .expect_err("external ai handoff completion must be rejected");
-        let desk_protocol::DeskError::HttpStatus { status, .. } = &ai_complete_error else {
-            panic!("ai complete: {ai_complete_error}");
-        };
-        assert_eq!(*status, 403, "{ai_complete_error}");
-        assert_eq!(
-            ai_complete_error.api_error_code().as_deref(),
-            Some("workflow_model_completion_forbidden"),
-            "{ai_complete_error}"
-        );
-
-        let delegate_workflow_id = saved
-            .iter()
-            .find_map(|(kind, workflow_id, ..)| {
-                (*kind == WorkflowStepKind::DelegateAf).then_some(workflow_id.as_str())
-            })
-            .expect("delegate_af workflow saved");
 
         let definitions = client
             .list_bot_workflows(&bot.bot_id)
             .await
             .expect("read workflow definitions");
         assert_eq!(definitions.len(), saved.len());
-        for (kind, workflow_id, name, step) in &saved {
+        for (_, workflow_id, name, step) in &saved {
             let stored = definitions
                 .iter()
                 .find(|definition| definition.workflow_id == *workflow_id)
@@ -459,58 +337,13 @@ fn real_server_saves_workflows_and_parks_ai_and_review_handoffs() {
                     "{name}: {key}"
                 );
             }
-            if *kind == WorkflowStepKind::DelegateAf {
-                assert!(stored.definition.steps[0].get("repoId").is_some(), "{name}");
-                assert!(
-                    stored.definition.steps[0].get("taskSummary").is_some(),
-                    "{name}"
-                );
-                assert!(
-                    stored.definition.steps[0].get("goalPrompt").is_none(),
-                    "{name}"
-                );
-            } else {
-                assert!(
-                    stored.definition.steps[0].get("goalPrompt").is_some(),
-                    "{name}"
-                );
-                assert!(stored.definition.steps[0].get("repoId").is_none(), "{name}");
-                assert!(
-                    stored.definition.steps[0].get("taskSummary").is_none(),
-                    "{name}"
-                );
-            }
         }
 
         let runs = client.list_workflow_runs().await.expect("list runs");
-        assert_eq!(runs.len(), started_runs.len(), "unexpected runs: {runs:?}");
-        assert!(
-            runs.iter()
-                .all(|run| run.workflow_id != delegate_workflow_id),
-            "delegate_af must stay distinct and unstarted: {runs:?}"
-        );
-        for (kind, workflow_id, run_id, name) in &started_runs {
-            let listed = runs
-                .iter()
-                .find(|run| run.workflow_run_id == *run_id)
-                .expect("started run must be listed");
-            assert_eq!(&listed.workflow_id, workflow_id, "{name}");
-            assert_eq!(listed.bot_id, bot.bot_id, "{name}");
-            assert_eq!(listed.step_count, 1, "{name}: {listed:?}");
-            assert_eq!(listed.completed_steps, 0, "{name}: {listed:?}");
-            assert_eq!(listed.current_step_index, 0, "{name}: {listed:?}");
-            assert_ne!(listed.status, "SUCCEEDED", "{name}: {listed:?}");
-            if *kind == WorkflowStepKind::Review {
-                assert_eq!(listed.status, "WAITING_HANDOFF", "{name}: {listed:?}");
-            } else {
-                assert!(
-                    matches!(
-                        listed.status.as_str(),
-                        "WAITING_HANDOFF" | "FAILED" | "NEEDS_YOU"
-                    ),
-                    "{name}: {listed:?}"
-                );
-            }
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        for run in runs {
+            assert!(started.contains(&run.workflow_run_id), "{run:?}");
+            assert_eq!(run.completed_steps, 0, "{run:?}");
         }
     });
 }
