@@ -97,34 +97,6 @@ async fn http_req(
     (status, parsed)
 }
 
-fn json_body_summary(body: &Value) -> String {
-    match body {
-        Value::Null => "null".to_string(),
-        Value::Bool(_) => "bool".to_string(),
-        Value::Number(_) => "number".to_string(),
-        Value::String(s) => format!("string(len={})", s.len()),
-        Value::Array(items) => format!("array(len={})", items.len()),
-        Value::Object(map) => format!(
-            "object(keys={}, error={}, session={}, sessions={}, turns={}, items={})",
-            map.len(),
-            map.contains_key("error"),
-            map.contains_key("session"),
-            map.contains_key("sessions"),
-            map.contains_key("turns"),
-            map.contains_key("items"),
-        ),
-    }
-}
-
-fn assert_status(actual: StatusCode, expected: StatusCode, label: &str, body: &Value) {
-    assert_eq!(
-        actual,
-        expected,
-        "{label}: status={actual} expected={expected} {}",
-        json_body_summary(body)
-    );
-}
-
 #[tokio::test]
 async fn post_sessions_persists_and_round_trips_think_mode_and_lens_and_rejects_invalid() {
     let temp = unique_temp_dir("http");
@@ -170,7 +142,7 @@ async fn post_sessions_persists_and_round_trips_think_mode_and_lens_and_rejects_
         })),
     )
     .await;
-    assert_status(proj_st, StatusCode::CREATED, "create project", &proj_body);
+    assert_eq!(proj_st, StatusCode::CREATED, "create project");
     let proj_id = proj_body["project"]["id"]
         .as_str()
         .expect("project id")
@@ -197,13 +169,19 @@ async fn post_sessions_persists_and_round_trips_think_mode_and_lens_and_rejects_
             })),
         )
         .await;
-        assert_status(st, StatusCode::CREATED, "create think session", &created);
+        assert_eq!(st, StatusCode::CREATED, "create think session");
         let sid = created["sessionId"]
             .as_str()
             .or_else(|| created["session"]["id"].as_str())
             .expect("session id");
-        assert_eq!(created["session"]["sessionMode"], json!(mode));
-        assert_eq!(created["session"]["lens"], json!(lens));
+        assert!(
+            created["session"]["sessionMode"] == json!(mode),
+            "create sessionMode mismatch"
+        );
+        assert!(
+            created["session"]["lens"] == json!(lens),
+            "create lens mismatch"
+        );
 
         let (get_st, detail) = http_req(
             port,
@@ -213,13 +191,19 @@ async fn post_sessions_persists_and_round_trips_think_mode_and_lens_and_rejects_
             None,
         )
         .await;
-        assert_status(get_st, StatusCode::OK, "get think session", &detail);
-        assert_eq!(detail["session"]["sessionMode"], json!(mode));
-        assert_eq!(detail["session"]["lens"], json!(lens));
+        assert_eq!(get_st, StatusCode::OK, "get think session");
+        assert!(
+            detail["session"]["sessionMode"] == json!(mode),
+            "detail sessionMode mismatch"
+        );
+        assert!(
+            detail["session"]["lens"] == json!(lens),
+            "detail lens mismatch"
+        );
     }
 
     let (snap_st, snap_body) = http_req(port, token, Method::GET, "/api/snapshot", None).await;
-    assert_status(snap_st, StatusCode::OK, "get snapshot", &snap_body);
+    assert_eq!(snap_st, StatusCode::OK, "get snapshot");
     let sessions = snap_body["sessions"].as_array().expect("snapshot sessions");
     assert!(
         sessions.iter().any(|s| {
@@ -273,13 +257,11 @@ async fn post_sessions_persists_and_round_trips_think_mode_and_lens_and_rejects_
     ] {
         let (bad_st, bad_resp) =
             http_req(port, token, Method::POST, "/api/sessions", Some(bad_body)).await;
-        assert_status(
-            bad_st,
-            StatusCode::BAD_REQUEST,
-            "reject invalid session",
-            &bad_resp,
+        assert_eq!(bad_st, StatusCode::BAD_REQUEST, "reject invalid session");
+        assert!(
+            bad_resp["error"]["code"] == json!(expected_code),
+            "reject error code mismatch"
         );
-        assert_eq!(bad_resp["error"]["code"], json!(expected_code));
     }
 
     let (pm_masked_st, pm_masked) = http_req(
@@ -305,14 +287,16 @@ async fn post_sessions_persists_and_round_trips_think_mode_and_lens_and_rejects_
         })),
     )
     .await;
-    assert_status(
+    assert_eq!(
         pm_masked_st,
         StatusCode::CREATED,
-        "create pm masked session",
-        &pm_masked,
+        "create pm masked session"
     );
-    assert_eq!(pm_masked["session"]["sessionMode"], Value::Null);
-    assert_eq!(pm_masked["session"]["lens"], Value::Null);
+    assert!(
+        pm_masked["session"]["sessionMode"].is_null(),
+        "pm sessionMode not null"
+    );
+    assert!(pm_masked["session"]["lens"].is_null(), "pm lens not null");
 
     let (code_masked_st, code_masked) = http_req(
         port,
@@ -334,14 +318,19 @@ async fn post_sessions_persists_and_round_trips_think_mode_and_lens_and_rejects_
         })),
     )
     .await;
-    assert_status(
+    assert_eq!(
         code_masked_st,
         StatusCode::CREATED,
-        "create code masked session",
-        &code_masked,
+        "create code masked session"
     );
-    assert_eq!(code_masked["session"]["sessionMode"], json!("code"));
-    assert_eq!(code_masked["session"]["lens"], Value::Null);
+    assert!(
+        code_masked["session"]["sessionMode"] == json!("code"),
+        "code sessionMode mismatch"
+    );
+    assert!(
+        code_masked["session"]["lens"].is_null(),
+        "code lens not null"
+    );
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
@@ -379,7 +368,7 @@ async fn wait_session_idle_with_turns(
                 None,
             )
             .await;
-            assert_status(st, StatusCode::OK, "poll session detail", &detail);
+            assert_eq!(st, StatusCode::OK, "poll session detail");
             let status = detail["session"]["status"].as_str().unwrap_or("");
             let turns = detail["turns"].as_array().map_or(0, Vec::len);
             if turns >= min_turns && status != "running" {
@@ -454,134 +443,6 @@ fn sh_quote(value: &str) -> String {
 }
 
 #[cfg(unix)]
-fn safe_status_label(value: &Value) -> &'static str {
-    match value.as_str() {
-        Some("idle") => "idle",
-        Some("running") => "running",
-        Some("completed") => "completed",
-        Some("failed") => "failed",
-        Some("cancelled") => "cancelled",
-        Some("error") => "error",
-        Some("queued") => "queued",
-        Some("pending") => "pending",
-        Some("waiting") => "waiting",
-        Some(_) => "other",
-        None => "missing",
-    }
-}
-
-#[cfg(unix)]
-fn snap_summary(snap: &Value, turn_index: usize, expected_account: Option<&str>) -> String {
-    let session_status = safe_status_label(&snap["session"]["status"]);
-    let turns = snap["turns"].as_array();
-    let turns_len = turns.map_or(0, Vec::len);
-    let turn = turns.and_then(|items| items.get(turn_index));
-    let turn_status = turn.map_or("missing", |item| safe_status_label(&item["status"]));
-    let turn_has_error = turn.is_some_and(|item| !item["error"].is_null());
-    let items_len = snap["items"].as_array().map_or(0, Vec::len);
-    let actual_account = snap["session"]["accountId"].as_str();
-    let account_state = match expected_account {
-        Some(expected) if actual_account == Some(expected) => "match",
-        Some(_) if actual_account.is_some() => "mismatch",
-        Some(_) => "missing",
-        None if actual_account.is_some() => "present",
-        None => "missing",
-    };
-    format!(
-        "session_status={session_status} account={account_state} turns={turns_len} turn[{turn_index}]={turn_status} turn_has_error={turn_has_error} items={items_len}"
-    )
-}
-
-#[cfg(unix)]
-fn assert_turn_result(
-    snap: &Value,
-    label: &str,
-    turn_index: usize,
-    expected_status: &str,
-    expected_account: Option<&str>,
-    expected_text: Option<&str>,
-) {
-    let summary = snap_summary(snap, turn_index, expected_account);
-    assert!(
-        snap["turns"][turn_index]["status"].as_str() == Some(expected_status),
-        "{label}: unexpected turn status (expected={expected_status}) {summary}"
-    );
-    if let Some(expected_acct) = expected_account {
-        assert!(
-            snap["session"]["accountId"].as_str() == Some(expected_acct),
-            "{label}: unexpected accountId {summary}"
-        );
-    }
-    if let Some(text) = expected_text {
-        let has_text = snap["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|r| r["item"]["text"] == text);
-        assert!(
-            has_text,
-            "{label}: missing expected assistant output {summary}"
-        );
-    }
-}
-
-#[cfg(unix)]
-fn stderr_summary(stderr_path: &Path) -> String {
-    match fs::read(stderr_path) {
-        Ok(bytes) => {
-            let line_count = bytes.iter().filter(|&&b| b == b'\n').count()
-                + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
-            format!("exists=true bytes={} lines={line_count}", bytes.len())
-        }
-        Err(err) => format!("exists=false read_err={:?}", err.kind()),
-    }
-}
-
-#[cfg(unix)]
-fn logs_dir_summary(logs_dir: &Path, call_index: usize) -> String {
-    let Ok(read_dir) = fs::read_dir(logs_dir) else {
-        return "exists=false".to_string();
-    };
-    let mut total = 0usize;
-    let mut call_files = 0usize;
-    let mut tmp_files = 0usize;
-    let mut has_count = false;
-    let mut has_seen = false;
-    let mut has_target = false;
-    let target_name = format!("call-{call_index}.txt");
-    for entry in read_dir.flatten() {
-        total += 1;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name == target_name {
-            has_target = true;
-        }
-        if name == "call-count.txt" {
-            has_count = true;
-        } else if name == "seen-bearers.txt" {
-            has_seen = true;
-        } else if name.ends_with(".tmp") {
-            tmp_files += 1;
-        } else if name.starts_with("call-") && name.ends_with(".txt") {
-            call_files += 1;
-        }
-    }
-    format!(
-        "exists=true total={total} call_files={call_files} tmp_files={tmp_files} target_present={has_target} count_present={has_count} seen_present={has_seen}"
-    )
-}
-
-#[cfg(unix)]
-fn flag_state(value: Option<&&str>) -> &'static str {
-    match value.copied() {
-        Some("1") => "1",
-        Some("0") => "0",
-        Some(_) => "other",
-        None => "missing",
-    }
-}
-
-#[cfg(unix)]
 fn assert_call_mcp(raw: &str, acct: &str, servers: &[&str], mcp_tools: &[&str]) {
     let lower = raw.to_ascii_lowercase();
     for bad in [
@@ -596,11 +457,7 @@ fn assert_call_mcp(raw: &str, acct: &str, servers: &[&str], mcp_tools: &[&str]) 
     ] {
         assert!(!lower.contains(bad), "call log leaked '{bad}'");
     }
-    let fields: BTreeMap<&str, &str> = raw
-        .lines()
-        .map(|line| line.split_once('=').expect("KEY=VALUE line"))
-        .collect();
-    let expected_keys = [
+    const EXPECTED_KEYS: [&str; 7] = [
         "ACCT",
         "STRICT_OK",
         "MCP_OK",
@@ -609,81 +466,61 @@ fn assert_call_mcp(raw: &str, acct: &str, servers: &[&str], mcp_tools: &[&str]) 
         "MCP_SERVERS",
         "MCP_TOOLS",
     ];
-    let unexpected_keys = fields.keys().filter(|k| !expected_keys.contains(k)).count();
-    let actual_servers: Vec<&str> = fields
-        .get("MCP_SERVERS")
-        .copied()
-        .unwrap_or("")
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let actual_tools: Vec<&str> = fields
-        .get("MCP_TOOLS")
-        .copied()
-        .unwrap_or("")
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let summary = format!(
-        "fields={} unexpected_keys={unexpected_keys} acct_match={} strict_ok={} mcp_ok={} secret_ok={} token_unique={} servers={}/{} tools={}/{}",
+    let mut fields = BTreeMap::new();
+    for line in raw.lines() {
+        let (key, value) = line.split_once('=').expect("KEY=VALUE line");
+        assert!(EXPECTED_KEYS.contains(&key), "unexpected call log key");
+        assert!(
+            fields.insert(key, value).is_none(),
+            "duplicate call log key"
+        );
+    }
+    assert!(
+        fields.len() == EXPECTED_KEYS.len(),
+        "call log key count={} expected={}",
         fields.len(),
-        fields.get("ACCT") == Some(&acct),
-        flag_state(fields.get("STRICT_OK")),
-        flag_state(fields.get("MCP_OK")),
-        flag_state(fields.get("SECRET_OK")),
-        flag_state(fields.get("TOKEN_UNIQUE")),
-        actual_servers.len(),
-        servers.len(),
-        actual_tools.len(),
-        mcp_tools.len(),
+        EXPECTED_KEYS.len()
     );
-    assert!(
-        fields.get("ACCT") == Some(&acct),
-        "unexpected call account: {summary}"
-    );
-    assert!(
-        fields.get("STRICT_OK") == Some(&"1"),
-        "strict MCP check failed: {summary}"
-    );
-    assert!(
-        fields.get("MCP_OK") == Some(&"1"),
-        "MCP config check failed: {summary}"
-    );
-    assert!(
-        fields.get("SECRET_OK") == Some(&"1"),
-        "secret MCP check failed: {summary}"
-    );
+    assert!(fields.get("ACCT") == Some(&acct), "unexpected ACCT");
+    assert!(fields.get("STRICT_OK") == Some(&"1"), "STRICT_OK != 1");
+    assert!(fields.get("MCP_OK") == Some(&"1"), "MCP_OK != 1");
+    assert!(fields.get("SECRET_OK") == Some(&"1"), "SECRET_OK != 1");
     assert!(
         fields.get("TOKEN_UNIQUE") == Some(&"1"),
-        "secret MCP token uniqueness failed: {summary}"
+        "TOKEN_UNIQUE != 1"
     );
+    let actual_servers: Vec<&str> = fields["MCP_SERVERS"]
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .collect();
     assert!(
         actual_servers == servers,
-        "unexpected MCP server set: {summary}"
+        "MCP_SERVERS count={} expected={}",
+        actual_servers.len(),
+        servers.len()
     );
+    let actual_tools: Vec<&str> = fields["MCP_TOOLS"]
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .collect();
     assert!(
         actual_tools == mcp_tools,
-        "unexpected MCP tool set: {summary}"
+        "MCP_TOOLS count={} expected={}",
+        actual_tools.len(),
+        mcp_tools.len()
     );
 }
 
 #[cfg(unix)]
-fn read_call_log(
-    logs_dir: &Path,
-    stderr_path: &Path,
-    call_index: usize,
-    turn_index: usize,
-    snap: &Value,
-) -> String {
+fn read_call_log(logs_dir: &Path, call_index: usize, snap: &Value) -> String {
     let path = logs_dir.join(format!("call-{call_index}.txt"));
     let deadline = Instant::now() + Duration::from_secs(3);
     while !path.exists() {
         if Instant::now() >= deadline {
-            let logs = logs_dir_summary(logs_dir, call_index);
-            let snap_state = snap_summary(snap, turn_index, None);
-            let stderr_state = stderr_summary(stderr_path);
+            let entries = fs::read_dir(logs_dir).map_or(0, Iterator::count);
+            let turns = snap["turns"].as_array().map_or(0, Vec::len);
             panic!(
-                "missing fake-claude call log index={call_index}: logs=({logs}) snap=({snap_state}) stderr=({stderr_state})"
+                "missing fake-claude call log index={call_index} entries={entries} turns={turns}"
             );
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -973,8 +810,7 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         let mut line = String::new();
         let n = reader.read_line(&mut line).expect("ready line");
         if n == 0 {
-            let stderr_state = stderr_summary(&stderr_path);
-            panic!("af-desk-server exited before ready: stderr=({stderr_state})");
+            panic!("af-desk-server exited before ready");
         }
         if let Ok(v) = serde_json::from_str::<Value>(line.trim())
             && v["ready"] == true
@@ -1014,7 +850,7 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         ("acc-c1", "code-primary"),
     ] {
         fs::create_dir_all(root.join("data/profiles").join(acct_id)).expect("profile dir");
-        let (st, out) = http_req(
+        let (st, _) = http_req(
             port,
             token,
             Method::POST,
@@ -1029,15 +865,10 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
             })),
         )
         .await;
-        assert_status(
-            st,
-            StatusCode::CREATED,
-            &format!("create account {acct_id}"),
-            &out,
-        );
+        assert_eq!(st, StatusCode::CREATED, "create account {acct_id}");
     }
 
-    let (st, failover_cfg) = http_req(
+    let (st, _) = http_req(
         port,
         token,
         Method::PATCH,
@@ -1054,7 +885,7 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         })),
     )
     .await;
-    assert_status(st, StatusCode::OK, "patch settings", &failover_cfg);
+    assert_eq!(st, StatusCode::OK, "patch settings");
 
     let (st, think_created) = http_req(
         port,
@@ -1071,12 +902,7 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         })),
     )
     .await;
-    assert_status(
-        st,
-        StatusCode::CREATED,
-        "create think session",
-        &think_created,
-    );
+    assert_eq!(st, StatusCode::CREATED, "create think session");
     let think_sid = think_created["sessionId"]
         .as_str()
         .expect("think_sid")
@@ -1115,15 +941,19 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
     .await;
     assert_eq!(st, StatusCode::OK);
     let snap_t1 = wait_session_idle_with_turns(port, token, &think_sid, 1).await;
-    assert_turn_result(
-        &snap_t1,
-        "think-turn-1",
-        0,
-        "completed",
-        None,
-        Some("ok-acc-t1-1"),
+    assert!(
+        snap_t1["turns"][0]["status"] == "completed",
+        "think-turn-1 status != completed"
     );
-    let call1 = read_call_log(&logs_dir, &stderr_path, 1, 0, &snap_t1);
+    assert!(
+        snap_t1["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| r["item"]["text"] == "ok-acc-t1-1"),
+        "think-turn-1 missing expected output"
+    );
+    let call1 = read_call_log(&logs_dir, 1, &snap_t1);
     assert_call_mcp(
         &call1,
         "acc-t1",
@@ -1142,8 +972,15 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
     .await;
     assert_eq!(st, StatusCode::OK);
     let snap_t2 = wait_session_idle_with_turns(port, token, &think_sid, 2).await;
-    assert_turn_result(&snap_t2, "think-turn-2", 1, "failed", Some("acc-t1"), None);
-    let call2 = read_call_log(&logs_dir, &stderr_path, 2, 1, &snap_t2);
+    assert!(
+        snap_t2["turns"][1]["status"] == "failed",
+        "think-turn-2 status != failed"
+    );
+    assert!(
+        snap_t2["session"]["accountId"] == "acc-t1",
+        "think-turn-2 accountId != acc-t1"
+    );
+    let call2 = read_call_log(&logs_dir, 2, &snap_t2);
     assert_call_mcp(
         &call2,
         "acc-t1",
@@ -1151,7 +988,7 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         &secret_tool_refs,
     );
 
-    let (st, sw_out) = http_req(
+    let (st, _) = http_req(
         port,
         token,
         Method::POST,
@@ -1159,7 +996,7 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         Some(json!({ "accountId": "acc-t2" })),
     )
     .await;
-    assert_status(st, StatusCode::OK, "switch account", &sw_out);
+    assert_eq!(st, StatusCode::OK, "switch account");
 
     let (st, _) = http_req(
         port,
@@ -1173,15 +1010,23 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
     .await;
     assert_eq!(st, StatusCode::OK);
     let snap_t3 = wait_session_idle_with_turns(port, token, &think_sid, 3).await;
-    assert_turn_result(
-        &snap_t3,
-        "think-turn-3",
-        2,
-        "completed",
-        Some("acc-t2"),
-        Some("ok-acc-t2-3"),
+    assert!(
+        snap_t3["turns"][2]["status"] == "completed",
+        "think-turn-3 status != completed"
     );
-    let call3 = read_call_log(&logs_dir, &stderr_path, 3, 2, &snap_t3);
+    assert!(
+        snap_t3["session"]["accountId"] == "acc-t2",
+        "think-turn-3 accountId != acc-t2"
+    );
+    assert!(
+        snap_t3["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| r["item"]["text"] == "ok-acc-t2-3"),
+        "think-turn-3 missing expected output"
+    );
+    let call3 = read_call_log(&logs_dir, 3, &snap_t3);
     assert_call_mcp(
         &call3,
         "acc-t2",
@@ -1200,12 +1045,7 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         })),
     )
     .await;
-    assert_status(
-        st,
-        StatusCode::CREATED,
-        "create coding project",
-        &proj_created,
-    );
+    assert_eq!(st, StatusCode::CREATED, "create coding project");
     let proj_id = proj_created["project"]["id"]
         .as_str()
         .expect("proj id")
@@ -1225,12 +1065,7 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         })),
     )
     .await;
-    assert_status(
-        st,
-        StatusCode::CREATED,
-        "create coding session",
-        &code_created,
-    );
+    assert_eq!(st, StatusCode::CREATED, "create coding session");
     let code_sid = code_created["sessionId"]
         .as_str()
         .expect("code_sid")
@@ -1246,15 +1081,19 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
     .await;
     assert_eq!(st, StatusCode::OK);
     let snap_code = wait_session_idle_with_turns(port, token, &code_sid, 1).await;
-    assert_turn_result(
-        &snap_code,
-        "coding-turn-1",
-        0,
-        "completed",
-        None,
-        Some("ok-acc-c1-4"),
+    assert!(
+        snap_code["turns"][0]["status"] == "completed",
+        "coding-turn-1 status != completed"
     );
-    let call4 = read_call_log(&logs_dir, &stderr_path, 4, 0, &snap_code);
+    assert!(
+        snap_code["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| r["item"]["text"] == "ok-acc-c1-4"),
+        "coding-turn-1 missing expected output"
+    );
+    let call4 = read_call_log(&logs_dir, 4, &snap_code);
     assert_call_mcp(
         &call4,
         "acc-c1",
@@ -1266,11 +1105,8 @@ print(f"MCP_TOOLS={{','.join(sorted(tools))}}")
         &coding_tool_refs,
     );
     let count_text = fs::read_to_string(&count_file).expect("read call count");
-    let count_trimmed = count_text.trim();
     assert!(
-        count_trimmed == "4",
-        "unexpected fake-claude call count: parsed={:?} bytes={}",
-        count_trimmed.parse::<usize>().ok(),
-        count_trimmed.len()
+        count_text.trim() == "4",
+        "unexpected fake-claude call count (expected=4)"
     );
 }
