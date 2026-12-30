@@ -232,14 +232,21 @@ export interface InboxRestoreResult {
  * WebSocket against the real server) and `createMockClient` (rich fixtures, scripted live
  * events). Screens only ever talk to this interface.
  */
+export interface UnknownDraftIdentity {
+  readonly unknown: true;
+  readonly instanceId: string;
+  readonly fingerprint: string;
+}
+
+export type DraftIdentityResult =
+  | { readonly scope: DraftScope; readonly instanceId: string }
+  | UnknownDraftIdentity;
+
 export interface CodeDenClient extends AfCompositionsApi {
   readonly kind: "http" | "mock";
   readonly draftIdentity?: {
     readonly origin: string;
-    read(
-      signal: AbortSignal,
-      onUnauthorized: () => void,
-    ): Promise<{ scope: DraftScope; instanceId: string } | null>;
+    read(signal: AbortSignal, onUnauthorized: () => void): Promise<DraftIdentityResult | null>;
   };
 
   // Realtime (§6): snapshot, then subscribe from its seq.

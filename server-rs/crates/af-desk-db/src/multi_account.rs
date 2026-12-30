@@ -18,6 +18,19 @@ impl DeskDb {
             .bump_provider_account_auth_generation_at_least(id, min_generation)
     }
 
+    pub fn bump_provider_account_auth_generation_if_eq(
+        &self,
+        id: &str,
+        expected_generation: i64,
+        min_generation: i64,
+    ) -> Result<Option<i64>, DbError> {
+        self.handle.bump_provider_account_auth_generation_if_eq(
+            id,
+            expected_generation,
+            min_generation,
+        )
+    }
+
     pub fn clear_account_from_project_defaults(&self, account_id: &str) -> Result<usize, DbError> {
         self.handle.clear_account_from_project_defaults(account_id)
     }

@@ -1619,7 +1619,11 @@ def gpui_observe_required(task, args):
 
     if all_tests or not (named_tests or other_targets):
         return True
-    return any(fnmatch.fnmatchcase("settings_pane_layout", name) for name in named_tests)
+    return any(
+        fnmatch.fnmatchcase(target, name)
+        for target in ("settings_pane_layout", "file_read_boundary_real_server_journey")
+        for name in named_tests
+    )
 
 
 def gpui_observe_inputs():

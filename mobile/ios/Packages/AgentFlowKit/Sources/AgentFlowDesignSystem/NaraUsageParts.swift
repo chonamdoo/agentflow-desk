@@ -3,16 +3,16 @@ import SwiftUI
 
 public enum NaraUsageTab: String, CaseIterable, Identifiable, Sendable {
     case limits
-    case cost
     case tokens
+    case cost
 
     public var id: String { rawValue }
 
     public var labelKo: String {
         switch self {
         case .limits: return "한도"
-        case .cost: return "비용"
         case .tokens: return "토큰"
+        case .cost: return "비용"
         }
     }
 }
@@ -570,10 +570,10 @@ public struct NaraUsageTabs: View {
         HStack(spacing: AgentFlowSpace.u1) {
             tabButton(.limits, palette: palette, isDark: isDark)
                 .accessibilityIdentifier("nara-usage-tab-limits")
-            tabButton(.cost, palette: palette, isDark: isDark)
-                .accessibilityIdentifier("nara-usage-tab-cost")
             tabButton(.tokens, palette: palette, isDark: isDark)
                 .accessibilityIdentifier("nara-usage-tab-tokens")
+            tabButton(.cost, palette: palette, isDark: isDark)
+                .accessibilityIdentifier("nara-usage-tab-cost")
         }
         .padding(compact ? AgentFlowSpace.u0_5 : AgentFlowSpace.u1)
         .frame(minHeight: compact ? AgentFlowComponentSize.controlMd + AgentFlowSpace.u1 : 52)

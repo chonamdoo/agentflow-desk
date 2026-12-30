@@ -3151,6 +3151,327 @@ fn extract_historical_risk_inputs(evidence: &Value) -> (Vec<Value>, bool) {
     (risk_files, incomplete)
 }
 
+struct PinnedReadRoot {
+    raw: PathBuf,
+    canon: PathBuf,
+    id: af_skill_bundle::fs_no_follow::DirIdentity,
+}
+
+struct FileReadPathResolver {
+    repo_toplevel: Option<PathBuf>,
+    session_root: Option<PinnedReadRoot>,
+    project_root_matches_session: bool,
+}
+
+fn open_pinned_read_root(raw: &Path) -> Option<PinnedReadRoot> {
+    if !raw.is_dir() {
+        return None;
+    }
+    let canon = fs::canonicalize(raw).ok()?;
+    if !canon.is_dir() {
+        return None;
+    }
+    let (handle, resolved) =
+        af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&canon).ok()?;
+    let id = handle.identity().ok()?;
+    Some(PinnedReadRoot {
+        raw: raw.to_path_buf(),
+        canon: resolved,
+        id,
+    })
+}
+
+fn normalized_rel_path_string(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.is_empty() || s == "." || s == ".." {
+                    return None;
+                }
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn normalize_repo_rel_components(raw: &str) -> Option<PathBuf> {
+    if raw.ends_with('/') || !is_safe_repo_rel_path(raw) {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+fn candidate_session_rel_for_repo_path(
+    repo_toplevel: &Path,
+    session_canon: &Path,
+    raw_repo_path: &str,
+) -> Option<String> {
+    let session_prefix = session_canon.strip_prefix(repo_toplevel).ok()?;
+    let repo_rel = normalize_repo_rel_components(raw_repo_path)?;
+    let inside = repo_rel.strip_prefix(session_prefix).ok()?;
+    normalized_rel_path_string(inside)
+}
+
+fn candidate_session_rel_for_historical_path(
+    repo_toplevel: Option<&Path>,
+    session_root: &PinnedReadRoot,
+    raw_path: &str,
+) -> Option<String> {
+    if raw_path.is_empty() || raw_path.ends_with('/') || raw_path.contains('\0') {
+        return None;
+    }
+    let path = Path::new(raw_path);
+    if path.is_absolute() {
+        if path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return None;
+        }
+        let inside = path
+            .strip_prefix(&session_root.canon)
+            .or_else(|_| path.strip_prefix(&session_root.raw))
+            .ok()?;
+        return normalized_rel_path_string(inside);
+    }
+    let toplevel = repo_toplevel?;
+    if toplevel != session_root.canon.as_path() {
+        return None;
+    }
+    let repo_rel = normalize_repo_rel_components(raw_path)?;
+    normalized_rel_path_string(&repo_rel)
+}
+
+async fn build_file_read_path_resolver(
+    ctx: &Batch3Context<'_>,
+    session: &af_desk_db::models::SessionRecord,
+    repo_toplevel: Option<PathBuf>,
+) -> FileReadPathResolver {
+    let Ok(session_dir_str) =
+        crate::session_runner::resolve_session_read_workspace_dir(ctx.db, ctx.data_dir, session)
+            .await
+    else {
+        return FileReadPathResolver {
+            repo_toplevel,
+            session_root: None,
+            project_root_matches_session: false,
+        };
+    };
+    let project_path = match session
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    {
+        Some(pid) => run_db(ctx.db, move |db| db.get_project(&pid))
+            .await
+            .ok()
+            .filter(|proj| proj.archived_at.is_none() && !proj.path.trim().is_empty())
+            .map(|proj| PathBuf::from(proj.path))
+            .filter(|path| path.is_absolute()),
+        None => None,
+    };
+    let session_dir = PathBuf::from(session_dir_str);
+    let resolved = tokio::task::spawn_blocking(move || {
+        let session_root = open_pinned_read_root(&session_dir);
+        let project_root_matches_session = match (&session_root, &project_path) {
+            (Some(s_root), Some(proj_path)) => {
+                open_pinned_read_root(proj_path).is_some_and(|p_root| p_root.id == s_root.id)
+            }
+            _ => false,
+        };
+        let canon_top = repo_toplevel.map(|t| fs::canonicalize(&t).unwrap_or(t));
+        (canon_top, session_root, project_root_matches_session)
+    })
+    .await
+    .ok();
+    match resolved {
+        Some((canon_top, session_root, project_root_matches_session)) => FileReadPathResolver {
+            repo_toplevel: canon_top,
+            session_root,
+            project_root_matches_session,
+        },
+        None => FileReadPathResolver {
+            repo_toplevel: None,
+            session_root: None,
+            project_root_matches_session: false,
+        },
+    }
+}
+
+const DENIED_READ_DIR_SEGMENTS: &[&str] = &[".git", ".agent-flow", ".ssh", ".aws", "node_modules"];
+
+fn is_denied_read_segment(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    if lower == ".env" || lower.starts_with(".env.") {
+        return true;
+    }
+    if DENIED_READ_DIR_SEGMENTS.contains(&lower.as_str()) {
+        return true;
+    }
+    crate::policy_shadow::is_forbidden_config_filename(segment)
+        || crate::artifact_security::is_forbidden_secret_filename(segment)
+}
+
+fn is_valid_project_viewer_rel_path(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || rel.chars().any(char::is_control)
+    {
+        return false;
+    }
+    for (idx, seg) in rel.split('/').enumerate() {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+        if idx == 0 && seg.contains(':') {
+            return false;
+        }
+        if is_denied_read_segment(seg) {
+            return false;
+        }
+    }
+    true
+}
+
+fn can_open_regular_file_under_root(
+    root_handle: &af_skill_bundle::fs_no_follow::PinnedDirHandle,
+    rel: &str,
+) -> bool {
+    if rel.is_empty() || rel.contains('\0') {
+        return false;
+    }
+    #[cfg(not(unix))]
+    if rel.contains('\\') {
+        return false;
+    }
+    let segs: Vec<&str> = rel
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if segs.is_empty() {
+        return false;
+    }
+    for seg in &segs {
+        if *seg == ".."
+            || is_denied_read_segment(seg)
+            || seg
+                .split('\\')
+                .filter(|s| !s.is_empty())
+                .any(is_denied_read_segment)
+        {
+            return false;
+        }
+    }
+    let opened = root_handle.traverse_and_open_literal_regular_file_no_follow(&segs, |seg, _| {
+        if is_denied_read_segment(seg)
+            || seg
+                .split('\\')
+                .filter(|s| !s.is_empty())
+                .any(is_denied_read_segment)
+        {
+            return Err(af_skill_bundle::SkillBundleError::rejected(
+                "protected_dir",
+                "Protected directory blocked",
+            ));
+        }
+        Ok(())
+    });
+    let Ok((_file, meta)) = opened else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+async fn annotate_verified_read_paths(
+    resolver: &FileReadPathResolver,
+    files: &mut [Value],
+    historical: bool,
+) {
+    let Some(session_root) = resolver.session_root.as_ref() else {
+        return;
+    };
+    let candidates: Vec<(usize, String)> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            let raw = entry.get("path").and_then(Value::as_str)?;
+            let rel = if historical {
+                candidate_session_rel_for_historical_path(
+                    resolver.repo_toplevel.as_deref(),
+                    session_root,
+                    raw,
+                )?
+            } else {
+                let toplevel = resolver.repo_toplevel.as_deref()?;
+                candidate_session_rel_for_repo_path(toplevel, &session_root.canon, raw)?
+            };
+            Some((idx, rel))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let root_canon = session_root.canon.clone();
+    let root_id = session_root.id;
+    let check_project = resolver.project_root_matches_session;
+    let verified = tokio::task::spawn_blocking(move || {
+        let Ok((root_handle, _)) =
+            af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&root_canon)
+        else {
+            return Vec::new();
+        };
+        if root_handle.identity().ok() != Some(root_id) {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(candidates.len());
+        for (idx, rel) in candidates {
+            if can_open_regular_file_under_root(&root_handle, &rel) {
+                let proj_ok = check_project && is_valid_project_viewer_rel_path(&rel);
+                out.push((idx, rel, proj_ok));
+            }
+        }
+        if !verify_pinned_dir_identity(&root_canon, root_id) {
+            return Vec::new();
+        }
+        out
+    })
+    .await
+    .unwrap_or_default();
+    for (idx, rel, proj_ok) in verified {
+        if let Some(obj) = files.get_mut(idx).and_then(Value::as_object_mut) {
+            obj.insert("sessionPath".to_string(), Value::String(rel.clone()));
+            if proj_ok {
+                obj.insert("projectPath".to_string(), Value::String(rel));
+            }
+        }
+    }
+}
+
 async fn historical_diff(
     ctx: &Batch3Context<'_>,
     session_id: &str,
@@ -3180,6 +3501,7 @@ async fn historical_diff(
         latest_chain,
         latest_non_check_turn_id,
         risk_lookup_error,
+        session_record,
     ) = match run_db(ctx.db, move |db| {
         let evidence = db.historical_file_evidence(&sid, tid.as_deref())?;
         let (
@@ -3190,9 +3512,10 @@ async fn historical_diff(
             latest_chain,
             latest_non_check_turn_id,
             lookup_error,
+            session_record,
         ) = if evidence.is_some() {
             let mut lookup_error = false;
-            let (project, repo_root) = match db.get_session(&sid) {
+            let (project, repo_root, session_record) = match db.get_session(&sid) {
                 Ok(sess) => {
                     let root = sess
                         .worktree_path
@@ -3213,11 +3536,11 @@ async fn historical_diff(
                         None => None,
                     };
                     let repo_root = root.or_else(|| proj.as_ref().map(|p| PathBuf::from(&p.path)));
-                    (proj, repo_root)
+                    (proj, repo_root, Some(sess))
                 }
                 Err(_) => {
                     lookup_error = true;
-                    (None, None)
+                    (None, None, None)
                 }
             };
             let policy_on = project.as_ref().is_some_and(|p| p.no_comment_policy);
@@ -3253,9 +3576,10 @@ async fn historical_diff(
                 latest_chain,
                 latest_non_check_turn_id,
                 lookup_error,
+                session_record,
             )
         } else {
-            (false, Vec::new(), None, None, None, None, false)
+            (false, Vec::new(), None, None, None, None, false, None)
         };
         Ok((
             evidence,
@@ -3266,6 +3590,7 @@ async fn historical_diff(
             latest_chain,
             latest_non_check_turn_id,
             lookup_error,
+            session_record,
         ))
     })
     .await
@@ -3279,6 +3604,7 @@ async fn historical_diff(
             latest_chain,
             latest_turn_id,
             lookup_error,
+            session_record,
         )) => (
             evidence,
             policy_on,
@@ -3288,8 +3614,9 @@ async fn historical_diff(
             latest_chain,
             latest_turn_id,
             lookup_error,
+            session_record,
         ),
-        Ok((None, _, _, _, _, _, _, _)) => {
+        Ok((None, _, _, _, _, _, _, _, _)) => {
             let (code, message) = if turn_id.is_some() {
                 (
                     "turn_file_evidence_unavailable",
@@ -3305,7 +3632,7 @@ async fn historical_diff(
         }
         Err(err) => return db_error_response(err, &ctx.as_batch1()),
     };
-    let files: Vec<Value> = evidence["files"]
+    let mut files: Vec<Value> = evidence["files"]
         .as_array()
         .into_iter()
         .flatten()
@@ -3323,13 +3650,17 @@ async fn historical_diff(
     } else {
         None
     };
-    let risk_repo_root = match risk_repo_root {
-        Some(root) => crate::git_checkpoint::git_top_level(&root)
-            .await
-            .ok()
-            .or(Some(root)),
-        None => None,
+    let (git_toplevel, risk_repo_root) = match risk_repo_root {
+        Some(root) => match crate::git_checkpoint::git_top_level(&root).await {
+            Ok(top) => (Some(top.clone()), Some(top)),
+            Err(_) => (None, Some(root)),
+        },
+        None => (None, None),
     };
+    if let Some(sess) = session_record.as_ref() {
+        let resolver = build_file_read_path_resolver(ctx, sess, git_toplevel).await;
+        annotate_verified_read_paths(&resolver, &mut files, true).await;
+    }
     let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
     let risk_briefing = crate::diff_risk_briefing::compute_risk_briefing_async(
         crate::diff_risk_briefing::RiskBriefingRequest {
@@ -5129,8 +5460,12 @@ async fn handle_workbench(
                         ));
                     }
                 };
-            let (branch, ahead, behind, files, entries_truncated) =
+            let (branch, ahead, behind, mut files, entries_truncated) =
                 parse_git_status_output_z(&raw_bytes, MAX_GIT_STATUS_FILES);
+            let resolver =
+                build_file_read_path_resolver(ctx, &session, Some(git_boundary.toplevel.clone()))
+                    .await;
+            annotate_verified_read_paths(&resolver, &mut files, false).await;
             let truncated = stdout_truncated || entries_truncated;
             Some(json_response_opts(
                 StatusCode::OK,
@@ -5496,6 +5831,10 @@ async fn handle_workbench(
             if let Err(err) = git_boundary.verify().await {
                 return Some(err.into_diff_response(ctx));
             }
+            let resolver =
+                build_file_read_path_resolver(ctx, &session, Some(git_boundary.toplevel.clone()))
+                    .await;
+            annotate_verified_read_paths(&resolver, &mut files, false).await;
             let scope_resp = if let Some(ref against) = compare_against {
                 json!({ "kind": "compare", "sessionId": against["sessionId"] })
             } else if body.get("kind").and_then(Value::as_str).is_some() {
@@ -12185,6 +12524,395 @@ mod workbench_conflict_commit_tests {
         );
         assert!(ext.diff_incomplete);
         assert_eq!(ext.risk_tier, af_review_gate::tier::RiskTier::HumanRequired);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn file_read_paths_match_subdir_nested_sibling_worktree_and_normal_roots() {
+        use af_desk_db::write_sessions::TurnOrigin;
+        use af_desk_db::{DeskDb, UsageInitiatorKind};
+        use http::Method;
+        use http_body_util::BodyExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "af-file-read-paths-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let mono = base.join("mono");
+        let api_dir = mono.join("packages/api");
+        let api_v2_dir = mono.join("packages/api-v2");
+        let nested_api_dir = api_dir.join("packages/api");
+        let wt_dir = base.join("worktree-s1");
+        fs::create_dir_all(api_dir.join("src")).expect("mkdir api src");
+        fs::create_dir_all(api_v2_dir.join("src")).expect("mkdir api-v2 src");
+        fs::create_dir_all(nested_api_dir.join("src")).expect("mkdir nested api src");
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = crate::git_env::git_std_command()
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {:?} in {:?} failed: {:?}", args, cwd, out);
+        };
+        run_git(&mono, &["init", "-b", "main"]);
+        fs::write(api_dir.join("src/lib.rs"), "pub fn real_api() {}\n").expect("write api lib");
+        fs::write(api_dir.join("src/deleted.rs"), "pub fn gone() {}\n").expect("write deleted");
+        fs::write(
+            nested_api_dir.join("src/lib.rs"),
+            "pub fn nested_api() {}\n",
+        )
+        .expect("write nested lib");
+        fs::write(api_v2_dir.join("src/lib.rs"), "pub fn sibling_v2() {}\n")
+            .expect("write sibling v2");
+        fs::write(mono.join("README.md"), "root readme\n").expect("write readme");
+        run_git(&mono, &["add", "."]);
+        run_git(&mono, &["commit", "-m", "base"]);
+
+        run_git(
+            &mono,
+            &["worktree", "add", "-b", "wt-branch", wt_dir.to_str().expect("wt str")],
+        );
+        fs::write(wt_dir.join("packages/api/src/lib.rs"), "pub fn wt_api() {}\n")
+            .expect("write wt api");
+        fs::write(wt_dir.join("wt_new.txt"), "wt new\n").expect("write wt new");
+
+        fs::write(api_dir.join("src/lib.rs"), "pub fn real_api_v2() {}\n").expect("edit api lib");
+        fs::write(
+            api_dir.join("src/untracked_sub.rs"),
+            "pub fn untracked_sub() {}\n",
+        )
+        .expect("write untracked");
+        fs::remove_file(api_dir.join("src/deleted.rs")).expect("delete file");
+        fs::write(
+            nested_api_dir.join("src/lib.rs"),
+            "pub fn nested_api_v2() {}\n",
+        )
+        .expect("edit nested lib");
+        fs::write(api_v2_dir.join("src/lib.rs"), "pub fn sibling_v2_mod() {}\n")
+            .expect("edit sibling v2");
+        fs::write(mono.join("README.md"), "root readme edited\n").expect("edit readme");
+        #[cfg(unix)]
+        {
+            fs::write(api_dir.join("back\\slash.txt"), "backslash body\n")
+                .expect("write backslash");
+            std::os::unix::fs::symlink(
+                api_v2_dir.join("src/lib.rs"),
+                api_dir.join("src/escape_link.rs"),
+            )
+            .expect("symlink escape");
+        }
+
+        let db = Arc::new(
+            DeskDb::open(
+                &base.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+        let (sub_proj, _) = db
+            .create_project(&json!({
+                "id": "p-api",
+                "name": "p-api",
+                "path": api_dir.to_string_lossy(),
+            }))
+            .expect("create sub project");
+        let (root_proj, _) = db
+            .create_project(&json!({
+                "id": "p-root",
+                "name": "p-root",
+                "path": mono.to_string_lossy(),
+            }))
+            .expect("create root project");
+        let (s_sub, _) = db
+            .create_session(
+                &json!({
+                    "projectId": sub_proj.id,
+                    "role": "agent",
+                    "provider": "codex",
+                    "cwd": api_dir.to_string_lossy(),
+                }),
+                UsageInitiatorKind::Owner,
+            )
+            .expect("create s_sub");
+        let (s_wt, _) = db
+            .create_session(
+                &json!({
+                    "projectId": root_proj.id,
+                    "role": "agent",
+                    "provider": "codex",
+                    "cwd": wt_dir.to_string_lossy(),
+                    "worktreePath": wt_dir.to_string_lossy(),
+                }),
+                UsageInitiatorKind::Owner,
+            )
+            .expect("create s_wt");
+        let (s_root, _) = db
+            .create_session(
+                &json!({
+                    "projectId": root_proj.id,
+                    "role": "agent",
+                    "provider": "codex",
+                    "cwd": mono.to_string_lossy(),
+                }),
+                UsageInitiatorKind::Owner,
+            )
+            .expect("create s_root");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let call = |method: Method, route: &str, body: &'static [u8]| {
+            let model_discovery = &model_discovery;
+            let db = &db;
+            let b2 = &b2;
+            let b3 = &b3;
+            let b4 = &b4;
+            let base = &base;
+            let host_state = &host_state;
+            let ingress = &ingress;
+            let route = route.to_string();
+            async move {
+                let ctx = Batch3Context {
+                    model_discovery,
+                    db,
+                    b2,
+                    state: b3,
+                    realtime: b4,
+                    data_dir: base,
+                    host_state,
+                    ingress_mode: ingress,
+                    actor: "desktop_owner:local-human",
+                    install_token: "tok",
+                    version: "0.1.0",
+                    port: 0,
+                    csp_host: None,
+                    skip_csp: true,
+                    bearer_token: None,
+                    raw_query: None,
+                    body,
+                };
+                let resp = try_handle_batch3(&method, &route, &ctx)
+                    .await
+                    .expect("handled");
+                assert_eq!(resp.status(), StatusCode::OK, "{route}");
+                serde_json::from_slice::<Value>(
+                    &resp
+                        .into_body()
+                        .collect()
+                        .await
+                        .expect("collect")
+                        .to_bytes(),
+                )
+                .expect("json")
+            }
+        };
+
+        let find_entry = |resp: &Value, path: &str| -> Value {
+            resp["files"]
+                .as_array()
+                .expect("files")
+                .iter()
+                .find(|f| f["path"] == path)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing {path} in {resp}"))
+        };
+
+        let sub_status = call(Method::GET, &format!("/api/sessions/{}/git/status", s_sub.id), b"").await;
+        let sub_diff = call(
+            Method::POST,
+            &format!("/api/sessions/{}/diff", s_sub.id),
+            br#"{"kind":"uncommitted"}"#,
+        )
+        .await;
+        for resp in [&sub_status, &sub_diff] {
+            let tracked = find_entry(resp, "packages/api/src/lib.rs");
+            assert_eq!(tracked["sessionPath"], "src/lib.rs", "{tracked}");
+            assert_eq!(tracked["projectPath"], "src/lib.rs", "{tracked}");
+
+            let untracked = find_entry(resp, "packages/api/src/untracked_sub.rs");
+            assert_eq!(untracked["sessionPath"], "src/untracked_sub.rs", "{untracked}");
+            assert_eq!(untracked["projectPath"], "src/untracked_sub.rs", "{untracked}");
+
+            let nested = find_entry(resp, "packages/api/packages/api/src/lib.rs");
+            assert_eq!(nested["sessionPath"], "packages/api/src/lib.rs", "{nested}");
+            assert_eq!(nested["projectPath"], "packages/api/src/lib.rs", "{nested}");
+
+            let sibling = find_entry(resp, "packages/api-v2/src/lib.rs");
+            assert!(sibling.get("sessionPath").is_none(), "{sibling}");
+            assert!(sibling.get("projectPath").is_none(), "{sibling}");
+
+            let outside = find_entry(resp, "README.md");
+            assert!(outside.get("sessionPath").is_none(), "{outside}");
+            assert!(outside.get("projectPath").is_none(), "{outside}");
+
+            let deleted = find_entry(resp, "packages/api/src/deleted.rs");
+            assert!(deleted.get("sessionPath").is_none(), "{deleted}");
+            assert!(deleted.get("projectPath").is_none(), "{deleted}");
+
+            #[cfg(unix)]
+            {
+                if let Some(escaped) = resp["files"]
+                    .as_array()
+                    .expect("files")
+                    .iter()
+                    .find(|f| f["path"] == "packages/api/src/escape_link.rs")
+                {
+                    assert!(escaped.get("sessionPath").is_none(), "{escaped}");
+                    assert!(escaped.get("projectPath").is_none(), "{escaped}");
+                }
+                if let Some(bs) = resp["files"]
+                    .as_array()
+                    .expect("files")
+                    .iter()
+                    .find(|f| f["path"] == "packages/api/back\\slash.txt")
+                {
+                    assert_eq!(bs["sessionPath"], "back\\slash.txt", "{bs}");
+                    assert!(bs.get("projectPath").is_none(), "{bs}");
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            let escaped = find_entry(&sub_status, "packages/api/src/escape_link.rs");
+            assert!(escaped.get("sessionPath").is_none(), "{escaped}");
+            assert!(escaped.get("projectPath").is_none(), "{escaped}");
+
+            let bs = find_entry(&sub_status, "packages/api/back\\slash.txt");
+            assert_eq!(bs["sessionPath"], "back\\slash.txt", "{bs}");
+            assert!(bs.get("projectPath").is_none(), "{bs}");
+        }
+        assert_eq!(
+            fs::read_to_string(
+                api_dir.join(
+                    find_entry(&sub_diff, "packages/api/packages/api/src/lib.rs")["sessionPath"]
+                        .as_str()
+                        .expect("nested sessionPath")
+                )
+            )
+            .expect("read nested"),
+            "pub fn nested_api_v2() {}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                api_dir.join(
+                    find_entry(&sub_diff, "packages/api/src/lib.rs")["sessionPath"]
+                        .as_str()
+                        .expect("tracked sessionPath")
+                )
+            )
+            .expect("read tracked"),
+            "pub fn real_api_v2() {}\n"
+        );
+
+        let wt_status = call(Method::GET, &format!("/api/sessions/{}/git/status", s_wt.id), b"").await;
+        let wt_diff = call(
+            Method::POST,
+            &format!("/api/sessions/{}/diff", s_wt.id),
+            br#"{"kind":"uncommitted"}"#,
+        )
+        .await;
+        for resp in [&wt_status, &wt_diff] {
+            let wt_tracked = find_entry(resp, "packages/api/src/lib.rs");
+            assert_eq!(wt_tracked["sessionPath"], "packages/api/src/lib.rs", "{wt_tracked}");
+            assert!(wt_tracked.get("projectPath").is_none(), "{wt_tracked}");
+
+            let wt_new = find_entry(resp, "wt_new.txt");
+            assert_eq!(wt_new["sessionPath"], "wt_new.txt", "{wt_new}");
+            assert!(wt_new.get("projectPath").is_none(), "{wt_new}");
+        }
+
+        let root_diff = call(
+            Method::POST,
+            &format!("/api/sessions/{}/diff", s_root.id),
+            br#"{"kind":"uncommitted"}"#,
+        )
+        .await;
+        let root_readme = find_entry(&root_diff, "README.md");
+        assert_eq!(root_readme["sessionPath"], "README.md", "{root_readme}");
+        assert_eq!(root_readme["projectPath"], "README.md", "{root_readme}");
+
+        let turn_root = db
+            .append_session_turn_message(
+                &s_root.id,
+                "messages",
+                &json!({ "text": "hist root" }),
+                TurnOrigin::Owner,
+            )
+            .expect("turn root");
+        let turn_sub = db
+            .append_session_turn_message(
+                &s_sub.id,
+                "messages",
+                &json!({ "text": "hist sub" }),
+                TurnOrigin::Owner,
+            )
+            .expect("turn sub");
+        let insert_ev = |id: &str, sid: &str, tid: &str, thr: &str, files: Value| {
+            let data = json!({
+                "kind": "assistant_message",
+                "text": "edited",
+                "fileEvidence": { "truncated": false, "files": files }
+            });
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO items (id, session_id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 99, 'assistant_message', 'completed', ?5, '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z')",
+                    af_desk_db::rusqlite::params![id, sid, thr, tid, serde_json::to_string(&data).expect("json")],
+                )?;
+                Ok(())
+            })
+            .expect("insert item");
+        };
+        insert_ev(
+            "ev-root",
+            &s_root.id,
+            turn_root["turnId"].as_str().expect("tid"),
+            turn_root["threadId"].as_str().expect("thr"),
+            json!([
+                { "state": "applied", "action": "edit", "path": "README.md", "patch": "@@ -1 +1 @@\n-a\n+b\n" }
+            ]),
+        );
+        insert_ev(
+            "ev-sub",
+            &s_sub.id,
+            turn_sub["turnId"].as_str().expect("tid"),
+            turn_sub["threadId"].as_str().expect("thr"),
+            json!([
+                { "state": "applied", "action": "edit", "path": "packages/api/src/lib.rs", "patch": "@@ -1 +1 @@\n-a\n+b\n" },
+                { "state": "applied", "action": "edit", "path": api_dir.join("src/lib.rs").to_string_lossy(), "patch": "@@ -1 +1 @@\n-a\n+b\n" }
+            ]),
+        );
+        let hist_root = call(
+            Method::POST,
+            &format!("/api/sessions/{}/diff", s_root.id),
+            br#"{"kind":"session"}"#,
+        )
+        .await;
+        let hr_entry = find_entry(&hist_root, "README.md");
+        assert_eq!(hr_entry["sessionPath"], "README.md", "{hr_entry}");
+        assert_eq!(hr_entry["projectPath"], "README.md", "{hr_entry}");
+
+        let hist_sub = call(
+            Method::POST,
+            &format!("/api/sessions/{}/diff", s_sub.id),
+            br#"{"kind":"session"}"#,
+        )
+        .await;
+        let hs_rel = find_entry(&hist_sub, "packages/api/src/lib.rs");
+        assert!(hs_rel.get("sessionPath").is_none(), "{hs_rel}");
+        assert!(hs_rel.get("projectPath").is_none(), "{hs_rel}");
+        let hs_abs = find_entry(&hist_sub, &api_dir.join("src/lib.rs").to_string_lossy());
+        assert_eq!(hs_abs["sessionPath"], "src/lib.rs", "{hs_abs}");
+        assert_eq!(hs_abs["projectPath"], "src/lib.rs", "{hs_abs}");
 
         let _ = fs::remove_dir_all(&base);
     }

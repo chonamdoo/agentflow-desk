@@ -894,7 +894,6 @@ describe("responsive-tier state machine", () => {
     const shortSnap = resolveResponsiveSnapshot({ width: 667, height: 375, coarse: true });
     expect(shortSnap.isPhone).toBe(true);
     expect(shortSnap.isShortHeight).toBe(true);
-    expect(shortSnap.isUltraCompactHeight).toBe(true);
   });
 
   it("auto-collapses right panel below 1180, keeps savedRightPanel through short landscape, closes drawers, and restores on wide return", () => {

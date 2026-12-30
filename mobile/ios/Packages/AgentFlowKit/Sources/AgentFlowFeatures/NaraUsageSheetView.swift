@@ -35,6 +35,229 @@ public enum NaraUsageFormatters {
     }
 }
 
+public enum NaraUsageAccountBreakdown {
+    public struct Row: Equatable, Sendable {
+        public let label: String
+        public let value: String
+
+        public init(label: String, value: String) {
+            self.label = label
+            self.value = value
+        }
+    }
+
+    public struct Result: Equatable, Sendable {
+        public let totalLabel: String
+        public let rows: [Row]
+        public let emptyMessage: String?
+        public let hasPartialUnpriced: Bool
+
+        public init(
+            totalLabel: String,
+            rows: [Row],
+            emptyMessage: String?,
+            hasPartialUnpriced: Bool = false
+        ) {
+            self.totalLabel = totalLabel
+            self.rows = rows
+            self.emptyMessage = emptyMessage
+            self.hasPartialUnpriced = hasPartialUnpriced
+        }
+    }
+
+    private final class Aggregate {
+        let provider: String
+        let accountId: String
+        let label: String
+        var tokens = 0
+        var knownCost = 0.0
+        var hasKnownCost = false
+        var hasUnpriced = false
+
+        init(provider: String, accountId: String, label: String) {
+            self.provider = provider
+            self.accountId = accountId
+            self.label = label
+        }
+    }
+
+    public static func compute(
+        overview: UsageOverview,
+        isTokens: Bool,
+        selectedProvider: String?,
+        sliceLabels: Set<String>,
+        hasAllDays: Bool,
+        isFullRange: Bool,
+        providers: ProviderDirectory = ProviderDirectory()
+    ) -> Result {
+        let normalizedSelected = selectedProvider?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        func matchesProvider(_ provider: String) -> Bool {
+            guard let normalizedSelected, !normalizedSelected.isEmpty else { return true }
+            return provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedSelected
+        }
+
+        let summaryNames = Dictionary(
+            overview.providerSummaries.map { ($0.provider.lowercased(), $0.displayName) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let hasMultipleAccounts = Dictionary(
+            grouping: overview.providerSummaries.filter { matchesProvider($0.provider) },
+            by: { $0.provider.lowercased() }
+        ).values.contains(where: { Set($0.map(\.accountId)).count > 1 })
+
+        guard overview.dailyByAccount != nil || overview.byAccount != nil else {
+            return Result(
+                totalLabel: "",
+                rows: [],
+                emptyMessage: hasMultipleAccounts ? "계정별 집계 정보가 없어요." : nil
+            )
+        }
+
+        var order: [String] = []
+        var aggregates: [String: Aggregate] = [:]
+
+        func record(provider: String, accountId: String, rawLabel: String, totals: UsageTokenTotalsSummary) {
+            let cleanProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanAccountId = accountId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = "\(cleanProvider.lowercased()):\(cleanAccountId)"
+            let agg: Aggregate
+            if let existing = aggregates[key] {
+                agg = existing
+            } else {
+                let accountLabel = resolvedAccountLabel(accountId: cleanAccountId, rawLabel: rawLabel)
+                let display: String
+                if let normalizedSelected, !normalizedSelected.isEmpty {
+                    display = accountLabel
+                } else {
+                    let providerName = summaryNames[cleanProvider.lowercased()]
+                        ?? providers.entry(cleanProvider)?.displayName
+                        ?? cleanProvider
+                    display = providerName.isEmpty ? accountLabel : "\(providerName) · \(accountLabel)"
+                }
+                agg = Aggregate(provider: cleanProvider, accountId: cleanAccountId, label: display)
+                aggregates[key] = agg
+                order.append(key)
+            }
+            agg.tokens += max(0, totals.totalTokens)
+            let status = totals.costStatus.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let unpriced = status == "unknown" || status == "partial" || totals.unpricedTurns > 0
+            if let resolved = totals.resolvedCostUsd, resolved.isFinite {
+                agg.knownCost += resolved
+                agg.hasKnownCost = true
+                if unpriced {
+                    agg.hasUnpriced = true
+                }
+            } else if unpriced {
+                if let rawCost = totals.costUsd, rawCost.isFinite, (rawCost > 0 || totals.turns > totals.unpricedTurns) {
+                    agg.knownCost += rawCost
+                    agg.hasKnownCost = true
+                }
+                agg.hasUnpriced = true
+            } else if let rawCost = totals.costUsd, rawCost.isFinite, (totals.turns > 0 || rawCost > 0) {
+                agg.knownCost += rawCost
+                agg.hasKnownCost = true
+            } else if totals.turns > 0 {
+                agg.hasUnpriced = true
+            }
+        }
+
+        let hasDailyRows = overview.dailyByAccount.map { !$0.isEmpty } ?? false
+        if let dailyRows = overview.dailyByAccount, hasDailyRows {
+            for row in dailyRows where matchesProvider(row.provider) && (!hasAllDays || sliceLabels.contains(row.date)) {
+                record(provider: row.provider, accountId: row.accountId, rawLabel: row.label, totals: row.totals)
+            }
+        } else if let summaryBuckets = overview.byAccount, !summaryBuckets.isEmpty, isFullRange {
+            for bucket in summaryBuckets where matchesProvider(bucket.provider) {
+                record(provider: bucket.provider, accountId: bucket.accountId, rawLabel: bucket.label, totals: bucket.totals)
+            }
+        }
+
+        if order.isEmpty {
+            let hasSummaryFallback = !(overview.byAccount?.isEmpty ?? true)
+            let message: String?
+            if !hasDailyRows && !isFullRange && hasSummaryFallback {
+                message = "이 기간의 계정별 집계 정보가 없어요."
+            } else if hasMultipleAccounts {
+                message = "이 기간의 계정별 사용 기록이 없어요."
+            } else {
+                message = nil
+            }
+            return Result(totalLabel: "", rows: [], emptyMessage: message)
+        }
+
+        let entries = order.compactMap { aggregates[$0] }
+        let rows: [Row] = entries.map { entry in
+            let valueText: String
+            if isTokens {
+                valueText = NaraUsageFormatters.tokenCount(entry.tokens)
+            } else if entry.hasKnownCost && entry.hasUnpriced {
+                valueText = "\(UsageFormat.usd(entry.knownCost)) (일부)"
+            } else if entry.hasKnownCost {
+                valueText = UsageFormat.usd(entry.knownCost)
+            } else if entry.hasUnpriced {
+                valueText = "가격 모름"
+            } else {
+                valueText = "기록 없음"
+            }
+            return Row(label: entry.label, value: valueText)
+        }
+
+        let anyKnown = entries.contains(where: \.hasKnownCost)
+        let anyUnpriced = entries.contains(where: \.hasUnpriced)
+        let hasPartialUnpriced = !isTokens && anyKnown && anyUnpriced
+        let totalLabel: String
+        if isTokens {
+            totalLabel = NaraUsageFormatters.tokenCount(entries.reduce(0) { $0 + $1.tokens })
+        } else if hasPartialUnpriced {
+            totalLabel = "확인된 비용 \(UsageFormat.usd(entries.reduce(0.0) { $0 + $1.knownCost }))"
+        } else if anyKnown {
+            totalLabel = UsageFormat.usd(entries.reduce(0.0) { $0 + $1.knownCost })
+        } else if anyUnpriced {
+            totalLabel = "가격을 몰라요"
+        } else {
+            totalLabel = "기록 없음"
+        }
+
+        return Result(
+            totalLabel: totalLabel,
+            rows: rows,
+            emptyMessage: nil,
+            hasPartialUnpriced: hasPartialUnpriced
+        )
+    }
+
+    private static func resolvedAccountLabel(accountId: String, rawLabel: String) -> String {
+        let trimmedLabel = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedLabel.isEmpty && trimmedLabel != accountId {
+            return isDefaultAccountToken(trimmedLabel) ? "내 계정" : trimmedLabel
+        }
+        return isDefaultAccountToken(accountId) || accountId.isEmpty ? "내 계정" : accountId
+    }
+
+    private static func isDefaultAccountToken(_ value: String) -> Bool {
+        let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "default" || lower.hasPrefix("default:") || lower.hasPrefix("host:")
+    }
+}
+
+public enum NaraUsageMetricsNotice {
+    public static func shouldShowEmptyNote(
+        matchingSeriesEmpty: Bool,
+        hasSelectedProvider: Bool,
+        accountRowsEmpty: Bool
+    ) -> Bool {
+        matchingSeriesEmpty && hasSelectedProvider && accountRowsEmpty
+    }
+
+    public static func shouldShowPartialHint(
+        isTokens: Bool,
+        bodyHasPartial: Bool,
+        accountHasPartial: Bool
+    ) -> Bool {
+        !isTokens && (bodyHasPartial || accountHasPartial)
+    }
+}
+
 public struct NaraUsageSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.naraIsCompactLandscape) private var isCompactLandscape
@@ -338,6 +561,7 @@ public struct NaraUsageSheetView: View {
 
 public struct NaraUsageContentView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.providerDirectory) private var providers
     private let store: UsageStore
     private let connection: ConnectionStore?
     private let isOnline: Bool
@@ -759,13 +983,58 @@ public struct NaraUsageContentView: View {
             let overviewHasUnpriced = overview.costStatus == "unknown"
                 || overview.costStatus == "partial"
                 || overview.unpricedTurnCount > 0
+            let showEarlyFallback = matchingSeries.isEmpty && selectedProvider == nil && overview.fullDailyLabels.isEmpty
+            let fallbackCost = overview.resolvedCostUsd ?? overview.totalCostUsd
+            let fallbackPartial = !isTokens && overviewHasUnpriced && fallbackCost > 0
+            let accountResult = NaraUsageAccountBreakdown.compute(
+                overview: overview,
+                isTokens: isTokens,
+                selectedProvider: selectedProvider,
+                sliceLabels: Set(labels),
+                hasAllDays: !overview.fullDailyLabels.isEmpty,
+                isFullRange: labels.count == overview.fullDailyLabels.count || overview.fullDailyLabels.isEmpty,
+                providers: providers
+            )
+            let bodyHasPartial: Bool = {
+                if isTokens || (matchingSeries.isEmpty && selectedProvider != nil) {
+                    return false
+                }
+                if showEarlyFallback {
+                    return fallbackPartial
+                }
+                let sliceTotal: Double = {
+                    if slice.currentIndices.isEmpty { return 0 }
+                    if matchingSeries.isEmpty {
+                        return slice.currentIndices.reduce(0.0) { partial, index in
+                            partial + (index < overview.fullDailyUsd.count ? overview.fullDailyUsd[index] : 0)
+                        }
+                    }
+                    return matchingSeries.reduce(0.0) { partial, series in
+                        partial + (seriesSummaries[series.id]?.costUsd ?? 0)
+                    }
+                }()
+                let sliceTokens = slice.currentIndices.reduce(0) { partial, index in
+                    partial + (index < overview.fullDailyTokens.count ? overview.fullDailyTokens[index] : 0)
+                }
+                let hasUnpriced = matchingSeries.isEmpty
+                    ? (overviewHasUnpriced && (sliceTotal > 0 || sliceTokens > 0))
+                    : matchingSeries.contains { series in
+                        guard let summary = seriesSummaries[series.id] else { return false }
+                        return summary.isUnpriced || summary.isPartial
+                    }
+                return hasUnpriced && sliceTotal > 0
+            }()
 
             if matchingSeries.isEmpty && selectedProvider != nil {
-                NaraNote(message: "여기에는 아직 사용 기록이 없어요.", tone: .neutral)
-            } else if matchingSeries.isEmpty && overview.fullDailyLabels.isEmpty {
-                let fallbackCost = overview.resolvedCostUsd ?? overview.totalCostUsd
+                if NaraUsageMetricsNotice.shouldShowEmptyNote(
+                    matchingSeriesEmpty: matchingSeries.isEmpty,
+                    hasSelectedProvider: selectedProvider != nil,
+                    accountRowsEmpty: accountResult.rows.isEmpty
+                ) {
+                    NaraNote(message: "여기에는 아직 사용 기록이 없어요.", tone: .neutral)
+                }
+            } else if showEarlyFallback {
                 let fallbackUnpriced = !isTokens && overviewHasUnpriced && fallbackCost <= 0
-                let fallbackPartial = !isTokens && overviewHasUnpriced && fallbackCost > 0
                 let fallbackTotal = isTokens
                     ? NaraUsageFormatters.tokenCount(overview.totalTokens ?? 0)
                     : (fallbackUnpriced ? "가격을 몰라요" : UsageFormat.usd(fallbackCost))
@@ -775,11 +1044,6 @@ public struct NaraUsageContentView: View {
                         .monospacedDigit()
                         .foregroundStyle(palette.fg)
                     Text(verbatim: "\(NaraUsageFormatters.shortDayLabel(overview.rangeFrom)) – \(NaraUsageFormatters.shortDayLabel(overview.rangeTo))")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
-                }
-                if fallbackPartial {
-                    Text("가격을 모르는 모델은 합계에서 뺐어요.")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 }
@@ -974,18 +1238,6 @@ public struct NaraUsageContentView: View {
                     )
                 }
 
-                if !isTokens && isSlicePartial {
-                    Text("가격을 모르는 모델은 합계에서 뺐어요.")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
-                }
-                if Dictionary(grouping: overview.providerSummaries, by: { $0.provider.lowercased() })
-                    .values.contains(where: { Set($0.map(\.accountId)).count > 1 }) {
-                    Text("계정별 토큰·비용 집계는 아직 서버에서 제공되지 않아요.")
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
-                        .accessibilityIdentifier("nara-usage-account-breakdown-unavailable")
-                }
                 if !isTokens && overview.billedBySubscription {
                     Text("구독은 API 값으로 셈했어요.")
                         .font(AgentFlowFont.xxs)
@@ -995,6 +1247,16 @@ public struct NaraUsageContentView: View {
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 }
+            }
+            accountBreakdownSection(result: accountResult, palette: palette)
+            if NaraUsageMetricsNotice.shouldShowPartialHint(
+                isTokens: isTokens,
+                bodyHasPartial: bodyHasPartial,
+                accountHasPartial: accountResult.hasPartialUnpriced
+            ) {
+                Text("가격을 모르는 모델은 합계에서 뺐어요.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
             }
         }
         if hasRefreshError,
@@ -1015,6 +1277,27 @@ public struct NaraUsageContentView: View {
                 .font(AgentFlowFont.xxs.weight(.semibold))
                 .monospacedDigit()
                 .foregroundStyle(palette.fg2)
+        }
+    }
+
+    @ViewBuilder
+    private func accountBreakdownSection(
+        result: NaraUsageAccountBreakdown.Result,
+        palette: AgentFlowPalette
+    ) -> some View {
+        if !result.rows.isEmpty {
+            NaraUsageBreakdownCard(
+                providerName: "계정별",
+                totalLabel: result.totalLabel,
+                rows: result.rows.map { ($0.label, $0.value) },
+                showsBadge: false
+            )
+            .accessibilityIdentifier("nara-usage-account-breakdown")
+        } else if let message = result.emptyMessage {
+            Text(verbatim: message)
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
+                .accessibilityIdentifier("nara-usage-account-breakdown-unavailable")
         }
     }
 

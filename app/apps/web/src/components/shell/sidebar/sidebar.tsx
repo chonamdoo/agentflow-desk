@@ -10,8 +10,6 @@ import {
   FolderPlus,
   LayoutGrid,
   MessageSquare,
-  Pause,
-  Play,
   Plus,
   Search,
   Settings,
@@ -21,7 +19,6 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
 import { useAnsweringBotIds } from "@/components/bots/bot-chat-progress";
-import { useBotPauseConfirmation } from "@/components/bots/bot-pause-dialog";
 import type { BotApiSummaryRow } from "@/components/bots/bots-api";
 import { SectionLabel } from "@/components/common/bits";
 import { computeSidebarUsageAlert } from "@/components/nara/usage-overlay-model";
@@ -316,10 +313,6 @@ export function Sidebar({
     : allProjects;
   const { pinned, others } = fixedOrder ? { pinned: [], others: projects } : splitPinned(projects);
   const bots = botsQuery.data?.bots ?? [];
-  const { requestPause, pauseDialog } = useBotPauseConfirmation(
-    (id) => bots.find((bot) => bot.botId === id && bot.state !== "paused")?.displayName,
-    (id) => void patchSidebarBot(id, { state: "paused" }),
-  );
   const rooms = botsQuery.data?.rooms ?? [];
   const waitingBotIds = (useBotApprovals(enableLiveBots).data ?? []).map((card) => card.botId);
   const answering = useAnsweringBotIds();
@@ -633,6 +626,11 @@ export function Sidebar({
                         key={bot.botId}
                         to="/bots/$botId"
                         params={{ botId: bot.botId }}
+                        title={
+                          status === "paused"
+                            ? `${bot.displayName} · ${t("nav.botStatusPaused")}`
+                            : bot.displayName
+                        }
                         data-ctx-open={isCtxOpen ? "" : undefined}
                         onContextMenu={(event) => {
                           event.preventDefault();
@@ -953,16 +951,20 @@ export function Sidebar({
           {settingsRow}
         </div>
       )}
-      {pauseDialog}
       {botCtxMenu && (
         <DsContextMenu
           open
           x={botCtxMenu.x}
           y={botCtxMenu.y}
-          header={{ title: botCtxMenu.bot.displayName, subtitle: botCtxMenu.bot.botId }}
+          header={{
+            title: botCtxMenu.bot.displayName,
+            subtitle:
+              botCtxMenu.bot.state === "paused"
+                ? `${botCtxMenu.bot.botId} · ${t("nav.botStatusPaused")}`
+                : botCtxMenu.bot.botId,
+          }}
           entries={((): DsContextMenuEntry[] => {
             const target = botCtxMenu.bot;
-            const isPaused = target.state === "paused";
             const level = target.autonomyLevel ?? 0;
             return [
               {
@@ -1004,16 +1006,6 @@ export function Sidebar({
                 },
               },
               { kind: "separator" },
-              {
-                kind: "item",
-                id: "toggle-pause",
-                label: isPaused ? "다시 켜기" : "이 봇 멈추기",
-                icon: isPaused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />,
-                onSelect: () => {
-                  if (isPaused) void patchSidebarBot(target.botId, { state: "active" });
-                  else requestPause(target.botId);
-                },
-              },
               {
                 kind: "item",
                 id: "copy-id",

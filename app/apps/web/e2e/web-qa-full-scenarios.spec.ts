@@ -392,7 +392,7 @@ test("S-04: custom bot creation, pause/resume, and archive lifecycle", async ({ 
     await expect(page.getByTestId("bot-thread-view")).toContainText("멈춤");
     await expect(page.getByTestId("bot-run-prompt-input")).toHaveAttribute(
       "data-placeholder",
-      /\/resume/,
+      /봇 설정에서 다시 켤 수 있습니다/,
     );
 
     await toggleBtn.click();
@@ -401,7 +401,7 @@ test("S-04: custom bot creation, pause/resume, and archive lifecycle", async ({ 
     await expect(page.getByTestId("bot-run-prompt-input")).toBeEnabled();
     await expect(page.getByTestId("bot-run-prompt-input")).not.toHaveAttribute(
       "data-placeholder",
-      /\/resume/,
+      /봇 설정에서 다시 켤 수 있습니다/,
     );
   });
 

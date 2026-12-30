@@ -4,7 +4,7 @@ use gpui::{Div, ParentElement, ScrollHandle, Styled, div, px};
 use super::{centered_scroll, gallery_entries, sv};
 use crate::banners::{
     CHECK_ADOPT_HOST_COMMAND, FINISH_ADOPT_COMMAND, HOLD_EVERYTHING_COMMAND,
-    REMOTE_LOCAL_ONLY_BADGE, render_abort_request_banner, render_disconnect_banner,
+    REMOTE_LOCAL_ONLY_BADGE, render_abort_request_banner, render_connection_status_line,
     render_host_mode_banner, render_remote_attach_card, render_remote_local_only_badge,
     render_vm_runtime_notice,
 };
@@ -39,7 +39,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
     );
     stack_view(fx, "gallery-banners-typical", move |p| {
         vec![
-            render_disconnect_banner(&c, p, || {}),
+            render_connection_status_line(&c, None, false, p, || {}),
             render_host_mode_banner(&h, true, p, |_| {}, |_, _| {}),
             render_abort_request_banner(&a, true, p, |_, _| {}).map(inset_card),
             Some(render_vm_runtime_notice(
@@ -167,7 +167,7 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
     );
     stack_view(fx, "gallery-banners-long", move |p| {
         vec![
-            render_disconnect_banner(&c, p, || {}),
+            render_connection_status_line(&c, None, false, p, || {}),
             render_host_mode_banner(&h, true, p, |_| {}, |_, _| {}),
             render_abort_request_banner(&a, true, p, |_, _| {}).map(inset_card),
             Some(render_vm_runtime_notice(

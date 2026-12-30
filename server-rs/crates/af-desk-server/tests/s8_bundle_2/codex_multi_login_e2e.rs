@@ -1275,18 +1275,38 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
     .await;
     let sess_rec = sess_rec_resp["sessionId"].as_str().unwrap().to_string();
 
-    let (st_blocked_msg, _) = api(
+    for attempt in 0..2 {
+        let (st_blocked_msg, blocked_body) = api(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sess_rec}/messages"),
+            Some(json!({ "text": "BLOCKED_ON_MISMATCH" })),
+        )
+        .await;
+        assert_eq!(
+            st_blocked_msg,
+            StatusCode::CONFLICT,
+            "attempt {attempt}: {blocked_body}"
+        );
+        assert_eq!(
+            blocked_body["error"]["code"], "account_identity_unverified",
+            "attempt {attempt}: {blocked_body}"
+        );
+    }
+    let (_, after_mismatch_sess) = api(
         srv.port,
-        Method::POST,
-        &format!("/api/sessions/{sess_rec}/messages"),
-        Some(json!({ "text": "BLOCKED_ON_MISMATCH" })),
+        Method::GET,
+        &format!("/api/sessions/{sess_rec}"),
+        None,
     )
     .await;
-    assert_eq!(st_blocked_msg, StatusCode::OK);
-    let blocked_turn = wait_session_idle_after(srv.port, &sess_rec, 1).await;
     assert_eq!(
-        blocked_turn["turns"][0]["error"]["code"],
-        "account_identity_unverified"
+        after_mismatch_sess["turns"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0),
+        0,
+        "rejected mismatch sends must create 0 turns"
     );
     assert!(
         !exec_log.exists(),
@@ -1328,7 +1348,22 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
     let gen_after_refresh = recovered_probe["status"]["authGeneration"]
         .as_i64()
         .expect("authGeneration after refresh");
+    assert_eq!(
+        Some(gen_after_refresh),
+        recovered_probe["account"]["authGeneration"].as_i64(),
+        "status.authGeneration must match authoritative DB account.authGeneration"
+    );
     assert!(gen_after_refresh >= 2);
+    let refresh_windows = recovered_probe["status"]["quotaSnapshot"]["windows"]
+        .as_array()
+        .expect("windows after refresh");
+    assert!(
+        refresh_windows.iter().any(|w| {
+            w["authGeneration"].as_i64() == Some(gen_after_refresh)
+                && w["status"].as_str() != Some("stale")
+        }),
+        "freshly fetched quota windows must not be retired by refresh authGeneration bump: {recovered_probe}"
+    );
 
     fs::write(dir_rec.join("mode_auth_expired_turn"), "1").unwrap();
     let (st_exp_msg, _) = api(
@@ -1339,13 +1374,52 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
     )
     .await;
     assert_eq!(st_exp_msg, StatusCode::OK);
-    let exp_turn = wait_session_idle_after(srv.port, &sess_rec, 2).await;
-    assert_eq!(exp_turn["turns"][1]["error"]["code"], "auth_required");
+    let exp_turn = wait_session_idle_after(srv.port, &sess_rec, 1).await;
+    assert_eq!(exp_turn["turns"][0]["error"]["code"], "auth_required");
     let _ = fs::remove_file(dir_rec.join("mode_auth_expired_turn"));
     let exec_count_before_reauth = fs::read_to_string(&exec_log)
         .expect("exec log")
         .lines()
         .count();
+
+    for attempt in 0..2 {
+        let (st_login_req, body_login_req) = api(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sess_rec}/messages"),
+            Some(json!({ "text": "BLOCKED_AFTER_EXPIRED_TURN" })),
+        )
+        .await;
+        assert_eq!(
+            st_login_req,
+            StatusCode::CONFLICT,
+            "attempt {attempt}: {body_login_req}"
+        );
+        assert_eq!(
+            body_login_req["error"]["code"], "account_login_required",
+            "attempt {attempt}: {body_login_req}"
+        );
+    }
+    let (_, after_exp_reject) = api(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sess_rec}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        after_exp_reject["turns"].as_array().unwrap().len(),
+        1,
+        "expired login rejects must create 0 turns"
+    );
+    assert_eq!(
+        fs::read_to_string(&exec_log)
+            .expect("exec log")
+            .lines()
+            .count(),
+        exec_count_before_reauth,
+        "expired login rejects must run 0 CLI exec calls"
+    );
 
     seed_profile_login(
         &dir_rec,
@@ -1395,6 +1469,18 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
     .await;
     assert_eq!(right_reauth["status"]["verificationState"], "verified");
     assert_eq!(right_reauth["status"]["identitySubject"], "user-rec");
+    let gen_after_unverified_recovery = right_reauth["status"]["authGeneration"]
+        .as_i64()
+        .expect("authGeneration after unverified recovery");
+    assert_eq!(
+        Some(gen_after_unverified_recovery),
+        right_reauth["account"]["authGeneration"].as_i64(),
+        "probe reauth must keep status and DB authGeneration synced"
+    );
+    assert!(
+        gen_after_unverified_recovery >= gen_after_refresh,
+        "authGeneration must not regress below {gen_after_refresh}, got {gen_after_unverified_recovery}"
+    );
     assert_eq!(
         fs::read_to_string(&exec_log)
             .expect("exec log")
@@ -1402,6 +1488,201 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
             .count(),
         exec_count_before_reauth,
         "reauth recovery must trigger 0 auto-resent turns until user retries"
+    );
+    let (_, after_reauth_sess) = api(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sess_rec}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        after_reauth_sess["turns"].as_array().unwrap().len(),
+        1,
+        "reauth recovery must not create duplicate turns"
+    );
+
+    let (st_after_reauth, after_reauth_body) = api(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sess_rec}/messages"),
+        Some(json!({ "text": "AFTER_REAUTH_OK" })),
+    )
+    .await;
+    assert_eq!(
+        st_after_reauth,
+        StatusCode::OK,
+        "send after reauth failed: {after_reauth_body}"
+    );
+    let reauth_turn = wait_session_idle_after(srv.port, &sess_rec, 2).await;
+    assert_eq!(
+        reauth_turn["turns"][1]["status"], "completed",
+        "{reauth_turn}"
+    );
+    let reauth_items = serde_json::to_string(&reauth_turn["items"]).expect("reauth items");
+    assert!(
+        reauth_items.contains("reply-from-user-rec-api-absent"),
+        "reauth_items={reauth_items}"
+    );
+    assert_eq!(
+        fs::read_to_string(&exec_log)
+            .expect("exec log")
+            .lines()
+            .count(),
+        exec_count_before_reauth + 1,
+        "post-reauth send must run exactly 1 CLI exec without duplicates"
+    );
+
+    fs::write(dir_rec.join("mode_auth_expired_turn"), "1").unwrap();
+    let (st_reexp, _) = api(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sess_rec}/messages"),
+        Some(json!({ "text": "EXPIRED_TURN_2" })),
+    )
+    .await;
+    assert_eq!(st_reexp, StatusCode::OK);
+    let reexp_turn = wait_session_idle_after(srv.port, &sess_rec, 3).await;
+    assert_eq!(reexp_turn["turns"][2]["error"]["code"], "auth_required");
+    let _ = fs::remove_file(dir_rec.join("mode_auth_expired_turn"));
+    let exec_count_after_reexp = fs::read_to_string(&exec_log)
+        .expect("exec log after reexp")
+        .lines()
+        .count();
+
+    for attempt in 0..2 {
+        let (st_reexp_block, body_reexp_block) = api(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sess_rec}/messages"),
+            Some(json!({ "text": "BLOCKED_AFTER_REEXPIRE" })),
+        )
+        .await;
+        assert_eq!(
+            st_reexp_block,
+            StatusCode::CONFLICT,
+            "attempt {attempt}: {body_reexp_block}"
+        );
+        assert_eq!(
+            body_reexp_block["error"]["code"], "account_login_required",
+            "attempt {attempt}: {body_reexp_block}"
+        );
+    }
+    let (_, after_reexp_reject) = api(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sess_rec}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        after_reexp_reject["turns"].as_array().unwrap().len(),
+        3,
+        "re-expired login rejects must create 0 turns"
+    );
+    assert_eq!(
+        fs::read_to_string(&exec_log)
+            .expect("exec log after reexp reject")
+            .lines()
+            .count(),
+        exec_count_after_reexp,
+        "re-expired login rejects must run 0 CLI exec calls"
+    );
+
+    let (_, right_reauth_2) = api(
+        srv.port,
+        Method::POST,
+        "/api/provider-accounts/acc-codex-rec/probe",
+        None,
+    )
+    .await;
+    assert_eq!(right_reauth_2["status"]["verificationState"], "verified");
+    let gen_after_bodyless_reauth = right_reauth_2["status"]["authGeneration"]
+        .as_i64()
+        .expect("authGeneration after bodyless reauth from needs_login");
+    assert_eq!(
+        Some(gen_after_bodyless_reauth),
+        right_reauth_2["account"]["authGeneration"].as_i64(),
+        "bodyless probe reauth from needs_login must sync DB authGeneration"
+    );
+    assert!(
+        gen_after_bodyless_reauth > gen_after_unverified_recovery,
+        "bodyless probe reauth from needs_login must advance DB authGeneration beyond {gen_after_unverified_recovery}, got {gen_after_bodyless_reauth}"
+    );
+
+    fs::write(dir_rec.join("mode_auth_expired_turn"), "1").unwrap();
+    let (st_reexp_2, _) = api(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sess_rec}/messages"),
+        Some(json!({ "text": "EXPIRED_TURN_3" })),
+    )
+    .await;
+    assert_eq!(st_reexp_2, StatusCode::OK);
+    let reexp_turn_2 = wait_session_idle_after(srv.port, &sess_rec, 4).await;
+    assert_eq!(reexp_turn_2["turns"][3]["error"]["code"], "auth_required");
+    let _ = fs::remove_file(dir_rec.join("mode_auth_expired_turn"));
+    let exec_count_after_reexp_2 = fs::read_to_string(&exec_log)
+        .expect("exec log after reexp 2")
+        .lines()
+        .count();
+
+    for attempt in 0..2 {
+        let (st_reexp_block_2, body_reexp_block_2) = api(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sess_rec}/messages"),
+            Some(json!({ "text": "BLOCKED_AFTER_BODYLESS_REAUTH_REEXPIRE" })),
+        )
+        .await;
+        assert_eq!(
+            st_reexp_block_2,
+            StatusCode::CONFLICT,
+            "attempt {attempt}: {body_reexp_block_2}"
+        );
+        assert_eq!(
+            body_reexp_block_2["error"]["code"], "account_login_required",
+            "attempt {attempt}: {body_reexp_block_2}"
+        );
+    }
+    let (_, after_reexp_reject_2) = api(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sess_rec}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        after_reexp_reject_2["turns"].as_array().unwrap().len(),
+        4,
+        "re-expired login after bodyless reauth must create 0 turns"
+    );
+    assert_eq!(
+        fs::read_to_string(&exec_log)
+            .expect("exec log after reexp 2 reject")
+            .lines()
+            .count(),
+        exec_count_after_reexp_2,
+        "re-expired login after bodyless reauth must run 0 CLI exec calls"
+    );
+
+    let (_, right_reauth_3) = api(
+        srv.port,
+        Method::POST,
+        "/api/provider-accounts/acc-codex-rec/probe",
+        None,
+    )
+    .await;
+    assert_eq!(right_reauth_3["status"]["verificationState"], "verified");
+    assert_eq!(
+        right_reauth_3["status"]["authGeneration"].as_i64(),
+        right_reauth_3["account"]["authGeneration"].as_i64()
+    );
+    assert!(
+        right_reauth_3["status"]["authGeneration"]
+            .as_i64()
+            .unwrap_or(0)
+            > gen_after_bodyless_reauth
     );
 
     fs::write(dir_rec.join("mode_late_stale_auth_turn"), "1").unwrap();
@@ -1429,9 +1710,9 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
     .await;
     assert_eq!(mid_refresh["status"]["verificationState"], "verified");
     let _ = fs::remove_file(dir_rec.join("hold_gate"));
-    let stale_turn = wait_session_idle_after(srv.port, &sess_rec, 3).await;
+    let stale_turn = wait_session_idle_after(srv.port, &sess_rec, 5).await;
     assert_eq!(
-        stale_turn["turns"][2]["error"]["code"],
+        stale_turn["turns"][4]["error"]["code"],
         "auth_generation_stale"
     );
     let _ = fs::remove_file(dir_rec.join("mode_late_stale_auth_turn"));

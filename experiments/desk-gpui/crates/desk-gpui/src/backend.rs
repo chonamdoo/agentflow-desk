@@ -4185,7 +4185,15 @@ impl BackendController {
             };
             let mut found_pid = None;
             let resolved = if let (Some(url), Some(token)) = (&args.url, &explicit_token) {
-                explicit_local_connection(url, token).await
+                match DeskClient::probe_health(url).await {
+                    Ok(health) if health.ok => explicit_local_connection(url, token).await,
+                    Ok(_) => Ok(ResolvedConnection::DiscoveryFailed {
+                        error: format!("server health check returned ok=false: {url}"),
+                    }),
+                    Err(err) => Ok(ResolvedConnection::DiscoveryFailed {
+                        error: err.to_string(),
+                    }),
+                }
             } else {
                 let launch_opts = launch_options_from_args(&args);
                 match ensure_local_desk_running(&launch_opts).await {
@@ -21577,6 +21585,8 @@ Idle: 2
         let file = DiffFile {
             path: "a.rs".to_string(),
             previous_path: None,
+            session_path: None,
+            project_path: None,
             change: DiffChange::Modify,
             additions: 1,
             deletions: 0,

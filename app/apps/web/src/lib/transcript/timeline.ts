@@ -57,7 +57,13 @@ const CARD_KINDS = new Set<Item["kind"]>([
   "error",
 ]);
 
-const OWN_CARD_ERRORS = new Set(["account_unavailable", "auth_required", "usage_limit_reached"]);
+const OWN_CARD_ERRORS = new Set([
+  "account_unavailable",
+  "account_login_required",
+  "account_identity_unverified",
+  "auth_required",
+  "usage_limit_reached",
+]);
 
 /** True for a hook run that failed or blocked something: it gets a row of its own. */
 export function hookStandsOut(run: HookRun): boolean {
@@ -208,7 +214,12 @@ export function buildTimeline(
     } else if (item.kind === "error" && OWN_CARD_ERRORS.has(item.error.code ?? "")) {
       const latest =
         state.rootThreadId === threadId && state.threads[threadId]?.turnIds.at(-1) === turnId;
-      if (item.error.code === "account_unavailable" && !latest) {
+      if (
+        (item.error.code === "account_unavailable" ||
+          item.error.code === "account_login_required" ||
+          item.error.code === "account_identity_unverified") &&
+        !latest
+      ) {
         rows.push({ key: item.id, type: "card", item });
         continue;
       }

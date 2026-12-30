@@ -3421,22 +3421,47 @@ public struct FollowupsSettingsDTO: Codable, Sendable {
     }
 }
 
+public struct ModelsSettingsDTO: Codable, Sendable {
+    public let hidden: [String: [String]]?
+
+    public init(hidden: [String: [String]]? = nil) {
+        self.hidden = hidden
+    }
+
+    public var domain: ModelPreferences {
+        var cleanHidden: [String: [String]] = [:]
+        for (provider, ids) in hidden ?? [:] {
+            let key = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            var seen = Set<String>()
+            let values = ids.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+            if !key.isEmpty && !values.isEmpty {
+                cleanHidden[key] = values
+            }
+        }
+        return ModelPreferences(hidden: cleanHidden)
+    }
+}
+
 public struct DeskSettingsDTO: Codable, Sendable {
     public let providers: ProvidersSettingsDTO?
     public let mobile: MobileSettingsDTO?
     public let compaction: CompactionSettingsDTO?
     public let followups: FollowupsSettingsDTO?
+    public let models: ModelsSettingsDTO?
 
     public init(
         providers: ProvidersSettingsDTO? = nil,
         mobile: MobileSettingsDTO? = nil,
         compaction: CompactionSettingsDTO? = nil,
-        followups: FollowupsSettingsDTO? = nil
+        followups: FollowupsSettingsDTO? = nil,
+        models: ModelsSettingsDTO? = nil
     ) {
         self.providers = providers
         self.mobile = mobile
         self.compaction = compaction
         self.followups = followups
+        self.models = models
     }
 }
 

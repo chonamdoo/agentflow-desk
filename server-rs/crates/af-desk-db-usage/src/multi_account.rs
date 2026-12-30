@@ -521,6 +521,12 @@ pub trait MultiAccountExt {
         id: &str,
         min_generation: i64,
     ) -> Result<i64, DbError>;
+    fn bump_provider_account_auth_generation_if_eq(
+        &self,
+        id: &str,
+        expected_generation: i64,
+        min_generation: i64,
+    ) -> Result<Option<i64>, DbError>;
     fn clear_account_from_project_defaults(&self, account_id: &str) -> Result<usize, DbError>;
     fn has_pending_session_tool_approval(&self, session_id: &str) -> Result<bool, DbError>;
     fn get_session_account_version(&self, session_id: &str) -> Result<i64, DbError>;
@@ -602,6 +608,34 @@ pub fn assert_provider_account_idle_on_tx(
     Ok(())
 }
 
+fn bump_provider_account_auth_generation_on_tx(
+    tx: &Connection,
+    aid: &str,
+    cur: i64,
+    min_generation: i64,
+    now: &str,
+) -> Result<i64, DbError> {
+    let epoch = if table_exists_on_conn(tx, "provider_account_auth_epochs")? {
+        tx.query_row(
+            "SELECT last_generation FROM provider_account_auth_epochs WHERE account_id = ?1 LIMIT 1",
+            [aid],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    let next = cur.max(epoch).saturating_add(1).max(2).max(min_generation);
+    tx.execute(
+        "UPDATE provider_accounts SET auth_generation = ?1, updated_at = ?2 WHERE id = ?3",
+        params![next, now, aid],
+    )?;
+    record_provider_account_auth_epoch_on_conn(tx, aid, next)?;
+    retire_rate_limit_windows_on_tx(tx, aid, Some(next), "auth_generation_changed")?;
+    Ok(next)
+}
+
 impl MultiAccountExt for DbHandle {
     fn bump_provider_account_auth_generation(&self, id: &str) -> Result<i64, DbError> {
         self.bump_provider_account_auth_generation_at_least(id, 0)
@@ -629,29 +663,36 @@ impl MultiAccountExt for DbHandle {
                         message: format!("No provider account {aid}"),
                     });
                 };
-                let epoch = if table_exists_on_conn(tx, "provider_account_auth_epochs")? {
-                    tx.query_row(
-                        "SELECT last_generation FROM provider_account_auth_epochs WHERE account_id = ?1 LIMIT 1",
+                bump_provider_account_auth_generation_on_tx(tx, &aid, cur, min_generation, &now)
+            })
+        })
+    }
+
+    fn bump_provider_account_auth_generation_if_eq(
+        &self,
+        id: &str,
+        expected_generation: i64,
+        min_generation: i64,
+    ) -> Result<Option<i64>, DbError> {
+        let aid = id.to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let current: Option<(i64, Option<String>)> = tx
+                    .query_row(
+                        "SELECT auth_generation, archived_at FROM provider_accounts WHERE id = ?1 LIMIT 1",
                         [&aid],
-                        |r| r.get::<_, i64>(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
-                    .optional()?
-                    .unwrap_or(0)
-                } else {
-                    0
+                    .optional()?;
+                let Some((cur, archived_at)) = current else {
+                    return Ok(None);
                 };
-                let next = cur
-                    .max(epoch)
-                    .saturating_add(1)
-                    .max(2)
-                    .max(min_generation);
-                tx.execute(
-                    "UPDATE provider_accounts SET auth_generation = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![next, now, aid],
-                )?;
-                record_provider_account_auth_epoch_on_conn(tx, &aid, next)?;
-                retire_rate_limit_windows_on_tx(tx, &aid, Some(next), "auth_generation_changed")?;
-                Ok(next)
+                if archived_at.is_some() || cur != expected_generation {
+                    return Ok(None);
+                }
+                bump_provider_account_auth_generation_on_tx(tx, &aid, cur, min_generation, &now)
+                    .map(Some)
             })
         })
     }

@@ -33,6 +33,32 @@ pub fn persist_probe_entry(data_dir: &Path, account_id: &str, snapshot: &Account
     }
 }
 
+pub fn update_probe_quota_status_if_ready(
+    data_dir: &Path,
+    account_id: &str,
+    expected_generation: i64,
+    quota_status: &str,
+) -> bool {
+    let _guard = PROBE_CACHE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let mut map = read_probes_map(data_dir);
+    let Some(entry) = map.get_mut(account_id) else {
+        return false;
+    };
+    if entry.auth_generation != Some(expected_generation)
+        || entry.auth_state != "ready"
+        || entry.effective_verification_state() != "verified"
+    {
+        return false;
+    }
+    entry.quota_status = Some(quota_status.to_string());
+    serde_json::to_vec_pretty(&map).ok().is_some_and(|encoded| {
+        write_private_json_file(data_dir, PROBE_CACHE_FILE_NAME, &encoded).is_ok()
+    })
+}
+
 pub fn mark_probe_billing_inactive_if_not_stale(
     data_dir: &Path,
     account_id: &str,
@@ -504,6 +530,48 @@ mod tests {
         let disk =
             std::fs::read_to_string(dir.join(super::PROBE_CACHE_FILE_NAME)).expect("read json");
         assert!(!disk.contains(secret), "secret leaked on disk: {disk}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_probe_quota_status_if_ready_skips_needs_login_and_stale_generation() {
+        let dir = std::env::temp_dir().join(format!("af-probe-quota-{}", super::new_uuid()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut ready = super::AccountProbeSnapshot::ready(None);
+        ready.auth_generation = Some(2);
+        super::persist_probe_entry(&dir, "acc-q", &ready);
+        assert!(super::update_probe_quota_status_if_ready(
+            &dir, "acc-q", 2, "ok"
+        ));
+        assert_eq!(
+            super::read_probes_map(&dir)["acc-q"]
+                .quota_status
+                .as_deref(),
+            Some("ok")
+        );
+        assert!(!super::update_probe_quota_status_if_ready(
+            &dir, "acc-q", 1, "stale"
+        ));
+        assert_eq!(
+            super::read_probes_map(&dir)["acc-q"]
+                .quota_status
+                .as_deref(),
+            Some("ok")
+        );
+
+        let mut needs_login =
+            super::AccountProbeSnapshot::needs_login(None, None, "login required".to_string());
+        needs_login.auth_generation = Some(2);
+        super::persist_probe_entry(&dir, "acc-q", &needs_login);
+        assert!(!super::update_probe_quota_status_if_ready(
+            &dir, "acc-q", 2, "ok"
+        ));
+        let after = super::read_probes_map(&dir)["acc-q"].clone();
+        assert_eq!(after.auth_state, "needs_login");
+        assert_eq!(after.verification_state.as_deref(), Some("needs_login"));
+        assert_eq!(after.quota_status, None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

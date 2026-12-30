@@ -108,7 +108,7 @@ describe("composer skill & command menu", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it("executes /pause, /resume, /status, /skills locally without postBotRun, keeps /skill:<name> [args] runnable, and normalizes claude-code provider", async () => {
+  it("executes /status and /skills locally without postBotRun, treats /pause as normal text, blocks /resume while paused, keeps /skill:<name> [args] runnable, and normalizes claude-code provider", async () => {
     const onRunBot = vi.fn();
     const onToggleBotState = vi.fn();
     const listProjectSlashCommands = vi.fn<CodeDenClient["listProjectSlashCommands"]>(
@@ -159,19 +159,19 @@ describe("composer skill & command menu", () => {
 
     setComposerText(input, "/pause");
     fireEvent.submit(form);
-    expect(onToggleBotState).toHaveBeenCalledWith("bot-skill-1", "paused");
-    expect(onRunBot).not.toHaveBeenCalled();
+    expect(onToggleBotState).not.toHaveBeenCalled();
+    expect(onRunBot).toHaveBeenCalledWith("bot-skill-1", "/pause");
 
     setComposerText(input, "/status");
     fireEvent.submit(form);
     expect(screen.getByTestId("bot-status-summary-panel")).toBeTruthy();
-    expect(onRunBot).not.toHaveBeenCalled();
+    expect(onRunBot).toHaveBeenCalledTimes(1);
 
     setComposerText(input, "/skills");
     fireEvent.submit(form);
     const skillsPanel = screen.getByTestId("bot-skills-panel");
     expect(skillsPanel.textContent).toContain("/skill:status-brief");
-    expect(onRunBot).not.toHaveBeenCalled();
+    expect(onRunBot).toHaveBeenCalledTimes(1);
 
     setComposerText(input, "/skill:status-brief check today");
     fireEvent.submit(form);
@@ -199,13 +199,13 @@ describe("composer skill & command menu", () => {
     setComposerText(pausedInput, "regular prompt");
     expect(pausedSubmit.disabled).toBe(true);
     fireEvent.submit(screen.getByTestId("bot-run-form"));
-    expect(onRunBot).toHaveBeenCalledTimes(1);
+    expect(onRunBot).toHaveBeenCalledTimes(2);
 
     setComposerText(pausedInput, "/resume");
-    expect(pausedSubmit.disabled).toBe(false);
+    expect(pausedSubmit.disabled).toBe(true);
     fireEvent.submit(screen.getByTestId("bot-run-form"));
-    expect(onToggleBotState).toHaveBeenCalledWith("bot-skill-1", "active");
-    expect(onRunBot).toHaveBeenCalledTimes(1);
+    expect(onToggleBotState).not.toHaveBeenCalled();
+    expect(onRunBot).toHaveBeenCalledTimes(2);
   });
 
   it("supports ArrowUp/ArrowDown wrap, Tab completion, IME isComposing & modifier guards, draft-preserving `/`, Escape -> `/` reopen, and active index clamping", async () => {
