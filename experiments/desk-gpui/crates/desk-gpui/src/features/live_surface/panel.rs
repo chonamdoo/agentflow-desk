@@ -2146,10 +2146,10 @@ impl LiveSurfacePanel {
         });
 
         let capture_feedback_banner = self.capture_feedback.as_ref().map(|(msg, is_error)| {
-            let (bg_color, border_color) = if *is_error {
-                (rgba(palette.refusal), rgb(palette.failed))
+            let (border_color, text_color) = if *is_error {
+                (rgb(palette.failed), rgb(palette.failed))
             } else {
-                (rgb(palette.s2), rgb(palette.border_subtle))
+                (rgb(palette.border_subtle), rgb(palette.text_primary))
             };
             div()
                 .id("live-surface-capture-notice")
@@ -2157,11 +2157,11 @@ impl LiveSurfacePanel {
                 .flex_shrink_0()
                 .px(px(space::S3U))
                 .py(px(space::S1_5U))
-                .bg(bg_color)
+                .bg(rgb(palette.s2))
                 .border_b_1()
                 .border_color(border_color)
                 .text_size(px(type_scale::XS2))
-                .text_color(rgb(palette.text_primary))
+                .text_color(text_color)
                 .child(msg.clone())
         });
 
