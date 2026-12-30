@@ -18,8 +18,8 @@ use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
     SessionRecord, UsageInitiatorKind, is_placeholder_session_cwd,
     is_resume_poisoning_failure_code, is_retryable_failure_code, normalize_autonomy_level,
-    normalize_provider_id, read_sessions_settings, read_settings_json,
-    resolve_session_cwd_from_project, worktree_path_covers_cwd,
+    normalize_provider_id, read_settings_json, resolve_session_cwd_from_project,
+    worktree_path_covers_cwd,
 };
 use af_protocol::policy::resolve_path_for_policy_strict;
 use af_redact::{
@@ -12855,7 +12855,9 @@ pub fn spawn_session_turn_with_provenance(
             }
         }
         let auto_retry_delays = resolve_session_auto_retry_delays(&state);
-        if !selection_pinned && read_sessions_settings(&read_settings_json(&data_dir)).auto_retry {
+        if !selection_pinned
+            && crate::session_extensions::auto_retry_setting(&data_dir).unwrap_or(false)
+        {
             for delay in auto_retry_delays {
                 let Some(Err(ref err)) = maybe_outcome else {
                     break;
@@ -12874,6 +12876,9 @@ pub fn spawn_session_turn_with_provenance(
                 };
                 if sleep_cancelled {
                     maybe_outcome = None;
+                    break;
+                }
+                if !crate::session_extensions::auto_retry_setting(&data_dir).unwrap_or(false) {
                     break;
                 }
                 if has_one_shot_quotes {

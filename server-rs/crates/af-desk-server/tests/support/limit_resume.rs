@@ -1067,3 +1067,113 @@ async fn a_chat_that_keeps_hitting_the_limit_stops_after_three_resumes() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn settings_read_error_holds_limit_resume_and_recovers_with_rechecks() {
+    let id = SupportedProvider::ALL[0].id();
+    let id2 = SupportedProvider::ALL[1].id();
+    let id3 = SupportedProvider::ALL[2].id();
+    let desk = Desk::start("limit-settings-err").await;
+    let settings_path = desk.root.join("data").join("settings.json");
+    let used_account = desk.register_account(id3);
+
+    desk.limit_until(Some(in_one_hour()));
+    let sid_ok = desk.scheduled_chat(id).await;
+    let sid_off = desk.scheduled_chat(id).await;
+    let sid_interrupted = desk.scheduled_chat(id).await;
+    let sid_expired = desk.scheduled_chat(id).await;
+    let sid_policy = desk.scheduled_chat(id2).await;
+    let sid_account = desk.scheduled_chat(id3).await;
+
+    let mut recovered: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).expect("read original settings"))
+            .expect("parse original settings");
+
+    let sid_new_while_broken = desk.held_chat(id).await;
+    fs::write(&settings_path, "{").expect("break settings during provider call");
+    desk.release(&sid_new_while_broken).await;
+    let detail = desk.detail(&sid_new_while_broken).await;
+    assert_eq!(
+        detail["session"]["limitResume"]["state"], "not_scheduled",
+        "{detail}"
+    );
+    assert_eq!(
+        detail["session"]["limitResume"]["reason"], "policy_denied",
+        "{detail}"
+    );
+    assert_eq!(
+        fs::read_to_string(&settings_path).expect("read broken settings"),
+        "{"
+    );
+
+    desk.lift_limit();
+    let ran = desk.turns_run();
+    desk.make_due(&sid_ok, TimeDelta::minutes(1));
+    desk.make_due(&sid_off, TimeDelta::minutes(1));
+    desk.srv.notify_limit_resume_loop();
+    tokio::time::sleep(QUIET).await;
+    for sid in [&sid_ok, &sid_off] {
+        assert_eq!(turn_statuses(&desk.detail(sid).await), ["failed"], "{sid}");
+        assert_eq!(desk.limit_resume(sid).await["state"], "scheduled", "{sid}");
+    }
+    assert_eq!(desk.turns_run(), ran);
+    assert_eq!(
+        fs::read_to_string(&settings_path).expect("still broken settings"),
+        "{"
+    );
+
+    desk.act(&sid_interrupted, "interrupt", json!({})).await;
+    desk.make_due(&sid_expired, TimeDelta::hours(25));
+    desk.db()
+        .update_provider_account(&used_account, &json!({ "enabled": false }))
+        .expect("disable account while held");
+
+    desk.edit_reservation(&sid_ok, &resume_at(TimeDelta::hours(-1)));
+    let mut off_settings = recovered.clone();
+    off_settings["sessions"]["autoRetry"] = json!(false);
+    fs::write(&settings_path, off_settings.to_string()).expect("restore off settings");
+    desk.assert_never_resumes(&sid_off, "setting_off", "recover-off")
+        .await;
+    assert_eq!(desk.turns_run(), ran);
+
+    recovered.as_object_mut().unwrap().remove("sessions");
+    recovered["providers"]["disabled"] = json!([id2]);
+    recovered["providers"]["autoSwitchOnLimit"] = json!(false);
+    fs::write(&settings_path, recovered.to_string()).expect("restore recovered settings");
+    desk.make_due(&sid_ok, TimeDelta::minutes(1));
+    desk.make_due(&sid_policy, TimeDelta::minutes(1));
+    desk.make_due(&sid_account, TimeDelta::minutes(1));
+
+    desk.assert_resumes(&sid_ok, "recover-on").await;
+    assert_eq!(desk.turns_run(), ran + 1);
+    desk.assert_none_resume(&[
+        (
+            sid_new_while_broken.as_str(),
+            "policy_denied",
+            "intake-broken",
+        ),
+        (sid_off.as_str(), "setting_off", "recover-off-stays-off"),
+        (sid_policy.as_str(), "policy_denied", "recover-policy"),
+        (sid_interrupted.as_str(), "stopped", "recover-interrupted"),
+        (sid_expired.as_str(), "expired", "recover-expired"),
+        (sid_account.as_str(), "account_changed", "recover-account"),
+    ])
+    .await;
+    assert_eq!(
+        turn_statuses(&desk.detail(&sid_ok).await),
+        ["failed", "completed"]
+    );
+    assert_eq!(desk.turns_run(), ran + 1);
+
+    if settings_path.exists() {
+        fs::remove_file(&settings_path).expect("remove settings for fresh install");
+    }
+    desk.limit_until(Some(in_one_hour()));
+    let sid_fresh = desk.scheduled_chat(id).await;
+    fs::remove_file(&settings_path).expect("missing settings at resume");
+    desk.lift_limit();
+    desk.make_due(&sid_fresh, TimeDelta::minutes(1));
+    desk.assert_resumes(&sid_fresh, "fresh-default-on").await;
+
+    desk.stop().await;
+}
