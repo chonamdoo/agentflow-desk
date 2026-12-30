@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    ThemeMode, ThemePalette, border, component_size, nara_layout, opacity, radius, space,
+    ThemeMode, ThemePalette, border, component_size, dim, nara_layout, opacity, radius, space,
     type_scale,
 };
 
@@ -1438,6 +1438,14 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                     scroll_region = scroll_region.child(well);
                 }
                 card_base.child(scroll_region).child(footer)
+            } else if props.window_height.is_finite()
+                && props.window_height > 0.0
+                && props.window_height < dim::legacy::D600
+            {
+                if let Some(well) = well_el {
+                    body_col = body_col.child(well);
+                }
+                card_base.child(body_col).child(footer)
             } else {
                 let mut card = card_base.child(body_col);
                 if let Some(well) = well_el {

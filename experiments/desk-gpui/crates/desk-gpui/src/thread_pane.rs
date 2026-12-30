@@ -2728,6 +2728,7 @@ pub struct ThreadPane {
     pub pending_approvals: Vec<InboxItemView>,
     pub folded_approvals: Vec<FoldedApprovalRecord>,
     pub pending_approvals_collapsed: bool,
+    pub pending_approvals_toggle_focus: FocusHandle,
     pending_approvals_check_after_send: std::cell::Cell<Option<usize>>,
     tool_approvals: ToolApprovals,
     pub(crate) secret_requests: Entity<SecretRequestCard>,
@@ -2747,7 +2748,7 @@ pub struct ThreadPane {
     on_queue_edit: Option<QueueEditHandler>,
     on_queue_delete: Option<QueueMessageHandler>,
     cursor_blink: CursorBlink,
-    list_state: ListState,
+    pub(crate) list_state: ListState,
     pub(crate) approvals_scroll_handle: ScrollHandle,
     unread_message_id: Option<String>,
     composer_tools_open: bool,
@@ -3096,6 +3097,7 @@ impl ThreadPane {
             pending_approvals: Vec::new(),
             folded_approvals: Vec::new(),
             pending_approvals_collapsed: false,
+            pending_approvals_toggle_focus: cx.focus_handle().tab_stop(true),
             pending_approvals_check_after_send: std::cell::Cell::new(None),
             tool_approvals: ToolApprovals::default(),
             secret_requests,
@@ -3920,7 +3922,7 @@ impl ThreadPane {
         let has_approval =
             self.has_tool_approval_surface() || !self.pending_approvals.is_empty();
         if !self.work_items_expanded
-            && ((viewport_height < crate::theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
+            && ((viewport_height < crate::theme::dim::legacy::D600
                 && (has_qdock || has_approval))
                 || (viewport_height < crate::theme::nara_layout::SIDEBAR_FOOTER_FOLD_HEIGHT_PX
                     && has_qdock
@@ -10647,7 +10649,7 @@ impl ThreadPane {
         self.open_search(window, cx);
     }
 
-    fn pending_scroll_into_send_check(&self) {
+    pub(crate) fn pending_scroll_into_send_check(&self) {
         if !self.pending_approvals_collapsed && !self.approval_cards().is_empty() {
             let user_count = self
                 .items
@@ -14838,7 +14840,7 @@ impl Render for ThreadPane {
             let viewport_h = f32::from(window.viewport_size().height);
             let suppress_redundant_working_card = !sheet_replaces_top_subagent_panel
                 && login.is_none()
-                && ((viewport_h < crate::theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
+                && ((viewport_h < crate::theme::dim::legacy::D600
                     && (self.question_dock.active_payload.is_some()
                         || self.has_tool_approval_surface()
                         || !self.pending_approvals.is_empty()))
@@ -15543,7 +15545,13 @@ impl Render for ThreadPane {
             window_height < crate::theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX;
         let short_height =
             window_height < crate::theme::nara_layout::SIDEBAR_FOOTER_FOLD_HEIGHT_PX;
-        let pin_qdock_stack = compact_short_height;
+        let pin_qdock_stack = window_height < crate::theme::dim::legacy::D600;
+        let approval_cards = self.approval_cards();
+        let has_pending_approval_cards = !approval_cards.is_empty();
+        let stack_both_cards = window_height < crate::theme::dim::legacy::D600
+            && active_question_payload.is_some()
+            && subagent_layout.is_none()
+            && has_pending_approval_cards;
         let short_stack_with_qdock = short_height
             && !compact_short_height
             && active_question_payload.is_some()
@@ -15597,7 +15605,7 @@ impl Render for ThreadPane {
                 palette,
             ))
             .into_any_element();
-        let composer_or_dock = if let Some(payload) = active_question_payload {
+        let (composer_or_dock, stacked_qdock_slot) = if let Some(payload) = active_question_payload {
             let lock = self.question_dock_edit_lock();
             let draft = self.question_dock.draft_for(&payload.key);
             let scroll_handle = self.question_dock.scroll_handle(&payload.key);
@@ -15661,31 +15669,16 @@ impl Render for ThreadPane {
                 )
                 .child(qdock_field)
                 .into_any_element();
-            div()
-                .id("thread-question-and-composer-stack")
+            let qdock_slot_div = div()
+                .id("qdock-slot")
                 .w_full()
-                .min_w(px(0.0))
-                .when(pin_qdock_stack, |el| el.flex_shrink_0())
-                .when(!pin_qdock_stack, |el| el.flex_shrink())
+                .when(pin_qdock_stack || stack_both_cards, |el| el.flex_shrink_0())
+                .when(!pin_qdock_stack && !stack_both_cards, |el| el.flex_shrink())
                 .min_h(px(0.0))
                 .flex()
                 .flex_col()
-                .gap(px(if compact_short_height {
-                    space::S1U
-                } else {
-                    space::S2U
-                }))
+                .overflow_hidden()
                 .child(
-                    div()
-                        .id("qdock-slot")
-                        .w_full()
-                        .when(pin_qdock_stack, |el| el.flex_shrink_0())
-                        .when(!pin_qdock_stack, |el| el.flex_shrink())
-                        .min_h(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .child(
                     crate::ui_components::nara::render_question_dock(
                         crate::ui_components::nara::QuestionDockRenderProps {
                             payload: &payload,
@@ -15727,14 +15720,36 @@ impl Render for ThreadPane {
                             palette,
                         },
                     ),
-                ))
-                .child(normal_composer_card)
-                .into_any_element()
+                );
+            if stack_both_cards {
+                (normal_composer_card, Some(qdock_slot_div.into_any_element()))
+            } else {
+                (
+                    div()
+                        .id("thread-question-and-composer-stack")
+                        .w_full()
+                        .min_w(px(0.0))
+                        .when(pin_qdock_stack, |el| el.flex_shrink_0())
+                        .when(!pin_qdock_stack, |el| el.flex_shrink())
+                        .min_h(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(if compact_short_height {
+                            space::S1U
+                        } else {
+                            space::S2U
+                        }))
+                        .child(qdock_slot_div)
+                        .child(normal_composer_card)
+                        .into_any_element(),
+                    None,
+                )
+            }
         } else {
-            normal_composer_card
+            (normal_composer_card, None)
         };
 
-        let approval_cards = self.approval_cards();
+        let mut stacked_approvals_row: Option<gpui::AnyElement> = None;
         let tool_load_notice = self.tool_approvals.load_notice();
         if !self.folded_approvals.is_empty()
             || !approval_cards.is_empty()
@@ -15804,6 +15819,7 @@ impl Render for ThreadPane {
                             .child(
                                 div()
                                     .id("thread-pending-approvals-toggle")
+                                    .track_focus(&self.pending_approvals_toggle_focus)
                                     .tab_index(0)
                                     .flex_shrink_0()
                                     .min_h(px(component_size::CONTROL_SM))
@@ -15995,16 +16011,30 @@ impl Render for ThreadPane {
             let approvals_row = div()
                 .id("thread-pending-approvals-dock")
                 .w_full()
-                .when(short_stack_with_qdock, |dock| {
+                .when(stack_both_cards, |dock| {
+                    dock.flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .max_h(px(
+                            crate::theme::nara_layout::QUESTION_DOCK_HEADER_RESERVE_PX + space::S4U
+                        ))
+                })
+                .when(!stack_both_cards && short_stack_with_qdock, |dock| {
                     dock.flex_shrink()
                         .min_h(px(component_size::CONTROL_SM + component_size::CONTROL_LG))
                         .max_h(px(
                             crate::theme::nara_layout::QUESTION_DOCK_HEADER_RESERVE_PX + space::S4U
                         ))
                 })
-                .when(!short_stack_with_qdock, |dock| dock.flex_shrink_0())
+                .when(!stack_both_cards && !short_stack_with_qdock, |dock| {
+                    dock.flex_shrink_0()
+                })
                 .when(
-                    subagent_layout.is_none() && has_pending_cards && !short_stack_with_qdock,
+                    !stack_both_cards
+                        && subagent_layout.is_none()
+                        && has_pending_cards
+                        && !short_stack_with_qdock,
                     |dock| {
                         dock.flex()
                             .flex_col()
@@ -16012,13 +16042,17 @@ impl Render for ThreadPane {
                             .max_h(gpui::relative(spacing::THREAD_ACTIONS_FRACTION))
                     },
                 )
-                .when(short_stack_with_qdock, |dock| {
+                .when(!stack_both_cards && short_stack_with_qdock, |dock| {
                     dock.flex().flex_col().overflow_hidden()
                 })
                 .pt(px(dock_pt))
                 .bg(rgb(palette.bg))
                 .child(centered_reading_row_shrinkable(approvals_col));
-            root = root.child(approvals_row);
+            if stack_both_cards {
+                stacked_approvals_row = Some(approvals_row.into_any_element());
+            } else {
+                root = root.child(approvals_row);
+            }
         }
 
         if self.secret_requests.read(cx).shows_anything() {
@@ -16455,6 +16489,7 @@ impl Render for ThreadPane {
             .question_dock
             .should_show_closed_notice(self.session_id.as_deref());
         let has_dock = self.question_dock.active_payload.is_some();
+        let composer_only_slot = stacked_qdock_slot.is_some();
         let mut out = root
             .when(show_closed_notice, |r| {
                 r.child(
@@ -16469,10 +16504,33 @@ impl Render for ThreadPane {
                         )),
                 )
             })
+            .when_some(stacked_qdock_slot, |r, qdock_slot| {
+                let mut cards_scroll = div()
+                    .id("thread-stacked-cards-scroll")
+                    .w_full()
+                    .flex_shrink()
+                    .min_h(px(crate::theme::nara_layout::ZERO_PX))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1U));
+                if let Some(app_row) = stacked_approvals_row {
+                    cards_scroll = cards_scroll.child(app_row);
+                }
+                cards_scroll = cards_scroll.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .pt(px(space::S0_5U))
+                        .bg(rgb(palette.bg))
+                        .child(centered_reading_row_shrinkable(qdock_slot)),
+                );
+                r.child(cards_scroll)
+            })
             .child(
                 div()
                     .w_full()
-                    .when(has_dock, |w| {
+                    .when(has_dock && !composer_only_slot, |w| {
                         w.flex()
                             .flex_col()
                             .when(pin_qdock_stack, |w| w.flex_shrink_0())
@@ -16480,7 +16538,7 @@ impl Render for ThreadPane {
                             .min_h(px(0.0))
                             .overflow_hidden()
                     })
-                    .when(!has_dock, |w| w.flex_shrink_0())
+                    .when(!has_dock || composer_only_slot, |w| w.flex_shrink_0())
                     .pt(px(if compact_short_height {
                         space::S0_5U
                     } else {
@@ -16495,7 +16553,7 @@ impl Render for ThreadPane {
                     .child({
                         let inner = div()
                             .w_full()
-                            .when(has_dock, |w| {
+                            .when(has_dock && !composer_only_slot, |w| {
                                 w.flex()
                                     .flex_col()
                                     .when(pin_qdock_stack, |w| w.flex_shrink_0())
@@ -16503,7 +16561,7 @@ impl Render for ThreadPane {
                                     .min_h(px(0.0))
                             })
                             .when_some(self.layout_probe.clone(), |el, probe| {
-                                let id = if has_dock {
+                                let id = if has_dock && !composer_only_slot {
                                     Some("thread-question-dock")
                                 } else {
                                     Some("thread-composer-card")
@@ -16517,7 +16575,7 @@ impl Render for ThreadPane {
                                 })
                             })
                             .child(composer_or_dock);
-                        if has_dock {
+                        if has_dock && !composer_only_slot {
                             centered_reading_row_shrinkable(inner)
                         } else {
                             centered_reading_row(inner)

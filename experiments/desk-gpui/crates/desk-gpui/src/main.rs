@@ -27451,17 +27451,19 @@ impl DeskApp {
             .as_ref()
             .filter(|(id, _)| Some(id) == self.active_project_id.as_ref())
             .map(|(_, detail)| *detail);
-        let has_stacked_question_and_approval = {
+        let (has_question_or_approval, has_stacked_question_and_approval) = {
             let pane = self.thread_pane.read(cx);
-            pane.question_dock.active_payload.is_some()
-                && (pane.has_tool_approval_surface() || !pane.pending_approvals.is_empty())
+            let has_q = pane.question_dock.active_payload.is_some();
+            let has_a = pane.has_tool_approval_surface() || !pane.pending_approvals.is_empty();
+            (has_q || has_a, has_q && has_a)
         };
         let compact_project_chrome = viewport_height
             < theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
-            || (viewport_height < theme::nara_layout::SIDEBAR_FOOTER_FOLD_HEIGHT_PX
-                && effective_project_tab == ProjectTab::Chat
+            || (effective_project_tab == ProjectTab::Chat
                 && detail.is_none()
-                && has_stacked_question_and_approval);
+                && ((viewport_height < theme::dim::legacy::D600 && has_question_or_approval)
+                    || (viewport_height < theme::nara_layout::SIDEBAR_FOOTER_FOLD_HEIGHT_PX
+                        && has_stacked_question_and_approval)));
         let mut compact_target_bar: Option<gpui::AnyElement> = None;
         let content = match (project.as_ref().zip(detail), effective_project_tab) {
             (Some((current, section)), _) => {
@@ -28684,6 +28686,9 @@ impl DeskApp {
             .flex_col()
             .overflow_hidden();
 
+        let host_notice_in_chrome = compact_project_chrome
+            .then(|| self.render_host_notice_banner(workspace_width, palette, cx))
+            .flatten();
         if compact_project_chrome {
             let chrome_scroll = div()
                 .id("project-chrome-scroll")
@@ -28694,6 +28699,7 @@ impl DeskApp {
                 .flex()
                 .flex_col()
                 .child(tab_bar_probed)
+                .children(host_notice_in_chrome)
                 .children(general_notice)
                 .child(
                     div()
@@ -30932,11 +30938,6 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if self.last_viewport_height > 0.0
-            && self.last_viewport_height < theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
-        {
-            return None;
-        }
         let host_device_id = self.host_alert_device_id();
         let now_ms = chrono::Utc::now().timestamp_millis();
         let notice = self
@@ -31303,7 +31304,39 @@ impl DeskApp {
             overview == overview_rail::OverviewPlacement::Side,
         );
         let mut center = center;
-        if let Some(banner) = self.render_host_notice_banner(host_center_width, palette, cx) {
+        let host_notice_in_project_chrome = self.center_mode == CenterMode::Project
+            && (viewport_height < theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
+                || (self
+                    .project_overview
+                    .as_ref()
+                    .filter(|(id, _)| Some(id) == self.active_project_id.as_ref())
+                    .is_none()
+                    && self.project_tab == ProjectTab::Chat
+                    && {
+                        let pane = self.thread_pane.read(cx);
+                        let has_q = pane.question_dock.active_payload.is_some();
+                        let has_a = pane.has_tool_approval_surface()
+                            || !pane.pending_approvals.is_empty();
+                        (viewport_height < theme::dim::legacy::D600 && (has_q || has_a))
+                            || (viewport_height < theme::nara_layout::SIDEBAR_FOOTER_FOLD_HEIGHT_PX
+                                && has_q
+                                && has_a)
+                    }));
+        if !host_notice_in_project_chrome
+            && let Some(banner) = self.render_host_notice_banner(host_center_width, palette, cx)
+        {
+            let banner = if viewport_height < theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX {
+                div()
+                    .id("host-notice-compact-scroll")
+                    .w_full()
+                    .flex_shrink_0()
+                    .max_h(px(component_size::CONTROL_MD))
+                    .overflow_y_scroll()
+                    .child(banner)
+                    .into_any_element()
+            } else {
+                banner
+            };
             center = render_fill_column().child(banner).child(center);
         }
         if let Some(progress) = progress {
