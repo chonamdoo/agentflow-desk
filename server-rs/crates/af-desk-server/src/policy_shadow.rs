@@ -2773,7 +2773,13 @@ pub fn resolve_unattended_automation_stop_flags(
     session: &SessionRecord,
     provenance: TurnProvenance,
 ) -> (bool, bool) {
-    resolve_unattended_automation_stop_flags_inner(db, data_dir, session, provenance, false)
+    resolve_unattended_automation_stop_flags_inner(
+        db,
+        || read_automations_globally_paused(&read_settings_json(data_dir)),
+        session,
+        provenance,
+        false,
+    )
 }
 
 pub fn resolve_unattended_automation_retry_stop_flags(
@@ -2782,12 +2788,33 @@ pub fn resolve_unattended_automation_retry_stop_flags(
     session: &SessionRecord,
     provenance: TurnProvenance,
 ) -> (bool, bool) {
-    resolve_unattended_automation_stop_flags_inner(db, data_dir, session, provenance, true)
+    resolve_unattended_automation_stop_flags_inner(
+        db,
+        || read_automations_globally_paused(&read_settings_json(data_dir)),
+        session,
+        provenance,
+        true,
+    )
+}
+
+pub fn resolve_unattended_automation_retry_stop_flags_with_settings(
+    db: &DeskDb,
+    settings: &Value,
+    session: &SessionRecord,
+    provenance: TurnProvenance,
+) -> (bool, bool) {
+    resolve_unattended_automation_stop_flags_inner(
+        db,
+        || read_automations_globally_paused(settings),
+        session,
+        provenance,
+        true,
+    )
 }
 
 fn resolve_unattended_automation_stop_flags_inner(
     db: &DeskDb,
-    data_dir: &Path,
+    read_paused: impl FnOnce() -> bool,
     session: &SessionRecord,
     provenance: TurnProvenance,
     is_auto_retry: bool,
@@ -2814,7 +2841,6 @@ fn resolve_unattended_automation_stop_flags_inner(
         },
         Err(_) => return (true, false),
     };
-    let settings = read_settings_json(data_dir);
     let auto_global_paused = if is_auto_retry || !is_manual_run {
         db.load_automation_schedule_snapshot()
             .map(|snap| {
@@ -2826,7 +2852,7 @@ fn resolve_unattended_automation_stop_flags_inner(
     } else {
         false
     };
-    let scope_paused = read_automations_globally_paused(&settings) || auto_global_paused;
+    let scope_paused = read_paused() || auto_global_paused;
     let project_paused = match session
         .project_id
         .as_deref()
@@ -2931,8 +2957,15 @@ pub fn enforce_provider_policy_with_stop(
     params: ProviderPolicyStopParams<'_>,
 ) -> Result<EnforcedProviderPolicy, PolicyDenyReason> {
     let settings = read_settings_json(params.data_dir);
+    enforce_provider_policy_from_settings(&settings, params)
+}
+
+pub fn enforce_provider_policy_from_settings(
+    settings: &Value,
+    params: ProviderPolicyStopParams<'_>,
+) -> Result<EnforcedProviderPolicy, PolicyDenyReason> {
     match effective_policy(&provider_policy_input(
-        &settings,
+        settings,
         params,
         PolicyModelTarget::Provider,
     )) {

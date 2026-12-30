@@ -152,6 +152,7 @@ case "${1:-}" in
     fi
     if [ -f "$root/no-answer" ]; then exit 0; fi
     n=$(grep -c '^start ' "$root/af.log")
+    printf '%s\000' "$@" > "$root/start-$n.argv"
     printf '{"run":"run-%s","branch":"af/run-%s","worktree":"%s/wt"}\n' "$n" "$n" "$root"
     ;;
   status)
@@ -172,7 +173,7 @@ case "${1:-}" in
   abort)
     if [ "${2:-}" = "--request" ] && [ -n "${3:-}" ]; then
       python3 - "$root" "$3" <<'PY'
-import json, pathlib, sys
+import json, os, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 req_id = sys.argv[2]
 for name in ("project-board.json", "board.json"):
@@ -192,7 +193,9 @@ for name in ("project-board.json", "board.json"):
         board = proj.get("board")
         if isinstance(board, dict) and isinstance(board.get("requests"), list):
             patch(board["requests"])
-    path.write_text(json.dumps(data))
+    pending = path.with_suffix(f".{os.getpid()}.abort-part")
+    pending.write_text(json.dumps(data))
+    pending.replace(path)
 PY
     fi
     if [ -f "$root/timeout-abort-once" ]; then
@@ -2817,6 +2820,180 @@ impl Fx {
 }
 
 #[tokio::test]
+async fn only_the_confirmed_option_reaches_the_next_approved_development_task() {
+    let fx = Fx::start("selected-result").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+    let selected = "첫 화면 제목을 \"봄맞이\"로 표시\n둘째 줄에는 날짜만 표시";
+    fx.rule(
+        "# poster",
+        json!([work_tool(
+            "submit_result",
+            json!({
+                "title": "시안을 골라 주세요",
+                "options": [
+                    { "title": "1안", "content": "UNSELECTED_ORANGE" },
+                    { "title": "2안", "content": selected }
+                ]
+            })
+        )]),
+    );
+    fx.rule(
+        "# notes",
+        json!([work_tool(
+            "submit_result",
+            json!({
+                "title": "기록", "content": "다른 자료".repeat(800)
+            })
+        )]),
+    );
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice("poster", "claude", json!({ "completion": "human_choice" })),
+                approval_task("notes", json!({}))
+            ]),
+        )
+        .await;
+    assert_eq!(fx.approve(&desk, &plan).await.0, StatusCode::OK);
+    let pending = fx
+        .until_status(
+            &desk,
+            &[
+                ("poster", "needs_review", Some("result")),
+                ("notes", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+    let poster = task(&pending, "poster");
+    let notes = task(&pending, "notes");
+    let lookup = |card: &Value| {
+        json!({
+            "server":"afdesk_pm","tool":"get_project_status",
+            "arguments":{"filter":"selected_result","card":card}
+        })
+    };
+    fx.rule("선택 전 조회", json!([lookup(&poster["id"])]));
+    fx.say(&desk.pm, "선택 전 조회").await;
+    let rows = |turn: &Value, index: usize| {
+        turn["results"][index]["result"]["structuredContent"]["data"]["rows"].clone()
+    };
+    assert_eq!(rows(&fx.turn("선택 전 조회").await, 0), json!([]));
+    let choice = json!({ "kind":"answer", "answers":{"choice":["option-2"]} });
+    assert_eq!(fx.answer(&poster, choice).await.0, StatusCode::OK);
+    assert_eq!(
+        fx.answer(&notes, json!({"kind":"approval","decision":"allow_once"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    fx.until_status(&desk, &[("poster", "done", None), ("notes", "done", None)])
+        .await;
+    let (status, sibling) = fx
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({"projectId": desk.project_id, "role": "pm", "provider": "claude"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{sibling}");
+    let sibling = sibling["session"]["id"].as_str().expect("another PM");
+    assert_ne!(sibling, desk.pm);
+    for (pm, text) in [
+        (other.pm.as_str(), "다른 프로젝트 조회"),
+        (sibling, "다른 대화 조회"),
+    ] {
+        fx.rule(text, json!([lookup(&poster["id"])]));
+        fx.say(pm, text).await;
+        assert_eq!(rows(&fx.turn(text).await, 0), json!([]));
+    }
+    let request = "포스터에서 고른 안으로 앱 첫 화면도 바꿔 줘";
+    fx.rule(request,json!([
+        {"list":"afdesk_pm"},
+        {"server":"afdesk_pm","tool":"get_project_status","arguments":{"filter":"selected_result"}},
+        lookup(&poster["id"]), lookup(&notes["id"])
+    ]));
+    fx.say(&desk.pm, request).await;
+    let turn = fx.turn(request).await;
+    let listed = rows(&turn, 1);
+    assert_eq!(listed.as_array().map(Vec::len), Some(2), "{listed}");
+    assert!(turn["results"][0].to_string().contains("selected_result"));
+    assert!(!listed.to_string().contains("봄맞이"));
+    assert!(!turn.to_string().contains("UNSELECTED_ORANGE"));
+    assert!(!turn["prompt"].as_str().unwrap().contains("봄맞이"));
+    let detail = rows(&turn, 2);
+    assert_eq!(detail[0]["id"], poster["id"]);
+    let source = detail[0]["summary"].as_str().expect("selected result");
+    let data: Value = serde_json::from_str(source).expect("quoted evidence");
+    assert_eq!(data["content"], selected);
+    assert_eq!(data["choiceId"], "option-2");
+    assert_eq!(data["taskId"], poster["id"]);
+    assert_eq!(data["ref"], "poster");
+    assert_eq!(data["attempt"], 0);
+    let too_long = rows(&turn, 3);
+    assert_eq!(too_long[0]["state"], "needs_clarification");
+    assert!(!too_long.to_string().contains("다른 자료"));
+    assert!(fx.af_calls("start").is_empty());
+    let mut development = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "home",
+                    "claude",
+                    json!({
+                        "task":format!("첫 화면 초안 {source}"), "completion":"checks", "ownedPaths":["src/a.rs"],
+                        "acceptanceCommand":"cargo test"
+                    })
+                ),
+                approval_task("review", json!({"dependsOn":["home"]}))
+            ]),
+        )
+        .await;
+    let proposed = development["data"].clone();
+    let instruction =
+        format!("src/a.rs의 첫 화면에만 적용하고 cargo test로 확인할 확정 자료 {source}");
+    let path = format!("/api/projects/{}/swarm/batches", desk.project_id);
+    let edited = fx.ok(Method::PATCH,
+        &format!("{path}/{}", proposed["plan_id"].as_str().expect("development plan")),
+        Some(json!({"planSha": proposed["plan_sha"], "slices": [
+            {"ref":"home","task":instruction,"ownedPaths":["src/a.rs"],"acceptanceCommand":"cargo test","provider":"claude","model":"claude-sonnet-4-5"},
+            {"ref":"review","task":"review 작업을 해요","ownedPaths":[],"acceptanceCommand":"","provider":"claude","model":"claude-sonnet-4-5"}
+        ]})),
+    ).await;
+    assert_ne!(edited["planSha"], proposed["plan_sha"]);
+    let batches = fx.ok(Method::GET, &path, None).await;
+    let shown = batches["batches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["batchId"] == development["data"]["plan_id"])
+        .unwrap();
+    assert_eq!(shown["slices"][0]["task"], instruction);
+    assert_eq!(shown["planSha"], edited["planSha"]);
+    let (status, refusal) = fx.approve(&desk, &development).await;
+    assert!(!status.is_success(), "{refusal}");
+    assert_eq!(refusal["error"]["code"], "plan_sha_mismatch");
+    assert!(fx.af_calls("start").is_empty());
+    development["data"]["plan_sha"] = shown["planSha"].clone();
+    assert_eq!(fx.approve(&desk, &development).await.0, StatusCode::OK);
+    let started = fx
+        .until(&desk, "approved run id", |view| {
+            task(view, "home")["runId"] == "run-1"
+        })
+        .await;
+    assert_eq!(task(&started, "home")["status"], "running");
+    assert_eq!(task(&started, "review")["reason"], "dependency");
+    let args = fs::read_to_string(fx.root.join("start-1.argv")).expect("af start arguments");
+    assert!(args.split('\0').any(|arg| arg == instruction), "{args:?}");
+    assert!(!args.contains("UNSELECTED_ORANGE"));
+    assert_eq!(fx.af_calls("start").len(), 1);
+    assert!(fx.outbox.bodies.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_task_without_checks_takes_no_workflow_in_a_plan_or_an_edit() {
     let fx = Fx::start("noflow").await;
     fx.turn_on().await;
@@ -3002,29 +3179,39 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
         .await;
     let starts = fx.af_calls("start");
     assert_eq!(starts.len(), 1, "{starts:?}");
-    let words: Vec<&str> = starts[0].split(' ').collect();
-    let value_of = |flag: &str| {
-        let at = words.iter().position(|word| *word == flag).expect(flag);
-        words[at + 1].to_string()
+    let value_of = |start: &str, flag: &str| {
+        start
+            .split_whitespace()
+            .skip_while(|word| *word != flag)
+            .nth(1)
+            .expect(flag)
+            .to_owned()
     };
-    let queued_req_id = value_of("--request-id");
+    let queued_req_id = value_of(&starts[0], "--request-id");
 
     write_ad_flow(&desk, "id: ad-copy\nchanged: yes\n");
     fs::remove_file(fx.root.join("full")).expect("free a slot");
     let queued_board = json!({
+        "schema": "af-board/1",
         "cards": [],
         "runs": [],
+        "prs": [],
         "requests": [{
             "request_id": queued_req_id,
-            "origin": value_of("--origin"),
-            "host": value_of("--host"),
+            "origin": value_of(&starts[0], "--origin"),
+            "host": value_of(&starts[0], "--host"),
             "start_args": ["--provider", "claude", "--composition", AD_FLOW, "copy 작업을 해요"],
             "exec_args": [],
             "state": "queued",
             "refused": null,
         }],
     });
-    fs::write(fx.root.join("project-board.json"), queued_board.to_string()).expect("project board");
+    let board = queued_board.to_string();
+    af_desk_server::orchestration::fleet_runtime::parse_project_board(&desk.project_id, &board)
+        .expect("the queued board must also be readable by the fleet");
+    let pending = fx.root.join("project-board.part");
+    fs::write(&pending, board).expect("project board");
+    fs::rename(pending, fx.root.join("project-board.json")).expect("publish project board");
     fs::write(fx.root.join("timeout-abort-once"), "").expect("simulate abort failure once");
     fx.write_board(json!([{
         "id": desk.project_id,
@@ -3081,7 +3268,11 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
     })
     .await
     .expect("the retried task calls af start once");
-    assert_eq!(fx.af_calls("start").len(), 2);
+    let starts = fx.af_calls("start");
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    assert_eq!(value_of(&starts[1], "--composition"), AD_FLOW);
+    assert_ne!(value_of(&starts[1], "--request-id"), queued_req_id);
+    assert_eq!(fx.af_calls("abort").len(), 1);
 }
 
 mod prior_attempt_readonly {

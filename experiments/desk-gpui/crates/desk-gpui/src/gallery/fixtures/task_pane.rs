@@ -9,7 +9,11 @@ use crate::task_pane::{
     SidebarSelection, TaskListPane,
 };
 
-const SOURCES: &[&str] = &["task_pane.rs", "features/workflows/review_slots_panel.rs"];
+const SOURCES: &[&str] = &[
+    "task_pane.rs",
+    "task_pane/project_window.rs",
+    "features/workflows/review_slots_panel.rs",
+];
 const LONG_SIDEBAR_ERROR: &str = "https://desk.internal.example.com/api/events/stream 연결이 끊어져 프로젝트 목록 동기화를 다시 시도하는 중입니다.";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SidebarTasks, SOURCES;

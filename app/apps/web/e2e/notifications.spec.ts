@@ -542,12 +542,18 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
     const tab = page.getByTestId("mobile-tab-inbox-count");
     const heading = (count: number) =>
       page.getByText(`${count} waiting on you`, { exact: true }).first();
-    const expectWide = async (count: number) => {
+    const expectProjectWide = async (count: number) => {
       await expect(badge).toHaveText(`${count}`);
       await expect(statusbar).toHaveText(new RegExp(` ${count}$`));
       await expect(chip).toHaveText(new RegExp(` ${count}$`));
     };
+    const expectInboxSharedBarsAbsent = async () => {
+      await expect(statusbar).toHaveCount(0);
+      await expect(chip).toHaveCount(0);
+    };
+    await expect(badge).toHaveCount(0);
     await expect(statusbar).toHaveText(/ 0$/);
+    await expect(chip).toHaveCount(0);
 
     const { sessionId, toolApproval } = await startApproval(
       request,
@@ -558,7 +564,7 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
     );
     try {
       await test.step("a tool approval alone counts without a reload", async () => {
-        await expectWide(1);
+        await expectProjectWide(1);
       });
 
       const { session } = await api<{ session: { workKey: string } }>(
@@ -583,10 +589,11 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
       await page.reload();
 
       await test.step("the list, the wide and narrow sidebars and the phone tab agree", async () => {
-        await expectWide(2);
+        await expectProjectWide(2);
         await page.goto(`${server.url}/inbox`);
         await expect(heading(2)).toBeVisible();
-        await expectWide(2);
+        await expect(badge).toHaveText("2");
+        await expectInboxSharedBarsAbsent();
         await sidebar.getByRole("button", { name: "Collapse sidebar" }).click();
         const rail = page.getByTestId("app-sidebar-rail");
         await expect(rail.getByRole("link", { name: "Confirm" })).toHaveText("2");
@@ -604,11 +611,18 @@ test("a tool approval and a start conflict show one waiting count everywhere", a
         await expect(heading(1)).toBeAttached();
         await page.getByTestId("conflict-card").getByRole("button", { name: /Skip/ }).click();
         await expect(tab).toHaveCount(0);
+        await expect(heading(0)).toBeAttached();
         await page.setViewportSize({ width: 1440, height: 900 });
         const rail = page.getByTestId("app-sidebar-rail");
+        await expect(heading(0)).toBeVisible();
+        await expect(rail.getByRole("link", { name: "Confirm" })).toHaveText("");
+        await expectInboxSharedBarsAbsent();
+        await page.goto(`${server.url}/projects/${projectId}`);
         await expect(rail.getByRole("link", { name: "Confirm" })).toHaveText("");
         await expect(statusbar).toHaveText(/ 0$/);
         await expect(chip).toHaveCount(0);
+        await rail.getByRole("button", { name: "Expand sidebar" }).click();
+        await expect(badge).toHaveCount(0);
       });
     } finally {
       await api(
