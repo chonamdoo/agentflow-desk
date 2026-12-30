@@ -2,7 +2,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN};
-use reqwest::{Client, Method, RequestBuilder};
+use reqwest::{Client, ClientBuilder, Method, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::Request;
@@ -836,7 +836,7 @@ impl DeskClient {
 
     /// Creates a new client paired with an explicit [`SessionGate`] kill-switch.
     pub fn new_with_gate(config: DeskConfig, gate: SessionGate) -> Result<Self, DeskError> {
-        let http = build_loopback_http_client()?;
+        let http = build_loopback_http_client(config.is_remote_attach())?;
         let snapshot_etag_cache = SnapshotEtagCache::default();
         let weak_cache = Arc::downgrade(&snapshot_etag_cache.0);
         let invalidation_sub = gate
@@ -920,8 +920,11 @@ impl DeskClient {
             .join("api/health")
             .map_err(|err| DeskError::InvalidConfig(format!("invalid health path: {err}")))?;
         let host = host_header_for_url(&base)?;
-        let http =
-            build_loopback_http_client_with_timeout(HEALTH_PROBE_TIMEOUT, HEALTH_PROBE_TIMEOUT)?;
+        let http = build_loopback_http_client_with_timeout(
+            false,
+            HEALTH_PROBE_TIMEOUT,
+            HEALTH_PROBE_TIMEOUT,
+        )?;
         get_unauthenticated_json(&http, url, &host).await
     }
 
@@ -969,9 +972,7 @@ impl DeskClient {
         if self.gate.is_revoked() {
             return Err(DeskError::SessionRevoked);
         }
-        let stream_http = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+        let stream_http = loopback_http_builder(false)
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .build()
             .map_err(|err| DeskError::Transport(err.to_string()))?;
@@ -2978,17 +2979,23 @@ impl DeskClient {
     }
 }
 
-pub(crate) fn build_loopback_http_client() -> Result<Client, DeskError> {
-    build_loopback_http_client_with_timeout(DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
-}
-
-fn build_loopback_http_client_with_timeout(
-    connect_timeout: Duration,
-    request_timeout: Duration,
-) -> Result<Client, DeskError> {
+fn loopback_http_builder(gzip: bool) -> ClientBuilder {
     Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .gzip(gzip)
+}
+
+pub(crate) fn build_loopback_http_client(gzip: bool) -> Result<Client, DeskError> {
+    build_loopback_http_client_with_timeout(gzip, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+}
+
+fn build_loopback_http_client_with_timeout(
+    gzip: bool,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<Client, DeskError> {
+    loopback_http_builder(gzip)
         .connect_timeout(connect_timeout)
         .timeout(request_timeout)
         .build()
@@ -3538,7 +3545,11 @@ mod tests {
             run_git(&["commit", "-m", "fix: remove hack"]);
         };
 
-        let raw_http = Client::builder().no_proxy().build().expect("raw http");
+        let raw_http = Client::builder()
+            .no_proxy()
+            .gzip(false)
+            .build()
+            .expect("raw http");
 
         let (no_af_root, no_af_srv) = spawn_srv("no-af", None);
         let no_af_repo = no_af_root.join("git-repo");
@@ -6579,5 +6590,138 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("cache-control: no-store")
         );
+    }
+
+    const GZIPPED_ITEMS: [u8; 43] = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 202, 44, 73, 205, 45, 86, 178, 138, 86, 202,
+        207, 75, 85, 210, 81, 42, 41, 207, 87, 138, 173, 5, 0, 52, 145, 20, 157, 23, 0, 0, 0,
+    ];
+    const GZIPPED_TOKEN_REVOKED: [u8; 42] = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 74, 206, 79, 73, 85, 178, 82, 42, 201, 207, 78,
+        205, 139, 47, 74, 45, 3, 210, 41, 74, 181, 0, 235, 27, 240, 147, 24, 0, 0, 0,
+    ];
+    const GZIPPED_ZEROS_START: [u8; 24] = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 193, 49, 1, 0, 0, 0, 194, 160, 245, 79, 109, 12, 31,
+    ];
+
+    async fn serve_replies(
+        replies: Vec<(u16, bool, Vec<u8>)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, gzipped, body) in replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap();
+                requests.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                let encoding = if gzipped {
+                    "Content-Encoding: gzip\r\n"
+                } else {
+                    ""
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\n{encoding}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                let _ = stream.write_all(&body).await;
+            }
+            requests
+        });
+        (base_url, server)
+    }
+
+    fn remote_attach_client(base_url: &str) -> DeskClient {
+        let config = DeskConfig::new_remote_attach(
+            base_url,
+            "attach=test-cookie".to_string(),
+            base_url.to_string(),
+        )
+        .unwrap();
+        DeskClient::new(config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_remote_attach_requests_ask_for_gzip() {
+        let plain = || (200, false, br#"{"items":["one","two"]}"#.to_vec());
+        let (base_url, server) = serve_replies(vec![
+            (200, true, GZIPPED_ITEMS.to_vec()),
+            plain(),
+            plain(),
+            plain(),
+            plain(),
+        ])
+        .await;
+        let expected = json!({ "items": ["one", "two"] });
+
+        let remote = remote_attach_client(&base_url);
+        let decoded: serde_json::Value = remote.get_json("api/items").await.unwrap();
+        assert_eq!(decoded, expected);
+
+        let local = DeskClient::new(DeskConfig::new(&base_url, "test-token").unwrap()).unwrap();
+        let plain_reply: serde_json::Value = local.get_json("api/items").await.unwrap();
+        assert_eq!(plain_reply, expected);
+
+        let _ = DeskClient::probe_health(&base_url).await;
+        remote
+            .authorized_stream_request(Method::GET, remote.config().http_url("api/stream").unwrap())
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        let exchange = crate::auth::DeviceExchangeRequest {
+            code: "one-time".to_string(),
+            device_label: "mac".to_string(),
+            instance_id: "inst-1".to_string(),
+        };
+        let _ = DeskClient::exchange_device_code(&base_url, &base_url, &exchange).await;
+
+        let requests = server.await.unwrap();
+        for (request, (line, asks)) in requests.iter().zip([
+            ("get /api/items ", true),
+            ("get /api/items ", false),
+            ("get /api/health ", false),
+            ("get /api/stream ", false),
+            ("post /api/auth/device/exchange ", false),
+        ]) {
+            assert!(request.starts_with(line), "{request}");
+            assert_eq!(request.contains("\r\naccept-encoding: gzip\r\n"), asks);
+            assert_eq!(request.contains("accept-encoding"), asks, "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gzipped_replies_keep_the_size_cap_and_the_auth_loss_wipe() {
+        use crate::file_viewer::{FileViewerClientError, MAX_TEXT_PREVIEW_BYTES};
+
+        let mut zeros = GZIPPED_ZEROS_START.to_vec();
+        zeros.resize(4096, 0);
+        assert!((zeros.len() as u64) < MAX_TEXT_PREVIEW_BYTES);
+        let (base_url, server) = serve_replies(vec![
+            (200, true, zeros),
+            (403, true, GZIPPED_TOKEN_REVOKED.to_vec()),
+        ])
+        .await;
+        let remote = remote_attach_client(&base_url);
+
+        assert_eq!(
+            remote.file_viewer_meta("proj-1", "a.txt").await,
+            Err(FileViewerClientError::TooLarge {
+                max_bytes: MAX_TEXT_PREVIEW_BYTES
+            })
+        );
+
+        assert!(remote.set_ws_connection_id(Some("conn-1")));
+        let revoked = remote.get_json::<serde_json::Value>("api/items").await;
+        assert!(matches!(
+            revoked,
+            Err(DeskError::HttpStatus { status: 403, message }) if message == r#"{"code":"token_revoked"}"#
+        ));
+        assert_eq!(remote.ws_connection_id(), None);
+        server.await.unwrap();
     }
 }
