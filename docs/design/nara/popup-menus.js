@@ -229,8 +229,13 @@
               opts.onTogglePause();
               return;
             }
-            botPaused = !botPaused;
-            if (botRowBadgeEl) botRowBadgeEl.textContent = botPaused ? "멈춤" : "활성";
+            if (!botPaused) {
+              closeMenu(false);
+              routeStandaloneBot(opts?.name || "beta-sheet-bot", { botConfirm: "pause" }, opts);
+              return;
+            }
+            botPaused = false;
+            if (botRowBadgeEl) botRowBadgeEl.textContent = "활성";
             setStatus(`선택함: ${entry.label}`);
             closeMenu(true);
             return;

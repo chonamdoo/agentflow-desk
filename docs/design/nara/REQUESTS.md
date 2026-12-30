@@ -47,3 +47,5 @@
 | Android 연결 복구와 압축 요청 | 제품 확인 중 | PR #4429에서 확인 목록 재연결과 압축 거절 뒤 초안 보존을 실서버로 확인했습니다. 기기별 점검은 따로 진행합니다. | [#4426](https://github.com/chonamdoo/agentflow-desk/issues/4426) · [#4276](https://github.com/chonamdoo/agentflow-desk/issues/4276) · [#4379](https://github.com/chonamdoo/agentflow-desk/issues/4379) |
 | 글자 중심 메뉴와 첫 프로젝트 안내 | 구현 중 | 왼쪽 목록과 메시지 메뉴는 글자만 보여 줍니다. 줄 앞 아이콘과 대상 이름 제목을 두지 않습니다. 프로젝트가 없으면 왼쪽 목록에는 제목과 +만 두고 가운데에서 첫 프로젝트를 안내합니다. | [#4642](https://github.com/chonamdoo/agentflow-desk/issues/4642) |
 | 첫 실행 온보딩 | 구현 중 | 첫 실행은 왼쪽 목록 없이 단계별 전체 화면으로 엽니다. 도구 연결과 첫 프로젝트를 진행하고 언제든 건너뜁니다. 설정에서 다시 열고 닫을 수 있습니다. | [#4643](https://github.com/chonamdoo/agentflow-desk/issues/4643) |
+| 시안 검증 | 봇 우클릭 메뉴와 개별 일시 정지·삭제 | 봇 줄·머리줄 메뉴를 공용 popup-menus.js로 통일하고 개별 일시 정지와 삭제(보관 처리)는 모두 확인 창을 거칩니다. 전역 멈춤 문구를 분리하고 기존 원형 전송 버튼은 그대로 둡니다. | [#4658](https://github.com/chonamdoo/agentflow-desk/issues/4658) |
+| 시안 검증 | 미등록 휴대폰 첫 실행 Mac 연결 안내 | 미등록 iPhone·Android 첫 실행 시 기존 pair 화면과 공통 부품으로 Mac 연결 안내·QR·직접 연결·나중에 연결을 제공합니다. 기존 등록 기기와 건너뛴 화면은 강제하지 않습니다. | [#4660](https://github.com/chonamdoo/agentflow-desk/issues/4660) |

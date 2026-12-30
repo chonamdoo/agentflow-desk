@@ -632,6 +632,51 @@ try {
       } finally {
         await fullPage.close();
       }
+      const roomPage = await context.newPage();
+      roomPage.setDefaultTimeout(9000);
+      try {
+        const roomUrl = new URL(url);
+        roomUrl.searchParams.set("screen", "action949");
+        roomUrl.searchParams.set("platform", "mac");
+        roomUrl.searchParams.set("size", "1440x900");
+        roomUrl.searchParams.set("layout", "b");
+        roomUrl.searchParams.set("room", "1");
+        await roomPage.goto(roomUrl.href, { waitUntil: "domcontentloaded" });
+        const rf = roomPage.frameLocator("iframe");
+        await rf.getByTestId("turn-rail-slider").waitFor();
+        const rTxt = await rf.locator(".historyWrap").innerText();
+        assert.ok(rTxt.includes("보리") && rTxt.includes("하루") && rTxt.includes("한결"), `${label} room multi-bot`);
+        for (const turns of ["0", "1"]) {
+          roomUrl.searchParams.set("turns", turns);
+          await roomPage.goto(roomUrl.href, { waitUntil: "domcontentloaded" });
+          await rf.locator(".historyWrap").waitFor();
+          assert.equal(await rf.getByTestId("turn-rail-slider").count(), 0, `${label} turns=${turns} hides slider`);
+          assert.equal(await rf.getByTestId("turn-rail-mobile-trigger").count(), 0, `${label} turns=${turns} hides trigger`);
+        }
+      } finally {
+        await roomPage.close();
+      }
+      const touchCtx = await browser.newContext({ hasTouch: true, viewport: { width: 1440, height: 900 } });
+      const touchPage = await touchCtx.newPage();
+      touchPage.setDefaultTimeout(9000);
+      try {
+        await touchPage.addInitScript(() => {
+          const orig = window.matchMedia.bind(window);
+          window.matchMedia = q => q.includes("pointer: coarse") ? { matches: true, media: q, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} } : orig(q);
+        });
+        const touchUrl = new URL(url);
+        touchUrl.searchParams.set("screen", "action949");
+        touchUrl.searchParams.set("platform", "mac");
+        touchUrl.searchParams.set("size", "1440x900");
+        touchUrl.searchParams.set("layout", "b");
+        touchUrl.searchParams.set("room", "1");
+        await touchPage.goto(touchUrl.href, { waitUntil: "domcontentloaded" });
+        const tf = touchPage.frameLocator("iframe");
+        await tf.getByTestId("turn-rail-mobile-trigger").waitFor();
+        assert.equal(await tf.getByTestId("turn-rail-slider").count(), 0, `${label} touch hides slider`);
+      } finally {
+        await touchCtx.close();
+      }
       const compactUrl = new URL(url);
       compactUrl.searchParams.set("platform", "web");
       compactUrl.searchParams.set("size", "500x288");
@@ -812,7 +857,7 @@ try {
       await frame.getByTestId("routine-time-input").fill("02:30");
       const movedDst = await frame.getByTestId("routine-next-runs-preview").innerText();
       assert.ok(movedDst.includes("1. 14.") && movedDst.includes("2. 14.") && movedDst.includes("3. 14.") && movedDst.includes("03:00") && movedDst.includes("전환 직후 조정"), `${label} DST: ${movedDst}`);
-      const calcChecks = await frame.evaluate(() => ({
+      const calcChecks = await frame.locator("body").evaluate(() => ({
         gap: naraNextRunsV2({ mode: "daily", time: "02:30", timezone: "America/New_York", timezoneRule: "local" }, Date.parse("2026-03-08T00:00:00Z")),
         overlap: naraNextRunsV2({ mode: "daily", time: "01:30", timezone: "America/New_York", timezoneRule: "local" }, Date.parse("2026-11-01T00:00:00Z")),
         cronGap: naraNextRunsV2({ mode: "cron", cron: "30 2 8 3 *", timezone: "America/New_York", timezoneRule: "local" }, Date.parse("2026-03-07T00:00:00Z")),
@@ -838,6 +883,11 @@ try {
       await frame.getByRole("button", { name: "취소", exact: true }).click();
       await frame.getByTestId("routine-detail-btn-rt-1").click();
       assert.equal(await frame.getByTestId("routine-detail-timezone-rule").innerText(), "기존 규칙", `${label} rt-1 legacy preserved`);
+      await frame.getByTestId("routine-detail-panel").getByRole("button", { name: "편집", exact: true }).click();
+      await frame.getByTestId("routine-timezone-select").selectOption("America/New_York");
+      assert.equal(await frame.getByTestId("routine-dst-note").count(), 0, `${label} legacy hides DST note`);
+      await frame.getByRole("button", { name: "취소", exact: true }).click();
+      await frame.getByTestId("routine-detail-btn-rt-1").click();
       await frame.getByTestId("routine-detail-panel").getByRole("button", { name: "편집", exact: true }).click();
       await frame.getByTestId("routine-timezone-rule-select").selectOption("local");
       await frame.getByTestId("routine-save-btn").click();
@@ -1095,6 +1145,34 @@ try {
               const roDirectFrame = index.frameLocator("iframe");
               await roDirectFrame.getByTestId("toggle-inspector-btn").waitFor();
               assert.equal(await roDirectFrame.getByTestId("action579-archive-confirm").count(), 0, `${tag} readOnly blocks direct confirm`);
+              const roPauseDirect = new URL(target);
+              roPauseDirect.search = new URLSearchParams({ platform, layout, screen: "action579", size, theme, readOnly: "1", botConfirm: "pause" }).toString();
+              await index.goto(roPauseDirect.href);
+              await roDirectFrame.getByTestId("toggle-inspector-btn").waitFor();
+              assert.equal(await roDirectFrame.getByTestId("action579-pause-confirm").count(), 0, `${tag} readOnly blocks direct pause confirm`);
+              const pauseMenuUrl = new URL(url);
+              pauseMenuUrl.searchParams.set("botPaused", "0");
+              await index.goto(pauseMenuUrl.href);
+              const pf = index.frameLocator("iframe");
+              await pf.getByTestId("popup-menu-bot").waitFor();
+              await pf.locator("[data-item-id=bot-toggle-pause]").click();
+              const pauseBox = pf.getByTestId("action579-pause-confirm");
+              await pauseBox.waitFor();
+              await pf.getByTestId("action579-pause-cancel").click();
+              await pauseBox.waitFor({ state: "detached" });
+              assert.equal(await pf.getByTestId("toggle-inspector-btn").evaluate(el => document.activeElement === el), true, `${tag} pause cancel restores focus`);
+              const a822Rw = new URL(target);
+              a822Rw.search = new URLSearchParams({ platform, layout, screen: "action822", size, theme }).toString();
+              await index.goto(a822Rw.href);
+              const a822RwFrame = index.frameLocator("iframe");
+              await a822RwFrame.getByTestId("action822-more-btn").click();
+              await a822RwFrame.getByTestId("popup-menu-bot").waitFor();
+              await a822RwFrame.locator("[data-item-id=bot-toggle-pause]").click();
+              const a822PauseBox = a822RwFrame.getByTestId("action822-pause-confirm");
+              await a822PauseBox.waitFor();
+              await a822RwFrame.getByTestId("action822-pause-cancel").click();
+              await a822PauseBox.waitFor({ state: "detached" });
+              assert.equal(await a822RwFrame.getByTestId("action822-more-btn").evaluate(el => document.activeElement === el), true, `${tag} action822 pause cancel restores focus`);
               const a822Ro = new URL(target);
               a822Ro.search = new URLSearchParams({ platform, layout, screen: "action822", size, theme, readOnly: "1" }).toString();
               await index.goto(a822Ro.href);
@@ -2229,7 +2307,7 @@ try {
       coverage: audit,
     }));
     assert.equal(rows.length, 565);
-    assert.equal(requestsCount, 41);
+    assert.equal(requestsCount, 43);
     const tabs = index.locator("#tabs button");
     assert.deepEqual(await tabs.allTextContents(), ["최신 시안", "피처맵", "세부 동작", "지시 목록", "이슈", "동작 대조"]);
     for (const button of await tabs.all()) {
@@ -2259,7 +2337,7 @@ try {
       assert.equal(label.split(" · ")[1], section, label);
       assert.ok(!seen.has(line) && /^\| [^ |:-].*\|$/.test(source[line - 1]), label);
       assert.ok(!/^\|[ :|-]+$/.test(source[line]), label);
-      if ([56, 58, 59, 65, 67, 221, 229, 580, 583, 645, 691, 704, 833, 894, 895, 917, 943, 950, 951].includes(line)) {
+      if ([56, 58, 59, 65, 67, 221, 229, 579, 580, 583, 645, 691, 704, 823, 833, 894, 895, 917, 943, 950, 951, 1006].includes(line)) {
         const cell = source[line - 1].split("|").at(-2).trim().replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
         assert.equal(criteria, cell, label);
       }
