@@ -1001,20 +1001,20 @@ impl ProviderAccountsViewState {
 
     pub fn provider_supports_cli_auto_update(&self, provider_id: &str) -> bool {
         let canonical = self.registry.normalize_or_raw(provider_id);
-        if let Some(caps) = self.account_capabilities_by_provider.get(&canonical) {
-            return caps.opt_in_auto_update;
-        }
-        self.registry
+        if let Some(desc_val) = self
+            .registry
             .resolve(&canonical)
             .and_then(|desc| desc.capabilities.opt_in_auto_update)
-            .unwrap_or(false)
+        {
+            return desc_val;
+        }
+        self.account_capabilities_by_provider
+            .get(&canonical)
+            .is_some_and(|caps| caps.opt_in_auto_update)
     }
 
     pub fn provider_per_account_usage_source(&self, provider_id: &str) -> Option<bool> {
         let canonical = self.registry.normalize_or_raw(provider_id);
-        if let Some(caps) = self.account_capabilities_by_provider.get(&canonical) {
-            return Some(caps.per_account_usage_source);
-        }
         self.registry
             .resolve(&canonical)
             .and_then(|desc| desc.capabilities.per_account_usage_source)
@@ -1030,9 +1030,6 @@ impl ProviderAccountsViewState {
 
     pub fn provider_opt_in_auto_update(&self, provider_id: &str) -> Option<bool> {
         let canonical = self.registry.normalize_or_raw(provider_id);
-        if let Some(caps) = self.account_capabilities_by_provider.get(&canonical) {
-            return Some(caps.opt_in_auto_update);
-        }
         self.registry
             .resolve(&canonical)
             .and_then(|desc| desc.capabilities.opt_in_auto_update)
@@ -6450,7 +6447,7 @@ exit 1
 
     #[test]
     fn provider_catalog_meta_only_emits_server_provided_fields() {
-        let empty = ProviderAccountsViewState {
+        let mut empty = ProviderAccountsViewState {
             registry: desk_protocol::ProviderRegistry::new(vec![
                 desk_protocol::ProviderDescriptorDto {
                     id: "claude".into(),
@@ -6462,6 +6459,11 @@ exit 1
         };
         assert!(empty.provider_catalog_meta_parts("claude").is_empty());
         assert!(!empty.provider_supports_cli_auto_update("claude"));
+        empty.account_capabilities_by_provider.insert(
+            "claude".into(),
+            desk_protocol::ProviderAccountCapabilities::DEFAULT_DISABLED,
+        );
+        assert!(empty.provider_catalog_meta_parts("claude").is_empty());
 
         let populated = ProviderAccountsViewState {
             registry: desk_protocol::ProviderRegistry::new(vec![

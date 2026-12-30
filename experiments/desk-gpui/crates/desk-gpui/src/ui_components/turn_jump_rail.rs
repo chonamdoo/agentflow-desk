@@ -1,3 +1,5 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
@@ -605,8 +607,17 @@ fn resolve_explored_slot_for_id(
 }
 
 pub type JumpHandler = Arc<dyn Fn(TurnRailEntry, &mut Window, &mut gpui::App) + 'static>;
+pub type ReturnHandler = Arc<dyn Fn(&mut Window, &mut gpui::App) + 'static>;
 pub type ToggleBookmarkHandler =
     Arc<dyn Fn(TurnRailEntry, &mut gpui::App) -> Result<BookmarkToggleOutcome, String> + 'static>;
+
+fn reset_list_on_close(list_open: &mut bool) -> bool {
+    std::mem::take(list_open)
+}
+
+fn should_close_list_for_entries(entry_count: usize) -> bool {
+    entry_count <= 1
+}
 
 fn perform_bookmark_toggle(rail: &Entity<TurnJumpRail>, entry: TurnRailEntry, cx: &mut gpui::App) {
     let toggle_cb = rail.read(cx).on_toggle_bookmark.clone();
@@ -616,26 +627,26 @@ fn perform_bookmark_toggle(rail: &Entity<TurnJumpRail>, entry: TurnRailEntry, cx
             Ok(BookmarkToggleOutcome::Saved { .. }) => {
                 rail.update(cx, |this, cx| {
                     this.mark_bookmark_state(&entry_id, true, cx);
-                    this.status_feedback = Some("책갈피를 저장했어요");
+                    this.status_feedback = Some(("책갈피를 저장했어요", false));
                     cx.notify();
                 });
             }
             Ok(BookmarkToggleOutcome::Removed) => {
                 rail.update(cx, |this, cx| {
                     this.mark_bookmark_state(&entry_id, false, cx);
-                    this.status_feedback = Some("책갈피를 해제했어요");
+                    this.status_feedback = Some(("책갈피를 해제했어요", false));
                     cx.notify();
                 });
             }
             Ok(BookmarkToggleOutcome::Locked) => {
                 rail.update(cx, |this, cx| {
-                    this.status_feedback = Some("연결을 확인한 뒤 저장할 수 있어요");
+                    this.status_feedback = Some(("연결을 확인한 뒤 저장할 수 있어요", true));
                     cx.notify();
                 });
             }
             Err(_) => {
                 rail.update(cx, |this, cx| {
-                    this.status_feedback = Some("저장하지 못했어요. 다시 시도해 주세요");
+                    this.status_feedback = Some(("저장하지 못했어요. 다시 시도해 주세요", true));
                     cx.notify();
                 });
             }
@@ -654,6 +665,8 @@ pub struct TurnJumpRail {
     has_more_before: bool,
     bookmarked_only: bool,
     list_open: bool,
+    has_return_position: bool,
+    list_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     active_id: Option<String>,
     explored_slot: Option<usize>,
     explored_id: Option<String>,
@@ -673,8 +686,9 @@ pub struct TurnJumpRail {
     measured_column_left: Option<f32>,
     last_geometry: Option<RailGeometry>,
     slot_cache: Option<(SlotCacheKey, Vec<SlotView>)>,
-    status_feedback: Option<&'static str>,
+    status_feedback: Option<(&'static str, bool)>,
     on_jump: Option<JumpHandler>,
+    on_return: Option<ReturnHandler>,
     on_toggle_bookmark: Option<ToggleBookmarkHandler>,
 }
 
@@ -697,6 +711,8 @@ impl TurnJumpRail {
             has_more_before: false,
             bookmarked_only: false,
             list_open: false,
+            has_return_position: false,
+            list_trigger_bounds: Rc::new(Cell::new(None)),
             active_id: None,
             explored_slot: None,
             explored_id: None,
@@ -718,6 +734,7 @@ impl TurnJumpRail {
             slot_cache: None,
             status_feedback: None,
             on_jump: None,
+            on_return: None,
             on_toggle_bookmark: None,
         }
     }
@@ -796,6 +813,14 @@ impl TurnJumpRail {
     ) {
         self.on_jump = Some(on_jump);
         self.on_toggle_bookmark = Some(on_toggle_bookmark);
+    }
+
+    pub fn set_return_handler(&mut self, on_return: ReturnHandler) {
+        self.on_return = Some(on_return);
+    }
+
+    pub fn set_return_position_available(&mut self, available: bool) {
+        self.has_return_position = available;
     }
 
     pub fn set_layout_inputs(
@@ -909,6 +934,7 @@ impl TurnJumpRail {
             self.range_stack.clear();
             self.bookmarked_only = false;
             self.list_open = false;
+            self.has_return_position = false;
             self.last_geometry = None;
             self.reset_exploration_fields();
             return true;
@@ -919,12 +945,13 @@ impl TurnJumpRail {
             self.range_stack
                 .retain(|r| r.end <= self.entries.len() && r.start < r.end);
         }
-        if self.entries.len() <= 1 {
+        if should_close_list_for_entries(self.entries.len()) {
             self.range_stack.clear();
+            reset_list_on_close(&mut self.list_open);
         }
         let should_close = prev_explored_id
             .is_some_and(|id| !self.entries.iter().any(|e| e.id == id))
-            || self.entries.len() <= 1;
+            || should_close_list_for_entries(self.entries.len());
         if should_close {
             self.reset_exploration_fields();
         } else if let Some(explored_id) = self.explored_id.clone()
@@ -963,6 +990,7 @@ impl TurnJumpRail {
         self.has_more_before = false;
         self.bookmarked_only = false;
         self.list_open = false;
+        self.has_return_position = false;
         self.active_id = None;
         self.range_stack.clear();
         self.last_geometry = None;
@@ -997,7 +1025,8 @@ impl TurnJumpRail {
     }
 
     pub fn close_immediately(&mut self, cx: &mut Context<Self>) {
-        let had = self.explored_slot.is_some()
+        let had = reset_list_on_close(&mut self.list_open)
+            || self.explored_slot.is_some()
             || self.explored_id.is_some()
             || self.pointer_in_rail
             || self.pointer_in_bridge
@@ -1342,36 +1371,29 @@ impl TurnJumpRail {
     }
 }
 
-pub fn render_turn_jump_rail(
+pub fn render_turn_jump_rail_header_bar(
     rail: &Entity<TurnJumpRail>,
     theme_mode: ThemeMode,
-    viewport_bounds: Bounds<Pixels>,
-    measured_column_left: Option<f32>,
-    window: &mut Window,
+    list_viewport_bounds: Bounds<Pixels>,
     cx: &mut gpui::App,
 ) -> Option<AnyElement> {
     let palette = ThemePalette::for_mode(theme_mode);
-    let snapshot = rail.update(cx, |this, cx| {
-        this.ensure_focus_subscriptions(window, cx);
-        this.set_layout_inputs(viewport_bounds, measured_column_left);
+    let (
+        active_idx,
+        total_entries,
+        bookmark_count,
+        bookmarked_only,
+        list_open,
+        has_return_position,
+        active_id,
+        status_feedback,
+        list_items,
+        trigger_bounds_cell,
+    ) = rail.update(cx, |this, _| {
         if this.entries.len() <= 1 {
+            this.list_open = false;
             return None;
         }
-        let geom = this.compute_geometry(viewport_bounds);
-        this.last_geometry = geom;
-        let slots = if let Some(ref g) = geom {
-            this.sync_explored_slot_for_geometry(g);
-            this.current_slots_cached(g)
-        } else {
-            this.explored_slot = None;
-            this.explored_id = None;
-            Vec::new()
-        };
-        let explored = this.explored_slot.and_then(|ix| slots.get(ix).cloned());
-        let explored_idx = explored.as_ref().and_then(|slot| {
-            resolve_explored_entry_index(&this.entries, this.explored_id.as_deref(), slot)
-        });
-        let entry = explored_idx.and_then(|idx| this.entries.get(idx).cloned());
         let active_idx = this
             .active_id
             .as_deref()
@@ -1388,54 +1410,23 @@ pub fn render_turn_jump_rail(
             Vec::new()
         };
         Some((
-            geom,
-            slots,
-            this.explored_slot,
-            explored_idx,
-            entry,
-            !this.range_stack.is_empty(),
-            this.has_more_before,
-            this.focus_handle.clone(),
-            this.card_focus_handle.clone(),
-            this.bookmark_focus_handle.clone(),
-            this.status_feedback,
-            this.bookmarked_only,
-            this.list_open,
             active_idx,
             total_entries,
             bookmark_count,
+            this.bookmarked_only,
+            this.list_open,
+            this.has_return_position,
             this.active_id.clone(),
+            this.status_feedback,
             list_items,
+            this.list_trigger_bounds.clone(),
         ))
     })?;
 
-    let (
-        maybe_geom,
-        slots,
-        explored_slot,
-        explored_idx,
-        explored_entry,
-        is_expanded,
-        has_more_before,
-        focus_handle,
-        card_focus_handle,
-        bookmark_focus_handle,
-        status_feedback,
-        bookmarked_only,
-        list_open,
-        active_idx,
-        total_entries,
-        bookmark_count,
-        active_id,
-        list_items,
-    ) = snapshot;
-
-    let vh: f32 = viewport_bounds.size.height.into();
-    let vw: f32 = viewport_bounds.size.width.into();
-    let origin_x: f32 = viewport_bounds.origin.x.into();
-    let origin_y: f32 = viewport_bounds.origin.y.into();
-
-    let mut wrapper = div().id("turn-jump-rail-root").absolute().inset_0();
+    let vw: f32 = list_viewport_bounds.size.width.into();
+    let vh: f32 = list_viewport_bounds.size.height.into();
+    let origin_x: f32 = list_viewport_bounds.origin.x.into();
+    let origin_y: f32 = list_viewport_bounds.origin.y.into();
 
     let rail_for_trigger = rail.clone();
     let trigger_icon = if bookmarked_only || bookmark_count > 0 {
@@ -1443,33 +1434,36 @@ pub fn render_turn_jump_rail(
     } else {
         IconName::Bookmark
     };
-    let trigger_label = if maybe_geom.is_none() {
-        format!("바로가기 {} / {}", active_idx + 1, total_entries)
-    } else if bookmark_count > 0 {
-        bookmark_count.to_string()
+    let trigger_label = if bookmark_count > 0 {
+        format!(
+            "바로가기 {} / {} · {}",
+            active_idx + 1,
+            total_entries,
+            bookmark_count
+        )
     } else {
-        String::new()
+        format!("바로가기 {} / {}", active_idx + 1, total_entries)
     };
+    let trigger_bounds_probe = trigger_bounds_cell.clone();
     let trigger_btn = div()
         .id("turn-jump-rail-list-trigger")
-        .occlude()
-        .absolute()
-        .top(px(space::S2U))
-        .when(maybe_geom.is_some(), |el| el.right(px(space::S3U)))
-        .when(maybe_geom.is_none(), |el| el.left(px(space::S2U)))
+        .flex_shrink_0()
         .px(px(space::S2U))
         .py(px(space::S1U))
-        .rounded(px(radius::PILL))
+        .rounded(px(radius::MD))
         .border_1()
-        .border_color(rgb(palette.border_subtle))
+        .border_color(if list_open || bookmarked_only {
+            rgb(palette.line2)
+        } else {
+            rgb(palette.border_subtle)
+        })
         .bg(rgb(palette.surface_card))
         .when(list_open || bookmarked_only, |el| el.bg(rgba(palette.sel)))
-        .shadow(palette.lift_1())
         .cursor_pointer()
         .hover(|s| s.bg(rgba(palette.hov)))
         .flex()
         .items_center()
-        .gap(px(space::S1U))
+        .gap(px(space::S1_5U))
         .child(icon_svg(
             trigger_icon,
             space::S3U,
@@ -1480,16 +1474,19 @@ pub fn render_turn_jump_rail(
             })
             .into(),
         ))
-        .when(!trigger_label.is_empty(), |el| {
-            el.child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(palette.text_primary))
-                    .whitespace_nowrap()
-                    .child(trigger_label),
-            )
-        })
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(palette.text_primary))
+                .whitespace_nowrap()
+                .child(trigger_label),
+        )
+        .child(icon_svg(
+            IconName::ChevronDown,
+            space::S3U,
+            rgb(palette.text_tertiary).into(),
+        ))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
@@ -1499,22 +1496,87 @@ pub fn render_turn_jump_rail(
                 this.toggle_list_open(cx);
             });
         });
-    wrapper = wrapper.child(trigger_btn);
+
+    let rail_for_return = rail.clone();
+    let back_btn = has_return_position.then(|| {
+        div()
+            .id("turn-jump-rail-back-btn")
+            .flex_shrink_0()
+            .px(px(space::S2U))
+            .py(px(space::S1U))
+            .rounded(px(radius::MD))
+            .border_1()
+            .border_color(rgb(palette.border_subtle))
+            .bg(rgb(palette.surface_card))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(palette.hov)))
+            .flex()
+            .items_center()
+            .gap(px(space::S1U))
+            .child(icon_svg(
+                IconName::ArrowLeft,
+                space::S3U,
+                rgb(palette.text_secondary).into(),
+            ))
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(palette.text_primary))
+                    .whitespace_nowrap()
+                    .child("원래 위치"),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let on_return = rail_for_return.update(cx, |this, cx| {
+                    this.has_return_position = false;
+                    cx.notify();
+                    this.on_return.clone()
+                });
+                if let Some(cb) = on_return {
+                    cb(window, cx);
+                }
+            })
+    });
+
+    let mut header_bar = div()
+        .relative()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(space::S3U))
+        .py(px(space::S1_5U))
+        .border_b_1()
+        .border_color(rgb(palette.border_subtle))
+        .bg(rgb(palette.bg))
+        .flex()
+        .items_center()
+        .gap(px(space::S2U))
+        .on_children_prepainted(move |children, _, _| {
+            trigger_bounds_probe.set(children.first().copied());
+        })
+        .child(trigger_btn)
+        .when_some(back_btn, |row, btn| row.child(btn));
 
     if list_open {
         let rail_for_filter = rail.clone();
         let rail_for_close = rail.clone();
         let rail_for_outside = rail.clone();
-        let popover_width =
-            turn_rail::CARD_MAX_WIDTH.min((vw - space::S4U).max(turn_rail::CARD_MIN_WIDTH));
-        let popover_max_h = (vh - space::S9U).max(turn_rail::TWO_LINE_CARD_HEIGHT);
-        let anchor_x = if maybe_geom.is_some() {
-            (origin_x + vw - popover_width - space::S3U).max(origin_x + space::S2U)
+        let trigger_bounds_out = trigger_bounds_cell;
+        let popover_width = (turn_rail::CARD_MAX_WIDTH + turn_rail::CARD_MIN_WIDTH)
+            .min((vw - space::S6U).max(turn_rail::CARD_MIN_WIDTH));
+        let available_h = if vh > 0.0 {
+            vh
         } else {
-            origin_x + space::S2U
+            turn_rail::TWO_LINE_CARD_HEIGHT
         };
-        let anchor_y = origin_y + space::S8U + space::S1U;
+        let popover_max_h = (available_h - space::S3U).max(space::S9U);
+        let anchor_x = origin_x + space::S3U;
+        let anchor_y = origin_y + space::S1U;
         let filtered_count = list_items.len();
+
         let filter_btn = div()
             .id("turn-jump-rail-filter-bookmarked")
             .px(px(space::S2U))
@@ -1735,10 +1797,15 @@ pub fn render_turn_jump_rail(
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .on_mouse_down_out(move |_, _, cx| {
-                rail_for_outside.update(cx, |this, cx| {
-                    this.close_list(cx);
-                });
+            .on_mouse_down_out(move |event, _, cx| {
+                if !trigger_bounds_out
+                    .get()
+                    .is_some_and(|bounds| bounds.contains(&event.position))
+                {
+                    rail_for_outside.update(cx, |this, cx| {
+                        this.close_list(cx);
+                    });
+                }
             })
             .child(
                 div()
@@ -1786,19 +1853,24 @@ pub fn render_turn_jump_rail(
                             .child(close_btn),
                     ),
             )
-            .when_some(status_feedback, |el, msg| {
+            .when_some(status_feedback, |el, (msg, is_error)| {
                 el.child(
                     div()
+                        .id("turn-jump-rail-status-feedback")
                         .w_full()
                         .flex_shrink_0()
                         .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.failed))
+                        .text_color(rgb(if is_error {
+                            palette.failed
+                        } else {
+                            palette.done
+                        }))
                         .child(msg),
                 )
             })
             .child(list_body);
 
-        wrapper = wrapper.child(
+        header_bar = header_bar.child(
             deferred(
                 anchored()
                     .position(point(px(anchor_x), px(anchor_y)))
@@ -1808,9 +1880,68 @@ pub fn render_turn_jump_rail(
         );
     }
 
-    let Some(geom) = maybe_geom else {
-        return Some(wrapper.into_any_element());
-    };
+    Some(header_bar.into_any_element())
+}
+
+pub fn render_turn_jump_rail(
+    rail: &Entity<TurnJumpRail>,
+    theme_mode: ThemeMode,
+    viewport_bounds: Bounds<Pixels>,
+    measured_column_left: Option<f32>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> Option<AnyElement> {
+    let palette = ThemePalette::for_mode(theme_mode);
+    let snapshot = rail.update(cx, |this, cx| {
+        this.ensure_focus_subscriptions(window, cx);
+        this.set_layout_inputs(viewport_bounds, measured_column_left);
+        if this.entries.len() <= 1 {
+            this.list_open = false;
+            return None;
+        }
+        let geom = this.compute_geometry(viewport_bounds)?;
+        this.last_geometry = Some(geom);
+        this.sync_explored_slot_for_geometry(&geom);
+        let slots = this.current_slots_cached(&geom);
+        let explored = this.explored_slot.and_then(|ix| slots.get(ix).cloned());
+        let explored_idx = explored.as_ref().and_then(|slot| {
+            resolve_explored_entry_index(&this.entries, this.explored_id.as_deref(), slot)
+        });
+        let entry = explored_idx.and_then(|idx| this.entries.get(idx).cloned());
+        Some((
+            geom,
+            slots,
+            this.explored_slot,
+            explored_idx,
+            entry,
+            !this.range_stack.is_empty(),
+            this.has_more_before,
+            this.focus_handle.clone(),
+            this.card_focus_handle.clone(),
+            this.bookmark_focus_handle.clone(),
+            this.status_feedback,
+        ))
+    })?;
+
+    let (
+        geom,
+        slots,
+        explored_slot,
+        explored_idx,
+        explored_entry,
+        is_expanded,
+        has_more_before,
+        focus_handle,
+        card_focus_handle,
+        bookmark_focus_handle,
+        status_feedback,
+    ) = snapshot;
+
+    let vh: f32 = viewport_bounds.size.height.into();
+    let origin_x: f32 = viewport_bounds.origin.x.into();
+    let origin_y: f32 = viewport_bounds.origin.y.into();
+
+    let mut wrapper = div().id("turn-jump-rail-root").absolute().inset_0();
 
     let rail_tick_color = Hsla::from(rgb(palette.text_primary));
     let slots_for_paint = slots.clone();
@@ -2184,7 +2315,11 @@ pub fn render_turn_jump_rail(
                     .text_size(px(turn_rail::CARD_BODY_SIZE))
                     .line_height(px(turn_rail::CARD_BODY_LINE_HEIGHT))
                     .text_color(rgb(palette.text_tertiary))
-                    .child(status_feedback.map(str::to_string).unwrap_or(body_text)),
+                    .child(
+                        status_feedback
+                            .map(|(msg, _)| msg.to_string())
+                            .unwrap_or(body_text),
+                    ),
             );
 
         let overlay = div()
@@ -2546,6 +2681,17 @@ mod tests {
             entry.bookmarked = false;
         }
         assert!(filtered_turn_entries(&entries, true).is_empty());
+    }
+
+    #[test]
+    fn close_immediately_and_single_entry_close_open_list() {
+        let mut list_open = true;
+        assert!(reset_list_on_close(&mut list_open));
+        assert!(!list_open);
+        assert!(!reset_list_on_close(&mut list_open));
+        assert!(should_close_list_for_entries(0));
+        assert!(should_close_list_for_entries(1));
+        assert!(!should_close_list_for_entries(2));
     }
 
     #[test]

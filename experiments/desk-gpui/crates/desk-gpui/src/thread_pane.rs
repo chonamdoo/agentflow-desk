@@ -2712,6 +2712,7 @@ pub struct ThreadPane {
     turn_bookmarks: crate::turn_bookmarks::TurnBookmarkHandle,
     turn_rail: Entity<crate::ui_components::turn_jump_rail::TurnJumpRail>,
     pending_rail_scroll_align: std::cell::Cell<Option<usize>>,
+    rail_return_scroll: Option<gpui::ListOffset>,
     rail_highlight_item_id: Option<String>,
     rail_highlight_task: Option<gpui::Task<()>>,
     measured_rail_column_left: std::rc::Rc<std::cell::Cell<Option<f32>>>,
@@ -3012,12 +3013,20 @@ impl ThreadPane {
         let turn_bookmarks = crate::turn_bookmarks::TurnBookmarkHandle::in_memory();
         let turn_rail = cx.new(crate::ui_components::turn_jump_rail::TurnJumpRail::new);
         let weak_self = cx.entity().downgrade();
+        let weak_return = cx.entity().downgrade();
         let bookmarks_for_toggle = turn_bookmarks.clone();
         turn_rail.update(cx, |rail, _| {
             rail.set_handlers(
                 Arc::new(move |entry, _window, cx| {
                     let _ = weak_self.update(cx, |pane, cx| {
-                        pane.scroll_to_item(&entry.anchor_item_id, cx);
+                        let prev = pane.list_state.logical_scroll_top();
+                        if pane.scroll_to_item(&entry.anchor_item_id, cx).is_some()
+                            && pane.rail_return_scroll.is_none()
+                        {
+                            pane.rail_return_scroll = Some(prev);
+                            pane.turn_rail
+                                .update(cx, |r, _| r.set_return_position_available(true));
+                        }
                     });
                 }),
                 Arc::new(move |entry, _cx| {
@@ -3026,6 +3035,11 @@ impl ThreadPane {
                         .map_err(|err| err.to_string())
                 }),
             );
+            rail.set_return_handler(Arc::new(move |_window, cx| {
+                let _ = weak_return.update(cx, |pane, cx| {
+                    pane.restore_rail_return_scroll(cx);
+                });
+            }));
         });
         Self {
             focus_handle,
@@ -3083,6 +3097,7 @@ impl ThreadPane {
             turn_bookmarks,
             turn_rail,
             pending_rail_scroll_align: std::cell::Cell::new(None),
+            rail_return_scroll: None,
             rail_highlight_item_id: None,
             rail_highlight_task: None,
             measured_rail_column_left: std::rc::Rc::new(std::cell::Cell::new(None)),
@@ -9406,7 +9421,9 @@ impl ThreadPane {
         if !was_same_session {
             self.expanded_file_records.clear();
             self.collapsed_inline_reports.clear();
-            let (_, wiped_items) = self.session_html.wipe_if_session_changed(Some(sid.as_str()));
+            let (_, wiped_items) = self
+                .session_html
+                .wipe_if_session_changed(Some(sid.as_str()));
             self.invalidate_session_html_rows(&wiped_items);
             self.unread_message_id = None;
             self.rail_highlight_item_id = None;
@@ -9866,11 +9883,19 @@ impl ThreadPane {
     ) {
         self.turn_bookmarks = bookmarks.clone();
         let weak_self = cx.entity().downgrade();
+        let weak_return = cx.entity().downgrade();
         self.turn_rail.update(cx, |rail, _| {
             rail.set_handlers(
                 Arc::new(move |entry, _window, cx| {
                     let _ = weak_self.update(cx, |pane, cx| {
-                        pane.scroll_to_item(&entry.anchor_item_id, cx);
+                        let prev = pane.list_state.logical_scroll_top();
+                        if pane.scroll_to_item(&entry.anchor_item_id, cx).is_some()
+                            && pane.rail_return_scroll.is_none()
+                        {
+                            pane.rail_return_scroll = Some(prev);
+                            pane.turn_rail
+                                .update(cx, |r, _| r.set_return_position_available(true));
+                        }
                     });
                 }),
                 Arc::new(move |entry, _cx| {
@@ -9879,8 +9904,23 @@ impl ThreadPane {
                         .map_err(|err| err.to_string())
                 }),
             );
+            rail.set_return_handler(Arc::new(move |_window, cx| {
+                let _ = weak_return.update(cx, |pane, cx| {
+                    pane.restore_rail_return_scroll(cx);
+                });
+            }));
         });
         self.sync_turn_rail(cx);
+    }
+
+    fn restore_rail_return_scroll(&mut self, cx: &mut Context<Self>) {
+        if let Some(offset) = self.rail_return_scroll.take() {
+            self.pending_rail_scroll_align.set(None);
+            self.list_state.scroll_to(offset);
+            self.turn_rail
+                .update(cx, |r, _| r.set_return_position_available(false));
+            cx.notify();
+        }
     }
 
     pub fn close_turn_rail(&mut self, cx: &mut Context<Self>) {
@@ -9890,10 +9930,12 @@ impl ThreadPane {
 
     pub fn sync_turn_rail(&mut self, cx: &mut Context<Self>) {
         if self.is_search_filtering() || self.items.is_empty() {
+            self.rail_return_scroll = None;
             self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
             return;
         }
         let Some(session_id) = self.displayed_session_id.as_deref() else {
+            self.rail_return_scroll = None;
             self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
             return;
         };
@@ -14293,7 +14335,7 @@ impl Render for ThreadPane {
             let has_top_overflow = thread_list_has_top_overflow(active_list, top, bottom);
             let probe_for_fade = self.layout_probe.clone();
             let pane_for_rail_align = pane_entity.clone();
-            let rail_overlay_el = if !self.is_search_filtering()
+            let (rail_header_bar, rail_overlay_el) = if !self.is_search_filtering()
                 && self.context_menu.is_none()
                 && !self.items.is_empty()
             {
@@ -14306,16 +14348,24 @@ impl Render for ThreadPane {
                         (raw_viewport.size.height - px(top + bottom)).max(px(0.0)),
                     ),
                 );
-                crate::ui_components::turn_jump_rail::render_turn_jump_rail(
+                let header_bar =
+                    crate::ui_components::turn_jump_rail::render_turn_jump_rail_header_bar(
+                        &self.turn_rail,
+                        self.theme_mode,
+                        usable_viewport,
+                        cx,
+                    );
+                let overlay = crate::ui_components::turn_jump_rail::render_turn_jump_rail(
                     &self.turn_rail,
                     self.theme_mode,
                     usable_viewport,
                     self.measured_rail_column_left.get(),
                     window,
                     cx,
-                )
+                );
+                (header_bar, overlay)
             } else {
-                None
+                (None, None)
             };
             let measured_col_probe = self.measured_rail_column_left.clone();
             let list_for_measure = active_list.clone();
@@ -14356,7 +14406,7 @@ impl Render for ThreadPane {
                 crate::theme::nara_layout::CENTER_BOTTOM_FADE_HEIGHT_PX,
                 palette.bg,
             );
-            render_fill_column_clip()
+            let list_column = render_fill_column_clip()
                 .when_some(self.layout_probe.clone(), |el, probe| {
                     el.on_children_prepainted(move |children, _, _| {
                         if let Ok(mut map) = probe.lock() {
@@ -14729,7 +14779,15 @@ impl Render for ThreadPane {
                                     }),
                             ),
                     )
-                })
+                });
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .when_some(rail_header_bar, |el, bar| el.child(bar))
+                .child(list_column)
         };
 
         let working_card = self.build_working_card_data(Instant::now()).filter(|card| {

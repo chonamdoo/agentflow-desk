@@ -90,7 +90,7 @@ fn can_complete_capture(
         && state.session_id == guard.session_id
         && state.connection_generation == guard.connection_generation
         && current_stream_gen == guard.stream_gen
-        && state.generation >= guard.frame_generation
+        && state.generation == guard.frame_generation
         && state.can_capture_frame(Some(state.generation))
 }
 
@@ -2993,15 +2993,16 @@ mod tests {
         assert!(validate_capture_start(&state, 9, Some("s1"), 9, 3, None).is_none());
 
         state.generation = 6;
-        assert!(can_complete_capture(&guard, &state, 9));
+        assert!(!can_complete_capture(&guard, &state, 9));
 
+        state.generation = 5;
         state.reason_code = Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN.to_owned());
-        assert!(validate_capture_start(&state, 9, Some("s1"), 9, 3, Some(6)).is_none());
+        assert!(validate_capture_start(&state, 9, Some("s1"), 9, 3, Some(5)).is_none());
         assert!(!can_complete_capture(&guard, &state, 9));
 
         state.reason_code = None;
         state.can_control = false;
-        assert!(validate_capture_start(&state, 9, Some("s1"), 9, 3, Some(6)).is_none());
+        assert!(validate_capture_start(&state, 9, Some("s1"), 9, 3, Some(5)).is_none());
         assert!(!can_complete_capture(&guard, &state, 9));
 
         state.can_control = true;
