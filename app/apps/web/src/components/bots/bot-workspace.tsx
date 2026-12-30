@@ -3211,7 +3211,11 @@ export function BotWorkspace({
   ]);
 
   const botStopBtnRef = useRef<HTMLButtonElement | null>(null);
-  const botStopRestoreFocusRef = useRef<{ botId: string; conversationId: string } | null>(null);
+  const botStopRestoreFocusRef = useRef<{
+    botId: string;
+    conversationId: string;
+    keyboard: boolean;
+  } | null>(null);
   const prevBotStopPendingRef = useRef(botStopPending);
 
   useLayoutEffect(() => {
@@ -3252,6 +3256,13 @@ export function BotWorkspace({
         document.activeElement === document.body
       ) {
         btn.focus({ preventScroll: true });
+        const scroller = target.keyboard && findOuterScrollParent(btn);
+        if (scroller && scroller.scrollHeight > scroller.clientHeight) {
+          const button = btn.getBoundingClientRect();
+          const bounds = scroller.getBoundingClientRect();
+          if (button.bottom > bounds.bottom) scroller.scrollTop = scroller.scrollHeight;
+          else if (button.top < bounds.top) scroller.scrollTop += button.top - bounds.top;
+        }
       }
     }
   }, [activeBotIdForStop, botStopPending, stopConversationId, viewOnly]);
@@ -6936,7 +6947,11 @@ export function BotWorkspace({
                     if (viewOnly || botStopPending) return;
                     botStopRestoreFocusRef.current =
                       document.activeElement === event.currentTarget && activeBotIdForStop
-                        ? { botId: activeBotIdForStop, conversationId: stopConversationId ?? "" }
+                        ? {
+                            botId: activeBotIdForStop,
+                            conversationId: stopConversationId ?? "",
+                            keyboard: event.detail === 0,
+                          }
                         : null;
                     handleStopActiveBotAnswer?.();
                   }}

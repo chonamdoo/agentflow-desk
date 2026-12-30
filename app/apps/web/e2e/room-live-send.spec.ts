@@ -436,6 +436,7 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-STOP
         await expect(alert).toBeInViewport({ ratio: 1 });
         await expect(stop).toBeEnabled();
         await expect(stop).toBeFocused();
+        await expect(stop).toBeInViewport({ ratio: 1 });
         const showAll = page.getByTestId("bots-dispatch-error-more");
         if (longError) {
           await expect(alert).toContainText(longError.trim());
