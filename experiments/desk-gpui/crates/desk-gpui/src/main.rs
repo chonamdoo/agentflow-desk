@@ -1759,6 +1759,80 @@ pub(crate) struct DeleteConfirmDialogCopy {
     pub(crate) confirm_label: &'static str,
 }
 
+pub(crate) fn wrap_narrow_sidebar_drawer(
+    drawer_w: f32,
+    sidebar: gpui::AnyElement,
+    palette: &'static ThemePalette,
+) -> impl IntoElement {
+    gpui::deferred(
+        div()
+            .id("nara-narrow-sidebar-drawer")
+            .absolute()
+            .top(px(theme::nara_layout::ZERO_PX))
+            .left(px(theme::nara_layout::ZERO_PX))
+            .bottom(px(theme::nara_layout::ZERO_PX))
+            .w(px(drawer_w))
+            .max_w(px(theme::nara_layout::NARA_SIDEBAR_DRAWER_MAX_WIDTH_PX))
+            .bg(rgb(palette.s1))
+            .shadow(palette.lift_2())
+            .overflow_hidden()
+            .occlude()
+            .child(sidebar),
+    )
+    .with_priority(1)
+}
+
+pub(crate) fn wrap_sidebar_context_menu_overlay(
+    menu_overlay: impl IntoElement + 'static,
+) -> impl IntoElement {
+    gpui::deferred(menu_overlay).with_priority(2)
+}
+
+pub(crate) fn render_delete_confirm_modal<T: 'static>(
+    confirm: &PendingDeleteConfirm,
+    focus: &ui_components::decision::DecisionFocus,
+    palette: &'static ThemePalette,
+    finish: fn(&mut T, bool, &mut Window, &mut Context<T>),
+    window: &Window,
+    cx: &mut Context<T>,
+) -> impl IntoElement {
+    let copy = build_delete_confirm_copy(confirm);
+    let highlight_style = HighlightStyle {
+        color: Some(rgb(palette.fg).into()),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..Default::default()
+    };
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .text_size(px(type_scale::legacy::T13_5))
+                .line_height(px(type_scale::legacy::LH_21))
+                .text_color(rgb(palette.fg2))
+                .child(
+                    StyledText::new(copy.body)
+                        .with_highlights([(copy.highlight_range, highlight_style)]),
+                ),
+        )
+        .when_some(copy.secondary_body, |d, extra| {
+            d.child(
+                div()
+                    .text_size(px(type_scale::legacy::T13_5))
+                    .line_height(px(type_scale::legacy::LH_20))
+                    .text_color(rgb(palette.fg2))
+                    .child(extra),
+            )
+        });
+    ui_components::decision::Decision {
+        title: copy.title,
+        submit: copy.confirm_label,
+        enabled: true,
+    }
+    .render(body, focus, palette, finish, window, cx)
+}
+
 pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> DeleteConfirmDialogCopy {
     const PREFIX: &str = "이 작업은 ";
     match confirm {
@@ -3511,7 +3585,7 @@ pub struct DeskApp {
     pending_target_suggestion: Option<project_home_confirm::TargetSuggestion>,
     pending_delete_confirm: Option<PendingDeleteConfirm>,
     pending_delete_confirm_focus: bool,
-    delete_confirm_focus_handle: FocusHandle,
+    delete_confirm_focus: ui_components::decision::DecisionFocus,
     pending_removing_project_id: Option<String>,
     pending_archiving_session_ids: HashSet<String>,
     pending_archiving_session_snapshots: HashMap<String, PendingSessionArchiveRollback>,
@@ -3585,6 +3659,7 @@ pub struct DeskApp {
     startup_legacy_bot_sync_checked: HashSet<String>,
     bots_estop: bool,
     can_mutate_slot: Arc<AtomicBool>,
+    can_resume_slot: Arc<AtomicBool>,
     initial_session_loaded: bool,
     server_error: Option<String>,
     pending_pin_states: HashMap<String, PendingPinState>,
@@ -4710,6 +4785,8 @@ impl DeskApp {
             pane.set_on_bot_menu_action(Arc::new(move |action, cx| {
                 let _ = task_bot_menu_app.update(cx, |this, cx| match action {
                     task_pane::BotMenuAction::OpenSettings(bot_id) => {
+                        this.narrow_start_rail_expanded = false;
+                        this.nara_fold.set_left_drawer_open(false);
                         this.bots_pane.update(cx, |pane, cx| {
                             pane.inspector_open = true;
                             cx.notify();
@@ -4730,12 +4807,14 @@ impl DeskApp {
                         }
                     }
                     task_pane::BotMenuAction::RequestPause(bot_id) => {
-                        if this.surface_state.can_mutate() {
-                            this.open_bot_pause_confirm(&bot_id, cx);
-                        }
+                        this.open_bot_pause_confirm(&bot_id, cx);
                     }
                     task_pane::BotMenuAction::Resume(bot_id) => {
-                        if this.surface_state.can_mutate() && !this.bots_estop {
+                        if crate::surface_state::can_resume_bot_in_host(
+                            this.surface_state.connection.connected,
+                            this.surface_state.host_mode.mode,
+                            this.bots_estop,
+                        ) {
                             this.backend.toggle_bot_state(bot_id, "active".to_string());
                         }
                     }
@@ -5484,6 +5563,9 @@ impl DeskApp {
         let backend_for_bot_state = backend.clone();
         let backend_for_bot_approval = backend.clone();
         let can_mutate_slot = Arc::new(AtomicBool::new(false));
+        let can_resume_slot = Arc::new(AtomicBool::new(false));
+        let can_mutate_for_bot_state = can_mutate_slot.clone();
+        let can_resume_for_bot_state = can_resume_slot.clone();
         let can_mutate_for_bot_estop = can_mutate_slot.clone();
         let backend_for_bot_estop = backend.clone();
         let backend_for_bot_refresh = backend.clone();
@@ -5540,7 +5622,14 @@ impl DeskApp {
                         backend_for_bot_run.run_bot_inline_prompt(bot_id, prompt);
                     }),
                     on_toggle_state: Arc::new(move |bot_id, next_state| {
-                        backend_for_bot_state.toggle_bot_state(bot_id, next_state);
+                        let allowed = if next_state == "active" {
+                            can_resume_for_bot_state.load(Ordering::Acquire)
+                        } else {
+                            can_mutate_for_bot_state.load(Ordering::Acquire)
+                        };
+                        if allowed {
+                            backend_for_bot_state.toggle_bot_state(bot_id, next_state);
+                        }
                     }),
                     on_set_approval_mode: Arc::new(move |bot_id, approval_mode, autonomy_level| {
                         backend_for_bot_approval.update_bot_approval_mode(
@@ -7319,7 +7408,7 @@ impl DeskApp {
             pending_target_suggestion: None,
             pending_delete_confirm: None,
             pending_delete_confirm_focus: false,
-            delete_confirm_focus_handle: cx.focus_handle(),
+            delete_confirm_focus: ui_components::decision::DecisionFocus::new(cx, 0),
             pending_removing_project_id: None,
             pending_archiving_session_ids: HashSet::new(),
             pending_archiving_session_snapshots: HashMap::new(),
@@ -7397,6 +7486,7 @@ impl DeskApp {
             startup_legacy_bot_sync_checked: HashSet::new(),
             bots_estop: false,
             can_mutate_slot,
+            can_resume_slot,
             initial_session_loaded: initial_session_id.is_some(),
             server_error: initial_server_error.clone(),
             pending_pin_states: HashMap::new(),
@@ -7916,6 +8006,8 @@ impl DeskApp {
     }
 
     fn open_bot_delete_confirm(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        self.narrow_start_rail_expanded = false;
+        self.nara_fold.set_left_drawer_open(false);
         if !self.surface_state.can_mutate() {
             self.action_notice = Some((
                 "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
@@ -7946,6 +8038,8 @@ impl DeskApp {
     }
 
     fn open_bot_pause_confirm(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        self.narrow_start_rail_expanded = false;
+        self.nara_fold.set_left_drawer_open(false);
         if !self.surface_state.can_mutate() {
             self.action_notice = Some((
                 "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
@@ -7997,6 +8091,21 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn finish_delete_confirm(
+        &mut self,
+        confirm: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !confirm {
+            self.pending_delete_confirm = None;
+            self.schedule_workspace_focus();
+            cx.notify();
+            return;
+        }
+        self.confirm_pending_delete(cx);
+    }
+
     fn confirm_pending_delete(&mut self, cx: &mut Context<Self>) {
         let Some(confirm) = self.pending_delete_confirm.take() else {
             return;
@@ -8004,13 +8113,25 @@ impl DeskApp {
         self.action_notice = None;
         match resolve_delete_confirm_action(confirm) {
             DeleteConfirmBackendAction::StopAll { stop } => {
-                if !stop && self.surface_state.can_mutate() {
-                    self.backend.toggle_bots_estop(false);
+                if !stop {
+                    if self.surface_state.can_mutate() {
+                        self.backend.toggle_bots_estop(false);
+                    } else {
+                        self.action_notice = Some((
+                            "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
+                            true,
+                        ));
+                    }
                 }
             }
             DeleteConfirmBackendAction::PauseBot { bot_id } => {
                 if self.surface_state.can_mutate() {
                     self.backend.toggle_bot_state(bot_id, "paused".to_string());
+                } else {
+                    self.action_notice = Some((
+                        "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
+                        true,
+                    ));
                 }
             }
             DeleteConfirmBackendAction::RemoveProject {
@@ -8061,6 +8182,11 @@ impl DeskApp {
             DeleteConfirmBackendAction::DeleteBot { bot_id } => {
                 if self.surface_state.can_mutate() {
                     self.backend.delete_bot(bot_id);
+                } else {
+                    self.action_notice = Some((
+                        "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
+                        true,
+                    ));
                 }
             }
         }
@@ -8164,158 +8290,6 @@ impl DeskApp {
         self.sync_sidebar_projects(cx);
         self.sync_thread_pending_approvals(cx);
         self.sync_sidebar_selection(cx);
-    }
-
-    fn render_delete_confirm_modal(
-        &self,
-        confirm: &PendingDeleteConfirm,
-        palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let copy = build_delete_confirm_copy(confirm);
-        let highlight_style = HighlightStyle {
-            color: Some(rgb(palette.fg).into()),
-            font_weight: Some(FontWeight::SEMIBOLD),
-            ..Default::default()
-        };
-
-        let is_pause = matches!(confirm, PendingDeleteConfirm::PauseBot { .. });
-        let (on_danger_fg, danger_bg) = palette.danger_solid_colors();
-        let (submit_fg, submit_bg) = if is_pause {
-            (rgb(palette.action_fg), rgb(palette.action_bg))
-        } else {
-            (on_danger_fg, danger_bg)
-        };
-        render_modal_scrim(
-            palette,
-            div()
-                .id("delete-confirm-dialog")
-                .track_focus(&self.delete_confirm_focus_handle)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" && this.pending_delete_confirm.is_some() {
-                        this.pending_delete_confirm = None;
-                        this.schedule_workspace_focus();
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.delete_confirm_focus_handle.focus(window);
-                    }),
-                )
-                .w_full()
-                .max_w(px(dim::legacy::D400))
-                .max_h_full()
-                .min_h_0()
-                .overflow_hidden()
-                .p(px(space::legacy::PX22))
-                .rounded(px(radius::legacy::R14))
-                .bg(rgb(palette.s1))
-                .border_1()
-                .border_color(rgba(palette.line2))
-                .shadow(palette.lift_2())
-                .flex()
-                .flex_col()
-                .gap(px(space::S3_5U))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(type_scale::MESSAGE))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(palette.fg))
-                        .child(copy.title),
-                )
-                .child(
-                    div()
-                        .id("delete-confirm-body")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::S2U))
-                        .child(
-                            div()
-                                .text_size(px(type_scale::legacy::T13_5))
-                                .line_height(px(type_scale::legacy::LH_21))
-                                .text_color(rgb(palette.fg2))
-                                .child(
-                                    StyledText::new(copy.body)
-                                        .with_highlights([(copy.highlight_range, highlight_style)]),
-                                ),
-                        )
-                        .when_some(copy.secondary_body, |d, extra| {
-                            d.child(
-                                div()
-                                    .text_size(px(type_scale::legacy::T13_5))
-                                    .line_height(px(type_scale::legacy::LH_20))
-                                    .text_color(rgb(palette.fg2))
-                                    .child(extra),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .mt(px(space::S1_5U))
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(space::S2_5U))
-                        .child(
-                            div()
-                                .id("delete-confirm-cancel")
-                                .px(px(space::S4U))
-                                .py(px(space::S2U))
-                                .rounded(px(radius::MD))
-                                .bg(rgb(palette.s2))
-                                .border_1()
-                                .border_color(rgba(palette.line2))
-                                .text_size(px(type_scale::legacy::T13))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.fg))
-                                .hover(|s| s.bg(rgb(palette.s3)))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pending_delete_confirm = None;
-                                    this.schedule_workspace_focus();
-                                    cx.notify();
-                                }))
-                                .child("취소"),
-                        )
-                        .child(
-                            div()
-                                .id("delete-confirm-submit")
-                                .px(px(space::S4U))
-                                .py(px(space::S2U))
-                                .rounded(px(radius::MD))
-                                .bg(submit_bg)
-                                .text_size(px(type_scale::legacy::T13))
-                                .text_color(submit_fg)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .shadow(palette.lift_1())
-                                .hover(|s| s.shadow(palette.lift_2()))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm_pending_delete(cx);
-                                }))
-                                .child(copy.confirm_label),
-                        ),
-                ),
-        )
-        .id("delete-confirm-scrim")
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.pending_delete_confirm = None;
-                this.schedule_workspace_focus();
-                cx.stop_propagation();
-                cx.notify();
-            }),
-        )
     }
 
     fn set_thread_pending_questions(
@@ -12731,7 +12705,7 @@ impl DeskApp {
                     pane.wipe_session_html();
                     cx.notify();
                 });
-                self.sync_thread_work_items_writable(cx);
+                self.sync_safety_gates(cx);
                 if let Some(active_sid) = self.active_session_id.clone() {
                     self.backend.load_session_work_items(active_sid.clone());
                     if !self.is_session_in_general_project(&active_sid) {
@@ -17628,6 +17602,8 @@ impl DeskApp {
             }
             BackendMsg::SelectBot(bot_id) => {
                 self.dismiss_settings_for_navigation(cx);
+                self.narrow_start_rail_expanded = false;
+                self.nara_fold.set_left_drawer_open(false);
                 self.pending_starter_prompt = None;
                 self.pending_target_suggestion = None;
                 self.active_bot_id = Some(bot_id.clone());
@@ -24915,9 +24891,16 @@ impl DeskApp {
         });
         let active_pid = self.active_project_id.clone();
         let can_mutate = self.surface_state.can_mutate();
+        let can_resume = crate::surface_state::can_resume_bot_in_host(
+            self.surface_state.connection.connected,
+            host_mode,
+            estop,
+        );
         self.can_mutate_slot.store(can_mutate, Ordering::Release);
+        self.can_resume_slot.store(can_resume, Ordering::Release);
         self.task_pane.update(cx, |pane, cx| {
             pane.set_can_mutate_bots(can_mutate, cx);
+            pane.set_can_resume_bots(can_resume, cx);
         });
         self.bots_pane.update(cx, |pane, cx| {
             pane.set_parity_context(self.capabilities.as_ref(), active_pid, cx);
@@ -33267,7 +33250,7 @@ impl Render for DeskApp {
         if self.pending_delete_confirm_focus {
             self.pending_delete_confirm_focus = false;
             if self.pending_delete_confirm.is_some() {
-                self.delete_confirm_focus_handle.focus(window);
+                self.delete_confirm_focus.root.focus(window);
             }
         }
         if self.pending_starter_prompt.is_some() && !self.starter_modal_surface_shown(cx) {
@@ -34209,24 +34192,7 @@ impl Render for DeskApp {
                     .when(show_narrow_sidebar_overlay, |d| {
                         let drawer_w = fold_tier.sidebar_drawer_width(viewport_width);
                         let sidebar = build_sidebar(self, window, cx);
-                        d.child(
-                            gpui::deferred(
-                                div()
-                                    .id("nara-narrow-sidebar-drawer")
-                                    .absolute()
-                                    .top(px(theme::nara_layout::ZERO_PX))
-                                    .left(px(theme::nara_layout::ZERO_PX))
-                                    .bottom(px(theme::nara_layout::ZERO_PX))
-                                    .w(px(drawer_w))
-                                    .max_w(px(theme::nara_layout::NARA_SIDEBAR_DRAWER_MAX_WIDTH_PX))
-                                    .bg(rgb(palette.s1))
-                                    .shadow(palette.lift_2())
-                                    .overflow_hidden()
-                                    .occlude()
-                                    .child(sidebar),
-                            )
-                            .with_priority(1),
-                        )
+                        d.child(wrap_narrow_sidebar_drawer(drawer_w, sidebar, palette))
                     })
             })
             .when(footer_height > 0., |root| {
@@ -34238,11 +34204,10 @@ impl Render for DeskApp {
                     cx,
                 ))
             });
-        if let Some(menu_overlay) = self
-            .task_pane
-            .update(cx, |pane, cx| pane.render_sidebar_context_menu(palette, window, cx))
-        {
-            root = root.child(gpui::deferred(menu_overlay).with_priority(2));
+        if let Some(menu_overlay) = self.task_pane.update(cx, |pane, cx| {
+            pane.render_sidebar_context_menu(palette, window, cx)
+        }) {
+            root = root.child(wrap_sidebar_context_menu_overlay(menu_overlay));
         }
         if let Some(overlay) =
             self.render_settings_overlay(palette, viewport_width, viewport_height, window, cx)
@@ -34313,7 +34278,14 @@ impl Render for DeskApp {
             ));
         }
         if let Some(confirm) = self.pending_delete_confirm.clone() {
-            root = root.child(self.render_delete_confirm_modal(&confirm, palette, cx));
+            root = root.child(render_delete_confirm_modal(
+                &confirm,
+                &self.delete_confirm_focus,
+                palette,
+                Self::finish_delete_confirm,
+                window,
+                cx,
+            ));
         }
         if let Some(pending) = self.pending_starter_prompt.clone() {
             let app_append = cx.entity();

@@ -1621,7 +1621,7 @@ def gpui_observe_required(task, args):
         return True
     return any(
         fnmatch.fnmatchcase(target, name)
-        for target in ("settings_pane_layout", "file_read_boundary_real_server_journey")
+        for target in ("settings_pane_layout", "file_read_boundary_real_server_journey", "pane_layout_audit")
         for name in named_tests
     )
 

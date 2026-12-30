@@ -195,6 +195,8 @@ export const enShell = {
   "stopAll.effectApprovals":
     "Pending approvals, channel tickets and broker tokens are voided. Turning it back on doesn't bring them back.",
   "stopAll.statusFailed": "Couldn't read whether everything is stopped",
+  "stopAll.statusFailedBody":
+    "Can't confirm whether global E-Stop is on right now. Try reading the status again.",
   "stopAll.retry": "Try again",
   "stopAll.effectDev":
     "Development work already started keeps going. Stop it under Tasks · PR in the project.",

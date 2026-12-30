@@ -199,6 +199,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "stopAll.effectApprovals":
     "기다리던 승인, 채널 티켓, 브로커 토큰은 무효가 돼요. 다시 켜도 돌아오지 않아요.",
   "stopAll.statusFailed": "멈춤 상태를 읽지 못했어요",
+  "stopAll.statusFailedBody": "지금 전체 정지가 켜져 있는지 확인할 수 없어요. 다시 읽어 주세요.",
   "stopAll.retry": "다시 읽기",
   "stopAll.effectDev":
     "이미 시작한 개발 작업은 멈추지 않아요. 프로젝트의 작업 · PR에서 따로 멈춰요.",

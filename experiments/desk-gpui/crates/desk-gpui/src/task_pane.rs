@@ -872,6 +872,10 @@ pub struct TaskListPane {
     on_toggle_session_pin: Option<Arc<dyn Fn(String, bool) + Send + Sync>>,
     on_bot_menu_action: Option<Arc<dyn Fn(BotMenuAction, &mut App) + Send + Sync>>,
     pub can_mutate_bots: bool,
+    pub can_resume_bots: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) bot_menu_bounds_probe:
+        Option<Arc<std::sync::Mutex<Option<(Bounds<Pixels>, Bounds<Pixels>)>>>>,
     pub conversation_filter: ConversationFilter,
     pub unread_session_ids: BTreeSet<String>,
     pub session_last_seen_updated_at: BTreeMap<String, String>,
@@ -949,6 +953,9 @@ impl TaskListPane {
             on_toggle_session_pin: None,
             on_bot_menu_action: None,
             can_mutate_bots: true,
+            can_resume_bots: true,
+            #[cfg(any(test, feature = "test-support"))]
+            bot_menu_bounds_probe: None,
             conversation_filter: ConversationFilter::All,
             unread_session_ids: BTreeSet::new(),
             session_last_seen_updated_at: BTreeMap::new(),
@@ -1053,6 +1060,13 @@ impl TaskListPane {
         }
     }
 
+    pub fn set_can_resume_bots(&mut self, can_resume: bool, cx: &mut Context<Self>) {
+        if self.can_resume_bots != can_resume {
+            self.can_resume_bots = can_resume;
+            cx.notify();
+        }
+    }
+
     fn build_bot_menu_items(
         &self,
         bot: &BotSidebarItem,
@@ -1062,8 +1076,9 @@ impl TaskListPane {
         use crate::ui_components::choice_menu::MenuItem;
         let lang = self.display_lang;
         let can_mutate = self.connected && self.can_mutate_bots && !bot.archived;
-        let can_resume = can_mutate && !bot.estopped && !self.all_stopped;
-        let current_mode = BotApprovalMode::from_bot(bot.approval_mode.as_deref(), bot.autonomy_level);
+        let can_resume = can_mutate && self.can_resume_bots && !bot.estopped && !self.all_stopped;
+        let current_mode =
+            BotApprovalMode::from_bot(bot.approval_mode.as_deref(), bot.autonomy_level);
         let pane_open = cx.weak_entity();
         let bid_open = bot.bot_id.clone();
         let bid_copy = bot.bot_id.clone();
@@ -1149,22 +1164,22 @@ impl TaskListPane {
             }),
         });
         let bid_toggle = bot.bot_id.clone();
-        let paused = bot.paused;
+        let stopped = bot.paused || bot.estopped || bot.archived;
         let pane_toggle = cx.weak_entity();
         items.push(MenuItem::Action {
             id: "sidebar-bot-menu-toggle-state",
-            label: if paused {
+            label: if stopped {
                 lang.text("봇 재개", "Resume bot").to_string()
             } else {
                 lang.text("봇 일시 정지", "Pause bot").to_string()
             },
             checked: false,
-            disabled: if paused { !can_resume } else { !can_mutate },
+            disabled: if stopped { !can_resume } else { !can_mutate },
             destructive: false,
             action: Rc::new(move |_, cx| {
                 let _ = pane_toggle.update(cx, |this, cx| {
                     if let Some(handler) = this.on_bot_menu_action.clone() {
-                        if paused {
+                        if stopped {
                             handler(BotMenuAction::Resume(bid_toggle.clone()), cx);
                         } else {
                             handler(BotMenuAction::RequestPause(bid_toggle.clone()), cx);
@@ -4147,8 +4162,9 @@ impl TaskListPane {
                     (clamped, card)
                 }
             };
-            div()
-                .id("sidebar-session-context-backdrop")
+            #[cfg(any(test, feature = "test-support"))]
+            let menu_probe = self.bot_menu_bounds_probe.clone();
+            let backdrop = div()
                 .absolute()
                 .inset_0()
                 .on_mouse_down(
@@ -4169,7 +4185,18 @@ impl TaskListPane {
                         .top(origin.y)
                         .left(origin.x)
                         .child(content),
-                )
+                );
+            #[cfg(any(test, feature = "test-support"))]
+            let backdrop = backdrop.when_some(menu_probe, |el, probe| {
+                el.on_children_prepainted(move |children, window, _| {
+                    if let Some(card) = children.first().copied()
+                        && let Ok(mut slot) = probe.lock()
+                    {
+                        *slot = Some((card, window.content_mask().bounds));
+                    }
+                })
+            });
+            backdrop.id("sidebar-session-context-backdrop")
         })
     }
 }

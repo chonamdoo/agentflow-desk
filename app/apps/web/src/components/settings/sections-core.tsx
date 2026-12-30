@@ -68,11 +68,12 @@ function StopAllSettingRow() {
   const open = useUiStore((s) => s.setStopAllOpen);
   const botsStatus = useBotsStatus();
   const estopActive = botsStatus.data?.estop === true;
-  if (!estopActive && !botsStatus.isError) return null;
+  const statusFailed = botsStatus.isError;
+  if (!estopActive && !statusFailed) return null;
   return (
     <SettingRow
       label={t(estopActive ? "stopAll.activeTitle" : "stopAll.statusFailed")}
-      help={t(estopActive ? "stopAll.activeBody" : "stopAll.inactiveBody")}
+      help={t(statusFailed ? "stopAll.statusFailedBody" : "stopAll.activeBody")}
     >
       <Button type="button" variant="outline" size="xs" onClick={() => open(true)}>
         {t(estopActive ? "ambient.releaseEstop" : "stopAll.retry")}

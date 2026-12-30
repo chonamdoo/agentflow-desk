@@ -8908,6 +8908,9 @@ impl BotsPane {
     }
 
     fn pause_available(&self) -> Option<&BotListItemView> {
+        if !crate::surface_state::can_mutate_in_host(self.connected, self.host_mode) {
+            return None;
+        }
         pause_candidate(
             self.pause_target.as_deref()?,
             self.active_bot(),
@@ -8917,6 +8920,7 @@ impl BotsPane {
     }
 
     fn finish_pause(&mut self, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let can_mutate = crate::surface_state::can_mutate_in_host(self.connected, self.host_mode);
         let valid = self.pause_focus.is_focused(window) && self.pause_available().is_some();
         let request = take_pause_request(&mut self.pause_target, confirm, valid);
         if self.pause_focus.is_focused(window) {
@@ -8924,6 +8928,9 @@ impl BotsPane {
         }
         if let Some(id) = request {
             (self.callbacks.on_toggle_state)(id, "paused".to_owned());
+        } else if confirm && !can_mutate {
+            self.error_message =
+                Some("지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string());
         }
         cx.notify();
     }
@@ -14099,8 +14106,12 @@ impl BotsPane {
         let can_mutate_host =
             crate::surface_state::can_mutate_in_host(self.connected, self.host_mode);
         let can_mutate_bot = can_mutate_host && !busy && !archived;
-        let can_resume_bot =
-            can_mutate_bot && !self.estop_active && self.host_mode == HostMode::Normal;
+        let can_resume_bot = crate::surface_state::can_resume_bot_in_host(
+            self.connected,
+            self.host_mode,
+            self.estop_active,
+        ) && !busy
+            && !archived;
         let inspector_open = self.inspector_open;
         let state_tone = badge_spec.tone;
         let approval_mode =
@@ -21005,7 +21016,12 @@ impl BotsPane {
             crate::surface_state::can_mutate_in_host(self.connected, self.host_mode)
                 && !self.busy
                 && !archived;
-        let can_resume = can_mutate && !self.estop_active && self.host_mode == HostMode::Normal;
+        let can_resume = crate::surface_state::can_resume_bot_in_host(
+            self.connected,
+            self.host_mode,
+            self.estop_active,
+        ) && !self.busy
+            && !archived;
         let toggle_enabled = if paused { can_resume } else { can_mutate };
         let toggle_target = bot.bot_id.clone();
         let bot_id = bot.bot_id.clone();

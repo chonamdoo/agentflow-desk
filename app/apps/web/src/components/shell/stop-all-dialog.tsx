@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { isSafelyFocusable } from "@/lib/focus-safety";
 import { useI18n } from "@/lib/i18n";
 import { useUiStore } from "@/stores/ui";
 import { BOTS_STATUS_KEY, LIVE_BOTS_STATUS, useBotsStatus } from "./bots-status";
@@ -34,7 +35,9 @@ export function StopAllDialog({ live = LIVE_BOTS_STATUS }: { live?: boolean }) {
   const open = useUiStore((s) => s.stopAllOpen);
   const setOpen = useUiStore((s) => s.setStopAllOpen);
   const status = useBotsStatus(live && open);
-  const active = status.data?.estop ?? false;
+  const statusFailed = live && status.isError;
+  const active = status.data?.estop === true;
+  const confirmedInactive = !statusFailed && (!live || status.data?.estop === false);
   const stoppedAt = active ? status.data?.updatedAt : undefined;
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -50,14 +53,34 @@ export function StopAllDialog({ live = LIVE_BOTS_STATUS }: { live?: boolean }) {
 
   const returnFocus = () => {
     const from = openedFrom.current;
-    const target =
-      from instanceof HTMLElement && from.isConnected && from !== document.body
-        ? from
-        : (document.querySelector<HTMLElement>("[data-opens-stop-all]") ??
-          document.querySelector<HTMLElement>(
-            '[data-testid="ambient-actions"], [data-testid="ambient-palette-trigger"], [data-testid="toggle-inspector-btn"], [data-testid="open-create-bot-btn"]',
-          ));
-    target?.focus();
+    if (
+      from instanceof HTMLElement &&
+      from !== document.body &&
+      from !== document.documentElement &&
+      isSafelyFocusable(from)
+    ) {
+      from.focus();
+      return;
+    }
+    const fallbackSelectors = [
+      "[data-opens-stop-all]",
+      '[data-testid="ambient-actions"]',
+      '[data-testid="ambient-palette-trigger"]',
+      '[data-testid="toggle-inspector-btn"]',
+      '[data-testid="open-create-bot-btn"]',
+      '[data-testid="settings-section-heading"]',
+      '[data-testid="settings-exit-btn"]',
+      '[data-testid="settings-mobile-back-btn"]',
+      '[data-testid="settings-shell"]',
+    ];
+    for (const selector of fallbackSelectors) {
+      for (const candidate of document.querySelectorAll<HTMLElement>(selector)) {
+        if (isSafelyFocusable(candidate)) {
+          candidate.focus();
+          return;
+        }
+      }
+    }
   };
 
   const release = async () => {
@@ -105,27 +128,30 @@ export function StopAllDialog({ live = LIVE_BOTS_STATUS }: { live?: boolean }) {
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <AlertTriangle className="size-4 shrink-0 text-[var(--failed,var(--status-failed))]" />
-            {t(active ? "stopAll.activeTitle" : "stopAll.inactiveTitle")}
+            {t(
+              active
+                ? "stopAll.activeTitle"
+                : confirmedInactive
+                  ? "stopAll.inactiveTitle"
+                  : "stopAll.title",
+            )}
           </DialogTitle>
           <DialogDescription>
             {active
               ? `${stoppedAt ? `${t("stopAll.since", { time: clock(stoppedAt) })} ` : ""}${t("stopAll.activeBody")}`
-              : t("stopAll.inactiveBody")}
+              : statusFailed
+                ? t("stopAll.statusFailedBody")
+                : confirmedInactive
+                  ? t("stopAll.inactiveBody")
+                  : t("stopAll.loading")}
           </DialogDescription>
         </DialogHeader>
-        {live && !status.data ? (
+        {statusFailed ? (
           <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
-            <p role="status">{t(status.isError ? "stopAll.statusFailed" : "stopAll.loading")}</p>
-            {status.isError ? (
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                onClick={() => void status.refetch()}
-              >
-                {t("stopAll.retry")}
-              </Button>
-            ) : null}
+            <p role="status">{t("stopAll.statusFailed")}</p>
+            <Button type="button" variant="outline" size="xs" onClick={() => void status.refetch()}>
+              {t("stopAll.retry")}
+            </Button>
           </div>
         ) : null}
         {active && confirmed ? (

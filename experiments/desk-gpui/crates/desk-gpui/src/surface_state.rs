@@ -292,6 +292,10 @@ pub(crate) fn can_mutate_in_host(connected: bool, mode: HostMode) -> bool {
     connected && !matches!(mode, HostMode::Quarantine | HostMode::Adopting)
 }
 
+pub(crate) fn can_resume_bot_in_host(connected: bool, mode: HostMode, estop: bool) -> bool {
+    can_mutate_in_host(connected, mode) && !estop && mode == HostMode::Normal
+}
+
 impl SurfaceState {
     pub fn observe_host_resources(&mut self, device_id: &str, now_ms: i64) {
         if !self.connection.connected {
