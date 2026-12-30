@@ -503,7 +503,7 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     const directSession: Session = {
       ...WORKTREE_SESSION,
       id: "s-direct-cancel-origin",
-      worktreePath: undefined,
+      worktreePath: null,
       cwd: "/repo/packages/api",
     };
     const client: CodeDenClient = {
