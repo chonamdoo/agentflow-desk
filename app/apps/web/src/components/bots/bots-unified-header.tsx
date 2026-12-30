@@ -373,7 +373,7 @@ export function BotsUnifiedHeader({
                 variant="ghost"
                 size="icon"
                 data-testid="ambient-actions"
-                data-opens-stop-all=""
+                data-opens-stop-all={estopActive ? "" : undefined}
                 aria-label={t("ambient.actions")}
                 className="size-[var(--sz-control-md)] max-md:size-[var(--sz-control-lg)]"
               >

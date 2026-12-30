@@ -308,46 +308,34 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     await expect(page.getByTestId("bot-thread-view")).toContainText(promptText);
   });
 
-  await test.step("engage and release E-Stop via estop-toggle-btn", async () => {
+  await test.step("hides global E-Stop engage controls and recovers when already halted", async () => {
     const estopBtn = page.getByTestId("estop-toggle-btn");
     const statusBar = page.getByTestId("bots-status-bar");
     const header = page.getByTestId("bots-page").locator("header").first();
     await expect(header.getByRole("heading", { level: 1 })).toHaveClass(/sr-only/);
-    await expect(header.getByTestId("estop-toggle-btn")).toHaveCount(0);
-    await expect(estopBtn).toBeHidden();
-    const more = statusBar.getByLabel("운영 상태 더보기");
-    await expect(more).toHaveAccessibleName("운영 상태 더보기");
-    const content = page.getByTestId("bots-content-scroll");
-    await content.evaluate((el) => {
-      el.scrollTop = el.scrollHeight;
+    await expect(statusBar).toHaveCount(0);
+    await expect(estopBtn).toHaveCount(0);
+    await expect(page.getByLabel("운영 상태 더보기")).toHaveCount(0);
+
+    const engageRes = await page.request.post(`${env("CODEDEN_E2E_URL")}/api/bots/estop`, {
+      data: { active: true, reason: "qa_seed_estop" },
     });
-    await expect.poll(() => content.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
-    const expectSeparateRegions = async () => {
-      const bar = await statusBar.boundingBox();
-      const pane = await content.boundingBox();
-      if (!bar || !pane) throw new Error("Missing bot page bounds");
-      expect(pane.y).toBeGreaterThanOrEqual(bar.y + bar.height);
-    };
-    await expectSeparateRegions();
-    await expect(more).toBeInViewport();
-    await more.press("Enter");
-    await expect(estopBtn).toHaveAccessibleName("전체 봇 멈춤");
-    await expect(estopBtn).toBeVisible();
-    await page.keyboard.press("Tab");
-    await expect(estopBtn).toBeFocused();
-    await estopBtn.press("Enter");
+    expect(engageRes.ok()).toBe(true);
     await expect(statusBar).toContainText("전체 봇 멈춤 활성");
     await expect(estopBtn).toHaveAccessibleName("전체 봇 다시 켜기");
     await expect(estopBtn).toBeVisible();
     await expect(page.getByTestId("bot-run-prompt-input")).toBeDisabled();
 
-    await expectSeparateRegions();
-    await expect(estopBtn).toBeFocused();
-    await expect(estopBtn).toBeEnabled();
+    const content = page.getByTestId("bots-content-scroll");
+    const bar = await statusBar.boundingBox();
+    const pane = await content.boundingBox();
+    if (!bar || !pane) throw new Error("Missing bot page bounds");
+    expect(pane.y).toBeGreaterThanOrEqual(bar.y + bar.height);
+
+    await estopBtn.focus();
     await estopBtn.press("Enter");
-    await expect(statusBar).toContainText("정상 동작 중");
-    await expect(more).toBeFocused();
-    await expect(estopBtn).toBeHidden();
+    await expect(statusBar).toHaveCount(0);
+    await expect(estopBtn).toHaveCount(0);
     await expect(page.getByTestId("bot-thread-view")).toContainText("대기");
     await expect(page.getByTestId("bot-run-prompt-input")).toBeEnabled();
   });
@@ -379,16 +367,16 @@ test("S-04: custom bot creation, pause/resume, and archive lifecycle", async ({ 
     await page.getByTestId("toggle-inspector-btn").click();
     await expect(page.getByTestId("bot-inspector")).toBeVisible();
     const toggleBtn = page.getByTestId("inspector-toggle-bot-state");
-    await expect(toggleBtn).toHaveText("이 봇 멈추기");
+    await expect(toggleBtn).toHaveText("봇 일시 정지");
     await toggleBtn.click();
     const pauseDialog = page.getByTestId("bot-pause-dialog");
     await expect(pauseDialog).toContainText(botName);
     await pauseDialog.getByRole("button", { name: /^(취소|Cancel)$/ }).click();
     await expect(pauseDialog).toBeHidden();
-    await expect(toggleBtn).toHaveText("이 봇 멈추기");
+    await expect(toggleBtn).toHaveText("봇 일시 정지");
     await toggleBtn.click();
     await pauseDialog.getByTestId("bot-pause-confirm").click();
-    await expect(toggleBtn).toHaveText("다시 켜기");
+    await expect(toggleBtn).toHaveText("봇 재개");
     await expect(page.getByTestId("bot-thread-view")).toContainText("멈춤");
     await expect(page.getByTestId("bot-run-prompt-input")).toHaveAttribute(
       "data-placeholder",
@@ -396,7 +384,7 @@ test("S-04: custom bot creation, pause/resume, and archive lifecycle", async ({ 
     );
 
     await toggleBtn.click();
-    await expect(toggleBtn).toHaveText("이 봇 멈추기");
+    await expect(toggleBtn).toHaveText("봇 일시 정지");
     await expect(page.getByTestId("bot-thread-view")).toContainText("대기");
     await expect(page.getByTestId("bot-run-prompt-input")).toBeEnabled();
     await expect(page.getByTestId("bot-run-prompt-input")).not.toHaveAttribute(
@@ -405,7 +393,17 @@ test("S-04: custom bot creation, pause/resume, and archive lifecycle", async ({ 
     );
   });
 
-  await test.step("archive the custom bot via inspector-archive-bot and verify removal after reload", async () => {
+  await test.step("archive the custom bot via inspector-archive-bot with cancel then confirm and verify removal after reload", async () => {
+    await page.getByTestId("inspector-archive-bot").click();
+    const archiveDialog = page.getByTestId("bot-archive-dialog");
+    await expect(archiveDialog).toContainText(botName);
+    await archiveDialog.getByTestId("bot-archive-cancel").click();
+    await expect(archiveDialog).toBeHidden();
+    await expect(
+      page.getByTestId("sidebar-bots-section").getByRole("link", { name: new RegExp(botName) }),
+    ).toHaveCount(1);
+
+    await page.getByTestId("inspector-archive-bot").click();
     const [deleteRes] = await Promise.all([
       page.waitForResponse(
         (res) =>
@@ -413,7 +411,7 @@ test("S-04: custom bot creation, pause/resume, and archive lifecycle", async ({ 
           res.request().method() === "DELETE" &&
           res.status() === 200,
       ),
-      page.getByTestId("inspector-archive-bot").click(),
+      archiveDialog.getByTestId("bot-archive-confirm").click(),
     ]);
     const deleteJson = (await deleteRes.json()) as {
       ok?: boolean;

@@ -401,7 +401,9 @@ export function ThreadHeader({
               variant="ghost"
               size="icon"
               data-testid={hideProjectMenu ? undefined : "ambient-actions"}
-              data-opens-stop-all={hideProjectMenu && !viewport.phone ? undefined : ""}
+              data-opens-stop-all={
+                estopActive && !(hideProjectMenu && !viewport.phone) ? "" : undefined
+              }
               className="size-11 text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
               aria-label={t("thread.more")}
             >
