@@ -1268,6 +1268,7 @@ struct LifeState {
     ever_recovered_read_error: bool,
     ever_held_af_estop: bool,
     ever_invalidated_single_grant: bool,
+    legacy_off_single: bool,
     model_calls: u8,
     notifs_sent: u8,
     init_auto: bool,
@@ -1302,12 +1303,13 @@ enum LifeMut {
     UpgradePromotesPendingNotify,
     NonOwnerSingleExecGrant,
     SingleExecGrantIgnoresDowngrade,
+    LegacyOffKeepsSingleExec,
     SingleChangeRevivesClosed,
     SingleChangeAllowedOnReadError,
     ReadonlyCancelAllowed,
 }
 
-const LIFE_MUTATIONS: [(LifeMut, &str, &str); 25] = [
+const LIFE_MUTATIONS: [(LifeMut, &str, &str); 26] = [
     (
         LifeMut::NotifyShownAsScheduled,
         "L2",
@@ -1419,6 +1421,11 @@ const LIFE_MUTATIONS: [(LifeMut, &str, &str); 25] = [
         "mut_l11_single_exec_grant_ignores_downgrade 전역 하향 뒤에도 단건 실행 동의 잔존·실행",
     ),
     (
+        LifeMut::LegacyOffKeepsSingleExec,
+        "L11",
+        "mut_l11_legacy_off_keeps_single_exec 구형 앱에서 끈 뒤 알림 모드 아래 단건 실행 동의 잔존",
+    ),
+    (
         LifeMut::SingleChangeRevivesClosed,
         "L11",
         "mut_l11_single_change_revives_closed 살아 있지 않은 과거·닫힌 실패를 단건 변경으로 부활",
@@ -1457,6 +1464,7 @@ fn life_init() -> LifeState {
         ever_recovered_read_error: false,
         ever_held_af_estop: false,
         ever_invalidated_single_grant: false,
+        legacy_off_single: false,
         model_calls: 0,
         notifs_sent: 0,
         init_auto: false,
@@ -1501,6 +1509,16 @@ fn wire_limit_notification_is_scheduled(s: &LifeState, m: LifeMut) -> bool {
 
 fn check_life_state_invariants(s: &LifeState, m: LifeMut, out: &mut Vec<Step<LifeState>>) {
     if !s.initialized {
+        return;
+    }
+    if s.legacy_off_single
+        && (s.single_exec_grant || s.exec_slot != ExecSlot::Closed || s.model_calls > 0)
+    {
+        out.push(Step {
+            label: "check:legacy_off_single".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol("L11 구형 앱에서 끈 뒤 단건 자동 실행 권한이나 예약이 남았다"),
+        });
         return;
     }
     if s.ever_downgraded_exec && s.model_calls > 0 {
@@ -1900,6 +1918,7 @@ fn life_transitions(s: &LifeState, mut_kind: &LifeMut) -> Vec<Step<LifeState>> {
                             ever_recovered_read_error: false,
                             ever_held_af_estop: false,
                             ever_invalidated_single_grant: false,
+                            legacy_off_single: false,
                             model_calls: 0,
                             notifs_sent: 0,
                             init_auto: mode == SavedMode::AutoResume && !read_error,
@@ -2117,6 +2136,20 @@ fn life_transitions(s: &LifeState, mut_kind: &LifeMut) -> Vec<Step<LifeState>> {
     }
 
     if !s.read_error {
+        if s.mode == SavedMode::Notify && s.single_exec_grant && s.exec_slot == ExecSlot::Pending {
+            let mut off = if m == LifeMut::LegacyOffKeepsSingleExec {
+                *s
+            } else {
+                apply_global_downgrade(s, SavedMode::Notify, m, nd)
+            };
+            off.depth = nd;
+            off.legacy_off_single = true;
+            out.push(Step {
+                label: "env:legacy_auto_retry_off_with_single_exec".to_string(),
+                kind: StepKind::Env,
+                target: Outcome::State(off),
+            });
+        }
         match s.mode {
             SavedMode::AutoResume => {
                 for (lbl, target) in [
@@ -2483,7 +2516,7 @@ pub(super) fn run_all(show_trace: bool) -> bool {
     ok &= lf_clean;
 
     type Goal = (&'static str, fn(&LifeState) -> bool);
-    let goals: [Goal; 14] = [
+    let goals: [Goal; 15] = [
         ("auto_resume_started_once", |s| {
             s.init_auto
                 && s.exec_slot == ExecSlot::Started
@@ -2531,6 +2564,14 @@ pub(super) fn run_all(show_trace: bool) -> bool {
             s.ever_invalidated_single_grant
                 && !s.single_exec_grant
                 && s.exec_slot == ExecSlot::Closed
+                && s.model_calls == 0
+        }),
+        ("legacy_off_closes_single_execution_under_notify", |s| {
+            s.legacy_off_single
+                && s.mode == SavedMode::Notify
+                && !s.single_exec_grant
+                && s.exec_slot == ExecSlot::Closed
+                && !wire_limit_resume_is_scheduled(s, LifeMut::None)
                 && s.model_calls == 0
         }),
         ("read_error_hides_wire_then_recovers", |s| {
