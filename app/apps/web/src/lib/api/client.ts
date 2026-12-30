@@ -232,9 +232,15 @@ export interface InboxRestoreResult {
  * WebSocket against the real server) and `createMockClient` (rich fixtures, scripted live
  * events). Screens only ever talk to this interface.
  */
+export interface UnknownDraftIdentity {
+  readonly unknown: true;
+  readonly instanceId: string;
+  readonly fingerprint: string;
+}
+
 export type DraftIdentityResult =
   | { readonly scope: DraftScope; readonly instanceId: string }
-  | { readonly unknown: true; readonly instanceId: string };
+  | UnknownDraftIdentity;
 
 export interface CodeDenClient extends AfCompositionsApi {
   readonly kind: "http" | "mock";

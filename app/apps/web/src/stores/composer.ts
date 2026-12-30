@@ -346,7 +346,6 @@ function replaceDrafts({ drafts, newSessions }: DraftBundle, prior?: SuspendedDr
 
 export function discardPersistedComposerDrafts(): void {
   suspended = null;
-  failedDraftSends.clear();
   removeScopedComposerDraftStorage();
 }
 

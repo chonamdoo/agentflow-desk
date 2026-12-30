@@ -108,12 +108,26 @@ export function httpDraftIdentity(origin: string): NonNullable<CodeDenClient["dr
         }),
         readOptionalNetwork(),
       ]);
-      if (!network) return { unknown: true, instanceId: environment.instanceId };
       const remote = session.remote ?? session.mode !== "loopback";
-      if (
-        remote !== network.remote ||
-        (session.mode !== undefined && remote === (session.mode === "loopback"))
-      ) {
+      if (session.mode !== undefined && remote === (session.mode === "loopback")) {
+        return null;
+      }
+      if (!network) {
+        return {
+          unknown: true,
+          instanceId: environment.instanceId,
+          fingerprint: JSON.stringify([
+            origin,
+            environment.environmentId,
+            remote,
+            session.mode ?? null,
+            session.userId ?? null,
+            session.accountId ?? null,
+            session.deviceId ?? null,
+          ]),
+        };
+      }
+      if (remote !== network.remote) {
         return null;
       }
       const current = network.devices.filter((device) => device.current);

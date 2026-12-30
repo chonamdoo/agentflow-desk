@@ -348,11 +348,16 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   let projectionRetryDelay = 500;
   const limitedTurns = new Map<string, string>();
 
+  type IdentityState = "unverified" | "known" | "unknown" | "invalid";
   const identity = client.draftIdentity;
   let identityRequest: AbortController | undefined;
   let retryIdentity = false;
-  let knownDraftScope = false;
+  let identityState: IdentityState =
+    identity && conn().draftScope && conn().draftScope?.origin === identity.origin
+      ? "known"
+      : "unverified";
   let knownHostInstanceId: string | null = null;
+  let knownUnknownFingerprint: string | null = null;
 
   const suspendDrafts = () => {
     identityRequest?.abort();
@@ -394,8 +399,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         return;
       }
       if (!verified) {
-        knownDraftScope = false;
+        identityState = "invalid";
         knownHostInstanceId = null;
+        knownUnknownFingerprint = null;
         purgePersistedComposerDrafts();
         useConnectionStore.setState({ checkingDrafts: false });
         return;
@@ -403,9 +409,16 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       if ("unknown" in verified) {
         const instanceChanged =
           knownHostInstanceId !== null && knownHostInstanceId !== verified.instanceId;
-        const shouldPurge = knownDraftScope || instanceChanged;
-        knownDraftScope = false;
+        const fingerprintChanged =
+          knownUnknownFingerprint !== null && knownUnknownFingerprint !== verified.fingerprint;
+        const shouldPurge =
+          identityState === "known" ||
+          identityState === "invalid" ||
+          instanceChanged ||
+          fingerprintChanged;
+        identityState = "unknown";
         knownHostInstanceId = verified.instanceId;
+        knownUnknownFingerprint = verified.fingerprint;
         if (shouldPurge) {
           purgePersistedComposerDrafts();
         } else {
@@ -418,14 +431,20 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         return;
       }
       if (verified.scope.origin !== identity.origin) {
-        knownDraftScope = false;
+        identityState = "invalid";
         knownHostInstanceId = null;
+        knownUnknownFingerprint = null;
         purgePersistedComposerDrafts();
         useConnectionStore.setState({ checkingDrafts: false });
         return;
       }
-      knownDraftScope = true;
+      const mustPurge = identityState === "unknown" || identityState === "invalid";
+      identityState = "known";
       knownHostInstanceId = verified.instanceId;
+      knownUnknownFingerprint = null;
+      if (mustPurge) {
+        purgePersistedComposerDrafts();
+      }
       useConnectionStore.setState({
         draftScope: verified.scope,
         hostInstanceId: verified.instanceId,
@@ -454,8 +473,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     if (next.auth !== "ok" || next.hostOriginExpired) {
       identityRequest?.abort();
       if (next.auth === "unauthorized") {
-        knownDraftScope = false;
+        identityState = "unverified";
         knownHostInstanceId = null;
+        knownUnknownFingerprint = null;
       }
       return;
     }

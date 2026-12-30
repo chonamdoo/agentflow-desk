@@ -121,16 +121,28 @@ it("rejects a blank current device even when the host is local", async () => {
   ).resolves.toBeNull();
 });
 
-it("reports unknown device identity without revoking auth when /api/network returns 403", async () => {
+it("reports unknown device identity without revoking auth when /api/network returns 403 and rejects mode/remote mismatch", async () => {
   const onUnauthorized = vi.fn();
   vi.spyOn(globalThis, "fetch")
     .mockResolvedValueOnce(
       Response.json({ ok: true, schema: 1, instanceId: "boot", environmentId: "host" }),
     )
     .mockResolvedValueOnce(Response.json({ authenticated: true, mode: "loopback" }))
+    .mockResolvedValueOnce(new Response(null, { status: 403, statusText: "Forbidden" }))
+    .mockResolvedValueOnce(
+      Response.json({ ok: true, schema: 1, instanceId: "boot", environmentId: "host" }),
+    )
+    .mockResolvedValueOnce(Response.json({ authenticated: true, mode: "loopback", remote: true }))
     .mockResolvedValueOnce(new Response(null, { status: 403, statusText: "Forbidden" }));
   await expect(
     httpDraftIdentity(origin).read(new AbortController().signal, onUnauthorized),
-  ).resolves.toEqual({ unknown: true, instanceId: "boot" });
+  ).resolves.toEqual({
+    unknown: true,
+    instanceId: "boot",
+    fingerprint: JSON.stringify([origin, "host", false, "loopback", null, null, null]),
+  });
+  await expect(
+    httpDraftIdentity(origin).read(new AbortController().signal, onUnauthorized),
+  ).resolves.toBeNull();
   expect(onUnauthorized).not.toHaveBeenCalled();
 });
