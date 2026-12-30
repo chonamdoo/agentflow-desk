@@ -2628,22 +2628,34 @@ pub(crate) fn place_context_card(
     .into_any_element()
 }
 
-pub(crate) fn render_composer_card(palette: &ThemePalette, layout: ComposerLayout) -> Div {
+pub(crate) fn render_composer_card_with_height(
+    palette: &ThemePalette,
+    layout: ComposerLayout,
+    compact_height: bool,
+) -> Div {
     div()
         .relative()
         .w_full()
         .min_w(px(crate::theme::nara_layout::ZERO_PX))
         .flex()
         .flex_col()
-        .min_h(px(layout::MIN_HEIGHT))
+        .min_h(px(if compact_height {
+            crate::theme::nara_layout::ZERO_PX
+        } else {
+            layout::MIN_HEIGHT
+        }))
         .max_w(px(crate::theme::thread_layout::READING_MAX_WIDTH_PX))
         .px(px(layout::INSET))
-        .pt(px(if layout.full {
+        .pt(px(if compact_height {
+            space::S1U
+        } else if layout.full {
             space::legacy::PX15
         } else {
             layout::PAD_TOP_COMPACT
         }))
-        .pb(px(if layout.full {
+        .pb(px(if compact_height {
+            space::S1U
+        } else if layout.full {
             layout::PAD_BOTTOM
         } else {
             layout::PAD_BOTTOM_COMPACT
@@ -2672,6 +2684,15 @@ pub(crate) fn composer_chrome(
     parts: ComposerChrome,
     palette: &'static ThemePalette,
 ) -> Stateful<Div> {
+    composer_chrome_with_height(id, parts, false, palette)
+}
+
+pub(crate) fn composer_chrome_with_height(
+    id: &'static str,
+    parts: ComposerChrome,
+    compact_height: bool,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
     let ComposerChrome {
         layout,
         notices,
@@ -2682,7 +2703,17 @@ pub(crate) fn composer_chrome(
         on_drop,
         on_drag_move,
     } = parts;
-    render_composer_card(palette, layout)
+    let section_gap = if compact_height {
+        space::S1U
+    } else {
+        layout::SECTION_GAP
+    };
+    let toolbar_gap = if compact_height {
+        space::S1U
+    } else {
+        layout::TOOLBAR_GAP
+    };
+    render_composer_card_with_height(palette, layout, compact_height)
         .id(id)
         .when_some(on_drag_move, |card, on_drag_move| {
             card.on_drag_move::<ExternalPaths>(move |event, window, cx| {
@@ -2701,8 +2732,8 @@ pub(crate) fn composer_chrome(
                     .min_w(px(crate::theme::nara_layout::ZERO_PX))
                     .flex()
                     .flex_col()
-                    .gap(px(layout::TOOLBAR_GAP))
-                    .pb(px(layout::SECTION_GAP))
+                    .gap(px(toolbar_gap))
+                    .pb(px(section_gap))
                     .children(notices),
             )
         })
@@ -2712,13 +2743,13 @@ pub(crate) fn composer_chrome(
                     .w_full()
                     .min_w(px(crate::theme::nara_layout::ZERO_PX))
                     .flex_shrink_0()
-                    .pb(px(layout::SECTION_GAP))
+                    .pb(px(section_gap))
                     .child(strip),
             )
         })
         .child(field.flex_shrink_0())
         .children(tray)
-        .child(toolbar.flex_shrink_0().mt(px(layout::TOOLBAR_GAP)))
+        .child(toolbar.flex_shrink_0().mt(px(toolbar_gap)))
 }
 
 pub(crate) fn composer_tool_button(

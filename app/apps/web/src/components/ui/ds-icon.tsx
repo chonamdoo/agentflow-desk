@@ -38,6 +38,7 @@ export type DsIconName =
   | "filter"
   | "terminal"
   | "files"
+  | "folder"
   | "stop"
   | "play"
   | "face"
@@ -331,6 +332,8 @@ function iconBody(name: DsIconName): React.ReactNode {
           <path d="M6.8 9.4 9.6 12l-2.8 2.6M12.6 15.2h4.6" {...STROKE} />
         </>
       );
+    case "folder":
+      return <path d="M3 6h6l2 2h10v11H3Z" {...STROKE} />;
     case "files":
       return (
         <path

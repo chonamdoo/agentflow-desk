@@ -269,7 +269,7 @@ describe("view-only device", () => {
     );
     await expect(http.raw("POST", "/sessions/s-1/archive")).rejects.toThrow("read-only");
     expect(useConnectionStore.getState().viewOnly).toBe(true);
-    expect(onAuthLoss).toHaveBeenCalledWith(403);
+    expect(onAuthLoss).toHaveBeenCalledWith(403, "readonly_forbidden");
 
     useConnectionStore.setState({ viewOnly: false });
     vi.stubGlobal(
@@ -291,6 +291,7 @@ describe("view-only device", () => {
       http.raw("POST", "/projects/p-1/starter-issues/1/revalidate?forSend=true"),
     ).rejects.toThrow("Read-only sessions cannot start or send a new conversation.");
     expect(useConnectionStore.getState().viewOnly).toBe(true);
+    expect(onAuthLoss).toHaveBeenCalledTimes(1);
   });
 
   it("ignores stale 403 readonly_forbidden responses after reconnect and skips other forbidden codes", async () => {

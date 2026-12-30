@@ -13,6 +13,7 @@ export interface EmptyViewProps extends Omit<React.ComponentProps<"div">, "title
   icon?: React.ReactNode;
   iconName?: DsIconName;
   brandWatermark?: boolean;
+  surface?: "plain" | "card";
   title: React.ReactNode;
   description?: React.ReactNode;
   actions?: React.ReactNode;
@@ -24,6 +25,7 @@ export function EmptyView({
   icon,
   iconName,
   brandWatermark = false,
+  surface = "plain",
   title,
   description,
   actions,
@@ -33,22 +35,41 @@ export function EmptyView({
   ...props
 }: EmptyViewProps) {
   const cappedSuggestions = suggestions?.slice(0, 4);
+  const card = surface === "card";
   return (
-    <div data-slot="empty-view" className={cn("empty", className)} {...props}>
+    <div
+      data-slot="empty-view"
+      className={cn(
+        "empty",
+        card &&
+          "gap-[var(--s1_5u)] rounded-[var(--r-lg)] bg-lift px-[var(--s6u)] py-[var(--s7u)] short-page:p-[var(--s4u)]",
+        className,
+      )}
+      {...props}
+    >
       {brandWatermark ? (
         <span className="opacity-55">
           <BrandLogo size={44} variant="ember" />
         </span>
       ) : iconName ? (
-        <span className="ink4">
-          <DsIcon name={iconName} size={34} />
+        <span className={card ? "text-fg3" : "ink4"}>
+          <DsIcon name={iconName} size={card ? 36 : 34} />
         </span>
       ) : (
         icon
       )}
-      <div className="grid justify-items-center gap-[var(--s2u)]">
-        <div className="t-title text-fg">{title}</div>
-        {description && <div className="t-2xs ink3 measure">{description}</div>}
+      <div
+        className={cn(
+          "grid justify-items-center",
+          card ? "gap-[var(--s1_5u)]" : "gap-[var(--s2u)]",
+        )}
+      >
+        <div className={card ? "font-semibold text-fg" : "t-title text-fg"}>{title}</div>
+        {description && (
+          <div className={card ? "text-[length:var(--t-ui)] text-fg3" : "t-2xs ink3 measure"}>
+            {description}
+          </div>
+        )}
       </div>
       {actions && (
         <div className="flex flex-wrap items-center justify-center gap-[var(--s2u)]">{actions}</div>

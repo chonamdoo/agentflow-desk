@@ -2341,8 +2341,8 @@ async fn assert_settings_layout(
         };
     for (width, height, index) in [
         (900., 640., false),
-        (721., 640., false),
-        (720., 640., true),
+        (860., 640., false),
+        (859., 640., true),
         (900., 540., true),
         (640., 640., true),
     ] {

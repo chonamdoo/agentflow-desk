@@ -2,24 +2,27 @@ use std::collections::HashSet;
 
 use desk_protocol::{
     BrokenExecutable, BrokenExecutableCode, ProviderDescriptorDto, ProviderRegistry, SetupCheck,
-    SetupCheckState, SetupCommand, SetupStatusResponse, SetupWarning,
+    SetupCheckState, SetupCommand, SetupStatusResponse,
 };
-use gpui::{IntoElement, ScrollHandle};
+use gpui::{IntoElement, ScrollHandle, px, size};
 
 use super::{gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
-use crate::setup_view::{SetupViewState, render_setup_body};
-use crate::theme::ThemePalette;
+use crate::setup_view::{SetupProject, SetupStep, SetupViewState, render_onboarding};
+use crate::theme::{ThemePalette, dim};
 
 const SOURCES: &[&str] = &["setup_view.rs"];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SetupView, SOURCES;
-    "typical", Typical, typical, || sv(&["다시 확인", "Claude Code", "Codex CLI"]), None;
-    "empty", Empty, empty, || sv(&["다시 확인", "준비된 프로바이더 0개 · 지금 로그인하거나 나중에 설정에서 다시 열 수 있습니다."]), None;
-    "loading", Busy, loading, || sv(&["확인 중…", "설치된 CLI 상태를 확인하고 있습니다. 지금 건너뛰고 나중에 설정해도 됩니다."]), None;
-    "error", Blocked, error, || sv(&["다시 확인", "CLI 상태 점검에 실패했습니다."]), None;
-    "long-text", LongText, long_text, || sv(&["다시 확인", "매우긴커스텀도구이름-사내인증게이트웨이CLI-01"]), None;
-    "broken-install", Blocked, broken_install, || sv(&["깨진 설치", "터미널에서 설치", "[끊긴 링크] /Users/dev/.npm-global/bin/claude — 없는 파일을 가리킵니다 (/Users/dev/.npm-global/bin/../lib/node_modules/@anthropic-ai/claude-code/cli.js)", "준비 완료 · PATH 앞쪽에서 찾은 깨진 사본 1개를 건너뛰었습니다", "[실행 권한 없음] /opt/homebrew/bin/codex — 실행 권한이 없습니다"]), None;
+    "typical", Typical, typical, || sv(&["사용할 도구를 연결하세요", "Claude Code", "Codex CLI", "로그인", "건너뛰기", "다음"]), None;
+    "empty", Empty, empty, || sv(&["확인하지 못함", "준비된 도구가 없어요. 건너뛰고 나중에 연결해도 돼요."]), None;
+    "loading", Busy, loading, || sv(&["확인 중…", "설치와 로그인 상태를 확인하고 있어요."]), None;
+    "error", Blocked, error, || sv(&["도구 상태를 확인하지 못했어요", "CLI 상태 점검에 실패했습니다.", "다시 확인"]), None;
+    "long-text", LongText, long_text, || sv(&["매우긴커스텀도구이름-사내인증게이트웨이CLI-01", "platform-oncall@internal.example.com"]), None;
+    "broken-install", Blocked, broken_install, || sv(&["깨진 설치", "다시 설치", "터미널에서 열기", "[끊긴 링크] /Users/dev/.npm-global/bin/claude — 없는 파일을 가리킵니다 (/Users/dev/.npm-global/bin/../lib/node_modules/@anthropic-ai/claude-code/cli.js)", "준비 완료 · PATH 앞쪽에서 찾은 깨진 사본 1개를 건너뛰었습니다", "[실행 권한 없음] /opt/homebrew/bin/codex — 실행 권한이 없습니다"]), None;
+    "first-project", Empty, first_project, || sv(&["첫 프로젝트를 추가하세요", "아직 프로젝트가 없어요", "이전", "건너뛰기", "프로젝트 추가"]), None;
+    "save-failed", Blocked, save_failed, || sv(&["우리 동네 지도", "설정을 저장하지 못했어요", "서버 저장 실패 (500)", "다시 시도", "시작하기"]), None;
+    "reopened", Typical, reopened, || sv(&["닫기", "사용할 도구를 연결하세요", "다음"]), None;
 );
 
 fn broken_install(fx: &mut FixtureCx) -> GalleryView {
@@ -74,7 +77,43 @@ fn broken_install(fx: &mut FixtureCx) -> GalleryView {
     view_from_state(fx, state)
 }
 
+fn first_project(fx: &mut FixtureCx) -> GalleryView {
+    view_from_state(
+        fx,
+        SetupViewState {
+            step: SetupStep::Project,
+            ..Default::default()
+        },
+    )
+}
+
+fn save_failed(fx: &mut FixtureCx) -> GalleryView {
+    let mut state = SetupViewState {
+        step: SetupStep::Project,
+        project: Some(SetupProject {
+            id: Some("map".into()),
+            name: "우리 동네 지도".into(),
+            path: "~/Projects/우리 동네 지도".into(),
+        }),
+        ..Default::default()
+    };
+    state.fail_save("서버 저장 실패 (500)".into());
+    view_from_state(fx, state)
+}
+
+fn reopened(fx: &mut FixtureCx) -> GalleryView {
+    let state = SetupViewState {
+        reopened: true,
+        ..typical_state()
+    };
+    view_from_state(fx, state)
+}
+
 fn typical(fx: &mut FixtureCx) -> GalleryView {
+    view_from_state(fx, typical_state())
+}
+
+fn typical_state() -> SetupViewState {
     let mut state = SetupViewState {
         registry: sample_registry(),
         status: Some(SetupStatusResponse {
@@ -102,7 +141,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
         ..Default::default()
     };
     state.expanded_details.insert("codex".into());
-    view_from_state(fx, state)
+    state
 }
 
 fn empty(fx: &mut FixtureCx) -> GalleryView {
@@ -126,22 +165,7 @@ fn loading(fx: &mut FixtureCx) -> GalleryView {
 fn error(fx: &mut FixtureCx) -> GalleryView {
     let state = SetupViewState {
         registry: sample_registry(),
-        status: Some(SetupStatusResponse {
-            checks: vec![check(
-                "claude",
-                "Claude Code",
-                SetupCheckState::Error,
-                false,
-                None,
-                "실행 파일 손상",
-            )],
-            warnings: vec![SetupWarning {
-                id: "w-1".into(),
-                message: "PATH에서 CLI 바이너리를 찾지 못했습니다.".into(),
-            }],
-            ..Default::default()
-        }),
-        error_message: Some("CLI 상태 점검에 실패했습니다.".into()),
+        status_error: Some("CLI 상태 점검에 실패했습니다.".into()),
         ..Default::default()
     };
     view_from_state(fx, state)
@@ -198,7 +222,10 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
 fn view_from_state(fx: &mut FixtureCx, state: SetupViewState) -> GalleryView {
     let palette = ThemePalette::for_mode(fx.theme);
     let scroll = ScrollHandle::new();
-    Box::new(move || render_setup_body(&state, &scroll, palette, |_| {}).into_any_element())
+    let viewport = size(px(dim::legacy::D860), px(dim::legacy::D860));
+    Box::new(move || {
+        render_onboarding(&state, &scroll, viewport, palette, |_| {}, None).into_any_element()
+    })
 }
 
 fn sample_registry() -> ProviderRegistry {
