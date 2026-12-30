@@ -564,7 +564,7 @@
 | 새 봇 브라우저 권한 | `testid:create-bot-browser-read-toggle`, `testid:create-bot-browser-interact-toggle` | 새 봇 창 | "내장 브라우저"를 눌러 켠다. 그 뒤에만 "페이지 조작 (매번 확인)"을 누를 수 있다. 내장 브라우저를 끄면 페이지 조작도 꺼진다. 템플릿·가져오기 초안이면 둘 다 비활성이다. |
 | 배너 확인 기준 올리기 | `testid:bot-quick-enable-draft-btn` | 매번 확인 모드 테스트 봇 | "위험할 때만 확인 켜기"를 누른다. 버튼이 바로 사라진다. 요청이 실패하면 오류 문구 뒤 화면을 다시 불러온다. 전체 봇 멈춤·보기 전용 연결이면 비활성이다. |
 | 배너 이동 버튼 | `testid:bot-guidance-permissions-btn`, `testid:bot-guidance-routines-btn` | 안내 배너 표시(매번 확인, 멈춤, 멈춘 예약 중 하나), 예약 버튼은 예약 1개 이상 | "확인 기준"을 누른다. 설정 패널의 확인 기준 탭이 열린다. "예약 확인"을 누르면 설정 탭이 열리고 예약 영역이 펼쳐진다. |
-| 배너 봇 상태 | `testid:bot-guidance-toggle-state-btn` | 안내 배너 표시 | 멈춤 상태면 "다시 켜기"를 누른다. 바로 상태 변경을 요청한다. 아니면 "이 봇 멈추기"를 누른다. 확인 창이 먼저 열린다. 보기 전용 연결이면 비활성이다. |
+| 배너 봇 설정 이동 | `testid:bot-guidance-settings-btn` | 안내 배너 표시 | 멈춤 상태면 "봇 설정에서 관리", 아니면 "봇 설정 열기"를 누른다. 봇 설정 패널의 기본 탭이 열리고 초점이 봇 설정 안으로 이동한다. |
 | 이전 대화 | `testid:bot-chat-load-older-btn` | 더 오래된 기록이 남은 테스트 봇 | "이전 대화 더 보기"를 누른다. "이전 대화 불러오는 중..."으로 바뀌고 끝날 때까지 비활성이다. |
 | 입력 지우기 | `testid:bot-run-clear-btn` | 봇 입력창에 글자 있음, 음성 입력 아님 | 입력 지우기 아이콘을 누른다. 입력창이 비고 아이콘이 사라진다. 요청 처리 중·전체 봇 멈춤·보기 전용 연결이면 비활성이다. |
 | 브라우저 화면 캡처 | `testid:bot-browser-screenshot-trigger`, `testid:bot-browser-screenshot-lightbox`, `testid:bot-browser-lightbox-close-btn` | 테스트 페이지 캡처가 있는 봇 대화 | 캡처 이미지를 누른다. 크게 보기 창이 열린다. 창은 표시 영역이라 누르지 않는다. "닫기"나 창 안 Escape 키로 닫힌다. |

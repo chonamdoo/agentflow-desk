@@ -111,6 +111,8 @@ export type DiffAgainst = z.infer<typeof DiffAgainst>;
 export const DiffFile = z.object({
   path: z.string(),
   previousPath: z.string().optional(),
+  sessionPath: z.string().optional(),
+  projectPath: z.string().optional(),
   change: z.enum(["add", "modify", "delete", "rename"]),
   additions: z.int().nonnegative(),
   deletions: z.int().nonnegative(),
@@ -165,7 +167,14 @@ export const GitStatusResponse = z.object({
   ahead: z.int().nonnegative(),
   behind: z.int().nonnegative(),
   pathEncoding: z.enum(["raw", "git-quoted"]).optional(),
-  files: z.array(z.object({ path: z.string(), status: z.string() })),
+  files: z.array(
+    z.object({
+      path: z.string(),
+      status: z.string(),
+      sessionPath: z.string().optional(),
+      projectPath: z.string().optional(),
+    }),
+  ),
 });
 export type GitStatusResponse = z.infer<typeof GitStatusResponse>;
 

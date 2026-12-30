@@ -1783,6 +1783,8 @@ mod tests {
         let files = vec![
             ChangedFileSummary {
                 path: "a.rs".to_string(),
+                session_path: None,
+                project_path: None,
                 change: desk_protocol::DiffChange::Modify,
                 additions: 30,
                 deletions: 12,
@@ -1790,6 +1792,8 @@ mod tests {
             },
             ChangedFileSummary {
                 path: "b.rs".to_string(),
+                session_path: None,
+                project_path: None,
                 change: desk_protocol::DiffChange::Add,
                 additions: 12,
                 deletions: 5,
@@ -1805,6 +1809,8 @@ mod tests {
 
         let zero_measured = vec![ChangedFileSummary {
             path: "empty.rs".to_string(),
+            session_path: None,
+            project_path: None,
             change: desk_protocol::DiffChange::Modify,
             additions: 0,
             deletions: 0,
@@ -1820,6 +1826,8 @@ mod tests {
         let partial = vec![
             ChangedFileSummary {
                 path: "tracked.rs".to_string(),
+                session_path: None,
+                project_path: None,
                 change: desk_protocol::DiffChange::Modify,
                 additions: 10,
                 deletions: 2,
@@ -1827,6 +1835,8 @@ mod tests {
             },
             ChangedFileSummary {
                 path: "untracked.rs".to_string(),
+                session_path: None,
+                project_path: None,
                 change: desk_protocol::DiffChange::Add,
                 additions: 0,
                 deletions: 0,

@@ -1190,6 +1190,7 @@ fun AgentFlowAppShell(
                 },
                 com.agentflow.mobile.ui.components.LocalComposerDirectory provides composerDirectorySource,
                 com.agentflow.mobile.ui.components.LocalFavoriteModels provides favoriteModels,
+                com.agentflow.mobile.ui.components.LocalModelPreferences provides (snapshot?.modelPreferences ?: com.agentflow.mobile.core.model.ModelPreferences.EMPTY),
                 com.agentflow.mobile.ui.components.LocalProviderDirectory provides (snapshot?.providers ?: ProviderDirectory()),
                 LocalSpeaker provides speaker,
             ) {

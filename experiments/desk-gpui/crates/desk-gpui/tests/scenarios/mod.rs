@@ -158,6 +158,9 @@ pub mod nara_wave3_real_server_journey;
 #[path = "../ux_reliability_layout.rs"]
 pub mod ux_reliability_layout;
 #[cfg(all(unix, feature = "gallery-observe"))]
+#[path = "../file_read_boundary_real_server_journey.rs"]
+pub mod file_read_boundary_real_server_journey;
+#[cfg(all(unix, feature = "gallery-observe"))]
 #[path = "../work_items_real_server_journey.rs"]
 pub mod work_items_real_server_journey;
 #[cfg(unix)]

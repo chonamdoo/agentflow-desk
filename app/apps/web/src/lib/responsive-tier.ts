@@ -1,6 +1,5 @@
 export const NARA_TIER_BREAKPOINTS = [600, 860, 1180] as const;
 export const NARA_SHORT_HEIGHT_MAX = 480;
-export const NARA_ULTRA_COMPACT_HEIGHT_MAX = 380;
 
 export type ResponsiveTier = "phone" | "narrow" | "medium" | "wide";
 
@@ -15,7 +14,6 @@ export interface ResponsiveSnapshot {
   readonly widthTierIndex: 0 | 1 | 2 | 3;
   readonly isPhone: boolean;
   readonly isShortHeight: boolean;
-  readonly isUltraCompactHeight: boolean;
   readonly drawerNav: boolean;
   readonly railNav: boolean;
   readonly sheetPanels: boolean;
@@ -53,7 +51,6 @@ export function resolveResponsiveSnapshot({
   const widthTierIndex = resolveWidthTierIndex(width);
   const tier = resolveWidthTier(width);
   const isShortHeight = height < NARA_SHORT_HEIGHT_MAX;
-  const isUltraCompactHeight = height <= NARA_ULTRA_COMPACT_HEIGHT_MAX;
   const isPhone = widthTierIndex === 0 || isShortHeight;
   const drawerNav = isPhone || widthTierIndex === 1;
   const railNav = false;
@@ -64,7 +61,6 @@ export function resolveResponsiveSnapshot({
     widthTierIndex,
     isPhone,
     isShortHeight,
-    isUltraCompactHeight,
     drawerNav,
     railNav,
     sheetPanels,

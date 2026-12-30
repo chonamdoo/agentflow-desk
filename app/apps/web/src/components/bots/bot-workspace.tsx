@@ -819,16 +819,6 @@ const BOT_WORKSPACE_COMMANDS: ReadonlyArray<BotSlashEntry> = [
     kind: "command",
   },
   {
-    name: "pause",
-    description: "이 봇의 자동 실행을 멈춥니다",
-    kind: "command",
-  },
-  {
-    name: "resume",
-    description: "멈춘 봇을 다시 켭니다",
-    kind: "command",
-  },
-  {
     name: "skills",
     description: "현재 봇에서 사용할 수 있는 스킬 목록을 확인합니다",
     kind: "command",
@@ -849,6 +839,7 @@ function ActiveComposerVoiceSlot({
   stopWork,
   stopping,
   onVoiceSend,
+  stopDictationRef,
   children,
 }: {
   enabled: boolean;
@@ -860,6 +851,7 @@ function ActiveComposerVoiceSlot({
   stopWork?: () => void;
   stopping?: boolean;
   onVoiceSend?: () => void;
+  stopDictationRef?: RefObject<(() => void) | null>;
   children: (voice: { active: boolean; toolbar: ReactNode; button: ReactNode }) => ReactNode;
 }) {
   const dictationLanguage = useOptionalSnapshotData(
@@ -875,8 +867,13 @@ function ActiveComposerVoiceSlot({
     language: dictationLanguage,
   });
   const active = dictation.phase !== "idle";
+  const isListening = dictation.phase === "listening";
+  const stopDictation = dictation.stop;
   const requested = useRef<{ draftKey: string; epoch: number; text: string } | null>(null);
   useLayoutEffect(() => {
+    if (stopDictationRef) {
+      stopDictationRef.current = isListening ? () => stopDictation() : null;
+    }
     const request = requested.current;
     if (!request) return;
     if (
@@ -899,7 +896,18 @@ function ActiveComposerVoiceSlot({
     )
       return;
     onVoiceSend();
-  }, [active, baseText, busy, draftKey, enabled, epoch, onVoiceSend]);
+  }, [
+    active,
+    baseText,
+    busy,
+    draftKey,
+    enabled,
+    epoch,
+    isListening,
+    onVoiceSend,
+    stopDictation,
+    stopDictationRef,
+  ]);
 
   const toolbar = (
     <DictationToolbar
@@ -934,7 +942,17 @@ function ComposerVoiceSlot(props: Parameters<typeof ActiveComposerVoiceSlot>[0])
 
 function isPausedAllowedLocalCommand(prompt: string): boolean {
   const token = prompt.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? "";
-  return token === "/resume" || token === "/status" || token === "/skills";
+  return token === "/status" || token === "/skills";
+}
+
+function isWideDesktopViewport(): boolean {
+  if (
+    typeof globalThis.window === "undefined" ||
+    typeof globalThis.window.matchMedia !== "function"
+  ) {
+    return true;
+  }
+  return globalThis.window.matchMedia("(min-width: 1024px)").matches;
 }
 
 const BOT_BUILTIN_SKILLS: ReadonlyArray<BotSlashEntry> = [
@@ -2084,6 +2102,10 @@ export function BotWorkspace({
     controlledRoomId ?? null,
   );
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const stopDictationRef = useRef<(() => void) | null>(null);
+  const stopDictationOnCompact = () => {
+    if (!isWideDesktopViewport()) stopDictationRef.current?.();
+  };
   const [msgContextMenu, setMsgContextMenu] = useState<BotMessageMenuTarget | null>(null);
   const openMessageMenu = (
     event: MouseEvent<HTMLElement>,
@@ -2099,12 +2121,40 @@ export function BotWorkspace({
     });
   const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("overview");
   const toggleInspectorFromMenu = () => {
+    if (!inspectorOpen) stopDictationOnCompact();
     flushSync(() => setInspectorOpen(!inspectorOpen));
     const panel = inspectorRef.current;
     if (panel) panel.scrollTop = 0;
     panel
       ?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
       ?.focus({ preventScroll: true });
+  };
+  const openBotSettings = (fromMenu = false) => {
+    stopDictationOnCompact();
+    const focusAndScroll = () => {
+      scrollInspectorTarget('[data-testid="inspector-toggle-bot-state"]');
+      const panel = inspectorRef.current;
+      if (!panel) return;
+      const target = panel.querySelector<HTMLElement>('[data-testid="inspector-toggle-bot-state"]');
+      const canFocusTarget = target && !(target instanceof HTMLButtonElement && target.disabled);
+      const focusEl =
+        (canFocusTarget ? target : null) ??
+        panel.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+      focusEl?.focus({ preventScroll: true });
+    };
+    if (fromMenu && onBeforeOpenOverlay) {
+      onBeforeOpenOverlay(focusAndScroll);
+      flushSync(() => {
+        setInspectorOpen(true);
+        setInspectorTab("overview");
+      });
+      return;
+    }
+    flushSync(() => {
+      setInspectorOpen(true);
+      setInspectorTab("overview");
+    });
+    focusAndScroll();
   };
   const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
   const [workflowsDisclosureOpen, setWorkflowsDisclosureOpen] = useState(false);
@@ -4801,19 +4851,13 @@ export function BotWorkspace({
     const live = useBotDraftStore.getState().readDraft(activeHandle);
     if (live?.text !== runPrompt || live.attachments !== botFiles) return;
     const commandToken = trimmed.split(/\s+/, 1)[0]?.toLowerCase() ?? "";
-    if (commandToken === "/pause") {
-      onToggleBotState?.(activeBot.botId, "paused");
-      clearRunPromptInput();
-      return;
-    }
-    if (commandToken === "/resume") {
-      onToggleBotState?.(activeBot.botId, "active");
-      clearRunPromptInput();
-      return;
-    }
     if (commandToken === "/status") {
-      setInspectorOpen(true);
-      setInspectorTab("overview");
+      if (isWideDesktopViewport()) {
+        setInspectorOpen(true);
+        setInspectorTab("overview");
+      } else {
+        setInspectorOpen(false);
+      }
       setLocalCommandView({ kind: "status", botId: activeBot.botId });
       clearRunPromptInput();
       return;
@@ -5071,6 +5115,7 @@ export function BotWorkspace({
         <DropdownMenuItem
           className="md:hidden"
           onSelect={() => {
+            if (!isWideDesktopViewport()) setInspectorOpen(false);
             onBeforeOpenOverlay?.(() => messageSearchRef.current?.focusInput());
             messageSearchRef.current?.open();
           }}
@@ -5084,6 +5129,7 @@ export function BotWorkspace({
         ) : null}
         <DropdownMenuItem
           onSelect={() => {
+            stopDictationOnCompact();
             setInspectorOpen(true);
             setInspectorTab("permissions");
           }}
@@ -5093,6 +5139,7 @@ export function BotWorkspace({
         {activeBot.routines.length > 0 ? (
           <DropdownMenuItem
             onSelect={() => {
+              stopDictationOnCompact();
               setInspectorOpen(true);
               setInspectorTab("overview");
               setRoutinesDisclosureOpen(true);
@@ -5101,18 +5148,13 @@ export function BotWorkspace({
             예약 확인
           </DropdownMenuItem>
         ) : null}
-        {onToggleBotState ? (
-          <DropdownMenuItem
-            disabled={viewOnly}
-            onSelect={() =>
-              activeBot.status === "paused"
-                ? onToggleBotState(activeBot.botId, "active")
-                : requestPause(activeBot.botId)
-            }
-          >
-            {activeBot.status === "paused" ? "다시 켜기" : "이 봇 멈추기"}
-          </DropdownMenuItem>
-        ) : null}
+        <DropdownMenuItem
+          onSelect={() => {
+            openBotSettings(true);
+          }}
+        >
+          봇 설정
+        </DropdownMenuItem>
         {onDeleteBot ? (
           <>
             <DropdownMenuSeparator />
@@ -5212,7 +5254,10 @@ export function BotWorkspace({
                   size="sm"
                   data-testid="toggle-inspector-btn"
                   aria-expanded={inspectorOpen}
-                  onClick={() => setInspectorOpen((prev) => !prev)}
+                  onClick={() => {
+                    if (!inspectorOpen) stopDictationOnCompact();
+                    setInspectorOpen((prev) => !prev);
+                  }}
                   className="shrink-0 whitespace-nowrap px-[var(--s2_5u)] max-md:min-h-[var(--sz-control-lg)]"
                 >
                   {inspectorOpen ? "설정 닫기" : "설정"}
@@ -5436,6 +5481,7 @@ export function BotWorkspace({
               return;
             }
             flushSync(() => {
+              stopDictationOnCompact();
               setInspectorOpen(true);
               setInspectorTab("overview");
             });
@@ -5443,6 +5489,7 @@ export function BotWorkspace({
           };
           const openRoutinesSetup = () => {
             flushSync(() => {
+              stopDictationOnCompact();
               setInspectorOpen(true);
               setInspectorTab("overview");
               setRoutinesDisclosureOpen(true);
@@ -5559,6 +5606,7 @@ export function BotWorkspace({
                     size="sm"
                     data-testid="bot-guidance-permissions-btn"
                     onClick={() => {
+                      stopDictationOnCompact();
                       setInspectorOpen(true);
                       setInspectorTab("permissions");
                     }}
@@ -5566,23 +5614,18 @@ export function BotWorkspace({
                   >
                     확인 기준
                   </Button>
-                  {onToggleBotState ? (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      data-testid="bot-guidance-toggle-state-btn"
-                      disabled={viewOnly}
-                      onClick={() =>
-                        activeBot.status === "paused"
-                          ? onToggleBotState(activeBot.botId, "active")
-                          : requestPause(activeBot.botId)
-                      }
-                      className="max-md:min-h-[var(--sz-control-lg)]"
-                    >
-                      {activeBot.status === "paused" ? "다시 켜기" : "이 봇 멈추기"}
-                    </Button>
-                  ) : null}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="bot-guidance-settings-btn"
+                    onClick={() => {
+                      openBotSettings(false);
+                    }}
+                    className="max-md:min-h-[var(--sz-control-lg)]"
+                  >
+                    {activeBot.status === "paused" ? "봇 설정에서 관리" : "봇 설정 열기"}
+                  </Button>
                 </div>
                 <Button
                   type="button"
@@ -6470,6 +6513,7 @@ export function BotWorkspace({
         <ComposerVoiceSlot
           enabled={!runPromptInputDisabled && Boolean(activeHandle) && canEditRunPrompt()}
           baseText={runPrompt}
+          stopDictationRef={stopDictationRef}
           draftKey={
             activeHandle
               ? `bot:${activeHandle.scopeKey}:${activeHandle.authEpoch}:${activeHandle.editGen}:${draftEpoch}`
@@ -6748,7 +6792,7 @@ export function BotWorkspace({
                         }
                         placeholder={
                           activeBot.status === "paused"
-                            ? "이 봇이 멈췄습니다. /resume 으로 다시 켤 수 있습니다."
+                            ? "이 봇이 멈췄습니다. 봇 설정에서 다시 켤 수 있습니다."
                             : `${activeBot.name}에게 바로 말해보세요… (Enter 전송 · Shift+Enter 줄바꿈)`
                         }
                         className="message-body keep min-w-0 flex-1 disabled:opacity-45 [@container_writing_(width<=556px)]:min-h-[max(var(--sz-control-lg),2lh)]"
@@ -8255,7 +8299,7 @@ export function BotWorkspace({
         data-testid="bot-inspector"
         className={
           renderBotChrome
-            ? "ds-drawer-enter flex min-h-0 min-w-0 flex-col gap-[var(--s3u)] overflow-y-auto overscroll-contain scroll-thin border-t border-line bg-bg px-[var(--s4u)] py-[var(--s3u)] lg:col-span-4 lg:col-start-9 lg:row-span-2 lg:row-start-1 lg:border-t-0 lg:border-l"
+            ? "ds-drawer-enter flex min-h-0 min-w-0 flex-col gap-[var(--s3u)] overflow-y-auto overscroll-contain scroll-thin border-t border-line bg-bg px-[var(--s4u)] py-[var(--s3u)] max-lg:relative max-lg:z-10 max-lg:col-start-1 max-lg:row-start-1 lg:col-span-4 lg:col-start-9 lg:row-span-2 lg:row-start-1 lg:border-t-0 lg:border-l"
             : "ds-drawer-enter flex min-w-0 flex-col gap-[var(--s3u)] border-t border-line bg-bg py-[var(--s3u)] lg:col-span-4 lg:border-t-0 lg:border-l lg:pl-[var(--s4u)]"
         }
       >

@@ -210,7 +210,7 @@ export function ProjectlessNewSessionPage() {
             aria-pressed={threadOpen}
             onClick={toggleThread}
             className={cn(
-              "nara-focus-inset inline-flex h-8 shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border px-[var(--s2_5u)] text-[length:var(--t-ui)] font-medium transition-colors max-md:h-[var(--sz-control-lg)]",
+              "nara-focus-inset inline-flex h-8 shrink-0 items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border px-[var(--s2_5u)] text-[length:var(--t-ui)] font-medium transition-colors max-md:h-[var(--sz-control-lg)] max-md:min-w-[var(--sz-control-lg)] max-sm:px-0",
               threadOpen
                 ? "border-[var(--line)] bg-[var(--s2)] text-[var(--fg)]"
                 : "border-transparent text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",

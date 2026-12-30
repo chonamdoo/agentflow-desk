@@ -564,6 +564,15 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     followupsEnabled = snapBody.settings?.followups?.enabled ?: true,
                     followupsSendOnClick = snapBody.settings?.followups?.sendOnClick ?: false,
                     favoriteModels = snapBody.settings?.models?.favorites.orEmpty().mapNotNull(::favoriteModelOf).toSet(),
+                    modelPreferences = com.agentflow.mobile.core.model.ModelPreferences(
+                        hidden = snapBody.settings?.models?.hidden.orEmpty().entries
+                            .mapNotNull { (provider, ids) ->
+                                val cleanProvider = provider.trim().lowercase()
+                                val cleanIds = ids.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                                if (cleanProvider.isEmpty() || cleanIds.isEmpty()) null else cleanProvider to cleanIds
+                            }
+                            .toMap(),
+                    ),
                     approvalFeedState = approvalFeedState,
                     parallelReviewAvailable = parallelReviewAvailable,
                     sideChatAvailable = sideChatAvailable,

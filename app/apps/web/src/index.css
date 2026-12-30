@@ -4107,9 +4107,6 @@
   }
 
   [data-e810-shell="true"][data-phone-landscape="true"] .message-dock {
-    width: min(540px, calc(100% - var(--s8u)));
-    margin-inline: auto;
-    padding-inline: 0;
     padding-block: var(--s1_5u) max(var(--s1_5u), env(safe-area-inset-bottom));
   }
 
@@ -4634,7 +4631,7 @@
   }
 
   @media (max-width: 767.98px) {
-    .message-dock {
+    .message-dock:not(form) {
       padding: 0 8px max(6px, env(safe-area-inset-bottom));
     }
 
@@ -5079,7 +5076,7 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
-    padding: 0 var(--s6u) var(--s3u);
+    padding: 0 var(--s2u) var(--s3u);
   }
 
   .nara-qdk {
@@ -5523,7 +5520,7 @@
     .nara-question-foot {
       flex: 0 1 auto;
       min-height: 0;
-      padding: 0 var(--s3u) var(--s1u);
+      padding: 0 var(--s2u) var(--s1u);
     }
 
     .nara-qdk[data-question-dock-expanded="true"] {
@@ -5807,7 +5804,7 @@
       overscroll-behavior: contain;
 
       .nara-qsi {
-        margin-top: 0;
+        margin-top: var(--s2_5u);
         padding-block: var(--s1_5u);
       }
 
@@ -5888,9 +5885,7 @@
     container: thread-empty / size;
   }
 
-  [data-e810-shell="true"][data-keyboard-open="true"]:has(
-      [data-testid="thread-body-below-header"]
-    )
+  [data-e810-shell="true"][data-keyboard-open="true"]:has([data-testid="thread-body-below-header"])
     [data-thread-empty-scroll="true"] {
     min-height: 0;
   }
@@ -5942,9 +5937,18 @@
       overscroll-behavior-y: auto;
     }
 
-    [data-e810-shell="true"] [data-testid="role-chat-start"] > .message-dock.voice-composer {
+    [data-e810-shell="true"]
+      [data-testid="role-chat-start"]
+      > :is(.role-chat-composer-wrap, .message-dock.voice-composer) {
       flex-shrink: 0;
     }
+  }
+
+  html:has(
+    [data-e810-shell="true"][data-keyboard-open="true"]
+      :is([data-testid="thread-body-below-header"], [data-testid="role-chat-start"])
+  ) {
+    overscroll-behavior-y: none;
   }
 
   @media (max-height: 380px) {

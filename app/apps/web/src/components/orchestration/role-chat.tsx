@@ -976,15 +976,17 @@ export function RoleChat({
           starters
         )}
       </div>
-      <StartComposer
-        focusedStart={focusedStart}
-        kind={role}
-        projectId={projectId}
-        homeController={isHome ? homeController : undefined}
-        pinnedBanner={pinnedBanner}
-        beforeSend={beforeSend}
-        onSendSuccess={onSendSuccess}
-      />
+      <div className="role-chat-composer-wrap shrink-0">
+        <StartComposer
+          focusedStart={focusedStart}
+          kind={role}
+          projectId={projectId}
+          homeController={isHome ? homeController : undefined}
+          pinnedBanner={pinnedBanner}
+          beforeSend={beforeSend}
+          onSendSuccess={onSendSuccess}
+        />
+      </div>
     </div>
   );
 }
