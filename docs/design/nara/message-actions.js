@@ -18,7 +18,7 @@
   let menuEl, backdropEl, menuOpener, sideEl, sideBackdropEl, sideOpener, sideConvKey = "";
   let obs, obsLog, queued = false, attachDone = false, demoDone = false;
   let lastConvKey = "", lastChatConvKey = "", isSendingQuote = false;
-  let longPressCancel = null, suppressNextPointerUp = false;
+  let longPressCancel = null;
   const quotesByConv = new Map();
   const sideDraftsByConv = new Map();
 
@@ -650,7 +650,7 @@
           const sel = getSelection();
           const hasSelection = Boolean(sel && !sel.isCollapsed && sel.toString().trim());
           if (hasSelection || readSel()) return;
-          suppressNextPointerUp = true;
+          NaraParts.consumeLongPress();
           openMenu(resp, { x: sx, y: sy });
         }, LONG_PRESS_MS);
       });
@@ -679,7 +679,7 @@
       cancelActiveLongPress();
       closePopover(false);
       clearMark();
-      getSelection()?.removeAllRanges();
+      if (readSel()) getSelection()?.removeAllRanges();
       closeMenu(false);
       if (switchedChat || !isChatConvKey(convKey)) closeSide(false);
     }
@@ -765,7 +765,8 @@
   }, true);
 
   window.addEventListener("keydown", e => {
-    if (e.key !== "Escape" || e.isComposing || !(menuEl || popoverEl || sideEl)) return;
+    if (e.key !== "Escape" || e.isComposing || e.defaultPrevented || !(menuEl || popoverEl || sideEl)) return;
+    if (NaraParts.overlayAbove(".naraSideChatPanel")) return;
     e.preventDefault();
     e.stopImmediatePropagation();
     if (menuEl) closeMenu(true);
@@ -786,7 +787,6 @@
   }, true);
 
   document.addEventListener("pointerup", e => {
-    if (suppressNextPointerUp) { suppressNextPointerUp = false; return; }
     if (menuEl) return;
     if (e.target.closest(".naraSelPopover,.naraPopupMenu,.naraSideChatPanel,.naraSideChatBackdrop,.naraPopupBackdrop")) return;
     setTimeout(() => {

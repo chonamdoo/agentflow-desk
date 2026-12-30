@@ -205,7 +205,7 @@ const closeMenus=()=>{if(S.mm||S.um){S.mm='';S.um='';draw()}}
     cancel()
     const row=answer(e)
     if(!row||!e.isPrimary||e.pointerType==='mouse'||e.button!==0)return
-    hold={x:e.clientX,y:e.clientY,timer:setTimeout(()=>{if(getSelection()?.isCollapsed)show(row);else cancel()},450)}
+    hold={x:e.clientX,y:e.clientY,timer:setTimeout(()=>{if(getSelection()?.isCollapsed){NaraParts.consumeLongPress();show(row)}else cancel()},450)}
   })
   document.addEventListener('pointermove',e=>{if(hold&&Math.hypot(e.clientX-hold.x,e.clientY-hold.y)>8)cancel()})
   for(const type of ['pointercancel','pointerup','scroll'])document.addEventListener(type,cancel,true)

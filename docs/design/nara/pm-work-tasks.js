@@ -1244,6 +1244,7 @@
 
   document.addEventListener("keydown", e => {
     if (e.key === "Escape" && (state.sheetOpen || state.railDrawerOpen || state.menuOpen)) {
+      if (e.defaultPrevented || e.isComposing || NaraParts.overlayAbove(".naraPmSheet")) return;
       const wasMenu = state.menuOpen;
       const t = activeTask();
       state.sheetOpen = false;

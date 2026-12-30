@@ -765,6 +765,13 @@ try {
         const ff = fullPage.frameLocator("iframe");
         await ff.locator(".historyWrap").waitFor();
         await assertRailCompletelyHidden(ff, `${label} mac 500x400 hides all rail elements`);
+        const input = ff.getByLabel("메시지", { exact: true });
+        const width = await input.evaluate(el => el.getBoundingClientRect().width);
+        await ff.locator(".response").last().press("Shift+F10");
+        await ff.getByRole("menuitem", { name: "이 답변으로 이어 묻기" }).click();
+        await ff.getByTestId("nara-composer-quote").waitFor();
+        assert.ok(await input.evaluate((el, w) => el.getBoundingClientRect().width >= w - 1, width), label);
+        await ff.getByTestId("nara-composer-quote").getByRole("button").click();
         const fChip = ff.getByTestId("live-surface-chip");
         await fChip.click();
         await ff.locator(".mirPanel.mirFull").waitFor();
@@ -1880,6 +1887,13 @@ try {
           const mf = await openPm(q, w, h, theme);
           assert.equal(await mf.locator("body").evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, `pm ox ${w}x${h}:${theme}`);
           assert.equal(await mf.locator('[data-part="input"] textarea').count(), 1, `pm input ${w}x${h}:${theme}`);
+          if (q.includes("platform=mac")) {
+            const field = mf.locator(".compose textarea");
+            const width = await field.evaluate(el => el.getBoundingClientRect().width);
+            await mf.locator('.compose button[aria-label="첨부"]').click();
+            await mf.getByTestId("pm-draft-attachments").waitFor();
+            assert.ok(await field.evaluate((el, w) => el.getBoundingClientRect().width >= w - 1, width), theme);
+          }
           checks++;
         }
         const phf = await openPm("screen=pmWorkTaskDetail&platform=phone&layout=b&pmTask=slice-poster", 390, 844, theme);

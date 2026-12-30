@@ -72,7 +72,7 @@
 .naraPmChoiceRow[data-selected="true"]{background:var(--sel);box-shadow:inset 0 0 0 1px var(--edge)}
 .naraPmCardActions{display:flex;flex-wrap:wrap;gap:var(--s2u)}
 .naraPmCardActions .b{min-height:32px;padding:0 var(--s3u);font-size:var(--t2);border-radius:var(--r-button)}
-.naraPmAttachRow{display:flex;flex-wrap:wrap;gap:var(--s1_5u);padding:0 0 var(--s1_5u);min-width:0}
+.naraPmAttachRow{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:var(--s1_5u);padding:0 0 var(--s1_5u);min-width:0}
 .phoneMain>.naraPmAttachRow{flex:none;margin:var(--s1_5u) 14px 0;padding:0;max-width:calc(100% - 28px);box-sizing:border-box}
 .naraPmAttachChip{display:inline-flex;align-items:center;gap:var(--s1u);min-height:24px;max-width:100%;padding:0 var(--s2u);border-radius:var(--r2);background:var(--s2);color:var(--fg);font-size:var(--t1);box-sizing:border-box}
 .naraPmAttachChip>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
