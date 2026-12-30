@@ -397,6 +397,21 @@ pub struct BotSidebarItem {
     pub is_primary: bool,
     pub permission_hint: Option<String>,
     pub avatar_seed: Option<String>,
+    pub approval_mode: Option<String>,
+    pub autonomy_level: u8,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotMenuAction {
+    OpenSettings(String),
+    SetApprovalMode {
+        bot_id: String,
+        approval_mode: String,
+        autonomy_level: u8,
+    },
+    RequestPause(String),
+    Resume(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -849,10 +864,19 @@ pub struct TaskListPane {
     pub session_pin_purposes: BTreeMap<String, String>,
     known_pinned_session_ids: BTreeSet<String>,
     sidebar_context_menu: Option<SidebarContextMenu>,
+    pub external_context_menu: bool,
     sidebar_context_menu_focus: FocusHandle,
     sidebar_context_menu_return_focus: Option<FocusHandle>,
     sidebar_context_menu_scroll: ScrollHandle,
+    bot_menu_index: Option<usize>,
+    bot_cell_bounds: Rc<std::cell::RefCell<BTreeMap<String, Bounds<Pixels>>>>,
     on_toggle_session_pin: Option<Arc<dyn Fn(String, bool) + Send + Sync>>,
+    on_bot_menu_action: Option<Arc<dyn Fn(BotMenuAction, &mut App) + Send + Sync>>,
+    pub can_mutate_bots: bool,
+    pub can_resume_bots: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) bot_menu_bounds_probe:
+        Option<Arc<std::sync::Mutex<Option<(Bounds<Pixels>, Bounds<Pixels>)>>>>,
     pub conversation_filter: ConversationFilter,
     pub unread_session_ids: BTreeSet<String>,
     pub session_last_seen_updated_at: BTreeMap<String, String>,
@@ -922,10 +946,18 @@ impl TaskListPane {
             session_pin_purposes: BTreeMap::new(),
             known_pinned_session_ids: BTreeSet::new(),
             sidebar_context_menu: None,
+            external_context_menu: false,
             sidebar_context_menu_focus: cx.focus_handle(),
             sidebar_context_menu_return_focus: None,
             sidebar_context_menu_scroll: ScrollHandle::new(),
+            bot_menu_index: None,
+            bot_cell_bounds: Rc::new(std::cell::RefCell::new(BTreeMap::new())),
             on_toggle_session_pin: None,
+            on_bot_menu_action: None,
+            can_mutate_bots: true,
+            can_resume_bots: true,
+            #[cfg(any(test, feature = "test-support"))]
+            bot_menu_bounds_probe: None,
             conversation_filter: ConversationFilter::All,
             unread_session_ids: BTreeSet::new(),
             session_last_seen_updated_at: BTreeMap::new(),
@@ -1016,6 +1048,167 @@ impl TaskListPane {
         self.on_toggle_session_pin = Some(handler);
     }
 
+    pub fn set_on_bot_menu_action(
+        &mut self,
+        handler: Arc<dyn Fn(BotMenuAction, &mut App) + Send + Sync>,
+    ) {
+        self.on_bot_menu_action = Some(handler);
+    }
+
+    pub fn set_can_mutate_bots(&mut self, can_mutate: bool, cx: &mut Context<Self>) {
+        if self.can_mutate_bots != can_mutate {
+            self.can_mutate_bots = can_mutate;
+            cx.notify();
+        }
+    }
+
+    pub fn set_can_resume_bots(&mut self, can_resume: bool, cx: &mut Context<Self>) {
+        if self.can_resume_bots != can_resume {
+            self.can_resume_bots = can_resume;
+            cx.notify();
+        }
+    }
+
+    fn build_bot_menu_items(
+        &self,
+        bot: &BotSidebarItem,
+        cx: &Context<Self>,
+    ) -> Vec<crate::ui_components::choice_menu::MenuItem> {
+        use crate::bots_pane::BotApprovalMode;
+        use crate::ui_components::choice_menu::MenuItem;
+        let lang = self.display_lang;
+        let can_mutate = self.connected && self.can_mutate_bots && !bot.archived;
+        let can_resume = can_mutate && self.can_resume_bots && !bot.estopped && !self.all_stopped;
+        let current_mode =
+            BotApprovalMode::from_bot(bot.approval_mode.as_deref(), bot.autonomy_level);
+        let pane_open = cx.weak_entity();
+        let bid_open = bot.bot_id.clone();
+        let bid_copy = bot.bot_id.clone();
+        let mut items = vec![
+            MenuItem::Action {
+                id: "sidebar-bot-menu-open",
+                label: lang.text("대화 열기", "Open chat").to_string(),
+                checked: false,
+                disabled: false,
+                destructive: false,
+                action: Rc::new(move |_, cx| {
+                    let _ = pane_open.update(cx, |this, cx| {
+                        this.sidebar_context_menu = None;
+                        this.bot_menu_index = None;
+                        (this.callbacks.on_select_bot)(bid_open.clone());
+                        cx.notify();
+                    });
+                }),
+            },
+            MenuItem::Action {
+                id: "sidebar-bot-menu-copy-id",
+                label: lang.text("봇 ID 복사", "Copy bot ID").to_string(),
+                checked: false,
+                disabled: false,
+                destructive: false,
+                action: Rc::new(move |_, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(bid_copy.clone()));
+                }),
+            },
+            MenuItem::Separator,
+            MenuItem::Header(lang.text("확인 기준", "Approval mode")),
+        ];
+        for mode in BotApprovalMode::ALL {
+            let item_id = match mode {
+                BotApprovalMode::AskEveryTime => "sidebar-bot-menu-approval-ask",
+                BotApprovalMode::DraftOnly => "sidebar-bot-menu-approval-draft",
+                BotApprovalMode::AllowListed => "sidebar-bot-menu-approval-allow",
+                BotApprovalMode::AskDangerousOnly => "sidebar-bot-menu-approval-dangerous",
+            };
+            let bid = bot.bot_id.clone();
+            let pane_mode = cx.weak_entity();
+            items.push(MenuItem::Action {
+                id: item_id,
+                label: mode.label().to_string(),
+                checked: current_mode == mode,
+                disabled: !can_mutate,
+                destructive: false,
+                action: Rc::new(move |_, cx| {
+                    let _ = pane_mode.update(cx, |this, cx| {
+                        if let Some(handler) = this.on_bot_menu_action.clone() {
+                            handler(
+                                BotMenuAction::SetApprovalMode {
+                                    bot_id: bid.clone(),
+                                    approval_mode: mode.wire_value().to_string(),
+                                    autonomy_level: mode.autonomy_level(),
+                                },
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    });
+                }),
+            });
+        }
+        items.push(MenuItem::Separator);
+        let bid_settings = bot.bot_id.clone();
+        let pane_settings = cx.weak_entity();
+        items.push(MenuItem::Action {
+            id: "sidebar-bot-menu-settings",
+            label: lang.text("봇 설정", "Bot settings").to_string(),
+            checked: false,
+            disabled: false,
+            destructive: false,
+            action: Rc::new(move |_, cx| {
+                let _ = pane_settings.update(cx, |this, cx| {
+                    if let Some(handler) = this.on_bot_menu_action.clone() {
+                        handler(BotMenuAction::OpenSettings(bid_settings.clone()), cx);
+                    } else {
+                        (this.callbacks.on_select_bot)(bid_settings.clone());
+                    }
+                    cx.notify();
+                });
+            }),
+        });
+        let bid_toggle = bot.bot_id.clone();
+        let stopped = bot.paused || bot.estopped || bot.archived;
+        let pane_toggle = cx.weak_entity();
+        items.push(MenuItem::Action {
+            id: "sidebar-bot-menu-toggle-state",
+            label: if stopped {
+                lang.text("봇 재개", "Resume bot").to_string()
+            } else {
+                lang.text("봇 일시 정지", "Pause bot").to_string()
+            },
+            checked: false,
+            disabled: if stopped { !can_resume } else { !can_mutate },
+            destructive: false,
+            action: Rc::new(move |_, cx| {
+                let _ = pane_toggle.update(cx, |this, cx| {
+                    if let Some(handler) = this.on_bot_menu_action.clone() {
+                        if stopped {
+                            handler(BotMenuAction::Resume(bid_toggle.clone()), cx);
+                        } else {
+                            handler(BotMenuAction::RequestPause(bid_toggle.clone()), cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }),
+        });
+        items.push(MenuItem::Separator);
+        let bid_del = bot.bot_id.clone();
+        let pane_del = cx.weak_entity();
+        items.push(MenuItem::Action {
+            id: "sidebar-bot-menu-delete",
+            label: lang.text("봇 삭제", "Delete bot").to_string(),
+            checked: false,
+            disabled: !can_mutate,
+            destructive: true,
+            action: Rc::new(move |_, cx| {
+                let _ = pane_del.update(cx, |this, cx| {
+                    this.handle_bot_delete_click(&bid_del, cx);
+                });
+            }),
+        });
+        items
+    }
+
     fn toggle_pinned_section_collapse(&mut self, cx: &mut Context<Self>) {
         self.pinned_section_collapsed = !self.pinned_section_collapsed;
         cx.notify();
@@ -1037,9 +1230,12 @@ impl TaskListPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_context_menu_return_focus = window.focused(cx);
+        if self.sidebar_context_menu.is_none() {
+            self.sidebar_context_menu_return_focus = window.focused(cx);
+        }
         self.sidebar_context_menu_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.bot_menu_index = None;
         self.sidebar_context_menu = Some(SidebarContextMenu::Session {
             session_id,
             pinned,
@@ -1049,23 +1245,44 @@ impl TaskListPane {
         cx.notify();
     }
 
-    fn open_bot_context_menu(
+    pub(crate) fn open_bot_context_menu(
         &mut self,
         bot_id: String,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_context_menu_return_focus = window.focused(cx);
+        let first_idx = self
+            .bots
+            .iter()
+            .find(|b| b.bot_id == bot_id)
+            .and_then(|bot| {
+                let items = self.build_bot_menu_items(bot, cx);
+                crate::ui_components::choice_menu::enabled_menu_indices(&items)
+                    .first()
+                    .copied()
+            });
+        if self.sidebar_context_menu.is_none() {
+            self.sidebar_context_menu_return_focus = window.focused(cx);
+        }
         self.sidebar_context_menu_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.sidebar_context_menu = Some(SidebarContextMenu::Bot { bot_id, position });
+        self.bot_menu_index = first_idx;
         self.sidebar_context_menu_focus.focus(window);
         cx.notify();
     }
 
-    fn close_sidebar_context_menu(&mut self, window: &mut Window, restore_focus: bool) {
+    fn close_sidebar_context_menu(
+        &mut self,
+        window: &mut Window,
+        restore_focus: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.sidebar_context_menu = None;
+        self.bot_menu_index = None;
+        self.sidebar_context_menu_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         let ret = self.sidebar_context_menu_return_focus.take();
         if restore_focus {
             if let Some(handle) = ret {
@@ -1074,6 +1291,7 @@ impl TaskListPane {
                 self.focus_handle.focus(window);
             }
         }
+        cx.notify();
     }
 
     pub fn set_on_open_update_notice(&mut self, handler: NavClickHandler) {
@@ -1505,9 +1723,8 @@ impl TaskListPane {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         if self.sidebar_context_menu.is_some() && ks.key.as_str() == "escape" {
-            self.close_sidebar_context_menu(window, true);
+            self.close_sidebar_context_menu(window, true, cx);
             cx.stop_propagation();
-            cx.notify();
             return;
         }
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
@@ -2624,7 +2841,11 @@ impl TaskListPane {
                     .into_any_element()
             };
 
-            let ctx_menu = self.render_sidebar_context_menu(window, palette, cx);
+            let ctx_menu = if self.external_context_menu {
+                None
+            } else {
+                self.render_sidebar_context_menu(palette, window, cx)
+            };
             return root
                 .child(
                     render_fill_column_clip()
@@ -2960,13 +3181,24 @@ impl TaskListPane {
                 };
             for (ix, bot) in self.bots.iter().enumerate() {
                 let is_active = matches!(&self.active_selection, SidebarSelection::Bot(id) if id == &bot.bot_id);
+                let is_menu_target = matches!(
+                    &self.sidebar_context_menu,
+                    Some(SidebarContextMenu::Bot { bot_id, .. }) if bot_id == &bot.bot_id
+                );
                 let live_badge = bot_live_status_badge(bot)
                     .map(|b| calm_badge_when_disconnected(b, self.connected));
-                let has_unread = live_badge
-                    .as_ref()
-                    .is_some_and(|b| matches!(b.tone, StatusTone::Needs | StatusTone::Running));
+                let is_halted = bot.paused || bot.estopped;
+                let has_unread = !is_halted
+                    && live_badge
+                        .as_ref()
+                        .is_some_and(|b| matches!(b.tone, StatusTone::Needs | StatusTone::Running));
                 let bot_id = bot.bot_id.clone();
                 let bot_id_ctx = bot.bot_id.clone();
+                let bot_id_key = bot.bot_id.clone();
+                let bot_id_bounds = bot.bot_id.clone();
+                let bot_cell_bounds_for_key = Rc::clone(&self.bot_cell_bounds);
+                let bot_cell_bounds_for_paint = Rc::clone(&self.bot_cell_bounds);
+                let bot_id_enter = bot.bot_id.clone();
                 let on_bot = self.callbacks.on_select_bot.clone();
                 let seed = bot
                     .avatar_seed
@@ -3001,7 +3233,7 @@ impl TaskListPane {
                     .size(px(component_size::CONTROL_MD))
                     .flex_shrink_0()
                     .child(face)
-                    .when(has_unread, |el| {
+                    .when(is_halted || has_unread, |el| {
                         el.child(
                             div()
                                 .absolute()
@@ -3009,18 +3241,31 @@ impl TaskListPane {
                                 .right(px(nara_layout::ZERO_PX))
                                 .size(px(space::S2U))
                                 .rounded_full()
-                                .bg(rgb(palette.nara_mine()))
+                                .bg(rgb(if is_halted {
+                                    palette.failed
+                                } else {
+                                    palette.nara_mine()
+                                }))
                                 .border(px(border::THICK))
                                 .border_color(palette.sidebar_bg()),
                         )
                     });
                 let cell = div()
                     .id(("sidebar-bot", ix))
+                    .tab_index(0)
                     .w_full()
                     .min_w(px(nara_layout::ZERO_PX))
                     .py(px(space::S2U))
                     .px(px(space::S1U))
                     .rounded(px(radius::MD))
+                    .border_1()
+                    .border_color(if is_menu_target {
+                        rgb(palette.ring).into()
+                    } else if is_active {
+                        rgba(palette.line2).into()
+                    } else {
+                        crate::theme::transparent()
+                    })
                     .bg(if is_active {
                         rgba(palette.sel)
                     } else {
@@ -3028,6 +3273,7 @@ impl TaskListPane {
                     })
                     .hover(|s| s.bg(rgba(palette.hov)))
                     .active(|s| s.bg(rgba(palette.sel)))
+                    .focus(|s| s.border_color(rgb(palette.ring)))
                     .cursor_pointer()
                     .flex()
                     .flex_col()
@@ -3040,6 +3286,27 @@ impl TaskListPane {
                             this.open_bot_context_menu(bot_id_ctx.clone(), ev.position, window, cx);
                         }),
                     )
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                        let key = ev.keystroke.key.as_str();
+                        let open_menu = (ev.keystroke.modifiers.shift && key == "f10")
+                            || key == "contextmenu"
+                            || key == "apps";
+                        if open_menu {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            let pos = bot_cell_bounds_for_key
+                                .borrow()
+                                .get(&bot_id_key)
+                                .copied()
+                                .map(|b| gpui::point(b.left(), b.bottom() + px(space::S1U)))
+                                .unwrap_or_else(|| gpui::point(px(space::S4U), px(space::S8U)));
+                            this.open_bot_context_menu(bot_id_key.clone(), pos, window, cx);
+                        } else if matches!(key, "enter" | "space") {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            (this.callbacks.on_select_bot)(bot_id_enter.clone());
+                        }
+                    }))
                     .on_click(move |_, _, _| on_bot(bot_id.clone()))
                     .child(avatar_slot)
                     .child(SidebarEllipsisLabel {
@@ -3063,23 +3330,37 @@ impl TaskListPane {
                     });
                 let wrapped = if ix == 0 {
                     let probe = self.layout_probe.clone();
+                    let bounds_map = Rc::clone(&bot_cell_bounds_for_paint);
+                    let bid_paint = bot_id_bounds.clone();
                     let inner = reveal.wrap_if_flex(is_active, cell);
                     div()
                         .flex_1()
                         .min_w_0()
-                        .when_some(probe, |el, probe| {
-                            el.on_children_prepainted(move |children, _, _| {
-                                if let Some(bounds) = children.first().copied()
+                        .on_children_prepainted(move |children, _, _| {
+                            if let Some(bounds) = children.first().copied() {
+                                bounds_map.borrow_mut().insert(bid_paint.clone(), bounds);
+                                if let Some(probe) = probe.as_ref()
                                     && let Ok(mut map) = probe.lock()
                                 {
                                     map.insert("sidebar-bot-0", bounds);
                                 }
-                            })
+                            }
                         })
                         .child(inner)
                         .into_any_element()
                 } else {
-                    reveal.wrap_if_flex(is_active, cell)
+                    let bounds_map = Rc::clone(&bot_cell_bounds_for_paint);
+                    let bid_paint = bot_id_bounds.clone();
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .on_children_prepainted(move |children, _, _| {
+                            if let Some(bounds) = children.first().copied() {
+                                bounds_map.borrow_mut().insert(bid_paint.clone(), bounds);
+                            }
+                        })
+                        .child(reveal.wrap_if_flex(is_active, cell))
+                        .into_any_element()
                 };
                 flush_cell(wrapped, &mut bot_grid_rows, &mut current_row);
             }
@@ -3698,24 +3979,29 @@ impl TaskListPane {
             ),
         };
 
-        let ctx_menu = self.render_sidebar_context_menu(window, palette, cx);
+        let ctx_menu = if self.external_context_menu {
+            None
+        } else {
+            self.render_sidebar_context_menu(palette, window, cx)
+        };
 
         root.child(body).child(footer).children(ctx_menu)
     }
 }
 
 impl TaskListPane {
-    fn render_sidebar_context_menu(
+    pub(crate) fn render_sidebar_context_menu(
         &self,
-        window: &Window,
         palette: &'static ThemePalette,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
-        let viewport_h = f32::from(window.viewport_size().height);
+    ) -> Option<gpui::Stateful<gpui::Div>> {
         self.sidebar_context_menu.clone().map(|menu| {
             let lang = self.display_lang;
-            let entity = cx.entity().clone();
-            let (position, item_el) = match menu {
+            let viewport = window.viewport_size();
+            let viewport_h = f32::from(viewport.height);
+            let inset = px(space::S2U);
+            let (origin, content) = match menu {
                 SidebarContextMenu::Session {
                     session_id,
                     pinned,
@@ -3727,12 +4013,12 @@ impl TaskListPane {
                     } else {
                         lang.text("고정하기", "Pin")
                     };
-                    let e = entity.clone();
-                    let action: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)> =
+                    let pane_pin = cx.weak_entity();
+                    let action: std::rc::Rc<dyn Fn(&mut Window, &mut App)> =
                         std::rc::Rc::new(move |window, cx| {
                             let sid = session_id.clone();
-                            e.update(cx, |this, cx| {
-                                this.close_sidebar_context_menu(window, true);
+                            let _ = pane_pin.update(cx, |this, cx| {
+                                this.close_sidebar_context_menu(window, true, cx);
                                 this.request_toggle_pin(sid, next_pinned, cx);
                             });
                         });
@@ -3746,74 +4032,229 @@ impl TaskListPane {
                         action,
                     )
                     .track_focus(&self.sidebar_context_menu_focus)
+                    .on_key_down(cx.listener(
+                        |this, ev: &KeyDownEvent, window, cx| {
+                            let ks = &ev.keystroke;
+                            match ks.key.as_str() {
+                                "escape" => {
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                    this.close_sidebar_context_menu(window, true, cx);
+                                }
+                                "tab"
+                                    if !ks.modifiers.control
+                                        && !ks.modifiers.alt
+                                        && !ks.modifiers.platform =>
+                                {
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                }
+                                _ => {}
+                            }
+                        },
+                    ));
+                    let popover = crate::selectable_text::context_menu_scroll_container(
+                        "sidebar-session-context-menu",
+                        viewport_h,
+                        &self.sidebar_context_menu_scroll,
+                        palette,
+                    )
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                        if ev.keystroke.key.as_str() == "escape" {
-                            cx.stop_propagation();
-                            this.close_sidebar_context_menu(window, true);
-                            cx.notify();
+                        let ks = &ev.keystroke;
+                        match ks.key.as_str() {
+                            "escape" => {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                this.close_sidebar_context_menu(window, true, cx);
+                            }
+                            "tab"
+                                if !ks.modifiers.control
+                                    && !ks.modifiers.alt
+                                    && !ks.modifiers.platform =>
+                            {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                            }
+                            _ => {}
                         }
                     }))
+                    .child(item)
                     .into_any_element();
-                    (position, item)
+                    let menu_w = px(crate::selectable_text::CONTEXT_MENU_WIDTH_PX)
+                        .min(viewport.width - inset - inset);
+                    let clamped = crate::ui_components::choice_menu::clamp_popup_origin(
+                        position,
+                        viewport,
+                        menu_w,
+                        px(component_size::CONTROL_LG),
+                    );
+                    (clamped, popover)
                 }
                 SidebarContextMenu::Bot { bot_id, position } => {
-                    let e = entity.clone();
-                    let action: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)> =
-                        std::rc::Rc::new(move |window, cx| {
-                            let bid = bot_id.clone();
-                            e.update(cx, |this, cx| {
-                                this.close_sidebar_context_menu(window, true);
-                                this.handle_bot_delete_click(&bid, cx);
-                            });
+                    let Some(bot) = self.bots.iter().find(|b| b.bot_id == bot_id).cloned() else {
+                        return div()
+                            .id("sidebar-session-context-backdrop")
+                            .absolute()
+                            .inset_0();
+                    };
+                    let items = self.build_bot_menu_items(&bot, cx);
+                    let enabled = crate::ui_components::choice_menu::enabled_menu_indices(&items);
+                    let selected = self
+                        .bot_menu_index
+                        .filter(|ix| enabled.contains(ix))
+                        .or_else(|| enabled.first().copied());
+                    let key_bot = bot.clone();
+                    let pane_close = cx.weak_entity();
+                    let on_close: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |window, cx| {
+                        let _ = pane_close.update(cx, |this, cx| {
+                            this.close_sidebar_context_menu(window, true, cx);
                         });
-                    let item = crate::selectable_text::context_menu_item_styled(
-                        "sidebar-bot-context-delete",
-                        lang.text("봇 삭제", "Delete bot"),
-                        None,
-                        true,
-                        true,
+                    });
+                    let max_h = (viewport.height - inset - inset)
+                        .min(px(crate::theme::settings_layout::MENU_HEIGHT));
+                    let card_w = px(crate::theme::settings_layout::MENU_WIDTH)
+                        .min(viewport.width - inset - inset);
+                    let card = crate::ui_components::choice_menu::render_menu_card(
+                        "sidebar-bot-context-menu",
+                        items,
+                        selected,
+                        viewport.width,
+                        max_h,
+                        &self.sidebar_context_menu_scroll,
                         palette,
-                        action,
+                        on_close,
                     )
                     .track_focus(&self.sidebar_context_menu_focus)
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                        if ev.keystroke.key.as_str() == "escape" {
-                            cx.stop_propagation();
-                            this.close_sidebar_context_menu(window, true);
-                            cx.notify();
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                        let items = this.build_bot_menu_items(&key_bot, cx);
+                        let enabled =
+                            crate::ui_components::choice_menu::enabled_menu_indices(&items);
+                        let ks = &ev.keystroke;
+                        match ks.key.as_str() {
+                            "escape" => {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                this.close_sidebar_context_menu(window, true, cx);
+                            }
+                            "down" | "up" => {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                this.bot_menu_index =
+                                    crate::ui_components::choice_menu::moved_enabled(
+                                        this.bot_menu_index,
+                                        &enabled,
+                                        ks.key.as_str() == "up",
+                                    );
+                                if let Some(ix) = this.bot_menu_index {
+                                    this.sidebar_context_menu_scroll.scroll_to_item(ix);
+                                }
+                                cx.notify();
+                            }
+                            "tab"
+                                if !ks.modifiers.control
+                                    && !ks.modifiers.alt
+                                    && !ks.modifiers.platform =>
+                            {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                this.bot_menu_index =
+                                    crate::ui_components::choice_menu::moved_enabled(
+                                        this.bot_menu_index,
+                                        &enabled,
+                                        ks.modifiers.shift,
+                                    );
+                                if let Some(ix) = this.bot_menu_index {
+                                    this.sidebar_context_menu_scroll.scroll_to_item(ix);
+                                }
+                                cx.notify();
+                            }
+                            "home" => {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                this.bot_menu_index = enabled.first().copied();
+                                if let Some(ix) = this.bot_menu_index {
+                                    this.sidebar_context_menu_scroll.scroll_to_item(ix);
+                                }
+                                cx.notify();
+                            }
+                            "end" => {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                this.bot_menu_index = enabled.last().copied();
+                                if let Some(ix) = this.bot_menu_index {
+                                    this.sidebar_context_menu_scroll.scroll_to_item(ix);
+                                }
+                                cx.notify();
+                            }
+                            "enter" | "space" => {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                if let Some(ix) = this
+                                    .bot_menu_index
+                                    .filter(|ix| enabled.contains(ix))
+                                    .or_else(|| enabled.first().copied())
+                                    && let Some(
+                                        crate::ui_components::choice_menu::MenuItem::Action {
+                                            disabled: false,
+                                            action,
+                                            ..
+                                        },
+                                    ) = items.get(ix)
+                                {
+                                    let action = action.clone();
+                                    this.close_sidebar_context_menu(window, true, cx);
+                                    window.defer(cx, move |window, cx| {
+                                        action(window, cx);
+                                    });
+                                }
+                            }
+                            _ => {}
                         }
                     }))
                     .into_any_element();
-                    (position, item)
+                    let clamped = crate::ui_components::choice_menu::clamp_popup_origin(
+                        position,
+                        viewport,
+                        card_w,
+                        max_h.min(px(crate::theme::dim::legacy::D360)),
+                    );
+                    (clamped, card)
                 }
             };
-            let popover = crate::selectable_text::context_menu_scroll_container(
-                "sidebar-session-context-menu",
-                viewport_h,
-                &self.sidebar_context_menu_scroll,
-                palette,
-            )
-            .occlude()
-            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                this.close_sidebar_context_menu(window, false);
-                cx.notify();
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key.as_str() == "escape" {
-                    cx.stop_propagation();
-                    this.close_sidebar_context_menu(window, true);
-                    cx.notify();
-                }
-            }))
-            .child(item_el);
-            gpui::deferred(
-                gpui::anchored()
-                    .position(position)
-                    .snap_to_window_with_margin(px(space::S2U))
-                    .child(popover),
-            )
-            .with_priority(1)
-            .into_any_element()
+            #[cfg(any(test, feature = "test-support"))]
+            let menu_probe = self.bot_menu_bounds_probe.clone();
+            let backdrop = div()
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_sidebar_context_menu(window, false, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_sidebar_context_menu(window, false, cx);
+                    }),
+                )
+                .child(div().absolute().top(origin.y).left(origin.x).child(content));
+            #[cfg(any(test, feature = "test-support"))]
+            let backdrop = backdrop.when_some(menu_probe, |el, probe| {
+                el.on_children_prepainted(move |children, window, _| {
+                    if let Some(card) = children.first().copied()
+                        && let Ok(mut slot) = probe.lock()
+                    {
+                        *slot = Some((card, window.content_mask().bounds));
+                    }
+                })
+            });
+            backdrop.id("sidebar-session-context-backdrop")
         })
     }
 }
@@ -5516,6 +5957,9 @@ mod tests {
             is_primary: true,
             permission_hint: None,
             avatar_seed: None,
+            approval_mode: Some("ask_every_time".into()),
+            autonomy_level: 0,
+            archived: false,
         };
         assert_eq!(
             bot_live_status_badge(&bot).map(|b| b.label),

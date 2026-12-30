@@ -25,9 +25,14 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.say.deep":
     "깊게 봐 달라고 적어서 모델을 두 번 써요. 먼저 요청을 다듬고, 그다음에 실행해요.",
   "bots.say.failed": "예약 문장을 읽지 못했어요. 다시 누르거나 아래 칸을 직접 채우세요.",
-  "bots.pauseTitle": "이 봇 멈추기",
-  "bots.pauseScope": "{name}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.",
-  "bots.pauseAction": "멈추기",
+  "bots.pauseTitle": "봇 일시 정지",
+  "bots.pauseScope":
+    "{name}의 새 실행을 멈춥니다. 대기 요청은 거절되고, 대기 중이거나 승인된 항목은 무효가 되며 열린 문서 초안은 취소됩니다. 진행 중인 답변은 대화에서 답변 멈추기를 눌러 멈추세요. 다른 봇과 예약 설정은 유지됩니다.",
+  "bots.pauseAction": "봇 일시 정지",
+  "bots.archiveTitle": "봇 삭제",
+  "bots.archiveScope":
+    "{name}을(를) 목록에서 숨기는 보관 처리입니다. 대화 기록과 기억은 남습니다. 대기 요청은 거절되고, 대기 중이거나 승인된 항목은 무효가 되며 열린 문서 초안은 취소됩니다. 이 봇이 현재 차례를 맡은 그룹방만 멈추며 단순 소속과 다른 봇 차례는 유지됩니다.",
+  "bots.archiveAction": "봇 삭제",
   "bots.stoppedRun":
     "컴퓨터를 옮기거나 백업을 복원하면서 멈춘 실행이에요. 이어서 하려면 봇에게 다시 시켜 주세요.",
   "bots.cancelStoppedRun": "실행 취소",
@@ -2931,6 +2936,12 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "botMenu.confirmAlways": "매번 확인",
   "botMenu.confirmRisky": "위험할 때만 확인",
   "botMenu.confirmAuto": "바로 실행",
+  "botMenu.settings": "봇 설정",
+  "botMenu.pause": "봇 일시 정지",
+  "botMenu.resume": "봇 재개",
+  "botMenu.delete": "봇 삭제",
+  "botMenu.menuLabel": "{name} 메뉴",
+  "botMenu.offline": "오프라인에서는 변경할 수 없어요",
   "botMenu.updateFailed": "봇 설정을 저장하지 못했어요",
   "automationMenu.export": "내보내기",
   "automationMenu.downloadMd": ".md로 내려받기",

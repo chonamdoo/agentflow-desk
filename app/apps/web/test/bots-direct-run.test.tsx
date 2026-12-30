@@ -1,13 +1,18 @@
 import type { ScenarioPackV1 } from "@codeden/contracts/bots";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { BotListOverview } from "@/components/bots/bot-list-overview";
+import { useBotStateConfirmations } from "@/components/bots/bot-pause-dialog";
+import type { BotRoomSummary, BotRosterItem } from "@/components/bots/bot-workspace";
 import type { BotRunSummaryRow } from "@/components/bots/bots-api";
+import { BotsUnifiedHeader } from "@/components/bots/bots-unified-header";
+import { enPages } from "@/lib/i18n/messages/en-pages";
 import { dispatchBotEvent } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
 import { clearScopedComposerDraftStorage } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { readComposerText, setComposerText } from "./composer-test-helpers";
-import { renderWithClient } from "./utils";
+import { ClientWrapper, renderWithClient } from "./utils";
 
 const HEX_A = "a".repeat(64);
 
@@ -251,17 +256,8 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       expect(screen.getByTestId("routine-toggle-rt-watch").textContent).toBe("다시 켜기");
     });
 
-    fireEvent.click(within(screen.getByTestId("bots-status-bar")).getByLabelText("운영 상태 더보기"));
-    fireEvent.click(await screen.findByTestId("estop-toggle-btn"));
-    await waitFor(() => {
-      expect(screen.getByTestId("bots-status-bar").textContent).toContain("전체 봇 멈춤 활성");
-    });
-
-    setComposerText(screen.getByTestId("bot-run-prompt-input"), "Blocked during estop");
-    expect((screen.getByTestId("bot-run-submit-btn") as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByTestId("routine-toggle-rt-watch") as HTMLButtonElement).disabled).toBe(
-      true,
-    );
+    expect(screen.queryByTestId("bots-status-bar")).toBeNull();
+    expect(screen.queryByTestId("estop-toggle-btn")).toBeNull();
   });
 
   it("renders empty state in bot-runs-list and keeps prompt when direct run request fails", async () => {
@@ -346,9 +342,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     expect(readComposerText(promptInput)).toBe("Run diagnostics");
 
     const shownError = () => screen.getByTestId("bots-dispatch-error").textContent;
-    fireEvent.click(within(screen.getByTestId("bots-status-bar")).getByLabelText("운영 상태 더보기"));
-    fireEvent.click(await screen.findByTestId("estop-toggle-btn"));
-    await waitFor(() => expect(shownError()).toBe("Stop failed"));
+    expect(screen.queryByTestId("bots-status-bar")).toBeNull();
     fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
     await waitFor(() => expect(shownError()).toBe("Bot run rejected"));
   });
@@ -666,5 +660,354 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
         name: "Research & Watch Bot",
       }),
     ).toBeTruthy();
+  });
+
+  it("disables direct send, routine toggle, and bot resume when global E-Stop is already active", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (path === "/api/bots/status") {
+        return jsonResponse({
+          estop: true,
+          estopEpoch: 3,
+          runDriverRunning: false,
+          classBEnabled: true,
+        });
+      }
+      if (path === "/api/bots") {
+        return jsonResponse({
+          bots: [
+            {
+              botId: "bot-alpha",
+              slug: "alpha",
+              displayName: "Alpha Bot",
+              kind: "specialist",
+              role: "QA",
+              soulSha256: HEX_A,
+              autonomyLevel: 1,
+              execTier: 1,
+              policyEpoch: 1,
+              state: "paused",
+            },
+          ],
+        });
+      }
+      if (path === "/api/bots/bot-alpha") {
+        return jsonResponse({
+          bot: {
+            botId: "bot-alpha",
+            slug: "alpha",
+            displayName: "Alpha Bot",
+            kind: "specialist",
+            role: "QA",
+            soulSha256: HEX_A,
+            autonomyLevel: 1,
+            execTier: 1,
+            policyEpoch: 1,
+            state: "paused",
+          },
+          routines: [{ routineId: "rt-watch", title: "Watch", triggerKind: "watch", paused: true }],
+          guards: [],
+          capabilities: [],
+          memoryNotes: [],
+          deliverables: [],
+          vaultCredentialRefs: [],
+          usageSummary: { tokens24h: 0, costUsd24h: 0 },
+        });
+      }
+      if (path === "/api/bots/bot-alpha/runs") return jsonResponse({ runs: [] });
+      return jsonResponse({});
+    });
+
+    renderWithClient(<BotsPage routeBotId="bot-alpha" />);
+    const submitBtn = (await screen.findByTestId("bot-run-submit-btn")) as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+    const estopBtn = (await screen.findByTestId("estop-toggle-btn")) as HTMLButtonElement;
+    expect(estopBtn.disabled).toBe(false);
+    expect(estopBtn.textContent).toBe("전체 봇 다시 켜기");
+
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+    const resumeBtn = (await screen.findByTestId(
+      "inspector-toggle-bot-state",
+    )) as HTMLButtonElement;
+    expect(resumeBtn.disabled).toBe(true);
+    const routinesDisclosure = screen.getByTestId("inspector-disclosure-routines");
+    fireEvent.click(routinesDisclosure.querySelector("summary") as HTMLElement);
+    const routineToggle = (await screen.findByTestId(
+      "routine-toggle-rt-watch",
+    )) as HTMLButtonElement;
+    expect(routineToggle.disabled).toBe(true);
+  });
+});
+
+function makeMenuBot(
+  id: string,
+  name: string,
+  status: BotRosterItem["status"] = "idle",
+): BotRosterItem {
+  return {
+    botId: id,
+    name,
+    role: "테스트 역할",
+    isPrimary: false,
+    status,
+    autonomyLevel: 1,
+    soulSha256: HEX_A,
+    modelLabel: "default",
+    harnessLabel: "claude-code",
+    ephemeralSessions: [],
+    computerState: "idle",
+    memoryNotes: [],
+    guards: [],
+    capabilities: [],
+    routines: [],
+    deliverables: [],
+    vaultCredentialRefs: [],
+    usageSummary: { tokens24h: 0, costUsd24h: 0 },
+  };
+}
+
+function ListControlHarness({
+  bots,
+  rooms = [],
+  viewOnly = false,
+  estopActive = false,
+  selectedBotId,
+  onToggleBotState,
+  onDeleteBot,
+  onOpenBotSettings,
+  onAutonomyChange,
+}: {
+  bots: readonly BotRosterItem[];
+  rooms?: readonly BotRoomSummary[];
+  viewOnly?: boolean;
+  estopActive?: boolean;
+  selectedBotId?: string;
+  onToggleBotState: (botId: string, nextState: "active" | "paused") => void;
+  onDeleteBot: (botId: string) => void;
+  onOpenBotSettings: (botId: string) => void;
+  onAutonomyChange: (botId: string, level: 0 | 1 | 2) => void;
+}) {
+  const { requestPause, requestArchive, confirmDialog } = useBotStateConfirmations(
+    (id) => bots.find((item) => item.botId === id)?.name,
+    {
+      pause: (id) => onToggleBotState(id, "paused"),
+      archive: (id) => onDeleteBot(id),
+    },
+  );
+  return (
+    <div data-testid="harness-root">
+      <BotListOverview
+        isPhone={false}
+        bots={bots}
+        rooms={rooms}
+        needsYouCards={[]}
+        loading={false}
+        loadError={null}
+        estopActive={estopActive}
+        viewOnly={viewOnly}
+        selectedBotId={selectedBotId}
+        onRetry={vi.fn()}
+        onSelectBot={vi.fn()}
+        onSelectRoom={vi.fn()}
+        onOpenCreateBot={vi.fn()}
+        onOpenBotSettings={onOpenBotSettings}
+        onAutonomyChange={onAutonomyChange}
+        onToggleBotState={onToggleBotState}
+        onRequestPauseBot={requestPause}
+        onRequestArchiveBot={requestArchive}
+      />
+      {confirmDialog}
+    </div>
+  );
+}
+
+describe("individual bot controls", () => {
+  afterEach(() => {
+    act(() => {
+      useConnectionStore.setState({ viewOnly: false, auth: "ok", socket: "open" });
+    });
+  });
+
+  it("opens row menu by context-click, keyboard, and button for the targeted bot only and requires confirmation", async () => {
+    const bots = [
+      makeMenuBot("bot-alpha", "아주 긴 이름을 가진 첫 번째 테스트 봇입니다"),
+      makeMenuBot("bot-beta", "둘째 봇", "paused"),
+    ];
+    const rooms: BotRoomSummary[] = [
+      { roomId: "room-1", name: "협업 그룹", memberCount: 2, activeChainStatus: "idle" },
+    ];
+    const onToggleBotState = vi.fn();
+    const onDeleteBot = vi.fn();
+    const onOpenBotSettings = vi.fn();
+
+    renderWithClient(
+      <ListControlHarness
+        bots={bots}
+        rooms={rooms}
+        selectedBotId="bot-alpha"
+        onToggleBotState={onToggleBotState}
+        onDeleteBot={onDeleteBot}
+        onOpenBotSettings={onOpenBotSettings}
+        onAutonomyChange={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("bot-list-row-bot-alpha").getAttribute("aria-current")).toBe("page");
+    expect(screen.getByTestId("bot-list-row-bot-beta").getAttribute("aria-current")).toBeNull();
+
+    fireEvent.contextMenu(screen.getByTestId("bot-list-row-bot-beta"), {
+      clientX: 80,
+      clientY: 120,
+    });
+    const betaMenu = await screen.findByTestId("ds-context-menu");
+    expect(
+      within(betaMenu).getByRole("menuitem", { name: enPages["botMenu.resume"] }),
+    ).toBeTruthy();
+    fireEvent.click(within(betaMenu).getByRole("menuitem", { name: enPages["botMenu.settings"] }));
+    expect(onOpenBotSettings).toHaveBeenCalledWith("bot-beta");
+
+    fireEvent.keyDown(screen.getByTestId("bot-list-row-bot-alpha"), {
+      key: "F10",
+      shiftKey: true,
+    });
+    const alphaMenu = await screen.findByTestId("ds-context-menu");
+    fireEvent.click(within(alphaMenu).getByRole("menuitem", { name: enPages["botMenu.pause"] }));
+
+    const pauseDialog = await screen.findByTestId("bot-pause-dialog");
+    expect(pauseDialog.textContent).toContain("아주 긴 이름을 가진 첫 번째 테스트 봇입니다");
+    fireEvent.click(within(pauseDialog).getByTestId("bot-pause-cancel"));
+    await waitFor(() => expect(screen.queryByTestId("bot-pause-dialog")).toBeNull());
+    expect(onToggleBotState).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("bot-row-menu-btn-bot-alpha"));
+    fireEvent.click(
+      within(await screen.findByTestId("ds-context-menu")).getByRole("menuitem", {
+        name: enPages["botMenu.delete"],
+      }),
+    );
+    const archiveDialog = await screen.findByTestId("bot-archive-dialog");
+    expect(archiveDialog.textContent).toContain("Archives");
+    fireEvent.click(within(archiveDialog).getByTestId("bot-archive-cancel"));
+    await waitFor(() => expect(screen.queryByTestId("bot-archive-dialog")).toBeNull());
+    expect(onDeleteBot).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("bot-row-menu-btn-bot-alpha"));
+    fireEvent.click(
+      within(await screen.findByTestId("ds-context-menu")).getByRole("menuitem", {
+        name: enPages["botMenu.delete"],
+      }),
+    );
+    fireEvent.click(await screen.findByTestId("bot-archive-confirm"));
+    await waitFor(() => {
+      expect(onDeleteBot).toHaveBeenCalledWith("bot-alpha");
+    });
+
+    expect(screen.queryByTestId("bot-room-menu-btn-room-1")).toBeNull();
+    fireEvent.contextMenu(screen.getByTestId("bot-room-row-room-1"));
+    expect(screen.queryByTestId("ds-context-menu")).toBeNull();
+  });
+
+  it("disables mutating menu items on view-only devices and resume during global E-Stop", async () => {
+    act(() => {
+      useConnectionStore.setState({ viewOnly: true });
+    });
+    const { unmount } = renderWithClient(
+      <ListControlHarness
+        bots={[makeMenuBot("bot-alpha", "알파 봇")]}
+        viewOnly
+        onToggleBotState={vi.fn()}
+        onDeleteBot={vi.fn()}
+        onOpenBotSettings={vi.fn()}
+        onAutonomyChange={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("bot-row-menu-btn-bot-alpha"));
+    const menu = await screen.findByTestId("ds-context-menu");
+    expect(
+      (within(menu).getByRole("menuitem", { name: enPages["botMenu.pause"] }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (within(menu).getByRole("menuitem", { name: enPages["botMenu.delete"] }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (
+        within(menu).getByRole("menuitem", {
+          name: enPages["botMenu.settings"],
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(false);
+    unmount();
+
+    act(() => {
+      useConnectionStore.setState({ viewOnly: false });
+    });
+    renderWithClient(
+      <ListControlHarness
+        bots={[makeMenuBot("bot-paused", "멈춘 봇", "paused")]}
+        estopActive
+        onToggleBotState={vi.fn()}
+        onDeleteBot={vi.fn()}
+        onOpenBotSettings={vi.fn()}
+        onAutonomyChange={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("bot-row-menu-btn-bot-paused"));
+    const estopMenu = await screen.findByTestId("ds-context-menu");
+    expect(
+      (
+        within(estopMenu).getByRole("menuitem", {
+          name: enPages["botMenu.resume"],
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true);
+  });
+
+  it("hides the legacy status more row when global E-Stop is inactive and shows recovery only when active", () => {
+    const noopRef = { current: null };
+    const { rerender } = renderWithClient(
+      <BotsUnifiedHeader
+        view="bot"
+        botsCount={2}
+        activeBot={makeMenuBot("bot-alpha", "알파 봇")}
+        status={{ estop: false, runDriverRunning: true, classBEnabled: true }}
+        lastDispatchedTicket={null}
+        estopButton={null}
+        statusMenuRef={vi.fn()}
+        openCreateRoomTriggerRef={noopRef}
+        onOpenCreateRoom={vi.fn()}
+        onOpenCreateBot={vi.fn()}
+        onBackToList={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("bots-status-bar")).toBeNull();
+    expect(screen.queryByLabelText("운영 상태 더보기")).toBeNull();
+
+    rerender(
+      <ClientWrapper>
+        <BotsUnifiedHeader
+          view="bot"
+          botsCount={2}
+          activeBot={makeMenuBot("bot-alpha", "알파 봇")}
+          status={{ estop: true, runDriverRunning: false, classBEnabled: true }}
+          lastDispatchedTicket={null}
+          estopButton={
+            <button type="button" data-testid="estop-toggle-btn">
+              전체 봇 다시 켜기
+            </button>
+          }
+          statusMenuRef={vi.fn()}
+          openCreateRoomTriggerRef={noopRef}
+          onOpenCreateRoom={vi.fn()}
+          onOpenCreateBot={vi.fn()}
+          onBackToList={vi.fn()}
+        />
+      </ClientWrapper>,
+    );
+    const bar = screen.getByTestId("bots-status-bar");
+    expect(bar.textContent).toContain("전체 봇 멈춤 활성");
+    expect(within(bar).getByTestId("estop-toggle-btn")).toBeTruthy();
   });
 });

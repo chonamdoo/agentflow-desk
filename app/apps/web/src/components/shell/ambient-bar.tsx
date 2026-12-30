@@ -296,33 +296,35 @@ export function AmbientTopBar({ enableLiveEstopStatus }: { enableLiveEstopStatus
           <Hotkey keys={formatCombo(shortcut("palette").combo)} />
         </button>
 
-        <Popover open={actionsOpen} onOpenChange={setActionsOpen}>
-          <PopoverTrigger asChild>
-            <Button
-              type="button"
-              data-testid="ambient-actions"
-              data-opens-stop-all=""
-              aria-label={t("ambient.actions")}
-              className="size-[var(--sz-control-md)] pointer-coarse:size-[var(--sz-control-lg)]"
-              variant="ghost"
-              size="icon"
-            >
-              <Ellipsis />
-            </Button>
-          </PopoverTrigger>
-          <PopoverContent align="end" className="w-fit">
-            <Button
-              type="button"
-              variant="ghost"
-              data-testid="ambient-estop-btn"
-              onClick={openEstopDialog}
-              className="text-[var(--halt-ink)] pointer-coarse:min-h-11"
-            >
-              <Square className="size-3 fill-current" />
-              {estopActive ? t("ambient.releaseEstop") : t("ambient.estop")}
-            </Button>
-          </PopoverContent>
-        </Popover>
+        {estopActive ? (
+          <Popover open={actionsOpen} onOpenChange={setActionsOpen}>
+            <PopoverTrigger asChild>
+              <Button
+                type="button"
+                data-testid="ambient-actions"
+                data-opens-stop-all=""
+                aria-label={t("ambient.actions")}
+                className="size-[var(--sz-control-md)] pointer-coarse:size-[var(--sz-control-lg)]"
+                variant="ghost"
+                size="icon"
+              >
+                <Ellipsis />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-fit">
+              <Button
+                type="button"
+                variant="ghost"
+                data-testid="ambient-estop-btn"
+                onClick={openEstopDialog}
+                className="text-[var(--halt-ink)] pointer-coarse:min-h-11"
+              >
+                <Square className="size-3 fill-current" />
+                {t("ambient.releaseEstop")}
+              </Button>
+            </PopoverContent>
+          </Popover>
+        ) : null}
       </div>
     </div>
   );

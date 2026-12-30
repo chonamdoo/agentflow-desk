@@ -96,9 +96,6 @@ test("bot mention popup inserts selected bot and diagnostics drawer exposes live
       await composer.fill("");
 
       const toggleInspector = page.getByTestId("toggle-inspector-btn");
-      if (!(await toggleInspector.isVisible())) {
-        await page.getByLabel("운영 상태 더보기").click();
-      }
       await toggleInspector.click();
 
       const drawer = page.getByTestId("diagnostics-drawer").first();

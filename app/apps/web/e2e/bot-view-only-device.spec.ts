@@ -8,8 +8,8 @@ import {
   type Page,
   test,
 } from "@playwright/test";
-import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { expectComposerValue } from "./support/composer";
 import { proxyPageTraffic } from "./support/proxied-server";
 import { startE2eServer } from "./support/server";
 
@@ -149,7 +149,6 @@ const composer = (page: Page) => page.getByTestId("bot-run-prompt-input");
 const notice = (page: Page) => page.getByTestId("bot-view-only-notice");
 
 async function openSettings(page: Page) {
-  await page.getByLabel("운영 상태 더보기").click();
   await page.getByTestId("toggle-inspector-btn").click();
   await page.getByTestId("inspector-disclosure-routines").locator("summary").click();
 }
@@ -213,6 +212,7 @@ async function expectLockedAttachmentControl(page: Page, trigger: Locator, fileI
 }
 
 async function expectLocked(page: Page, width = 1440) {
+  await expect(page.getByTestId("estop-toggle-btn")).toHaveCount(0);
   const cards = page.getByTestId("bot-genui-mount");
   const mainControls = [
     composer(page),
@@ -226,7 +226,6 @@ async function expectLocked(page: Page, width = 1440) {
     page.getByTestId("edit-bot-avatar"),
     page.getByTestId("inspector-toggle-bot-state"),
     page.getByTestId("inspector-archive-bot"),
-    page.getByTestId("estop-toggle-btn"),
     page.getByTestId("routine-create-btn"),
     page.locator('[data-testid^="routine-edit-btn-"]'),
     page.locator('[data-testid^="routine-toggle-"]'),
@@ -247,6 +246,7 @@ async function expectLocked(page: Page, width = 1440) {
     );
     await expect(notice(page)).toHaveText(SEND_REASON);
     await openSettings(page);
+    await expect(page.getByTestId("estop-toggle-btn")).toHaveCount(0);
     for (const control of settingsControls) {
       await expect(control).toBeVisible();
       await expect(control).toBeDisabled();
@@ -348,12 +348,18 @@ test("every refused bot action locks the page with a Korean reason", async ({
             page.getByTestId("bot-genui-mount").getByRole("button", { name: /OptX/ }),
           ).toHaveAttribute("aria-pressed", "true"),
       ],
-      ["DELETE /api/bots/idle", () => page.getByTestId("inspector-archive-bot").click()],
+      [
+        "DELETE /api/bots/idle",
+        async () => {
+          await page.getByTestId("inspector-archive-bot").click();
+          await page.getByTestId("bot-archive-confirm").click();
+        },
+      ],
       [
         "PATCH /api/bots/idle",
         async () => {
           await page.getByTestId("inspector-toggle-bot-state").click();
-          await page.getByRole("dialog").getByRole("button", { name: "멈추기" }).click();
+          await page.getByTestId("bot-pause-confirm").click();
         },
       ],
       [`PATCH ${routinePath}`, () => routine("toggle").click()],
@@ -431,6 +437,7 @@ test("a refusal before the first socket opens keeps the page locked", async ({
     await device.open("idle");
     await openSettings(page);
     await page.getByTestId("inspector-archive-bot").click();
+    await page.getByTestId("bot-archive-confirm").click();
     await expect(notice(page)).toBeVisible();
     await expect(page.getByText("연결됨", { exact: true })).toHaveCount(0);
     releaseSocket();
@@ -467,6 +474,7 @@ test("a late refusal of the lost connection does not lock the new one", async ({
     await openSettings(page);
     await expect(page.getByText("연결됨", { exact: true })).toBeVisible();
     await page.getByTestId("inspector-archive-bot").click();
+    await page.getByTestId("bot-archive-confirm").click();
     await expect.poll(() => refused).toBe(true);
     device.reconnect();
     await expect(page.getByText("연결됨", { exact: true })).toHaveCount(0);

@@ -919,6 +919,7 @@ export function SettingsPage({
             )}
             {active ? (
               <h1
+                tabIndex={-1}
                 className="min-w-0 flex-1 truncate text-[length:var(--t-title)] font-semibold text-[var(--fg)]"
                 data-testid="settings-section-heading"
               >

@@ -13,13 +13,13 @@ import {
 } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { PanelLoading, ReloadPrompt } from "@/components/common/lazy-component";
+import { type ConnectionsTab, isConnectionsTab } from "@/components/connections/connections-model";
 import { FactoryGuideHost } from "@/components/factory/factory-guide-host";
 import { AppShell } from "@/components/shell/app-shell";
 import { AppToaster } from "@/components/shell/app-toaster";
 import { UnauthorizedScreen } from "@/components/shell/unauthorized";
 import type { StudioHubTab } from "@/components/studios/studio-hub";
 import { isChunkLoadError } from "@/lib/chunk-error";
-import { type ConnectionsTab, isConnectionsTab } from "@/components/connections/connections-model";
 import { AGENT_TABS, type AgentTab } from "@/routes/agent-tabs";
 import type { AutomationsTab } from "@/routes/automations";
 import type { HealthStudioTab } from "@/routes/health-studio";
@@ -65,10 +65,7 @@ const ProjectlessNewSessionPage = lazyRouteComponent(
   "ProjectlessNewSessionPage",
 );
 const ProjectPage = lazyRouteComponent(() => import("@/routes/project"), "ProjectPage");
-const ProjectsListPage = lazyRouteComponent(
-  () => import("@/routes/projects"),
-  "ProjectsListPage",
-);
+const ProjectsListPage = lazyRouteComponent(() => import("@/routes/projects"), "ProjectsListPage");
 const ReportsPage = lazyRouteComponent(() => import("@/routes/reports"), "ReportsPage");
 const SchedulesPage = lazyRouteComponent(() => import("@/routes/schedules"), "SchedulesPage");
 const SearchPage = lazyRouteComponent(() => import("@/routes/search"), "SearchPage");
@@ -434,9 +431,15 @@ const botsRoute = createRoute({
 const botDetailRoute = createRoute({
   getParentRoute: () => shell,
   path: "/bots/$botId",
+  validateSearch: (s: Record<string, unknown>): { settings?: boolean } => ({
+    ...(s.settings === true || s.settings === "1" || s.settings === "true"
+      ? { settings: true }
+      : {}),
+  }),
   component: withPage(BotsPage, function BotDetail() {
     const { botId } = botDetailRoute.useParams();
-    return <BotsPage routeBotId={botId} />;
+    const { settings } = botDetailRoute.useSearch();
+    return <BotsPage routeBotId={botId} initialOpenSettings={settings} />;
   }),
 });
 

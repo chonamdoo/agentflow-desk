@@ -288,6 +288,14 @@ pub fn convert_protocol_host_servers(
         .collect()
 }
 
+pub(crate) fn can_mutate_in_host(connected: bool, mode: HostMode) -> bool {
+    connected && !matches!(mode, HostMode::Quarantine | HostMode::Adopting)
+}
+
+pub(crate) fn can_resume_bot_in_host(connected: bool, mode: HostMode, estop: bool) -> bool {
+    can_mutate_in_host(connected, mode) && !estop && mode == HostMode::Normal
+}
+
 impl SurfaceState {
     pub fn observe_host_resources(&mut self, device_id: &str, now_ms: i64) {
         if !self.connection.connected {
@@ -790,11 +798,7 @@ impl SurfaceState {
     }
 
     pub fn can_mutate(&self) -> bool {
-        self.connection.connected
-            && !matches!(
-                self.host_mode.mode,
-                HostMode::Quarantine | HostMode::Adopting
-            )
+        can_mutate_in_host(self.connection.connected, self.host_mode.mode)
     }
 
     pub fn can_start_work(&self) -> bool {
