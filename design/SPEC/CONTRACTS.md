@@ -2564,6 +2564,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **프로젝트 용도·범위 표지 (`P0-00b`, `ADR-0043`).** `projects.modes`(`available` / `unavailable`, `capabilities.schema` `1` 유지)를 둔다. 네 앱(웹, Mac GPUI, iOS, Android)은 `capabilities.items["projects.modes"].state === "available"`일 때만 일반 빈 프로젝트 생성과 `projectMode`·`codeScopeGlobs` 편집을 노출하고 요청한다. 구버전 서버(표지 부재 또는 모르는 스키마)나 `unavailable`에서는 기존 코딩 빈 프로젝트 생성만 유지한다. 표지나 용도 값이 없거나 알 수 없으면 새 기능을 닫고 `isGitRepo` 기본값으로 새 권한을 추정하지 않는다.
 - **프로젝트 개선 보고서·독립 반증·선택 승인 표지 (`P0-05`·`P0-06`, `ADR-0043`).** `bots.project_improvement`(`CapabilityId::BotsProjectImprovement`, `capabilities.schema` `1` 유지)는 `POST /api/projects/*/self-improvement/reports`, `GET /api/projects/*/self-improvement/reports/*`, `POST /api/projects/*/self-improvement/reports/*/refute`를 닫는다. 별도 설정 체계를 만들지 않고 기존 `settings.json`의 `selfImprovement.enabled`가 `true`일 때만 `available`이며 기본값은 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)다. `bots.project_improvement_handoff`(`CapabilityId::BotsProjectImprovementHandoff`)는 `POST /api/projects/*/self-improvement/reports/*/select`를 닫으며 `P0-06` 구현·검증이 끝날 때까지 `Unavailable(Disabled)`로 유지한다. `AFDESK_B_OFF=1`은 Class A/J 검증을 끄지 않는다.
 - **영지식 E2EE 원격 중계 예약 표지 (`remote.encrypted`, `R0-03`, `ADR-0044`).** Phase 1 서버(`R1`) 구현·검증이 끝날 때까지 계획된 표지 `remote.encrypted`(`routes: []`, `capabilities.schema` `1` 유지, 기존 `CapabilityId` `<domain>.<feature>` 규약)는 fail-closed `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)로 예약한다. `items`에 이 표지가 없거나 `unavailable`이면 네 앱은 `encrypted-remote` 옵트인을 노출하지 않고 기존 `tailscale-remote`·`ssh-attach` 경로만 유지한다. `AFDESK_B_OFF=1`은 Class A 암호화·인증·철회 경계를 약화하지 않는다. 하이브리드 멀티호스트용 후속 서버 표지(`workers.remote_execution`, `workers.hybrid_dispatch`, `workers.remote_mobile_qa`, `workers.remote_live_surface`)는 별도 `H0`–`H3` 단계에서 같은 fail-closed 규칙으로 등록하며, 실행 노드별 `WorkerCapabilities`는 본 절의 서버 표지와 분리한다.
+- **음성 인식 목적지 명시 검사 표지 (`voice.stt_explicit_engine`, `#4732`, `#4733`, §29, `NotBuilt == 0` 래칫 준수).** 스냅샷 전용 표지 `voice.stt_explicit_engine`(`CapabilityId::VoiceSttExplicitEngine`, `routes: []`, `capabilities.schema` `1` 유지)을 예약한다. `#4733` 서버 구현과 모의 제공자 6조건 검증이 완료되기 전에는 미등록/`Unavailable(Disabled)`이며, 완료 후 `voice.speech`가 `Available`일 때 함께 `Available`이 된다(`voice.speech`가 `Unavailable`이면 그 사유를 따른다). 구형 서버(`items` 부재)는 목적지 생략 검사 미적용으로 간주한다. `AFDESK_B_OFF=1`은 Class A 목적지 검사와 폴백 차단을 끄지 않는다.
 
 ### 28.1 프로바이더 설명자 필드 (`providers[]`, `runner.providers[].models[]`, ADR-0013 §2.2)
 
@@ -2612,6 +2613,27 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **음성 요약 및 비밀 격리.**
   - `POST /api/utility/speech-summary`는 최대 `200,000`자 마크다운 입력에서 코드 블록과 마크다운 표기를 제거하고 `220`자·최대 `2`문장 이내로 정리해 `{ text, source: "plain" }`을 반환한다(유료 모델 호출 0건).
   - 모든 외부 자식 프로세스(`whisper-cli`, `say`, `afconvert`, `curl`)는 Vault 환경변수(`AFDESK_VAULT_KEY` 등)를 제거하고 제한된 시간 안에 실행하며, 클라우드 API 키(`elevenlabs.apiKey`, `openai.apiKey`)는 `ServerVault`에서만 읽어 프로세스 인자(`argv`)에 노출하지 않고 `curl --config -` 표준입력으로만 전달한다.
+- **`POST /api/stt` 목적지 명시 및 `engine` 생략 호환 규칙 (`#4732` 소유자 결정 Option A, 2026-12-31 04:18 KST, Class A).**
+  - **호출자별 생략 여부와 실제 브라우저·설정 시험·대화 경로 구분.**
+    - 웹 브라우저 인식(`app/apps/web/src/components/composer/use-dictation.ts`, `choice === "browser"` → `createBrowserStt()`): `/api/stt` 호출 `0`건.
+    - 웹 설정 시험(`app/apps/web/src/components/settings/local-whisper-test.tsx` → `transcribeRecording` → `app/apps/web/src/lib/voice/cloud-stt.ts`): `POST /api/stt?engine=local` 명시 호출.
+    - 웹 대화 녹음(`app/apps/web/src/components/composer/use-dictation.ts`, `choice !== "browser"` → `createCloudStt` → `app/apps/web/src/lib/voice/cloud-stt.ts`): `POST /api/stt?engine=<local|elevenlabs|openai>` 명시 호출.
+    - GPUI·Android·iOS: 현행 `POST /api/stt` 호출 경로 `0`건. 직접 API·구형 호출자만 `SttQuery.engine` 생략 가능.
+  - **목적지 해석표 (기존 키·권한 조건 유지, 로컬 실패 외부 폴백 금지, 서버 기본값 `browser` 강제 변경 금지).**
+
+    | 요청 `engine` | 서버 설정 조회 / `voice.dictation.engine` | 키 유무(`ServerVault`) | 허용 결과 및 오류 | 외부 모의 제공자 수신 |
+    |---|---|---|---|---|
+    | `local` 명시 | 무관(읽기 실패여도 목적지는 `local` 확정; 생략된 `model`/`language`만 안전 기본값·미지정 사용) | 무관 | 로컬 `whisper-cli` 실행(SHA-256 통과 시 `200`, 미설치·해시 불일치·실패 시 `503` `local_unavailable` 등). **로컬 실패 시 외부 폴백 금지** | `0`건 |
+    | `elevenlabs` \| `openai` 명시 | 무관(기존 키·권한 조건 유지) | 있음 | 명시한 해당 외부 제공자로만 전송(`200`, 오류 시 `502 voice_auth`/`voice_upstream`). 다른 제공자 폴백 금지 | `1`건(명시 제공자만) |
+    | `elevenlabs` \| `openai` 명시 | 무관 | 없음 | `409 missing_api_key` | `0`건 |
+    | 미지원 값(`browser`, 빈 문자열 `""`, 미등록 ID 등) 또는 URL 해석 뒤 `engine`이 두 번 이상 지정된 요청 | 무관 | 무관 | `400 invalid_engine` | `0`건 |
+    | **생략** | 정상 읽기 + `voice.dictation.engine == "local"` | 무관 | 구형 로컬 호출자 호환: 로컬 `whisper-cli`로만 처리(실패 시 `503`, **외부 폴백 금지**) | `0`건 |
+    | **생략** | 정상 읽기 + `browser` · 미기재(신규 기본값 포함) · `elevenlabs` · `openai` · 비정상 값 | 무관(키 있어도 거절) | `400 stt_engine_required` | `0`건 |
+    | **생략** | 설정 파일 읽기·파싱·스키마 오류(`try_read_settings_json` 실패) | 무관(키 있어도 거절) | `503 settings_unreadable`(설정 파일 덮어쓰기 금지, 기본값·외부 폴백 금지) | `0`건 |
+
+  - **권한 경계 유지.** 기존 `voice.speech` 표지 게이트, 인증(`401`), `mobile:readonly` 차단(`403 forbidden`), `mobile:standard` `GlobalSafeNoProjectData`, `desktop_owner`·`ssh_attach` 허용을 유지하며 이 변경으로 권한을 자동 확대하지 않는다.
+  - **시행 버전·지원 표지·구형 호출자 호환·되돌리기.** 승인 기준 리비전은 검토 `a5080689f291` + `#4734` 병합 `963fa82557`이며 `capabilities.schema`는 `1`, `settings.json` `version`은 `1`을 유지한다. 시행은 후속 `#4733` 서버 구현 및 검증 완료와 함께 §28 `voice.stt_explicit_engine`을 `Available`로 열 때 효력을 발한다. `#4733` 적용 이후 전환기에는 서버 저장값이 `local`로 정상 확인된 경우에만 `engine` 생략을 로컬로 호환한다. `engine` 생략 자체의 전면 폐지(`local` 저장 포함 모두 `400 stt_engine_required`)는 (1) `voice.stt_explicit_engine` 표지(§28) 공개, (2) 공식 클라이언트·저장소 시험의 명시 전환 완료, (3) 최소 1개 릴리스 주기(또는 소유자 명시 승인) 동안 생략 로컬 호출 `0`건 확인 뒤 별도 설계 변경으로 진행한다. 현행 웹은 이미 `engine`을 명시하므로 구형 서버로 되돌려도 웹 경로가 깨지지 않으며, 구형 서버는 `voice.stt_explicit_engine` 부재로 미적용 상태를 드러낸다.
+  - **승인 근거, 검증 조건 및 후속 `#4733` (실제 음성 외부 전송 금지).** 후속 `#4733`은 (1) 목적지 불명확 생략 요청 수신 `0`건, (2) 명시·호환 로컬 실패 수신 `0`건, (3) 지원 외부 제공자 명시 대조군 수신 `1`건(키 없음·미지원 `0`건)을 별개 사례로 검증하며 로그에 오디오와 시험용 키를 남기지 않는다. 승인 근거인 `#4732` 현행 루프백 6조건 모의 서버 실측(격리 서버, 두 제공자 주소 루프백 고정, 16 kHz 모노 무음 WAV 3,244바이트 `POST /api/stt`): `c1` `browser` 저장·생략·키 없음 `409 missing_api_key`·수신 `0`건, `c2` `browser` 저장·생략·시험 키 `200` `elevenlabs`·동일 원문 수신 `1`건(반례), `c3` `openai` 저장·생략·시험 키 `200` `openai`·동일 원문 수신 `1`건, `c4` `local` 저장·생략·시험 키 `503 local_unavailable`·수신 `0`건, `c5` `browser` 저장·`engine=local` 명시·시험 키 `503 local_unavailable`·수신 `0`건, `c6` `browser` 저장·`engine=openai` 명시·시험 키 `200` `openai`·동일 원문 수신 `1`건. `AFDESK_B_OFF=1`에서도 유지하는 영구 코어(Class A)다.
 
 ---
 
@@ -6095,3 +6117,9 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 ### 2026-12-30 · #4594 저장소 기준 diff·git/status와 파일 읽기 경로 원점 일치
 
 §7.4에 `GET /api/sessions/:id/git/status`와 `POST /api/sessions/:id/diff`(실시간·비교·과거 기록) 응답의 각 `files[]` 항목 선택 필드 `sessionPath`·`projectPath` 계약을 추가했다. 원본 `path`(저장소 최상위 상대 경로)와 기존 권한·복구·리뷰·파일 브라우저는 보존하고, 별도 워크트리 세션은 `projectPath`를 생략해 세션 읽기 경로로만 열며, 프로젝트 밖·유사 접두사 형제·동명 중첩·검증 실패 경로의 추정·폴백을 금지한다.
+
+### 2026-12-31 · #4732 음성 STT 목적지 명시 및 생략 호환 계약 (소유자 결정 Option A, #4734 정합)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§28`·`§29`에 `#4732` Option A(2026-12-31 04:18 KST 소유자 결정)를 반영했다: `POST /api/stt`의 `engine` 생략은 서버 설정 정상 읽기에서 `voice.dictation.engine == "local"`이 확정된 경우에만 로컬로 호환하며, 그 외 저장값(`browser`·미기재·외부·비정상)은 `400 stt_engine_required`, 설정 읽기 오류는 `503 settings_unreadable`로 거절한다(외부 수신 `0`건). 외부 처리는 요청에 지원 제공자(`elevenlabs`\|`openai`)를 명시해야 하며 기존 키(`409 missing_api_key`)·권한(`mobile:readonly` `403`, `mobile:standard` `GlobalSafeNoProjectData`, `desktop_owner`·`ssh_attach` 유지)을 유지하고 로컬 실패 시 외부 폴백을 금지한다. 실제 브라우저·설정 시험·대화 녹음 3경로 구분, 시행 버전(`capabilities.schema` `1`·`settings.json` `version` `1`, 기준 `a5080689f291` + `#4734` `963fa82557`), 구형 호출자 호환·전환 조건, `#4732` 루프백 6조건 모의 서버 실측 근거, 스냅샷 표지 `voice.stt_explicit_engine`(Class A)을 기록했다 | `§29` "기본 외부 전송 0건"과 현행 `voice.rs`의 `engine` 생략 시 `browser`→`elevenlabs` 폴백이 충돌해 시험 키 존재 시 모의 제공자에 원문 WAV 1건이 전송되는 반례가 확인되었기 때문(`#4732`) | `#4733`(`design/model`, `af-protocol`, `af-desk-server`, `app/packages/contracts`, `app/apps/web`) |

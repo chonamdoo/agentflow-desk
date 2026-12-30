@@ -263,7 +263,10 @@ cargo test --locked --manifest-path design/model/Cargo.toml --bin session_failov
 
 | 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
 |---|---|---|---|---|---|
-| 1 | 세션 복수 계정 페일오버 상태 기계(구독 자동 전환 금지 `#2063`, 무지정 `switch-account`·`autoSwitchOnLimit=true` 승격·`retryPrompt` 자동 이전 차단, `AccountChanged` 1회 재시드·동시 전환 identity 가드 및 `--resume` 교차 계정 누수 차단, `allBackupsLimited` 즉시 중단 및 DB 오류·커밋 전 오발행 금지) | 19,279 | 45,510 | F1 F2 F3 F4 F5 F6 F7 F8 (반례 0, 순환 0) | 13 / 13 |
+| 1 | 세션 복수 계정 페일오버 상태 기계(구독 자동 전환 금지 `#2063`, 무지정 `switch-account`·`autoSwitchOnLimit=true` 승격·`retryPrompt` 자동 이전 차단, `AccountChanged` 1회 재시드·동시 전환 identity 가드 및 `--resume` 교차 계정 누수 차단, `allBackupsLimited` 즉시 중단 및 DB 오류·커밋 전 오발행 금지) | 82,489 | 221,747 | F1–F9 (반례 0) | 26 / 26 |
+| 2 | 음성 인식 요청의 처리 위치와 저장값, 키 유무, 설정 조회 실패(#4732) | 560조합 | 해당 없음 | V1–V8 (반례 0) | 6 / 6 |
+
+2번은 `src/bin/session_failover_model/voice_stt.rs`에서 `#4732` 승인 규칙을 검사한다. 변경 전 기준선 모델에서 목적지를 생략한 음성 요청은 560조합 중 36개 조합이 키가 있어 외부 전송으로 이어졌고(`V1`), 키가 없는 36개 조합은 오류 응답이 달랐다(`V8`). 변경 후 모델은 반례 0건이며 고장 변이 6종을 모두 검출한다. 실제 서버 적용 여부는 `#4733`의 수락 시험에서 확인한다.
 
 - #1462: CLI가 성공했지만 커밋 전에 실패하는 `live_progress_persist_failed` 경로는 턴을 실패로 끝내고 `provider.failover` 알림을 내지 않으며 `session_account_reseed` 표지를 소비하지 않는다(변이 `mut_f4_notice_on_persist_failure` F4, `mut_f7_persist_failure_consumes_reseed` F7). 한 번 인용 블록과 `ContextThresholdExceeded`는 `--resume` 토큰을 버리는 재시드로 넣었고, 계정 재시드 표지가 있으면 `AccountChanged`가 앞선다. 인용 턴은 새 토큰을 저장하지 않는다. 사용량 한도 자동 재시도는 예약 뒤 estop이 켜지거나, af 결속이 아닌 세션에서 estop epoch가 바뀌거나, scope·project가 정지되면 턴을 시작하지 않는다(`F8`, 변이 `mut_f8_retry_ignores_estop`, `mut_f8_retry_ignores_policy_stop`).
 
