@@ -178,7 +178,7 @@ if "afdesk_pm" in servers:
     elif scenario == "card_report":
         for card in ("live", "card-x", "missing"):
             pm.append(["message_" + card, pm_tool("message_session", {"cardId": card, "message": "DONT_FORWARD_THIS"})])
-        for card in ("live", "finished", "wrong", "stale", "conflict", "card-x"):
+        for card in ("live", "finished", "queued", "wrong", "stale", "conflict", "shared-a", "shared-b", "card-x"):
             pm.append([card, pm_tool("read_worker_digest", {"cardId": card, "maxLines": 1 if card == "finished" else 10})])
     elif scenario == "stage4":
         slices = [{"ref": name, "task": "  Update module " + name + " reporting  ", "ownedPaths": ["src/" + name + ".rs"], "acceptanceCommand": "cargo test", "provider": "claude", "model": "claude-sonnet-4-5"} for name in ("a", "b")]
@@ -1441,16 +1441,20 @@ async fn card_change_is_not_delivered_and_only_its_current_run_can_prove_complet
     let project = &mut board["projects"][0];
     project["cards"] = json!([
         {"key":"card:live","run":"run-live","card_state":"WORKING"},
+        {"key":"card:queued","card_state":"QUEUED"},
         {"key":"card:finished","run":"run-1","card_state":"DONE"},
         {"key":"card:wrong","run":"run-2","card_state":"DONE"},
         {"key":"card:stale","run":"run-next","card_state":"DONE"},
-        {"key":"card:conflict","run":"run-1","card_state":"DONE"}
+        {"key":"card:conflict","run":"run-1","card_state":"DONE"},
+        {"key":"card:shared-a","run":"run-shared","card_state":"DONE"},
+        {"key":"card:shared-b","run":"run-shared","card_state":"DONE"}
     ]);
     project["runs"] = json!([
         {"run":"run-live","origin":"card:live","desired":"live","card_state":"WORKING"},
         {"run":"run-1","origin":"card:finished","desired":"done","card_state":"DONE"},
         {"run":"run-2","origin":"card:wrong","desired":"done","card_state":"DONE","provider":"UNVERIFIED_PROVIDER"},
-        {"run":"run-old","origin":"card:stale","desired":"done","card_state":"DONE"}
+        {"run":"run-old","origin":"card:stale","desired":"done","card_state":"DONE"},
+        {"run":"run-shared","desired":"done","card_state":"DONE"}
     ]);
     fs::write(path, board.to_string()).unwrap();
     let event = r#"{"schema":"af-events/1","name":"run.done","attributes":{"agent_flow.run_id":"run-1","agent_flow.seq":5,"private":"RAW_EVENT_DATA"}}"#;
@@ -1498,7 +1502,20 @@ async fn card_change_is_not_delivered_and_only_its_current_run_can_prove_complet
         )),
         "{done}"
     );
-    for key in ["live", "wrong", "stale", "conflict"] {
+    let queued = digest("queued");
+    assert!(
+        queued.contains("card:queued state QUEUED") && queued.contains("완료 미확인"),
+        "{queued}"
+    );
+    assert!(queued.contains("지정 없음"));
+    for key in ["stale", "conflict", "shared-a", "shared-b"] {
+        let line = digest(key);
+        assert!(
+            line.contains("연결 미확인") && !line.contains("run-shared"),
+            "{line}"
+        );
+    }
+    for key in ["live", "wrong", "stale", "conflict", "shared-a", "shared-b"] {
         let line = digest(key);
         assert!(
             line.contains("완료 미확인") && !line.contains("run.done"),

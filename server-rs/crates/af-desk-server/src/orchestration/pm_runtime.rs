@@ -833,11 +833,19 @@ fn card_key(key: &str) -> &str {
     key.strip_prefix("card:").unwrap_or(key)
 }
 
-fn belongs_to_card(run: &BoardRun, card: &BoardCard) -> bool {
-    card.run.as_deref() == Some(run.run.as_str())
-        && run.origin.as_deref().is_none_or(|origin| {
-            card_key(origin) == card_key(card.origin.as_deref().unwrap_or(&card.key))
-        })
+fn card_origin(card: &BoardCard) -> &str {
+    card_key(card.origin.as_deref().unwrap_or(&card.key))
+}
+
+fn unique_card_link(project: &BoardProject, run: &BoardRun, card: &BoardCard) -> bool {
+    let mut owners = project.cards.iter().filter(|candidate| {
+        candidate.run.as_deref() == Some(run.run.as_str())
+            && run
+                .origin
+                .as_deref()
+                .is_none_or(|origin| card_key(origin) == card_origin(candidate))
+    });
+    owners.next().is_some_and(|owner| owner.key == card.key) && owners.next().is_none()
 }
 
 fn find_in_project<'a>(
@@ -862,11 +870,13 @@ fn find_in_project<'a>(
     let run = runs.next().filter(|run| {
         runs.next().is_none()
             && match card {
-                Some(card) => belongs_to_card(run, card),
+                Some(card) => unique_card_link(project, run, card),
                 None => !project.cards.iter().any(|known| {
-                    run.origin.as_deref().is_some_and(|origin| {
-                        card_key(origin) == card_key(known.origin.as_deref().unwrap_or(&known.key))
-                    })
+                    known.run.as_deref() == Some(run.run.as_str())
+                        || run
+                            .origin
+                            .as_deref()
+                            .is_some_and(|origin| card_key(origin) == card_origin(known))
                 }),
             }
     });
@@ -1377,19 +1387,18 @@ impl DeskPmBackend {
             || "완료 미확인".to_owned(),
             |hash| format!("기존 실행 완료 근거 run.done sha256={hash}"),
         );
+        let run_label = match run {
+            Some(run) => run.run.as_str(),
+            None if card.is_some_and(|card| card.run.is_some()) => "연결 미확인",
+            None => "지정 없음",
+        };
         let mut lines = vec![format!(
-            "- {WORKER_DIGEST_LABEL} 변경 반영 미확인 · {evidence} · card {} run {}",
+            "- {WORKER_DIGEST_LABEL} 변경 반영 미확인 · {evidence} · card {} state {} run {run_label}",
             card.map_or("-", |card| card.key.as_str()),
-            run.map_or("-", |run| run.run.as_str()),
+            card.map_or("-", |card| card.card_state.as_str()),
         )];
         if query.max_lines == 1 || run.is_none() || (terminal.is_some() && proof.is_none()) {
             return Ok(lines);
-        }
-        if let Some(card) = card {
-            lines.push(format!(
-                "- {WORKER_DIGEST_LABEL} card {} state {}",
-                card.key, card.card_state
-            ));
         }
         if let Some(run) = run {
             lines.push(format!(
