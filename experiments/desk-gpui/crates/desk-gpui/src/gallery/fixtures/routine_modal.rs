@@ -54,6 +54,7 @@ fn edit_weekly(fx: &mut FixtureCx) -> GalleryView {
         interval_minutes: None,
         interval_hours: None,
         timezone: Some("Asia/Seoul".into()),
+        timezone_rule: None,
         next_run_at_ms: None,
         missed_policy: Some("skip".into()),
         max_catch_up: None,

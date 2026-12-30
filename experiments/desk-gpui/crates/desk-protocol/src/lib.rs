@@ -448,7 +448,8 @@ pub use routine_framing::{
     sanitize_attachment_mime, sanitize_user_content_parts, slack_mentions_as_names,
 };
 pub use schedule::{
-    ScheduleCalendarResponse, ScheduleOccurrenceItem, ScheduleRoutineItem, ScheduleUpcomingItem,
+    ScheduleCalendarResponse, ScheduleOccurrenceItem, SchedulePreviewRequest,
+    SchedulePreviewResponse, ScheduleRoutineItem, ScheduleUpcomingItem,
 };
 pub use search::{
     SnippetPart, TranscriptSearchHit, TranscriptSearchQuery, TranscriptSearchResponse,

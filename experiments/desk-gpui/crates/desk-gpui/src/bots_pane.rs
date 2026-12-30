@@ -22205,18 +22205,30 @@ impl BotsPane {
                 .unwrap_or(&rt.routine_id)
                 .to_string();
             let cron = rt.cron.as_deref().unwrap_or("수동/첫 대화");
-            let tz = rt.timezone.as_deref().unwrap_or("로컬");
-            let policy_summary = format!(
-                "{} · {} · {}{}",
-                cron,
-                tz,
-                rt.missed_policy.as_deref().unwrap_or("skip"),
-                if rt.quiet_hours.is_some() {
-                    " · 무음"
-                } else {
-                    ""
+            let is_timed = !matches!(rt.schedule_mode.as_deref(), Some("off" | "first_chat"))
+                && !matches!(rt.trigger_kind.as_str(), "off" | "first_chat")
+                && (rt.schedule_mode.is_some() || rt.cron.is_some());
+            let mut meta_parts = vec![cron.to_string()];
+            if is_timed {
+                let tz_label = rt
+                    .timezone
+                    .as_deref()
+                    .map(crate::routine_modal::timezone_label_ko)
+                    .unwrap_or_else(|| "로컬".to_string());
+                meta_parts.push(tz_label);
+                if !rt
+                    .timezone_rule
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case("local"))
+                {
+                    meta_parts.push("기존 규칙".to_string());
                 }
-            );
+            }
+            meta_parts.push(rt.missed_policy.as_deref().unwrap_or("skip").to_string());
+            if rt.quiet_hours.is_some() {
+                meta_parts.push("무음".to_string());
+            }
+            let policy_summary = meta_parts.join(" · ");
             let on_edit = self.callbacks.on_open_routine_modal.clone();
             let on_dry = self.callbacks.on_dry_run_routine.clone();
             let on_del = self.callbacks.on_delete_routine.clone();

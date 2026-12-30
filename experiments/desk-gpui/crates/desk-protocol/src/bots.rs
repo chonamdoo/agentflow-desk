@@ -533,6 +533,8 @@ pub struct BotRoutineSummary {
     #[serde(default)]
     pub timezone: Option<String>,
     #[serde(default)]
+    pub timezone_rule: Option<String>,
+    #[serde(default)]
     pub next_run_at_ms: Option<i64>,
     #[serde(default)]
     pub missed_policy: Option<String>,
@@ -612,6 +614,9 @@ impl BotRoutineSummary {
         if self.timezone.is_none() {
             self.timezone = get_str("timezone");
         }
+        if self.timezone_rule.is_none() {
+            self.timezone_rule = get_str("timezoneRule").or_else(|| get_str("timezone_rule"));
+        }
         if self.missed_policy.is_none() {
             self.missed_policy = get_str("missedPolicy").or_else(|| get_str("missed_policy"));
         }
@@ -671,6 +676,8 @@ pub struct CreateBotRoutineRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone_rule: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missed_policy: Option<String>,
@@ -714,6 +721,8 @@ pub struct PatchBotRoutineRequest {
     pub interval_hours: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone_rule: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
