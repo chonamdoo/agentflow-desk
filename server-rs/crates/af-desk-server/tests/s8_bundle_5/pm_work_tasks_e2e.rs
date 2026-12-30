@@ -192,7 +192,9 @@ for name in ("project-board.json", "board.json"):
         board = proj.get("board")
         if isinstance(board, dict) and isinstance(board.get("requests"), list):
             patch(board["requests"])
-    path.write_text(json.dumps(data))
+    pending = path.with_suffix(".abort-part")
+    pending.write_text(json.dumps(data))
+    pending.replace(path)
 PY
     fi
     if [ -f "$root/timeout-abort-once" ]; then
@@ -3002,29 +3004,39 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
         .await;
     let starts = fx.af_calls("start");
     assert_eq!(starts.len(), 1, "{starts:?}");
-    let words: Vec<&str> = starts[0].split(' ').collect();
-    let value_of = |flag: &str| {
-        let at = words.iter().position(|word| *word == flag).expect(flag);
-        words[at + 1].to_string()
+    let value_of = |start: &str, flag: &str| {
+        start
+            .split_whitespace()
+            .skip_while(|word| *word != flag)
+            .nth(1)
+            .expect(flag)
+            .to_owned()
     };
-    let queued_req_id = value_of("--request-id");
+    let queued_req_id = value_of(&starts[0], "--request-id");
 
     write_ad_flow(&desk, "id: ad-copy\nchanged: yes\n");
     fs::remove_file(fx.root.join("full")).expect("free a slot");
     let queued_board = json!({
+        "schema": "af-board/1",
         "cards": [],
         "runs": [],
+        "prs": [],
         "requests": [{
             "request_id": queued_req_id,
-            "origin": value_of("--origin"),
-            "host": value_of("--host"),
+            "origin": value_of(&starts[0], "--origin"),
+            "host": value_of(&starts[0], "--host"),
             "start_args": ["--provider", "claude", "--composition", AD_FLOW, "copy 작업을 해요"],
             "exec_args": [],
             "state": "queued",
             "refused": null,
         }],
     });
-    fs::write(fx.root.join("project-board.json"), queued_board.to_string()).expect("project board");
+    let board = queued_board.to_string();
+    af_desk_server::orchestration::fleet_runtime::parse_project_board(&desk.project_id, &board)
+        .expect("the queued board must also be readable by the fleet");
+    let pending = fx.root.join("project-board.part");
+    fs::write(&pending, board).expect("project board");
+    fs::rename(pending, fx.root.join("project-board.json")).expect("publish project board");
     fs::write(fx.root.join("timeout-abort-once"), "").expect("simulate abort failure once");
     fx.write_board(json!([{
         "id": desk.project_id,
@@ -3081,7 +3093,11 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
     })
     .await
     .expect("the retried task calls af start once");
-    assert_eq!(fx.af_calls("start").len(), 2);
+    let starts = fx.af_calls("start");
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    assert_eq!(value_of(&starts[1], "--composition"), AD_FLOW);
+    assert_ne!(value_of(&starts[1], "--request-id"), queued_req_id);
+    assert_eq!(fx.af_calls("abort").len(), 1);
 }
 
 mod prior_attempt_readonly {
