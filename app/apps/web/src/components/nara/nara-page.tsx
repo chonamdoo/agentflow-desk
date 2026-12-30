@@ -1,5 +1,6 @@
-import type { ReactNode, Ref } from "react";
+import { type ReactNode, type Ref, useRef } from "react";
 import { BrandLogo } from "@/components/ui/brand-logo";
+import { useComposerBounds } from "@/lib/toast-placement";
 
 const COLUMN = "w-full max-w-[calc(var(--s9u)*8-var(--s1u))]";
 
@@ -28,6 +29,8 @@ export function NaraPage({
   children: ReactNode;
   ref?: Ref<HTMLDivElement>;
 }) {
+  const footer = useRef<HTMLElement>(null);
+  useComposerBounds(footer);
   return (
     <div
       ref={ref}
@@ -64,6 +67,7 @@ export function NaraPage({
         </div>
       </main>
       <footer
+        ref={footer}
         data-testid={footerTestId}
         className="grid shrink-0 justify-items-center gap-[var(--s2_5u)] border-t-[length:var(--border-hairline)] border-line px-[var(--s6u)] py-[var(--s3u)] max-[599px]:px-[var(--s4u)] short-page:py-[var(--s2u)] short-page:[&_[data-part=note]>span:first-child]:self-center"
       >
