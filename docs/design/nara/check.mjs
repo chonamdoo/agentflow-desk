@@ -2584,6 +2584,14 @@ const kbCheck = async ([device, width, height, fullW, fullH, light]) => {
         if (!vis(mic)) bad.push(`${where} 말하기 버튼 안 보임`);
         if (!vis(model)) bad.push(`${where} 모델/방패 버튼 안 보임`);
         if (!isLs && where === "기본" && !vis(model?.querySelector(".tn"))) bad.push(`${where} 일반 대화 모델 이름 숨겨짐`);
+        if (vis(model) && !vis(model.querySelector(".tn"))) {
+          const icon = model.querySelector(".logo,.face");
+          if (!vis(icon) || Math.abs(box(icon).left + box(icon).right - box(model).left - box(model).right) > 2) bad.push(`${where} 모델 아이콘 중심 1px 초과`);
+        }
+        if (where.startsWith("질문과 파일")) {
+          const files = comp.querySelector(".ats");
+          if (!vis(files) || !vis(msg) || box(files).bottom > box(msg).top + 1 || !vis(f.querySelector(".foot .qsq:not(.cl)"))) bad.push(`${where} 질문 또는 첨부 줄 가림`);
+        }
         const send = comp.querySelector(".send");
         if (!vis(send)) bad.push(`${where} 보내기 버튼 안 보임`);
         else {
@@ -2596,6 +2604,14 @@ const kbCheck = async ([device, width, height, fullW, fullH, light]) => {
         const qr = qsq.getBoundingClientRect(), qb = qsq.querySelector(".qsb"), qm = qsq.querySelector("#qmsg"), qf = qsq.querySelector(".qsf"), qn = qsq.querySelector(".qsn"), qp = qsq.querySelector(".qsprev");
         if (!vis(qsq) || qr.bottom > fr.bottom + 0.5 || qr.top < fr.top - 0.5) bad.push(`${where} 질문 카드 잘림`);
         if (!qb || qb.getBoundingClientRect().height < 40) bad.push(`${where} 질문 본문 높이 부족 ${qb?.getBoundingClientRect().height?.toFixed(1)}`);
+        if (where.startsWith("질문과 파일") && qb) {
+          if (inter(box(qb), qr)[1] < 40) bad.push(`${where} 펼칠 때 질문 가림`);
+          if (qsq.scrollHeight > qsq.clientHeight + 1) {
+            if (!["scroll", "auto"].includes(getComputedStyle(qsq).overflowY)) bad.push(`${where} 질문 스크롤 불가`);
+            qsq.scrollTop = qsq.scrollHeight;
+          }
+          if (qn && box(qn).top < qr.top - 1) bad.push(`${where} 아래로 내린 뒤 버튼 가림`);
+        }
         if (qm && (!vis(qm) || qm.getBoundingClientRect().bottom > qr.bottom + 1 || qm.getBoundingClientRect().top < qr.top - 1)) bad.push(`${where} 기타 답변 칸 잘림`);
         if (!qf || !vis(qn) || qn.getBoundingClientRect().bottom > qr.bottom + 1 || qn.getBoundingClientRect().right > qr.right + 1) bad.push(`${where} 질문 하단 버튼 잘림`);
         if (qp && (!vis(qp) || qp.getBoundingClientRect().bottom > qr.bottom + 1)) bad.push(`${where} 질문 이전 버튼 잘림`);
@@ -2628,6 +2644,17 @@ const kbCheck = async ([device, width, height, fullW, fullH, light]) => {
     run("파일 붙임", () => { HD.sxgo(SIT.findIndex(x => x.t === "파일을 여러 개 붙였을 때")); });
     run("질문 셋", () => { HD.sxgo(SIT.findIndex(x => x.qt === "질문 셋")); });
     run("질문 마지막", () => { HD.sxgo(SIT.findIndex(x => x.qt === "질문 셋")); S.qs.n = 2; });
+    if (!isLs) {
+      const question = SIT.find(x => x.qt === "질문 셋");
+      const { att } = SIT.find(x => x.t === "파일을 여러 개 붙였을 때");
+      SIT.push({ ...question, att });
+      try {
+        run("질문과 파일", () => HD.sxgo(SIT.length - 1));
+        run("질문과 파일 끊김", () => { HD.sxgo(SIT.length - 1); S.cd = "lost"; S.qs.n = 2; });
+      } finally {
+        SIT.pop();
+      }
+    }
     run("질문 끊김", () => { HD.sxgo(SIT.findIndex(x => x.qt === "질문 셋")); S.cd = "lost"; });
     run("휴대폰 검색", () => HD.go("find"));
     const input = $("#findQuery");
