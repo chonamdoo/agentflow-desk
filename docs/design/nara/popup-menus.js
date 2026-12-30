@@ -968,12 +968,11 @@
         }
       }, true);
 
-      window.addEventListener("nara-drop", event => {
-        event.stopImmediatePropagation();
+      window.addEventListener("nara-drop", () => {
         state.offline = true;
         syncChrome();
         showToast("연결이 끊겼어요. 초안은 그대로 유지돼요.");
-      }, true);
+      });
 
       const attach = () => {
         const head = document.querySelector(".stage > .titlebar, .phoneMain > .phoneheader");
