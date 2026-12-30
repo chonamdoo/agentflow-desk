@@ -113,6 +113,19 @@ fn render(dynamic_id: &'static str) {
     self.render_work_item_draft_field("wrapper-field-id", field, "field-label", window, palette, cx);
     ui_components::render_toolbar_icon_button("wrapper-toolbar-id", icon, "toolbar-label", palette);
     crate::task_pane::render_primary_sidebar_row("wrapper-sidebar-id", icon, "row-label", true, None, palette);
+    render_primary_sidebar_row_with_shortcut("wrapper-sidebar-shortcut-id", icon, "shortcut-label", false, None, Some("cmd-n"), palette);
+    context_menu_container("wrapper-context-menu-id", palette);
+    other_context_menu_container("wrong-context-menu-id", palette);
+    secondary_btn(palette, "wrapper-secondary-btn-id", "secondary-label", false, cb);
+    secondary_btn("not-ident-secondary", "ignored-after-str-secondary", "ignored", false, cb);
+    secondary_btn(palette, dynamic_id, "secondary-dyn-label", false, cb);
+    secondary_btn(palette, ("ignored-secondary-tuple", 0), "ignored", false, cb);
+    other_secondary_btn(palette, "wrong-secondary-prefix", "ignored", false, cb);
+    small_btn(palette, "wrapper-small-btn-id", "small-label", cb);
+    small_btn("not-ident-small", "ignored-after-str-small", "ignored", cb);
+    small_btn(palette, dynamic_id, "small-dyn-label", cb);
+    small_btn(palette, ("ignored-small-tuple", 0), "ignored", cb);
+    cli_small_btn(palette, "wrong-small-prefix", "ignored", cb);
     composer_chrome("wrapper-composer-id", parts, palette);
     self.render_bots_composer_chrome("wrapper-bots-composer-id", parts, palette, cx);
     room_send_mode_button("wrapper-room-mode-id", mode, true);
@@ -122,31 +135,51 @@ fn render(dynamic_id: &'static str) {
 mod tests {
     fn t() {
         nara_header_tab("cfg-test-only-id", "ignored", true, palette);
+        small_btn(palette, "cfg-test-small-btn", "ignored", cb);
     }
 }
 "#;
 
-const GPUI_VALID_IDS: [&str; 8] = [
+const GPUI_VALID_IDS: [&str; 14] = [
     "direct-gpui-id",
     "wrapper-tab-id",
     "wrapper-field-id",
     "wrapper-toolbar-id",
     "wrapper-sidebar-id",
+    "wrapper-sidebar-shortcut-id",
+    "wrapper-context-menu-id",
+    "wrapper-secondary-btn-id",
+    "wrapper-small-btn-id",
     "wrapper-composer-id",
     "wrapper-bots-composer-id",
     "wrapper-room-mode-id",
+    "ui-kit-direct-id",
+    "pane-chat-direct-id",
 ];
 
-const GPUI_IGNORED_IDS: [&str; 9] = [
+const GPUI_IGNORED_IDS: [&str; 22] = [
     "second-arg-label",
     "dynamic-second-arg",
     "wrong-prefix-id",
     "wrong-suffix-id",
     "field-label",
     "toolbar-label",
+    "shortcut-label",
+    "wrong-context-menu-id",
+    "secondary-label",
+    "not-ident-secondary",
+    "ignored-after-str-secondary",
+    "secondary-dyn-label",
+    "ignored-secondary-tuple",
+    "wrong-secondary-prefix",
+    "small-label",
+    "not-ident-small",
+    "ignored-after-str-small",
+    "small-dyn-label",
+    "ignored-small-tuple",
+    "wrong-small-prefix",
     "plain-string-not-id",
     "cfg-test-only-id",
-    "test-file-only-id",
 ];
 
 fn gpui_violations(src: &str, cited_ids: &[&str]) -> (Vec<String>, Vec<String>) {
@@ -164,6 +197,33 @@ fn gpui_violations(src: &str, cited_ids: &[&str]) -> (Vec<String>, Vec<String>) 
         "fn t() { nara_header_tab(\"test-file-only-id\", \"ignored\", true, palette); }\n",
     )
     .expect("write gpui test src");
+    let ui_kit_dir = repo
+        .path()
+        .join("experiments/desk-gpui/crates/desk-ui-kit/src");
+    fs::create_dir_all(&ui_kit_dir).expect("mkdir ui kit");
+    fs::write(
+        ui_kit_dir.join("shell.rs"),
+        "fn u() { div().id(\"ui-kit-direct-id\"); }\n#[cfg(test)] mod tests { fn t() { div().id(\"ui-kit-test-id\"); } }\n",
+    )
+    .expect("write ui kit src");
+    let pane_dir = repo
+        .path()
+        .join("experiments/desk-gpui/crates/desk-pane-chat/src");
+    fs::create_dir_all(&pane_dir).expect("mkdir pane chat");
+    fs::write(
+        pane_dir.join("lib.rs"),
+        "fn p() { div().id(\"pane-chat-direct-id\"); }\n",
+    )
+    .expect("write pane chat src");
+    let protocol_dir = repo
+        .path()
+        .join("experiments/desk-gpui/crates/desk-protocol/src");
+    fs::create_dir_all(&protocol_dir).expect("mkdir protocol");
+    fs::write(
+        protocol_dir.join("lib.rs"),
+        "fn r() { x.id(\"protocol-ignored-id\"); }\n",
+    )
+    .expect("write protocol src");
     let map_path = repo.path().join("docs/qa/desk-feature-map.md");
     let map = fs::read_to_string(&map_path).expect("read map");
     let extra: String = cited_ids
@@ -207,8 +267,18 @@ fn accepts_gpui_wrapper_ids_and_matches_rust_collector() {
     assert_eq!(script_missing, Vec::<String>::new());
     assert_eq!(rust_missing, Vec::<String>::new());
 
-    let (script_ignored, rust_ignored) = gpui_violations(GPUI_WRAPPER_SRC, &GPUI_IGNORED_IDS);
-    let expected: Vec<String> = GPUI_IGNORED_IDS
+    let ignored = [
+        GPUI_IGNORED_IDS.as_slice(),
+        &[
+            "test-file-only-id",
+            "cfg-test-small-btn",
+            "ui-kit-test-id",
+            "protocol-ignored-id",
+        ],
+    ]
+    .concat();
+    let (script_ignored, rust_ignored) = gpui_violations(GPUI_WRAPPER_SRC, &ignored);
+    let expected: Vec<String> = ignored
         .iter()
         .map(|id| format!("cited selector gpui-id:{id} not found in repository sources"))
         .collect();

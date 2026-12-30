@@ -16,15 +16,29 @@ SELECTOR_CH = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345678
 API_CH = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-")
 WAVE0_CH = API_CH | {":"}
 SEG_CH = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+GPUI_SOURCE_CRATES = (
+    "desk-gpui",
+    "desk-ui-kit",
+    "desk-pane-bots",
+    "desk-pane-chat",
+    "desk-pane-ops",
+)
 GPUI_ID_WRAPPERS = (
     "nara_header_tab",
     "render_work_item_draft_field",
     "render_toolbar_icon_button",
     "render_primary_sidebar_row",
+    "render_primary_sidebar_row_with_shortcut",
     "composer_chrome",
     "render_bots_composer_chrome",
     "room_send_mode_button",
+    "context_menu_container",
 )
+GPUI_SECOND_ARG_ID_WRAPPERS = (
+    "secondary_btn",
+    "small_btn",
+)
+IDENT_START_CH = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")
 
 
 def sha256_hex(data: bytes) -> str:
@@ -241,17 +255,66 @@ def extract_first_quoted_arg(text: str, fn_name: str, allowed: set) -> list:
     return out
 
 
+def extract_second_quoted_arg_after_ident(text: str, fn_name: str, allowed: set) -> list:
+    out = []
+    pos = 0
+    n = len(text)
+    flen = len(fn_name)
+    while pos + flen <= n:
+        idx = text.find(fn_name, pos)
+        if idx == -1:
+            break
+        if idx == 0 or text[idx - 1] not in IDENT_CH:
+            cur = idx + flen
+            while cur < n and text[cur].isspace():
+                cur += 1
+            if cur < n and text[cur] == "(":
+                cur += 1
+                while cur < n and text[cur].isspace():
+                    cur += 1
+                if cur < n and text[cur] in IDENT_START_CH:
+                    cur += 1
+                    while cur < n and text[cur] in IDENT_CH:
+                        cur += 1
+                    while cur < n and text[cur].isspace():
+                        cur += 1
+                    if cur < n and text[cur] == ",":
+                        cur += 1
+                        while cur < n and text[cur].isspace():
+                            cur += 1
+                        if cur < n and text[cur] == '"':
+                            cur += 1
+                            val_start = cur
+                            while cur < n and text[cur] in allowed:
+                                cur += 1
+                            if cur > val_start and cur < n and text[cur] == '"':
+                                val_end = cur
+                                cur += 1
+                                while cur < n and text[cur].isspace():
+                                    cur += 1
+                                if cur < n and text[cur] == ",":
+                                    out.append(text[val_start:val_end])
+                                    pos = cur + 1
+                                    continue
+        pos = idx + 1
+    return out
+
+
 def collect_gpui_ids(root: Path) -> set:
-    base = root / "experiments/desk-gpui/crates/desk-gpui/src"
+    crates_root = root / "experiments/desk-gpui/crates"
     found = set()
-    for p in walk_ext(base, "rs"):
-        rel = p.relative_to(base).as_posix()
-        if is_rust_test_file(rel):
-            continue
-        prod = strip_rust_cfg_test(p.read_text(encoding="utf-8", errors="replace"))
-        found.update(extract_quoted_after(prod, ".id(", False, ")", False, SELECTOR_CH))
-        for wrapper in GPUI_ID_WRAPPERS:
-            found.update(extract_first_quoted_arg(prod, wrapper, SELECTOR_CH))
+    for crate_name in GPUI_SOURCE_CRATES:
+        base = crates_root / crate_name / "src"
+        for p in walk_ext(base, "rs"):
+            rel = p.relative_to(base).as_posix()
+            if is_rust_test_file(rel):
+                continue
+            prod = strip_rust_cfg_test(p.read_text(encoding="utf-8", errors="replace"))
+            found.update(extract_quoted_after(prod, ".id(", False, ")", False, SELECTOR_CH))
+            for wrapper in GPUI_ID_WRAPPERS:
+                found.update(extract_first_quoted_arg(prod, wrapper, SELECTOR_CH))
+            for wrapper in GPUI_SECOND_ARG_ID_WRAPPERS:
+                found.update(extract_second_quoted_arg_after_ident(prod, wrapper, SELECTOR_CH))
     return found
 
 
