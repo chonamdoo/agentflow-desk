@@ -2712,7 +2712,6 @@ pub struct ThreadPane {
     turn_bookmarks: crate::turn_bookmarks::TurnBookmarkHandle,
     turn_rail: Entity<crate::ui_components::turn_jump_rail::TurnJumpRail>,
     pending_rail_scroll_align: std::cell::Cell<Option<usize>>,
-    rail_return_scroll: Option<crate::ui_components::turn_jump_rail::RailReturnState>,
     rail_highlight_item_id: Option<String>,
     rail_highlight_task: Option<gpui::Task<()>>,
     measured_rail_column_left: std::rc::Rc<std::cell::Cell<Option<f32>>>,
@@ -3013,13 +3012,12 @@ impl ThreadPane {
         let turn_bookmarks = crate::turn_bookmarks::TurnBookmarkHandle::in_memory();
         let turn_rail = cx.new(crate::ui_components::turn_jump_rail::TurnJumpRail::new);
         let weak_self = cx.entity().downgrade();
-        let weak_return = cx.entity().downgrade();
         let bookmarks_for_toggle = turn_bookmarks.clone();
         turn_rail.update(cx, |rail, _| {
             rail.set_handlers(
                 Arc::new(move |entry, _window, cx| {
                     let _ = weak_self.update(cx, |pane, cx| {
-                        pane.jump_to_rail_entry(&entry, cx);
+                        pane.scroll_to_item(&entry.anchor_item_id, cx);
                     });
                 }),
                 Arc::new(move |entry, _cx| {
@@ -3028,11 +3026,6 @@ impl ThreadPane {
                         .map_err(|err| err.to_string())
                 }),
             );
-            rail.set_return_handler(Arc::new(move |_window, cx| {
-                let _ = weak_return.update(cx, |pane, cx| {
-                    pane.restore_rail_return_scroll(cx);
-                });
-            }));
         });
         Self {
             focus_handle,
@@ -3090,7 +3083,6 @@ impl ThreadPane {
             turn_bookmarks,
             turn_rail,
             pending_rail_scroll_align: std::cell::Cell::new(None),
-            rail_return_scroll: None,
             rail_highlight_item_id: None,
             rail_highlight_task: None,
             measured_rail_column_left: std::rc::Rc::new(std::cell::Cell::new(None)),
@@ -9087,7 +9079,6 @@ impl ThreadPane {
             self.archive_project_id = None;
             self.clear_side_chat_state();
             self.unread_message_id = None;
-            self.rail_return_scroll = None;
             self.subtasks_sheet_open = false;
             self.items.clear();
             self.item_thread_ids.clear();
@@ -9420,7 +9411,6 @@ impl ThreadPane {
                 .wipe_if_session_changed(Some(sid.as_str()));
             self.invalidate_session_html_rows(&wiped_items);
             self.unread_message_id = None;
-            self.rail_return_scroll = None;
             self.rail_highlight_item_id = None;
             self.rail_highlight_task = None;
             self.reset_transcript_search();
@@ -9878,12 +9868,11 @@ impl ThreadPane {
     ) {
         self.turn_bookmarks = bookmarks.clone();
         let weak_self = cx.entity().downgrade();
-        let weak_return = cx.entity().downgrade();
         self.turn_rail.update(cx, |rail, _| {
             rail.set_handlers(
                 Arc::new(move |entry, _window, cx| {
                     let _ = weak_self.update(cx, |pane, cx| {
-                        pane.jump_to_rail_entry(&entry, cx);
+                        pane.scroll_to_item(&entry.anchor_item_id, cx);
                     });
                 }),
                 Arc::new(move |entry, _cx| {
@@ -9892,106 +9881,8 @@ impl ThreadPane {
                         .map_err(|err| err.to_string())
                 }),
             );
-            rail.set_return_handler(Arc::new(move |_window, cx| {
-                let _ = weak_return.update(cx, |pane, cx| {
-                    pane.restore_rail_return_scroll(cx);
-                });
-            }));
         });
         self.sync_turn_rail(cx);
-    }
-
-    fn is_rail_following_latest(&self) -> bool {
-        if self.is_following_latest() {
-            return true;
-        }
-        let count = self.list_state.item_count();
-        if count == 0 {
-            return true;
-        }
-        let viewport = self.list_state.viewport_bounds();
-        let vh = f32::from(viewport.size.height);
-        if vh > 0.0
-            && let Some(tail_bounds) = self.list_state.bounds_for_item(count - 1)
-        {
-            let vp_bottom = f32::from(viewport.origin.y) + vh;
-            let tail_bottom = f32::from(tail_bounds.origin.y) + f32::from(tail_bounds.size.height);
-            if tail_bottom <= vp_bottom + crate::theme::border::HAIRLINE {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn jump_to_rail_entry(
-        &mut self,
-        entry: &crate::ui_components::turn_jump_rail::TurnRailEntry,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(session_id) = self.displayed_session_id.clone() else {
-            return;
-        };
-        let prev = self.list_state.logical_scroll_top();
-        let following_latest = self.is_rail_following_latest();
-        let anchor_item_id = if following_latest {
-            None
-        } else {
-            visible_item_id_at(&self.items, prev.item_ix, self.completion_checks_available)
-        };
-        let offset_in_item_px = if following_latest {
-            0.0
-        } else {
-            f32::from(prev.offset_in_item)
-        };
-        if self.scroll_to_item(&entry.anchor_item_id, cx).is_some() {
-            crate::ui_components::turn_jump_rail::record_return_state(
-                &mut self.rail_return_scroll,
-                session_id,
-                following_latest || anchor_item_id.is_none(),
-                anchor_item_id,
-                offset_in_item_px,
-            );
-            self.turn_rail
-                .update(cx, |r, _| r.set_return_position_available(true));
-        }
-    }
-
-    fn restore_rail_return_scroll(&mut self, cx: &mut Context<Self>) {
-        let Some(session_id) = self.displayed_session_id.clone() else {
-            self.rail_return_scroll = None;
-            self.turn_rail
-                .update(cx, |r, _| r.set_return_position_available(false));
-            return;
-        };
-        let show_cc = self.completion_checks_available;
-        let items = &self.items;
-        let target = crate::ui_components::turn_jump_rail::resolve_return_target(
-            &mut self.rail_return_scroll,
-            &session_id,
-            |anchor_id| find_visible_index_for_item_id(items, anchor_id, show_cc),
-        );
-        match target {
-            Some(crate::ui_components::turn_jump_rail::RailReturnTarget::Bottom) => {
-                self.pending_rail_scroll_align.set(None);
-                self.snap_to_bottom();
-            }
-            Some(crate::ui_components::turn_jump_rail::RailReturnTarget::Item {
-                row_ix,
-                offset_in_item_px,
-            }) => {
-                self.pending_rail_scroll_align.set(None);
-                self.list_state.scroll_to(gpui::ListOffset {
-                    item_ix: row_ix,
-                    offset_in_item: px(offset_in_item_px),
-                });
-            }
-            None => {}
-        }
-        self.turn_rail
-            .update(cx, |r, _| r.set_return_position_available(false));
-        if target.is_some() {
-            cx.notify();
-        }
     }
 
     pub fn close_turn_rail(&mut self, cx: &mut Context<Self>) {
@@ -10001,19 +9892,13 @@ impl ThreadPane {
 
     pub fn sync_turn_rail(&mut self, cx: &mut Context<Self>) {
         if self.is_search_filtering() || self.items.is_empty() {
-            self.rail_return_scroll = None;
             self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
             return;
         }
         let Some(session_id) = self.displayed_session_id.as_deref() else {
-            self.rail_return_scroll = None;
             self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
             return;
         };
-        crate::ui_components::turn_jump_rail::clear_return_state_if_scope_mismatch(
-            &mut self.rail_return_scroll,
-            Some(session_id),
-        );
         let entries = build_session_rail_entries(
             session_id,
             &self.items,
@@ -10023,13 +9908,8 @@ impl ThreadPane {
         );
         let active_id = self.active_rail_turn_id(&entries);
         let has_more = self.has_more_before;
-        let has_return = self
-            .rail_return_scroll
-            .as_ref()
-            .is_some_and(|saved| saved.scope_key == session_id);
         self.turn_rail.update(cx, |rail, cx| {
             rail.sync_data(Some(session_id), entries, has_more, active_id, cx);
-            rail.set_return_position_available(has_return);
         });
     }
 
@@ -10049,13 +9929,8 @@ impl ThreadPane {
         );
         let active_id = self.active_rail_turn_id(&entries);
         let has_more = self.has_more_before;
-        let has_return = self
-            .rail_return_scroll
-            .as_ref()
-            .is_some_and(|saved| saved.scope_key == session_id);
         self.turn_rail.update(cx, |rail, _| {
             rail.sync_data_quiet(Some(session_id), entries, has_more, active_id);
-            rail.set_return_position_available(has_return);
         });
     }
 
@@ -20406,18 +20281,6 @@ pub(crate) fn advance_queue_load_seq_on_action(current_seq: &mut u64, succeeded:
     }
 }
 
-pub(crate) fn visible_item_id_at(
-    items: &[ThreadItemView],
-    target_visible_ix: usize,
-    show_completion_checks: bool,
-) -> Option<String> {
-    items
-        .iter()
-        .filter(|item| is_visible_thread_item_for(item, show_completion_checks))
-        .nth(target_visible_ix)
-        .map(|item| item.id.clone())
-}
-
 pub(crate) fn find_visible_index_for_item_id(
     items: &[ThreadItemView],
     anchor_item_id: &str,
@@ -27119,33 +26982,6 @@ mod tests {
         let vis_u2 = find_visible_index_for_item_id(&items, "u2", false);
         assert_eq!(vis_u2, Some(2));
         assert_eq!(entries[1].visible_index, 2);
-
-        let anchor = visible_item_id_at(&items, 2, false).expect("visible item");
-        assert_eq!(anchor, "u2");
-        let mut slot = None;
-        crate::ui_components::turn_jump_rail::record_return_state(
-            &mut slot,
-            "s1".to_string(),
-            false,
-            Some(anchor),
-            14.0,
-        );
-        let mut prepended = vec![items[0].clone()];
-        prepended[0].id = "u0".to_string();
-        prepended.extend(items.clone());
-        let restored =
-            crate::ui_components::turn_jump_rail::resolve_return_target(&mut slot, "s1", |id| {
-                find_visible_index_for_item_id(&prepended, id, false)
-            });
-        assert_eq!(
-            restored,
-            Some(
-                crate::ui_components::turn_jump_rail::RailReturnTarget::Item {
-                    row_ix: 3,
-                    offset_in_item_px: 14.0,
-                }
-            )
-        );
     }
 
     #[test]

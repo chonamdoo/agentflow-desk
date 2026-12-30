@@ -607,7 +607,6 @@ fn resolve_explored_slot_for_id(
 }
 
 pub type JumpHandler = Arc<dyn Fn(TurnRailEntry, &mut Window, &mut gpui::App) + 'static>;
-pub type ReturnHandler = Arc<dyn Fn(&mut Window, &mut gpui::App) + 'static>;
 pub type ToggleBookmarkHandler =
     Arc<dyn Fn(TurnRailEntry, &mut gpui::App) -> Result<BookmarkToggleOutcome, String> + 'static>;
 
@@ -624,84 +623,6 @@ pub fn compute_list_popover_max_height(remaining_list_height: f32) -> f32 {
         return 0.0;
     }
     (remaining_list_height - space::S3U).max(0.0)
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RailReturnState {
-    pub scope_key: String,
-    pub following_latest: bool,
-    pub anchor_item_id: Option<String>,
-    pub offset_in_item_px: f32,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum RailReturnTarget {
-    Bottom,
-    Item {
-        row_ix: usize,
-        offset_in_item_px: f32,
-    },
-}
-
-pub fn record_return_state(
-    slot: &mut Option<RailReturnState>,
-    scope_key: String,
-    following_latest: bool,
-    anchor_item_id: Option<String>,
-    offset_in_item_px: f32,
-) {
-    if slot
-        .as_ref()
-        .is_some_and(|saved| saved.scope_key == scope_key)
-    {
-        return;
-    }
-    *slot = Some(RailReturnState {
-        scope_key,
-        following_latest,
-        anchor_item_id,
-        offset_in_item_px,
-    });
-}
-
-pub fn clear_return_state_if_scope_mismatch(
-    slot: &mut Option<RailReturnState>,
-    active_scope_key: Option<&str>,
-) {
-    let matches = match (slot.as_ref(), active_scope_key) {
-        (Some(saved), Some(scope)) => saved.scope_key == scope,
-        _ => false,
-    };
-    if !matches {
-        *slot = None;
-    }
-}
-
-pub fn resolve_return_target<F>(
-    slot: &mut Option<RailReturnState>,
-    active_scope_key: &str,
-    find_row_ix: F,
-) -> Option<RailReturnTarget>
-where
-    F: FnOnce(&str) -> Option<usize>,
-{
-    let matches = slot
-        .as_ref()
-        .is_some_and(|saved| saved.scope_key == active_scope_key);
-    if !matches {
-        *slot = None;
-        return None;
-    }
-    let saved = slot.take()?;
-    if saved.following_latest {
-        return Some(RailReturnTarget::Bottom);
-    }
-    let anchor_id = saved.anchor_item_id?;
-    let row_ix = find_row_ix(&anchor_id)?;
-    Some(RailReturnTarget::Item {
-        row_ix,
-        offset_in_item_px: saved.offset_in_item_px,
-    })
 }
 
 fn perform_bookmark_toggle(rail: &Entity<TurnJumpRail>, entry: TurnRailEntry, cx: &mut gpui::App) {
@@ -750,7 +671,6 @@ pub struct TurnJumpRail {
     has_more_before: bool,
     bookmarked_only: bool,
     list_open: bool,
-    has_return_position: bool,
     list_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     active_id: Option<String>,
     explored_slot: Option<usize>,
@@ -773,7 +693,6 @@ pub struct TurnJumpRail {
     slot_cache: Option<(SlotCacheKey, Vec<SlotView>)>,
     status_feedback: Option<(&'static str, bool)>,
     on_jump: Option<JumpHandler>,
-    on_return: Option<ReturnHandler>,
     on_toggle_bookmark: Option<ToggleBookmarkHandler>,
 }
 
@@ -796,7 +715,6 @@ impl TurnJumpRail {
             has_more_before: false,
             bookmarked_only: false,
             list_open: false,
-            has_return_position: false,
             list_trigger_bounds: Rc::new(Cell::new(None)),
             active_id: None,
             explored_slot: None,
@@ -819,7 +737,6 @@ impl TurnJumpRail {
             slot_cache: None,
             status_feedback: None,
             on_jump: None,
-            on_return: None,
             on_toggle_bookmark: None,
         }
     }
@@ -898,14 +815,6 @@ impl TurnJumpRail {
     ) {
         self.on_jump = Some(on_jump);
         self.on_toggle_bookmark = Some(on_toggle_bookmark);
-    }
-
-    pub fn set_return_handler(&mut self, on_return: ReturnHandler) {
-        self.on_return = Some(on_return);
-    }
-
-    pub fn set_return_position_available(&mut self, available: bool) {
-        self.has_return_position = available;
     }
 
     pub fn set_layout_inputs(
@@ -1019,7 +928,6 @@ impl TurnJumpRail {
             self.range_stack.clear();
             self.bookmarked_only = false;
             self.list_open = false;
-            self.has_return_position = false;
             self.last_geometry = None;
             self.reset_exploration_fields();
             return true;
@@ -1075,7 +983,6 @@ impl TurnJumpRail {
         self.has_more_before = false;
         self.bookmarked_only = false;
         self.list_open = false;
-        self.has_return_position = false;
         self.active_id = None;
         self.range_stack.clear();
         self.last_geometry = None;
@@ -1473,7 +1380,6 @@ pub fn render_turn_jump_rail_header_bar(
         bookmark_count,
         bookmarked_only,
         list_open,
-        has_return_position,
         active_id,
         status_feedback,
         list_items,
@@ -1504,7 +1410,6 @@ pub fn render_turn_jump_rail_header_bar(
             bookmark_count,
             this.bookmarked_only,
             this.list_open,
-            this.has_return_position,
             this.active_id.clone(),
             this.status_feedback,
             list_items,
@@ -1586,51 +1491,6 @@ pub fn render_turn_jump_rail_header_bar(
             });
         });
 
-    let rail_for_return = rail.clone();
-    let back_btn = has_return_position.then(|| {
-        div()
-            .id("turn-jump-rail-back-btn")
-            .flex_shrink_0()
-            .px(px(space::S2U))
-            .py(px(space::S1U))
-            .rounded(px(radius::MD))
-            .border_1()
-            .border_color(rgb(palette.border_subtle))
-            .bg(rgb(palette.surface_card))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgba(palette.hov)))
-            .flex()
-            .items_center()
-            .gap(px(space::S1U))
-            .child(icon_svg(
-                IconName::ArrowLeft,
-                space::S3U,
-                rgb(palette.text_secondary).into(),
-            ))
-            .child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(rgb(palette.text_primary))
-                    .whitespace_nowrap()
-                    .child("원래 위치"),
-            )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                let on_return = rail_for_return.update(cx, |this, cx| {
-                    this.has_return_position = false;
-                    cx.notify();
-                    this.on_return.clone()
-                });
-                if let Some(cb) = on_return {
-                    cb(window, cx);
-                }
-            })
-    });
-
     let mut header_bar = div()
         .relative()
         .w_full()
@@ -1646,8 +1506,7 @@ pub fn render_turn_jump_rail_header_bar(
         .on_children_prepainted(move |children, _, _| {
             trigger_bounds_probe.set(children.first().copied());
         })
-        .child(trigger_btn)
-        .when_some(back_btn, |row, btn| row.child(btn));
+        .child(trigger_btn);
 
     if list_open && vh > 0.0 {
         let rail_for_filter = rail.clone();
@@ -2765,51 +2624,6 @@ mod tests {
             entry.bookmarked = false;
         }
         assert!(filtered_turn_entries(&entries, true).is_empty());
-    }
-
-    #[test]
-    fn return_state_handles_scope_switch_prepend_and_bottom_follow() {
-        let mut slot: Option<RailReturnState> = None;
-
-        record_return_state(&mut slot, "s-a".into(), false, Some("m1".into()), 10.0);
-        record_return_state(&mut slot, "s-a".into(), false, Some("m2".into()), 0.0);
-        assert_eq!(
-            slot.as_ref().and_then(|s| s.anchor_item_id.as_deref()),
-            Some("m1")
-        );
-
-        record_return_state(&mut slot, "s-b".into(), false, Some("b1".into()), 6.0);
-        let b_target = resolve_return_target(&mut slot, "s-b", |id| (id == "b1").then_some(3));
-        assert_eq!(
-            b_target,
-            Some(RailReturnTarget::Item {
-                row_ix: 3,
-                offset_in_item_px: 6.0,
-            })
-        );
-
-        record_return_state(&mut slot, "s-a".into(), false, Some("m1".into()), 10.0);
-        clear_return_state_if_scope_mismatch(&mut slot, Some("s-b"));
-        assert!(slot.is_none());
-        assert_eq!(resolve_return_target(&mut slot, "s-a", |_| Some(1)), None);
-
-        record_return_state(&mut slot, "s-a".into(), false, Some("m2".into()), 12.0);
-        let prepended = ["old-0", "old-1", "old-2", "m1", "m2", "m3"];
-        assert_eq!(
-            resolve_return_target(&mut slot, "s-a", |id| {
-                prepended.iter().position(|item| *item == id)
-            }),
-            Some(RailReturnTarget::Item {
-                row_ix: 4,
-                offset_in_item_px: 12.0,
-            })
-        );
-
-        record_return_state(&mut slot, "s-a".into(), true, None, 0.0);
-        assert_eq!(
-            resolve_return_target(&mut slot, "s-a", |_| Some(0)),
-            Some(RailReturnTarget::Bottom)
-        );
     }
 
     #[test]

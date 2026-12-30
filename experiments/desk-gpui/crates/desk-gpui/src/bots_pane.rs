@@ -3166,7 +3166,6 @@ pub struct BotsPane {
     room_list_preamble_count: std::cell::Cell<usize>,
     bot_pending_anchor: std::cell::RefCell<Option<(usize, Pixels)>>,
     room_pending_anchor: std::cell::RefCell<Option<(usize, Pixels)>>,
-    rail_return_scroll: Option<crate::ui_components::turn_jump_rail::RailReturnState>,
     turn_bookmarks: crate::turn_bookmarks::TurnBookmarkHandle,
     turn_rail: Entity<crate::ui_components::turn_jump_rail::TurnJumpRail>,
     turn_rail_auth_revoked: bool,
@@ -3365,13 +3364,12 @@ impl BotsPane {
         let turn_bookmarks = crate::turn_bookmarks::TurnBookmarkHandle::in_memory();
         let turn_rail = cx.new(crate::ui_components::turn_jump_rail::TurnJumpRail::new);
         let weak_self = cx.entity().downgrade();
-        let weak_return = cx.entity().downgrade();
         let bookmarks_for_toggle = turn_bookmarks.clone();
         turn_rail.update(cx, |rail, _| {
             rail.set_handlers(
                 Arc::new(move |entry, _window, cx| {
                     let _ = weak_self.update(cx, |pane, cx| {
-                        pane.jump_to_rail_entry(&entry, cx);
+                        pane.scroll_to_rail_message(&entry.scope, &entry.anchor_item_id, cx);
                     });
                 }),
                 Arc::new(move |entry, _cx| {
@@ -3380,11 +3378,6 @@ impl BotsPane {
                         .map_err(|err| err.to_string())
                 }),
             );
-            rail.set_return_handler(Arc::new(move |_window, cx| {
-                let _ = weak_return.update(cx, |pane, cx| {
-                    pane.restore_rail_return_scroll(cx);
-                });
-            }));
         });
         Self {
             focus_handle: cx.focus_handle(),
@@ -3479,7 +3472,6 @@ impl BotsPane {
             room_list_preamble_count: std::cell::Cell::new(0),
             bot_pending_anchor: std::cell::RefCell::new(None),
             room_pending_anchor: std::cell::RefCell::new(None),
-            rail_return_scroll: None,
             turn_bookmarks,
             turn_rail,
             turn_rail_auth_revoked: false,
@@ -4105,12 +4097,11 @@ impl BotsPane {
     ) {
         self.turn_bookmarks = bookmarks.clone();
         let weak_self = cx.entity().downgrade();
-        let weak_return = cx.entity().downgrade();
         self.turn_rail.update(cx, |rail, _| {
             rail.set_handlers(
                 Arc::new(move |entry, _window, cx| {
                     let _ = weak_self.update(cx, |pane, cx| {
-                        pane.jump_to_rail_entry(&entry, cx);
+                        pane.scroll_to_rail_message(&entry.scope, &entry.anchor_item_id, cx);
                     });
                 }),
                 Arc::new(move |entry, _cx| {
@@ -4119,203 +4110,10 @@ impl BotsPane {
                         .map_err(|err| err.to_string())
                 }),
             );
-            rail.set_return_handler(Arc::new(move |_window, cx| {
-                let _ = weak_return.update(cx, |pane, cx| {
-                    pane.restore_rail_return_scroll(cx);
-                });
-            }));
         });
     }
 
-    fn current_rail_scope_key(&self) -> Option<String> {
-        if let Some(room_id) = self.selection.active_room_id() {
-            return Some(format!("room:{room_id}"));
-        }
-        let bot_id = self.selection.selected_bot_id()?;
-        let active_conv = self
-            .active_conversation_id_by_bot
-            .get(bot_id)
-            .map(String::as_str)
-            .unwrap_or("");
-        Some(format!("bot:{bot_id}:{active_conv}"))
-    }
-
-    fn capture_rail_return_state_for_scope(
-        &mut self,
-        scope: &crate::turn_bookmarks::BookmarkScope,
-    ) {
-        let scope_key = rail_scope_key_for_scope(scope);
-        let (following_latest, anchor_item_id, offset_in_item_px) = match scope {
-            crate::turn_bookmarks::BookmarkScope::Room { room_id } => {
-                let prev = self.room_list_state.logical_scroll_top();
-                let following =
-                    is_list_following_latest(&self.room_list_state, self.pending_scroll_to_bottom);
-                let anchor = if following {
-                    None
-                } else {
-                    resolve_active_room_and_messages(
-                        Some(room_id.as_str()),
-                        &self.room_details,
-                        &self.rooms,
-                    )
-                    .and_then(|(_, msgs)| {
-                        room_message_id_for_row_index(
-                            msgs,
-                            self.room_list_preamble_count.get(),
-                            prev.item_ix,
-                        )
-                    })
-                };
-                (
-                    following || anchor.is_none(),
-                    anchor,
-                    if following {
-                        0.0
-                    } else {
-                        f32::from(prev.offset_in_item)
-                    },
-                )
-            }
-            crate::turn_bookmarks::BookmarkScope::Bot { bot_id, .. } => {
-                let prev = self.bot_list_state.logical_scroll_top();
-                let following =
-                    is_list_following_latest(&self.bot_list_state, self.pending_scroll_to_bottom);
-                let anchor = if following {
-                    None
-                } else {
-                    self.messages_by_bot.get(bot_id).and_then(|msgs| {
-                        bot_message_id_for_row_index(
-                            msgs,
-                            self.bot_list_preamble_count.get(),
-                            prev.item_ix,
-                        )
-                    })
-                };
-                (
-                    following || anchor.is_none(),
-                    anchor,
-                    if following {
-                        0.0
-                    } else {
-                        f32::from(prev.offset_in_item)
-                    },
-                )
-            }
-            crate::turn_bookmarks::BookmarkScope::Session { .. } => return,
-        };
-        crate::ui_components::turn_jump_rail::record_return_state(
-            &mut self.rail_return_scroll,
-            scope_key,
-            following_latest,
-            anchor_item_id,
-            offset_in_item_px,
-        );
-    }
-
-    fn jump_to_rail_entry(
-        &mut self,
-        entry: &crate::ui_components::turn_jump_rail::TurnRailEntry,
-        cx: &mut Context<Self>,
-    ) {
-        if self
-            .scroll_to_rail_message(&entry.scope, &entry.anchor_item_id, cx)
-            .is_some()
-        {
-            self.capture_rail_return_state_for_scope(&entry.scope);
-            self.turn_rail
-                .update(cx, |r, _| r.set_return_position_available(true));
-        }
-    }
-
-    fn restore_rail_return_scroll(&mut self, cx: &mut Context<Self>) {
-        let Some(active_scope) = self.current_rail_scope_key() else {
-            self.rail_return_scroll = None;
-            self.turn_rail
-                .update(cx, |r, _| r.set_return_position_available(false));
-            return;
-        };
-        let is_room = active_scope.starts_with("room:");
-        let active_room_id = self.selection.active_room_id();
-        let active_bot_id = self.selection.selected_bot_id();
-        let room_preamble = self.room_list_preamble_count.get();
-        let bot_preamble = self.bot_list_preamble_count.get();
-        let room_details = &self.room_details;
-        let rooms = &self.rooms;
-        let messages_by_bot = &self.messages_by_bot;
-        let target = crate::ui_components::turn_jump_rail::resolve_return_target(
-            &mut self.rail_return_scroll,
-            &active_scope,
-            |anchor_id| {
-                if is_room {
-                    let room_id = active_room_id?;
-                    resolve_room_rail_target_row_index(
-                        Some(room_id),
-                        room_details,
-                        rooms,
-                        room_id,
-                        anchor_id,
-                        room_preamble,
-                    )
-                } else {
-                    let bot_id = active_bot_id?;
-                    let msgs = messages_by_bot.get(bot_id)?;
-                    let msg_ix = msgs.iter().position(|m| m.message_id == anchor_id)?;
-                    bot_list_row_index_for_message(msg_ix, None, bot_preamble)
-                }
-            },
-        );
-        match target {
-            Some(crate::ui_components::turn_jump_rail::RailReturnTarget::Bottom) => {
-                self.pending_scroll_to_bottom = false;
-                if is_room {
-                    *self.room_pending_anchor.borrow_mut() = None;
-                    let count = self.room_list_state.item_count();
-                    if count > 0 {
-                        self.room_list_state.scroll_to(gpui::ListOffset {
-                            item_ix: count.saturating_sub(1),
-                            offset_in_item: px(0.0),
-                        });
-                        self.room_list_state.scroll_to_reveal_item(count - 1);
-                    }
-                } else {
-                    *self.bot_pending_anchor.borrow_mut() = None;
-                    let count = self.bot_list_state.item_count();
-                    if count > 0 {
-                        self.bot_list_state.scroll_to(gpui::ListOffset {
-                            item_ix: count.saturating_sub(1),
-                            offset_in_item: px(0.0),
-                        });
-                        self.bot_list_state.scroll_to_reveal_item(count - 1);
-                    }
-                }
-            }
-            Some(crate::ui_components::turn_jump_rail::RailReturnTarget::Item {
-                row_ix,
-                offset_in_item_px,
-            }) => {
-                let offset = gpui::ListOffset {
-                    item_ix: row_ix,
-                    offset_in_item: px(offset_in_item_px),
-                };
-                if is_room {
-                    *self.room_pending_anchor.borrow_mut() = None;
-                    self.room_list_state.scroll_to(offset);
-                } else {
-                    *self.bot_pending_anchor.borrow_mut() = None;
-                    self.bot_list_state.scroll_to(offset);
-                }
-            }
-            None => {}
-        }
-        self.turn_rail
-            .update(cx, |r, _| r.set_return_position_available(false));
-        if target.is_some() {
-            cx.notify();
-        }
-    }
-
     pub fn clear_turn_rail_state(&mut self, cx: &mut Context<Self>) {
-        self.rail_return_scroll = None;
         self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
     }
 
@@ -4358,7 +4156,6 @@ impl BotsPane {
             .get(bot_id)
             .map(String::as_str);
         if active_bot && active_conv == Some(conversation_id) {
-            self.rail_return_scroll = None;
             self.turn_rail.update(cx, |rail, cx| rail.clear_state(cx));
         }
     }
@@ -4676,13 +4473,6 @@ impl BotsPane {
         paging.in_flight_before_seq = None;
         paging.in_flight_conversation_id = None;
         paging.paging_epoch = paging.paging_epoch.saturating_add(1);
-        if self
-            .rail_return_scroll
-            .as_ref()
-            .is_some_and(|saved| saved.scope_key.starts_with(&format!("bot:{bot_id}:")))
-        {
-            self.rail_return_scroll = None;
-        }
         if self.selection.selected_bot_id() == Some(bot_id) {
             self.reset_bot_list_state();
         }
@@ -11183,7 +10973,7 @@ impl BotsPane {
                 rail.step_turn(delta, only_bookmarked, cx)
             });
             if let Some(entry) = target {
-                self.jump_to_rail_entry(&entry, cx);
+                self.scroll_to_rail_message(&entry.scope, &entry.anchor_item_id, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -14841,10 +14631,6 @@ impl BotsPane {
                     );
                     let active_id =
                         self.active_bot_rail_turn_id(&rail_entries, preamble_count, tail_row_ix);
-                    let has_return = self
-                        .rail_return_scroll
-                        .as_ref()
-                        .is_some_and(|saved| saved.scope_key == scope_key);
                     self.turn_rail.update(cx, |rail, _| {
                         rail.sync_data_quiet(
                             Some(&scope_key),
@@ -14852,7 +14638,6 @@ impl BotsPane {
                             paging.has_more,
                             active_id,
                         );
-                        rail.set_return_position_available(has_return);
                         if self.context_menu.is_some() {
                             rail.close_quiet();
                         }
@@ -18466,14 +18251,9 @@ impl BotsPane {
             );
             let active_id =
                 self.active_room_rail_turn_id(&rail_entries, preamble_count, tail_row_ix);
-            let has_return = self
-                .rail_return_scroll
-                .as_ref()
-                .is_some_and(|saved| saved.scope_key == scope_key);
             let hide_overlay = self.context_menu.is_some() || self.room_reply_picker_open;
             self.turn_rail.update(cx, |rail, _| {
                 rail.sync_data_quiet(Some(&scope_key), rail_entries, paging.has_more, active_id);
-                rail.set_return_position_available(has_return);
                 if hide_overlay {
                     rail.close_quiet();
                 }
@@ -27209,69 +26989,6 @@ fn resolve_active_room_and_messages<'a>(
     Some((room, room.messages.as_slice()))
 }
 
-fn rail_scope_key_for_scope(scope: &crate::turn_bookmarks::BookmarkScope) -> String {
-    match scope {
-        crate::turn_bookmarks::BookmarkScope::Room { room_id } => format!("room:{room_id}"),
-        crate::turn_bookmarks::BookmarkScope::Bot {
-            bot_id,
-            conversation_id,
-        } => format!("bot:{bot_id}:{conversation_id}"),
-        crate::turn_bookmarks::BookmarkScope::Session {
-            session_id,
-            thread_id,
-        } => format!("session:{session_id}:{thread_id}"),
-    }
-}
-
-fn is_list_following_latest(list_state: &ListState, pending_scroll_to_bottom: bool) -> bool {
-    if pending_scroll_to_bottom {
-        return true;
-    }
-    let count = list_state.item_count();
-    if count == 0 {
-        return true;
-    }
-    if list_state.logical_scroll_top().item_ix >= count.saturating_sub(1) {
-        return true;
-    }
-    let viewport = list_state.viewport_bounds();
-    let vh = f32::from(viewport.size.height);
-    if vh > 0.0
-        && let Some(tail_bounds) = list_state.bounds_for_item(count - 1)
-    {
-        let vp_bottom = f32::from(viewport.origin.y) + vh;
-        let tail_bottom = f32::from(tail_bounds.origin.y) + f32::from(tail_bounds.size.height);
-        if tail_bottom <= vp_bottom + crate::theme::border::HAIRLINE {
-            return true;
-        }
-    }
-    false
-}
-
-fn room_message_id_for_row_index(
-    messages: &[RoomMessage],
-    preamble_count: usize,
-    row_ix: usize,
-) -> Option<String> {
-    if messages.is_empty() {
-        return None;
-    }
-    let msg_ix = row_ix.saturating_sub(preamble_count);
-    messages.get(msg_ix).map(|m| m.message_id.clone())
-}
-
-fn bot_message_id_for_row_index(
-    messages: &[BotChatMessageView],
-    preamble_count: usize,
-    row_ix: usize,
-) -> Option<String> {
-    if messages.is_empty() {
-        return None;
-    }
-    let msg_ix = row_ix.saturating_sub(preamble_count);
-    messages.get(msg_ix).map(|m| m.message_id.clone())
-}
-
 fn resolve_room_rail_target_row_index(
     active_room_id: Option<&str>,
     room_details: &HashMap<String, RoomDetail>,
@@ -33985,115 +33702,6 @@ mod bot_tone_picker_tests {
                 0,
             ),
             None
-        );
-    }
-
-    #[test]
-    fn room_rail_return_position_restores_same_room_and_isolates_room_switch() {
-        use crate::ui_components::turn_jump_rail::{
-            RailReturnState, RailReturnTarget, clear_return_state_if_scope_mismatch,
-            record_return_state, resolve_return_target,
-        };
-
-        let make_msg = |id: &str| RoomMessage {
-            message_id: id.to_string(),
-            room_id: "room-a".to_string(),
-            sender_role: "user".to_string(),
-            content: id.to_string(),
-            ..Default::default()
-        };
-        let room_a = rail_scope_key_for_scope(&crate::turn_bookmarks::BookmarkScope::Room {
-            room_id: "room-a".to_string(),
-        });
-        let room_b = rail_scope_key_for_scope(&crate::turn_bookmarks::BookmarkScope::Room {
-            room_id: "room-b".to_string(),
-        });
-
-        let mut slot: Option<RailReturnState> = None;
-        let initial_msgs = vec![make_msg("m1"), make_msg("m2"), make_msg("m3")];
-        let anchor_a = room_message_id_for_row_index(&initial_msgs, 1, 2).expect("m2");
-        assert_eq!(anchor_a, "m2");
-
-        record_return_state(&mut slot, room_a.clone(), false, Some(anchor_a), 12.0);
-        record_return_state(&mut slot, room_a.clone(), false, Some("m1".into()), 0.0);
-
-        let room_b_msgs = vec![make_msg("b1"), make_msg("b2")];
-        record_return_state(&mut slot, room_b.clone(), false, Some("b2".into()), 4.0);
-        let mut details = HashMap::new();
-        details.insert(
-            "room-b".to_string(),
-            RoomDetail {
-                room: RoomSummary {
-                    room_id: "room-b".to_string(),
-                    ..Default::default()
-                },
-                messages: room_b_msgs,
-            },
-        );
-        let b_target = resolve_return_target(&mut slot, &room_b, |id| {
-            resolve_room_rail_target_row_index(Some("room-b"), &details, &[], "room-b", id, 0)
-        });
-        assert_eq!(
-            b_target,
-            Some(RailReturnTarget::Item {
-                row_ix: 1,
-                offset_in_item_px: 4.0,
-            })
-        );
-
-        record_return_state(&mut slot, room_a.clone(), false, Some("m2".into()), 12.0);
-        clear_return_state_if_scope_mismatch(&mut slot, Some(&room_b));
-        assert!(slot.is_none());
-
-        record_return_state(&mut slot, room_a.clone(), false, Some("m2".into()), 12.0);
-        let prepended_msgs = vec![
-            make_msg("m0-a"),
-            make_msg("m0-b"),
-            make_msg("m1"),
-            make_msg("m2"),
-            make_msg("m3"),
-        ];
-        details.insert(
-            "room-a".to_string(),
-            RoomDetail {
-                room: RoomSummary {
-                    room_id: "room-a".to_string(),
-                    ..Default::default()
-                },
-                messages: prepended_msgs,
-            },
-        );
-        let a_target = resolve_return_target(&mut slot, &room_a, |id| {
-            resolve_room_rail_target_row_index(Some("room-a"), &details, &[], "room-a", id, 1)
-        });
-        assert_eq!(
-            a_target,
-            Some(RailReturnTarget::Item {
-                row_ix: 4,
-                offset_in_item_px: 12.0,
-            })
-        );
-
-        record_return_state(&mut slot, room_a.clone(), true, None, 0.0);
-        let bottom_target = resolve_return_target(&mut slot, &room_a, |id| {
-            resolve_room_rail_target_row_index(Some("room-a"), &details, &[], "room-a", id, 1)
-        });
-        assert_eq!(bottom_target, Some(RailReturnTarget::Bottom));
-        assert!(slot.is_none());
-
-        let bot_msgs = vec![
-            BotChatMessageView {
-                message_id: "bm0".to_string(),
-                ..Default::default()
-            },
-            BotChatMessageView {
-                message_id: "bm1".to_string(),
-                ..Default::default()
-            },
-        ];
-        assert_eq!(
-            bot_message_id_for_row_index(&bot_msgs, 1, 2).as_deref(),
-            Some("bm1")
         );
     }
 
