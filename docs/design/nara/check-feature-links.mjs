@@ -2483,7 +2483,7 @@ try {
       ...[...shots, ...steps, ...details].map(row => row[4]),
       ...map.map(row => row[7]).filter(Boolean),
     ]);
-    assert.equal(routes.length, 1755 + 536);
+    assert.equal(routes.length, 1757 + 536);
     const target = new URL("Nara-설정-비교.html", catalog);
     const previews = new Map();
     for (const href of routes) {
@@ -2755,6 +2755,462 @@ try {
     if (mode === "sizes") console.log(JSON.stringify(dimensions));
     else await index.goto(catalog.href);
   }
+  const verifyDesktopPreview = async () => {
+    const dpJsSource = readFileSync(new URL("desktop-preview.js", catalog), "utf8");
+    assert.ok(!dpJsSource.includes("EXTRA_ICONS"), "desktop-preview.js must not define EXTRA_ICONS");
+    const target = new URL("Nara-설정-비교.html", catalog);
+    let checks = 0;
+    const p = await context.newPage();
+    p.setDefaultTimeout(9000);
+    const readDockState = frame =>
+      frame.locator(".app").evaluate(a => {
+        const t = Array.from(a.querySelectorAll("button[aria-expanded]")).find(
+          b => b.textContent.includes("스레드") || b.ariaLabel?.includes("스레드")
+        );
+        return {
+          expanded: t?.getAttribute("aria-expanded") ?? null,
+          dockVisible: Boolean(a.querySelector(".threadDock")?.offsetWidth),
+          chatVisible: Boolean(a.querySelector(".chat")?.offsetWidth),
+        };
+      });
+    try {
+      const cases = [
+        ["mac", 400, 380, true],
+        ["web", 640, 540, true],
+        ["mac", 680, 720, true],
+        ["mac", 720, 640, false],
+        ["web", 720, 640, false],
+        ["mac", 760, 640, false],
+        ["web", 760, 640, false],
+        ["mac", 1100, 800, false],
+        ["web", 1100, 800, false],
+      ];
+      for (const theme of themes) {
+        for (const [plat, w, h, narrow] of cases) {
+          await p.setViewportSize({ width: Math.max(w + 80, 760), height: Math.max(h + 140, 540) });
+          const u = new URL(target);
+          u.search = new URLSearchParams({
+            screen: "desktopPreview",
+            platform: plat,
+            layout: "b",
+            theme,
+            size: `${w}x${h}`,
+          }).toString();
+          await p.goto(u.href);
+          if (plat === "mac" && w === 1100 && h === 800) {
+            const fmHref = await p.locator("#featureMap").getAttribute("href");
+            const fmUrl = new URL(fmHref, p.url());
+            assert.equal(fmUrl.searchParams.get("row"), "936", `dp:${theme} featureMap row 936`);
+            assert.equal(fmUrl.searchParams.get("theme"), theme, `dp:${theme} featureMap theme`);
+          }
+          const f = p.frameLocator("iframe");
+          const viewer = f.getByTestId("desktop-preview-viewer");
+          await viewer.waitFor();
+          const metrics = await f.locator(".app").evaluate(() => {
+            const svgs = [...document.querySelectorAll(".naraPreviewDockHost svg path, .naraPreviewOutList svg path")];
+            const emptyPaths = svgs.filter(node => !node.getAttribute("d") || node.getAttribute("d") === "undefined").length;
+            const visibleBtns = [...document.querySelectorAll(".naraPreviewDockHost button")].filter(b => b.offsetWidth > 0 && b.offsetHeight > 0);
+            const minBtnH = visibleBtns.reduce((m, b) => Math.min(m, b.getBoundingClientRect().height), Infinity);
+            return {
+              overflowX: document.documentElement.scrollWidth - window.innerWidth,
+              light: document.documentElement.classList.contains("light"),
+              hasProposalBar: !!document.querySelector(".proposal-bar"),
+              hasInlineCard: !!document.querySelector(".inline-result-card"),
+              svgCount: svgs.length,
+              emptyPaths,
+              minBtnH,
+              text: document.body.innerText,
+            };
+          });
+          assert.equal(metrics.light, theme === "light", `dp:${plat}:${w}x${h}:${theme} theme`);
+          assert.ok(metrics.overflowX <= 1, `dp:${plat}:${w}x${h}:${theme} overflowX=${metrics.overflowX}`);
+          assert.equal(metrics.hasProposalBar, false, `dp:${plat}:${w}x${h}:${theme} no proposal bar`);
+          assert.equal(metrics.hasInlineCard, false, `dp:${plat}:${w}x${h}:${theme} no B-option card`);
+          assert.ok(metrics.svgCount >= 10 && metrics.emptyPaths === 0, `dp:${plat}:${w}x${h}:${theme} icons`);
+          assert.ok(metrics.minBtnH >= 27.5, `dp:${plat}:${w}x${h}:${theme} minBtnH=${metrics.minBtnH}`);
+          assert.ok(!metrics.text.includes("61.3%"), `dp:${plat}:${w}x${h}:${theme} no 61.3%`);
+          const openState = await readDockState(f);
+          if (narrow) {
+            assert.deepEqual(openState, { expanded: "true", dockVisible: true, chatVisible: false }, `dp:${plat}:${w}x${h}:${theme} single preview`);
+            const viewerBottom = await f.locator(".naraPreviewBody").evaluate(el => {
+              el.scrollTop = el.scrollHeight;
+              const rows = el.querySelectorAll("tbody tr");
+              const last = rows[rows.length - 1];
+              const er = el.getBoundingClientRect();
+              const lr = last.getBoundingClientRect();
+              return { scrollTop: el.scrollTop, end: er.bottom - lr.bottom, h: lr.height };
+            });
+            assert.ok(viewerBottom.scrollTop > 0 && viewerBottom.h > 0 && viewerBottom.end >= -1, `dp:${plat}:${w}x${h}:${theme} viewer bottom ${JSON.stringify(viewerBottom)}`);
+            if (w === 400) {
+              const body = viewer.locator(".naraPreviewBody");
+              const strip = f.locator(".naraPreviewFileStrip");
+              await strip.getByRole("button", { name: "노트북" }).click();
+              assert.ok(await body.evaluate(n => n.scrollTop <= 1), `dp:${theme} changed file starts at top`);
+              await strip.getByRole("button", { name: "HTML" }).click();
+              const source = viewer.getByTestId("file-viewer-mode-source");
+              const find = viewer.getByTestId("file-viewer-find-input");
+              await source.click();
+              await find.dispatchEvent("compositionstart");
+              await viewer.getByTestId("file-viewer-mode-preview").click();
+              await source.click();
+              await find.fill("</section>");
+              const hit = viewer.locator('tr[data-match="true"]');
+              assert.ok(await hit.evaluate(row => {
+                const r = row.getBoundingClientRect();
+                return ["pre", ".naraPreviewBody"].every(selector => {
+                  const box = row.closest(selector).getBoundingClientRect();
+                  return r.top >= box.top - 1 && r.bottom <= box.bottom + 1;
+                });
+              }), `dp:${theme} last search result visible after interrupted composition`);
+            }
+            await f.getByTestId("nara-dock-back").click();
+            await p.waitForTimeout(80);
+            assert.deepEqual(await readDockState(f), { expanded: "false", dockVisible: false, chatVisible: true }, `dp:${plat}:${w}x${h}:${theme} back to chat`);
+            const firstBackPos = await f.locator(".app").evaluate(() => {
+              const log = document.querySelector(".historyLog");
+              const lastRow = document.querySelector('.naraPreviewOutRow[data-select-format="svg"]');
+              const lr = lastRow.getBoundingClientRect();
+              const logR = log.getBoundingClientRect();
+              const comp = document.querySelector(".compose textarea").getBoundingClientRect();
+              return {
+                scrollTop: log.scrollTop,
+                rowEnd: logR.bottom - lr.bottom,
+                rowVisible: lr.height > 0,
+                composerBottom: window.innerHeight - comp.bottom,
+                composerH: comp.height,
+              };
+            });
+            assert.ok(firstBackPos.scrollTop > 0 && firstBackPos.rowVisible && firstBackPos.rowEnd >= -1, `dp:${plat}:${w}x${h}:${theme} initial back shows bottom ${JSON.stringify(firstBackPos)}`);
+            assert.ok(firstBackPos.composerH >= 20 && firstBackPos.composerBottom >= -1, `dp:${plat}:${w}x${h}:${theme} composer bottom ${JSON.stringify(firstBackPos)}`);
+            if (plat === "web" && w === 640) {
+              const threadToggle = f.locator(".titlebar .threadButton");
+              await threadToggle.click();
+              await p.waitForTimeout(60);
+              assert.deepEqual(await readDockState(f), { expanded: "true", dockVisible: true, chatVisible: false }, `dp:640:${theme} thread toggle open`);
+              await threadToggle.click();
+              await p.waitForTimeout(60);
+              assert.deepEqual(await readDockState(f), { expanded: "false", dockVisible: false, chatVisible: true }, `dp:640:${theme} thread toggle close`);
+            }
+            const composer = f.getByLabel("메시지", { exact: true });
+            await composer.fill("좁은 창 초안 유지 확인");
+            const midScroll = await f.locator(".historyLog").evaluate(el => {
+              const targetTop = Math.min(220, Math.max(40, Math.floor((el.scrollHeight - el.clientHeight) / 2)));
+              el.scrollTop = targetTop;
+              el.dispatchEvent(new Event("scroll"));
+              return el.scrollTop;
+            });
+            assert.ok(midScroll > 0, `dp:${plat}:${w}x${h}:${theme} midScroll > 0`);
+            await f.locator('.naraPreviewOutRow[data-select-format="html"]').evaluate(b => b.click());
+            assert.deepEqual(await readDockState(f), { expanded: "true", dockVisible: true, chatVisible: false }, `dp:${plat}:${w}x${h}:${theme} open html`);
+            await f.locator(".naraPreviewFileStrip").getByRole("button", { name: "차트" }).click();
+            await f.locator(".naraPreviewFileStrip").getByRole("button", { name: "표" }).click();
+            await f.locator(".naraPreviewFileStrip").getByRole("button", { name: "노트북" }).click();
+            assert.ok((await viewer.innerText()).includes("72.7%"), `dp:${plat}:${w}x${h}:${theme} nb 72.7%`);
+            await f.getByTestId("nara-dock-back").click();
+            await p.waitForTimeout(80);
+            const afterMultiBack = await f.locator(".historyLog").evaluate(el => el.scrollTop);
+            assert.ok(Math.abs(afterMultiBack - midScroll) <= 1, `dp:${plat}:${w}x${h}:${theme} narrow multi-file scroll preserved ${midScroll}->${afterMultiBack}`);
+            assert.equal(await composer.inputValue(), "좁은 창 초안 유지 확인", `dp:${plat}:${w}x${h}:${theme} draft after back`);
+          } else {
+            assert.deepEqual(openState, { expanded: "true", dockVisible: true, chatVisible: true }, `dp:${plat}:${w}x${h}:${theme} split dock state`);
+            const boxes = await f.locator(".app").evaluate(() => {
+              const c = document.querySelector(".chat").getBoundingClientRect();
+              const d = document.querySelector(".threadDock").getBoundingClientRect();
+              return { chatW: c.width, chatRight: c.right, dockLeft: d.left, dockW: d.width };
+            });
+            assert.ok(boxes.chatW >= 220 && boxes.dockW >= 300 && boxes.dockLeft >= boxes.chatRight - 1, `dp:${plat}:${w}x${h}:${theme} split ${JSON.stringify(boxes)}`);
+            if (w === 1100 && h === 800) {
+              const label = `dp:${plat}:${w}x${h}:${theme}`;
+              const threadToggle = f.locator(".titlebar .threadButton");
+              await threadToggle.click();
+              await p.waitForTimeout(40);
+              assert.deepEqual(await readDockState(f), { expanded: "false", dockVisible: false, chatVisible: true }, `${label} close dock`);
+              const fileList = f.getByTestId("desktop-preview-file-list");
+              await fileList.scrollIntoViewIfNeeded();
+              await fileList.getByRole("button", { name: /poster-channel-chart\.json/ }).click();
+              await p.waitForTimeout(40);
+              assert.deepEqual(await readDockState(f), { expanded: "true", dockVisible: true, chatVisible: true }, `${label} click file opens dock synced`);
+              await threadToggle.click();
+              await p.waitForTimeout(40);
+              assert.deepEqual(await readDockState(f), { expanded: "false", dockVisible: false, chatVisible: true }, `${label} close dock first click`);
+              await fileList.getByRole("button", { name: /poster-apply\.html/ }).click();
+              await p.waitForTimeout(40);
+              assert.deepEqual(await readDockState(f), { expanded: "true", dockVisible: true, chatVisible: true }, `${label} reopen html`);
+              assert.ok((await viewer.innerText()).includes("현장 수령 · 연남 생활문화센터 2층 안내 데스크"), `${label} html preview parity`);
+              const composer = f.getByLabel("메시지", { exact: true });
+              const draftText = "인쇄소 넘기기 전 도련 3mm 확인";
+              await composer.fill(draftText);
+              const log = f.locator(".historyLog");
+              const savedScroll = await log.evaluate(el => {
+                const targetTop = Math.min(140, Math.max(24, Math.floor((el.scrollHeight - el.clientHeight) / 2)));
+                el.scrollTop = targetTop;
+                el.dispatchEvent(new Event("scroll"));
+                return el.scrollTop;
+              });
+              assert.ok(savedScroll > 0, `${label} scroll > 0`);
+              assert.equal(await viewer.locator("script, iframe, object, embed").count(), 0, `${label} html no active`);
+              const sourceBtn = viewer.getByTestId("file-viewer-mode-source");
+              await sourceBtn.click();
+              await f.locator(".htmlResult pre").waitFor();
+              assert.equal(await sourceBtn.evaluate(n => document.activeElement === n), true, `${label} focus stays on source btn`);
+              assert.equal(await viewer.locator(".naraPreviewNotice").isVisible(), false, `${label} notice hidden in source`);
+              const findInput = viewer.getByTestId("file-viewer-find-input");
+              const imeDetached = await findInput.evaluate(n => {
+                n.focus();
+                n.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+                n.value = "시";
+                n.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertCompositionText", data: "시", isComposing: true }));
+                const detached = !n.isConnected;
+                n.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "시" }));
+                return detached;
+              });
+              assert.equal(imeDetached, false, `${label} IME input not detached`);
+              await findInput.fill("</section>");
+              assert.equal(await viewer.getByTestId("file-viewer-find-count").innerText(), "1 / 1", `${label} find last tag`);
+              const lastHit = await viewer.locator(".naraPreviewSourcePre").evaluate(pre => {
+                const row = pre.querySelector('tr[data-match="true"]');
+                const pr = pre.getBoundingClientRect();
+                const rr = row.getBoundingClientRect();
+                return {
+                  scrollTop: pre.scrollTop,
+                  scrollHeight: pre.scrollHeight,
+                  clientHeight: pre.clientHeight,
+                  inView: rr.top >= pr.top - 1 && rr.bottom <= pr.bottom + 1,
+                };
+              });
+              assert.ok(lastHit.scrollTop > 0 && lastHit.inView, `${label} last hit scrolled into view ${JSON.stringify(lastHit)}`);
+              await findInput.fill("<tr>");
+              assert.match(await viewer.getByTestId("file-viewer-find-count").innerText(), /^1 \/ [2-9]\d*$/, `${label} multi hit`);
+              const nextBtn = viewer.getByRole("button", { name: "다음 일치" });
+              await nextBtn.click();
+              assert.match(await viewer.getByTestId("file-viewer-find-count").innerText(), /^2 \/ [2-9]\d*$/, `${label} next hit`);
+              assert.equal(await nextBtn.evaluate(n => document.activeElement === n), true, `${label} focus stays on next btn`);
+              const preScrollBeforeCopy = await viewer.locator(".naraPreviewSourcePre").evaluate(pre => {
+                pre.scrollTop = pre.scrollHeight;
+                return pre.scrollTop;
+              });
+              await viewer.getByTestId("desktop-preview-copy").click();
+              await findInput.focus();
+              await p.waitForTimeout(1650);
+              const afterCopy = await viewer.locator(".naraPreviewSourcePre").evaluate(pre => pre.scrollTop);
+              assert.ok(Math.abs(afterCopy - preScrollBeforeCopy) <= 1, `${label} copy timer keeps pre scroll ${preScrollBeforeCopy}->${afterCopy}`);
+              assert.equal(await findInput.evaluate(n => document.activeElement === n), true, `${label} copy timer keeps find focus`);
+              await viewer.getByTestId("desktop-preview-expand").click();
+              await f.locator(".previewLarge").waitFor();
+              await p.keyboard.press("Escape");
+              await f.locator(".previewLarge").waitFor({ state: "hidden" });
+              const focusedAfterEsc = await f.locator(".app").evaluate(() =>
+                document.activeElement?.hasAttribute("data-fv-expand")
+              );
+              assert.equal(focusedAfterEsc, true, `${label} esc focus restore`);
+              const scrollAfterViewerOps = await log.evaluate(el => el.scrollTop);
+              assert.ok(Math.abs(scrollAfterViewerOps - savedScroll) <= 1, `${label} viewer ops scroll preserved ${savedScroll}->${scrollAfterViewerOps}`);
+              await fileList.scrollIntoViewIfNeeded();
+              const fileSwitchScroll = await log.evaluate(el => el.scrollTop);
+              await fileList.getByRole("button", { name: /poster-channel-chart\.json/ }).click();
+              assert.ok((await viewer.innerText()).includes("72.7%"), `${label} chart 72.7%`);
+              const chartBar = viewer.getByRole("button", { name: /뉴스레터 링크/ });
+              await chartBar.click();
+              assert.ok((await viewer.locator(".naraPreviewChartNote").innerText()).includes("뉴스레터 링크"), `${label} chart select`);
+              assert.equal(await chartBar.evaluate(n => document.activeElement === n), true, `${label} chart bar keeps focus`);
+              await viewer.getByTestId("file-viewer-mode-source").click();
+              assert.ok((await viewer.locator("pre").innerText()).includes('"value": 72.7'), `${label} chart source`);
+              await fileList.getByRole("button", { name: /poster-registrations\.csv/ }).click();
+              assert.ok((await viewer.innerText()).includes("=SUM(D2:D5)"), `${label} csv formula text`);
+              const tsvBtn = viewer.getByRole("button", { name: "TSV", exact: true });
+              await tsvBtn.click();
+              assert.equal(await viewer.locator(".naraPreviewFileName").innerText(), "poster-registrations.tsv", `${label} tsv name`);
+              assert.equal(await tsvBtn.evaluate(n => document.activeElement === n), true, `${label} tsv btn keeps focus`);
+              const dialectStyles = await viewer.locator(".naraPreviewTableBar").evaluate(bar => {
+                const csv = bar.querySelector('[data-table-dialect="csv"]');
+                const tsv = bar.querySelector('[data-table-dialect="tsv"]');
+                return {
+                  csvBg: getComputedStyle(csv).backgroundColor,
+                  tsvBg: getComputedStyle(tsv).backgroundColor,
+                  tsvH: tsv.getBoundingClientRect().height,
+                };
+              });
+              assert.notEqual(dialectStyles.csvBg, dialectStyles.tsvBg, `${label} csv/tsv active style distinct`);
+              assert.ok(dialectStyles.tsvH >= 27.5, `${label} tsv height >= 28`);
+              await viewer.getByTestId("file-viewer-mode-source").click();
+              assert.ok((await viewer.locator("pre").innerText()).includes("\t"), `${label} tsv tabs`);
+              await fileList.getByRole("button", { name: /poster-launch-brief\.md/ }).click();
+              assert.ok((await viewer.innerText()).includes("72.7%"), `${label} md 72.7%`);
+              await fileList.getByRole("button", { name: /poster-analysis\.ipynb/ }).click();
+              const nbText = await viewer.innerText();
+              const savedChart = await viewer.getByRole("img", { name: "저장된 노트북 수량 확인 막대" }).evaluate(n => n.outerHTML);
+              assert.ok(nbText.includes("저장된 결과만 보여 줘요") && nbText.includes("72.7%"), `${label} nb 72.7%`);
+              assert.equal(await viewer.getByRole("button", { name: /실행|Run/ }).count(), 0, `${label} nb no run`);
+              await viewer.getByTestId("file-viewer-mode-source").click();
+              const nbSource = (await viewer.locator("pre .lc").allTextContents()).join("\n");
+              const nbOutputs = JSON.parse(nbSource).cells.flatMap(cell => cell.outputs ?? []);
+              assert.equal(nbOutputs.find(out => out.data?.["image/svg+xml"])?.data["image/svg+xml"].join(""), savedChart, `${label} saved notebook figure`);
+              assert.ok(nbSource.includes('"nbformat": 4') && nbSource.includes("image/svg+xml") && nbSource.includes("approved = sum(r[3]"), `${label} nb source parity`);
+              await fileList.getByRole("button", { name: /poster-v2\.svg/ }).click();
+              assert.equal(await viewer.locator("svg script").count(), 0, `${label} svg no script`);
+              const zoomInBtn = viewer.getByRole("button", { name: "배율 확대", exact: true });
+              await zoomInBtn.click();
+              assert.ok((await viewer.innerText()).includes("125%"), `${label} svg zoom`);
+              assert.equal(await zoomInBtn.evaluate(n => document.activeElement === n), true, `${label} svg zoom keeps focus`);
+              await viewer.getByRole("button", { name: "화면에 맞추기", exact: true }).click();
+              assert.ok((await viewer.innerText()).includes("100%"), `${label} svg reset`);
+              await f.locator(".app").evaluate(() => {
+                Object.defineProperty(navigator, "clipboard", {
+                  configurable: true,
+                  value: { writeText: () => Promise.reject(new Error("denied")) },
+                });
+                document.execCommand = () => false;
+              });
+              await viewer.getByTestId("desktop-preview-expand").click();
+              const expViewer = f.getByTestId("desktop-preview-expanded");
+              await expViewer.waitFor();
+              await expViewer.getByTestId("desktop-preview-copy").click();
+              const toastInDialog = await f.locator(".app").evaluate(() => {
+                const dlg = document.querySelector(".naraPreviewDialog");
+                const t = document.querySelector('[data-testid="desktop-preview-toast"]');
+                return { inDialog: Boolean(dlg && t && dlg.contains(t)), hidden: t?.hidden, text: t?.textContent };
+              });
+              assert.equal(toastInDialog.inDialog, true, `${label} toast mounted inside open dialog`);
+              assert.equal(toastInDialog.hidden, false, `${label} toast visible in dialog`);
+              assert.equal(toastInDialog.text, "복사할 수 없어요. 원문에서 직접 선택해 주세요.", `${label} copy fail toast`);
+              assert.equal(await expViewer.getByTestId("desktop-preview-copy").getAttribute("data-copied"), "false", `${label} copy fail state`);
+              await f.getByTestId("desktop-preview-restore").click();
+              await f.locator(".previewLarge").waitFor({ state: "hidden" });
+              const focusedAfterRestore = await f.locator(".app").evaluate(() =>
+                document.activeElement?.hasAttribute("data-fv-expand")
+              );
+              assert.equal(focusedAfterRestore, true, `${label} restore focus`);
+              assert.equal(await composer.inputValue(), draftText, `${label} draft preserved`);
+              const afterScroll = await log.evaluate(el => el.scrollTop);
+              assert.ok(Math.abs(afterScroll - fileSwitchScroll) <= 1, `${label} scroll preserved ${fileSwitchScroll}->${afterScroll}`);
+            }
+          }
+          checks++;
+        }
+
+        await p.setViewportSize({ width: 1200, height: 920 });
+        const uResize = new URL(target);
+        uResize.search = new URLSearchParams({
+          screen: "desktopPreview",
+          platform: "web",
+          layout: "b",
+          theme,
+          size: "1100x800",
+        }).toString();
+        await p.goto(uResize.href);
+        const rf = p.frameLocator("iframe");
+        const rViewer = rf.getByTestId("desktop-preview-viewer");
+        await rViewer.waitFor();
+        await rf.getByTestId("desktop-preview-file-list").getByRole("button", { name: /poster-analysis\.ipynb/ }).click();
+        assert.equal(await rViewer.getAttribute("data-format"), "notebook", `dp:resizeA:${theme} init nb`);
+        const rComposer = rf.getByLabel("메시지", { exact: true });
+        await rComposer.fill("리사이즈 초안 유지");
+        const rScroll = await rf.locator(".historyLog").evaluate(el => {
+          el.scrollTop = 160;
+          el.dispatchEvent(new Event("scroll"));
+          return el.scrollTop;
+        });
+        await p.evaluate(() => {
+          const iframe = document.querySelector("iframe");
+          iframe.style.width = "720px";
+          iframe.style.height = "640px";
+          iframe.contentWindow.dispatchEvent(new Event("resize"));
+        });
+        await p.waitForTimeout(80);
+        assert.deepEqual(await readDockState(rf), { expanded: "true", dockVisible: true, chatVisible: true }, `dp:resizeA:${theme} 720 keeps side-by-side open`);
+        await p.evaluate(() => {
+          const iframe = document.querySelector("iframe");
+          iframe.style.width = "640px";
+          iframe.style.height = "540px";
+          iframe.contentWindow.dispatchEvent(new Event("resize"));
+        });
+        await p.waitForTimeout(80);
+        assert.deepEqual(await readDockState(rf), { expanded: "true", dockVisible: true, chatVisible: false }, `dp:resizeA:${theme} 640 single preview`);
+        await p.evaluate(() => {
+          const iframe = document.querySelector("iframe");
+          iframe.style.width = "1100px";
+          iframe.style.height = "800px";
+          iframe.contentWindow.dispatchEvent(new Event("resize"));
+        });
+        await p.waitForTimeout(100);
+        assert.deepEqual(await readDockState(rf), { expanded: "true", dockVisible: true, chatVisible: true }, `dp:resizeA:${theme} wide restores dock`);
+        assert.equal(await rViewer.getAttribute("data-format"), "notebook", `dp:resizeA:${theme} wide keeps nb`);
+        assert.equal(await rComposer.inputValue(), "리사이즈 초안 유지", `dp:resizeA:${theme} wide keeps draft`);
+        const rScrollAfterA = await rf.locator(".historyLog").evaluate(el => el.scrollTop);
+        assert.ok(Math.abs(rScrollAfterA - rScroll) <= 1, `dp:resizeA:${theme} wide keeps scroll ${rScroll}->${rScrollAfterA}`);
+
+        await rf.locator(".titlebar .threadButton").click();
+        await p.waitForTimeout(50);
+        assert.deepEqual(await readDockState(rf), { expanded: "false", dockVisible: false, chatVisible: true }, `dp:resizeClosed:${theme} closed at 1100`);
+        await p.evaluate(() => {
+          const iframe = document.querySelector("iframe");
+          iframe.style.width = "640px";
+          iframe.style.height = "540px";
+          iframe.contentWindow.dispatchEvent(new Event("resize"));
+        });
+        await p.waitForTimeout(80);
+        assert.deepEqual(await readDockState(rf), { expanded: "false", dockVisible: false, chatVisible: true }, `dp:resizeClosed:${theme} stays closed at 640`);
+        await p.evaluate(() => {
+          const iframe = document.querySelector("iframe");
+          iframe.style.width = "1100px";
+          iframe.style.height = "800px";
+          iframe.contentWindow.dispatchEvent(new Event("resize"));
+        });
+        await p.waitForTimeout(80);
+        checks++;
+
+        await rf.getByTestId("desktop-preview-file-list").getByRole("button", { name: /poster-v2\.svg/ }).evaluate(b => b.click());
+        assert.equal(await rViewer.getAttribute("data-format"), "svg", `dp:resizeB:${theme} init svg`);
+        await rComposer.fill("재생성 초안 유지");
+        const rScrollB = await rf.locator(".historyLog").evaluate(el => {
+          el.scrollTop = 150;
+          el.dispatchEvent(new Event("scroll"));
+          return el.scrollTop;
+        });
+        await rViewer.getByTestId("desktop-preview-expand").click();
+        await rf.getByTestId("desktop-preview-expanded").waitFor();
+        await p.evaluate(() => {
+          const iframe = document.querySelector("iframe");
+          iframe.style.width = "500px";
+          iframe.style.height = "400px";
+          iframe.contentWindow.dispatchEvent(new Event("resize"));
+        });
+        await rf.locator(".phone").waitFor();
+        assert.equal(await rf.locator(".app").count(), 0, `dp:resizeB:${theme} phone unmounts app`);
+        const escSwallowedOnPhone = await rf.locator(".phone").evaluate(() => {
+          const ev = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+          window.dispatchEvent(ev);
+          return ev.defaultPrevented;
+        });
+        assert.equal(escSwallowedOnPhone, false, `dp:resizeB:${theme} escape not swallowed on phone`);
+        await p.evaluate(() => {
+          const iframe = document.querySelector("iframe");
+          iframe.style.width = "1100px";
+          iframe.style.height = "800px";
+          iframe.contentWindow.dispatchEvent(new Event("resize"));
+        });
+        await rf.getByTestId("desktop-preview-expanded").waitFor();
+        await p.waitForTimeout(100);
+        const focusedCloseOnRemount = await rf.locator(".app").evaluate(() =>
+          document.activeElement?.hasAttribute("data-fv-close-expand")
+        );
+        assert.equal(focusedCloseOnRemount, true, `dp:resizeB:${theme} remount expanded focuses close`);
+        await rf.getByTestId("desktop-preview-restore").click();
+        await rf.locator(".previewLarge").waitFor({ state: "hidden" });
+        assert.equal(await rViewer.getAttribute("data-format"), "svg", `dp:resizeB:${theme} remount keeps svg`);
+        assert.equal(await rComposer.inputValue(), "재생성 초안 유지", `dp:resizeB:${theme} remount keeps draft`);
+        const rScrollAfterB = await rf.locator(".historyLog").evaluate(el => el.scrollTop);
+        assert.ok(Math.abs(rScrollAfterB - rScrollB) <= 1, `dp:resizeB:${theme} remount keeps scroll ${rScrollB}->${rScrollAfterB}`);
+        await rViewer.getByRole("button", { name: "배율 확대", exact: true }).click();
+        assert.ok((await rViewer.innerText()).includes("125%"), `dp:resizeB:${theme} single click zoom 125% no dup handler`);
+        assert.ok(!(await rViewer.innerText()).includes("150%"), `dp:resizeB:${theme} no double zoom`);
+        checks++;
+      }
+    } finally {
+      await p.close();
+    }
+    return checks;
+  };
   if (mode === "focused" && query === "pair") {
     const target = new URL("Nara-설정-비교.html", catalog);
     const { rows } = await index.evaluate(() => ({ rows: map }));
@@ -2870,6 +3326,30 @@ try {
         scope: "focused-screen",
         fullCheckPassed: false,
         target: "menus",
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [summarizeError(error)],
+      }));
+      process.exitCode = 1;
+    }
+  } else if (hasFocusedTarget && query === "desktopPreview") {
+    try {
+      const checks = await verifyDesktopPreview();
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: "desktopPreview",
+        themes,
+        executedRuns: checks,
+        skipped: ["sizes", "routes", "unrelated-screens"],
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [],
+      }));
+    } catch (error) {
+      console.error(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: "desktopPreview",
         elapsedMs: Math.round(performance.now() - startedAt),
         failures: [summarizeError(error)],
       }));
@@ -3043,6 +3523,9 @@ try {
       await runPendingQueue(pending, actionChecks, () => {
         executedRuns++;
       });
+      if (matchedScreens.has("rendered")) {
+        executedRuns += await verifyDesktopPreview();
+      }
       for (const actionKey of specialActions) {
         if (matchedScreens.has(actionKey)) {
           assert.ok(actionChecks[actionKey] >= themes.length, `${actionKey} 검증이 두 테마에서 실행되지 않았습니다: ${actionChecks[actionKey]}`);
@@ -3093,7 +3576,7 @@ try {
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1755);
+    assert.equal(screens.length, 1757);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -4083,6 +4566,7 @@ try {
     if (!mode) {
       await verifyMenus();
       await verifyGallery();
+      await verifyDesktopPreview();
       await verifyPmWorkTasks();
     }
     assert.deepEqual(errors, []);

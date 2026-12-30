@@ -610,6 +610,7 @@ final class HostSwitchIsolationTests: XCTestCase {
         let queryItems = try XCTUnwrap(URLComponents(string: "https://example.test/api/usage/report?\(query)")?.queryItems)
         let fromString = try XCTUnwrap(queryItems.first { $0.name == "from" }?.value)
         let toString = try XCTUnwrap(queryItems.first { $0.name == "to" }?.value)
+        XCTAssertEqual(queryItems.first { $0.name == "tzOffsetMinutes" }?.value, String(calendar.timeZone.secondsFromGMT(for: now) / 60))
         XCTAssertEqual(fromString, "2026-10-25")
         XCTAssertEqual(toString, "2026-12-25")
 
