@@ -1803,6 +1803,10 @@ pub async fn handle(
                                 std::sync::Mutex<Option<(AccountProbeSnapshot, bool, bool)>>,
                             > = std::sync::Arc::new(std::sync::Mutex::new(None));
                             let probe_result_cell_run = std::sync::Arc::clone(&probe_result_cell);
+                            let defer_quota_refresh_cell =
+                                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let defer_quota_refresh_run =
+                                std::sync::Arc::clone(&defer_quota_refresh_cell);
                             let acc_for_probe = acc.clone();
                             let secrets_for_probe = secrets.clone();
                             let probe_started = now_iso();
@@ -1895,7 +1899,21 @@ pub async fn handle(
                                                     )
                                                     .await
                                                 {
-                                                    let quota_fresh = if route_out
+                                                    let will_bump_gen = route_out
+                                                        .snapshot
+                                                        .effective_verification_state()
+                                                        == "verified"
+                                                        && route_out
+                                                            .snapshot
+                                                            .auth_generation
+                                                            .is_some_and(|g| g > acc_gen);
+                                                    let quota_fresh = if will_bump_gen {
+                                                        defer_quota_refresh_run.store(
+                                                            true,
+                                                            std::sync::atomic::Ordering::Release,
+                                                        );
+                                                        None
+                                                    } else if route_out
                                                         .snapshot
                                                         .effective_verification_state()
                                                         == "verified"
@@ -2003,12 +2021,11 @@ pub async fn handle(
                                 .is_some_and(|(s, _, _)| s.auth_state == "ready");
                             let mut effective_acc_gen = acc_gen;
                             let mut acc = acc;
-                            let final_ok = match captured {
+                            let mut final_ok = match captured {
                                 Some((_, ok, false)) => ok,
                                 other if !epoch_current => other.is_some_and(|(_, ok, _)| ok),
                                 other => {
-                                    if refresh_token
-                                        && let Some((ref snap, _, _)) = other
+                                    if let Some((ref snap, _, _)) = other
                                         && snap.effective_verification_state() == "verified"
                                         && let Some(target_gen) = snap.auth_generation
                                         && target_gen > acc_gen
@@ -2029,6 +2046,13 @@ pub async fn handle(
                                         {
                                             effective_acc_gen = next_gen;
                                             ctx.state.auth_checks.sync_generation(&acc_id, next_gen);
+                                            if let Some(p) = resolved {
+                                                p.sync_account_auth_generation(
+                                                    ctx.data_dir,
+                                                    &acc_id,
+                                                    next_gen,
+                                                );
+                                            }
                                             if let Some(obj) = acc.as_object_mut() {
                                                 obj.insert(
                                                     "authGeneration".to_string(),
@@ -2138,6 +2162,27 @@ pub async fn handle(
                                     ok
                                 }
                             };
+                            if final_ok
+                                && defer_quota_refresh_cell
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                && let Some(provider) = resolved
+                            {
+                                let deferred_fresh =
+                                    refresh_account_quota(provider, &acc, ctx, manual_refresh)
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                if deferred_fresh == Some(true)
+                                    && is_ready
+                                    && let Some(mut stored) =
+                                        read_probes_map(ctx.data_dir).remove(&acc_id)
+                                    && stored.auth_generation == Some(effective_acc_gen)
+                                {
+                                    stored.quota_status = Some("ok".to_string());
+                                    persist_probe_entry(ctx.data_dir, &acc_id, &stored);
+                                }
+                                final_ok = final_ok && deferred_fresh != Some(false);
+                            }
                             if final_ok
                                 && is_ready
                                 && let Some(provider) = resolved

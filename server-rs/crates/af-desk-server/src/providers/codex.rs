@@ -734,6 +734,19 @@ impl ProviderAdapter for CodexAdapter {
         super::codex_auth::global_codex_coordinator().clear_account_state(data_dir, account_id);
     }
 
+    fn sync_account_auth_generation(
+        &self,
+        data_dir: &Path,
+        account_id: &str,
+        auth_generation: i64,
+    ) {
+        super::codex_auth::global_codex_coordinator().sync_generation(
+            data_dir,
+            account_id,
+            auth_generation,
+        );
+    }
+
     async fn probe_account_identity(
         &self,
         ctx: &super::AccountIdentityProbeContext<'_>,

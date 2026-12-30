@@ -2404,6 +2404,8 @@ pub fn check_queued_turn_policy(check: QueuedTurnPolicyCheck<'_>) -> Result<(), 
         check.session,
         &autonomy,
     );
+    let policy_account =
+        crate::policy_shadow::precheck_account(check.db, check.provider, check.account_id);
     crate::policy_shadow::enforce_provider_policy_for_parent(
         crate::policy_shadow::ProviderPolicyParams {
             db: check.db,
@@ -2413,11 +2415,7 @@ pub fn check_queued_turn_policy(check: QueuedTurnPolicyCheck<'_>) -> Result<(), 
             project_paused: check.project_paused,
             requested_provider: check.provider,
             requested_model: check.model,
-            requested_account: crate::policy_shadow::precheck_account(
-                check.db,
-                check.provider,
-                check.account_id,
-            ),
+            requested_account: policy_account,
             account_ready: true,
             backup_accounts: Vec::new(),
             write_targets,
@@ -2428,7 +2426,14 @@ pub fn check_queued_turn_policy(check: QueuedTurnPolicyCheck<'_>) -> Result<(), 
             check.session.parent_session_id.as_deref(),
         ),
     )
-    .map_err(crate::policy_shadow::stop_deny_db_error)?;
+    .map_err(|reason| {
+        crate::policy_shadow::stop_deny_db_error_for_account(
+            check.db,
+            check.provider,
+            policy_account,
+            reason,
+        )
+    })?;
     if !check.session.is_af_bound()
         && check
             .provider_update
