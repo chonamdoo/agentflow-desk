@@ -15,6 +15,7 @@ import { ScrollToEndPill } from "@/components/ui/scroll-to-end-pill";
 import { TurnJumpRail } from "@/components/ui/turn-jump-rail";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
+import { readPmConversationScroll, writePmConversationScroll } from "@/lib/pm-work-tasks";
 import type { EarlierTurns } from "@/lib/queries";
 import { jumpToEnd, observeScrollEnd } from "@/lib/scroll-to-end";
 import type { TranscriptState } from "@/lib/transcript/reducer";
@@ -81,6 +82,7 @@ export function Transcript({
   hiddenDecisionBlocksByMessage,
   hideTurnRail = false,
   disableDesktopFallback = false,
+  preserveScroll = false,
   className,
   contentClassName,
 }: {
@@ -104,6 +106,7 @@ export function Transcript({
   hiddenDecisionBlocksByMessage?: ReadonlyMap<string, ReadonlySet<string>>;
   hideTurnRail?: boolean;
   disableDesktopFallback?: boolean;
+  preserveScroll?: boolean;
   className?: string;
   contentClassName?: string;
 }) {
@@ -297,6 +300,12 @@ export function Transcript({
       scroller.addEventListener("touchstart", onManualInteract, { passive: true });
       scroller.addEventListener("pointerdown", onManualInteract, { passive: true });
       return () => {
+        if (preserveScroll) {
+          writePmConversationScroll(sessionId, threadId, {
+            scrollTop: scroller.scrollTop,
+            atEnd: stick.current,
+          });
+        }
         stopObserving?.();
         scroller.removeEventListener("wheel", onManualInteract);
         scroller.removeEventListener("touchstart", onManualInteract);
@@ -319,14 +328,31 @@ export function Transcript({
         setScrollEl(null);
       };
     },
-    [cancelPendingRailAlign],
+    [cancelPendingRailAlign, preserveScroll, sessionId, threadId],
   );
 
-  // Jump to the end on first render of a thread, unless it opens at a search hit.
   useLayoutEffect(() => {
     void threadId;
     const targetId = focusItemIdRef.current;
     if (targetId && rowIndexOfItem(rowsRef.current, targetId) !== -1) return;
+    if (preserveScroll) {
+      const saved = readPmConversationScroll(sessionId, threadId);
+      if (saved && !saved.atEnd) {
+        stick.current = false;
+        const restore = () => {
+          if (stick.current) return;
+          const el = scrollRef.current;
+          if (el) el.scrollTop = saved.scrollTop;
+        };
+        restore();
+        const frame = requestAnimationFrame(restore);
+        const timer = setTimeout(restore, 120);
+        return () => {
+          cancelAnimationFrame(frame);
+          clearTimeout(timer);
+        };
+      }
+    }
     stick.current = true;
     const snap = () => {
       if (!stick.current) return;
@@ -336,7 +362,7 @@ export function Transcript({
     requestAnimationFrame(snap);
     const t = setTimeout(snap, 120);
     return () => clearTimeout(t);
-  }, [threadId]);
+  }, [preserveScroll, sessionId, threadId]);
 
   // Open at the search hit once its row exists: stop following the end, then centre it.
   useLayoutEffect(() => {
@@ -535,6 +561,12 @@ export function Transcript({
           if (stick.current) {
             suppressAutoloadRef.current = false;
             updateHasNewResponse(false);
+          }
+          if (preserveScroll) {
+            writePmConversationScroll(sessionId, threadId, {
+              scrollTop: el.scrollTop,
+              atEnd: stick.current,
+            });
           }
           scheduleActiveTurnSync();
           // Not while a search hit is being centred: it may sit near the top.

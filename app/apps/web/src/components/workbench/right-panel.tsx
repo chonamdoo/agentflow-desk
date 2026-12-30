@@ -27,16 +27,24 @@ import {
   NaraRightStack,
   useNaraPipStore,
 } from "@/components/nara";
+import { PmWorkTasksPanel } from "@/components/orchestration/pm-work-tasks-panel";
 import { DiffPanel, FilesPanel } from "@/components/on-demand";
 import { HostLocationRow } from "@/components/shell/host-location-row";
 import { HostResourceNote, HostServersSection } from "@/components/shell/host-resources";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { isActive } from "@/lib/format";
 import { resolveHostPressureKind } from "@/lib/host-resources";
 import { useI18n } from "@/lib/i18n";
 import { useLivePollInterval } from "@/lib/live-poll";
 import { useClientDisconnected } from "@/lib/offline-guard";
+import {
+  fetchPmWorkTasks,
+  isWorkTaskSession,
+  pmWorkTasksKeys,
+  resolvePmWorkTasksParentId,
+} from "@/lib/pm-work-tasks";
 import { useProject, useSession, useSessionLookup } from "@/lib/queries";
 import { NARA_TIER_BREAKPOINTS } from "@/lib/responsive-tier";
 import { hasRightPanel, hasSessionPanel, isNotGitRepo } from "@/lib/session-workspace";
@@ -182,6 +190,8 @@ export function SessionRightStack({
   const client = useClient();
   const session = useSession(sessionId);
   const project = useProject(session?.projectId);
+  const pmWorkTasksAvailable = isCapabilityAvailable(useCapabilities(), "sessions.pm_work_tasks");
+  const pmWorkParentId = pmWorkTasksAvailable ? resolvePmWorkTasksParentId(session) : null;
   const hasWorkbench = hasRightPanel(session);
   const openRightTab = useLayoutStore((s) => s.openRightTab);
   const offline = useClientDisconnected();
@@ -475,27 +485,38 @@ export function SessionRightStack({
     ? `${t(`details.status.${session.status}`)}${session.archivedAt ? t("thread.archivedSuffix") : ""}`
     : null;
   const hostHeaderContent = (
-    <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
-      {sessionStatusLabel && (
-        <div
-          data-testid="overview-session-status"
-          className="flex min-h-8 items-center justify-between gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-2 py-1 text-[length:var(--t-2xs)]"
-        >
-          <span className="text-[var(--fg3)]">{locale === "ko" ? "상태" : "Status"}</span>
-          <span className="truncate font-medium text-[var(--fg)]">{sessionStatusLabel}</span>
-        </div>
-      )}
-      <HostLocationRow projectId={session?.projectId ?? undefined} sessionId={sessionId} />
-      {pressureKind !== null && <HostResourceNote resources={hostResources} variant="stack" />}
-      {showHostSection && (
-        <HostServersSection
-          servers={hostServers}
-          sessionId={sessionId}
-          currentProjectId={session?.projectId ?? undefined}
-          hasWorkbench={hasWorkbench}
-        />
-      )}
-    </section>
+    <>
+      {pmWorkParentId ? (
+        <section data-overview-section="pm-work-tasks">
+          <PmWorkTasksPanel
+            sessionId={pmWorkParentId}
+            activeTaskSessionId={isWorkTaskSession(session) ? sessionId : undefined}
+            variant="rail"
+          />
+        </section>
+      ) : null}
+      <section data-overview-section="host-resources" className="flex flex-col gap-[var(--s2u)]">
+        {sessionStatusLabel && (
+          <div
+            data-testid="overview-session-status"
+            className="flex min-h-8 items-center justify-between gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-2 py-1 text-[length:var(--t-2xs)]"
+          >
+            <span className="text-[var(--fg3)]">{locale === "ko" ? "상태" : "Status"}</span>
+            <span className="truncate font-medium text-[var(--fg)]">{sessionStatusLabel}</span>
+          </div>
+        )}
+        <HostLocationRow projectId={session?.projectId ?? undefined} sessionId={sessionId} />
+        {pressureKind !== null && <HostResourceNote resources={hostResources} variant="stack" />}
+        {showHostSection && (
+          <HostServersSection
+            servers={hostServers}
+            sessionId={sessionId}
+            currentProjectId={session?.projectId ?? undefined}
+            hasWorkbench={hasWorkbench}
+          />
+        )}
+      </section>
+    </>
   );
 
   return (
@@ -589,6 +610,9 @@ export function RightPanel({
   const locale = lang === "ko" ? "ko" : "en";
   const tab = useLayoutStore((s) => s.rightTab);
   const openTab = useLayoutStore((s) => s.openRightTab);
+  const activeRightSessionId = useLayoutStore((s) => s.activeRightSessionId);
+  const rightTabSelectedForSessionId = useLayoutStore((s) => s.rightTabSelectedForSessionId);
+  const pendingExternalRightTab = useLayoutStore((s) => s.pendingExternalRightTab);
   const child = useLayoutStore((s) => s.childThread);
   const sideChat = useLayoutStore((s) => s.sideChat);
   const closeSideChat = useLayoutStore((s) => s.closeSideChat);
@@ -597,11 +621,29 @@ export function RightPanel({
   const setPip = useNaraPipStore((s) => s.setPip);
   const { session: openedSideChat } = useSessionLookup(sideChat?.sessionId);
   const session = useSession(sessionId);
+  const pmWorkTasksAvailable = isCapabilityAvailable(useCapabilities(), "sessions.pm_work_tasks");
+  const pmWorkParentId = pmWorkTasksAvailable ? resolvePmWorkTasksParentId(session) : null;
   const hasWorkbench = hasRightPanel(session);
   const hasDiffAndDetails = hasWorkbench || (allowSessionTabs && hasSessionPanel(session));
   const showChild = Boolean(child && child.sessionId === sessionId);
   const showSideChat = Boolean(sideChat && sideChat.parentSessionId === sessionId);
   const client = useClient();
+  const pmWorkTasksQuery = useQuery({
+    queryKey: pmWorkTasksKeys.list(pmWorkParentId ?? ""),
+    queryFn: ({ signal }) => fetchPmWorkTasks(pmWorkParentId ?? "", signal),
+    enabled: Boolean(pmWorkParentId),
+    retry: false,
+  });
+  const pmWorkTaskCount =
+    pmWorkParentId && pmWorkTasksQuery.data?.sessionId === pmWorkParentId
+      ? pmWorkTasksQuery.data.tasks.length
+      : 0;
+  const hasPmWorkTasksTab = Boolean(
+    pmWorkParentId && (pmWorkTaskCount > 0 || pmWorkTasksQuery.isError),
+  );
+  const selectTab = (nextTab: RightTab) => {
+    openTab(nextTab, sessionId);
+  };
   const modifiedCount = useRightPanelAutoOpen(sessionId, hasWorkbench);
   const [browserOpen, setBrowserOpen] = useState(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -639,6 +681,16 @@ export function RightPanel({
   );
 
   const tabs: { id: RightTab; label: string; icon: LucideIcon; count?: string }[] = [
+    ...(hasPmWorkTasksTab
+      ? [
+          {
+            id: "work-tasks" as const,
+            label: locale === "ko" ? "작업 목록" : "Work tasks",
+            icon: ListChecks,
+            ...(pmWorkTaskCount > 0 ? { count: formatTabCount(pmWorkTaskCount) } : {}),
+          },
+        ]
+      : []),
     {
       id: "diff",
       label: locale === "ko" ? "변경" : "Diff",
@@ -668,19 +720,35 @@ export function RightPanel({
   const visibleTabs = hasWorkbench
     ? tabs
     : showSessionTabs
-      ? tabs.filter((item) => item.id === "diff" || item.id === "details")
-      : [];
-  const validTab = visibleTabs.some((item) => item.id === tab)
-    ? tab
-    : hasDiffAndDetails
-      ? "diff"
-      : "details";
+      ? tabs.filter(
+          (item) => item.id === "work-tasks" || item.id === "diff" || item.id === "details",
+        )
+      : hasPmWorkTasksTab
+        ? tabs.filter((item) => item.id === "work-tasks")
+        : [];
+  const explicitTabSelected =
+    rightTabSelectedForSessionId === sessionId ||
+    (pendingExternalRightTab && activeRightSessionId === null);
+  const preferWorkTasks =
+    hasPmWorkTasksTab &&
+    !explicitTabSelected &&
+    (session?.role === "pm" || isWorkTaskSession(session));
+  const validTab = preferWorkTasks
+    ? "work-tasks"
+    : visibleTabs.some((item) => item.id === tab)
+      ? tab
+      : hasPmWorkTasksTab
+        ? "work-tasks"
+        : hasDiffAndDetails
+          ? "diff"
+          : "details";
+  const hasOtherTabs = hasDiffAndDetails || hasPmWorkTasksTab;
   const active =
     tab === "thread" && showChild
       ? "thread"
-      : showSideChat && (!hasDiffAndDetails || tab === "side-chat")
+      : showSideChat && (!hasOtherTabs || tab === "side-chat")
         ? "side-chat"
-        : !hasDiffAndDetails && showChild
+        : !hasOtherTabs && showChild
           ? "thread"
           : validTab;
 
@@ -746,7 +814,7 @@ export function RightPanel({
           {showSideChat && (
             <TabButton
               active={active === "side-chat"}
-              onClick={() => openTab("side-chat")}
+              onClick={() => selectTab("side-chat")}
               icon={MessageSquareText}
               label={t("sideChat.title")}
             />
@@ -754,7 +822,7 @@ export function RightPanel({
           {showChild && (
             <TabButton
               active={active === "thread"}
-              onClick={() => openTab("thread")}
+              onClick={() => selectTab("thread")}
               icon={Bot}
               label={locale === "ko" ? "서브에이전트" : "Subagent"}
             />
@@ -763,7 +831,7 @@ export function RightPanel({
             <TabButton
               key={item.id}
               active={active === item.id}
-              onClick={() => openTab(item.id)}
+              onClick={() => selectTab(item.id)}
               icon={item.icon}
               label={item.label}
               count={item.count}
@@ -802,6 +870,16 @@ export function RightPanel({
           className="px-[var(--s3u)] pt-[var(--s2u)]"
         />
         <div ref={observeBrowser} className="relative flex min-h-0 flex-1 flex-col">
+          {active === "work-tasks" && pmWorkParentId && (
+            <div className="min-h-0 flex-1 overflow-y-auto p-3 scroll-thin">
+              <PmWorkTasksPanel
+                sessionId={pmWorkParentId}
+                activeTaskSessionId={isWorkTaskSession(session) ? sessionId : undefined}
+                variant="rail"
+                hideHeading
+              />
+            </div>
+          )}
           {active === "diff" && hasDiffAndDetails && <DiffPanel sessionId={sessionId} />}
           {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
           {active === "artifacts" && hasWorkbench && (

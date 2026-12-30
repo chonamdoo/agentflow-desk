@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
+use af_desk_db::conversation_quotes::ConversationWindow;
 use af_desk_db::{
-    COMPOSITION_CHANGED, PAUSED_BY_INTERRUPT, PAUSED_BY_USER, PmAnswerSummary, PmWorkTask,
+    COMPOSITION_CHANGED, DbError, PAUSED_BY_INTERRUPT, PAUSED_BY_USER, PmAnswerSummary, PmWorkTask,
     START_FAILED, SliceState, WorkCompletion, WorkRequestPhase, WorkSessionNotes,
 };
 use af_protocol::FactoryWorkerRefusal;
@@ -13,6 +14,8 @@ use crate::providers::{SkillTransport, SupportedProvider};
 pub const WORK_TASKS_SCHEMA: &str = "desk-work-tasks/1";
 
 const MAX_ACTIVITY_CHARS: usize = 200;
+const MAX_DIRECT_MESSAGES: usize = 8;
+const MAX_DIRECT_CHARS: usize = 2_000;
 const PROVIDER_MCP_UNSUPPORTED: &str = "provider_mcp_unsupported";
 const WORKFLOW_REFUSED: &str = "작업 흐름 파일이 바뀌어 시작하지 않았어요. 파일을 되돌리고 다시 시도해 주세요. 바꾼 흐름을 쓰려면, 다시 할 작업이 둘 이상이면 PM이 새 계획을 내고 다시 승인하고, 하나면 PM에게 다시 시켜 주세요.";
 
@@ -541,7 +544,10 @@ impl WorkSnapshot {
         Some(value)
     }
 
-    pub fn digest(&self) -> Vec<String> {
+    pub fn digest(
+        &self,
+        owner_messages: impl Fn(&str, usize) -> Result<ConversationWindow, DbError>,
+    ) -> Vec<String> {
         self.tasks
             .iter()
             .map(|task| {
@@ -558,16 +564,44 @@ impl WorkSnapshot {
                 if let Some(activity) = self.activity(task, &standing) {
                     line.push_str(&format!(" now=\"{activity}\""));
                 }
-                if let Some(said) = task
-                    .owner_message
-                    .as_ref()
-                    .and_then(|message| one_line(&message.text))
-                {
-                    line.push_str(&format!(" owner_said_in_task=\"{said}\""));
+                if let (Some(_), Some(session)) = (&task.owner_message, &task.session_id) {
+                    let messages = owner_messages(session, MAX_DIRECT_MESSAGES).unwrap_or_default();
+                    append_direct_messages(&mut line, messages);
                 }
                 line
             })
             .collect()
+    }
+}
+
+fn append_direct_messages(line: &mut String, window: ConversationWindow) {
+    let mut remaining = MAX_DIRECT_CHARS;
+    let mut recent = Vec::new();
+    let mut incomplete = window.omitted || window.messages.is_empty();
+    for message in window.messages {
+        let text = af_redact::redact_sensitive_text_untruncated(&message.text);
+        let len = text.chars().count();
+        if len > remaining {
+            incomplete = true;
+            if recent.is_empty() {
+                let head = MAX_DIRECT_CHARS / 2;
+                let tail = MAX_DIRECT_CHARS - head - 1;
+                let mut excerpt = text.chars().take(head).collect::<String>();
+                excerpt.push('…');
+                excerpt.extend(text.chars().skip(len - tail));
+                recent.push(excerpt);
+            }
+            break;
+        }
+        incomplete |= text.trim().is_empty();
+        remaining -= len;
+        recent.push(text);
+    }
+    if incomplete {
+        line.push_str(" owner_messages_incomplete=true");
+    }
+    for text in recent.iter().rev() {
+        line.push_str(&format!(" owner_said_in_task={}", json!(text)));
     }
 }
 

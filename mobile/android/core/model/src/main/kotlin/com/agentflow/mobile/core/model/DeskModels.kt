@@ -629,6 +629,7 @@ data class DeskSnapshot(
     val sessionsPromoteAvailable: Boolean = false,
     val everydaySessions: List<ProjectSessionSummary> = emptyList(),
     val projectlessSessions: List<ProjectSessionSummary> = emptyList(),
+    val pmWorkTasksAvailable: Boolean = false,
 ) {
     val isApprovalFeedAuthoritative: Boolean
         get() = approvalFeedState is ApprovalFeedState.Loaded
@@ -941,7 +942,11 @@ data class ProjectSessionSummary(
     val sessionMode: String? = null,
     val worktreeRemovedAt: String? = null,
     val serviceTier: String? = null,
+    val purpose: String? = null,
 ) {
+    val isWorkTask: Boolean
+        get() = purpose.equals(WORK_TASK_SESSION_PURPOSE, ignoreCase = true)
+
     val isEverydayMode: Boolean
         get() = sessionMode?.trim()?.lowercase() in EVERYDAY_MODES
 
@@ -1324,6 +1329,7 @@ data class ProjectSessionDetail(
     val activeTurnStartedAtEpochMs: Long? = null,
     val limitState: SessionLimitState? = null,
     val turnTiming: TurnTiming? = null,
+    val workTasks: WorkTaskListSnapshot? = null,
 )
 
 @Immutable

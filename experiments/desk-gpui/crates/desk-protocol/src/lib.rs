@@ -55,6 +55,7 @@ pub mod orchestration;
 pub mod parity;
 pub mod personal_assist;
 pub mod personal_connections;
+pub mod pm_work_tasks;
 pub mod provider_accounts;
 pub mod provider_cli_update;
 pub mod pty;
@@ -369,6 +370,13 @@ pub use personal_connections::{
     PersonalWorkflowStep, PersonalWorkflowSummary, accept_verified_personal_response,
     personal_connection_is_current, personal_connector_id, personal_error_label_ko,
     personal_error_reason, validate_google_authorize_url, validate_personal_alias,
+};
+pub use pm_work_tasks::{
+    WORK_TASK_SESSION_PURPOSE, WORK_TASKS_SCHEMA, WorkTaskAttempt, WorkTaskDetailResponse,
+    WorkTaskItem, WorkTaskListResponse, WorkTaskMutationResponse, WorkTaskOption,
+    WorkTaskPmSummary, WorkTaskRequestDetail, WorkTaskRequestSummary, WorkTaskResult,
+    WorkTaskSendContent, WorkTaskStatus, WorkTaskTodo, WorkTaskWaitTarget, WorkTasksRealtimeEvent,
+    is_pm_work_tasks_available,
 };
 pub use provider_accounts::{
     AccountAuthState, AccountIdentitySource, AccountIsolationStatus, AccountLoginCommandResponse,

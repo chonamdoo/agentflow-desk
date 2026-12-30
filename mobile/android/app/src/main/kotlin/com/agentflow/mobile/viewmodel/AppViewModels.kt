@@ -4008,6 +4008,9 @@ class SettingsViewModel @Inject constructor(
     private val approvalsChangedChannel = Channel<Unit>(Channel.CONFLATED)
     val approvalsChanges: Flow<Unit> = approvalsChangedChannel.receiveAsFlow()
 
+    private val workTasksRefreshChannel = Channel<DeskRealtimeEvent.WorkTasksUpdated>(Channel.BUFFERED)
+    val workTasksRefreshSignals: Flow<DeskRealtimeEvent.WorkTasksUpdated> = workTasksRefreshChannel.receiveAsFlow()
+
     private val swarmBatchRefreshLock = Any()
     private val pendingSwarmBatchProjectIds = LinkedHashSet<String>()
     private val swarmBatchRefreshWakeup = Channel<Unit>(Channel.CONFLATED)
@@ -4151,6 +4154,7 @@ class SettingsViewModel @Inject constructor(
                     }
                     is DeskRealtimeEvent.BotApprovalsChanged -> approvalsChangedChannel.trySend(Unit)
                     is DeskRealtimeEvent.SwarmBatchUpdated -> enqueueSwarmBatchRefresh(event.projectId.orEmpty())
+                    is DeskRealtimeEvent.WorkTasksUpdated -> workTasksRefreshChannel.trySend(event)
                     else -> Unit
                 }
             }

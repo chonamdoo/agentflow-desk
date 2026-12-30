@@ -38,6 +38,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.designsystem.components.BotCharacter
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
@@ -145,6 +146,8 @@ fun ChatScreenList(
     latestMessageKey: Any? = null,
     onScrollToEndStateChanged: ((visible: Boolean, scrollToEnd: () -> Unit) -> Unit)? = null,
     onHasNewResponseChanged: ((Boolean) -> Unit)? = null,
+    initialScrollPosition: Pair<Int, Int>? = null,
+    onScrollPositionChanged: ((Int, Int) -> Unit)? = null,
     overlayContent: (@Composable BoxScope.(LazyListState, (Any) -> Int?, () -> Unit) -> Unit)? = null,
     content: LazyListScope.() -> Unit,
 ) {
@@ -176,6 +179,27 @@ fun ChatScreenList(
                 return Offset.Zero
             }
         }
+    }
+    var restoredScrollKey by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(conversationKey, hasMessages, initialScrollPosition, scrollToLatestSignal, focus?.key) {
+        if (conversationKey == null || restoredScrollKey == conversationKey) return@LaunchedEffect
+        val target = initialScrollPosition
+        if (target == null || scrollToLatestSignal > 0 || focus != null) {
+            restoredScrollKey = conversationKey
+            return@LaunchedEffect
+        }
+        if (hasMessages && state.layoutInfo.totalItemsCount > target.first) {
+            follow.onUserScroll()
+            state.scrollToItem(target.first, target.second)
+            restoredScrollKey = conversationKey
+        }
+    }
+    LaunchedEffect(conversationKey, state, onScrollPositionChanged, restoredScrollKey) {
+        val callback = onScrollPositionChanged ?: return@LaunchedEffect
+        if (conversationKey.isNullOrBlank() || restoredScrollKey != conversationKey) return@LaunchedEffect
+        snapshotFlow { state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset }
+            .distinctUntilChanged()
+            .collect { (index, offset) -> callback(index, offset) }
     }
     LaunchedEffect(conversationKey, scrollToLatestSignal) {
         if (scrollToLatestSignal <= 0) return@LaunchedEffect

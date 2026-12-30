@@ -33,9 +33,11 @@ import {
   SessionRightStack,
   useRightPanelAutoOpen,
 } from "@/components/workbench/right-panel";
+import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
 import { visitedConversation } from "@/lib/last-conversation";
 import { useClientDisconnected } from "@/lib/offline-guard";
+import { resolvePmWorkTasksParentId } from "@/lib/pm-work-tasks";
 import { useProject, useSession, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { resolveResponsiveSnapshot } from "@/lib/responsive-tier";
 import { hasOverviewPanel, hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
@@ -456,8 +458,15 @@ function Workspace() {
   }, [desktopExpandedLiveMirror, hasUnifiedThreadHeader, liveSurfaceSessionId]);
   const mobileFullscreenLiveMirror = liveMirrorActive && liveMirrorLayout.mode === "fullscreen";
   const fullscreenLiveMirrorOpen = mobileFullscreenLiveMirror;
+  const pmWorkTasksAvailable = isCapabilityAvailable(useCapabilities(), "sessions.pm_work_tasks");
+  const hasPmWorkTasksContext = Boolean(
+    pmWorkTasksAvailable && resolvePmWorkTasksParentId(currentSession ?? projectChat),
+  );
   const showRightStack = Boolean(
-    panel && !inlineDockOpen && !viewport.phone && (hasDockPanel || layout.rightOpen),
+    panel &&
+      !inlineDockOpen &&
+      !viewport.phone &&
+      (hasDockPanel || hasPmWorkTasksContext || layout.rightOpen),
   );
   const rightOverviewVisible = Boolean(showRightStack && responsive.showRightOverview);
   const syncAutoCollapsedRef = useCallback(

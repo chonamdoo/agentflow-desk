@@ -41,6 +41,7 @@ object SessionDerivedActionMapper {
                 dto.id.startsWith("af:") ||
                 afRun.isNotEmpty() ||
                 (role.isNotEmpty() && !role.equals("agent", ignoreCase = true)) ||
+                dto.purpose.equals(com.agentflow.mobile.core.model.WORK_TASK_SESSION_PURPOSE, ignoreCase = true) ||
                 dto.forkedFrom?.kind.equals("side_chat", ignoreCase = true)
             ) {
                 return@mapNotNull null

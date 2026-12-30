@@ -485,6 +485,15 @@ object DeskRealtimeEventParser {
                 timestampEpochMs = timestampMs,
             )
 
+            "work_tasks" -> DeskRealtimeEvent.WorkTasksUpdated(
+                action = payload.optionalString("action"),
+                projectId = payload.optionalString("projectId"),
+                sessionId = payload.optionalString("sessionId") ?: envelopeSessionId,
+                revision = payload.optionalString("revision"),
+                at = payload.optionalString("at"),
+                timestampEpochMs = timestampMs,
+            )
+
             "personal_assist.style_changed" -> DeskRealtimeEvent.PersonalStyleChanged(timestampMs)
 
             "personal_assist.access_revoked" -> DeskRealtimeEvent.PersonalAccessRevoked(timestampMs)

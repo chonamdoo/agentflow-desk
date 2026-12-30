@@ -1065,6 +1065,8 @@ object DeskMappers {
             cardState = state,
             sessionId = dto.sessionId,
             rawKind = dto.kind,
+            projectId = dto.projectId?.trim()?.takeIf { it.isNotEmpty() },
+            requestId = dto.requestId?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -1123,7 +1125,8 @@ object DeskMappers {
             updatedAtEpochMs = updatedAtEpochMs,
             afRun = resolvedAfRun,
             linkedCardState = resolvedAfRun?.let { afRunCardStates[it] },
-            parentSessionId = dto.forkedFrom?.sessionId?.takeIf { it.isNotBlank() },
+            parentSessionId = dto.parentSessionId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: dto.forkedFrom?.sessionId?.takeIf { it.isNotBlank() },
             forkKind = dto.forkedFrom?.kind?.takeIf { it.isNotBlank() },
             archivedAt = dto.archivedAt?.takeIf { it.isNotBlank() },
             pinnedAt = dto.pinnedAt?.trim()?.takeIf { it.isNotEmpty() },
@@ -1132,6 +1135,7 @@ object DeskMappers {
             sessionMode = dto.sessionMode?.trim()?.takeIf { it.isNotEmpty() },
             worktreeRemovedAt = dto.worktreeRemovedAt?.trim()?.takeIf { it.isNotEmpty() },
             serviceTier = dto.serviceTier?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "standard" },
+            purpose = dto.purpose?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -1168,6 +1172,7 @@ object DeskMappers {
                 dto.status.trim().equals("archived", ignoreCase = true) ||
                 projectId.isNotEmpty() ||
                 dto.id.startsWith("af:") ||
+                dto.purpose.equals(com.agentflow.mobile.core.model.WORK_TASK_SESSION_PURPOSE, ignoreCase = true) ||
                 dto.forkedFrom?.kind.equals("side_chat", ignoreCase = true)
             ) {
                 return@mapNotNull null
@@ -1189,7 +1194,11 @@ object DeskMappers {
         val afRunCardStates = mapAfRunCardStates(af)
         val activeProjects = projects.filter { it.archivedAt.isNullOrBlank() }
         val activeSessions = sessions.filter {
-            it.id.isNotBlank() && it.archivedAt.isNullOrBlank() && !it.status.equals("archived", ignoreCase = true) && !it.projectId.isNullOrBlank()
+            it.id.isNotBlank() &&
+                it.archivedAt.isNullOrBlank() &&
+                !it.status.equals("archived", ignoreCase = true) &&
+                !it.projectId.isNullOrBlank() &&
+                !it.purpose.equals(com.agentflow.mobile.core.model.WORK_TASK_SESSION_PURPOSE, ignoreCase = true)
         }
         val sessionsByProject = activeSessions.groupBy { it.projectId!!.trim() }
         return activeProjects.map { project ->
@@ -1370,6 +1379,7 @@ object DeskMappers {
                 ?: parseInstantMs(activeTurnStartedAt),
             limitState = SessionLimitParser.parse(sessionDto.limitResume, ownTurns.lastOrNull()?.error),
             turnTiming = turnTiming,
+            workTasks = PmWorkTasksMapper.mapListJson(dto.workTasks),
         )
     }
 

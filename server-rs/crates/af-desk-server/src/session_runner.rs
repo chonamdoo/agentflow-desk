@@ -413,6 +413,8 @@ pub fn current_utc_date_instruction() -> String {
     format_utc_date_instruction(chrono::Utc::now().date_naive())
 }
 
+const LEGACY_PM_TASK_GUIDANCE: &str = "Use `start_session` once for one code change, or `plan_slices` with disjoint `ownedPaths`, an `acceptanceCommand`, and self-contained `task` text per slice for two or more code changes awaiting human approval.";
+
 fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
     let resolved_name = project_name
         .map(sanitize_inline_field)
@@ -431,10 +433,11 @@ fn build_pm_role_prompt(project_name: Option<&str>, clean_cwd: &str) -> String {
          Maintain strict engineering discipline: keep tight scope focus without unrelated refactors, delegate clearly, fail fast on invalid assumptions, and verify edge cases and regressions with tests rather than assuming correctness. \
          Make sensible defaults for routine choices and escalate only owner-level decisions (destructive or irreversible actions, external releases or deploys, credentials or spending, or conflicting priorities). \
          Always respond concisely in the user's language (respond in Korean when addressed in Korean). \
-         Use get_project_brief when attached for a project overview. Avoid exploratory file-read loops for simple questions. Answer directly when possible. Use get_project_status for project status and read_worker_digest for worker evidence when attached. \
+         Use get_project_brief, get_project_status, and read_worker_digest only when attached; avoid exploratory file-read loops for simple questions and answer directly when possible. \
          For read-only investigation across four or more files or about 15,000 tokens, use a read-only task only when that tool is attached. \
-         For one code change on a user turn, use start_session once. For two or more independent changes, use plan_slices with disjoint paths and an acceptance command per slice. Write each task as self-contained worker instructions including its paths and acceptance command. Wait for human approval. \
-         Use message_session for an existing worker. Use only tools attached to this turn. \
+         On a direct user turn only, use `start_session`, `plan_slices`, or `message_session` when attached; `message_session` reaches only an existing non-role worker session (never coding cards). \
+         Plan approval never replaces separate per-action owner approval for external sends. \
+         Use only tools attached to this turn. \
          {AGENTFLOW_TOOL_BOUNDARY_INSTRUCTION} \
          {AGENTFLOW_NAMING_INSTRUCTION} \
          {}",
@@ -5721,18 +5724,23 @@ async fn prepare_session_turn_context_with_options(
                         .project_path
                         .as_deref()
                         .map(|p| p.to_string_lossy().into_owned());
-                    let role = build_role_system_prompt(&RolePromptContext {
-                        role: "pm",
-                        project_name: project_meta.project_name.as_deref(),
-                        cwd: pm_workspace_display.as_deref().unwrap_or(cwd),
-                    })
-                    .map(|role| {
-                        if crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir)) {
-                            format!("{role} {}", crate::role_turn_types::PM_WORK_TASKS_GUIDANCE)
-                        } else {
-                            role
-                        }
-                    });
+                    let role =
+                        build_role_system_prompt(&RolePromptContext {
+                            role: "pm",
+                            project_name: project_meta.project_name.as_deref(),
+                            cwd: pm_workspace_display.as_deref().unwrap_or(cwd),
+                        })
+                        .map(|role| {
+                            let mode_guidance =
+                                if crate::capability::pm_work_tasks_enabled_for_data_dir(Some(
+                                    data_dir,
+                                )) {
+                                    crate::role_turn_types::PM_WORK_TASKS_GUIDANCE
+                                } else {
+                                    LEGACY_PM_TASK_GUIDANCE
+                                };
+                            format!("{role} {mode_guidance}")
+                        });
                     (
                         role,
                         project_meta.instructions_dir.clone(),

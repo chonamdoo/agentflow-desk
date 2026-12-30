@@ -1273,7 +1273,18 @@ impl DeskApp {
                         .h(px(nara_layout::ONE_PX))
                         .bg(rgba(palette.line)),
                 )
-            });
+            })
+            .when_some(
+                self.render_pm_work_tasks_rail_section(palette, cx),
+                |col, section| {
+                    col.child(section).child(
+                        div()
+                            .w_full()
+                            .h(px(nara_layout::ONE_PX))
+                            .bg(rgba(palette.line)),
+                    )
+                },
+            );
         let mut has_summary_rows = false;
         let in_conversation = holds_conversation(self.center_mode);
         let data_matches_session =

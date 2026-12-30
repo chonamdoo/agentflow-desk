@@ -1016,7 +1016,7 @@ fn validate_swarm_decision_act_response(
     }
 }
 
-fn validate_swarm_segment<'a>(raw: &'a str, label: &str) -> Result<&'a str, DeskError> {
+pub(crate) fn validate_swarm_segment<'a>(raw: &'a str, label: &str) -> Result<&'a str, DeskError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.contains('\0')
@@ -2184,5 +2184,59 @@ mod tests {
         assert_eq!(encoded["slices"][0]["ref"], "s1");
         assert_eq!(encoded["slices"][0]["ownedPaths"][0], "src/lib.rs");
         assert_eq!(encoded["slices"][0]["acceptanceCommand"], "cargo test");
+    }
+
+    #[test]
+    fn revise_batch_allows_non_coding_slice_without_paths_or_command_and_decodes_work_fields() {
+        let req = SwarmBatchReviseRequest {
+            plan_sha: "abc123def456".to_string(),
+            base_oid: None,
+            slices: vec![
+                SwarmBatchReviseSliceRequest {
+                    slice_ref: "copy".to_string(),
+                    task: "Draft announcement".to_string(),
+                    owned_paths: Vec::new(),
+                    acceptance_command: String::new(),
+                    provider: "provider-a".to_string(),
+                    model: "model-x".to_string(),
+                    effort: None,
+                    composition: None,
+                },
+                SwarmBatchReviseSliceRequest {
+                    slice_ref: "page".to_string(),
+                    task: "Build signup page".to_string(),
+                    owned_paths: vec!["src/page.tsx".to_string()],
+                    acceptance_command: "npm test".to_string(),
+                    provider: "provider-a".to_string(),
+                    model: "model-x".to_string(),
+                    effort: None,
+                    composition: None,
+                },
+            ],
+        };
+        let encoded = serde_json::to_value(req).expect("serialize");
+        assert_eq!(encoded["slices"][0]["ownedPaths"], json!([]));
+        assert_eq!(encoded["slices"][0]["acceptanceCommand"], "");
+
+        let slice: SwarmBatchSliceDetail = serde_json::from_value(json!({
+            "ref": "copy",
+            "sliceId": "slice-copy",
+            "attemptCount": 1,
+            "state": "scoped",
+            "status": "proposed",
+            "task": "Draft announcement",
+            "ownedPaths": [],
+            "acceptanceCommand": "",
+            "provider": "provider-a",
+            "model": "model-x",
+            "kind": "ad",
+            "title": "Announcement copy",
+            "completion": "human_approval",
+            "dependsOn": []
+        }))
+        .expect("deserialize slice with work fields");
+        assert_eq!(slice.slice_ref, "copy");
+        assert!(slice.owned_paths.is_empty());
+        assert!(slice.acceptance_command.is_empty());
     }
 }

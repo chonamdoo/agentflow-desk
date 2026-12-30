@@ -2769,6 +2769,9 @@ pub struct ThreadPane {
     send_ready: bool,
     pub connected: bool,
     pub(crate) draft_scope_locked: bool,
+    pub(crate) read_only_override: Option<String>,
+    saved_list_scroll_by_session: HashMap<String, gpui::ListOffset>,
+    pending_restore_scroll_session_id: Option<String>,
     expanded_send_files: Option<u64>,
     draft_project: Option<String>,
     saved_inputs: std::collections::BTreeMap<Origin, SavedComposer>,
@@ -3151,6 +3154,9 @@ impl ThreadPane {
             send_ready: false,
             connected: true,
             draft_scope_locked: false,
+            read_only_override: None,
+            saved_list_scroll_by_session: HashMap::new(),
+            pending_restore_scroll_session_id: None,
             expanded_send_files: None,
             draft_project: None,
             saved_inputs: Default::default(),
@@ -9144,6 +9150,20 @@ impl ThreadPane {
         self.new_task_project_name = None;
         let changed = self.session_id.as_deref() != Some(sid);
         if changed {
+            if let Some(prev_sid) = self.session_id.as_deref()
+                && self.displayed_session_id.as_deref() == Some(prev_sid)
+                && self.list_state.item_count() > 0
+            {
+                if self.saved_list_scroll_by_session.len() >= 64
+                    && let Some(drop_key) = self.saved_list_scroll_by_session.keys().next().cloned()
+                {
+                    self.saved_list_scroll_by_session.remove(&drop_key);
+                }
+                self.saved_list_scroll_by_session
+                    .insert(prev_sid.to_string(), self.list_state.logical_scroll_top());
+            }
+            self.pending_restore_scroll_session_id = Some(sid.to_string());
+            self.read_only_override = None;
             self.floating_scroll_reveal_epoch = self.floating_scroll_reveal_epoch.wrapping_add(1);
             self.restore_composer_before_question_session_switch();
             if let Some(prev_sid) = self.session_id.as_deref() {
@@ -9220,8 +9240,13 @@ impl ThreadPane {
             && self.displayed_session_id == self.session_id
     }
 
+    pub fn set_read_only_override(&mut self, reason: Option<String>) {
+        self.read_only_override = reason;
+    }
+
     pub fn can_send(&self) -> bool {
         self.connected
+            && self.read_only_override.is_none()
             && !self.is_compact_pending()
             && !self.start.as_ref().is_some_and(|start| start.locks_send())
             && self.send_connection().is_some()
@@ -9234,6 +9259,13 @@ impl ThreadPane {
     }
 
     pub(crate) fn queue_blocked_reason(&self) -> Option<&'static str> {
+        if self.read_only_override.is_some() {
+            return Some(if self.display_lang == crate::ui_components::nara::NaraDisplayLang::En {
+                "Past attempts are read-only."
+            } else {
+                "지난 시도는 읽기 전용이에요."
+            });
+        }
         if self.is_compact_pending() {
             return Some(compact_pending_reason(self.display_lang));
         }
@@ -9620,7 +9652,15 @@ impl ThreadPane {
         }
         self.loading = false;
         if !was_same_session {
-            self.list_state.reset(self.visible_item_count());
+            let count = self.visible_item_count();
+            self.list_state.reset(count);
+            if let Some(target) = self.pending_restore_scroll_session_id.take()
+                && self.displayed_session_id.as_deref() == Some(target.as_str())
+                && let Some(saved) = self.saved_list_scroll_by_session.remove(&target)
+                && saved.item_ix <= count
+            {
+                self.list_state.scroll_to(saved);
+            }
         }
         self.apply_pending_jump_anchor();
         self.reconcile_session_html();
@@ -10756,7 +10796,11 @@ impl ThreadPane {
             return;
         }
         self.close_composer_tools();
-        if self.draft_scope_locked || self.send_held_by_modal || self.is_session_archived() {
+        if self.draft_scope_locked
+            || self.read_only_override.is_some()
+            || self.send_held_by_modal
+            || self.is_session_archived()
+        {
             if !self.send_held_by_modal
                 && can_interrupt_session(&self.session_status)
                 && self.has_composer_draft()

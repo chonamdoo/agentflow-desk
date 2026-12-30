@@ -471,6 +471,10 @@ package struct WorkspaceClient: Sendable {
         LiveSwarmBatchClient(api: api, profileStore: profiles, boundHost: host)
     }
 
+    package func pmWorkTasksRepository() -> LivePmWorkTasksClient {
+        LivePmWorkTasksClient(api: api, profileStore: profiles, boundHost: host)
+    }
+
     package func secretRequestClient() -> LiveSecretRequestClient {
         LiveSecretRequestClient(api: api, profileStore: profiles, boundHost: host)
     }

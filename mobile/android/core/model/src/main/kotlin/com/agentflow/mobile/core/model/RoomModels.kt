@@ -474,6 +474,16 @@ sealed interface DeskRealtimeEvent {
     ) : DeskRealtimeEvent
 
     @Immutable
+    data class WorkTasksUpdated(
+        val action: String? = null,
+        val projectId: String? = null,
+        val sessionId: String? = null,
+        val revision: String? = null,
+        val at: String? = null,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
     data class SubagentItemUpdated(
         val sessionId: String,
         val eventType: String,

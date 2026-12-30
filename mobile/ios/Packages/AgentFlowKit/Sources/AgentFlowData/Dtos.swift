@@ -656,6 +656,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let afRun: String?
         public let afRunSnake: String?
         public let forkedFrom: JsonValue?
+        public let parentSessionId: String?
         public let autonomy: String?
         public let effectiveAutonomy: String?
         public let limitResume: JsonValue?
@@ -663,6 +664,10 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
 
         public var isSideChat: Bool {
             forkedFrom?.objectValue?["kind"]?.stringValue == "side_chat"
+        }
+
+        public var isWorkTask: Bool {
+            PmWorkTasksContract.isWorkTaskPurpose(purpose)
         }
 
         public var sideChatParentSessionId: String? {
@@ -692,6 +697,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             afRun: String?,
             afRunSnake: String?,
             forkedFrom: JsonValue? = nil,
+            parentSessionId: String? = nil,
             autonomy: String? = nil,
             effectiveAutonomy: String? = nil,
             limitResume: JsonValue? = nil,
@@ -701,6 +707,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             self.effectiveAutonomy = effectiveAutonomy
             self.limitResume = limitResume
             self.sessionMode = sessionMode
+            self.parentSessionId = parentSessionId
             self.id = id
             self.projectId = projectId
             self.title = title
@@ -725,7 +732,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             case id, projectId, title, purpose, status, role, provider, accountId, model, effort, serviceTier, archivedAt, pinnedAt, updatedAt, createdAt
             case afRun
             case afRunSnake = "af_run"
-            case forkedFrom
+            case forkedFrom, parentSessionId
             case autonomy, effectiveAutonomy, limitResume, sessionMode
         }
     }
@@ -868,6 +875,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let queuedMessages: [QueuedMessageDTO]?
     public let activeTodoPlan: ActiveTodoPlan?
     public let turnTiming: JsonValue?
+    public let workTasks: PmWorkTasksView?
 
     private enum CodingKeys: String, CodingKey {
         case session
@@ -876,6 +884,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         case queuedMessages
         case activeTodoPlan
         case turnTiming
+        case workTasks
     }
 
     public init(
@@ -884,7 +893,8 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         turns: [SessionTurnDTO]? = nil,
         queuedMessages: [QueuedMessageDTO]?,
         activeTodoPlan: ActiveTodoPlan? = nil,
-        turnTiming: JsonValue? = nil
+        turnTiming: JsonValue? = nil,
+        workTasks: PmWorkTasksView? = nil
     ) {
         self.turnTiming = turnTiming
         self.session = session
@@ -892,6 +902,7 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
         self.turns = turns
         self.queuedMessages = queuedMessages
         self.activeTodoPlan = activeTodoPlan
+        self.workTasks = workTasks
     }
 
     public init(from decoder: Decoder) throws {
@@ -906,6 +917,11 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
             self.activeTodoPlan = nil
         }
         self.turnTiming = try container.decodeIfPresent(JsonValue.self, forKey: .turnTiming)
+        do {
+            self.workTasks = try container.decodeIfPresent(PmWorkTasksView.self, forKey: .workTasks)
+        } catch {
+            self.workTasks = nil
+        }
     }
 
     static func isolatingGenuiBlocks(
@@ -925,7 +941,8 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
             turns: turns,
             queuedMessages: queuedMessages,
             activeTodoPlan: activeTodoPlan,
-            turnTiming: turnTiming
+            turnTiming: turnTiming,
+            workTasks: workTasks
         )
     }
 }
@@ -2356,6 +2373,8 @@ extension DtoMapper {
             createdAt: dto.createdAt?.text,
             isSideChat: dto.isSideChat,
             sideChatParentSessionId: dto.sideChatParentSessionId,
+            purpose: dto.purpose?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.purpose : nil,
+            parentSessionId: dto.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.parentSessionId : nil,
             autonomy: ServerMetaMapper.autonomy(requested: dto.autonomy, effective: dto.effectiveAutonomy),
             sessionMode: dto.sessionMode?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.sessionMode : nil
         )
@@ -2396,7 +2415,8 @@ extension DtoMapper {
                   dto.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "archived",
                   projectId.isEmpty,
                   !id.hasPrefix("af:"),
-                  !dto.isSideChat else {
+                  !dto.isSideChat,
+                  !dto.isWorkTask else {
                 return nil
             }
             let role = (dto.role ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2418,7 +2438,8 @@ extension DtoMapper {
             guard archived.isEmpty,
                   dto.status?.lowercased() != "archived",
                   projectId.isEmpty,
-                  !dto.isSideChat else {
+                  !dto.isSideChat,
+                  !dto.isWorkTask else {
                 return nil
             }
             let session = mapProjectSession(dto, afRunCardStates: afRunCardStates)
@@ -2445,6 +2466,7 @@ extension DtoMapper {
                 && session.status?.lowercased() != "archived"
                 && !projectId.isEmpty
                 && !session.isSideChat
+                && !session.isWorkTask
         }
         let sessionsByProject = Dictionary(grouping: activeSessions) {
             ($0.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2607,7 +2629,8 @@ extension DtoMapper {
             activeTurnStartedAt: SessionTurnDTO.activeStart(in: dto.turns ?? []),
             activeTurnId: SessionTurnDTO.activeTurnId(in: dto.turns ?? []),
             supplements: ServerMetaMapper.supplements(dto),
-            activityCards: activityCards
+            activityCards: activityCards,
+            workTasks: dto.workTasks
         )
     }
 

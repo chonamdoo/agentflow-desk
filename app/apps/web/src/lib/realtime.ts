@@ -32,7 +32,11 @@ import {
   sessionWorkItemsKey,
 } from "@/components/workbench/work-items-api";
 import { invalidateGithubQueries } from "@/lib/github-checks";
-import { pmWorkTasksKeys, type WorkTaskListResponse } from "@/lib/pm-work-tasks";
+import {
+  clearPmWorkTasksClientState,
+  pmWorkTasksKeys,
+  type WorkTaskListResponse,
+} from "@/lib/pm-work-tasks";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
 import { useBotDraftStore } from "@/stores/bot-drafts";
 import { discardPersistedComposerDrafts, purgePersistedComposerDrafts } from "@/stores/composer";
@@ -556,8 +560,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   });
   const clearHostQueries = () => {
     setSnapshotHost(queryClient, null);
+    clearPmWorkTasksClientState();
     queryClient.removeQueries({ queryKey: ["session"] });
     queryClient.removeQueries({ queryKey: ["session-record"] });
+    queryClient.removeQueries({ queryKey: ["pm-work-tasks"] });
     queryClient.removeQueries({ queryKey: snapshotKey });
   };
   const offPersonalConnection = useConnectionStore.subscribe((next, prev) => {

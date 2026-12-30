@@ -41,11 +41,15 @@ public struct ProjectSessionView: View {
     private let workItemsIsExpired: Bool
     private let workItemsRepository: (any SessionWorkItemsRepository)?
     private let swarmBatchRepository: (any SwarmBatchRepository)?
+    private let pmWorkTasksRepository: (any PmWorkTasksRepository)?
+    private let inboxRepository: (any InboxRepository)?
     private let projectsStore: ProjectsStore?
     private let connectionStore: ConnectionStore?
     private let recallClient: (any ConversationRecallClientProtocol)?
     private let projectRepository: (any ProjectRepository)?
     private let onOpenSideChat: ((ProjectSessionSummary) -> Void)?
+    private let onOpenWorkTaskSession: ((String, String, String, String) -> Void)?
+    private let onReturnToParentPm: ((String, String, String) -> Void)?
     private let onInsertIntoParentMainChat: ((String, String) -> Void)?
     private let hostResourcesStore: HostResourcesStore?
     private let followupsSettings: FollowupsSettings?
@@ -77,11 +81,15 @@ public struct ProjectSessionView: View {
         workItemsIsExpired: Bool = false,
         workItemsRepository: (any SessionWorkItemsRepository)? = nil,
         swarmBatchRepository: (any SwarmBatchRepository)? = nil,
+        pmWorkTasksRepository: (any PmWorkTasksRepository)? = nil,
+        inboxRepository: (any InboxRepository)? = nil,
         projectsStore: ProjectsStore? = nil,
         connectionStore: ConnectionStore? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
         projectRepository: (any ProjectRepository)? = nil,
         onOpenSideChat: ((ProjectSessionSummary) -> Void)? = nil,
+        onOpenWorkTaskSession: ((String, String, String, String) -> Void)? = nil,
+        onReturnToParentPm: ((String, String, String) -> Void)? = nil,
         onInsertIntoParentMainChat: ((String, String) -> Void)? = nil,
         hostResourcesStore: HostResourcesStore? = nil,
         followupsSettings: FollowupsSettings? = nil,
@@ -106,11 +114,15 @@ public struct ProjectSessionView: View {
         self.workItemsIsExpired = workItemsIsExpired
         self.workItemsRepository = workItemsRepository
         self.swarmBatchRepository = swarmBatchRepository
+        self.pmWorkTasksRepository = pmWorkTasksRepository
+        self.inboxRepository = inboxRepository
         self.projectsStore = projectsStore
         self.connectionStore = connectionStore
         self.recallClient = recallClient
         self.projectRepository = projectRepository
         self.onOpenSideChat = onOpenSideChat
+        self.onOpenWorkTaskSession = onOpenWorkTaskSession
+        self.onReturnToParentPm = onReturnToParentPm
         self.onInsertIntoParentMainChat = onInsertIntoParentMainChat
         self.hostResourcesStore = hostResourcesStore
         self.followupsSettings = followupsSettings
@@ -296,6 +308,11 @@ public struct ProjectSessionView: View {
     @State private var showsPushedInfo = false
     @State private var workItemsViewModel = SessionWorkItemsViewModel()
     @State private var activeWorkItemsDestination: SessionWorkItemsDestination?
+    @State private var pmWorkTasksModel = PmWorkTasksViewModel()
+    @State private var showWorkTasksSheet = false
+    @State private var activeWorkTasksSheetId: String?
+    @State private var inspectingWorkTaskId: String?
+    @State private var activeWorkTaskDetailSheetId: String?
     @State private var showStopConfirm = false
     @State private var liveSurfaceModel = LiveSurfaceMirrorViewModel()
     @State private var secretRequests = SecretRequestModel()
@@ -318,6 +335,229 @@ public struct ProjectSessionView: View {
     private static let stopConfirmAlertId = "session-stop-confirm"
     private static let recallSearchSheetId = "session-recall-search"
     private static let materialPickerSheetId = "session-material-picker"
+    private static let workTasksListSheetId = "session-pm-work-tasks-list"
+    private static let workTaskDetailSheetId = "session-pm-work-task-detail"
+
+    private var activeSessionForWorkTasks: ProjectSessionSummary? {
+        store.state.session ?? cachedSession
+    }
+
+    private var workTaskParentSessionId: String? {
+        guard let session = activeSessionForWorkTasks else { return nil }
+        if session.isWorkTask,
+           let parent = session.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !parent.isEmpty {
+            return parent
+        }
+        if session.role == "pm" {
+            return sessionId
+        }
+        return nil
+    }
+
+    private var isWorkTaskSession: Bool {
+        activeSessionForWorkTasks?.isWorkTask == true
+            && activeSessionForWorkTasks?.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    private var isWorkTaskReadOnlyBlocked: Bool {
+        if pmWorkTasksModel.isPastAttempt {
+            return true
+        }
+        guard isWorkTaskSession else {
+            return false
+        }
+        if pmWorkTasksModel.isWorkSessionWriteLocked {
+            return true
+        }
+        return !pmWorkTasksModel.matchesActiveWorkTaskSession(sessionId)
+    }
+
+    private func pmWorkTasksCanMutate(state: ProjectSessionState, disconnected: Bool) -> Bool {
+        PmWorkTasksViewModel.canMutate(
+            scope: sessionScope,
+            estopActive: estopActive,
+            hostMode: hostMode,
+            isOffline: disconnected,
+            isArchived: (state.session ?? cachedSession)?.isArchived == true,
+            isPastAttempt: pmWorkTasksModel.isPastAttempt,
+            isAccessUnavailable: state.accessState.isUnavailable || state.isDeleted,
+            isMismatchedOwner: pmWorkTasksModel.isMismatchedOwner,
+            isUnlinkedWorkSession: isWorkTaskSession && (pmWorkTasksModel.isUnlinkedWorkSession || pmWorkTasksModel.isWorkSessionWriteLocked || !pmWorkTasksModel.matchesActiveWorkTaskSession(sessionId)),
+            isScopeDenied: pmWorkTasksModel.isScopeDenied
+        )
+    }
+
+    private var pmWorkTasksExplicitlyDisabled: Bool {
+        guard case .unavailable(let reason) = projectsStore?.state.serverCapabilities.sessionsPmWorkTasks else {
+            return false
+        }
+        return reason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    private func pmWorkTasksShouldLoad() -> Bool {
+        PmWorkTasksViewModel.shouldLoad(
+            capabilities: projectsStore?.state.serverCapabilities,
+            isPmSession: activeSessionForWorkTasks?.role == "pm",
+            isWorkTaskWithParent: isWorkTaskSession,
+            initialWorkTasks: pmWorkTasksModel.view
+        )
+    }
+
+    private var workTaskLoadNote: some View {
+        let offline = pmWorkTasksModel.loadFailureKind == .offline
+        let retry: (() -> Void)? = pmWorkTasksModel.canRetryLoad ? { retryWorkTasksLoad() } : nil
+        return NaraNote(
+            message: offline ? "연결이 끊겨 작업 목록을 불러오지 못했어요" : "작업 목록을 불러오지 못했어요",
+            reason: offline ? nil : pmWorkTasksModel.loadError,
+            tone: offline ? .neutral : .failed,
+            actionTitle: retry == nil ? nil : NaraCopy.retryAction,
+            actionIdentifier: "pm-work-tasks-retry",
+            onAction: retry
+        )
+    }
+
+    @ViewBuilder
+    private func workTaskNotes(state: ProjectSessionState) -> some View {
+        let detailUnavailable = isWorkTaskSession && pmWorkTasksModel.loadError != nil
+            && !pmWorkTasksModel.isFeatureDisabled && !pmWorkTasksModel.isMismatchedOwner
+            && !pmWorkTasksModel.isScopeDenied
+        if pmWorkTasksModel.shouldShowEmptyListError || detailUnavailable,
+           !state.accessState.isUnavailable,
+           !(pmWorkTasksModel.loadFailureKind == .offline && state.isOffline && state.errorMessage != nil) {
+            workTaskLoadNote
+                .accessibilityIdentifier("pm-work-tasks-load-error")
+        } else if pmWorkTasksModel.shouldShowScopeDeniedNotice, !state.accessState.isUnavailable {
+            NaraNote(
+                message: pmWorkTasksModel.loadError ?? "이 프로젝트의 작업 목록에 접근할 수 없어요.",
+                tone: .neutral
+            )
+            .accessibilityIdentifier("pm-work-tasks-scope-denied")
+        }
+
+        if isWorkTaskSession,
+           let detailError = pmWorkTasksModel.detailError,
+           !state.accessState.isUnavailable {
+            NaraNote(
+                message: "작업 상세를 불러오지 못했어요",
+                reason: detailError,
+                tone: .failed,
+                actionTitle: NaraCopy.retryAction,
+                actionIdentifier: "pm-work-tasks-detail-retry",
+                onAction: {
+                    if let task = pmWorkTasksModel.activeTask {
+                        Task {
+                            await pmWorkTasksModel.loadDetail(taskId: task.id, repository: pmWorkTasksRepository)
+                        }
+                    } else {
+                        retryWorkTasksLoad()
+                    }
+                }
+            )
+            .accessibilityIdentifier("pm-work-tasks-detail-error")
+        }
+
+        if isWorkTaskSession && pmWorkTasksModel.isPastAttempt {
+            NaraNote(message: "이전 시도의 대화예요. 읽기만 할 수 있어요.", tone: .neutral)
+                .accessibilityIdentifier("pm-work-task-past-attempt-note")
+        } else if isWorkTaskSession && pmWorkTasksModel.isMismatchedOwner {
+            NaraNote(message: "이 프로젝트의 PM 작업 목록과 맞지 않아 변경을 막았어요.", tone: .failed)
+        } else if isWorkTaskSession && pmWorkTasksModel.isUnlinkedWorkSession {
+            NaraNote(message: "현재 담당 대화와 연결되지 않은 작업 세션이에요. 읽기만 할 수 있어요.", tone: .neutral)
+        }
+
+        if isWorkTaskSession, let todo = pmWorkTasksModel.activeTask?.todo {
+            PmWorkTaskTodoSummaryBar(todo: todo, taskId: pmWorkTasksModel.activeTask?.id ?? sessionId)
+        }
+
+        if let actionError = pmWorkTasksModel.actionError, isWorkTaskSession {
+            NaraNote(message: actionError, tone: .failed)
+        } else if let actionNotice = pmWorkTasksModel.actionNotice, isWorkTaskSession {
+            NaraNote(message: actionNotice, tone: .neutral)
+        }
+    }
+
+    private func retryWorkTasksLoad() {
+        guard let parentPmId = workTaskParentSessionId else { return }
+        let offline = isDisconnected(state: store.state)
+        if offline {
+            store.send(.refresh)
+        }
+        let allowLoad = pmWorkTasksShouldLoad() && !offline
+        Task {
+            await pmWorkTasksModel.load(
+                hostId: hostId,
+                authContextKey: workItemsAuthContextKey,
+                expectedProjectId: sessionProjectId,
+                pmSessionId: parentPmId,
+                currentSessionId: sessionId,
+                isWorkTaskSession: isWorkTaskSession,
+                repository: pmWorkTasksRepository,
+                allowLoad: allowLoad,
+                isOffline: offline,
+                isFeatureDisabled: pmWorkTasksExplicitlyDisabled
+            )
+        }
+    }
+
+    private var pmWorkTasksLoadKey: String {
+        let caps = projectsStore?.state.serverCapabilities
+        let capState = "\(caps?.supportsPmWorkTasks == true ? "1" : "0")"
+        let disabledState = "\(pmWorkTasksExplicitlyDisabled ? "1" : "0")"
+        let offlineState = "\(isDisconnected(state: store.state) ? "1" : "0")"
+        return "\(hostId ?? "")|\(workItemsAuthContextKey ?? "")|\(sessionProjectId ?? "")|\(workTaskParentSessionId ?? "")|\(sessionId)|\(isWorkTaskSession ? "1" : "0")|\(capState)|\(disabledState)|\(offlineState)|\(workItemsRefreshToken)"
+    }
+
+    private func openWorkTasksSheet() {
+        composerFocused = false
+        guard let coordinator = sheetCoordinator else {
+            showWorkTasksSheet = true
+            return
+        }
+        guard coordinator.presentSheet(id: Self.workTasksListSheetId) else { return }
+        activeWorkTasksSheetId = Self.workTasksListSheetId
+        showWorkTasksSheet = true
+    }
+
+    private func closeWorkTasksSheet() {
+        showWorkTasksSheet = false
+        if let id = activeWorkTasksSheetId {
+            activeWorkTasksSheetId = nil
+            sheetCoordinator?.dismissSheet(id: id)
+        }
+    }
+
+    private func openWorkTaskDetailSheet(taskId: String) {
+        closeWorkTasksSheet()
+        composerFocused = false
+        inspectingWorkTaskId = taskId
+        if let coordinator = sheetCoordinator, coordinator.presentSheet(id: Self.workTaskDetailSheetId) {
+            activeWorkTaskDetailSheetId = Self.workTaskDetailSheetId
+        }
+        Task {
+            await pmWorkTasksModel.loadDetail(taskId: taskId, repository: pmWorkTasksRepository)
+        }
+    }
+
+    private func closeWorkTaskDetailSheet() {
+        inspectingWorkTaskId = nil
+        if let id = activeWorkTaskDetailSheetId {
+            activeWorkTaskDetailSheetId = nil
+            sheetCoordinator?.dismissSheet(id: id)
+        }
+    }
+
+    private func selectWorkTask(_ task: PmWorkTask) {
+        closeWorkTasksSheet()
+        if let targetSessionId = task.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !targetSessionId.isEmpty,
+           let parentPmId = workTaskParentSessionId {
+            let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
+            onOpenWorkTaskSession?(targetProjectId, targetSessionId, task.title, parentPmId)
+            return
+        }
+        openWorkTaskDetailSheet(taskId: task.id)
+    }
 
     private func openDetailSheet(_ sheet: DetailSheet) {
         composerFocused = false
@@ -531,6 +771,7 @@ public struct ProjectSessionView: View {
             && (store.state.session ?? cachedSession)?.isArchived != true
             && connectionStore?.state.requiresRepair != true
             && !store.state.isDeleted
+            && !isWorkTaskReadOnlyBlocked
     }
 
     private func secretRequestContext(state: ProjectSessionState, disconnected: Bool) -> SecretRequestContext {
@@ -582,12 +823,33 @@ public struct ProjectSessionView: View {
     }
 
     public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
         ScrollViewReader { proxy in
-            conversation(proxy: proxy).modifier(SearchHitScroll(
-                focus: focus,
-                proxy: proxy,
-                isShown: store.state.messages.contains { $0.id == focus?.anchorMessageId }
-            ))
+            HStack(spacing: 0) {
+                conversation(proxy: proxy).modifier(SearchHitScroll(
+                    focus: focus,
+                    proxy: proxy,
+                    isShown: store.state.messages.contains { $0.id == focus?.anchorMessageId }
+                ))
+                if layoutTier.docksRightPanelInline && pmWorkTasksModel.shouldShowTaskList {
+                    Rectangle()
+                        .fill(palette.line)
+                        .frame(width: AgentFlowBorder.hairline)
+                    ScrollView {
+                        PmWorkTasksListView(
+                            model: pmWorkTasksModel,
+                            showsHeader: true,
+                            isCompactTouch: false,
+                            activeTaskSessionId: isWorkTaskSession ? sessionId : nil,
+                            onSelectTask: selectWorkTask,
+                            onRetry: retryWorkTasksLoad
+                        )
+                        .padding(AgentFlowSpace.u3)
+                    }
+                    .frame(width: NaraLayoutTier.rightPanelWidth)
+                    .background(palette.bg)
+                }
+            }
             .worktreeConflicts(
                 projectId: (store.state.session ?? cachedSession)?.projectId ?? projectId,
                 sessionId: sessionId,
@@ -620,7 +882,7 @@ public struct ProjectSessionView: View {
     }
 
     @ViewBuilder
-    private func conversation(proxy: ScrollViewProxy) -> some View {
+    private func conversationContent(proxy: ScrollViewProxy) -> some View {
         let activeScrollToEnd = scrollToEndOverride ?? scrollToEnd
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = store.state
@@ -671,6 +933,58 @@ public struct ProjectSessionView: View {
                 )
 
                 WorktreeConflictNote(conflicts: conflictSnapshot?.conflicts ?? [])
+
+                workTaskNotes(state: state)
+
+                if isWorkTaskSession,
+                   !pmWorkTasksModel.isPastAttempt,
+                   let detail = pmWorkTasksModel.activeTaskDetail,
+                   let request = detail.request {
+                    PmWorkTaskRequestCard(
+                        task: detail.task,
+                        request: request,
+                        canMutate: pmWorkTasksCanMutate(state: state, disconnected: disconnected),
+                        isBusy: pmWorkTasksModel.busyRequestId == request.id,
+                        onApproveDecision: { decision, reason in
+                            Task {
+                                await pmWorkTasksModel.respondApproval(
+                                    request: request,
+                                    decision: decision,
+                                    denialReason: reason,
+                                    canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                                    inboxRepository: inboxRepository,
+                                    workTasksRepository: pmWorkTasksRepository
+                                )
+                            }
+                        },
+                        onAnswerQuestion: { response in
+                            Task {
+                                await pmWorkTasksModel.respondQuestion(
+                                    request: request,
+                                    response: response,
+                                    canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                                    projectRepository: projectRepository,
+                                    workTasksRepository: pmWorkTasksRepository
+                                )
+                            }
+                        }
+                    )
+                }
+
+                if isWorkTaskSession,
+                   let detail = pmWorkTasksModel.activeTaskDetail,
+                   detail.hasAttemptsField,
+                   !detail.attempts.isEmpty {
+                    PmWorkTaskPastAttemptsSection(
+                        taskId: detail.task.id,
+                        attempts: detail.attempts,
+                        onOpenAttempt: { attemptSessionId in
+                            guard let parentPmId = workTaskParentSessionId else { return }
+                            let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
+                            onOpenWorkTaskSession?(targetProjectId, attemptSessionId, "\(detail.task.title) · 지난 시도", parentPmId)
+                        }
+                    )
+                }
 
                 if session?.role == "pm",
                    let resolvedProjectId = sessionProjectId,
@@ -879,9 +1193,66 @@ public struct ProjectSessionView: View {
                     }
                 )
             }
+            if !layoutTier.docksRightPanelInline && layoutTier != .phone && pmWorkTasksModel.shouldShowTaskList {
+                #if os(iOS)
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("작업 \(pmWorkTasksModel.tasks.count)") {
+                        openWorkTasksSheet()
+                    }
+                    .font(AgentFlowFont.xxs.weight(.medium).monospacedDigit())
+                    .accessibilityIdentifier("pm-work-tasks-toggle")
+                }
+                #else
+                ToolbarItem(placement: .automatic) {
+                    Button("작업 \(pmWorkTasksModel.tasks.count)") {
+                        openWorkTasksSheet()
+                    }
+                    .font(AgentFlowFont.xxs.weight(.medium).monospacedDigit())
+                    .accessibilityIdentifier("pm-work-tasks-toggle")
+                }
+                #endif
+            }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if let focus { SearchHitNotice(focus: focus) }
+            VStack(spacing: 0) {
+                if isWorkTaskSession, let parentPmId = workTaskParentSessionId {
+                    let activeTask = pmWorkTasksModel.activeTask
+                    let canMutateTask = pmWorkTasksCanMutate(state: state, disconnected: disconnected)
+                    PmWorkTaskBackBar(
+                        task: activeTask,
+                        unreadCount: pmWorkTasksModel.unreadPmAnswerCount,
+                        canMutate: canMutateTask,
+                        isBusy: activeTask != nil && pmWorkTasksModel.busyTaskId == activeTask?.id,
+                        onBackToPm: {
+                            let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
+                            onReturnToParentPm?(targetProjectId, parentPmId, projectName)
+                        },
+                        onPause: {
+                            guard let activeTask else { return }
+                            Task {
+                                await pmWorkTasksModel.setPaused(
+                                    true,
+                                    task: activeTask,
+                                    canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                                    repository: pmWorkTasksRepository
+                                )
+                            }
+                        },
+                        onResume: {
+                            guard let activeTask else { return }
+                            Task {
+                                await pmWorkTasksModel.setPaused(
+                                    false,
+                                    task: activeTask,
+                                    canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                                    repository: pmWorkTasksRepository
+                                )
+                            }
+                        }
+                    )
+                }
+                if let focus { SearchHitNotice(focus: focus) }
+            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: activeDockKey != nil ? 0 : AgentFlowLayout.decisionCardGap) {
@@ -986,6 +1357,11 @@ public struct ProjectSessionView: View {
                 }
                 let activeDockPayload: NaraQuestionDockPayload? = dockedRespond.map(NaraQuestionDockPayload.from(userQuestion:))
                     ?? dockedA2Ui?.payload
+                if layoutTier == .phone && !hidesAuxForDock && pmWorkTasksModel.shouldShowTaskList {
+                    PmWorkTasksMobileTriggerBar(count: pmWorkTasksModel.tasks.count) {
+                        openWorkTasksSheet()
+                    }
+                }
                 composerBar(
                     state: state,
                     disconnected: disconnected,
@@ -1112,6 +1488,8 @@ public struct ProjectSessionView: View {
                 closeMaterialPicker()
             }
             closeDetailSheet()
+            closeWorkTasksSheet()
+            closeWorkTaskDetailSheet()
             invalidateAnswerSideActions()
         }
         .onChange(of: linkPausedAt) { pausedAt, resumed in
@@ -1158,6 +1536,10 @@ public struct ProjectSessionView: View {
             closeRecallSearch()
             closeMaterialPicker()
             closeDetailSheet()
+            closeWorkTasksSheet()
+            closeWorkTaskDetailSheet()
+            PmWorkTasksAnswerSeenStore.shared.reset()
+            pmWorkTasksModel.resetContext()
             dismissStopConfirmation()
             invalidateAnswerSideActions()
             isVerifyingQuotes = false
@@ -1168,12 +1550,18 @@ public struct ProjectSessionView: View {
             activeSessionId = newValue
             if oldValue != newValue {
                 closeDetailSheet()
+                closeWorkTasksSheet()
+                closeWorkTaskDetailSheet()
+                pmWorkTasksModel.resetContext()
                 invalidateAnswerSideActions()
             }
         }
         .onChange(of: workItemsAuthContextKey, initial: true) { oldValue, newValue in
             activeAuthContextKey = newValue
             if oldValue != newValue {
+                if oldValue != nil {
+                    PmWorkTasksAnswerSeenStore.shared.reset()
+                }
                 invalidateAnswerSideActions()
             }
         }
@@ -1292,6 +1680,130 @@ public struct ProjectSessionView: View {
                 }
             }
             isRealtimeStreamOpen = false
+        }
+    }
+
+    private func conversation(proxy: ScrollViewProxy) -> some View {
+        let requiresRepair = connectionStore?.state.requiresRepair ?? false
+        let disconnected = isDisconnected(state: store.state)
+        return conversationContent(proxy: proxy)
+        .task(id: pmWorkTasksLoadKey) {
+            guard let parentPmId = workTaskParentSessionId else {
+                pmWorkTasksModel.resetContext()
+                return
+            }
+            let allowLoad = pmWorkTasksShouldLoad() && !disconnected
+            await pmWorkTasksModel.load(
+                hostId: hostId,
+                authContextKey: workItemsAuthContextKey,
+                expectedProjectId: sessionProjectId,
+                pmSessionId: parentPmId,
+                currentSessionId: sessionId,
+                isWorkTaskSession: isWorkTaskSession,
+                repository: pmWorkTasksRepository,
+                allowLoad: allowLoad,
+                isOffline: disconnected,
+                isFeatureDisabled: pmWorkTasksExplicitlyDisabled
+            )
+        }
+        .task(id: "wt-rt-\(hostId ?? "")-\(workTaskParentSessionId ?? "")-\(connectionStore?.state.pairedGeneration ?? 0)-\(scenePhase == .active)-\(requiresRepair)") {
+            guard scenePhase == .active,
+                  !requiresRepair,
+                  let realtimeClient,
+                  let parentPmId = workTaskParentSessionId,
+                  pmWorkTasksShouldLoad() else {
+                return
+            }
+            for await event in realtimeClient.streamWorkTasksEvents(sessionId: parentPmId) {
+                if Task.isCancelled { break }
+                await pmWorkTasksModel.handleRealtimeEvent(
+                    event,
+                    expectedProjectId: sessionProjectId,
+                    repository: pmWorkTasksRepository,
+                    allowLoad: pmWorkTasksShouldLoad() && !isDisconnected(state: store.state)
+                )
+            }
+        }
+        .sheet(isPresented: $showWorkTasksSheet, onDismiss: closeWorkTasksSheet) {
+            NavigationStack {
+                ScrollView {
+                    PmWorkTasksListView(
+                        model: pmWorkTasksModel,
+                        showsHeader: false,
+                        isCompactTouch: layoutTier == .phone,
+                        activeTaskSessionId: isWorkTaskSession ? sessionId : nil,
+                        onSelectTask: selectWorkTask,
+                        onRetry: retryWorkTasksLoad
+                    )
+                    .padding(AgentFlowSpace.u4)
+                }
+                .screenBackground(AgentFlowPalette.resolved(for: colorScheme))
+                .navigationTitle("작업 목록")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("닫기", action: closeWorkTasksSheet)
+                    }
+                }
+            }
+            #if os(iOS)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            #endif
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { inspectingWorkTaskId != nil },
+                set: { if !$0 { closeWorkTaskDetailSheet() } }
+            ),
+            onDismiss: closeWorkTaskDetailSheet
+        ) {
+            if let taskId = inspectingWorkTaskId,
+               let task = pmWorkTasksModel.tasks.first(where: { $0.id == taskId }) {
+                let detail = pmWorkTasksModel.selectedDetail?.task.id == task.id ? pmWorkTasksModel.selectedDetail : nil
+                PmWorkTaskDetailSheet(
+                    task: task,
+                    detail: detail,
+                    isLoading: pmWorkTasksModel.isLoadingDetail,
+                    errorMessage: pmWorkTasksModel.detailError ?? pmWorkTasksModel.actionError,
+                    canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                    isBusy: pmWorkTasksModel.busyTaskId == task.id,
+                    onPause: {
+                        Task {
+                            await pmWorkTasksModel.setPaused(
+                                true,
+                                task: task,
+                                canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                                repository: pmWorkTasksRepository
+                            )
+                        }
+                    },
+                    onResume: {
+                        Task {
+                            await pmWorkTasksModel.setPaused(
+                                false,
+                                task: task,
+                                canMutate: pmWorkTasksCanMutate(state: store.state, disconnected: isDisconnected(state: store.state)),
+                                repository: pmWorkTasksRepository
+                            )
+                        }
+                    },
+                    onOpenSession: { sid, title in
+                        closeWorkTaskDetailSheet()
+                        guard let parentPmId = workTaskParentSessionId else { return }
+                        let targetProjectId = pmWorkTasksModel.view?.projectId ?? sessionProjectId ?? ""
+                        onOpenWorkTaskSession?(targetProjectId, sid, title, parentPmId)
+                    },
+                    onClose: closeWorkTaskDetailSheet,
+                    onRetry: pmWorkTasksModel.detailError != nil ? {
+                        Task {
+                            await pmWorkTasksModel.loadDetail(taskId: task.id, repository: pmWorkTasksRepository)
+                        }
+                    } : nil
+                )
+            }
         }
     }
 
@@ -3110,6 +3622,24 @@ public struct ProjectSessionView: View {
             let notice: String = {
                 if state.isDeleted {
                     return "다른 기기에서 삭제된 대화라 메시지를 보낼 수 없어요."
+                }
+                if isWorkTaskSession && pmWorkTasksModel.isPastAttempt {
+                    return "이전 시도의 대화예요. 읽기만 할 수 있어요."
+                }
+                if isWorkTaskSession && (pmWorkTasksModel.isMismatchedOwner || pmWorkTasksModel.isScopeDenied) {
+                    return "이 프로젝트의 PM 작업 목록과 맞지 않아 메시지를 보낼 수 없어요."
+                }
+                if isWorkTaskSession && pmWorkTasksModel.isUnlinkedWorkSession {
+                    return "현재 담당 대화와 연결되지 않은 작업 세션이에요. 읽기만 할 수 있어요."
+                }
+                if isWorkTaskSession && pmWorkTasksModel.isFeatureDisabled {
+                    return "작업 세션 기능이 꺼져 있어 메시지를 보낼 수 없어요."
+                }
+                if isWorkTaskSession && (pmWorkTasksModel.loadError != nil || pmWorkTasksModel.detailError != nil) {
+                    return "작업 상태를 확인하지 못해 메시지를 잠갔어요. 다시 불러온 뒤 보내 주세요."
+                }
+                if isWorkTaskSession && (pmWorkTasksModel.isWorkSessionWriteLocked || !pmWorkTasksModel.matchesActiveWorkTaskSession(sessionId)) {
+                    return "작업 상태를 확인하는 중이에요. 확인이 끝나면 입력할 수 있어요."
                 }
                 if estopActive {
                     return "전체 정지 중에는 메시지를 보낼 수 없습니다."

@@ -598,7 +598,7 @@ pub fn pm_tool_definitions() -> Vec<Value> {
     let providers_label = coding_providers_label();
     let status = tool_descriptor(
         PM_TOOL_GET_PROJECT_STATUS,
-        "Read the bounded, paged status rows of this PM's project (cards, runs, slices).",
+        "Read paged status rows (cards, runs, slices, scope) for this project.",
         ToolAnnotations::read_only(),
         object_schema(
             json!({
@@ -633,7 +633,7 @@ pub fn pm_tool_definitions() -> Vec<Value> {
     let start = tool_descriptor(
         PM_TOOL_START_SESSION,
         &format!(
-            "Start one coding worker (af run) for this project; only {providers_label}, at most one start per user turn."
+            "Start one coding worker (af run) for this project; direct user turn only, {providers_label}, at most one start per user turn."
         ),
         ToolAnnotations::local_write(false),
         object_schema(
@@ -666,12 +666,12 @@ pub fn pm_tool_definitions() -> Vec<Value> {
     );
     let message = tool_descriptor(
         PM_TOOL_MESSAGE_SESSION,
-        "Send a message to a session or card of this project; refused during E-STOP.",
+        "Message an existing non-role worker session in this project; direct user turn only, refused during E-STOP. Coding cards cannot be messaged directly.",
         ToolAnnotations::local_write(false),
         object_schema(
             json!({
-                "sessionId": string_schema("Target session id.", MAX_ID_LEN),
-                "cardId": string_schema("Target card id.", MAX_ID_LEN),
+                "sessionId": string_schema("Target non-role worker session id in this project.", MAX_ID_LEN),
+                "cardId": string_schema("Unsupported for direct delivery; coding cards cannot be messaged. Use sessionId.", MAX_ID_LEN),
                 "message": string_schema("Message body.", MAX_MESSAGE_LEN),
             }),
             &["message"],
@@ -689,7 +689,7 @@ pub fn pm_tool_definitions() -> Vec<Value> {
     );
     let plan = tool_descriptor(
         PM_TOOL_PLAN_SLICES,
-        "Scope-check candidate slices and store the accepted ones as an unstarted plan awaiting human approval.",
+        "Validate candidate slices and save an unstarted plan awaiting human approval; direct user turn only. Plan approval never replaces per-action external send approval.",
         ToolAnnotations::local_write(false),
         object_schema(
             json!({
@@ -1641,8 +1641,8 @@ impl PmShared {
         accepted: &[PmPlanSlice],
         verdicts: &[PmSliceVerdict],
         provenance: SliceProvenance,
+        work_tasks: bool,
     ) -> PlanDraft {
-        let work_tasks = self.turn.backend.work_tasks_enabled();
         let body = json!({
             "baseOid": base_oid,
             "slices": pm_workflow::add_to_plan(
@@ -1694,7 +1694,7 @@ impl PmShared {
 
     async fn plan_slices(&self, args: &Map<String, Value>) -> Result<Value, PmToolError> {
         reject_unknown_keys(args, &["baseOid", "slices", "planId", "expectedPlanSha"])?;
-        let work_tasks = self.turn.backend.work_tasks_enabled();
+        let work_enabled = self.turn.backend.work_tasks_enabled();
         let target_plan_id = opt_str(args, "planId", MAX_ID_LEN)?;
         let expected_plan_sha = opt_str(args, "expectedPlanSha", 64)?;
         if expected_plan_sha.is_some() && target_plan_id.is_none() {
@@ -1709,6 +1709,7 @@ impl PmShared {
             )));
         }
         let mut slices: Vec<PmPlanSlice> = Vec::with_capacity(raw_slices.len());
+        let mut work_tasks = false;
         let mut chosen_workflows = Vec::with_capacity(raw_slices.len());
         let settings = self.turn.backend.settings_json();
         for raw in raw_slices {
@@ -1725,7 +1726,8 @@ impl PmShared {
                 "effort",
                 "composition",
             ];
-            if work_tasks {
+            if work_enabled {
+                work_tasks |= WORK_FIELDS.iter().any(|key| slice.contains_key(*key));
                 allowed.extend(WORK_FIELDS);
             }
             reject_unknown_keys(slice, &allowed)?;
@@ -1932,12 +1934,26 @@ impl PmShared {
                     "A revised batch requires at least two accepted slices",
                 ));
             }
+            let lookup = existing_plan_id.clone();
+            if let Some(parent) = self.db(move |db| db.pm_work_plan_parent(&lookup)).await? {
+                if parent != self.turn.session_id {
+                    return Err(PmToolError::new(
+                        "parent_session_mismatch",
+                        "PM plan belongs to another conversation",
+                    ));
+                }
+                if !work_enabled {
+                    return Err(super::pm_runtime::work_tasks_disabled());
+                }
+                work_tasks = true;
+            }
             let draft = self.draft_plan(
                 existing_plan_id.clone(),
                 &base_oid,
                 &accepted,
                 &verdicts,
                 provenance,
+                work_tasks,
             );
             let plan_sha = draft.plan_sha.clone();
             let refs: Vec<String> = accepted
@@ -2001,6 +2017,7 @@ impl PmShared {
             &accepted,
             &verdicts,
             provenance,
+            work_tasks,
         );
         let plan_id = draft.plan_id.clone();
         let plan_sha = draft.plan_sha.clone();
@@ -2456,6 +2473,36 @@ mod tests {
         assert!(!read_only(PM_TOOL_START_SESSION));
         assert!(!read_only(PM_TOOL_MESSAGE_SESSION));
         assert!(!read_only(PM_TOOL_PLAN_SLICES));
+        let base_plan = tools
+            .iter()
+            .find(|t| t["name"] == PM_TOOL_PLAN_SLICES)
+            .unwrap();
+        assert_eq!(
+            base_plan["inputSchema"]["required"],
+            json!(["baseOid", "slices"])
+        );
+        assert_eq!(
+            base_plan["inputSchema"]["properties"]["slices"]["items"]["required"],
+            json!([
+                "ref",
+                "task",
+                "ownedPaths",
+                "acceptanceCommand",
+                "provider",
+                "model"
+            ])
+        );
+        let mut wt_defs = pm_tool_definitions();
+        extend_slice_schema(&mut wt_defs, PM_TOOL_PLAN_SLICES);
+        let wt_plan = wt_defs
+            .iter()
+            .find(|t| t["name"] == PM_TOOL_PLAN_SLICES)
+            .unwrap();
+        assert_eq!(wt_plan["inputSchema"]["required"], json!(["slices"]));
+        assert_eq!(
+            wt_plan["inputSchema"]["properties"]["slices"]["items"]["required"],
+            json!(["ref", "task", "provider", "model"])
+        );
     }
 
     #[tokio::test]

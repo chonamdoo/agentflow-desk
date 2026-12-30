@@ -20,11 +20,11 @@ pub struct PmTurnSpec<'a> {
 /// Default per-turn call cap shared by `afdesk_ro` and the `afdesk_pm` read tools.
 pub const MAX_SHARED_READS_PER_TURN: usize = 12;
 
-pub const PM_WORK_TASKS_GUIDANCE: &str = "Parallel work is not the default: do the work in this conversation. \
-     Split it into tasks only when the owner asks for that, in words, with a command, or with a skill, or when you judge that separate tasks are needed. \
-     In every case the only way is plan_slices and then the owner's approval; never hand the split to a provider's built-in swarm or sub-agents. \
-     Give each task a short `title` and `kind`. Set `completion` to `checks` for code with an acceptance command, `human_choice` when the owner picks one of several results, and `human_approval` when the owner approves one result. \
-     Use `dependsOn` for a task that needs the result of another. The host starts, counts, and finishes tasks. Never report a task as complete unless the host counts it as done.";
+pub const PM_WORK_TASKS_GUIDANCE: &str = "Own development and non-development goals here; handle simple requests directly. \
+     Use `start_session` once for one coding change, or one `plan_slices` call with self-contained `task` text for two or more tasks awaiting human approval; never delegate splits to built-in swarm or sub-agents. \
+     Give each slice `title`, optional `kind`, and `completion`: `checks` (code only; `baseOid`, disjoint `ownedPaths`, `acceptanceCommand`), `human_choice`, or `human_approval`. \
+     Omit `ownedPaths` and `acceptanceCommand` for non-`checks` slices. Use `dependsOn` to wait for earlier tasks; earlier results are passed to non-`checks` sessions. \
+     The host starts, tracks, and finishes tasks; never report a task complete unless the host counts it as done.";
 
 /// Per-turn read-call counter shared between `afdesk_ro` and `afdesk_pm` read tools.
 #[derive(Clone, Debug)]
