@@ -69,4 +69,55 @@ mut_v4_wrong_provider 명시한 곳과 다른 제공자에게 전송 조합     
 mut_v6_ignore_local 준비된 로컬 인식 거절 조합     1680  위반        96  기대 V6: 나옴
 mut_v7_accept_invalid 미지원 요청 수락 조합     1680  위반       252  기대 V7: 나옴
 mut_v8_swallow_read_error 조회 실패를 미지정으로 처리 조합     1680  위반        36  기대 V8: 나옴
+
+== 모델 #4737a: 일시 오류·한도 후 정책 분리, 구버전 쓰기 차단 및 롤백 동의 일관성(S1~S7b) ==
+현행 기준선 반례 재현(결합 autoRetry)        상태       43  전이       271  위반    3  기대 S1,S4,S7b: 나옴
+설계(#4737, 설정·구버전쓰기·롤백 동의일관성) 상태       49  전이       317  반례 0
+  롤백 검증: 검사상태=48  기존notify자동실행=0 (S7a)  미동의신규자동실행=0 (S7b)  동의보존상태=10
+-- 변이(#4737a): 지정한 성질의 반례가 나와야 한다
+mut_s1_fresh_auto_resume 신규 설치 기본값을 auto_resume으로 설정 상태       49  전이       319  기대 S1: 나옴
+mut_s2_existing_false_to_auto 기존 autoRetry=false를 auto_resume으로 전환 상태       51  전이       332  기대 S2: 나옴
+mut_s2_existing_false_to_notify 기존 autoRetry=false를 notify로 전환 상태       49  전이       317  기대 S2: 나옴
+mut_s3_read_error_default_true 설정 읽기 오류 시 기본값 auto_resume 폴백 상태       49  전이       317  기대 S3: 나옴
+mut_s3_indeterminate_to_auto 신규 판별 불가 시 auto_resume 추측 상태       46  전이       293  기대 S3: 나옴
+mut_s3_patch_overwrites_read_error 읽기 불가 settings.json 덮어쓰기 허용 상태       49  전이       319  기대 S3: 나옴
+mut_s4_unrelated_patch_escalates_fresh 신규 설치 무관한 설정 저장이 auto_resume 승격 상태       49  전이       317  기대 S4: 나옴
+mut_s4_legacy_off_then_on_revives_auto 구형 단일 쓰기 off 후 on으로 auto_resume 부활 상태       49  전이       317  기대 S4: 나옴
+mut_s5_legacy_false_leaves_auto 구형 autoRetry=false 쓰기 뒤 auto_resume 잔존 상태       49  전이       317  기대 S5: 나옴
+mut_s6_non_owner_can_auto_resume 비소유자가 limitResumeMode=auto_resume 상향 상태       49  전이       334  기대 S6: 나옴
+mut_s6_readonly_can_patch mobile:readonly가 설정 쓰기 성공 상태       49  전이       343  기대 S6: 나옴
+mut_s7a_notify_in_exec_table 알림 예약을 session_limit_resumes에 저장해 롤백 실행 유발 상태       49  전이       317  기대 S7a: 나옴
+mut_s7b_rollback_leaves_retry_without_consent 자동 실행 미동의 롤백에서 autoRetry=true 잔존 상태       49  전이       317  기대 S7b: 나옴
+
+== 모델 #4737b: 한도 실행·알림 예약 수명주기 및 구버전 응답 격리(L1~L10) ==
+현행 기준선 반례 재현(session_extensions)    상태      697  전이      2350  기대 L2: 나옴
+설계(#4737, 수명주기 BFS)                    상태      697  전이      2426  반례 0  순환 0
+  도달 auto_resume_started_once: 확인
+  도달 notify_delivered_zero_model_calls: 확인
+  도달 cancelled_survives_restart_zero_calls: 확인
+  도달 upgrade_manual_to_auto_no_retroactive_exec: 확인
+  도달 upgrade_notify_to_auto_no_auto_promote: 확인
+  도달 af_bound_survives_estop_epoch_move: 확인
+  도달 read_error_hides_scheduled_on_wire: 확인
+수명주기 도달 가능성: 7 / 7
+-- 변이(#4737b): 지정한 성질의 반례가 나와야 한다
+mut_l2_notify_shown_as_scheduled 알림 예약을 구버전 limitResume.state=scheduled로 노출 상태      487  전이      1572  기대 L2: 나옴
+mut_l2_read_error_shown_as_scheduled 설정 읽기 오류 중 limitResume.state=scheduled 노출 상태      697  전이      2350  기대 L2: 나옴
+mut_l2_read_error_notify_wire_scheduled 설정 읽기 오류 중 limitNotification.state=scheduled 노출 상태      697  전이      2350  기대 L2: 나옴
+mut_l3_auto_also_schedules_notify auto_resume에 별도 초기화 알림 중복 예약 상태      819  전이      2988  기대 L3: 나옴
+mut_l4_schedule_unknown_reset 초기화 시각 미상 실패에 예약 생성 상태      639  전이      2258  기대 L4: 나옴
+mut_l7_restart_resurrects_cancelled 재시작이 취소된 예약을 부활 상태      715  전이      2444  기대 L7: 나옴
+mut_l6_estop_skips_clear 전체 정지 시 대기 예약 정리 생략 상태      785  전이      3066  기대 L6: 나옴
+mut_l6_epoch_move_ignored af 비결속 세션이 estop_epoch 이동 무시 상태      741  전이      2746  기대 L6: 나옴
+mut_l6_account_change_ignored 계정·인증 세대 변경 뒤 예약 실행 상태      785  전이      3066  기대 L6: 나옴
+mut_l6_expire_ignored 24시간 만료 예약 실행 상태      785  전이      3066  기대 L6: 나옴
+mut_l10_upgrade_promotes_old_manual manual→auto_resume 상향 시 과거 실패 소급 예약 상태      813  전이      2664  기대 L10: 나옴
+mut_l10_upgrade_promotes_pending_notify notify→auto_resume 상향 시 대기 알림을 실행으로 승격 상태      815  전이      2818  기대 L10: 나옴
+mut_l8_late_cancel_reports_ok 이미 시작·발송된 예약의 늦은 취소를 성공으로 거짓 응답 상태      697  전이      2482  기대 L8: 나옴
+mut_l5_fire_in_boot_hold boot-hold 중 실행 예약 발화 상태      697  전이      2440  기대 L5: 나옴
+mut_l5_notify_in_boot_hold boot-hold 중 알림 예약 발송 상태      697  전이      2440  기대 L5: 나옴
+mut_l6_fire_on_read_error 설정 읽기 오류 중 예약 발화 상태      697  전이      2432  기대 L6: 나옴
+mut_l6_fire_after_downgrade 권한 축소 뒤 기존 실행 예약 발화 상태      665  전이      2364  기대 L6: 나옴
+mut_l9_dup_exec_not_consumed 실행 예약 미소비로 중복 턴 접수 상태      775  전이      2736  기대 L9: 나옴
+mut_l9_dup_notify_not_consumed 알림 예약 미소비로 중복 발송 상태      771  전이      2730  기대 L9: 나옴
 결과: 기대대로
