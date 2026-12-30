@@ -2263,6 +2263,36 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
         .expect("spawn server 1");
     let port = srv.port();
 
+    {
+        let b2 = std::sync::Arc::clone(&srv.state().batch2_state);
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            b2.with_remote_access_lock(|| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.blocking_recv();
+            });
+        });
+        locked_rx.await.expect("lock acquired");
+        let (st, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            send_http_with_headers(
+                port,
+                "GET",
+                "/api/snapshot",
+                None,
+                Some("cds_invalid"),
+                &[],
+                None,
+            ),
+        )
+        .await
+        .expect("401 must not wait on remote_access_lock when cleanup queues are empty");
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let _ = release_tx.send(());
+        holder.await.expect("lock holder join");
+    }
+
     let mut phones = Vec::new();
     for idx in 0..4 {
         let bio = (idx == 0).then_some("test-pub-key-old");
@@ -2299,6 +2329,9 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     readonly_dir.set_mode(0o555);
     fs::set_permissions(&data_dir, readonly_dir).expect("chmod readonly");
 
+    srv.state()
+        .batch2_state
+        .record_expired_mobile_device_ids(vec![phones[0].0.clone()]);
     let (st, revoke_one_err) = send_http_with_headers(
         port,
         "DELETE",
@@ -2311,6 +2344,16 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     .await;
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(revoke_one_err["error"]["code"], "storage_write_failed");
+    assert!(
+        !srv.state()
+            .batch2_state
+            .has_pending_expired_or_revoked_cleanup(true)
+    );
+    assert!(
+        srv.state()
+            .batch2_state
+            .has_pending_expired_or_revoked_cleanup(false)
+    );
 
     let (st, _) = send_http_with_headers(
         port,
@@ -2670,6 +2713,48 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
         listed_device_ids(port, "/api/mobile/devices").await,
         vec![fresh.0.clone()]
     );
+
+    let race_phone = pair_phone(port, "virt-phone-race", "Race Phone", None).await;
+    {
+        let b2 = std::sync::Arc::clone(&srv.state().batch2_state);
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            b2.with_remote_access_lock(|| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.blocking_recv();
+            });
+        });
+        locked_rx.await.expect("race lock acquired");
+        let put_task = tokio::spawn(async move {
+            send_http_with_headers(
+                port,
+                "PUT",
+                "/api/network",
+                None,
+                Some(TEST_TOKEN),
+                &[],
+                Some(&json!({ "enabled": false })),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+        db.disconnect_mobile_devices_and_hold(std::slice::from_ref(&race_phone.0))
+            .expect("db revoke race phone");
+        drop(db);
+        let _ = release_tx.send(());
+        holder.await.expect("race lock holder join");
+        let (st, put_race) = put_task.await.expect("put race join");
+        assert_eq!(st, StatusCode::OK, "PUT race failed: {put_race}");
+        let race_ids: Vec<&str> = put_race["devices"]
+            .as_array()
+            .expect("put race devices")
+            .iter()
+            .filter_map(|d| d["id"].as_str())
+            .collect();
+        assert_eq!(race_ids, vec![fresh.0.as_str()]);
+    }
 
     let mut readonly_dir = fs::metadata(&data_dir).expect("stat").permissions();
     readonly_dir.set_mode(0o555);
