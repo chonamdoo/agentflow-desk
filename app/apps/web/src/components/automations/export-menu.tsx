@@ -1,5 +1,5 @@
 import { useMutation } from "@tanstack/react-query";
-import { ChevronDown, ClipboardCopy, Download, FileArchive, Share2 } from "lucide-react";
+import { ChevronDown, FileArchive, Share2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -53,13 +53,9 @@ export function ExportMenu({ automationId }: { automationId: string }) {
           <Share2 /> Export <ChevronDown className="opacity-60" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-56" data-testid="export-menu">
-        <DropdownMenuItem onSelect={() => exp.mutate("download")}>
-          <Download /> Download .md
-        </DropdownMenuItem>
-        <DropdownMenuItem onSelect={() => exp.mutate("copy")}>
-          <ClipboardCopy /> Copy as Markdown
-        </DropdownMenuItem>
+      <DropdownMenuContent align="end" className="w-48" data-testid="export-menu">
+        <DropdownMenuItem onSelect={() => exp.mutate("download")}>Download .md</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => exp.mutate("copy")}>Copy as Markdown</DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   );

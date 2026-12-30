@@ -644,7 +644,7 @@
 |---|---|---|---|
 | 명령 팔레트 열기 | `testid:ambient-palette-trigger` | 상단 바는 md 이상 너비에서만 나오고, 휴대폰 화면과 설정 화면에는 없다. | 상단 바에서 명령 팔레트를 연다. 왼쪽 메뉴의 검색 아이콘(`sidebar-search-btn`)은 검색 화면(`/search`)을 연다. |
 | 상단 바 확인 필요 알약 | `testid:ambient-needs-you` | 상단 바 표시 중, 열린 받은편지함 항목 1개 이상. | "확인 필요 · N"을 누른다. 받은편지함으로 이동한다. |
-| 사이드바 봇 추가 | `testid:sidebar-add-bot-btn` | 사이드바 봇 구역 머리의 "+"(툴팁 "봇 추가"). | 누른다. 봇 화면으로 이동하고 봇 만들기 창이 열린다. |
+| 사이드바 봇 추가 | `testid:sidebar-add-bot-btn` | 사이드바 봇 구역 머리의 "+ 새 봇". | 누른다. 봇 화면으로 이동하고 봇 만들기 창이 열린다. |
 | 전체 봇 멈춤 해제, 첫 확인 | `testid:ambient-estop-step1` | 범위는 봇, 예약, 팩토리, 직접 시작한 대화다. 멈춤이 켜져 있으면 상단 바에 "전체 봇 멈춤됨"이 보인다. 상단 바 "..." 메뉴의 "전체 봇 다시 켜기"나 설정의 "열기"로 창을 연다. 봇 화면의 단추는 창 없이 바로 멈추고 바로 다시 켠다. 멈춤이 꺼져 있으면 창에 "취소"와 "전체 봇 멈춤"만 있고 초점은 "취소"에 있다. | "전체 봇 다시 켜기"를 누른다. "다시 켜면 기다리던 작업이 바로 시작될 수 있어요."가 보이고 버튼이 "다시 켜기"로 바뀐다. 초점은 "취소"로 간다. |
 | 전체 봇 멈춤 해제, 마지막 확인 | `testid:ambient-estop-step2` | 첫 확인을 누른 뒤에만 나온다. 요청 처리 중에는 비활성이다. | "다시 켜기"를 누른다. 성공하면 창이 닫히고 "전체 봇을 다시 켰어요" 알림이 뜬다. 실패하면 창이 남고 창 안에 오류 문구가 보인다. |
 | 상태 바 한도 표시 전환 | `testid:statusbar-quota-mode` | 하단 상태 바는 md 이상 너비에서 나오고 설정·PM 화면에는 없다. 세션 화면이거나 알릴 상태가 있을 때만 보인다. 제공자 한도 정보가 있어야 한다. | "잔여"나 "사용됨"을 누른다. 문구와 한도 막대 퍼센트가 잔여와 사용 사이에서 바뀐다. |
@@ -807,7 +807,7 @@
 
 | 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
 | --- | --- | --- | --- |
-| 사이드바 상태 필터 (제거됨 · `#4275`/`#4363`) | `testid:sidebar-filter-toggle` | 사이드바가 열려 있다. 상태 필터 컴포넌트(`status-filter.tsx`)는 `#4275`/`#4363`으로 제거됨. | `#4275`/`#4363`에서 `sidebar-status-filter`, `sidebar-filter-reset` 및 `sidebar-filter-{all,running,waiting,unread,empty}`를 제거했다(완료가 아닌 의도적 제거; 테스트가 미존재를 검증). 텍스트 검색 열기·닫기(`testid:sidebar-filter-toggle`, `testid:sidebar-filter-input`)만 남는다. |
+| 사이드바 상태 필터 (제거됨 · `#4275`/`#4363`/`#4642`) | `testid:sidebar-filter-input` | 사이드바가 열려 있다. 상태 필터 컴포넌트(`status-filter.tsx`)는 `#4275`/`#4363`으로, 머리줄 검색 토글(`sidebar-filter-toggle`)은 `#4642`로 제거됨. | `#4275`/`#4363`에서 상태 필터를, `#4642`에서 `sidebar-filter-toggle` 버튼을 제거했다(의도적 제거). 텍스트 필터 입력(`testid:sidebar-filter-input`)은 단축키(`mod+1`)로 열 수 있다. |
 | 입력창 대기 말 3버튼 (`queued-messages.tsx`) | `testid:queued-waiting-toggle`, `testid:queued-send-now-btn`, `testid:queued-after-turn-btn`, `testid:queued-cancel-btn` | 세션에 대기 중인 말이 1건 이상 있다. `queued-waiting-toggle`은 2건 이상일 때만 보인다. | `queued-send-now-btn`은 도는 턴을 멈추고 즉시 보낸다(`POST /api/sessions/:id/queue/:messageId/send-now`). `queued-after-turn-btn`은 기본 활성 토글이다. `queued-cancel-btn`은 대기열에서 지우고(`DELETE`) 입력창 초안을 복원한다. `queued-waiting-toggle`은 이전 대기 말을 접고 펼친다. |
 | 턴 요약 줄과 파일 묶음 (`timeline-row.tsx`) | `testid:turn-summary-row`, `testid:turn-bundle-file` | 도구 호출이나 파일 변경이 있는 완료된 턴이 대화에 표시된다. | `turn-summary-row`를 누르면 단계별 걸린 시간을 펼치고 접는다. `turn-bundle-file`은 일반 파일이면 파일 패널을 열고, 서버 `isExecutable` 또는 확장자 가드에 걸리는 실행 파일이면 안전 안내 알럿을 띄운다. |
 | 공유 아티팩트 실행 가드 (`shared-artifact-card.tsx`) | `testid:shared-artifact` | `shared_artifact` 알림이 대화에 있고 `isExecutable` 또는 실행 확장자로 판별된다. | 바로 내려받거나 실행하지 않고 안전 안내 알럿을 열어 `내용 보기`로 열기를 안내한다. |
@@ -943,8 +943,8 @@
 | 대화 검색 | `testid:mobile-search-back`, `testid:mobile-search-filter-btn`, `testid:search-filter-provider`, `testid:search-filter-status` | 검색 결과 | 프로바이더와 상태로 거른다. 좁은 창에서 필터를 열고 이전 화면으로 돌아간다. |
 | 작업 패널 | `testid:nara-dock-back` | 좁은 창 | 뒤로 가면 이전 화면으로 돌아간다. |
 | 코드 범위 | `testid:project-code-scope-input`, `testid:project-code-scope-save` | 프로젝트 설정 | 작업할 경로를 수정하고 저장한다. |
-| 프로젝트 추가 | `testid:projects-list-add-btn`, `testid:projects-list-empty-add`, `testid:sidebar-add-first-project` | 빈 상태 또는 목록 | 첫 프로젝트와 추가 프로젝트의 진입점을 확인한다. |
-| 사이드바 | `testid:sidebar-filter-toggle`, `testid:sidebar-notifications-btn`, `testid:sidebar-tools-btn` | 왼쪽 메뉴 | 필터를 여닫고 알림과 도구를 각각 연다. |
+| 프로젝트 추가 | `testid:projects-list-add-btn`, `testid:projects-list-empty-add`, `testid:sidebar-add-project-btn` | 빈 상태 또는 목록 | 첫 프로젝트와 추가 프로젝트의 진입점을 확인한다. |
+| 사이드바 | `testid:sidebar-collapse-btn`, `testid:sidebar-tools-btn` | 왼쪽 메뉴 | 사이드바를 접고 도구를 연다. 알림은 `확인`, 목록 필터는 단축키(`mod+1`)와 `검색`으로 연다. |
 | 대화 고정 | `testid:thread-pin-session` | 스레드 정보 | 대화를 고정하거나 고정을 해제한다. |
 | 대화 턴 바로가기 | `testid:turn-rail-back-btn`, `testid:turn-rail-bookmark-btn`, `testid:turn-rail-filter-bookmarked`, `testid:turn-rail-preview-card`, `testid:turn-rail-slider` | 긴 대화 | 슬라이더로 턴을 미리 보고 표시한 턴만 거른다. 원래 위치로 돌아온다. 원래 위치와 초안, 독립된 미러와 스레드의 표시 여부를 유지한다. |
 | 좁은 창 턴 탐색 | `testid:turn-rail-mobile-backdrop`, `testid:turn-rail-mobile-close`, `testid:turn-rail-mobile-trigger` | 좁은 창의 긴 대화 | 탐색을 열고 닫기 또는 배경으로 복귀한다. 목록에서 질문과 답변을 확인하고 북마크를 선택한 뒤 원래 읽던 위치로 돌아간다. 바로가기는 본문 위에 두고 입력창 위 기기·작업과 ↓ 버튼, 대화 글자를 가리지 않는다. |

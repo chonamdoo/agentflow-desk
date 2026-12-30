@@ -1,5 +1,5 @@
 import { cn } from "cn";
-import { Check } from "lucide-react";
+import { Check, ChevronRight } from "lucide-react";
 import { ContextMenu as ContextMenuPrimitive } from "radix-ui";
 import type * as React from "react";
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -24,6 +24,7 @@ function ContextMenuTrigger({
 
 function ContextMenuContent({
   className,
+  collisionPadding = 8,
   ...props
 }: React.ComponentProps<typeof ContextMenuPrimitive.Content> & {
   side?: "top" | "right" | "bottom" | "left";
@@ -32,8 +33,9 @@ function ContextMenuContent({
     <ContextMenuPrimitive.Portal>
       <ContextMenuPrimitive.Content
         data-slot="context-menu-content"
+        collisionPadding={collisionPadding}
         className={cn(
-          "z-50 max-h-(--radix-context-menu-content-available-height) min-w-36 origin-(--radix-context-menu-content-transform-origin) overflow-x-hidden overflow-y-auto rounded-[var(--r-lg)] bg-s3 p-1 text-fg shadow-[var(--lift-3)] duration-[var(--dur-1)] data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+          "z-50 max-h-(--radix-context-menu-content-available-height) min-w-44 origin-(--radix-context-menu-content-transform-origin) overflow-x-hidden overflow-y-auto rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s1u)] text-fg shadow-[var(--lift-2)] duration-[var(--dur-1)] data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
           className,
         )}
         {...props}
@@ -57,11 +59,55 @@ function ContextMenuItem({
       data-inset={inset}
       data-variant={variant}
       className={cn(
-        "group/context-menu-item relative flex cursor-default items-center gap-1.5 rounded-md px-1.5 py-1 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground data-inset:pl-7 data-[variant=destructive]:text-destructive data-[variant=destructive]:focus:bg-destructive/10 data-[variant=destructive]:focus:text-destructive dark:data-[variant=destructive]:focus:bg-destructive/20 data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 focus:*:[svg]:text-accent-foreground data-[variant=destructive]:*:[svg]:text-destructive",
+        "group/context-menu-item relative flex min-h-[var(--sz-control-sm)] cursor-default items-center gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s2u)] py-0 text-[length:var(--t-body)] leading-[var(--lh-body)] text-[var(--fg2)] outline-hidden select-none focus:bg-[var(--s2)] focus:text-[var(--fg)] data-[variant=destructive]:text-[var(--failed)] data-[variant=destructive]:focus:bg-[color-mix(in_oklch,var(--failed)_12%,transparent)] data-[variant=destructive]:focus:text-[var(--failed)] data-disabled:pointer-events-none data-disabled:opacity-50 pointer-coarse:min-h-[var(--sz-control-lg)] [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
         className,
       )}
       {...props}
     />
+  );
+}
+
+function ContextMenuSub({ ...props }: React.ComponentProps<typeof ContextMenuPrimitive.Sub>) {
+  return <ContextMenuPrimitive.Sub data-slot="context-menu-sub" {...props} />;
+}
+
+function ContextMenuSubTrigger({
+  className,
+  children,
+  ...props
+}: React.ComponentProps<typeof ContextMenuPrimitive.SubTrigger>) {
+  return (
+    <ContextMenuPrimitive.SubTrigger
+      data-slot="context-menu-sub-trigger"
+      className={cn(
+        "flex min-h-[var(--sz-control-sm)] cursor-default items-center gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s2u)] py-0 text-[length:var(--t-body)] leading-[var(--lh-body)] text-[var(--fg2)] outline-hidden select-none focus:bg-[var(--s2)] focus:text-[var(--fg)] data-[state=open]:bg-[var(--s2)] data-[state=open]:text-[var(--fg)] pointer-coarse:min-h-[var(--sz-control-lg)]",
+        className,
+      )}
+      {...props}
+    >
+      <span className="min-w-0 flex-1 truncate">{children}</span>
+      <ChevronRight className="ml-auto size-3.5 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
+    </ContextMenuPrimitive.SubTrigger>
+  );
+}
+
+function ContextMenuSubContent({
+  className,
+  collisionPadding = 8,
+  ...props
+}: React.ComponentProps<typeof ContextMenuPrimitive.SubContent>) {
+  return (
+    <ContextMenuPrimitive.Portal>
+      <ContextMenuPrimitive.SubContent
+        data-slot="context-menu-sub-content"
+        collisionPadding={collisionPadding}
+        className={cn(
+          "z-50 min-w-44 origin-(--radix-context-menu-content-transform-origin) overflow-x-hidden overflow-y-auto rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s1u)] text-fg shadow-[var(--lift-2)] duration-[var(--dur-1)] data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+          className,
+        )}
+        {...props}
+      />
+    </ContextMenuPrimitive.Portal>
   );
 }
 
@@ -72,15 +118,10 @@ function ContextMenuSeparator({
   return (
     <ContextMenuPrimitive.Separator
       data-slot="context-menu-separator"
-      className={cn("-mx-1 my-1 h-px bg-border", className)}
+      className={cn("mx-[var(--s2u)] my-[var(--s1u)] h-px bg-[var(--line)]", className)}
       {...props}
     />
   );
-}
-
-export interface DsContextMenuHeader {
-  readonly title: string;
-  readonly subtitle?: string;
 }
 
 export type DsContextMenuEntry =
@@ -93,6 +134,7 @@ export type DsContextMenuEntry =
       readonly icon?: ReactNode;
       readonly shortcut?: string;
       readonly checked?: boolean;
+      readonly submenu?: boolean;
       readonly humanOnly?: boolean;
       readonly danger?: boolean;
       readonly disabled?: boolean;
@@ -104,16 +146,16 @@ export interface DsContextMenuProps {
   readonly open: boolean;
   readonly x: number;
   readonly y: number;
-  readonly header?: DsContextMenuHeader;
   readonly entries: readonly DsContextMenuEntry[];
   readonly onClose: () => void;
 }
 
-const MENU_WIDTH = 248;
+const MENU_WIDTH = 216;
 const VIEWPORT_MARGIN = 8;
 
-export function DsContextMenu({ open, x, y, header, entries, onClose }: DsContextMenuProps) {
+export function DsContextMenu({ open, x, y, entries, onClose }: DsContextMenuProps) {
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: x, top: y });
   const [activeIndex, setActiveIndex] = useState<number>(-1);
 
@@ -124,10 +166,13 @@ export function DsContextMenu({ open, x, y, header, entries, onClose }: DsContex
 
   useLayoutEffect(() => {
     if (!open) return;
+    if (!returnFocusRef.current && document.activeElement instanceof HTMLElement) {
+      returnFocusRef.current = document.activeElement;
+    }
     setActiveIndex(-1);
     const el = menuRef.current;
     const width = el?.offsetWidth || MENU_WIDTH;
-    const height = el?.offsetHeight || 260;
+    const height = el?.offsetHeight || 220;
     const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
     const vh = typeof window !== "undefined" ? window.innerHeight : 800;
     const maxLeft = Math.max(VIEWPORT_MARGIN, vw - width - VIEWPORT_MARGIN);
@@ -142,20 +187,31 @@ export function DsContextMenu({ open, x, y, header, entries, onClose }: DsContex
 
   useEffect(() => {
     if (!open) return;
+    const restoreFocus = () => {
+      const target = returnFocusRef.current;
+      returnFocusRef.current = null;
+      if (target?.isConnected) target.focus();
+    };
     const handlePointerDown = (event: MouseEvent) => {
       if (menuRef.current?.contains(event.target as Node)) return;
+      returnFocusRef.current = null;
       onClose();
     };
     const handleOutsideScroll = (event: WheelEvent | TouchEvent) => {
       if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
+      returnFocusRef.current = null;
       onClose();
     };
-    const handleResize = () => onClose();
+    const handleResize = () => {
+      returnFocusRef.current = null;
+      onClose();
+    };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         event.preventDefault();
         onClose();
+        restoreFocus();
         return;
       }
       if (event.key === "ArrowDown" && actionableIndices.length > 0) {
@@ -179,6 +235,7 @@ export function DsContextMenu({ open, x, y, header, entries, onClose }: DsContex
         const entry = entries[activeIndex];
         if (entry?.kind === "item" && !entry.disabled) {
           event.preventDefault();
+          returnFocusRef.current = null;
           entry.onSelect?.();
           onClose();
         }
@@ -212,12 +269,6 @@ export function DsContextMenu({ open, x, y, header, entries, onClose }: DsContex
       style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
       onContextMenu={(e) => e.preventDefault()}
     >
-      {header && (
-        <div className="cm-hd">
-          <div className="n truncate">{header.title}</div>
-          {header.subtitle && <div className="s truncate">{header.subtitle}</div>}
-        </div>
-      )}
       {entries.map((entry, idx) => {
         if (entry.kind === "separator") {
           separatorCount += 1;
@@ -242,25 +293,32 @@ export function DsContextMenu({ open, x, y, header, entries, onClose }: DsContex
               data-off={entry.disabled ? "" : undefined}
               data-danger={entry.danger ? "" : undefined}
               data-human={entry.humanOnly ? "" : undefined}
+              data-checked={entry.checked ? "" : undefined}
               data-cur={isCurrent ? "" : undefined}
               onMouseEnter={() => {
                 if (!entry.disabled) setActiveIndex(idx);
               }}
               onClick={() => {
                 if (entry.disabled) return;
+                returnFocusRef.current = null;
                 entry.onSelect?.();
                 onClose();
               }}
             >
-              {entry.checked !== undefined ? (
-                <span className="cm-ck inline-flex items-center justify-center">
-                  {entry.checked ? <Check className="size-3.5" /> : null}
-                </span>
-              ) : (
-                entry.icon && <span className="g inline-flex items-center">{entry.icon}</span>
-              )}
               <span className="t">{entry.label}</span>
               {entry.shortcut && <span className="k">{entry.shortcut}</span>}
+              {entry.checked && (
+                <span className="cm-ck inline-flex items-center justify-center">
+                  <Check className="size-3.5" aria-hidden="true" />
+                  <span className="sr-only">선택됨</span>
+                </span>
+              )}
+              {entry.submenu && (
+                <ChevronRight
+                  className="cm-sub size-3.5 shrink-0 text-[var(--fg3)]"
+                  aria-hidden="true"
+                />
+              )}
             </button>
             {entry.disabled && entry.disabledReason && (
               <div className="cm-why">{entry.disabledReason}</div>
@@ -278,5 +336,8 @@ export {
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
   ContextMenuTrigger,
 };

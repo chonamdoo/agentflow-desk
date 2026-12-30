@@ -15,8 +15,10 @@ import {
 import {
   effectiveEffort,
   resolvedEfforts,
+  resolveModel,
+  speedTierLabel,
+  speedTiers,
 } from "@/components/composer/model-picker/logic";
-import { resolveModel, speedTierLabel, speedTiers } from "@/components/composer/model-picker/logic";
 import { NaraOverviewCard, NaraRightStack } from "@/components/nara";
 import { NewSessionStarters } from "@/components/new-session-starters";
 import { ConflictCard } from "@/components/project/conflict-card";
@@ -61,7 +63,6 @@ import {
 } from "@/lib/recall";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import { OrchestratorChatView } from "@/routes/session";
-import { useLayoutStore } from "@/stores/layout";
 import {
   draftActionAllowed,
   getDraft,
@@ -70,6 +71,7 @@ import {
 } from "@/stores/composer";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
+import { useLayoutStore } from "@/stores/layout";
 import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
 
 /**
@@ -78,7 +80,7 @@ import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
  * the session; the draft (text, options, work key) is kept in the browser until then.
  */
 export function ProjectlessNewSessionPage() {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const { phone } = useViewport();
   const viewportWidth = useWindowWidth();
   const rightOpen = useLayoutStore((s) => s.rightOpen);
@@ -100,10 +102,30 @@ export function ProjectlessNewSessionPage() {
                 data-overview-section="host-resources"
                 className="flex flex-col gap-[var(--s2u)]"
               >
+                <div className="flex items-center justify-between gap-[var(--s2u)] px-[var(--s2u)]">
+                  <span className="truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)]">
+                    {t("nav.newChat")}
+                  </span>
+                  <span className="shrink-0 text-[length:var(--t-2xs)] text-[var(--fg3)]">
+                    {lang === "ko" ? "시작 전" : "Before start"}
+                  </span>
+                </div>
                 <HostLocationRow />
               </section>
             }
-            sections={[]}
+            sections={[
+              {
+                id: "tasks",
+                title: lang === "ko" ? "할 일" : "Tasks",
+                hideCount: true,
+                items: [],
+                body: (
+                  <p className="px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-ui)] text-[var(--fg3)]">
+                    {lang === "ko" ? "결과가 나오면 여기에 모여요." : "Results will appear here."}
+                  </p>
+                ),
+              },
+            ]}
             expandLabel={(count) => t("newSession.overviewExpand", { count })}
             collapseLabel={t("newSession.overviewCollapse")}
           />

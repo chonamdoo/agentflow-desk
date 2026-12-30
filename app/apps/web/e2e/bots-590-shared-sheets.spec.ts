@@ -170,10 +170,9 @@ test("bot pause is scoped to the confirmed target and writes nothing on cancella
     await expect(sheet).toBeHidden();
     await expect(toggle).toBeFocused();
     await page.locator('a[href="/bots/beta-sheet-bot"]').first().click({ button: "right" });
-    await page.getByTestId("ds-context-menu").getByText("이 봇 멈추기").click();
-    await expect(sheet).toContainText("beta-sheet-bot");
+    await expect(page.getByTestId("ds-context-menu").getByText("이 봇 멈추기")).toHaveCount(0);
+    await expect(page.getByTestId("ds-context-menu").getByText("대화 열기")).toBeVisible();
     await page.keyboard.press("Escape");
-    await expect(sheet).toBeHidden();
     expect(changes).toEqual([]);
 
     await toggle.click();

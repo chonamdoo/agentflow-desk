@@ -1,4 +1,4 @@
-import { Ellipsis } from "lucide-react";
+import { Check, Ellipsis } from "lucide-react";
 import {
   type ComponentType,
   type KeyboardEvent,
@@ -14,6 +14,9 @@ import {
   ContextMenuContent,
   ContextMenuItem,
   ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import {
@@ -21,43 +24,36 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
 
-/** One action in a row menu. */
 export interface RowMenuAction {
   label: string;
-  /** A short second line under the label, e.g. "Secrets redacted". */
   hint?: string;
-  icon: ReactNode;
+  icon?: ReactNode;
+  shortcut?: string;
+  checked?: boolean;
+  children?: RowMenuAction[];
   onSelect: () => void;
   disabled?: boolean;
   variant?: "default" | "destructive";
-  /** Keep focus where the action put it (an inline editor) instead of returning it. */
   keepFocus?: boolean;
 }
 
-/** A row menu's contents: actions, with `"separator"` between groups. */
 export type RowMenuEntry = RowMenuAction | "separator";
 
-/** State shared by a row's right-click menu and its ⋯ button. */
 export interface RowMenuState {
   open: boolean;
   setOpen: (open: boolean) => void;
-  /** Handlers for the row: Shift+F10 and the context-menu key open the ⋯ menu. */
   onKeyDown: (event: KeyboardEvent) => void;
   onContextMenu: (event: MouseEvent) => void;
-  /** Set by an action with `keepFocus`; read when the menu closes. */
   keepFocus: { current: boolean };
 }
 
-/**
- * The row menu pattern for sidebar rows (§13): the same actions open on right-click
- * (`RowMenu` around the row), from a ⋯ button that shows on hover or focus (`RowMenuButton`),
- * and from the keyboard with Shift+F10 or the context-menu key, which open the ⋯ menu so it
- * anchors to the row rather than to the pointer.
- */
 export function useRowMenu(): RowMenuState {
   const [open, setOpen] = useState(false);
   const keyboardAt = useRef(0);
@@ -74,7 +70,6 @@ export function useRowMenu(): RowMenuState {
         setOpen(true);
       },
       onContextMenu(event: MouseEvent) {
-        // The browser may still send `contextmenu` for the key press; the ⋯ menu is open.
         if (Date.now() - keyboardAt.current < 1000) event.preventDefault();
       },
     }),
@@ -86,25 +81,84 @@ type ItemComponent = ComponentType<{
   onSelect?: (event: Event) => void;
   disabled?: boolean;
   variant?: "default" | "destructive";
+  className?: string;
   children?: ReactNode;
 }>;
+
+interface MenuPrimitives {
+  Item: ItemComponent;
+  Separator: ComponentType;
+  Sub: ComponentType<{ children?: ReactNode }>;
+  SubTrigger: ComponentType<{ children?: ReactNode }>;
+  SubContent: ComponentType<{ children?: ReactNode }>;
+}
+
+function ActionLabel({ entry }: { entry: RowMenuAction }) {
+  return (
+    <>
+      {entry.hint ? (
+        <span className="flex min-w-0 flex-1 flex-col py-[var(--s0_5u)]">
+          <span className="truncate">{entry.label}</span>
+          <span className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
+            {entry.hint}
+          </span>
+        </span>
+      ) : (
+        <span className="min-w-0 flex-1 truncate">{entry.label}</span>
+      )}
+      {entry.shortcut && (
+        <span className="ml-auto shrink-0 font-mono text-[length:var(--t-2xs)] text-[var(--fg4)]">
+          {entry.shortcut}
+        </span>
+      )}
+      {entry.checked && (
+        <span className="ml-auto inline-flex shrink-0 items-center text-[var(--fg3)]">
+          <Check className="size-3.5" aria-hidden="true" />
+        </span>
+      )}
+    </>
+  );
+}
 
 function Entries({
   entries,
   menu,
-  Item,
-  Separator,
+  primitives,
 }: {
   entries: RowMenuEntry[];
   menu: RowMenuState;
-  Item: ItemComponent;
-  Separator: ComponentType;
+  primitives: MenuPrimitives;
 }) {
-  return entries.map((entry, i) =>
-    entry === "separator" ? (
-      // biome-ignore lint/suspicious/noArrayIndexKey: separators have no identity of their own
-      <Separator key={`separator-${i}`} />
-    ) : (
+  const { Item, Separator, Sub, SubTrigger, SubContent } = primitives;
+  let separatorIndex = 0;
+  return entries.map((entry) => {
+    if (entry === "separator") {
+      separatorIndex += 1;
+      return <Separator key={`separator-${separatorIndex}`} />;
+    }
+    if (entry.children?.length) {
+      return (
+        <Sub key={entry.label}>
+          <SubTrigger>{entry.label}</SubTrigger>
+          <SubContent>
+            {entry.children.map((child) => (
+              <Item
+                key={child.label}
+                disabled={child.disabled}
+                variant={child.variant}
+                onSelect={() => {
+                  menu.keepFocus.current = Boolean(child.keepFocus);
+                  child.onSelect();
+                }}
+              >
+                <ActionLabel entry={child} />
+              </Item>
+            ))}
+          </SubContent>
+        </Sub>
+      );
+    }
+    return (
       <Item
         key={entry.label}
         disabled={entry.disabled}
@@ -114,21 +168,12 @@ function Entries({
           entry.onSelect();
         }}
       >
-        {entry.icon}
-        {entry.hint ? (
-          <span className="flex min-w-0 flex-col">
-            {entry.label}
-            <span className="text-2xs text-muted-foreground">{entry.hint}</span>
-          </span>
-        ) : (
-          entry.label
-        )}
+        <ActionLabel entry={entry} />
       </Item>
-    ),
-  );
+    );
+  });
 }
 
-/** Return focus to the row when a menu closes, unless the chosen action took it. */
 function closeAutoFocus(menu: RowMenuState) {
   return (event: Event) => {
     if (!menu.keepFocus.current) return;
@@ -137,7 +182,22 @@ function closeAutoFocus(menu: RowMenuState) {
   };
 }
 
-/** Wrap a row (a single element) so right-click and the menu keys open its actions. */
+const CONTEXT_PRIMITIVES: MenuPrimitives = {
+  Item: ContextMenuItem,
+  Separator: ContextMenuSeparator,
+  Sub: ContextMenuSub,
+  SubTrigger: ContextMenuSubTrigger,
+  SubContent: ContextMenuSubContent,
+};
+
+const DROPDOWN_PRIMITIVES: MenuPrimitives = {
+  Item: DropdownMenuItem,
+  Separator: DropdownMenuSeparator,
+  Sub: DropdownMenuSub,
+  SubTrigger: DropdownMenuSubTrigger,
+  SubContent: DropdownMenuSubContent,
+};
+
 export function RowMenu({
   menu,
   entries,
@@ -152,19 +212,13 @@ export function RowMenu({
       <ContextMenuTrigger asChild onKeyDown={menu.onKeyDown} onContextMenu={menu.onContextMenu}>
         {children}
       </ContextMenuTrigger>
-      <ContextMenuContent className="w-52" onCloseAutoFocus={closeAutoFocus(menu)}>
-        <Entries
-          entries={entries}
-          menu={menu}
-          Item={ContextMenuItem}
-          Separator={ContextMenuSeparator}
-        />
+      <ContextMenuContent className="w-54" onCloseAutoFocus={closeAutoFocus(menu)}>
+        <Entries entries={entries} menu={menu} primitives={CONTEXT_PRIMITIVES} />
       </ContextMenuContent>
     </ContextMenu>
   );
 }
 
-/** The ⋯ button for a row's actions; visible on hover or focus via the row's classes. */
 export function RowMenuButton({
   menu,
   entries,
@@ -173,7 +227,6 @@ export function RowMenuButton({
 }: {
   menu: RowMenuState;
   entries: RowMenuEntry[];
-  /** Accessible name, e.g. "Storefront actions". */
   label: string;
   className?: string;
 }) {
@@ -190,13 +243,8 @@ export function RowMenuButton({
       >
         <Ellipsis className="size-3.5" />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-52" onCloseAutoFocus={closeAutoFocus(menu)}>
-        <Entries
-          entries={entries}
-          menu={menu}
-          Item={DropdownMenuItem}
-          Separator={DropdownMenuSeparator}
-        />
+      <DropdownMenuContent align="end" className="w-54" onCloseAutoFocus={closeAutoFocus(menu)}>
+        <Entries entries={entries} menu={menu} primitives={DROPDOWN_PRIMITIVES} />
       </DropdownMenuContent>
     </DropdownMenu>
   );

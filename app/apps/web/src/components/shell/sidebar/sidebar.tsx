@@ -6,14 +6,9 @@ import {
   BarChart2,
   ChevronDown,
   ChevronRight,
-  Copy,
-  FolderPlus,
   LayoutGrid,
-  MessageSquare,
-  Pause,
-  Play,
+  PanelLeft,
   Plus,
-  Search,
   Settings,
   Users,
   X,
@@ -21,9 +16,8 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
 import { useAnsweringBotIds } from "@/components/bots/bot-chat-progress";
-import { useBotPauseConfirmation } from "@/components/bots/bot-pause-dialog";
 import type { BotApiSummaryRow } from "@/components/bots/bots-api";
-import { SectionLabel } from "@/components/common/bits";
+import { Hotkey, SectionLabel } from "@/components/common/bits";
 import { computeSidebarUsageAlert } from "@/components/nara/usage-overlay-model";
 import { Button } from "@/components/ui/button";
 import { DsContextMenu, type DsContextMenuEntry } from "@/components/ui/context-menu";
@@ -37,6 +31,7 @@ import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
 import { isActiveConversation, isSessionPinned } from "@/lib/session-filter";
 import { sidebarPalette } from "@/lib/shell-metrics";
+import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
@@ -316,10 +311,6 @@ export function Sidebar({
     : allProjects;
   const { pinned, others } = fixedOrder ? { pinned: [], others: projects } : splitPinned(projects);
   const bots = botsQuery.data?.bots ?? [];
-  const { requestPause, pauseDialog } = useBotPauseConfirmation(
-    (id) => bots.find((bot) => bot.botId === id && bot.state !== "paused")?.displayName,
-    (id) => void patchSidebarBot(id, { state: "paused" }),
-  );
   const rooms = botsQuery.data?.rooms ?? [];
   const waitingBotIds = (useBotApprovals(enableLiveBots).data ?? []).map((card) => card.botId);
   const answering = useAnsweringBotIds();
@@ -346,6 +337,9 @@ export function Sidebar({
       </span>
       <span className="min-w-0 flex-1 truncate">{t("footer.settings")}</span>
       <SidebarUpdateNotice />
+      <span aria-hidden="true" className="ml-auto shrink-0 max-md:hidden pointer-coarse:hidden">
+        <Hotkey keys={formatCombo(shortcut("settings").combo)} className="text-[var(--fg4)]" />
+      </span>
     </NavRow>
   );
 
@@ -420,30 +414,12 @@ export function Sidebar({
           ) : (
             <button
               type="button"
-              aria-label={t("nav.filterProjects")}
-              aria-expanded={filterOpen || filter.length > 0}
-              data-testid="sidebar-filter-toggle"
-              onMouseDown={(e) => {
-                if (filterOpen && !filter.trim()) e.preventDefault();
-              }}
-              onClick={() => {
-                setFilterOpen((prev) => {
-                  const next = !prev;
-                  if (next) {
-                    requestAnimationFrame(() => {
-                      const input = document.querySelector<HTMLInputElement>(
-                        '[data-testid="sidebar-filter-input"]',
-                      );
-                      input?.focus();
-                      input?.select();
-                    });
-                  }
-                  return next;
-                });
-              }}
+              aria-label={t("nav.collapseSidebar")}
+              data-testid="sidebar-collapse-btn"
+              onClick={toggleSidebar}
               className="grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] outline-none transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11"
             >
-              <Search className="size-4" aria-hidden="true" />
+              <PanelLeft className="size-4" aria-hidden="true" />
             </button>
           )}
         </SidebarBrand>
@@ -620,6 +596,16 @@ export function Sidebar({
                   countTestId="sidebar-bots-collapsed-count"
                   onToggle={() => setBotsCollapsed((prev) => !prev)}
                 />
+                <Link
+                  to="/bots"
+                  search={{ create: true }}
+                  aria-label={t("nav.addBot")}
+                  data-testid="sidebar-add-bot-btn"
+                  className="nara-focus-inset ml-auto inline-flex min-h-7 shrink-0 items-center gap-1 rounded-[var(--r-sm)] px-[var(--s1_5u)] text-[length:var(--t-2xs)] font-medium text-[var(--fg3)] transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)] pointer-coarse:min-h-11"
+                >
+                  <Plus className="size-3.5" aria-hidden="true" />
+                  <span>{t("nav.newBot")}</span>
+                </Link>
               </div>
 
               {!botsCollapsed && (
@@ -627,12 +613,21 @@ export function Sidebar({
                   {bots.map((bot) => {
                     const status = sidebarBotStatus(bot, rooms, waitingBotIds, answering);
                     const hasUnread = status === "needs" || status === "working";
+                    const stoppedPill =
+                      status === "paused" || status === "stopped"
+                        ? botRowStatusPill(status, t)
+                        : null;
+                    const botAccessibleName = stoppedPill
+                      ? `${bot.displayName} · ${t("nav.botStatusPaused")}`
+                      : bot.displayName;
                     const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
                     return (
                       <Link
                         key={bot.botId}
                         to="/bots/$botId"
                         params={{ botId: bot.botId }}
+                        aria-label={botAccessibleName}
+                        title={botAccessibleName}
                         data-ctx-open={isCtxOpen ? "" : undefined}
                         onContextMenu={(event) => {
                           event.preventDefault();
@@ -668,23 +663,20 @@ export function Sidebar({
                         >
                           {bot.displayName}
                         </span>
+                        {stoppedPill && (
+                          <span
+                            data-testid="sidebar-bot-status-pill"
+                            className={cn(
+                              "inline-flex shrink-0 items-center rounded-full px-[var(--s1_5u)] py-0 text-[length:var(--t-3xs)] leading-tight font-medium whitespace-nowrap",
+                              stoppedPill.className,
+                            )}
+                          >
+                            {stoppedPill.text}
+                          </span>
+                        )}
                       </Link>
                     );
                   })}
-                  <Link
-                    to="/bots"
-                    search={{ create: true }}
-                    aria-label={t("nav.addBot")}
-                    data-testid="sidebar-add-bot-btn"
-                    className="nara-focus-inset flex min-w-0 flex-col items-center gap-1 rounded-[var(--r-md)] px-1 py-1.5 text-center transition-colors hover:bg-[var(--hov)]"
-                  >
-                    <span className="grid size-9 place-items-center rounded-full bg-[var(--s2)] text-[var(--fg2)]">
-                      <Plus className="size-4" />
-                    </span>
-                    <span className="w-full truncate text-[length:var(--t-2xs)] leading-tight font-medium text-[var(--fg3)]">
-                      {t("nav.newBot")}
-                    </span>
-                  </Link>
                 </div>
               )}
             </section>
@@ -805,6 +797,7 @@ export function Sidebar({
                     <Button
                       variant="ghost"
                       size="icon-xs"
+                      data-testid="sidebar-add-project-btn"
                       className="ml-auto text-muted-foreground pointer-coarse:size-11"
                       aria-label={t("nav.addProject")}
                       onClick={() => openAddProject(true)}
@@ -812,27 +805,9 @@ export function Sidebar({
                       <Plus />
                     </Button>
                   </TooltipTrigger>
-                  <TooltipContent>{t("nav.addAProject")}</TooltipContent>
+                  <TooltipContent>{t("nav.addProject")}</TooltipContent>
                 </Tooltip>
               </div>
-              {allProjects.length === 0 && !term && (
-                <div
-                  data-testid="sidebar-projects-empty"
-                  className="flex flex-col items-start gap-2 rounded-[var(--r-md)] bg-[var(--hov)] px-3 py-3 text-[length:var(--t-ui)] text-[var(--fg3)]"
-                >
-                  <span>{t("nav.emptyProjects")}</span>
-                  <Button
-                    type="button"
-                    size="sm"
-                    data-testid="sidebar-add-first-project"
-                    className="min-h-9 px-3 pointer-coarse:min-h-11"
-                    onClick={() => openAddProject(true)}
-                  >
-                    <FolderPlus className="size-4" aria-hidden="true" />
-                    <span>{t("nav.addFirstProject")}</span>
-                  </Button>
-                </div>
-              )}
               <SortableProjectGroup
                 projects={others}
                 sessions={visibleSessions}
@@ -953,25 +928,29 @@ export function Sidebar({
           {settingsRow}
         </div>
       )}
-      {pauseDialog}
       {botCtxMenu && (
         <DsContextMenu
           open
           x={botCtxMenu.x}
           y={botCtxMenu.y}
-          header={{ title: botCtxMenu.bot.displayName, subtitle: botCtxMenu.bot.botId }}
           entries={((): DsContextMenuEntry[] => {
             const target = botCtxMenu.bot;
-            const isPaused = target.state === "paused";
             const level = target.autonomyLevel ?? 0;
             return [
               {
                 kind: "item",
                 id: "open-chat",
                 label: "대화 열기",
-                icon: <MessageSquare className="size-3.5" />,
                 onSelect: () => {
                   void navigate({ to: "/bots/$botId", params: { botId: target.botId } });
+                },
+              },
+              {
+                kind: "item",
+                id: "copy-id",
+                label: "봇 ID 복사",
+                onSelect: () => {
+                  void navigator.clipboard?.writeText(target.botId);
                 },
               },
               { kind: "separator" },
@@ -1001,26 +980,6 @@ export function Sidebar({
                 checked: level >= 2,
                 onSelect: () => {
                   void patchSidebarBot(target.botId, { autonomyLevel: 2 });
-                },
-              },
-              { kind: "separator" },
-              {
-                kind: "item",
-                id: "toggle-pause",
-                label: isPaused ? "다시 켜기" : "이 봇 멈추기",
-                icon: isPaused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />,
-                onSelect: () => {
-                  if (isPaused) void patchSidebarBot(target.botId, { state: "active" });
-                  else requestPause(target.botId);
-                },
-              },
-              {
-                kind: "item",
-                id: "copy-id",
-                label: "봇 ID 복사",
-                icon: <Copy className="size-3.5" />,
-                onSelect: () => {
-                  void navigator.clipboard?.writeText(target.botId);
                 },
               },
             ];

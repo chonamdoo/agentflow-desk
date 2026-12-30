@@ -185,7 +185,7 @@ describe("mobile web drawer layout invariants (#4313)", () => {
     expect(aside.children[1]?.contains(scrollContainer)).toBe(true);
     expect(aside.children[2]).toBe(pinnedFooter);
 
-    expect(within(pinnedHeader).getByTestId("sidebar-notifications-btn")).toBeTruthy();
+    expect(within(pinnedHeader).queryByTestId("sidebar-notifications-btn")).toBeNull();
     expect(within(pinnedHeader).getByTestId("mobile-nav-close")).toBeTruthy();
     expect(within(pinnedHeader).queryByTestId("sidebar-filter-toggle")).toBeNull();
     expect(within(pinnedHeader).queryByTestId("sidebar-tree-root")).toBeNull();
