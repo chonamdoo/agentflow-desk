@@ -1209,6 +1209,21 @@ try {
         }
       }
     }
+    for (const screen of ["action205", "action580", "action581", "action582", "action583", "action695"]) {
+      const url = new URL("index.html", import.meta.url);
+      url.search = new URLSearchParams({ screen, platform: "mac", layout: "b", size: "1440x900", theme: "dark", readOnly: "1" });
+      await index.goto(url.href);
+      for (const theme of ["light", "dark"]) {
+        await index.selectOption("#theme", theme);
+        const frame = index.frameLocator("iframe");
+        await frame.getByTestId("toggle-inspector-btn").click();
+        for (const id of ["bot-toggle-pause", "bot-delete"]) {
+          assert.equal(await frame.locator(`[data-item-id=${id}]`).isDisabled(), true, `${screen} ${theme} readOnly ${id}`);
+        }
+        assert.equal(await frame.locator("[data-item-id=bot-settings]").isEnabled(), true, `${screen} ${theme} settings`);
+        checks++;
+      }
+    }
     await verifyFeatureMapLinks([
       ["menuBot", "mac", 1006, "봇 메뉴", "menuBot"],
       ["menuThread", "mac", 1007, "대화 메뉴", "menuThread"],

@@ -143,7 +143,7 @@ function syncLocation(){
  if(screenPick.value!=='listen')url.searchParams.delete('recording')
  if(screenPick.value!=='threadApprovals')url.searchParams.delete('approvals')
  const botScene=['menuBot','action579','action822'].includes(screenPick.value)
- if(!botScene&&!['action580','action581','action582','action583'].includes(screenPick.value))url.searchParams.delete('readOnly')
+ if(!botScene&&!['action205','action580','action581','action582','action583','action695'].includes(screenPick.value))url.searchParams.delete('readOnly')
  if(!botScene){for(const k of ['botName','botConfirm','botOpen','botPaused','botApproval'])url.searchParams.delete(k)}
  else if(screenPick.value==='menuBot'){url.searchParams.delete('botConfirm');url.searchParams.delete('botOpen')}
  if(!['jump','action949','action950'].includes(screenPick.value)){url.searchParams.delete('room');url.searchParams.delete('turns')}
