@@ -1,6 +1,7 @@
 import { act, fireEvent, screen } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useTapTooltip } from "@/components/common/tap-tooltip";
 import { ComposerBox, type DraftComposerBoxProps } from "@/components/composer/composer-box";
 import { Tooltip, TooltipContent, TooltipDisabledProvider, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { createBrowserStt, type SpeechToText } from "@/lib/voice/engines";
@@ -293,10 +294,22 @@ describe("browser speech recognition in the composer", () => {
     expect(document.querySelector('[data-slot="tooltip-content"]')).toBeNull();
   });
 
-  it("keeps a controlled tooltip closed after TooltipDisabledProvider re-enables", () => {
+  it("closes a tap tooltip while disabled and opens it on the first tap after re-enabling", () => {
+    function TapTooltipTarget() {
+      const tip = useTapTooltip();
+      return (
+        <Tooltip {...tip.root}>
+          <TooltipTrigger asChild>
+            <button type="button" {...tip.trigger}>
+              Trigger
+            </button>
+          </TooltipTrigger>
+          <TooltipContent>Tip text</TooltipContent>
+        </Tooltip>
+      );
+    }
     function ControlledProbe() {
       const [disabled, setDisabled] = useState(false);
-      const [open, setOpen] = useState(true);
       return (
         <>
           <button type="button" onClick={() => setDisabled((d) => !d)}>
@@ -304,22 +317,24 @@ describe("browser speech recognition in the composer", () => {
           </button>
           <TooltipProvider>
             <TooltipDisabledProvider disabled={disabled}>
-              <Tooltip open={open} onOpenChange={setOpen}>
-                <TooltipTrigger asChild>
-                  <button type="button">Trigger</button>
-                </TooltipTrigger>
-                <TooltipContent>Tip text</TooltipContent>
-              </Tooltip>
+              <TapTooltipTarget />
             </TooltipDisabledProvider>
           </TooltipProvider>
         </>
       );
     }
     renderWithClient(<ControlledProbe />);
+    const trigger = screen.getByRole("button", { name: "Trigger" });
+    const toggleDisabled = screen.getByRole("button", { name: "Toggle disabled" });
+    fireEvent.pointerDown(trigger, { pointerType: "touch" });
+    fireEvent.click(trigger);
     expect(document.querySelector('[data-slot="tooltip-content"]')).not.toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Toggle disabled" }));
+    fireEvent.click(toggleDisabled);
     expect(document.querySelector('[data-slot="tooltip-content"]')).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Toggle disabled" }));
+    fireEvent.click(toggleDisabled);
     expect(document.querySelector('[data-slot="tooltip-content"]')).toBeNull();
+    fireEvent.pointerDown(trigger, { pointerType: "touch" });
+    fireEvent.click(trigger);
+    expect(document.querySelector('[data-slot="tooltip-content"]')).not.toBeNull();
   });
 });

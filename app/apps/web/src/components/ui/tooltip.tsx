@@ -21,6 +21,10 @@ function TooltipDisabledProvider({
   );
 }
 
+function useTooltipDisabled() {
+  return React.useContext(TooltipDisabledContext);
+}
+
 function TooltipProvider({
   delayDuration = 0,
   ...props
@@ -42,27 +46,17 @@ function Tooltip({
 }: React.ComponentProps<typeof TooltipPrimitive.Root>) {
   const disabled = React.useContext(TooltipDisabledContext);
   const [uncontrolledOpen, setUncontrolledOpen] = React.useState(defaultOpen ?? false);
-  const [suppressedOpen, setSuppressedOpen] = React.useState(false);
-  const [prevDisabled, setPrevDisabled] = React.useState(disabled);
   const isControlled = open !== undefined;
-  if (prevDisabled !== disabled) {
-    setPrevDisabled(disabled);
-    if (disabled) {
-      if (!isControlled && uncontrolledOpen) setUncontrolledOpen(false);
-      if (isControlled && open) setSuppressedOpen(true);
-    }
+  if (disabled && !isControlled && uncontrolledOpen) {
+    setUncontrolledOpen(false);
   }
-  if (suppressedOpen && !disabled && !open) {
-    setSuppressedOpen(false);
-  }
-  const effectiveOpen = disabled || suppressedOpen ? false : isControlled ? open : uncontrolledOpen;
+  const effectiveOpen = disabled ? false : isControlled ? open : uncontrolledOpen;
   return (
     <TooltipPrimitive.Root
       data-slot="tooltip"
       open={effectiveOpen}
       onOpenChange={(next) => {
         if (disabled) return;
-        if (suppressedOpen && next) setSuppressedOpen(false);
         if (!isControlled) setUncontrolledOpen(next);
         onOpenChange?.(next);
       }}
@@ -101,4 +95,11 @@ function TooltipContent({
   );
 }
 
-export { Tooltip, TooltipContent, TooltipDisabledProvider, TooltipProvider, TooltipTrigger };
+export {
+  Tooltip,
+  TooltipContent,
+  TooltipDisabledProvider,
+  TooltipProvider,
+  TooltipTrigger,
+  useTooltipDisabled,
+};
