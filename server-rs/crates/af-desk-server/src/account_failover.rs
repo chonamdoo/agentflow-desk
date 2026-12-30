@@ -121,11 +121,16 @@ pub struct FailoverEndpointMeta {
     pub model: Option<String>,
 }
 
+pub enum FailoverEventTarget<'a> {
+    Switched(&'a FailoverEndpointMeta),
+    Exhausted { disabled_providers: &'a [String] },
+}
+
 pub struct FailoverEventInput<'a> {
     pub scope: &'a str,
     pub reason: &'a str,
     pub from: &'a FailoverEndpointMeta,
-    pub to: Option<&'a FailoverEndpointMeta>,
+    pub to: FailoverEventTarget<'a>,
     pub resets_at: Option<&'a str>,
     pub target_id: &'a str,
     pub project_id: Option<&'a str>,
@@ -608,7 +613,7 @@ pub fn build_model_downgrade_event_payload(input: &ModelDowngradeEventInput<'_>)
         scope: "session",
         reason: "model_usage_limit_reached",
         from: &from_ep,
-        to: Some(&to_ep),
+        to: FailoverEventTarget::Switched(&to_ep),
         resets_at: input.resets_at,
         target_id: input.target_id,
         project_id: input.project_id,
@@ -682,13 +687,25 @@ pub fn earliest_rfc3339(a: Option<&str>, b: Option<&str>) -> Option<String> {
     }
 }
 
-pub fn format_all_backups_limited_message(provider: &str, resets_at: Option<&str>) -> String {
-    match non_empty(resets_at) {
-        Some(reset) => format!(
+pub fn format_all_backups_limited_message(
+    provider: &str,
+    resets_at: Option<&str>,
+    disabled_providers: &[String],
+) -> String {
+    let has_alternative =
+        crate::cli_output::has_provider_switch_alternative(provider, disabled_providers);
+    match (non_empty(resets_at), has_alternative) {
+        (Some(reset), true) => format!(
             "{provider}에 설정한 백업 계정이 모두 사용 한도에 도달해 자동 전환을 멈췄습니다. 가장 이른 초기화 예정 시각은 {reset}입니다. 다른 프로바이더로 전환하거나 초기화 뒤 다시 시도해 주세요."
         ),
-        None => format!(
+        (None, true) => format!(
             "{provider}에 설정한 백업 계정이 모두 사용 한도에 도달해 자동 전환을 멈췄습니다. 다른 프로바이더로 전환하거나 한도가 초기화된 뒤 다시 시도해 주세요."
+        ),
+        (Some(reset), false) => format!(
+            "{provider}에 설정한 백업 계정이 모두 사용 한도에 도달해 자동 전환을 멈췄습니다. 가장 이른 초기화 예정 시각은 {reset}입니다. 현재 사용 가능한 다른 프로바이더가 없으니 초기화 뒤 다시 시도해 주세요."
+        ),
+        (None, false) => format!(
+            "{provider}에 설정한 백업 계정이 모두 사용 한도에 도달해 자동 전환을 멈췄습니다. 현재 사용 가능한 다른 프로바이더가 없으니 한도가 초기화된 뒤 다시 시도해 주세요."
         ),
     }
 }
@@ -703,8 +720,8 @@ pub fn format_bot_same_provider_failover_summary(
 
 pub fn build_failover_event_payload(input: &FailoverEventInput<'_>) -> Value {
     let from_name = endpoint_display_name(input.from);
-    let (title, body) = match input.to {
-        Some(to) => {
+    let (title, body, to_meta) = match input.to {
+        FailoverEventTarget::Switched(to) => {
             let to_name = endpoint_display_name(to);
             let reset = non_empty(input.resets_at)
                 .map(|r| format!(" (기존 계정 초기화 예정: {r})"))
@@ -720,14 +737,20 @@ pub fn build_failover_event_payload(input: &FailoverEventInput<'_>) -> Value {
                     "{}의 {from_name} 계정이 사용 한도에 도달해 {to_target} 이어서 실행합니다.{reset} 설정에서 자동 전환을 끌 수 있습니다.",
                     input.from.provider
                 ),
+                Some(to),
             )
         }
-        None => (
+        FailoverEventTarget::Exhausted { disabled_providers } => (
             format!(
                 "{} 백업 계정이 모두 사용 한도에 도달했습니다",
                 input.from.provider
             ),
-            format_all_backups_limited_message(&input.from.provider, input.resets_at),
+            format_all_backups_limited_message(
+                &input.from.provider,
+                input.resets_at,
+                disabled_providers,
+            ),
+            None,
         ),
     };
     let ep = |e: &FailoverEndpointMeta| {
@@ -738,7 +761,7 @@ pub fn build_failover_event_payload(input: &FailoverEventInput<'_>) -> Value {
     };
     json!({
         "scope": input.scope, "reason": input.reason,
-        "from": ep(input.from), "to": input.to.map(ep),
+        "from": ep(input.from), "to": to_meta.map(ep),
         "resetsAt": input.resets_at, "targetId": input.target_id,
         "projectId": input.project_id, "title": title, "body": body,
     })
@@ -791,6 +814,7 @@ pub struct SessionFailoverPlan {
     pub selection: BackupSelectionOutcome,
     pub current_label: Option<String>,
     pub recommended: Option<BackupAccountCandidate>,
+    pub disabled_providers: Vec<String>,
 }
 
 pub struct ManualSwitchInput {
@@ -1215,7 +1239,9 @@ pub fn plan_session_failover_on_db_with_scope(
     let probes = crate::account_selection::read_probes_map(input.data_dir);
     merge_probe_snapshots_into_accounts(&mut accounts, &probes);
     let windows = db.usage_limits().map(|r| r.windows).unwrap_or_default();
-    let settings = read_account_failover_settings_from_dir(input.data_dir);
+    let settings_json = af_desk_db::read_settings_json(input.data_dir);
+    let settings = af_desk_db::settings::read_account_failover_settings(&settings_json);
+    let disabled_providers = af_desk_db::settings::disabled_providers_from_settings(&settings_json);
     let class_b_disabled = is_class_b_account_failover_disabled();
     let current_label = lookup_account_label(&accounts, input.failed_account_id);
     let req = BackupSelectionRequest {
@@ -1237,6 +1263,7 @@ pub fn plan_session_failover_on_db_with_scope(
         selection,
         current_label,
         recommended,
+        disabled_providers,
     }
 }
 
@@ -1936,7 +1963,7 @@ mod tests {
             scope: "bot",
             reason: "usage_limit_reached",
             from: &from_primary,
-            to: Some(&to_same),
+            to: FailoverEventTarget::Switched(&to_same),
             resets_at: Some("2099-01-01T00:00:00Z"),
             target_id: "bot-1",
             project_id: None,
@@ -1953,7 +1980,7 @@ mod tests {
             scope: "bot",
             reason: "usage_limit_reached",
             from: &from_primary,
-            to: Some(&to_other),
+            to: FailoverEventTarget::Switched(&to_other),
             resets_at: None,
             target_id: "bot-1",
             project_id: Some("proj-1"),
@@ -1968,7 +1995,9 @@ mod tests {
             scope: "bot",
             reason: "all_exhausted",
             from: &from_primary,
-            to: None,
+            to: FailoverEventTarget::Exhausted {
+                disabled_providers: &[],
+            },
             resets_at: Some("2099-01-01T00:00:00Z"),
             target_id: "bot-exhaust",
             project_id: None,
@@ -1984,6 +2013,36 @@ mod tests {
                 .unwrap()
                 .contains("2099-01-01T00:00:00Z")
         );
+        assert!(
+            exhausted_payload["body"]
+                .as_str()
+                .unwrap()
+                .contains("다른 프로바이더로 전환하거나")
+        );
+
+        #[cfg(not(feature = "synthetic-provider"))]
+        let all_others = ["codex", "agy", "grok"];
+        #[cfg(feature = "synthetic-provider")]
+        let all_others = ["codex", "agy", "grok", "synthetic", "synthetic-local"];
+        let all_disabled: Vec<String> = all_others.into_iter().map(ToString::to_string).collect();
+        let exhausted_none_payload = build_failover_event_payload(&FailoverEventInput {
+            scope: "session",
+            reason: "all_exhausted",
+            from: &from_primary,
+            to: FailoverEventTarget::Exhausted {
+                disabled_providers: &all_disabled,
+            },
+            resets_at: Some("2099-01-01T00:00:00Z"),
+            target_id: "sess-exhaust",
+            project_id: None,
+        });
+        let exhausted_none_body = exhausted_none_payload["body"].as_str().unwrap();
+        assert!(!exhausted_none_body.contains("다른 프로바이더로 전환"));
+        assert!(exhausted_none_body.contains("현재 사용 가능한 다른 프로바이더가 없으니"));
+        let exhausted_none_no_reset =
+            format_all_backups_limited_message(primary, None, &all_disabled);
+        assert!(!exhausted_none_no_reset.contains("다른 프로바이더로 전환"));
+        assert!(exhausted_none_no_reset.contains("현재 사용 가능한 다른 프로바이더가 없으니"));
     }
 
     #[test]

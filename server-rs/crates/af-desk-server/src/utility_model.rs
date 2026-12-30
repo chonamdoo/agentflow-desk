@@ -607,8 +607,11 @@ impl UtilityModelExecutor for HostUtilityModelExecutor {
                 return Err(UtilityModelError::Failed("estop_active".to_string()));
             }
             let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            let disabled_providers =
+                af_desk_db::settings::disabled_providers_from_settings(&settings);
             let handles = TurnHandles {
                 provider_label: provider.id(),
+                disabled_providers: &disabled_providers,
                 heartbeat_interval: state.progress_heartbeat_interval(),
                 usage_sink: None,
                 file_sink: None,
