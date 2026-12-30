@@ -3371,7 +3371,7 @@ const groups = {
         document.querySelector("#msg").value = "pre-q J05";
         const qIdx = SIT.findIndex(x => x.qt);
         S.sx = qIdx; S.qs = structuredClone(SIT[qIdx].set.qs); draw();
-        eq(S.qd["mac/J05"] === "pre-q J05", `S.qd가 세션 키로 저장되지 않음: ${JSON.stringify(S.qd)}`);
+        eq(S.drafts["mac/J05"] === "pre-q J05" && document.querySelector("#msg")?.value === "pre-q J05", `질문을 열면 J05 초안이 바뀜: ${JSON.stringify(S.drafts)}`);
         HD.job("J06"); draw();
         eq(S.drafts["mac/J06"] === "keep J06" && document.querySelector("#msg").value === "keep J06", `질문 중 세션 전환 시 J06 초안 오염: ${document.querySelector("#msg").value}`);
         HD.job("J05"); draw();

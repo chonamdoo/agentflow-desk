@@ -334,7 +334,7 @@ button:focus-visible,summary:focus-visible{outline:1.5px solid var(--fg3,#a2a2a8
 .qsn,.light .qsn{border-radius:calc(var(--h)/2);padding-inline:16px}.qsn:disabled,.light .qsn:disabled{background:var(--s3);color:var(--fg3);cursor:default;filter:none;transform:none}
 .qsm{display:grid;gap:12px;margin-bottom:0;white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}.smp .qsm{margin-top:0}.qsm dt{color:var(--fg3);font-size:var(--t2);line-height:18px}.qsm dd{margin:2px 0 0;overflow-wrap:anywhere}
 @media(pointer:coarse){.desk{--h:44px}.desk .qk{display:none}.desk .a-c .qso{min-height:44px;padding-block:12px}}
-.phone .qsq{margin:0 0 8px;padding-inline:12px;width:100%;max-height:min(400px,46vh);flex:0 1 auto;min-height:0}.phone .qsq:not(.cl){padding-block:4px 10px}.phone .a-c .qso{padding-block:12px}.phone .foot:has(.qsq:not(.cl)),.phone .foot:has(.qsq:not(.cl))>div,.phone .qdk:has(.qsq:not(.cl)){display:flex;flex-direction:column;flex:0 1 auto;min-height:0}.phone .foot:has(.qsq:not(.cl))>div{width:100%}.phone .foot:has(.qsq:not(.cl))>div>:not(.qdk){flex:none}.phone.ls .foot:has(.qsq:not(.cl)) .offl{display:none}.phone.ls :is(.body,.mid):has(.qsq:not(.cl)) .log{padding-block:0}.phone.ls .qsq:not(.cl){display:grid;grid-template-columns:minmax(0,1fr) minmax(120px,.45fr) auto;grid-template-rows:auto minmax(0,1fr);column-gap:12px;row-gap:4px;max-height:196px;padding:4px 12px 6px}.phone.ls .qsq:not(.cl)>.qsb{grid-area:1/1/-1/2}.phone.ls .qsq:not(.cl)>.qsh{grid-area:1/2/2/4;margin-right:-4px;min-height:var(--h)}.phone.ls .qsq:not(.cl)>.qswr{grid-area:2/2/3/3;margin-top:0;align-self:end;min-width:0}.phone.ls .qsq:not(.cl)>.qswr textarea{--pad:8px;--limit:56px;min-height:40px}.phone.ls .qsq:not(.cl)>.qsf{grid-area:2/3/3/4;padding-top:0;align-self:end;gap:4px}.phone.ls .qsq:not(.cl)>.qsf .qst{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+.phone .qsq{margin:0 0 8px;padding-inline:12px;width:100%;max-height:min(400px,46vh);flex:0 1 auto;min-height:0}.phone .qsq:not(.cl){padding-block:4px 10px}.phone .a-c .qso{padding-block:12px}.phone .foot:has(.qsq:not(.cl)),.phone .foot:has(.qsq:not(.cl))>div,.phone .qdk:has(.qsq:not(.cl)){display:flex;flex-direction:column;flex:0 1 auto;min-height:0}.phone .foot:has(.qsq:not(.cl))>div{width:100%}.phone .foot:has(.qsq:not(.cl))>div>:not(.qdk){flex:none}.phone.ls .foot:has(.qsq:not(.cl)) .offl{display:none}.phone.ls :is(.body,.mid):has(.qsq:not(.cl)) .log{padding-block:0}.phone.ls .qsq:not(.cl){display:grid;grid-template-columns:minmax(0,1fr) minmax(120px,.45fr) auto;grid-template-rows:auto minmax(0,1fr);column-gap:12px;row-gap:4px;max-height:196px;padding:4px 12px 6px}.phone.ls .qsq:not(.cl)>.qsb{grid-area:1/1/-1/2}.phone.ls .qsq:not(.cl)>.qsh{grid-area:1/2/2/4;margin-right:-4px;min-height:var(--h)}.phone.ls .qsq:not(.cl)>.qswr{grid-area:2/2/3/3;margin-top:0;align-self:end;min-width:0}.phone.ls .qsq:not(.cl)>.qswr textarea{--pad:8px;--limit:56px;min-height:44px}.phone.ls .qsq:not(.cl)>.qsf{grid-area:2/3/3/4;padding-top:0;align-self:end;gap:4px}.phone.ls .qsq:not(.cl)>.qsf .qst{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
 .phone.ls .qsl{margin-top:0}.qsh .ib[aria-expanded=true]:not(:hover){background:none;color:var(--fg3)}
 .smp .qsq{max-height:none;width:100%;margin-inline:0}
 @media(max-height:380px){.desk .body:has(.qsq:not(.cl))>.log{flex:1 1 0;min-height:0;padding-block:0}.desk .foot:has(.qsq:not(.cl)){display:flex;flex-direction:column;flex:0 1 auto;min-height:0;max-height:100%;padding-bottom:8px}.desk .foot:has(.qsq:not(.cl))>div{display:flex;flex-direction:column;flex:0 1 auto;min-height:0;width:100%}.desk .foot:has(.qsq:not(.cl))>div>:not(.qdk){flex:none}.desk .foot:has(.qsq:not(.cl)) .comp{padding:6px 12px 4px}.desk .foot:has(.qsq:not(.cl)) .comp textarea{min-height:24px;padding-block:4px}.desk .foot:has(.qsq:not(.cl)) .comp>.bar{margin-top:2px}.desk .qsq:not(.cl){max-height:none;flex:0 1 auto;padding-block:2px 8px}.desk .qswr{margin-top:6px}.desk .qswr textarea{--pad:6px;--limit:48px;min-height:34px}.desk .qsf{padding-top:4px}.desk .qsx{display:none}}
@@ -452,9 +452,9 @@ button:focus-visible,summary:focus-visible{outline:1.5px solid var(--fg3,#a2a2a8
 .phone.ls.kb .qsb{padding-top:var(--s0_5u)}
 .phone.ls.kb .qsb h2{font-size:var(--t3);line-height:1.3}
 .phone.ls.kb .qsh .qmode{display:none}
-.phone.ls.kb .qsq:not(.cl)>.qswr textarea{--pad:6px;--limit:44px;min-height:36px;font-size:var(--t2)}
+.phone.ls.kb .qsq:not(.cl)>.qswr textarea{--pad:6px;--limit:44px;min-height:44px;font-size:var(--t2)}
 .phone.ls.kb .comp{padding-block:0}
-.phone.ls.kb .comp textarea{min-height:24px;padding-block:6px}
+.phone.ls.kb .comp textarea{padding-block:6px}
 .phone.ls.kb .mid:has(>.cnl) .qsq:not(.cl){grid-template-columns:minmax(0,1fr) minmax(112px,.42fr) auto auto;grid-template-rows:minmax(0,1fr);align-items:center;column-gap:6px;padding-block:2px}
 .phone.ls.kb .mid:has(>.cnl) .qsq:not(.cl)>.qsb{grid-area:1/1/2/2;height:100%}
 .phone.ls.kb .mid:has(>.cnl) .qsq:not(.cl)>.qswr{grid-area:1/2/2/3;align-self:center}
@@ -463,7 +463,7 @@ button:focus-visible,summary:focus-visible{outline:1.5px solid var(--fg3,#a2a2a8
 .phone.ls.kb .mid:has(>.cnl) .qsq:not(.cl)>.qsh :is(.num,.grow){position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
 .phone.kb:not(.ls) .foot:has(.qsq:not(.cl)) .comp{display:flex;flex-wrap:wrap;align-items:center;gap:0;padding:2px 8px}
 .phone.kb:not(.ls) .foot:has(.qsq:not(.cl)) .comp .ats{flex:0 0 100%;margin:4px 0;padding:0 4px}
-.phone.kb:not(.ls) .foot:has(.qsq:not(.cl)) .comp textarea{flex:1;min-width:76px;min-height:24px;padding:6px 4px;max-height:44px}
+.phone.kb:not(.ls) .foot:has(.qsq:not(.cl)) .comp textarea{flex:1;min-width:76px;min-height:44px;padding:6px 4px;max-height:44px}
 .phone.kb:not(.ls) .foot:has(.qsq:not(.cl)) .comp>.bar{margin:0;flex:none}
 .phone.kb:not(.ls) .foot:has(.qsq:not(.cl)) .comp>.bar>.grow,.phone.kb:not(.ls) .foot:has(.qsq:not(.cl)) .comp>.bar>.to .tn{display:none}
 .phone.kb:not(.ls) .foot:has(.qsq:not(.cl)) .comp>.bar>.to{justify-content:center}
@@ -476,7 +476,8 @@ button:focus-visible,summary:focus-visible{outline:1.5px solid var(--fg3,#a2a2a8
 .phone.kb:not(.ls) .mid:has(>.cnl) .qsq:not(.cl)>.qsf .qst{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
 .phone.kb:not(.ls) .qsx{display:none}
 .phone.kb:not(.ls) .qswr{margin-top:4px}
-.phone.kb:not(.ls) .qswr textarea{--pad:6px;--limit:48px;min-height:36px}
+.phone.kb:not(.ls) .qsq:not(.cl)>.qsb{min-height:44px}
+.phone.kb:not(.ls) .qswr textarea{--pad:6px;--limit:48px;min-height:44px}
 .phone.kb:not(.ls) .qsf{padding-top:4px}
 @media(max-height:440px){.phone.kb:not(.ls) .mid .foot:has(.ats) .qsq:not(.cl){display:block;overflow-y:auto;overscroll-behavior:contain}.phone.kb:not(.ls) .foot:has(.ats) .qsq:not(.cl)>.qsb{overflow:visible}}
 .phone .log>.inline-ask{margin-block:var(--s3u) 0}
