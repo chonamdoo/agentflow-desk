@@ -85,6 +85,8 @@ interface HostConnectionRepository {
     val profiles: StateFlow<List<HostProfile>>
     val activeProfile: StateFlow<HostProfile?>
     val vpnState: StateFlow<VpnTransportState>
+    val profilesLoaded: StateFlow<Boolean>
+        get() = kotlinx.coroutines.flow.MutableStateFlow(true)
 
     suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?)
     suspend fun switchActiveHost(profileId: String): HostProfile?

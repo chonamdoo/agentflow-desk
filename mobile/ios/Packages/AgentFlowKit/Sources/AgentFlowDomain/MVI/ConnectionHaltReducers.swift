@@ -186,6 +186,7 @@ public enum ConnectionIntent: Sendable, Equatable {
     case load
     case loaded(profiles: [RemoteHostProfile], activeId: String?, vpn: VpnInterfaceStatus)
     case updatePairingInput(String)
+    case clearPairingError
     case receiveDeepLinkURI(String)
     case submitPairingURI(String)
     case startManualPairing(host: String, credential: String)
@@ -264,6 +265,11 @@ public struct ConnectionReducer: MviReducer {
 
         case .updatePairingInput(let value):
             next.pairingInput = value
+            next.errorMessage = nil
+            return ReduceResult(state: next)
+
+        case .clearPairingError:
+            next.errorMessage = nil
             return ReduceResult(state: next)
 
         case .receiveDeepLinkURI(let rawURI):

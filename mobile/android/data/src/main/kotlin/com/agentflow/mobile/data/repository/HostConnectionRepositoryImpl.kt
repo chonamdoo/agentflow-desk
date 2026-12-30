@@ -77,10 +77,12 @@ class HostConnectionRepositoryImpl internal constructor(
     private val storeWrites = Mutex()
     private val mutableProfiles = MutableStateFlow<List<HostProfile>>(emptyList())
     private val mutableActiveProfile = MutableStateFlow<HostProfile?>(null)
+    private val mutableProfilesLoaded = MutableStateFlow(false)
 
     override val profiles: StateFlow<List<HostProfile>> = mutableProfiles.asStateFlow()
     override val activeProfile: StateFlow<HostProfile?> = mutableActiveProfile.asStateFlow()
     override val vpnState: StateFlow<VpnTransportState> = vpnMonitor.state
+    override val profilesLoaded: StateFlow<Boolean> = mutableProfilesLoaded.asStateFlow()
 
     init {
         activeHostRegistry.addUnauthorizedListener { endpoint ->
@@ -103,6 +105,7 @@ class HostConnectionRepositoryImpl internal constructor(
                 val active = stored.firstOrNull { it.isActive } ?: stored.firstOrNull()
                 val token = active?.let { store.readToken(it.id) }
                 publishActiveHost(stored, active, token)
+                mutableProfilesLoaded.value = true
             }
         }
     }

@@ -24,6 +24,8 @@ public struct PairingFlowView: View {
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     private let connection: ConnectionStore
     private let hardwareSecureEnclaveAvailable: Bool
+    private let showsLaterAction: Bool
+    private let onSkipForNow: (() -> Void)?
     private let onRegisterBiometrics: () -> Void
     private let onRequestNotifications: () -> Void
     private let onClose: () -> Void
@@ -36,12 +38,16 @@ public struct PairingFlowView: View {
     public init(
         connection: ConnectionStore,
         hardwareSecureEnclaveAvailable: Bool = true,
+        showsLaterAction: Bool = false,
+        onSkipForNow: (() -> Void)? = nil,
         onRegisterBiometrics: @escaping () -> Void,
         onRequestNotifications: @escaping () -> Void,
         onClose: @escaping () -> Void
     ) {
         self.connection = connection
         self.hardwareSecureEnclaveAvailable = hardwareSecureEnclaveAvailable
+        self.showsLaterAction = showsLaterAction
+        self.onSkipForNow = onSkipForNow
         self.onRegisterBiometrics = onRegisterBiometrics
         self.onRequestNotifications = onRequestNotifications
         self.onClose = onClose
@@ -148,12 +154,45 @@ public struct PairingFlowView: View {
         connection.send(.startManualPairing(host: manualHost, credential: manualCredential))
     }
 
+    private func macSetupGuide(palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            Text("Mac에서 연결 코드를 여세요")
+                .font(AgentFlowFont.ui.weight(.semibold))
+                .foregroundStyle(palette.fg)
+            ForEach(Array([
+                "Mac의 Nara에서 설정을 여세요.",
+                "휴대폰과 기기를 선택하세요.",
+                "휴대폰 연결을 누르세요."
+            ].enumerated()), id: \.offset) { index, text in
+                HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
+                    Text("\(index + 1)")
+                        .font(AgentFlowFont.monoSmall.weight(.semibold))
+                        .foregroundStyle(palette.fg3)
+                    Text(text)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Text("QR 코드 스캔이나 주소와 코드 입력으로 연결할 수 있어요.")
+                .font(AgentFlowFont.xxxs)
+                .foregroundStyle(palette.fg3)
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+    }
+
     private func scanStep(palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             Text("기기 연결").font(AgentFlowFont.display).foregroundStyle(palette.fg)
+            macSetupGuide(palette: palette)
             HStack(spacing: AgentFlowSpace.u2) {
                 ForEach(EntryMode.allCases, id: \.self) { mode in
                     FilterChip(title: mode.title, isSelected: entryMode == mode) {
+                        if entryMode != mode {
+                            connection.send(.clearPairingError)
+                        }
                         entryMode = mode
                     }
                 }
@@ -165,8 +204,13 @@ public struct PairingFlowView: View {
                         tone: .failed,
                         icon: "camera",
                         title: "카메라 권한이 없습니다",
-                        detail: "직접 입력으로 연결할 수 있습니다."
+                        detail: "직접 입력으로 연결하거나 나중에 연결할 수 있습니다."
                     )
+                    Button("주소와 코드로 연결") {
+                        connection.send(.clearPairingError)
+                        entryMode = .manual
+                    }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
                 } else if cameraAccess == .ready && scenePhase == .active {
                     QrScannerView { code in startPairing(code) }
                         .frame(height: 240)
@@ -192,8 +236,13 @@ public struct PairingFlowView: View {
                     .frame(minHeight: 44)
                     .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
                     .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
+                    .onChange(of: pasted) { _, _ in
+                        if connection.state.errorMessage != nil {
+                            connection.send(.clearPairingError)
+                        }
+                    }
                 if let error = connection.state.errorMessage {
-                    RefusalNoticeBanner(title: "주소를 읽지 못했습니다", detail: error)
+                    RefusalNoticeBanner(title: "연결 정보를 확인해 주세요", detail: error)
                 }
                 InlineNotice(
                     tone: .failed,
@@ -218,6 +267,11 @@ public struct PairingFlowView: View {
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
+                        .onChange(of: manualHost) { _, _ in
+                            if connection.state.errorMessage != nil {
+                                connection.send(.clearPairingError)
+                            }
+                        }
                     Text("연결 코드 또는 세션 토큰")
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg3)
@@ -228,6 +282,11 @@ public struct PairingFlowView: View {
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
+                        .onChange(of: manualCredential) { _, _ in
+                            if connection.state.errorMessage != nil {
+                                connection.send(.clearPairingError)
+                            }
+                        }
                     Text("권한은 데스크톱이 연결 코드를 만들 때 정해지고, 연결 뒤 이 화면에 표시됩니다.")
                         .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                 }
@@ -249,6 +308,17 @@ public struct PairingFlowView: View {
                         manualHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             || manualCredential.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     )
+            }
+            if showsLaterAction {
+                Button("나중에 연결") {
+                    if let onSkipForNow {
+                        onSkipForNow()
+                    } else {
+                        connection.send(.cancelPendingPairing)
+                        onClose()
+                    }
+                }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
             }
             Text("기기 키는 기기 보안 저장소에 보관되고 서버로 나가지 않습니다.")
                 .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)

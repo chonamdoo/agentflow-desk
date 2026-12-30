@@ -1186,6 +1186,26 @@ data class ConnectionUiState(
         }
 }
 
+object FirstRunPairingPolicy {
+    fun shouldAutoPresent(
+        hasLoadedProfiles: Boolean,
+        profilesIsEmpty: Boolean,
+        hasActiveProfile: Boolean,
+        hasEverRegistered: Boolean,
+        hasSkippedFirstRun: Boolean,
+        hasEvaluatedThisLaunch: Boolean,
+        hasPendingDeepLink: Boolean,
+        isPairingOpen: Boolean,
+    ): Boolean = hasLoadedProfiles &&
+        profilesIsEmpty &&
+        !hasActiveProfile &&
+        !hasEverRegistered &&
+        !hasSkippedFirstRun &&
+        !hasEvaluatedThisLaunch &&
+        !hasPendingDeepLink &&
+        !isPairingOpen
+}
+
 sealed interface ConnectionUiIntent {
     data class ProfilesUpdated(
         val profiles: List<HostProfile>,
@@ -1196,6 +1216,7 @@ sealed interface ConnectionUiIntent {
     data class UpdateManualName(val value: String) : ConnectionUiIntent
     data class UpdateManualToken(val value: String) : ConnectionUiIntent
     data class UpdatePairingInput(val value: String) : ConnectionUiIntent
+    data object ClearPairingError : ConnectionUiIntent
     data class IncomingPairingDeepLink(val rawPayload: String) : ConnectionUiIntent
     data object ConfirmQrSummary : ConnectionUiIntent
     data class HostPreviewLoaded(val preview: HostPreview) : ConnectionUiIntent
@@ -1235,8 +1256,9 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
             )
             is ConnectionUiIntent.UpdateManualHost -> Reduction(state.copy(manualHostInput = intent.value, errorMessage = null))
             is ConnectionUiIntent.UpdateManualName -> Reduction(state.copy(manualNameInput = intent.value))
-            is ConnectionUiIntent.UpdateManualToken -> Reduction(state.copy(manualTokenInput = intent.value))
+            is ConnectionUiIntent.UpdateManualToken -> Reduction(state.copy(manualTokenInput = intent.value, errorMessage = null))
             is ConnectionUiIntent.UpdatePairingInput -> Reduction(state.copy(pairingInput = intent.value, errorMessage = null))
+            ConnectionUiIntent.ClearPairingError -> Reduction(state.copy(errorMessage = null))
             is ConnectionUiIntent.IncomingPairingDeepLink -> {
                 when (val parsed = PairingUriParser.parse(intent.rawPayload)) {
                     is PairingParseResult.Failure -> Reduction(

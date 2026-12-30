@@ -112,6 +112,7 @@ data class PairingActions(
     val onLoadDevices: () -> Unit,
     val onRevokeCurrentDevice: () -> Unit,
     val onRegisterBiometric: () -> Unit,
+    val onClearError: () -> Unit = {},
 )
 
 private val ScopeBlocked = listOf(
@@ -143,6 +144,8 @@ fun PairingScreen(
     installedAppVersion: String? = null,
     availableAppVersion: String? = null,
     onOpenAppUpdates: (() -> Unit)? = null,
+    showSkipAction: Boolean = false,
+    onSkip: (() -> Unit)? = null,
 ) {
     val pending = state.pendingPairingConfirmation
     val clockMs by rememberPairingClock(state.pairingStep, nowMs)
@@ -151,7 +154,17 @@ fun PairingScreen(
     }
     val camera = rememberPairingCamera()
     if (state.pairingStep == PairingStep.ENTRY) {
-        PairingEntryScreen(state, actions, camera, modifier, installedAppVersion, availableAppVersion, onOpenAppUpdates)
+        PairingEntryScreen(
+            state = state,
+            actions = actions,
+            camera = camera,
+            modifier = modifier,
+            installedAppVersion = installedAppVersion,
+            availableAppVersion = availableAppVersion,
+            onOpenAppUpdates = onOpenAppUpdates,
+            showSkipAction = showSkipAction,
+            onSkip = onSkip,
+        )
         return
     }
     if (state.pairingStep == PairingStep.HOST_CONFIRM) {
@@ -247,6 +260,22 @@ fun PairingScreen(
 }
 
 @Composable
+private fun MacPairingGuideCard() {
+    val tokens = AgentFlowTokens.colors
+    DsCard {
+        Text("Mac에서 연결 코드를 여세요", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+        Text("1. Mac의 Nara에서 설정을 여세요.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+        Text("2. 휴대폰과 기기를 선택하세요.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+        Text("3. 휴대폰 연결을 누르세요.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
+        Text(
+            "QR 코드 스캔이나 주소와 코드 입력으로 연결할 수 있어요.",
+            style = MaterialTheme.typography.bodySmall,
+            color = tokens.fg3,
+        )
+    }
+}
+
+@Composable
 internal fun PairingEntryScreen(
     state: ConnectionUiState,
     actions: PairingActions,
@@ -255,10 +284,13 @@ internal fun PairingEntryScreen(
     installedAppVersion: String? = null,
     availableAppVersion: String? = null,
     onOpenAppUpdates: (() -> Unit)? = null,
+    showSkipAction: Boolean = false,
+    onSkip: (() -> Unit)? = null,
 ) {
     var manual by rememberSaveable { mutableStateOf(false) }
     val denied = camera.access == PairingCameraAccess.RETRY || camera.access == PairingCameraAccess.SETTINGS
     val tokens = AgentFlowTokens.colors
+    val skipAction = onSkip ?: actions.onClose
     fun LazyListScope.connectionInfo() {
         state.statusMessage?.let { item { NoticeBox("연결했습니다", it, icon = DsIcons.CheckCircle) } }
         state.errorMessage?.let { item { NoticeBox("연결할 수 없습니다", it, tone = NoticeTone.DANGER) } }
@@ -274,11 +306,17 @@ internal fun PairingEntryScreen(
             }
         }
     }
-    BackHandler(enabled = manual) { manual = false }
+    BackHandler(enabled = manual) {
+        actions.onClearError()
+        manual = false
+    }
+    BackHandler(enabled = !manual && showSkipAction) {
+        skipAction()
+    }
     if (denied && !manual) {
         Column(modifier.fillMaxSize().background(tokens.bg)) {
             ScreenList(modifier = Modifier.weight(1f), bottomPadding = AgentFlowSpacing.s4u) {
-                item { BackHeader(onBack = actions.onClose, title = "기기 연결") }
+                item { BackHeader(onBack = if (showSkipAction) skipAction else actions.onClose, title = "기기 연결") }
                 item { ScreenTitle("주소로 연결할 수 있어요", Modifier.semantics { heading() }) }
                 item {
                     Text(
@@ -287,17 +325,11 @@ internal fun PairingEntryScreen(
                         color = tokens.fg2,
                     )
                 }
-                item {
-                    DsCard {
-                        Text("Mac에서 주소 확인", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                        Text(
-                            "Nara의 모바일 연결 화면을 열어 연결 주소를 확인하세요.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.fg2,
-                        )
-                    }
-                }
+                item { MacPairingGuideCard() }
                 connectionInfo()
+                if (showSkipAction) {
+                    item { SecondaryActionButton("나중에 연결", skipAction, Modifier.fillMaxWidth()) }
+                }
                 if (camera.access == PairingCameraAccess.SETTINGS) {
                     item { SecondaryActionButton("카메라 권한 확인", camera.check, Modifier.fillMaxWidth()) }
                 }
@@ -310,7 +342,14 @@ internal fun PairingEntryScreen(
                 modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(AgentFlowSpacing.s4u),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
             ) {
-                PrimaryActionButton("주소로 연결", { manual = true }, Modifier.fillMaxWidth())
+                PrimaryActionButton(
+                    "주소로 연결",
+                    {
+                        actions.onClearError()
+                        manual = true
+                    },
+                    Modifier.fillMaxWidth(),
+                )
                 SecondaryActionButton(
                     if (camera.access == PairingCameraAccess.SETTINGS) "카메라 설정 열기" else "카메라 권한 확인",
                     if (camera.access == PairingCameraAccess.SETTINGS) camera.openSettings else camera.check,
@@ -322,8 +361,21 @@ internal fun PairingEntryScreen(
     }
     ScreenList(modifier = modifier) {
         item {
-            BackHeader(onBack = { if (manual) manual = false else actions.onClose() }, title = "기기 연결")
+            BackHeader(
+                onBack = {
+                    if (manual) {
+                        actions.onClearError()
+                        manual = false
+                    } else if (showSkipAction) {
+                        skipAction()
+                    } else {
+                        actions.onClose()
+                    }
+                },
+                title = "기기 연결",
+            )
         }
+        item { MacPairingGuideCard() }
         if (!manual && camera.access == PairingCameraAccess.SCAN) {
             item { QrScanner(onScanned = actions.onStage) }
             item {
@@ -341,7 +393,19 @@ internal fun PairingEntryScreen(
         if (manual) item { ManualConnect(state, actions) }
         item { LinkEntry(state, actions) }
         if (!manual) {
-            item { SecondaryActionButton("주소와 연결 코드로 직접 연결", { manual = true }, Modifier.fillMaxWidth()) }
+            item {
+                SecondaryActionButton(
+                    "주소와 연결 코드로 직접 연결",
+                    {
+                        actions.onClearError()
+                        manual = true
+                    },
+                    Modifier.fillMaxWidth(),
+                )
+            }
+        }
+        if (showSkipAction) {
+            item { SecondaryActionButton("나중에 연결", skipAction, Modifier.fillMaxWidth()) }
         }
         updates()
     }

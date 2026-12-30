@@ -871,15 +871,27 @@ public struct RootView: View {
         .sheet(isPresented: $router.isPairingPresented, onDismiss: {
             stores.connection.send(.cancelPendingPairing)
             if stores.connection.state.activeProfile != nil {
+                router.markDeviceRegistered()
                 stores.refreshAll()
+            } else if router.isFirstRunPairingActive {
+                router.skipFirstRunPairing()
             }
         }) {
             PairingFlowView(
                 connection: stores.connection,
                 hardwareSecureEnclaveAvailable: stores.isHardwareSecureEnclaveAvailable,
+                showsLaterAction: router.isFirstRunPairingActive,
+                onSkipForNow: {
+                    router.skipFirstRunPairing()
+                },
                 onRegisterBiometrics: stores.registerBiometrics,
                 onRequestNotifications: stores.requestNotificationPermission,
                 onClose: {
+                    if stores.connection.state.activeProfile != nil {
+                        router.markDeviceRegistered()
+                    } else if router.isFirstRunPairingActive {
+                        router.skipFirstRunPairing()
+                    }
                     router.isPairingPresented = false
                     stores.refreshAll()
                 }
@@ -914,9 +926,15 @@ public struct RootView: View {
             router.activeHostId = stores.connection.state.activeProfile?.id
             openPendingAppLink()
         }
-        .onChange(of: stores.connection.state.hasLoadedProfiles) { _, _ in
+        .onChange(of: stores.connection.state.hasLoadedProfiles, initial: true) { _, _ in
             router.activeHostId = stores.connection.state.activeProfile?.id
             openPendingAppLink()
+            router.evaluateFirstRunPairing(connection: stores.connection.state)
+        }
+        .onChange(of: stores.connection.state.activeProfile?.id, initial: true) { _, _ in
+            if stores.connection.state.activeProfile != nil {
+                router.markDeviceRegistered()
+            }
         }
         .alert(
             "링크를 열 수 없습니다",
