@@ -368,6 +368,17 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub fn sync_account_auth_generation(
+                self,
+                data_dir: &Path,
+                account_id: &str,
+                auth_generation: i64,
+            ) {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.sync_account_auth_generation(data_dir, account_id, auth_generation)),+
+                }
+            }
+
             pub fn login_command_payload(
                 self,
                 account_id: &str,
@@ -2382,6 +2393,14 @@ pub trait ProviderAdapter:
     }
 
     fn clear_account_state(&self, _data_dir: &Path, _account_id: &str) {}
+
+    fn sync_account_auth_generation(
+        &self,
+        _data_dir: &Path,
+        _account_id: &str,
+        _auth_generation: i64,
+    ) {
+    }
 
     fn build_login_command_payload(
         &self,

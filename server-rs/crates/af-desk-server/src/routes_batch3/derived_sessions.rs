@@ -2462,7 +2462,14 @@ async fn run_handoff_or_review(
                 autonomy: derived_autonomy,
             },
         )
-        .map_err(crate::policy_shadow::stop_deny_db_error)?;
+        .map_err(|reason| {
+            crate::policy_shadow::stop_deny_db_error_for_account(
+                db,
+                &target_provider_id_pre,
+                None,
+                reason,
+            )
+        })?;
         if provider_update_pre.is_provider_id_updating(&policy_enforced.resolved_model.provider) {
             return Err(crate::provider_update::provider_update_in_progress_db_error());
         }
@@ -2817,6 +2824,8 @@ async fn run_handoff_or_review(
             &create_input,
             &derived_autonomy,
         );
+        let derived_policy_account =
+            crate::policy_shadow::precheck_account(db, &req_provider, req_account.as_deref());
         let policy_enforced = crate::policy_shadow::enforce_provider_policy(
             crate::policy_shadow::ProviderPolicyParams {
                 db,
@@ -2826,18 +2835,21 @@ async fn run_handoff_or_review(
                 project_paused: false,
                 requested_provider: &req_provider,
                 requested_model: req_model.as_deref(),
-                requested_account: crate::policy_shadow::precheck_account(
-                    db,
-                    &req_provider,
-                    req_account.as_deref(),
-                ),
+                requested_account: derived_policy_account,
                 account_ready: true,
                 backup_accounts: Vec::new(),
                 write_targets,
                 autonomy: derived_autonomy,
             },
         )
-        .map_err(crate::policy_shadow::stop_deny_db_error)?;
+        .map_err(|reason| {
+            crate::policy_shadow::stop_deny_db_error_for_account(
+                db,
+                &req_provider,
+                derived_policy_account,
+                reason,
+            )
+        })?;
         if provider_update_derived.is_provider_id_updating(&policy_enforced.resolved_model.provider)
         {
             return Err(crate::provider_update::provider_update_in_progress_db_error());

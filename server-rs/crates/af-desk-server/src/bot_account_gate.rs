@@ -73,7 +73,10 @@ pub fn load_account_with_probe(
     Ok(Some(account))
 }
 
-pub fn ensure_default_account_usable(data_dir: &Path, provider: &str) -> Result<(), CliTurnError> {
+pub fn load_default_account_with_probe(
+    data_dir: &Path,
+    provider: &str,
+) -> Result<Value, CliTurnError> {
     let probe_id = default_account_probe_id(provider);
     let lowered = provider.trim().to_ascii_lowercase();
     let norm_provider = normalize_provider_id(&lowered);
@@ -85,6 +88,14 @@ pub fn ensure_default_account_usable(data_dir: &Path, provider: &str) -> Result<
         "authGeneration": 0,
     });
     overlay_probe_into_account(&mut account, probe.as_ref());
+    Ok(account)
+}
+
+pub fn ensure_default_account_usable(data_dir: &Path, provider: &str) -> Result<(), CliTurnError> {
+    let probe_id = default_account_probe_id(provider);
+    let lowered = provider.trim().to_ascii_lowercase();
+    let norm_provider = normalize_provider_id(&lowered);
+    let account = load_default_account_with_probe(data_dir, norm_provider)?;
     usable_account(Some(&account), &probe_id, norm_provider)?;
     Ok(())
 }
