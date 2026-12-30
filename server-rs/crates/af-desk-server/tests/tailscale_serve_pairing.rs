@@ -64,6 +64,31 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
     }
 }
 
+async fn spawn_server_with_port_retry(
+    data_dir: &Path,
+    lock_dir: &Path,
+    port: u16,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    const MAX_ATTEMPTS: usize = 20;
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut restart_cfg = test_config(data_dir, lock_dir);
+        restart_cfg.port = port;
+        match spawn_server(restart_cfg, None).await {
+            Ok(server) => return Ok(server),
+            Err(err)
+                if attempt + 1 < MAX_ATTEMPTS
+                    && err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop returns on success, non-AddrInUse error, or final attempt")
+}
+
 fn write_executable_script(path: &Path, script: &str) {
     fs::write(path, script).expect("write stub script");
     let mut perms = fs::metadata(path).expect("stat").permissions();
@@ -2380,9 +2405,7 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     )
     .expect("write remote-access with legacy");
 
-    let mut restart_cfg = test_config(&data_dir, &lock_dir);
-    restart_cfg.port = port;
-    let srv: RunningServer = spawn_server(restart_cfg, None)
+    let srv: RunningServer = spawn_server_with_port_retry(&data_dir, &lock_dir, port)
         .await
         .expect("spawn server 2");
     let port = srv.port();
@@ -2569,9 +2592,7 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     );
 
     srv.shutdown().await;
-    let mut restart_cfg_ro = test_config(&data_dir, &lock_dir);
-    restart_cfg_ro.port = port;
-    let ro_boot_err = spawn_server(restart_cfg_ro, None)
+    let ro_boot_err = spawn_server_with_port_retry(&data_dir, &lock_dir, port)
         .await
         .err()
         .expect("readonly data_dir blocks server.json write on restart");
@@ -2599,9 +2620,7 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
             .any(|d| d["id"].as_str() == Some(legacy_id.as_str()))
     );
 
-    let mut restart_cfg_2 = test_config(&data_dir, &lock_dir);
-    restart_cfg_2.port = port;
-    let srv: RunningServer = spawn_server(restart_cfg_2, None)
+    let srv: RunningServer = spawn_server_with_port_retry(&data_dir, &lock_dir, port)
         .await
         .expect("spawn server 3");
     let port = srv.port();
@@ -2794,29 +2813,11 @@ async fn server_boot_defers_remote_access_cleanup_when_file_is_immutable() {
 
     srv.shutdown().await;
 
-    let mut srv_opt = None;
-    for attempt in 0..20 {
-        let mut restart_cfg = test_config(&data_dir, &lock_dir);
-        restart_cfg.port = port;
-        match spawn_server(restart_cfg, None).await {
-            Ok(s) => {
-                srv_opt = Some(s);
-                break;
-            }
-            Err(err)
-                if attempt < 19
-                    && err
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) =>
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(err) => {
-                panic!("boot must succeed when only remote-access.json is immutable: {err}")
-            }
-        }
-    }
-    let srv: RunningServer = srv_opt.expect("restarted server");
+    let srv: RunningServer = spawn_server_with_port_retry(&data_dir, &lock_dir, port)
+        .await
+        .unwrap_or_else(|err| {
+            panic!("boot must succeed when only remote-access.json is immutable: {err}")
+        });
     let port = srv.port();
 
     let server_json: Value = serde_json::from_str(
