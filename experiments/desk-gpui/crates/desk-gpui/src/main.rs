@@ -28595,11 +28595,16 @@ impl DeskApp {
 
                     render_fill_column_clip()
                         .relative()
-                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                             if this.project_detail_context_menu.is_some()
                                 && ev.keystroke.key.as_str() == "escape"
                             {
                                 this.project_detail_context_menu = None;
+                                if let Some(ret) =
+                                    this.project_detail_context_menu_return_focus.take()
+                                {
+                                    ret.focus(window);
+                                }
                                 cx.stop_propagation();
                                 cx.notify();
                             }
@@ -33823,6 +33828,9 @@ impl Render for DeskApp {
                 }
                 if this.project_detail_context_menu.is_some() && event.keystroke.key == "escape" {
                     this.project_detail_context_menu = None;
+                    if let Some(ret) = this.project_detail_context_menu_return_focus.take() {
+                        ret.focus(window);
+                    }
                     cx.stop_propagation();
                     cx.notify();
                     return;

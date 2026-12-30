@@ -99,10 +99,11 @@ use crate::model_picker::{
 };
 use crate::room_name_edit::{ROOM_NAME_REQUIRED_MESSAGE, RoomEdit, RoomNameEdit};
 use crate::selectable_text::{
-    ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
-    SharedChatTextSelection, context_menu_divider, context_menu_item_styled,
-    context_menu_scroll_to_active, context_menu_section_label, excerpt_for_followup, make_block_id,
-    matches_chat_search, render_copy_chip, selection_highlight_color, wrap_menu_index,
+    ChatTextSelection, ContextMenuItemRects, ContextMenuTarget, SelectableLinkClickHandler,
+    SelectableText, SharedChatTextSelection, context_menu_divider, context_menu_nav_item,
+    context_menu_scroll_container_with_bounds, context_menu_scroll_to_active,
+    context_menu_section_label, excerpt_for_followup, make_block_id, matches_chat_search,
+    render_copy_chip, selection_highlight_color, wrap_menu_index,
 };
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, danger_pill_colors,
@@ -3210,6 +3211,7 @@ pub struct BotsPane {
     context_menu_scroll: ScrollHandle,
     context_menu_active_index: usize,
     context_menu_item_count: usize,
+    context_menu_item_rects: ContextMenuItemRects,
     context_menu_actions: Rc<std::cell::RefCell<Vec<Rc<dyn Fn(&mut Window, &mut App)>>>>,
     remote_destination: Option<String>,
     host_mode: HostMode,
@@ -3520,6 +3522,7 @@ impl BotsPane {
             context_menu_scroll: ScrollHandle::new(),
             context_menu_active_index: 0,
             context_menu_item_count: 0,
+            context_menu_item_rects: Rc::new(std::cell::RefCell::new(Vec::new())),
             context_menu_actions: Rc::new(std::cell::RefCell::new(Vec::new())),
             remote_destination: None,
             host_mode: HostMode::Normal,
@@ -10929,6 +10932,48 @@ impl BotsPane {
         })
     }
 
+    pub(crate) fn open_context_menu(
+        &mut self,
+        target: ContextMenuTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window);
+        self.context_menu_active_index = 0;
+        self.context_menu_item_count = 0;
+        self.context_menu_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.context_menu_item_rects.borrow_mut().clear();
+        self.context_menu_actions.borrow_mut().clear();
+        self.context_menu = Some(target);
+        cx.notify();
+    }
+
+    #[cfg(feature = "gallery-observe")]
+    pub(crate) fn context_menu_nav_state(&self) -> (bool, usize, f32) {
+        (
+            self.context_menu.is_some(),
+            self.context_menu_active_index,
+            f32::from(self.context_menu_scroll.offset().y),
+        )
+    }
+
+    #[cfg(feature = "gallery-observe")]
+    pub(crate) fn scroll_context_menu_for_test(&self, offset_y: f32) {
+        self.context_menu_scroll
+            .set_offset(gpui::point(px(0.0), px(offset_y)));
+    }
+
+    fn close_context_menu(&mut self) {
+        self.context_menu = None;
+        self.context_menu_active_index = 0;
+        self.context_menu_item_count = 0;
+        self.context_menu_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.context_menu_item_rects.borrow_mut().clear();
+        self.context_menu_actions.borrow_mut().clear();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .room_name_edit
@@ -10947,6 +10992,97 @@ impl BotsPane {
             cx.stop_propagation();
             cx.notify();
             return;
+        }
+        if self.context_menu.is_some() {
+            let ks = &event.keystroke;
+            let count = self.context_menu_item_count;
+            let step =
+                |this: &mut Self, next_ix: usize, window: &mut Window, cx: &mut Context<Self>| {
+                    this.context_menu_active_index = next_ix;
+                    let rects = this.context_menu_item_rects.borrow();
+                    context_menu_scroll_to_active(
+                        &this.context_menu_scroll,
+                        next_ix,
+                        count,
+                        (!rects.is_empty()).then_some(rects.as_slice()),
+                    );
+                    drop(rects);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    cx.notify();
+                };
+            match ks.key.as_str() {
+                "escape" => {
+                    self.close_context_menu();
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    if count > 0 {
+                        let next_ix = wrap_menu_index(self.context_menu_active_index, 1, count);
+                        step(self, next_ix, window, cx);
+                    } else {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "up" => {
+                    if count > 0 {
+                        let next_ix = wrap_menu_index(self.context_menu_active_index, -1, count);
+                        step(self, next_ix, window, cx);
+                    } else {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "tab" if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform => {
+                    if count > 0 {
+                        let delta = if ks.modifiers.shift { -1 } else { 1 };
+                        let next_ix = wrap_menu_index(self.context_menu_active_index, delta, count);
+                        step(self, next_ix, window, cx);
+                    } else {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "home" => {
+                    if count > 0 {
+                        step(self, 0, window, cx);
+                    } else {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "end" => {
+                    if count > 0 {
+                        step(self, count - 1, window, cx);
+                    } else {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "enter" | "space" => {
+                    let action = self
+                        .context_menu_actions
+                        .borrow()
+                        .get(self.context_menu_active_index)
+                        .cloned();
+                    if let Some(action) = action {
+                        action(window, cx);
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
         }
         let ime_composing = self.is_any_composer_composing();
         if !ime_composing
@@ -11418,90 +11554,6 @@ impl BotsPane {
             if self.model_picker_open {
                 self.close_model_picker(cx);
                 cx.stop_propagation();
-                return;
-            }
-            if self.context_menu.is_some() {
-                let count = self.context_menu_item_count;
-                match ks.key.as_str() {
-                    "down" => {
-                        if count > 0 {
-                            self.context_menu_active_index =
-                                wrap_menu_index(self.context_menu_active_index, 1, count);
-                            context_menu_scroll_to_active(
-                                &self.context_menu_scroll,
-                                self.context_menu_active_index,
-                                count,
-                                component_size::CONTROL_SM,
-                            );
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                    }
-                    "up" => {
-                        if count > 0 {
-                            self.context_menu_active_index =
-                                wrap_menu_index(self.context_menu_active_index, -1, count);
-                            context_menu_scroll_to_active(
-                                &self.context_menu_scroll,
-                                self.context_menu_active_index,
-                                count,
-                                component_size::CONTROL_SM,
-                            );
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                    }
-                    "home" => {
-                        if count > 0 {
-                            self.context_menu_active_index = 0;
-                            context_menu_scroll_to_active(
-                                &self.context_menu_scroll,
-                                0,
-                                count,
-                                component_size::CONTROL_SM,
-                            );
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                    }
-                    "end" => {
-                        if count > 0 {
-                            self.context_menu_active_index = count - 1;
-                            context_menu_scroll_to_active(
-                                &self.context_menu_scroll,
-                                count - 1,
-                                count,
-                                component_size::CONTROL_SM,
-                            );
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                    }
-                    "enter" | "space" => {
-                        let action = self
-                            .context_menu_actions
-                            .borrow()
-                            .get(self.context_menu_active_index)
-                            .cloned();
-                        if let Some(action) = action {
-                            action(window, cx);
-                            cx.stop_propagation();
-                            return;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if self.context_menu.take().is_some() {
-                self.context_menu_active_index = 0;
-                self.context_menu_item_count = 0;
-                self.context_menu_actions.borrow_mut().clear();
-                cx.stop_propagation();
-                cx.notify();
                 return;
             }
             if self.search_open {
@@ -13031,23 +13083,14 @@ impl Render for BotsPane {
                 .collect();
 
             let mut actions: Vec<Rc<dyn Fn(&mut Window, &mut App)>> = Vec::new();
+            let mut child_indices: Vec<usize> = Vec::new();
+            let mut child_ix = 0usize;
             let mut next_ix = 0usize;
             let active_ix = self.context_menu_active_index;
             let viewport_h = f32::from(window.viewport_size().height);
-            let mut popover = crate::selectable_text::context_menu_scroll_container(
-                "bots-context-menu",
-                viewport_h,
-                &self.context_menu_scroll,
-                palette,
-            )
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.context_menu = None;
-                this.context_menu_active_index = 0;
-                this.context_menu_item_count = 0;
-                this.context_menu_actions.borrow_mut().clear();
-                cx.notify();
-            }))
-            .child(context_menu_section_label("복사", palette));
+            let mut menu_children: Vec<AnyElement> = Vec::new();
+            menu_children.push(context_menu_section_label("복사", palette).into_any_element());
+            child_ix += 1;
 
             if has_selection {
                 let p = pane_entity.clone();
@@ -13056,21 +13099,25 @@ impl Render for BotsPane {
                         if let Some(selected) = this.text_selection.borrow().selected_text() {
                             cx.write_to_clipboard(ClipboardItem::new_string(selected));
                         }
-                        this.context_menu = None;
-                        this.context_menu_active_index = 0;
+                        this.close_context_menu();
                         cx.notify();
                     });
                 });
                 actions.push(Rc::clone(&act));
-                popover = popover.child(context_menu_item_styled(
-                    "bots-ctx-copy-selection",
-                    "선택 영역 복사",
-                    Some(crate::theme::SHORTCUT_COPY_HINT),
-                    next_ix == active_ix,
-                    false,
-                    palette,
-                    act,
-                ));
+                child_indices.push(child_ix);
+                child_ix += 1;
+                menu_children.push(
+                    context_menu_nav_item(
+                        "bots-ctx-copy-selection",
+                        "선택 영역 복사",
+                        Some(crate::theme::SHORTCUT_COPY_HINT),
+                        next_ix == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
                 next_ix += 1;
             }
 
@@ -13082,21 +13129,25 @@ impl Render for BotsPane {
                     let t = text.clone();
                     let id = cid.clone();
                     p.update(cx, |this, cx| {
-                        this.context_menu = None;
-                        this.context_menu_active_index = 0;
+                        this.close_context_menu();
                         this.copy_text_with_feedback(id, t, cx);
                     });
                 });
                 actions.push(Rc::clone(&act));
-                popover = popover.child(context_menu_item_styled(
-                    "bots-ctx-copy-message",
-                    "메시지 복사",
-                    None,
-                    next_ix == active_ix,
-                    false,
-                    palette,
-                    act,
-                ));
+                child_indices.push(child_ix);
+                child_ix += 1;
+                menu_children.push(
+                    context_menu_nav_item(
+                        "bots-ctx-copy-message",
+                        "메시지 복사",
+                        None,
+                        next_ix == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
                 next_ix += 1;
             }
 
@@ -13105,8 +13156,7 @@ impl Render for BotsPane {
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
                     p.update(cx, |this, cx| {
                         let transcript = this.format_transcript();
-                        this.context_menu = None;
-                        this.context_menu_active_index = 0;
+                        this.close_context_menu();
                         if !transcript.is_empty() {
                             cx.write_to_clipboard(ClipboardItem::new_string(transcript));
                         }
@@ -13114,40 +13164,52 @@ impl Render for BotsPane {
                     });
                 });
                 actions.push(Rc::clone(&act));
-                popover = popover.child(context_menu_item_styled(
-                    "bots-ctx-copy-context",
-                    "대화 맥락 복사",
-                    None,
-                    next_ix == active_ix,
-                    false,
-                    palette,
-                    act,
-                ));
+                child_indices.push(child_ix);
+                child_ix += 1;
+                menu_children.push(
+                    context_menu_nav_item(
+                        "bots-ctx-copy-context",
+                        "대화 맥락 복사",
+                        None,
+                        next_ix == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
                 next_ix += 1;
             }
 
-            popover = popover
-                .child(context_menu_divider(palette))
-                .child(context_menu_section_label("대화 · 작업", palette));
+            menu_children.push(context_menu_divider(palette).into_any_element());
+            child_ix += 1;
+            menu_children
+                .push(context_menu_section_label("대화 · 작업", palette).into_any_element());
+            child_ix += 1;
 
             {
                 let p = pane_entity.clone();
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |window, cx| {
                     p.update(cx, |this, cx| {
-                        this.context_menu_active_index = 0;
+                        this.close_context_menu();
                         this.open_search(window, cx);
                     });
                 });
                 actions.push(Rc::clone(&act));
-                popover = popover.child(context_menu_item_styled(
-                    "bots-ctx-find",
-                    "대화에서 찾기",
-                    Some(crate::theme::SHORTCUT_FIND_HINT),
-                    next_ix == active_ix,
-                    false,
-                    palette,
-                    act,
-                ));
+                child_indices.push(child_ix);
+                child_ix += 1;
+                menu_children.push(
+                    context_menu_nav_item(
+                        "bots-ctx-find",
+                        "대화에서 찾기",
+                        Some(crate::theme::SHORTCUT_FIND_HINT),
+                        next_ix == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
                 next_ix += 1;
             }
 
@@ -13157,25 +13219,33 @@ impl Render for BotsPane {
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |window, cx| {
                     let t = text.clone();
                     p.update(cx, |this, cx| {
-                        this.context_menu_active_index = 0;
+                        this.close_context_menu();
                         this.insert_followup_quote(&t, window, cx);
                     });
                 });
                 actions.push(Rc::clone(&act));
-                popover = popover.child(context_menu_item_styled(
-                    "bots-ctx-followup",
-                    "이 내용으로 이어 묻기",
-                    None,
-                    next_ix == active_ix,
-                    false,
-                    palette,
-                    act,
-                ));
+                child_indices.push(child_ix);
+                child_ix += 1;
+                menu_children.push(
+                    context_menu_nav_item(
+                        "bots-ctx-followup",
+                        "이 내용으로 이어 묻기",
+                        None,
+                        next_ix == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
                 next_ix += 1;
             }
 
             if !other_bots.is_empty() {
-                popover = popover.child(context_menu_section_label("다른 봇에게 넘기기", palette));
+                menu_children.push(
+                    context_menu_section_label("다른 봇에게 넘기기", palette).into_any_element(),
+                );
+                child_ix += 1;
                 for (b_ix, (target_id, target_title)) in other_bots.into_iter().enumerate() {
                     let p = pane_entity.clone();
                     let text = msg_text.clone();
@@ -13186,20 +13256,25 @@ impl Render for BotsPane {
                         let t = text.clone();
                         let src = src_title.clone();
                         p.update(cx, |this, cx| {
-                            this.context_menu_active_index = 0;
+                            this.close_context_menu();
                             this.handoff_to_bot(tid, &src, &t, window, cx);
                         });
                     });
                     actions.push(Rc::clone(&act));
-                    popover = popover.child(context_menu_item_styled(
-                        ("bots-ctx-handoff", b_ix),
-                        label,
-                        None,
-                        next_ix == active_ix,
-                        false,
-                        palette,
-                        act,
-                    ));
+                    child_indices.push(child_ix);
+                    child_ix += 1;
+                    menu_children.push(
+                        context_menu_nav_item(
+                            ("bots-ctx-handoff", b_ix),
+                            label,
+                            None,
+                            next_ix == active_ix,
+                            false,
+                            palette,
+                            act,
+                        )
+                        .into_any_element(),
+                    );
                     next_ix += 1;
                 }
             }
@@ -13208,28 +13283,34 @@ impl Render for BotsPane {
                 let p = pane_entity.clone();
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
                     p.update(cx, |this, cx| {
-                        this.context_menu = None;
-                        this.context_menu_active_index = 0;
+                        this.close_context_menu();
                         (this.callbacks.on_open_new_session)();
                         cx.notify();
                     });
                 });
                 actions.push(Rc::clone(&act));
-                popover = popover.child(context_menu_item_styled(
-                    "bots-ctx-new-task",
-                    "새 작업으로 맡기기",
-                    None,
-                    next_ix == active_ix,
-                    false,
-                    palette,
-                    act,
-                ));
+                child_indices.push(child_ix);
+                child_ix += 1;
+                menu_children.push(
+                    context_menu_nav_item(
+                        "bots-ctx-new-task",
+                        "새 작업으로 맡기기",
+                        None,
+                        next_ix == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
                 next_ix += 1;
             }
 
-            popover = popover
-                .child(context_menu_divider(palette))
-                .child(context_menu_section_label("보기 · 유틸리티", palette));
+            menu_children.push(context_menu_divider(palette).into_any_element());
+            child_ix += 1;
+            menu_children
+                .push(context_menu_section_label("보기 · 유틸리티", palette).into_any_element());
+            child_ix += 1;
 
             {
                 let p = pane_entity.clone();
@@ -13240,22 +13321,26 @@ impl Render for BotsPane {
                 };
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
                     p.update(cx, |this, cx| {
-                        this.context_menu = None;
-                        this.context_menu_active_index = 0;
+                        this.close_context_menu();
                         this.inspector_open = !this.inspector_open;
                         cx.notify();
                     });
                 });
                 actions.push(Rc::clone(&act));
-                popover = popover.child(context_menu_item_styled(
-                    "bots-ctx-toggle-inspector",
-                    label,
-                    None,
-                    next_ix == active_ix,
-                    false,
-                    palette,
-                    act,
-                ));
+                child_indices.push(child_ix);
+                child_ix += 1;
+                menu_children.push(
+                    context_menu_nav_item(
+                        "bots-ctx-toggle-inspector",
+                        label,
+                        None,
+                        next_ix == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
                 next_ix += 1;
             }
 
@@ -13265,26 +13350,42 @@ impl Render for BotsPane {
                 let act: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
                     let id = copy_id.clone();
                     p.update(cx, |this, cx| {
-                        this.context_menu = None;
-                        this.context_menu_active_index = 0;
+                        this.close_context_menu();
                         cx.write_to_clipboard(ClipboardItem::new_string(id));
                         cx.notify();
                     });
                 });
                 actions.push(Rc::clone(&act));
-                popover = popover.child(context_menu_item_styled(
-                    "bots-ctx-copy-id",
-                    "대화 ID 복사",
-                    None,
-                    next_ix == active_ix,
-                    false,
-                    palette,
-                    act,
-                ));
+                child_indices.push(child_ix);
+                menu_children.push(
+                    context_menu_nav_item(
+                        "bots-ctx-copy-id",
+                        "대화 ID 복사",
+                        None,
+                        next_ix == active_ix,
+                        false,
+                        palette,
+                        act,
+                    )
+                    .into_any_element(),
+                );
                 next_ix += 1;
             }
             self.context_menu_item_count = next_ix;
             *self.context_menu_actions.borrow_mut() = actions;
+            let popover = context_menu_scroll_container_with_bounds(
+                "bots-context-menu",
+                viewport_h,
+                &self.context_menu_scroll,
+                self.context_menu_item_rects.clone(),
+                child_indices,
+                palette,
+            )
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.close_context_menu();
+                cx.notify();
+            }))
+            .children(menu_children);
 
             root = root.child(
                 deferred(
@@ -24843,13 +24944,15 @@ fn render_chat_message_bubble(
                 let body = ctx_content.clone();
                 let pos = event.position;
                 pane_for_ctx.update(cx, |this, cx| {
-                    this.focus_handle.focus(window);
-                    this.context_menu = Some(ContextMenuTarget {
-                        position: pos,
-                        message_text: body,
-                        item_id: id,
-                    });
-                    cx.notify();
+                    this.open_context_menu(
+                        ContextMenuTarget {
+                            position: pos,
+                            message_text: body,
+                            item_id: id,
+                        },
+                        window,
+                        cx,
+                    );
                 });
             })
             .child(div().w_full().min_w_0().flex().justify_end().child(
@@ -25141,13 +25244,15 @@ fn render_chat_message_bubble(
             let body = ctx_content.clone();
             let pos = event.position;
             pane_for_ctx.update(cx, |this, cx| {
-                this.focus_handle.focus(window);
-                this.context_menu = Some(ContextMenuTarget {
-                    position: pos,
-                    message_text: body,
-                    item_id: id,
-                });
-                cx.notify();
+                this.open_context_menu(
+                    ContextMenuTarget {
+                        position: pos,
+                        message_text: body,
+                        item_id: id,
+                    },
+                    window,
+                    cx,
+                );
             });
         })
         .child(body)
@@ -25247,13 +25352,15 @@ fn render_run_card(
             let body = ctx_text.clone();
             let pos = event.position;
             pane_for_ctx.update(cx, |this, cx| {
-                this.focus_handle.focus(window);
-                this.context_menu = Some(ContextMenuTarget {
-                    position: pos,
-                    message_text: body,
-                    item_id: id,
-                });
-                cx.notify();
+                this.open_context_menu(
+                    ContextMenuTarget {
+                        position: pos,
+                        message_text: body,
+                        item_id: id,
+                    },
+                    window,
+                    cx,
+                );
             });
         })
         .on_click(move |_, _, cx| {

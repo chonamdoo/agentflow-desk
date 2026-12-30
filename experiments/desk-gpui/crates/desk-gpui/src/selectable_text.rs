@@ -441,6 +441,8 @@ pub fn matches_chat_search(query: &str, haystack: &str) -> bool {
 
 pub const CONTEXT_MENU_WIDTH_PX: f32 = dim::legacy::D248;
 
+pub type ContextMenuItemRects = Rc<RefCell<Vec<(f32, f32)>>>;
+
 pub fn context_menu_max_height(viewport_height: f32) -> f32 {
     (viewport_height - space::S4U).max(component_size::CONTROL_LG)
 }
@@ -458,17 +460,13 @@ pub fn context_menu_scroll_to_active(
     scroll: &ScrollHandle,
     index: usize,
     count: usize,
-    row_height: f32,
+    rects: Option<&[(f32, f32)]>,
 ) {
     if count == 0 {
         return;
     }
     let max_scroll = f32::from(scroll.max_offset().height).max(0.0);
-    if max_scroll <= 0.0 {
-        scroll.set_offset(point(px(0.0), px(0.0)));
-        return;
-    }
-    if index == 0 {
+    if max_scroll <= 0.0 || index == 0 {
         scroll.set_offset(point(px(0.0), px(0.0)));
         return;
     }
@@ -478,8 +476,12 @@ pub fn context_menu_scroll_to_active(
     }
     let viewport_h = f32::from(scroll.bounds().size.height).max(0.0);
     let current_top = (-f32::from(scroll.offset().y)).max(0.0);
-    let item_top = (index as f32) * row_height;
-    let item_bottom = item_top + row_height;
+    let (item_top, item_bottom) = rects
+        .and_then(|slice| slice.get(index).copied())
+        .unwrap_or_else(|| {
+            let top = (index as f32) * component_size::CONTROL_SM;
+            (top, top + component_size::CONTROL_SM)
+        });
     let next_top = if item_top < current_top {
         item_top
     } else if viewport_h > 0.0 && item_bottom > current_top + viewport_h {
@@ -500,6 +502,34 @@ pub fn context_menu_scroll_container(
         .max_h(px(context_menu_max_height(viewport_height)))
         .overflow_y_scroll()
         .track_scroll(scroll_handle)
+}
+
+pub fn context_menu_scroll_container_with_bounds(
+    id: impl Into<ElementId>,
+    viewport_height: f32,
+    scroll_handle: &ScrollHandle,
+    item_rects: ContextMenuItemRects,
+    item_child_indices: Vec<usize>,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    let pad = space::S1U + border::HAIRLINE;
+    context_menu_scroll_container(id, viewport_height, scroll_handle, palette)
+        .on_children_prepainted(move |children, _, _| {
+            let Some(first) = children.first() else {
+                item_rects.borrow_mut().clear();
+                return;
+            };
+            let first_top = f32::from(first.origin.y);
+            let mut measured = Vec::with_capacity(item_child_indices.len());
+            for &child_ix in &item_child_indices {
+                if let Some(bounds) = children.get(child_ix) {
+                    let top = (f32::from(bounds.origin.y) - first_top).max(0.0);
+                    let bottom = top + f32::from(bounds.size.height) + pad;
+                    measured.push((top, bottom));
+                }
+            }
+            *item_rects.borrow_mut() = measured;
+        })
 }
 
 pub fn context_menu_container(
@@ -523,6 +553,7 @@ pub fn context_menu_container(
 pub fn context_menu_divider(palette: &'static ThemePalette) -> Div {
     div()
         .w_full()
+        .flex_shrink_0()
         .h(px(border::HAIRLINE))
         .my(px(space::S1U))
         .px(px(space::S2U))
@@ -536,6 +567,7 @@ pub fn context_menu_divider(palette: &'static ThemePalette) -> Div {
 
 pub fn context_menu_section_label(label: &'static str, palette: &'static ThemePalette) -> Div {
     div()
+        .flex_shrink_0()
         .px(px(space::S2U))
         .py(px(space::S0_5U))
         .text_size(px(type_scale::XS3))
@@ -545,20 +577,19 @@ pub fn context_menu_section_label(label: &'static str, palette: &'static ThemePa
         .child(label)
 }
 
-pub fn context_menu_item_styled(
+fn context_menu_item_base(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     shortcut: Option<&'static str>,
     active: bool,
     danger: bool,
     palette: &'static ThemePalette,
-    on_activate: Rc<dyn Fn(&mut Window, &mut App)>,
+    on_click: Rc<dyn Fn(&mut Window, &mut App)>,
 ) -> Stateful<Div> {
-    let on_click = Rc::clone(&on_activate);
-    let on_key = on_activate;
     let mut row = div()
         .id(id)
         .w_full()
+        .flex_shrink_0()
         .min_h(px(component_size::CONTROL_SM))
         .px(px(space::S2U))
         .py(px(space::S0_5U))
@@ -567,12 +598,9 @@ pub fn context_menu_item_styled(
         .items_center()
         .justify_between()
         .gap(px(space::S2U))
-        .focusable()
-        .tab_index(0)
         .when(danger, |el| {
             el.text_color(rgb(palette.failed))
                 .when(active, |s| s.bg(palette.tint_bg(palette.failed)))
-                .focus(|s| s.bg(palette.tint_bg(palette.failed)))
                 .hover(|s| s.bg(palette.tint_bg(palette.failed)))
         })
         .when(!danger, |el| {
@@ -582,19 +610,12 @@ pub fn context_menu_item_styled(
                 rgb(palette.fg2)
             })
             .when(active, |s| s.bg(rgb(palette.s2)))
-            .focus(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
             .hover(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
             .active(|s| s.bg(rgb(palette.s3)).text_color(rgb(palette.fg)))
         })
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
-        })
-        .on_key_down(move |ev: &gpui::KeyDownEvent, window, cx| {
-            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                cx.stop_propagation();
-                on_key(window, cx);
-            }
         })
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
@@ -623,6 +644,67 @@ pub fn context_menu_item_styled(
     }
 
     row
+}
+
+pub fn context_menu_nav_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    active: bool,
+    danger: bool,
+    palette: &'static ThemePalette,
+    on_activate: Rc<dyn Fn(&mut Window, &mut App)>,
+) -> Stateful<Div> {
+    context_menu_item_base(id, label, shortcut, active, danger, palette, on_activate)
+}
+
+pub fn context_menu_item_styled(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    active: bool,
+    danger: bool,
+    palette: &'static ThemePalette,
+    on_activate: Rc<dyn Fn(&mut Window, &mut App)>,
+) -> Stateful<Div> {
+    let armed_key = Rc::new(std::cell::Cell::new(None::<&'static str>));
+    let armed_down = Rc::clone(&armed_key);
+    let armed_up = armed_key;
+    let on_key_up = Rc::clone(&on_activate);
+    context_menu_item_base(id, label, shortcut, active, danger, palette, on_activate)
+        .focusable()
+        .tab_index(0)
+        .when(danger, |el| {
+            el.focus(|s| s.bg(palette.tint_bg(palette.failed)))
+        })
+        .when(!danger, |el| {
+            el.focus(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
+        })
+        .on_key_down(move |ev: &gpui::KeyDownEvent, window, cx| {
+            let key = match ev.keystroke.key.as_str() {
+                "enter" => "enter",
+                "space" => "space",
+                _ => return,
+            };
+            if !ev.is_held {
+                armed_down.set(Some(key));
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_key_up(move |ev: &gpui::KeyUpEvent, window, cx| {
+            let key = match ev.keystroke.key.as_str() {
+                "enter" => "enter",
+                "space" => "space",
+                _ => return,
+            };
+            window.prevent_default();
+            cx.stop_propagation();
+            if armed_up.get() == Some(key) {
+                armed_up.set(None);
+                on_key_up(window, cx);
+            }
+        })
 }
 
 pub fn context_menu_item(
@@ -654,6 +736,7 @@ pub fn context_menu_toggle_item(
     let mut row = div()
         .id(id)
         .w_full()
+        .flex_shrink_0()
         .min_h(px(component_size::CONTROL_SM))
         .px(px(space::S2U))
         .py(px(space::S0_5U))
@@ -714,6 +797,7 @@ pub fn context_menu_human_item(
     div()
         .id(id)
         .w_full()
+        .flex_shrink_0()
         .min_h(px(component_size::CONTROL_SM))
         .px(px(space::S2U))
         .py(px(space::S0_5U))
@@ -762,6 +846,7 @@ pub fn context_menu_disabled_item(
 ) -> Div {
     div()
         .w_full()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .child(

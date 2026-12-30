@@ -1432,6 +1432,322 @@ async fn keyboard_single_activation_and_hover_tooltips(
     Ok(())
 }
 
+#[cfg(feature = "gallery-observe")]
+async fn context_menu_keyboard_and_scroll_regressions(
+    screen: &mut Screen<'_>,
+) -> Result<(), String> {
+    use gpui::{
+        Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, ParentElement, PlatformInput,
+        Render, Styled, Window, div, point,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    let press_key = |win: &mut Window, cx: &mut gpui::App, key: &str| {
+        let keystroke = Keystroke::parse(key).expect("parse key");
+        win.observe_dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+            }),
+            cx,
+        );
+        win.observe_dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+    };
+
+    let original_size = screen
+        .window
+        .update(screen.cx, |_, w, _| w.viewport_size())
+        .map_err(|err| err.to_string())?;
+    let wanted = size(px(400.0), px(380.0));
+    screen
+        .window
+        .update(screen.cx, |_, w, _| w.resize(wanted))
+        .map_err(|err| err.to_string())?;
+    screen.wait_for("menu test resize", |_, _| true).await?;
+
+    let saved_center = screen
+        .app
+        .read_with(screen.cx, |app, _| app.center_mode)
+        .map_err(|err| err.to_string())?;
+
+    let bot_check: Result<(), String> = (|| {
+        let bots_entity = screen
+            .app
+            .read_with(screen.cx, |app, _| app.bots_pane.clone())
+            .map_err(|err| err.to_string())?;
+        screen
+            .app
+            .update(screen.cx, |app, cx| {
+                app.center_mode = crate::CenterMode::Bots;
+                cx.notify();
+            })
+            .map_err(|err| err.to_string())?;
+        screen
+            .window
+            .update(screen.cx, |_, win, cx| -> Result<(), String> {
+                bots_entity.update(cx, |pane, cx| {
+                    pane.composer.clear();
+                    pane.composer.replace_text_in_range(None, "keep-bot-draft");
+                    pane.open_context_menu(
+                        crate::selectable_text::ContextMenuTarget {
+                            position: point(px(120.0), px(120.0)),
+                            message_text: "봇 메시지".to_string(),
+                            item_id: "bot-msg-1".to_string(),
+                        },
+                        win,
+                        cx,
+                    );
+                });
+                win.refresh();
+                win.draw(cx).clear();
+
+                let (open0, ix0, _) = bots_entity.read(cx).context_menu_nav_state();
+                same("bot menu opened", open0, true)?;
+                same("bot menu initial index", ix0, 0)?;
+
+                press_key(win, cx, "down");
+                win.draw(cx).clear();
+                let (_, ix1, _) = bots_entity.read(cx).context_menu_nav_state();
+                same("bot menu down moves selection", ix1, 1)?;
+
+                press_key(win, cx, "end");
+                win.draw(cx).clear();
+                let (_, ix_end, _) = bots_entity.read(cx).context_menu_nav_state();
+                if ix_end <= ix1 {
+                    return Err(format!("bot menu end did not advance selection: {ix_end}"));
+                }
+
+                bots_entity.update(cx, |pane, _| pane.scroll_context_menu_for_test(-40.0));
+                bots_entity.update(cx, |pane, cx| {
+                    pane.open_context_menu(
+                        crate::selectable_text::ContextMenuTarget {
+                            position: point(px(120.0), px(120.0)),
+                            message_text: "봇 메시지".to_string(),
+                            item_id: "bot-msg-1".to_string(),
+                        },
+                        win,
+                        cx,
+                    );
+                });
+                win.draw(cx).clear();
+                let (reopen_ok, reopen_ix, reopen_scroll) =
+                    bots_entity.read(cx).context_menu_nav_state();
+                same("bot menu reopened", reopen_ok, true)?;
+                same("bot menu reopen resets index", reopen_ix, 0)?;
+                if reopen_scroll.abs() > 0.5 {
+                    return Err(format!(
+                        "bot menu reopen did not reset scroll: {reopen_scroll}"
+                    ));
+                }
+
+                press_key(win, cx, "enter");
+                win.draw(cx).clear();
+                let (after_enter_open, _, _) = bots_entity.read(cx).context_menu_nav_state();
+                same("bot menu enter closes menu", after_enter_open, false)?;
+                let draft_after = bots_entity.read(cx).composer.text().to_string();
+                same(
+                    "bot menu enter must not send composer draft",
+                    draft_after.as_str(),
+                    "keep-bot-draft",
+                )?;
+                Ok(())
+            })
+            .map_err(|err| err.to_string())??;
+        Ok(())
+    })();
+
+    let thread_check: Result<(), String> = (|| {
+        let thread_entity = screen
+            .app
+            .read_with(screen.cx, |app, _| app.thread_pane.clone())
+            .map_err(|err| err.to_string())?;
+        screen
+            .app
+            .update(screen.cx, |app, cx| {
+                app.center_mode = crate::CenterMode::Project;
+                cx.notify();
+            })
+            .map_err(|err| err.to_string())?;
+        screen
+            .window
+            .update(screen.cx, |_, win, cx| -> Result<(), String> {
+                thread_entity.update(cx, |pane, cx| {
+                    pane.composer.clear();
+                    pane.composer
+                        .replace_text_in_range(None, "keep-thread-draft");
+                    pane.open_context_menu(
+                        crate::selectable_text::ContextMenuTarget {
+                            position: point(px(120.0), px(120.0)),
+                            message_text: "대화 메시지".to_string(),
+                            item_id: "thread-msg-1".to_string(),
+                        },
+                        win,
+                        cx,
+                    );
+                });
+                win.refresh();
+                win.draw(cx).clear();
+                press_key(win, cx, "end");
+                win.draw(cx).clear();
+                let (_, end_ix, _) = thread_entity.read(cx).context_menu_nav_state();
+                if end_ix < 2 {
+                    return Err(format!("thread menu end index too small: {end_ix}"));
+                }
+
+                thread_entity.update(cx, |pane, cx| {
+                    pane.open_sample_work_item_menu_for_test(point(px(120.0), px(120.0)), win, cx);
+                });
+                win.draw(cx).clear();
+                let (_, reset_ix, reset_scroll) = thread_entity.read(cx).context_menu_nav_state();
+                same("work item menu open resets index", reset_ix, 0)?;
+                if reset_scroll.abs() > 0.5 {
+                    return Err(format!(
+                        "work item menu open did not reset scroll: {reset_scroll}"
+                    ));
+                }
+
+                thread_entity.update(cx, |pane, _| pane.set_context_menu_active_index_for_test(99));
+                press_key(win, cx, "enter");
+                win.draw(cx).clear();
+                let thread_draft = thread_entity.read(cx).composer.text().to_string();
+                same(
+                    "out-of-range menu enter must not send thread draft",
+                    thread_draft.as_str(),
+                    "keep-thread-draft",
+                )?;
+                press_key(win, cx, "escape");
+                win.draw(cx).clear();
+                Ok(())
+            })
+            .map_err(|err| err.to_string())??;
+        Ok(())
+    })();
+
+    let _ = screen.app.update(screen.cx, |app, cx| {
+        app.center_mode = saved_center;
+        cx.notify();
+    });
+    let _ = screen
+        .window
+        .update(screen.cx, |_, w, _| w.resize(original_size));
+    let _ = screen.draw();
+
+    bot_check?;
+    thread_check?;
+
+    struct MenuSingleActivateHarness {
+        bg_focus: gpui::FocusHandle,
+        menu_focus: gpui::FocusHandle,
+        bg_hits: Arc<AtomicUsize>,
+        menu_hits: Arc<AtomicUsize>,
+    }
+
+    impl Render for MenuSingleActivateHarness {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = crate::theme::ThemePalette::for_mode(crate::theme::ThemeMode::Dark);
+            let bg_hits = self.bg_hits.clone();
+            let menu_hits = self.menu_hits.clone();
+            let bg_focus = self.bg_focus.clone();
+            let action: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)> =
+                std::rc::Rc::new(move |window, _| {
+                    menu_hits.fetch_add(1, Ordering::SeqCst);
+                    bg_focus.focus(window);
+                });
+            div()
+                .w_full()
+                .h_full()
+                .child(
+                    div()
+                        .id("bg-row")
+                        .track_focus(&self.bg_focus)
+                        .tab_index(0)
+                        .on_click(move |_, _, _| {
+                            bg_hits.fetch_add(1, Ordering::SeqCst);
+                        })
+                        .child("row"),
+                )
+                .child(
+                    crate::selectable_text::context_menu_item_styled(
+                        "menu-pin-item",
+                        "고정하기",
+                        None,
+                        true,
+                        false,
+                        palette,
+                        action,
+                    )
+                    .track_focus(&self.menu_focus),
+                )
+        }
+    }
+
+    let bg_hits = Arc::new(AtomicUsize::new(0));
+    let menu_hits = Arc::new(AtomicUsize::new(0));
+    let bg_for_win = bg_hits.clone();
+    let menu_for_win = menu_hits.clone();
+    let test_win = screen
+        .cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(400.0), px(200.0)),
+                ))),
+                show: false,
+                ..Default::default()
+            },
+            |_, cx| {
+                cx.new(|cx| MenuSingleActivateHarness {
+                    bg_focus: cx.focus_handle(),
+                    menu_focus: cx.focus_handle(),
+                    bg_hits: bg_for_win,
+                    menu_hits: menu_for_win,
+                })
+            },
+        )
+        .map_err(|err| err.to_string())?;
+    let entity = test_win.entity(screen.cx).map_err(|err| err.to_string())?;
+    let focus_menu = |win: &mut Window, cx: &mut gpui::App| {
+        let fh = entity.read(cx).menu_focus.clone();
+        fh.focus(win);
+        win.refresh();
+        win.draw(cx).clear();
+    };
+    let result = test_win
+        .update(screen.cx, |_, win, cx| -> Result<(), String> {
+            focus_menu(win, cx);
+            press_key(win, cx, "enter");
+            win.draw(cx).clear();
+            same(
+                "menu enter activates menu once",
+                menu_hits.load(Ordering::SeqCst),
+                1,
+            )?;
+            same(
+                "menu enter must not trigger restored row click on KeyUp",
+                bg_hits.load(Ordering::SeqCst),
+                0,
+            )?;
+            focus_menu(win, cx);
+            press_key(win, cx, "space");
+            win.draw(cx).clear();
+            same(
+                "menu space activates menu once",
+                menu_hits.load(Ordering::SeqCst),
+                2,
+            )?;
+            same(
+                "menu space must not trigger restored row click on KeyUp",
+                bg_hits.load(Ordering::SeqCst),
+                0,
+            )?;
+            Ok(())
+        })
+        .map_err(|err| err.to_string());
+    let _ = test_win.update(screen.cx, |_, win, _| win.remove_window());
+    result?
+}
+
 async fn state_error_and_realtime_start_failed_separation(
     screen: &mut Screen<'_>,
 ) -> Result<(), String> {
@@ -1613,6 +1929,11 @@ async fn run_journey(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), S
         (
             "keyboard enter/space single activation and hover tooltips",
             keyboard_single_activation_and_hover_tooltips(screen).await,
+        ),
+        #[cfg(feature = "gallery-observe")]
+        (
+            "context menu keyboard nav, scroll reset, and single enter activation",
+            context_menu_keyboard_and_scroll_regressions(screen).await,
         ),
         (
             "StateError stays connected while RealtimeStartFailed disconnects with guards",
