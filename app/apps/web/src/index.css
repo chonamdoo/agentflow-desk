@@ -3539,6 +3539,10 @@
     outline-offset: calc(-1 * var(--border-hairline));
   }
 
+  .message-suggestion {
+    margin-bottom: var(--s2u);
+  }
+
   .message-box[data-dragging="true"] {
     background: var(--sel);
   }
@@ -4054,6 +4058,10 @@
     align-items: center;
     column-gap: var(--s1_5u);
     padding: var(--s1_5u) var(--s3u);
+
+    > .message-suggestion {
+      margin-block: var(--s1_5u) 0;
+    }
   }
 
   @media (max-height: 479.98px), (pointer: coarse) {
@@ -4564,6 +4572,10 @@
 
     .message-box {
       padding: var(--s1u) var(--s3u);
+    }
+
+    .message-box[data-has-suggestion="true"] {
+      padding-top: var(--s2_5u);
     }
 
     .message-body {

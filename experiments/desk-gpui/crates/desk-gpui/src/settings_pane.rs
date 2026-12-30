@@ -17,12 +17,13 @@ use desk_protocol::{
     GitHubConnectionResponse, IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT,
     IDLE_COMPACTION_MIN_USED_PERCENT_CEILING, IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR,
     ImageEnginesResponse, ImageTestResponse, MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest,
-    NetworkSettingsResponse, PermissionProbeState, Project, ProjectPatchResult,
-    ProjectSettingsPatch, ProviderAccountWithStatus, ProviderInfo, RESPONSE_STYLE_PRESETS,
-    RateLimitWindow, RemoteDevice, ResponseStyleSettings, SecretsListResponse, SettingsDocument,
-    TokenSaverLevel, UpdateAfReviewFloorRequest, UpdateAfReviewPolicyRequest, UpdateMode,
-    UpdateNotesResponse, UpdateStatusResponse, VoiceInventoryResponse, is_valid_http_endpoint_host,
-    validate_network_password, validate_secret_key,
+    NetworkSettingsResponse, NotificationCategories, PermissionProbeState, Project,
+    ProjectPatchResult, ProjectSettingsPatch, ProviderAccountWithStatus, ProviderInfo,
+    RESPONSE_STYLE_PRESETS, RateLimitWindow, RemoteDevice, ResponseStyleSettings,
+    SecretsListResponse, SettingsDocument, TokenSaverLevel, UpdateAfReviewFloorRequest,
+    UpdateAfReviewPolicyRequest, UpdateMode, UpdateNotesResponse, UpdateStatusResponse,
+    VoiceInventoryResponse, is_valid_http_endpoint_host, validate_network_password,
+    validate_secret_key,
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementId, ElementInputHandler, Entity,
@@ -661,11 +662,69 @@ impl ResponseStyleUiState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotificationCategoryKey {
+    NeedsYou,
+    Failure,
+    Factory,
+    Automation,
+}
+
+impl NotificationCategoryKey {
+    const ALL: [Self; 4] = [
+        Self::NeedsYou,
+        Self::Failure,
+        Self::Factory,
+        Self::Automation,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NeedsYou => "needs_you",
+            Self::Failure => "failure",
+            Self::Factory => "factory",
+            Self::Automation => "automation",
+        }
+    }
+
+    fn label(self, lang: NaraDisplayLang) -> &'static str {
+        match self {
+            Self::NeedsYou => lang.text("승인 · 질문", "Approvals and questions"),
+            Self::Failure => lang.text("실패 · 오류", "Failures and errors"),
+            Self::Factory => lang.text("팩토리 활동", "Factory activity"),
+            Self::Automation => lang.text("자동화 실행", "Automation runs"),
+        }
+    }
+
+    fn get(self, categories: &NotificationCategories) -> bool {
+        match self {
+            Self::NeedsYou => categories.needs_you,
+            Self::Failure => categories.failure,
+            Self::Factory => categories.factory,
+            Self::Automation => categories.automation,
+        }
+    }
+
+    fn set(self, categories: &mut NotificationCategories, value: bool) {
+        match self {
+            Self::NeedsYou => categories.needs_you = value,
+            Self::Failure => categories.failure = value,
+            Self::Factory => categories.factory = value,
+            Self::Automation => categories.automation = value,
+        }
+    }
+
+    fn patch_value(self, value: bool) -> Value {
+        json!({"notifications": {"categories": {(self.as_str()): value}}})
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingSettingsPatchKind {
     Other,
     IdleCompaction,
     MobileAccountManagement,
     MobileSecretRequests { requested: bool },
+    NotificationCategory(NotificationCategoryKey),
     ResponseStyle,
 }
 
@@ -863,6 +922,14 @@ impl PendingPatchQueue {
             PendingSettingsPatchKind::MobileSecretRequests { .. } => {
                 settings.mobile.allow_secret_requests = confirmed.mobile.allow_secret_requests;
             }
+            PendingSettingsPatchKind::NotificationCategory(category) => {
+                if !self.has(PendingSettingsPatchKind::NotificationCategory(category)) {
+                    category.set(
+                        &mut settings.notifications.categories,
+                        category.get(&confirmed.notifications.categories),
+                    );
+                }
+            }
             PendingSettingsPatchKind::IdleCompaction | PendingSettingsPatchKind::Other => {}
         }
     }
@@ -900,6 +967,15 @@ impl PendingPatchQueue {
             }
             Some(PendingSettingsPatchKind::MobileSecretRequests { .. }) => {
                 settings.mobile.allow_secret_requests = confirmed.mobile.allow_secret_requests;
+                false
+            }
+            Some(PendingSettingsPatchKind::NotificationCategory(category)) => {
+                if !self.has(PendingSettingsPatchKind::NotificationCategory(category)) {
+                    category.set(
+                        &mut settings.notifications.categories,
+                        category.get(&confirmed.notifications.categories),
+                    );
+                }
                 false
             }
             _ => false,
@@ -1713,6 +1789,32 @@ impl SettingsPane {
             PendingSettingsPatchKind::MobileSecretRequests { requested },
             None,
         );
+        cx.notify();
+        accepted
+    }
+
+    fn notification_category_disabled(&self, category: NotificationCategoryKey) -> bool {
+        !self.settings_loaded
+            || self
+                .pending_patch_kinds
+                .has(PendingSettingsPatchKind::NotificationCategory(category))
+    }
+
+    pub(crate) fn toggle_notification_category(
+        &mut self,
+        category: NotificationCategoryKey,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let kind = PendingSettingsPatchKind::NotificationCategory(category);
+        if self.notification_category_disabled(category) {
+            return false;
+        }
+        let next = !category.get(&self.settings.notifications.categories);
+        let accepted =
+            self.dispatch_settings_patch_with_kind(category.patch_value(next), kind, None);
+        if accepted {
+            category.set(&mut self.settings.notifications.categories, next);
+        }
         cx.notify();
         accepted
     }
@@ -6593,48 +6695,18 @@ this.spawn_computer_action(cx, async move {
                 ),
             ));
         let mut cat_row = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
-        for (cat_id, cat_label, on) in [
-            (
-                "needs_you",
-                lang.text("승인 · 질문", "Approvals and questions"),
-                notif.categories.needs_you,
-            ),
-            (
-                "failure",
-                lang.text("실패 · 오류", "Failures and errors"),
-                notif.categories.failure,
-            ),
-            (
-                "factory",
-                lang.text("팩토리 활동", "Factory activity"),
-                notif.categories.factory,
-            ),
-            (
-                "automation",
-                lang.text("자동화 실행", "Automation runs"),
-                notif.categories.automation,
-            ),
-        ] {
-            cat_row = cat_row.child(Self::render_toggle_button(
+        for category in NotificationCategoryKey::ALL {
+            let cat_id = category.as_str();
+            let cat_label = category.label(lang);
+            let on = category.get(&notif.categories);
+            cat_row = cat_row.child(Self::render_toggle_button_with_disabled(
                 format!("settings-notif-cat-{cat_id}"),
                 on,
-                cat_label,
-                cat_label,
+                (cat_label, cat_label),
+                self.notification_category_disabled(category),
                 palette,
                 move |this, _, cx| {
-                    let next = !on;
-                    match cat_id {
-                        "needs_you" => this.settings.notifications.categories.needs_you = next,
-                        "failure" => this.settings.notifications.categories.failure = next,
-                        "factory" => this.settings.notifications.categories.factory = next,
-                        _ => this.settings.notifications.categories.automation = next,
-                    }
-                    this.dispatch_settings_patch(json!({
-                        "notifications": {
-                            "categories": this.settings.notifications.categories
-                        }
-                    }));
-                    cx.notify();
+                    this.toggle_notification_category(category, cx);
                 },
                 cx,
             ));
@@ -10385,6 +10457,42 @@ mod tests {
         assert!(settings_sync.apply_settings_error(&mut current, true));
         assert_eq!(settings_sync.pending_patches, 0);
         assert!(current.mobile.allow_account_management);
+    }
+
+    #[test]
+    fn settings_sync_rolls_back_only_the_failed_notification_category() {
+        let mut queue = PendingPatchQueue::default();
+        let mut current = SettingsDocument::default();
+        let confirmed = current.clone();
+        let mut style = ResponseStyleUiState::default();
+        for category in [
+            NotificationCategoryKey::NeedsYou,
+            NotificationCategoryKey::Failure,
+        ] {
+            category.set(&mut current.notifications.categories, false);
+            queue.push(PendingSettingsPatchKind::NotificationCategory(category));
+        }
+        queue.resolve_patch_error(&mut current, &confirmed, &mut style);
+        assert!(current.notifications.categories.needs_you);
+        assert!(!current.notifications.categories.failure);
+        let first =
+            PendingSettingsPatchKind::NotificationCategory(NotificationCategoryKey::NeedsYou);
+        let second =
+            PendingSettingsPatchKind::NotificationCategory(NotificationCategoryKey::Failure);
+        assert!(!queue.has(first) && queue.has(second));
+        current.notifications.categories.needs_you = false;
+        queue.push(first);
+        queue.resolve_patch_success(
+            &mut current,
+            &confirmed,
+            &mut style,
+            ResponseStyleSettings::default(),
+            None,
+            &mut ComposerBuffer::new(),
+        );
+        assert!(current.notifications.categories.failure);
+        assert!(!current.notifications.categories.needs_you);
+        assert!(queue.has(first) && !queue.has(second));
     }
 
     #[test]

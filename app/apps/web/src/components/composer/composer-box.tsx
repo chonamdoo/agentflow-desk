@@ -158,6 +158,7 @@ function ComposerBoxLayout({
           aria-label={label}
           data-testid={frameTestId}
           data-dragging={dragging ? "true" : undefined}
+          data-has-suggestion={!recording && suggestionRow ? "true" : undefined}
           {...dragHandlers}
           className={cn(pinnedBanner && "rounded-t-none")}
         >

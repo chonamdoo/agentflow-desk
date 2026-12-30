@@ -16,7 +16,7 @@ use crate::provider_accounts_view::{
     ProviderAccountsViewState, render_provider_accounts_settings_observed,
 };
 use crate::settings_pane::{
-    SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab,
+    NotificationCategoryKey, SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab,
     measure_settings_pane_layout_in_window,
 };
 use crate::theme::{ThemeMode, ThemePalette};
@@ -3246,6 +3246,174 @@ fn verify_live_language_layout_and_switching(
 #[path = "support/mobile_account_management_real_server_journey.rs"]
 mod mobile_account_management_real_server_journey;
 
+fn check_notification_settings(
+    phase: &str,
+    doc: &desk_protocol::SettingsDocument,
+    expected_categories: [bool; 4],
+) -> Result<(), String> {
+    let actual_categories = [
+        doc.notifications.categories.needs_you,
+        doc.notifications.categories.failure,
+        doc.notifications.categories.factory,
+        doc.notifications.categories.automation,
+    ];
+    if actual_categories != expected_categories {
+        return Err(format!(
+            "{phase}: categories={actual_categories:?} expected={expected_categories:?}"
+        ));
+    }
+    if !doc.notifications.toasts || !doc.notifications.browser || doc.notifications.sound {
+        return Err(format!(
+            "{phase}: notification channels changed unexpectedly: toasts={} browser={} sound={}",
+            doc.notifications.toasts, doc.notifications.browser, doc.notifications.sound
+        ));
+    }
+    if doc.automations.enabled {
+        return Err(format!(
+            "{phase}: unrelated automations.enabled changed to true"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_notification_category_single_key_real_server_e2e(cx: &mut App) -> Result<(), String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("af-notif-cat-{}-{nanos}", std::process::id()));
+    let data = root.join("data");
+    let home = root.join("home");
+    let _guard = TempDirGuard(root.clone());
+    std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
+    let token = "notif-cat-gpui-e2e-synthetic-token-0123456789abcdef";
+    let start = || start_isolated_desk_server(&root, &data, &home, token);
+    let client = |url: &str| {
+        DeskClient::new(DeskConfig::new(url, token).expect("DeskConfig")).expect("DeskClient")
+    };
+    let (url, mut server) = start();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().map_err(|e| e.to_string())?);
+    let other = client(&url);
+    let write = |patch: Value| {
+        runtime
+            .block_on(other.patch_settings_document(&patch))
+            .map_err(|e| e.to_string())
+    };
+    let seeded = write(json!({
+        "notifications": {"browser":true, "sound":false, "toasts":true,
+            "categories":{"needs_you":true, "failure":true, "factory":false, "automation":true}},
+        "automations":{"enabled":false}
+    }))?;
+    let (tx, rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(Arc::clone(&runtime), tx));
+    backend.connect_client(client(&url));
+    backend.refresh_settings_document();
+    let stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let controller = Arc::clone(&backend);
+    let (sent, received) = std::sync::mpsc::channel();
+    let pane = cx.new(|cx| {
+        SettingsPane::new(
+            cx,
+            stop,
+            SettingsPaneCallbacks {
+                on_patch_settings: Arc::new(move |patch| {
+                    sent.send(patch.clone()).expect("record settings request");
+                    controller.patch_settings_document(controller.connection_generation(), patch);
+                    true
+                }),
+                ..SettingsPaneCallbacks::default()
+            },
+        )
+    });
+    pane.update(cx, |p, cx| {
+        assert!(!p.toggle_notification_category(NotificationCategoryKey::Failure, cx));
+    });
+    assert!(received.try_recv().is_err());
+    let mut accounts = ProviderAccountsViewState::default();
+    let mut pump = BackendPump::new(&rx, &pane, &mut accounts);
+    let timeout = Duration::from_secs(10);
+    pump.wait_until("notification seed", cx, timeout, |_, _, c| {
+        c.snapshots > 0 && c.settings_loads_ok > 0
+    })?;
+    write(json!({"notifications":{"categories":{"failure":false}}}))?;
+    assert_eq!(pane.read(cx).settings.notifications, seeded.notifications);
+    for (key, expected, count) in [
+        (
+            NotificationCategoryKey::NeedsYou,
+            json!({"needs_you":false}),
+            1,
+        ),
+        (NotificationCategoryKey::Factory, json!({"factory":true}), 2),
+    ] {
+        pane.update(cx, |p, cx| {
+            assert!(p.toggle_notification_category(key, cx));
+            assert!(!p.toggle_notification_category(key, cx));
+        });
+        assert_eq!(
+            received.try_recv().expect("Mac request"),
+            json!({"notifications":{"categories":expected}})
+        );
+        pump.wait_until("notification save", cx, timeout, |_, _, c| {
+            c.settings_patches_ok == count || c.settings_patches_err > 0
+        })?;
+        assert_eq!(pump.counters.settings_patches_err, 0);
+        let categories = &pane.read(cx).settings.notifications.categories;
+        assert!(!categories.needs_you && !categories.failure);
+        assert_eq!(categories.factory, count == 2);
+    }
+    let final_doc = write(json!({"notifications":{"categories":{"automation":false}}}))?;
+    check_notification_settings("second editor", &final_doc, [false, false, true, false])?;
+    let loads = pump.counters.settings_loads_ok;
+    backend.refresh_settings_document();
+    pump.wait_until("notification reload", cx, timeout, |_, _, c| {
+        c.settings_loads_ok > loads
+    })?;
+    assert_eq!(
+        pane.read(cx).settings.notifications,
+        final_doc.notifications
+    );
+    server.shutdown();
+    pane.update(cx, |p, cx| {
+        p.notice = None;
+        assert!(p.toggle_notification_category(NotificationCategoryKey::Failure, cx));
+        assert!(p.settings.notifications.categories.failure);
+    });
+    assert_eq!(
+        received.try_recv().expect("offline request"),
+        json!({"notifications":{"categories":{"failure":true}}})
+    );
+    pump.wait_until("notification rollback", cx, timeout, |_, _, c| {
+        c.settings_patches_err > 0
+    })?;
+    let p = pane.read(cx);
+    assert_eq!(p.settings.notifications, final_doc.notifications);
+    assert!(
+        p.notice
+            .as_ref()
+            .is_some_and(|(msg, error)| *error && !msg.trim().is_empty())
+    );
+    pane.update(cx, |p, cx| {
+        assert!(p.toggle_notification_category(NotificationCategoryKey::Failure, cx));
+    });
+    pump.wait_until("notification retry", cx, timeout, |_, _, c| {
+        c.settings_patches_err == 2
+    })?;
+    assert_eq!(
+        pane.read(cx).settings.notifications,
+        final_doc.notifications
+    );
+    let (url, mut restarted) = start();
+    let saved = runtime
+        .block_on(client(&url).get_settings_document())
+        .map_err(|e| e.to_string())?;
+    restarted.shutdown();
+    check_notification_settings("server restart", &saved, [false, false, true, false])?;
+    println!(
+        "Notification categories: two edit orders, one-key requests, offline rollback, restart passed"
+    );
+    Ok(())
+}
+
 fn expect_every_pane_language(
     app: &DeskApp,
     want: crate::ui_components::nara::NaraDisplayLang,
@@ -3320,6 +3488,7 @@ impl Render for ProbeRoot {
                     let rows = measure_settings_pane_layout_in_window(window, cx)?;
                     verify_account_failover_real_server_e2e(window, cx)?;
                     mobile_account_management_real_server_journey::verify_mobile_allow_account_management_real_server_e2e(window, cx)?;
+                    verify_notification_category_single_key_real_server_e2e(cx)?;
                     verify_adr35_pr10_reconnect_capability_lifecycle(window, cx)?;
                     Ok::<_, String>(rows)
                 }));

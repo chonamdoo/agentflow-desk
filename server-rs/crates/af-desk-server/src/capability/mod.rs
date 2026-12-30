@@ -11,7 +11,7 @@ mod studio;
 pub use sessions::{
     APPROVED_RECALL_PREREQUISITES_VERIFIED, approved_recall_state_for_data_dir,
     conversation_quote_state, conversation_quote_state_for_data_dir, inline_reports_state,
-    pm_work_tasks_enabled_for_data_dir,
+    pm_work_tasks_enabled, pm_work_tasks_enabled_for_data_dir,
 };
 
 pub use af_protocol::capabilities::{

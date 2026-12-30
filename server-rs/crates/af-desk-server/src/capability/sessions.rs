@@ -115,7 +115,7 @@ fn session_delete_state(_: &ProbeCtx<'_>) -> State {
     }
 }
 
-pub(crate) fn pm_work_tasks_enabled(settings: Option<&serde_json::Value>) -> bool {
+pub fn pm_work_tasks_enabled(settings: Option<&serde_json::Value>) -> bool {
     let Some(root) = settings.and_then(serde_json::Value::as_object) else {
         return false;
     };
