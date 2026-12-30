@@ -61,7 +61,7 @@ use crate::composer::{
     ComposerAttachment, ComposerBuffer, ComposerChrome, ComposerDragState, ComposerSendButton,
     ComposerToolHost, CursorBlink, add_composer_attachments, add_composer_clipboard_images,
     append_inline_attachments_within_byte_limit, build_composer_text_runs, clamp_composer_scroll,
-    cleanup_clipboard_temp_attachment, clipboard_item_images, composer_chrome,
+    cleanup_clipboard_temp_attachment, clipboard_item_images, composer_chrome_with_height,
     compute_wrapped_caret, drop_inline_attachments_within_byte_limit, estimate_wrapped_rows,
     hit_test_wrapped_lines, paint_wrapped_selection, prune_deferred_temp_paths,
     release_or_defer_temp_path, render_attach_button, render_composer_send_button,
@@ -2727,6 +2727,8 @@ pub struct ThreadPane {
     pub error_message: Option<String>,
     pub pending_approvals: Vec<InboxItemView>,
     pub folded_approvals: Vec<FoldedApprovalRecord>,
+    pub pending_approvals_collapsed: bool,
+    pending_approvals_check_after_send: std::cell::Cell<Option<usize>>,
     tool_approvals: ToolApprovals,
     pub(crate) secret_requests: Entity<SecretRequestCard>,
     on_decide_tool_approval: Option<ToolApprovalDecideHandler>,
@@ -3093,6 +3095,8 @@ impl ThreadPane {
             error_message: None,
             pending_approvals: Vec::new(),
             folded_approvals: Vec::new(),
+            pending_approvals_collapsed: false,
+            pending_approvals_check_after_send: std::cell::Cell::new(None),
             tool_approvals: ToolApprovals::default(),
             secret_requests,
             on_decide_tool_approval: None,
@@ -3908,6 +3912,19 @@ impl ThreadPane {
         let items = self.visible_work_items();
         if items.is_empty()
             && (self.loading || self.suppress_empty_placeholder || self.items.is_empty())
+        {
+            return None;
+        }
+        let viewport_height = f32::from(window.viewport_size().height);
+        let has_qdock = self.question_dock.active_payload.is_some();
+        let has_approval =
+            self.has_tool_approval_surface() || !self.pending_approvals.is_empty();
+        if !self.work_items_expanded
+            && ((viewport_height < crate::theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
+                && (has_qdock || has_approval))
+                || (viewport_height < crate::theme::nara_layout::SIDEBAR_FOOTER_FOLD_HEIGHT_PX
+                    && has_qdock
+                    && has_approval))
         {
             return None;
         }
@@ -8097,6 +8114,8 @@ impl ThreadPane {
         self.wipe_session_html();
         self.pending_approvals.clear();
         self.folded_approvals.clear();
+        self.pending_approvals_collapsed = false;
+        self.pending_approvals_check_after_send.set(None);
         self.work_items.clear();
         self.work_items_session_id = None;
         self.reset_work_items_session_ui_state();
@@ -10628,6 +10647,17 @@ impl ThreadPane {
         self.open_search(window, cx);
     }
 
+    fn pending_scroll_into_send_check(&self) {
+        if !self.pending_approvals_collapsed && !self.approval_cards().is_empty() {
+            let user_count = self
+                .items
+                .iter()
+                .filter(|item| item.role_kind == ThreadRoleKind::User)
+                .count();
+            self.pending_approvals_check_after_send.set(Some(user_count));
+        }
+    }
+
     pub(crate) fn trigger_send(&mut self, cx: &mut Context<Self>) {
         if self.dictation.is_some() {
             return;
@@ -10759,6 +10789,7 @@ impl ThreadPane {
             }
             self.followup_state.clear();
             self.composer_scroll_y = px(0.0);
+            self.pending_scroll_into_send_check();
             self.dispatch_send(intent, cx);
             self.prune_deferred_temp_attachments();
         }
@@ -10794,6 +10825,7 @@ impl ThreadPane {
                 self.compact_status_sessions.remove(sid);
             }
             self.followup_state.clear();
+            self.pending_scroll_into_send_check();
             self.dispatch_send(intent, cx);
         }
     }
@@ -10827,6 +10859,7 @@ impl ThreadPane {
             return false;
         };
         if self.outbox.active.as_ref() == Some(&intent.origin) {
+            self.pending_scroll_into_send_check();
             self.dispatch_send(intent, cx);
         } else {
             (self.on_send)(intent);
@@ -10925,7 +10958,8 @@ impl ThreadPane {
             Some(_) => {
                 let next_model = self.active_send_model_selection(retry_text.as_ref());
                 if let Some(intent) = self.outbox.retry_with_model(id, None, next_model) {
-                    self.dispatch_send(intent, cx);
+                    self.pending_scroll_into_send_check();
+            self.dispatch_send(intent, cx);
                 }
             }
             None => (),
@@ -12275,6 +12309,7 @@ impl gpui::Element for ComposerInputHook {
         );
         let line_height = px(THREAD_COMPOSER_LINE_HEIGHT_PX);
         let max_height_px = self.max_height_px;
+        let is_question_dock = self.is_question_dock;
         let layout_id = window.request_measured_layout(
             style,
             move |known_dimensions, available_space, window, _cx| {
@@ -12313,13 +12348,21 @@ impl gpui::Element for ComposerInputHook {
                         }
                     }
                 };
+                let viewport_h = f32::from(window.viewport_size().height);
+                let field_min_h = if !is_question_dock
+                    && viewport_h < crate::theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
+                {
+                    THREAD_COMPOSER_LINE_HEIGHT_PX
+                } else {
+                    THREAD_COMPOSER_MIN_HEIGHT_PX
+                };
                 let max_h = crate::composer::composer_max_height_px(
-                    f32::from(window.viewport_size().height),
-                    THREAD_COMPOSER_MIN_HEIGHT_PX,
+                    viewport_h,
+                    field_min_h,
                     max_height_px,
                 );
                 let height = (shaped_height + px(space::both_sides(THREAD_COMPOSER_PAD_Y_PX)))
-                    .max(px(THREAD_COMPOSER_MIN_HEIGHT_PX))
+                    .max(px(field_min_h))
                     .min(px(max_h));
                 size(width, height)
             },
@@ -14051,22 +14094,28 @@ impl Render for ThreadPane {
         }
 
         if let Some(err) = &self.error_message {
-            root = root.child(
-                centered_reading_row(
-                    div()
-                        .mt(px(space::S2U))
-                        .px(px(space::S3_5U))
-                        .py(px(space::S2U))
-                        .rounded(px(radius::MD))
-                        .bg(danger_bg)
-                        .border_1()
-                        .border_color(danger_border)
-                        .text_size(px(type_scale::legacy::T12))
-                        .text_color(danger_fg)
-                        .child(err.clone()),
-                )
-                .flex_shrink_0(),
-            );
+            let duplicate_unavailable = f32::from(window.viewport_size().height)
+                < crate::theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
+                && !self.model_picker.selection_available()
+                && err.trim() == crate::model_picker::RESELECT_MODEL_KO;
+            if !duplicate_unavailable {
+                root = root.child(
+                    centered_reading_row(
+                        div()
+                            .mt(px(space::S2U))
+                            .px(px(space::S3_5U))
+                            .py(px(space::S2U))
+                            .rounded(px(radius::MD))
+                            .bg(danger_bg)
+                            .border_1()
+                            .border_color(danger_border)
+                            .text_size(px(type_scale::legacy::T12))
+                            .text_color(danger_fg)
+                            .child(err.clone()),
+                    )
+                    .flex_shrink_0(),
+                );
+            }
         }
 
         if let Some(work_items_bar) = self.render_work_items_checklist_bar(window, palette, cx) {
@@ -14194,9 +14243,12 @@ impl Render for ThreadPane {
             }
         } else {
             let pane_entity = cx.entity().clone();
-            let (top, bottom) = if self.visible_subagents().is_some()
-                && (self.has_tool_approval_surface()
-                    || self.secret_requests.read(cx).shows_anything())
+            let compact_viewport_height = f32::from(window.viewport_size().height)
+                < crate::theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX;
+            let (top, bottom) = if compact_viewport_height
+                || (self.visible_subagents().is_some()
+                    && (self.has_tool_approval_surface()
+                        || self.secret_requests.read(cx).shows_anything()))
             {
                 (space::S1U, space::S1U)
             } else {
@@ -14327,6 +14379,60 @@ impl Render for ThreadPane {
                                 } else {
                                     map.remove("thread-top-fade");
                                 }
+                            }
+                            let maybe_collapse = {
+                                let pane_ref = pane_for_rail_align.read(cx);
+                                if let Some(pre_user_count) =
+                                    pane_ref.pending_approvals_check_after_send.get()
+                                {
+                                    let current_user_count = pane_ref
+                                        .items
+                                        .iter()
+                                        .filter(|item| item.role_kind == ThreadRoleKind::User)
+                                        .count();
+                                    if current_user_count > pre_user_count {
+                                        pane_ref.pending_approvals_check_after_send.set(None);
+                                        if !pane_ref.pending_approvals_collapsed
+                                            && !pane_ref.approval_cards().is_empty()
+                                        {
+                                            let last_user_ix = pane_ref
+                                                .items
+                                                .iter()
+                                                .enumerate()
+                                                .rev()
+                                                .find(|(_, item)| {
+                                                    item.role_kind == ThreadRoleKind::User
+                                                })
+                                                .map(|(ix, _)| ix);
+                                            let vp = list_for_fade.viewport_bounds();
+                                            let fully_visible = last_user_ix
+                                                .and_then(|ix| list_for_fade.bounds_for_item(ix))
+                                                .is_some_and(|b| {
+                                                    let vp_h = f32::from(vp.size.height);
+                                                    let need_h = f32::from(b.size.height);
+                                                    vp_h > 0.0
+                                                        && vp_h >= need_h - 1.0
+                                                        && f32::from(b.top())
+                                                            >= f32::from(vp.top()) - 1.0
+                                                        && f32::from(b.bottom())
+                                                            <= f32::from(vp.bottom()) + 1.0
+                                                });
+                                            !fully_visible
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            };
+                            if maybe_collapse {
+                                pane_for_rail_align.update(cx, |this, cx| {
+                                    this.pending_approvals_collapsed = true;
+                                    cx.notify();
+                                });
                             }
                         })
                         .child(list(
@@ -14729,8 +14835,20 @@ impl Render for ThreadPane {
             } else if !has_relogin_target {
                 callbacks.on_relogin = None;
             }
-            let login = login.map(|view| self.render_login_again(view, palette, cx));
-            root = root.child(
+            let viewport_h = f32::from(window.viewport_size().height);
+            let suppress_redundant_working_card = !sheet_replaces_top_subagent_panel
+                && login.is_none()
+                && ((viewport_h < crate::theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
+                    && (self.question_dock.active_payload.is_some()
+                        || self.has_tool_approval_surface()
+                        || !self.pending_approvals.is_empty()))
+                    || (viewport_h < crate::theme::nara_layout::SIDEBAR_FOOTER_FOLD_HEIGHT_PX
+                        && self.question_dock.active_payload.is_some()
+                        && (self.has_tool_approval_surface()
+                            || !self.pending_approvals.is_empty())));
+            if !suppress_redundant_working_card {
+                let login = login.map(|view| self.render_login_again(view, palette, cx));
+                root = root.child(
                 div()
                     .w_full()
                     .when(sheet_replaces_top_subagent_panel, |el| {
@@ -14809,7 +14927,8 @@ impl Render for ThreadPane {
                         }))
                     })
                     .children(login.map(centered_reading_row)),
-            );
+                );
+            }
         }
         if let Some(detail) = selected_detail {
             let detail_copy_id = format!("detail:{}", detail.id);
@@ -15105,6 +15224,11 @@ impl Render for ThreadPane {
                 .child(crate::model_picker::RESELECT_MODEL_KO);
             notices.push(warnings.into_any_element());
         }
+        let viewport_h = f32::from(window.viewport_size().height);
+        let duplicate_turn_hint = unavailable
+            && (viewport_h < crate::theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
+                || (viewport_h < crate::theme::nara_layout::SIDEBAR_FOOTER_FOLD_HEIGHT_PX
+                    && self.question_dock.active_payload.is_some()));
         let turn_hint = if self.connected {
             composer_turn_hint(
                 has_draft,
@@ -15115,6 +15239,9 @@ impl Render for ThreadPane {
                 can_send,
                 self.queue_blocked_reason(),
             )
+            .filter(|hint| {
+                !(duplicate_turn_hint && *hint == crate::model_picker::RESELECT_MODEL_KO)
+            })
         } else {
             None
         };
@@ -15208,7 +15335,18 @@ impl Render for ThreadPane {
                 focused: composer_focused,
                 caret_visible: composer_caret_visible,
                 scroll_y: self.composer_scroll_y,
-                max_height_px: 200.0,
+                max_height_px: if f32::from(window.viewport_size().height)
+                    < crate::theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
+                {
+                    THREAD_COMPOSER_LINE_HEIGHT_PX
+                } else if f32::from(window.viewport_size().height)
+                    < crate::theme::nara_layout::SIDEBAR_FOOTER_FOLD_HEIGHT_PX
+                    && self.question_dock.active_payload.is_some()
+                {
+                    component_size::CONTROL_LG + space::S1_5U
+                } else {
+                    200.0
+                },
             });
         let toolbar = if let Some(session) = &self.dictation {
             dictation::toolbar(self, session, layout, palette, cx)
@@ -15400,7 +15538,17 @@ impl Render for ThreadPane {
             p
         });
         let pane_for_drag_move = cx.entity().clone();
-        let offline_hint = (!self.connected).then(|| {
+        let window_height = f32::from(window.viewport_size().height);
+        let compact_short_height =
+            window_height < crate::theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX;
+        let short_height =
+            window_height < crate::theme::nara_layout::SIDEBAR_FOOTER_FOLD_HEIGHT_PX;
+        let pin_qdock_stack = compact_short_height;
+        let short_stack_with_qdock = short_height
+            && !compact_short_height
+            && active_question_payload.is_some()
+            && (self.has_tool_approval_surface() || !self.pending_approvals.is_empty());
+        let offline_hint = (!self.connected && !compact_short_height).then(|| {
             div()
                 .id("composer-offline-hint")
                 .w_full()
@@ -15419,7 +15567,7 @@ impl Render for ThreadPane {
             .flex()
             .flex_col()
             .children(offline_hint)
-            .child(composer_chrome(
+            .child(composer_chrome_with_height(
                 "thread-composer-card",
                 ComposerChrome {
                     layout,
@@ -15445,6 +15593,7 @@ impl Render for ThreadPane {
                         });
                     })),
                 },
+                compact_short_height,
                 palette,
             ))
             .into_any_element();
@@ -15516,16 +15665,22 @@ impl Render for ThreadPane {
                 .id("thread-question-and-composer-stack")
                 .w_full()
                 .min_w(px(0.0))
-                .flex_shrink()
+                .when(pin_qdock_stack, |el| el.flex_shrink_0())
+                .when(!pin_qdock_stack, |el| el.flex_shrink())
                 .min_h(px(0.0))
                 .flex()
                 .flex_col()
-                .gap(px(space::S2U))
+                .gap(px(if compact_short_height {
+                    space::S1U
+                } else {
+                    space::S2U
+                }))
                 .child(
                     div()
                         .id("qdock-slot")
                         .w_full()
-                        .flex_shrink()
+                        .when(pin_qdock_stack, |el| el.flex_shrink_0())
+                        .when(!pin_qdock_stack, |el| el.flex_shrink())
                         .min_h(px(0.0))
                         .flex()
                         .flex_col()
@@ -15585,12 +15740,19 @@ impl Render for ThreadPane {
             || !approval_cards.is_empty()
             || tool_load_notice.is_some()
         {
+            let has_pending_cards = !approval_cards.is_empty();
+            let pending_collapsed = has_pending_cards && self.pending_approvals_collapsed;
             let mut approvals_col = div()
                 .w_full()
-                .flex_shrink_0()
+                .flex_shrink()
+                .min_h(px(crate::theme::nara_layout::ZERO_PX))
                 .flex()
                 .flex_col()
-                .gap(px(space::S3U));
+                .gap(px(if compact_short_height {
+                    space::S1U
+                } else {
+                    space::S2U
+                }));
             for (ix, record) in self.folded_approvals.iter().rev().take(1).enumerate() {
                 approvals_col =
                     approvals_col.child(render_folded_approval_row(ix, record, palette));
@@ -15609,7 +15771,81 @@ impl Render for ThreadPane {
                         .child(notice),
                 );
             }
-            if !approval_cards.is_empty() {
+            if has_pending_cards {
+                let pending_total = approval_cards.len();
+                let header_row = div()
+                    .id("thread-pending-approvals-header")
+                    .w_full()
+                    .flex_shrink_0()
+                    .min_h(px(component_size::CONTROL_SM))
+                    .px(px(space::S1U))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("확인할 요청"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(format!("{pending_total}건")),
+                            )
+                            .child(
+                                div()
+                                    .id("thread-pending-approvals-toggle")
+                                    .tab_index(0)
+                                    .flex_shrink_0()
+                                    .min_h(px(component_size::CONTROL_SM))
+                                    .px(px(space::S2U))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .focus(|s| s.bg(rgb(palette.s3)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg2))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_approvals_collapsed =
+                                            !this.pending_approvals_collapsed;
+                                        cx.notify();
+                                    }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                this.pending_approvals_collapsed =
+                                                    !this.pending_approvals_collapsed;
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                    .child(if pending_collapsed {
+                                        "펼치기"
+                                    } else {
+                                        "접기"
+                                    }),
+                            ),
+                    );
+                approvals_col = approvals_col.child(header_row);
+            }
+            if !approval_cards.is_empty() && !pending_collapsed {
                 let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
                 let pending_total = approval_cards.len();
                 let mut pending_col = div().w_full().flex().flex_col().gap(px(space::S3U));
@@ -15739,23 +15975,50 @@ impl Render for ThreadPane {
                     .id("thread-pending-approvals-scroll")
                     .block()
                     .w_full()
-                    .flex_shrink_0()
                     .when(subagent_layout.is_none(), |list| {
-                        list.track_scroll(&self.approvals_scroll_handle)
-                            .max_h(px(dim::legacy::D220).max(window.viewport_size().height / 2.))
+                        list.flex_shrink()
+                            .min_h(px(crate::theme::nara_layout::ZERO_PX))
+                            .track_scroll(&self.approvals_scroll_handle)
                             .overflow_y_scroll()
                     })
+                    .when(subagent_layout.is_some(), |list| list.flex_shrink_0())
                     .child(pending_col);
                 approvals_col = approvals_col.child(pending_scroll);
             }
-            root = root.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .pt(px(space::S3U))
-                    .bg(rgb(palette.bg))
-                    .child(centered_reading_row(approvals_col)),
-            );
+            let dock_pt = if compact_short_height
+                || (short_height && self.question_dock.active_payload.is_some())
+            {
+                space::S1U
+            } else {
+                space::S2U
+            };
+            let approvals_row = div()
+                .id("thread-pending-approvals-dock")
+                .w_full()
+                .when(short_stack_with_qdock, |dock| {
+                    dock.flex_shrink()
+                        .min_h(px(component_size::CONTROL_SM + component_size::CONTROL_LG))
+                        .max_h(px(
+                            crate::theme::nara_layout::QUESTION_DOCK_HEADER_RESERVE_PX + space::S4U
+                        ))
+                })
+                .when(!short_stack_with_qdock, |dock| dock.flex_shrink_0())
+                .when(
+                    subagent_layout.is_none() && has_pending_cards && !short_stack_with_qdock,
+                    |dock| {
+                        dock.flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .max_h(gpui::relative(spacing::THREAD_ACTIONS_FRACTION))
+                    },
+                )
+                .when(short_stack_with_qdock, |dock| {
+                    dock.flex().flex_col().overflow_hidden()
+                })
+                .pt(px(dock_pt))
+                .bg(rgb(palette.bg))
+                .child(centered_reading_row_shrinkable(approvals_col));
+            root = root.child(approvals_row);
         }
 
         if self.secret_requests.read(cx).shows_anything() {
@@ -16212,19 +16475,32 @@ impl Render for ThreadPane {
                     .when(has_dock, |w| {
                         w.flex()
                             .flex_col()
-                            .flex_shrink()
+                            .when(pin_qdock_stack, |w| w.flex_shrink_0())
+                            .when(!pin_qdock_stack, |w| w.flex_shrink())
                             .min_h(px(0.0))
                             .overflow_hidden()
                     })
                     .when(!has_dock, |w| w.flex_shrink_0())
-                    .pt(px(spacing::COMPOSER_TOP_GAP_PX))
-                    .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
+                    .pt(px(if compact_short_height {
+                        space::S0_5U
+                    } else {
+                        spacing::COMPOSER_TOP_GAP_PX
+                    }))
+                    .pb(px(if compact_short_height {
+                        space::S1U
+                    } else {
+                        spacing::COMPOSER_BOTTOM_PAD_PX
+                    }))
                     .bg(rgb(palette.bg))
                     .child({
                         let inner = div()
                             .w_full()
                             .when(has_dock, |w| {
-                                w.flex().flex_col().flex_shrink().min_h(px(0.0))
+                                w.flex()
+                                    .flex_col()
+                                    .when(pin_qdock_stack, |w| w.flex_shrink_0())
+                                    .when(!pin_qdock_stack, |w| w.flex_shrink())
+                                    .min_h(px(0.0))
                             })
                             .when_some(self.layout_probe.clone(), |el, probe| {
                                 let id = if has_dock {

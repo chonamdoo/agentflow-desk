@@ -8729,6 +8729,8 @@ impl DeskApp {
         let body_max_height_px =
             thread_question_body_max_height_px(viewport_height, active_questions.len())
                 - notice_height_px / active_questions.len().max(1) as f32;
+        let compact_fallback_dock =
+            viewport_height < theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX;
         for meta in active_questions {
             let transcript_item = self
                 .thread_transcript_user_questions
@@ -8752,13 +8754,35 @@ impl DeskApp {
                 cx,
             ));
         }
+        let inner = if compact_fallback_dock {
+            div().w_full().flex_shrink_0().child(
+                div()
+                    .id("thread-question-dock-compact-scroll")
+                    .w_full()
+                    .max_h(px(ui_components::nara::question_dock_max_card_height_px(
+                        viewport_height,
+                    )))
+                    .overflow_y_scroll()
+                    .child(inner),
+            )
+        } else {
+            inner
+        };
         Some(
             div()
                 .w_full()
                 .flex_shrink_0()
                 .px(px(space::S4U))
-                .pt(px(space::S2U))
-                .pb(px(space::S2U))
+                .pt(px(if compact_fallback_dock {
+                    space::S1U
+                } else {
+                    space::S2U
+                }))
+                .pb(px(if compact_fallback_dock {
+                    space::S1U
+                } else {
+                    space::S2U
+                }))
                 .child(inner),
         )
     }
@@ -27427,6 +27451,18 @@ impl DeskApp {
             .as_ref()
             .filter(|(id, _)| Some(id) == self.active_project_id.as_ref())
             .map(|(_, detail)| *detail);
+        let has_stacked_question_and_approval = {
+            let pane = self.thread_pane.read(cx);
+            pane.question_dock.active_payload.is_some()
+                && (pane.has_tool_approval_surface() || !pane.pending_approvals.is_empty())
+        };
+        let compact_project_chrome = viewport_height
+            < theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
+            || (viewport_height < theme::nara_layout::SIDEBAR_FOOTER_FOLD_HEIGHT_PX
+                && effective_project_tab == ProjectTab::Chat
+                && detail.is_none()
+                && has_stacked_question_and_approval);
+        let mut compact_target_bar: Option<gpui::AnyElement> = None;
         let content = match (project.as_ref().zip(detail), effective_project_tab) {
             (Some((current, section)), _) => {
                 self.render_project_overview(current, section, palette, cx)
@@ -27569,7 +27605,11 @@ impl DeskApp {
                                 )),
                         );
                     }
-                    chat_col = chat_col.child(target_bar);
+                    if compact_project_chrome {
+                        compact_target_bar = Some(target_bar.into_any_element());
+                    } else {
+                        chat_col = chat_col.child(target_bar);
+                    }
                     self.sync_swarm_submit_guard();
                     let swarm_matches_project = self.active_project_id.as_deref()
                         == Some(current_project.id.as_str())
@@ -28508,6 +28548,133 @@ impl DeskApp {
                 .child(self.qa_pane.clone()),
         };
 
+        let general_notice = visible_general_tab_notice(
+            &self.general_tab_notice,
+            self.active_project_id.as_deref(),
+        )
+        .map(ToOwned::to_owned)
+        .map(|notice| {
+            div()
+                .id("general-project-tab-notice")
+                .w_full()
+                .flex_shrink_0()
+                .px(px(space::S4U))
+                .py(px(space::S1_5U))
+                .bg(rgb(palette.s2))
+                .border_b_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(notice),
+                )
+                .child(
+                    div()
+                        .id("general-project-tab-notice-dismiss")
+                        .px(px(space::S1_5U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::SM))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(palette.hov)))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.general_tab_notice = None;
+                            cx.notify();
+                        }))
+                        .child(self.display_lang.text("닫기", "Dismiss")),
+                )
+        });
+        let chip_row_inner = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .when(!compact_project_chrome, |el| el.flex_wrap())
+            .when(compact_project_chrome, |el| el.flex_nowrap())
+            .items_center()
+            .gap(px(space::S2U))
+            .px(px(space::S4U))
+            .py(px(space::S1U))
+            .when_some(layout_probe.as_ref(), |el, probe| {
+                el.on_children_prepainted(project_home_starters::record_children(
+                    probe,
+                    &[
+                        "project-overview",
+                        "project-environment",
+                        "project-connections",
+                        "project-manager",
+                    ],
+                ))
+            })
+            .children(
+                [
+                    ("project-overview", "개요", ProjectDetail::Overview),
+                    (
+                        "project-environment",
+                        "환경 설정",
+                        ProjectDetail::Environment,
+                    ),
+                    ("project-connections", "연결", ProjectDetail::Connections),
+                    ("project-manager", "담당 PM", ProjectDetail::Manager),
+                ]
+                .into_iter()
+                .map(|(id, title, section)| {
+                    ui_components::render_pill_toggle_button(
+                        id,
+                        title,
+                        detail == Some(section),
+                        palette,
+                    )
+                    .tab_index(0)
+                    .when(detail != Some(section), |button| {
+                        button.focus(|s| s.bg(rgb(palette.s3)))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_project_detail(section, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.show_project_detail(section, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                }),
+            )
+            .child(
+                self.render_project_archive_button("project-archive", palette, cx)
+                    .track_focus(&self.project_archive_focus),
+            )
+            .child(
+                ui_components::render_secondary_button(
+                    "project-switch",
+                    "프로젝트 전환",
+                    palette,
+                )
+                .border_color(crate::theme::transparent())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pick_project(ProjectPicker::Switch, cx)
+                })),
+            );
+        let vm_notice = self.connection_mode.remote_destination().map(|dest| {
+            render_vm_runtime_notice(
+                "프로젝트 PM",
+                dest,
+                self.surface_state.host_mode.mode,
+                palette,
+            )
+        });
+        let tab_bar_probed = tab_bar.when_some(layout_probe.as_ref(), |el, probe| {
+            el.on_children_prepainted(project_home_starters::record_children(
+                probe,
+                &["project-tabs"],
+            ))
+        });
+
         let mut col = div()
             .flex_1()
             .min_w_0()
@@ -28515,140 +28682,36 @@ impl DeskApp {
             .h_full()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .child(tab_bar.when_some(layout_probe.as_ref(), |el, probe| {
-                el.on_children_prepainted(project_home_starters::record_children(
-                    probe,
-                    &["project-tabs"],
-                ))
-            }))
-            .when_some(
-                visible_general_tab_notice(
-                    &self.general_tab_notice,
-                    self.active_project_id.as_deref(),
-                )
-                .map(ToOwned::to_owned),
-                |el, notice| {
-                    el.child(
-                        div()
-                            .id("general-project-tab-notice")
-                            .w_full()
-                            .flex_shrink_0()
-                            .px(px(space::S4U))
-                            .py(px(space::S1_5U))
-                            .bg(rgb(palette.s2))
-                            .border_b_1()
-                            .border_color(rgba(palette.line))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.fg2))
-                                    .child(notice),
-                            )
-                            .child(
-                                div()
-                                    .id("general-project-tab-notice-dismiss")
-                                    .px(px(space::S1_5U))
-                                    .py(px(space::S0_5U))
-                                    .rounded(px(radius::SM))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgba(palette.hov)))
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.fg3))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.general_tab_notice = None;
-                                        cx.notify();
-                                    }))
-                                    .child(self.display_lang.text("닫기", "Dismiss")),
-                            ),
-                    )
-                },
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S2U))
-                    .px(px(space::S4U))
-                    .py(px(space::S1U))
-                    .when_some(layout_probe.as_ref(), |el, probe| {
-                        el.on_children_prepainted(project_home_starters::record_children(
-                            probe,
-                            &[
-                                "project-overview",
-                                "project-environment",
-                                "project-connections",
-                                "project-manager",
-                            ],
-                        ))
-                    })
-                    .children(
-                        [
-                            ("project-overview", "개요", ProjectDetail::Overview),
-                            (
-                                "project-environment",
-                                "환경 설정",
-                                ProjectDetail::Environment,
-                            ),
-                            ("project-connections", "연결", ProjectDetail::Connections),
-                            ("project-manager", "담당 PM", ProjectDetail::Manager),
-                        ]
-                        .into_iter()
-                        .map(|(id, title, section)| {
-                            ui_components::render_pill_toggle_button(
-                                id,
-                                title,
-                                detail == Some(section),
-                                palette,
-                            )
-                            .tab_index(0)
-                            .when(detail != Some(section), |button| {
-                                button.focus(|s| s.bg(rgb(palette.s3)))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.show_project_detail(section, cx);
-                            }))
-                            .on_key_down(cx.listener(
-                                move |this, event: &KeyDownEvent, _, cx| {
-                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                        this.show_project_detail(section, cx);
-                                        cx.stop_propagation();
-                                    }
-                                },
-                            ))
-                        }),
-                    )
-                    .child(
-                        self.render_project_archive_button("project-archive", palette, cx)
-                            .track_focus(&self.project_archive_focus),
-                    )
-                    .child(
-                        ui_components::render_secondary_button(
-                            "project-switch",
-                            "프로젝트 전환",
-                            palette,
-                        )
-                        .border_color(crate::theme::transparent())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.pick_project(ProjectPicker::Switch, cx)
-                        })),
-                    ),
-            );
+            .overflow_hidden();
 
-        if let Some(dest) = self.connection_mode.remote_destination() {
-            col = col.child(render_vm_runtime_notice(
-                "프로젝트 PM",
-                dest,
-                self.surface_state.host_mode.mode,
-                palette,
-            ));
+        if compact_project_chrome {
+            let chrome_scroll = div()
+                .id("project-chrome-scroll")
+                .w_full()
+                .flex_shrink_0()
+                .max_h(px(component_size::CONTROL_MD))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .child(tab_bar_probed)
+                .children(general_notice)
+                .child(
+                    div()
+                        .id("project-chip-row-scroll")
+                        .w_full()
+                        .flex_shrink_0()
+                        .overflow_x_scroll()
+                        .child(chip_row_inner),
+                )
+                .children(vm_notice)
+                .children(compact_target_bar);
+            col = col.child(chrome_scroll);
+        } else {
+            col = col
+                .child(tab_bar_probed)
+                .children(general_notice)
+                .child(chip_row_inner)
+                .children(vm_notice);
         }
 
         col.child(content)
@@ -30869,6 +30932,11 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
+        if self.last_viewport_height > 0.0
+            && self.last_viewport_height < theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX
+        {
+            return None;
+        }
         let host_device_id = self.host_alert_device_id();
         let now_ms = chrono::Utc::now().timestamp_millis();
         let notice = self

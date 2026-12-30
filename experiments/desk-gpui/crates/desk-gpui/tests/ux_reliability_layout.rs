@@ -845,63 +845,78 @@ fn measure_fixed_height_scroll_containers(
     }
     };
 
-    for count in [1usize, 4] {
-        let thread_pane = cx.new(|cx| {
-            let mut p = ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
-            p.pending_approvals = (0..count).map(make_approval).collect();
-            p
-        });
-        prepaint_sized(
-            thread_pane.clone().into_any_element(),
-            760.0,
-            640.0,
-            window,
-            cx,
-        );
-        let (max_off, bounds) = thread_pane.read_with(cx, |p, _| {
-            (
-                p.approvals_scroll_handle.max_offset(),
-                p.approvals_scroll_handle.bounds(),
-            )
-        });
-        if px_f(bounds.size.height) > 221.5 {
-            failures.push(format!(
-                "thread_pending_approvals(n={count}): viewport height {:.1} exceeded max_h 220",
-                px_f(bounds.size.height)
-            ));
-        }
-        if count == 4 && px_f(max_off.height) <= 1.0 {
-            failures.push(format!(
-                "thread_pending_approvals(n=4): expected scrollable overflow max_offset.height > 1.0, got {:.1}",
-                px_f(max_off.height)
-            ));
-        }
-        if count == 4 {
-            thread_pane.update(cx, |p, _| {
-                p.approvals_scroll_handle
-                    .set_offset(point(px(0.0), -max_off.height));
+    for (pane_w, pane_h, label) in [
+        (760.0_f32, 640.0_f32, "760x640-full"),
+        (760.0_f32, 586.0_f32, "760x640-pane586"),
+        (400.0_f32, 326.0_f32, "400x380-pane326"),
+    ] {
+        let expected_cap =
+            pane_h * desk_ui_kit::theme::spacing::THREAD_ACTIONS_FRACTION;
+        for count in [1usize, 4] {
+            let thread_pane = cx.new(|cx| {
+                let mut p = ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
+                p.pending_approvals = (0..count).map(make_approval).collect();
+                p
             });
             prepaint_sized(
                 thread_pane.clone().into_any_element(),
-                760.0,
-                640.0,
+                pane_w,
+                pane_h,
                 window,
                 cx,
             );
-            let scrolled_off = thread_pane.read_with(cx, |p, _| p.approvals_scroll_handle.offset());
-            if px_f(scrolled_off.y).abs() + 1.0 < px_f(max_off.height) {
+            let (max_off, bounds) = thread_pane.read_with(cx, |p, _| {
+                (
+                    p.approvals_scroll_handle.max_offset(),
+                    p.approvals_scroll_handle.bounds(),
+                )
+            });
+            if px_f(bounds.size.height) > expected_cap + 1.0 {
                 failures.push(format!(
-                    "thread_pending_approvals(n=4): scroll offset clamped unexpectedly y={:.1} vs max={:.1}",
-                    px_f(scrolled_off.y),
+                    "thread_pending_approvals({label}, n={count}): viewport height {:.1} exceeded pane*0.45 cap {expected_cap:.1}",
+                    px_f(bounds.size.height)
+                ));
+            }
+            if count == 1 && pane_h >= 586.0 && px_f(max_off.height) > 1.0 {
+                failures.push(format!(
+                    "thread_pending_approvals({label}, n=1): expected content height without overflow, got max_offset.height={:.1}",
                     px_f(max_off.height)
                 ));
             }
+            if count == 4 && px_f(max_off.height) <= 1.0 {
+                failures.push(format!(
+                    "thread_pending_approvals({label}, n=4): expected scrollable overflow max_offset.height > 1.0, got {:.1}",
+                    px_f(max_off.height)
+                ));
+            }
+            if count == 4 {
+                thread_pane.update(cx, |p, _| {
+                    p.approvals_scroll_handle
+                        .set_offset(point(px(0.0), -max_off.height));
+                });
+                prepaint_sized(
+                    thread_pane.clone().into_any_element(),
+                    pane_w,
+                    pane_h,
+                    window,
+                    cx,
+                );
+                let scrolled_off =
+                    thread_pane.read_with(cx, |p, _| p.approvals_scroll_handle.offset());
+                if px_f(scrolled_off.y).abs() + 1.0 < px_f(max_off.height) {
+                    failures.push(format!(
+                        "thread_pending_approvals({label}, n=4): scroll offset clamped unexpectedly y={:.1} vs max={:.1}",
+                        px_f(scrolled_off.y),
+                        px_f(max_off.height)
+                    ));
+                }
+            }
+            println!(
+                "MEASURED|scroll_reachability|thread_pending_approvals|{label}|n={count}|Dark|{pane_w:.0}x{pane_h:.0}|cap={expected_cap:.1}|vp_h={:.1}|max_scroll_y={:.1}",
+                px_f(bounds.size.height),
+                px_f(max_off.height),
+            );
         }
-        println!(
-            "MEASURED|scroll_reachability|thread_pending_approvals|n={count}|Dark|760x640|vp_h={:.1}|max_scroll_y={:.1}",
-            px_f(bounds.size.height),
-            px_f(max_off.height),
-        );
     }
 
     let long_body = (0..18)
