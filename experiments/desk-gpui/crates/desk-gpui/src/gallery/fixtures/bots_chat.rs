@@ -29,7 +29,7 @@ const SOURCES: &[&str] = &[
     "dictation.rs",
 ];
 const PROFILE_SOURCES: &[&str] = &["bots_pane.rs", "bot_profile.rs"];
-const DECISION_SOURCES: &[&str] = &["ui_components/decision.rs"];
+const DECISION_SOURCES: &[&str] = &["ui_components/decision.rs", "bots_pane.rs", "main.rs"];
 const ROOM_RENAME_SOURCES: &[&str] = &["bots_pane.rs", "room_name_edit.rs"];
 const BOT_ID: &str = "bot-demo";
 const CONVERSATION_ID: &str = "conv-demo";
@@ -186,7 +186,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: DECISION_SOURCES,
-        expect: Some(|| super::sv(&["id:decision-card", "이 봇 멈추기", "멈추기"])),
+        expect: Some(|| super::sv(&["id:decision-card", "봇 일시 정지", "답변 멈추기"])),
         min_nodes: None,
     },
     GalleryEntry {
@@ -410,20 +410,19 @@ impl DecisionConfirmPreview {
 impl Render for DecisionConfirmPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(self.theme);
-        let body = div()
-            .p(px(space::S5U))
-            .text_color(rgb(palette.fg2))
-            .child("지금 실행 중인 작업을 멈춥니다.");
-        let decision = crate::ui_components::decision::Decision {
-            title: "이 봇 멈추기",
-            submit: "멈추기",
-            enabled: true,
-        };
-        div()
-            .relative()
-            .size_full()
-            .child(self.pane.clone())
-            .child(decision.render(body, &self.focus, palette, Self::finish, window, cx))
+        div().relative().size_full().child(self.pane.clone()).child(
+            crate::render_delete_confirm_modal(
+                &crate::PendingDeleteConfirm::PauseBot {
+                    bot_id: BOT_ID.to_string(),
+                    bot_name: demo_bot().name,
+                },
+                &self.focus,
+                palette,
+                Self::finish,
+                window,
+                cx,
+            ),
+        )
     }
 }
 

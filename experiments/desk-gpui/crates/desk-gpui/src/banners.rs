@@ -1101,7 +1101,7 @@ pub(crate) fn has_http_status_token(lower: &str, code: &str) -> bool {
     })
 }
 
-fn classify_connection_error_ko(raw: &str) -> Option<&'static str> {
+pub(crate) fn classify_connection_error_ko(raw: &str) -> Option<&'static str> {
     let lower = raw.trim().to_ascii_lowercase();
     if lower.contains("realtime disconnected") {
         return Some("실시간 연결이 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요.");

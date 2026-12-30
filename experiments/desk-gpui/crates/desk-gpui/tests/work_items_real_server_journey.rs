@@ -151,6 +151,7 @@ fn start_isolated_server(journey: &Journey, token: &str) -> String {
         .env("HOME", lock_home)
         .env_remove("AF_BIN")
         .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env("AFDESK_TEST_GH_BIN", root.join("absent"))
         .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", cli_bin)
         .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", root.join("absent"))
         .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent"))

@@ -14566,30 +14566,45 @@ impl Render for ThreadPane {
             let has_top_overflow = thread_list_has_top_overflow(active_list, top, bottom);
             let probe_for_fade = self.layout_probe.clone();
             let pane_for_rail_align = pane_entity.clone();
-            let rail_overlay_el = if !self.is_search_filtering()
-                && self.context_menu.is_none()
-                && !self.items.is_empty()
-            {
-                self.sync_turn_rail_quiet(cx);
-                let raw_viewport = self.list_state.viewport_bounds();
-                let usable_viewport = Bounds::new(
-                    gpui::point(raw_viewport.origin.x, raw_viewport.origin.y + px(top)),
-                    size(
-                        raw_viewport.size.width,
-                        (raw_viewport.size.height - px(top + bottom)).max(px(0.0)),
-                    ),
-                );
-                crate::ui_components::turn_jump_rail::render_turn_jump_rail(
-                    &self.turn_rail,
-                    self.theme_mode,
-                    usable_viewport,
-                    self.measured_rail_column_left.get(),
-                    window,
-                    cx,
-                )
-            } else {
-                None
-            };
+            let (rail_header_bar, rail_overlay_el) =
+                if !self.is_search_filtering() && !self.items.is_empty() {
+                    self.sync_turn_rail_quiet(cx);
+                    let raw_viewport = self.list_state.viewport_bounds();
+                    let usable_viewport = Bounds::new(
+                        gpui::point(raw_viewport.origin.x, raw_viewport.origin.y + px(top)),
+                        size(
+                            raw_viewport.size.width,
+                            (raw_viewport.size.height - px(top + bottom)).max(px(0.0)),
+                        ),
+                    );
+                    if self.context_menu.is_some() {
+                        self.turn_rail.update(cx, |rail, _| {
+                            rail.close_quiet();
+                        });
+                    }
+                    let header_bar =
+                        crate::ui_components::turn_jump_rail::render_turn_jump_rail_header_bar(
+                            &self.turn_rail,
+                            self.theme_mode,
+                            raw_viewport,
+                            cx,
+                        );
+                    let overlay = if self.context_menu.is_none() {
+                        crate::ui_components::turn_jump_rail::render_turn_jump_rail(
+                            &self.turn_rail,
+                            self.theme_mode,
+                            usable_viewport,
+                            self.measured_rail_column_left.get(),
+                            window,
+                            cx,
+                        )
+                    } else {
+                        None
+                    };
+                    (header_bar, overlay)
+                } else {
+                    (None, None)
+                };
             let measured_col_probe = self.measured_rail_column_left.clone();
             let list_for_measure = active_list.clone();
             let reading_column_probe = div()
@@ -14629,7 +14644,7 @@ impl Render for ThreadPane {
                 crate::theme::nara_layout::CENTER_BOTTOM_FADE_HEIGHT_PX,
                 palette.bg,
             );
-            render_fill_column_clip()
+            let list_column = render_fill_column_clip()
                 .when_some(self.layout_probe.clone(), |el, probe| {
                     el.on_children_prepainted(move |children, _, _| {
                         if let Ok(mut map) = probe.lock() {
@@ -15056,7 +15071,15 @@ impl Render for ThreadPane {
                                     }),
                             ),
                     )
-                })
+                });
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .when_some(rail_header_bar, |el, bar| el.child(bar))
+                .child(list_column)
         };
 
         let working_card = self.build_working_card_data(Instant::now()).filter(|card| {

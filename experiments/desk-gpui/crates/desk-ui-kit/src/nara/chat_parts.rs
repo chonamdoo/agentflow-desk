@@ -1,9 +1,7 @@
-use gpui::{
-    AnyElement, Div, FontWeight, Hsla, IntoElement, ParentElement, Styled, div, px, rgb, rgba,
-};
+use gpui::{AnyElement, Div, FontWeight, Hsla, div, prelude::*, px, rgb, rgba};
 
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{ThemePalette, component_size, nara_layout, radius, space, type_scale};
+use crate::theme::{ThemePalette, border, component_size, nara_layout, radius, space, type_scale};
 
 use super::{
     NaraDisplayLang, PartState, is_executable_filename, provider_initial_glyph,
@@ -598,6 +596,40 @@ pub fn nara_note_with_detail_and_actions(
     actions_slot: Option<AnyElement>,
     palette: &ThemePalette,
 ) -> Div {
+    note_card(note, detail_slot, actions_slot, false, palette)
+}
+
+pub fn nara_page_note(
+    note: NaraNote,
+    actions_slot: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
+    note_card(note, None, actions_slot, true, palette)
+}
+
+fn note_card(
+    note: NaraNote,
+    detail_slot: Option<AnyElement>,
+    actions_slot: Option<AnyElement>,
+    page: bool,
+    palette: &ThemePalette,
+) -> Div {
+    let gap = if page { space::S3U } else { space::S2U };
+    let (title_size, title_leading, reason_size, reason_leading) = if page {
+        (
+            type_scale::BODY,
+            type_scale::LH_BODY,
+            type_scale::UI,
+            type_scale::LH_UI,
+        )
+    } else {
+        (
+            type_scale::UI,
+            type_scale::LH_UI,
+            type_scale::XS2,
+            type_scale::LH_XS2,
+        )
+    };
     let icon_color = match note.state {
         PartState::Failed => Hsla::from(rgb(palette.failed)),
         _ => Hsla::from(rgb(palette.fg3)),
@@ -606,22 +638,30 @@ pub fn nara_note_with_detail_and_actions(
         .w_full()
         .min_w(px(nara_layout::ZERO_PX))
         .flex()
-        .flex_wrap()
+        .when(!page, |row| row.flex_wrap())
         .items_center()
         .justify_between()
-        .gap(px(space::S2U))
+        .gap(px(gap))
         .child(
             div()
                 .flex_grow()
                 .flex_basis(px(nara_layout::ZERO_PX))
-                .min_w(px(nara_layout::HOST_ALERT_WIDTH_PX))
+                .min_w(px(if page {
+                    nara_layout::ZERO_PX
+                } else {
+                    nara_layout::HOST_ALERT_WIDTH_PX
+                }))
                 .max_w_full()
                 .flex()
                 .items_start()
-                .gap(px(space::S2U))
+                .gap(px(gap))
                 .child(div().flex_shrink_0().child(icon_svg(
                     IconName::Alert,
-                    component_size::ICON_MD,
+                    if page {
+                        component_size::ICON_LG
+                    } else {
+                        component_size::ICON_MD
+                    },
                     icon_color,
                 )))
                 .child(
@@ -630,22 +670,24 @@ pub fn nara_note_with_detail_and_actions(
                         .min_w(px(nara_layout::ZERO_PX))
                         .flex()
                         .flex_col()
-                        .gap(px(space::S0_5U))
+                        .when(!page, |text| text.gap(px(space::S0_5U)))
                         .child(
                             div()
-                                .text_size(px(type_scale::UI))
-                                .line_height(px(type_scale::LH_UI))
+                                .text_size(px(title_size))
+                                .line_height(px(title_leading))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
                                 .child(note.title),
                         )
-                        .child(
-                            div()
-                                .text_size(px(type_scale::XS2))
-                                .line_height(px(type_scale::LH_XS2))
-                                .text_color(rgb(palette.fg3))
-                                .child(note.reason),
-                        ),
+                        .when(!page || !note.reason.is_empty(), |text| {
+                            text.child(
+                                div()
+                                    .text_size(px(reason_size))
+                                    .line_height(px(reason_leading))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(note.reason),
+                            )
+                        }),
                 ),
         );
     if let Some(slot) = actions_slot {
@@ -662,8 +704,16 @@ pub fn nara_note_with_detail_and_actions(
         .w_full()
         .min_w(px(nara_layout::ZERO_PX))
         .p(px(space::S3U))
-        .rounded(px(radius::MD))
-        .bg(rgba(palette.hov))
+        .when(page, |card| {
+            card.pl(px(space::S4U))
+                .py(px(space::S3U - border::HAIRLINE))
+        })
+        .rounded(px(if page { radius::LG } else { radius::MD }))
+        .bg(if page {
+            rgb(palette.lift)
+        } else {
+            rgba(palette.hov)
+        })
         .flex()
         .flex_col()
         .gap(px(space::S2U))

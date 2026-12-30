@@ -547,34 +547,26 @@ async fn real_ios_simulator_executes_tap_and_text_end_to_end_and_shuts_down() {
     let target = initial_devices
         .devices
         .iter()
-        .find(|d| d.platform == QaPlatform::Ios && d.name == "iPhone 18 Pro")
-        .or_else(|| {
-            initial_devices
-                .devices
-                .iter()
-                .find(|d| d.platform == QaPlatform::Ios)
-        })
-        .expect("at least one available iOS simulator required on macOS")
-        .clone();
+        .filter(|d| d.platform == QaPlatform::Ios && d.state == "Shutdown")
+        .max_by_key(|d| d.name == "iPhone 18 Pro")
+        .expect("a shut down iOS simulator is required on macOS");
     let udid = target.device_id.clone();
+    let boot_resp = srv
+        .client
+        .boot_mobile_device(QaPlatform::Ios, &udid)
+        .await
+        .expect("boot_mobile_device");
+    assert!(boot_resp.ok);
+    assert_eq!(boot_resp.device_id, udid);
     let mut sim_guard = SimShutdownGuard {
         udid: Some(udid.clone()),
     };
-
-    if target.state != "Booted" {
-        let boot_resp = srv
-            .client
-            .boot_mobile_device(QaPlatform::Ios, &udid)
-            .await
-            .expect("boot_mobile_device");
-        assert!(boot_resp.ok);
-        let status = Command::new("xcrun")
-            .args(["simctl", "bootstatus", &udid, "-b"])
-            .status()
-            .expect("simctl bootstatus");
-        assert!(status.success(), "simctl bootstatus failed");
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-    }
+    let status = Command::new("xcrun")
+        .args(["simctl", "bootstatus", &udid, "-b"])
+        .status()
+        .expect("simctl bootstatus");
+    assert!(status.success(), "simctl bootstatus failed");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
 
     let booted_devices = srv
         .client
@@ -692,24 +684,17 @@ async fn real_ios_simulator_executes_tap_and_text_end_to_end_and_shuts_down() {
         .expect("shutdown_mobile_device");
     assert!(shutdown_resp.ok);
     assert!(shutdown_resp.shutdown);
+    assert_eq!(shutdown_resp.device_id, udid);
+    let devices = srv
+        .client
+        .list_qa_mobile_devices()
+        .await
+        .expect("list mobile devices after shutdown");
+    let stopped = devices
+        .devices
+        .iter()
+        .find(|d| d.platform == QaPlatform::Ios && d.device_id == udid)
+        .expect("the tested simulator must remain registered");
+    assert_eq!(stopped.state, "Shutdown");
     sim_guard.udid = None;
-
-    let out = Command::new("xcrun")
-        .args(["simctl", "list", "devices", "booted", "-j"])
-        .output()
-        .expect("list booted devices");
-    let booted_json: Value = serde_json::from_slice(&out.stdout).expect("parse booted json");
-    let booted_count: usize = booted_json["devices"]
-        .as_object()
-        .map(|m| {
-            m.values()
-                .filter_map(|v| v.as_array())
-                .map(|arr| arr.len())
-                .sum()
-        })
-        .unwrap_or(0);
-    assert_eq!(
-        booted_count, 0,
-        "expected 0 booted simulators after shutdown"
-    );
 }

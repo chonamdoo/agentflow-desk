@@ -170,6 +170,9 @@ export const enShell = {
   "stopAll.title": "Global E-Stop",
   "stopAll.body": "Stops all automatic work at once. It stays stopped after the server restarts.",
   "stopAll.activeTitle": "Global E-Stop is on",
+  "stopAll.inactiveTitle": "Global E-Stop is off",
+  "stopAll.inactiveBody":
+    "Starting a new global stop is no longer available. To pause a specific bot, use that bot's menu or settings.",
   "stopAll.since": "Stopped {time}.",
   "stopAll.activeBody":
     "Until you turn it back on, bots, schedules and factories don't start, and new chat messages get no answer. Pending approvals, channel tickets and broker tokens were voided.",
@@ -192,6 +195,8 @@ export const enShell = {
   "stopAll.effectApprovals":
     "Pending approvals, channel tickets and broker tokens are voided. Turning it back on doesn't bring them back.",
   "stopAll.statusFailed": "Couldn't read whether everything is stopped",
+  "stopAll.statusFailedBody":
+    "Can't confirm whether global E-Stop is on right now. Try reading the status again.",
   "stopAll.retry": "Try again",
   "stopAll.effectDev":
     "Development work already started keeps going. Stop it under Tasks · PR in the project.",

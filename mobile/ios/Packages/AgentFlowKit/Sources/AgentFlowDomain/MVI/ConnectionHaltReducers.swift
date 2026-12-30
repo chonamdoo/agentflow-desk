@@ -51,6 +51,7 @@ public struct ConnectionState: Sendable, Equatable {
     public var isCheckingHealth: Bool
     public var isPairing: Bool
     public var pairingInput: String
+    public private(set) var deepLinkRevision: Int = 0
     public var pendingConfirmation: PendingPairingConfirmation?
     public var stage: PairingStage
     /// Set only after a failure that left the same QR safe to use again.
@@ -58,6 +59,10 @@ public struct ConnectionState: Sendable, Equatable {
     public var pairingAttemptId: UInt64
     public private(set) var pairedGeneration: UInt64 = 0
     public var hasLoadedProfiles = false
+
+    mutating func didReceiveDeepLink() {
+        deepLinkRevision &+= 1
+    }
 
     mutating func didPair() {
         pairedGeneration &+= 1
@@ -186,6 +191,7 @@ public enum ConnectionIntent: Sendable, Equatable {
     case load
     case loaded(profiles: [RemoteHostProfile], activeId: String?, vpn: VpnInterfaceStatus)
     case updatePairingInput(String)
+    case clearPairingError
     case receiveDeepLinkURI(String)
     case submitPairingURI(String)
     case startManualPairing(host: String, credential: String)
@@ -264,16 +270,25 @@ public struct ConnectionReducer: MviReducer {
 
         case .updatePairingInput(let value):
             next.pairingInput = value
+            next.errorMessage = nil
+            return ReduceResult(state: next)
+
+        case .clearPairingError:
+            next.errorMessage = nil
             return ReduceResult(state: next)
 
         case .receiveDeepLinkURI(let rawURI):
             let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
             next.startNewPairingAttempt()
+            next.didReceiveDeepLink()
             next.pairingInput = trimmed
             next.biometricRegistrationError = nil
             next.errorMessage = nil
             guard !trimmed.isEmpty else {
                 next.pendingConfirmation = nil
+                next.pairingRetry = nil
+                next.hostEnvironment = .idle
+                next.stage = .idle
                 return ReduceResult(state: next)
             }
             do {
@@ -288,6 +303,9 @@ public struct ConnectionReducer: MviReducer {
                 next.stage = .scanned
             } catch {
                 next.pendingConfirmation = nil
+                next.pairingRetry = nil
+                next.hostEnvironment = .idle
+                next.stage = .idle
                 next.errorMessage = error.localizedDescription
             }
             return ReduceResult(state: next)
@@ -417,6 +435,7 @@ public struct ConnectionReducer: MviReducer {
             next.startNewPairingAttempt()
             next.pendingConfirmation = nil
             next.pairingRetry = nil
+            next.pairingInput = ""
             next.hostEnvironment = .idle
             next.biometricRegistrationError = nil
             next.errorMessage = nil
@@ -427,6 +446,7 @@ public struct ConnectionReducer: MviReducer {
             next.startNewPairingAttempt()
             next.pendingConfirmation = nil
             next.pairingRetry = nil
+            next.pairingInput = ""
             next.hostEnvironment = .idle
             next.biometricRegistrationError = nil
             next.stage = .idle

@@ -3317,6 +3317,7 @@ mod tests {
                 cli_sync_supported: false,
                 cli_sync_path: None,
                 config_root: None,
+                ..Default::default()
             }
         };
         let mut items = vec![
@@ -3984,6 +3985,7 @@ mod tests {
                 cli_sync_supported: false,
                 cli_sync_path: None,
                 config_root: None,
+                ..Default::default()
             },
         ]));
         state.reset_for_project("p1".into(), "Demo".into(), "claude".into());

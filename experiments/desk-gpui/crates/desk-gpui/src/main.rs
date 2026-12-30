@@ -62,6 +62,7 @@ pub(crate) mod media_preview;
 pub(crate) mod mobile_pairing_view;
 pub(crate) mod model_picker;
 pub(crate) mod new_session_modal;
+mod onboarding;
 mod overview_rail;
 pub(crate) mod parity_panels;
 pub(crate) mod personal_connections_view;
@@ -267,7 +268,7 @@ use crate::settings_pane::{
 };
 use crate::setup_view::{
     SetupAction, SetupRoleModelPreview, SetupViewState, open_command_in_external_terminal,
-    render_setup_body, should_auto_enter_setup,
+    should_auto_enter_setup,
 };
 use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane};
 use crate::surface_state::SurfaceState;
@@ -1665,9 +1666,11 @@ pub(crate) enum PendingDeleteConfirm {
         bot_id: String,
         bot_name: String,
     },
-    StopAll {
-        stop: bool,
+    PauseBot {
+        bot_id: String,
+        bot_name: String,
     },
+    ReleaseStop,
 }
 
 fn count_project_workspaces(project: &ProjectOverview) -> usize {
@@ -1710,9 +1713,10 @@ enum DeleteConfirmBackendAction {
     DeleteBot {
         bot_id: String,
     },
-    StopAll {
-        stop: bool,
+    PauseBot {
+        bot_id: String,
     },
+    ReleaseStop,
 }
 
 fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirmBackendAction {
@@ -1736,7 +1740,10 @@ fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirm
         PendingDeleteConfirm::Bot { bot_id, .. } => {
             DeleteConfirmBackendAction::DeleteBot { bot_id }
         }
-        PendingDeleteConfirm::StopAll { stop } => DeleteConfirmBackendAction::StopAll { stop },
+        PendingDeleteConfirm::PauseBot { bot_id, .. } => {
+            DeleteConfirmBackendAction::PauseBot { bot_id }
+        }
+        PendingDeleteConfirm::ReleaseStop => DeleteConfirmBackendAction::ReleaseStop,
     }
 }
 
@@ -1747,6 +1754,86 @@ pub(crate) struct DeleteConfirmDialogCopy {
     pub(crate) secondary_body: Option<String>,
     pub(crate) highlight_range: std::ops::Range<usize>,
     pub(crate) confirm_label: &'static str,
+}
+
+pub(crate) fn wrap_narrow_sidebar_drawer(
+    drawer_w: f32,
+    sidebar: gpui::AnyElement,
+    palette: &'static ThemePalette,
+) -> impl IntoElement {
+    gpui::deferred(
+        div()
+            .id("nara-narrow-sidebar-drawer")
+            .absolute()
+            .top(px(theme::nara_layout::ZERO_PX))
+            .left(px(theme::nara_layout::ZERO_PX))
+            .bottom(px(theme::nara_layout::ZERO_PX))
+            .w(px(drawer_w))
+            .max_w(px(theme::nara_layout::NARA_SIDEBAR_DRAWER_MAX_WIDTH_PX))
+            .bg(rgb(palette.s1))
+            .shadow(palette.lift_2())
+            .overflow_hidden()
+            .occlude()
+            .child(sidebar),
+    )
+    .with_priority(1)
+}
+
+pub(crate) fn wrap_sidebar_context_menu_overlay(
+    menu_overlay: impl IntoElement + 'static,
+) -> impl IntoElement {
+    gpui::deferred(menu_overlay).with_priority(2)
+}
+
+pub(crate) fn render_delete_confirm_modal<T: 'static>(
+    confirm: &PendingDeleteConfirm,
+    focus: &ui_components::decision::DecisionFocus,
+    palette: &'static ThemePalette,
+    finish: fn(&mut T, bool, &mut Window, &mut Context<T>),
+    window: &Window,
+    cx: &mut Context<T>,
+) -> impl IntoElement {
+    let copy = build_delete_confirm_copy(confirm);
+    let highlight_style = HighlightStyle {
+        color: Some(rgb(palette.fg).into()),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..Default::default()
+    };
+    let body = div()
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .text_size(px(type_scale::legacy::T13_5))
+                .line_height(px(type_scale::legacy::LH_21))
+                .text_color(rgb(palette.fg2))
+                .child(
+                    StyledText::new(copy.body)
+                        .with_highlights([(copy.highlight_range, highlight_style)]),
+                ),
+        )
+        .when_some(copy.secondary_body, |d, extra| {
+            d.child(
+                div()
+                    .text_size(px(type_scale::legacy::T13_5))
+                    .line_height(px(type_scale::legacy::LH_20))
+                    .text_color(rgb(palette.fg2))
+                    .child(extra),
+            )
+        });
+    ui_components::decision::Decision {
+        title: copy.title,
+        submit: copy.confirm_label,
+        enabled: true,
+        kind: match confirm {
+            PendingDeleteConfirm::PauseBot { .. } | PendingDeleteConfirm::ReleaseStop => {
+                ui_components::decision::DecisionKind::Confirm
+            }
+            _ => ui_components::decision::DecisionKind::Destructive,
+        },
+    }
+    .render(body, focus, palette, finish, window, cx)
 }
 
 pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> DeleteConfirmDialogCopy {
@@ -1801,37 +1888,44 @@ pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> Delet
             let target = if bot_name.trim().is_empty() {
                 "봇"
             } else {
-                bot_name.as_str()
+                bot_name.trim()
             };
-            let suffix =
-                "을(를) 활성 봇 목록에서 삭제합니다. 연결된 멘션 후보에서도 함께 제거됩니다.";
-            let start = PREFIX.len();
+            let body = crate::bots_pane::bot_archive_impact_copy(target);
+            let start = body.find(target).unwrap_or(0);
             let end = start + target.len();
             DeleteConfirmDialogCopy {
                 title: "봇을 삭제할까요?",
-                body: format!("{PREFIX}{target}{suffix}"),
+                body,
                 secondary_body: None,
                 highlight_range: start..end,
-                confirm_label: "삭제",
+                confirm_label: "봇 삭제",
             }
         }
-        PendingDeleteConfirm::StopAll { stop } => {
-            const TARGET: &str = "모든 봇의 자동 실행";
-            let (title, suffix, confirm_label) = if *stop {
-                (
-                    "모두 멈출까요?",
-                    "을 바로 멈춰요. 다시 켤 때까지 쉬어요.",
-                    "모두 멈추기",
-                )
+        PendingDeleteConfirm::PauseBot { bot_name, .. } => {
+            let target = if bot_name.trim().is_empty() {
+                "봇"
             } else {
-                ("모두 다시 켤까요?", "을 다시 허용해요.", "다시 켜기")
+                bot_name.trim()
             };
+            let body = crate::bots_pane::bot_pause_impact_copy(target);
+            let start = body.find(target).unwrap_or(0);
+            let end = start + target.len();
             DeleteConfirmDialogCopy {
-                title,
-                body: format!("{TARGET}{suffix}"),
+                title: "봇 일시 정지",
+                body,
+                secondary_body: None,
+                highlight_range: start..end,
+                confirm_label: "봇 일시 정지",
+            }
+        }
+        PendingDeleteConfirm::ReleaseStop => {
+            const TARGET: &str = "모든 봇의 자동 실행";
+            DeleteConfirmDialogCopy {
+                title: "모두 다시 켤까요?",
+                body: format!("{TARGET}을 다시 허용해요."),
                 secondary_body: None,
                 highlight_range: 0..TARGET.len(),
-                confirm_label,
+                confirm_label: "다시 켜기",
             }
         }
     }
@@ -1856,7 +1950,11 @@ fn prune_pending_delete_confirm(
                     .iter()
                     .any(|t| t.session_id.as_deref() == Some(session_id.as_str()))
         }),
-        Some(PendingDeleteConfirm::Bot { .. } | PendingDeleteConfirm::StopAll { .. }) => true,
+        Some(
+            PendingDeleteConfirm::Bot { .. }
+            | PendingDeleteConfirm::PauseBot { .. }
+            | PendingDeleteConfirm::ReleaseStop,
+        ) => true,
     };
     if keep {
         false
@@ -1871,7 +1969,10 @@ fn prune_pending_bot_delete_confirm(
     bot_ids: &[&str],
 ) -> bool {
     let keep = match pending.as_ref() {
-        Some(PendingDeleteConfirm::Bot { bot_id, .. }) => bot_ids.contains(&bot_id.as_str()),
+        Some(
+            PendingDeleteConfirm::Bot { bot_id, .. }
+            | PendingDeleteConfirm::PauseBot { bot_id, .. },
+        ) => bot_ids.contains(&bot_id.as_str()),
         _ => return false,
     };
     if keep {
@@ -1957,6 +2058,31 @@ const SIDE_CHAT_ACTION_NOTICES: &[&str] = &[
     "프로젝트를 보관해서 넣을 수 없어요.",
     "The project is archived, so nothing can be added.",
 ];
+
+const ROLE_DEFAULTS_ERROR_PREFIX: &str = "기본 모델을 저장하지 못했습니다. ";
+
+fn format_role_defaults_error_ko(raw: &str) -> String {
+    let detail = crate::banners::classify_connection_error_ko(raw).unwrap_or_else(|| {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("host_boot_hold") {
+            "호스트를 재개한 뒤 다시 시도해 주세요."
+        } else if lower.contains("invalid_provider_id")
+            || crate::banners::has_http_status_token(&lower, "400")
+            || crate::banners::has_http_status_token(&lower, "422")
+        {
+            "설정값을 다시 선택해 주세요."
+        } else {
+            "잠시 뒤 다시 시도해 주세요."
+        }
+    });
+    format!("{ROLE_DEFAULTS_ERROR_PREFIX}{detail}")
+}
+
+fn clear_role_defaults_action_notice(action_notice: &mut Option<(String, bool)>) -> bool {
+    action_notice
+        .take_if(|(text, is_error)| *is_error && text.starts_with(ROLE_DEFAULTS_ERROR_PREFIX))
+        .is_some()
+}
 
 fn clear_side_chat_action_notice(action_notice: &mut Option<(String, bool)>) {
     action_notice.take_if(|(text, _)| SIDE_CHAT_ACTION_NOTICES.contains(&text.as_str()));
@@ -3478,7 +3604,7 @@ pub struct DeskApp {
     pending_target_suggestion: Option<project_home_confirm::TargetSuggestion>,
     pending_delete_confirm: Option<PendingDeleteConfirm>,
     pending_delete_confirm_focus: bool,
-    delete_confirm_focus_handle: FocusHandle,
+    delete_confirm_focus: ui_components::decision::DecisionFocus,
     pending_removing_project_id: Option<String>,
     pending_archiving_session_ids: HashSet<String>,
     pending_archiving_session_snapshots: HashMap<String, PendingSessionArchiveRollback>,
@@ -3499,6 +3625,9 @@ pub struct DeskApp {
     settings_scroll: ScrollHandle,
     setup_state: SetupViewState,
     setup_scroll: ScrollHandle,
+    setup_focus: FocusHandle,
+    pending_setup_focus: bool,
+    setup_return: Option<onboarding::SetupReturn>,
     factory_settings: Option<desk_protocol::FactorySettings>,
     workflow_records: workflow_progress::WorkflowRecords,
     workflow_drawer: workflow_progress::WorkflowDrawer,
@@ -3551,6 +3680,8 @@ pub struct DeskApp {
     bot_roster_snapshot_at: Option<Instant>,
     startup_legacy_bot_sync_checked: HashSet<String>,
     bots_estop: bool,
+    can_mutate_slot: Arc<AtomicBool>,
+    can_resume_slot: Arc<AtomicBool>,
     initial_session_loaded: bool,
     server_error: Option<String>,
     pending_pin_states: HashMap<String, PendingPinState>,
@@ -4550,6 +4681,7 @@ impl DeskApp {
         let task_create_room_tx = backend.ui_tx.clone();
         let task_toggle_pin_tx = backend.ui_tx.clone();
         let task_fresh_app = cx.weak_entity();
+        let task_bot_menu_app = task_fresh_app.clone();
         let task_pane = cx.new(|cx| {
             let mut pane = TaskListPane::new(
                 cx,
@@ -4672,6 +4804,45 @@ impl DeskApp {
             pane.set_on_toggle_session_pin(Arc::new(move |session_id, pinned| {
                 let _ = task_toggle_pin_tx
                     .try_send(BackendMsg::RequestToggleSessionPin { session_id, pinned });
+            }));
+            pane.external_context_menu = true;
+            pane.set_on_bot_menu_action(Arc::new(move |action, cx| {
+                let _ = task_bot_menu_app.update(cx, |this, cx| match action {
+                    task_pane::BotMenuAction::OpenSettings(bot_id) => {
+                        this.narrow_start_rail_expanded = false;
+                        this.nara_fold.set_left_drawer_open(false);
+                        this.bots_pane.update(cx, |pane, cx| {
+                            pane.inspector_open = true;
+                            cx.notify();
+                        });
+                        let _ = this.backend.ui_tx.try_send(BackendMsg::SelectBot(bot_id));
+                    }
+                    task_pane::BotMenuAction::SetApprovalMode {
+                        bot_id,
+                        approval_mode,
+                        autonomy_level,
+                    } => {
+                        if this.surface_state.can_mutate() {
+                            this.backend.update_bot_approval_mode(
+                                bot_id,
+                                approval_mode,
+                                autonomy_level,
+                            );
+                        }
+                    }
+                    task_pane::BotMenuAction::RequestPause(bot_id) => {
+                        this.open_bot_pause_confirm(&bot_id, cx);
+                    }
+                    task_pane::BotMenuAction::Resume(bot_id) => {
+                        if crate::surface_state::can_resume_bot_in_host(
+                            this.surface_state.connection.connected,
+                            this.surface_state.host_mode.mode,
+                            this.bots_estop,
+                        ) {
+                            this.backend.toggle_bot_state(bot_id, "active".to_string());
+                        }
+                    }
+                });
             }));
             pane
         });
@@ -5415,6 +5586,11 @@ impl DeskApp {
         let backend_for_bot_run = backend.clone();
         let backend_for_bot_state = backend.clone();
         let backend_for_bot_approval = backend.clone();
+        let can_mutate_slot = Arc::new(AtomicBool::new(false));
+        let can_resume_slot = Arc::new(AtomicBool::new(false));
+        let can_mutate_for_bot_state = can_mutate_slot.clone();
+        let can_resume_for_bot_state = can_resume_slot.clone();
+        let can_mutate_for_bot_estop = can_mutate_slot.clone();
         let backend_for_bot_estop = backend.clone();
         let backend_for_bot_refresh = backend.clone();
         let backend_for_bot_resync = backend.clone();
@@ -5470,7 +5646,14 @@ impl DeskApp {
                         backend_for_bot_run.run_bot_inline_prompt(bot_id, prompt);
                     }),
                     on_toggle_state: Arc::new(move |bot_id, next_state| {
-                        backend_for_bot_state.toggle_bot_state(bot_id, next_state);
+                        let allowed = if next_state == "active" {
+                            can_resume_for_bot_state.load(Ordering::Acquire)
+                        } else {
+                            can_mutate_for_bot_state.load(Ordering::Acquire)
+                        };
+                        if allowed {
+                            backend_for_bot_state.toggle_bot_state(bot_id, next_state);
+                        }
                     }),
                     on_set_approval_mode: Arc::new(move |bot_id, approval_mode, autonomy_level| {
                         backend_for_bot_approval.update_bot_approval_mode(
@@ -5480,7 +5663,9 @@ impl DeskApp {
                         );
                     }),
                     on_toggle_estop: Arc::new(move |active| {
-                        backend_for_bot_estop.toggle_bots_estop(active);
+                        if !active && can_mutate_for_bot_estop.load(Ordering::Acquire) {
+                            backend_for_bot_estop.toggle_bots_estop(false);
+                        }
                     }),
                     on_refresh: Arc::new(move || {
                         backend_for_bot_refresh.refresh_bots();
@@ -7247,7 +7432,7 @@ impl DeskApp {
             pending_target_suggestion: None,
             pending_delete_confirm: None,
             pending_delete_confirm_focus: false,
-            delete_confirm_focus_handle: cx.focus_handle(),
+            delete_confirm_focus: ui_components::decision::DecisionFocus::new(cx, 0),
             pending_removing_project_id: None,
             pending_archiving_session_ids: HashSet::new(),
             pending_archiving_session_snapshots: HashMap::new(),
@@ -7271,6 +7456,9 @@ impl DeskApp {
             settings_scroll: ScrollHandle::new(),
             setup_state: SetupViewState::default(),
             setup_scroll: ScrollHandle::new(),
+            setup_focus: cx.focus_handle(),
+            pending_setup_focus: false,
+            setup_return: None,
             factory_settings: None,
             workflow_records: Default::default(),
             workflow_drawer: Default::default(),
@@ -7324,6 +7512,8 @@ impl DeskApp {
             bot_roster_snapshot_at: None,
             startup_legacy_bot_sync_checked: HashSet::new(),
             bots_estop: false,
+            can_mutate_slot,
+            can_resume_slot,
             initial_session_loaded: initial_session_id.is_some(),
             server_error: initial_server_error.clone(),
             pending_pin_states: HashMap::new(),
@@ -7552,6 +7742,9 @@ impl DeskApp {
             }
             CenterMode::Bots => {
                 self.pending_bot_focus = true;
+            }
+            CenterMode::Setup => {
+                self.pending_setup_focus = true;
             }
             _ => {}
         }
@@ -7845,6 +8038,16 @@ impl DeskApp {
     }
 
     fn open_bot_delete_confirm(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        self.narrow_start_rail_expanded = false;
+        self.nara_fold.set_left_drawer_open(false);
+        if !self.surface_state.can_mutate() {
+            self.action_notice = Some((
+                "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
         let bot_name = self
             .bots_pane
             .read(cx)
@@ -7866,11 +8069,50 @@ impl DeskApp {
         cx.notify();
     }
 
-    fn request_toggle_stop_all(&mut self, cx: &mut Context<Self>) {
-        if self.surface_state.can_mutate() {
-            self.pending_delete_confirm = Some(PendingDeleteConfirm::StopAll {
-                stop: !self.bots_estop,
+    fn open_bot_pause_confirm(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        self.narrow_start_rail_expanded = false;
+        self.nara_fold.set_left_drawer_open(false);
+        if !self.surface_state.can_mutate() {
+            self.action_notice = Some((
+                "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        let bot_name = self
+            .bots_pane
+            .read(cx)
+            .bot_display_name(bot_id)
+            .or_else(|| {
+                self.bot_options
+                    .iter()
+                    .find(|(id, _)| id == bot_id)
+                    .map(|(_, name)| name.clone())
             });
+        let Some(bot_name) = bot_name else {
+            return;
+        };
+        self.pending_delete_confirm = Some(PendingDeleteConfirm::PauseBot {
+            bot_id: bot_id.to_string(),
+            bot_name,
+        });
+        self.pending_delete_confirm_focus = true;
+        cx.notify();
+    }
+
+    fn request_toggle_stop_all(&mut self, cx: &mut Context<Self>) {
+        if !self.bots_estop {
+            self.action_notice = Some((
+                "전체 정지는 새로 켤 수 없어요. 각 봇 메뉴나 설정에서 봇별로 일시 정지해 주세요."
+                    .to_string(),
+                false,
+            ));
+            cx.notify();
+            return;
+        }
+        if self.surface_state.can_mutate() {
+            self.pending_delete_confirm = Some(PendingDeleteConfirm::ReleaseStop);
             self.pending_delete_confirm_focus = true;
         } else {
             self.action_notice = Some((
@@ -7881,15 +8123,45 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn finish_delete_confirm(
+        &mut self,
+        confirm: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !confirm {
+            self.pending_delete_confirm = None;
+            self.schedule_workspace_focus();
+            cx.notify();
+            return;
+        }
+        self.confirm_pending_delete(cx);
+    }
+
     fn confirm_pending_delete(&mut self, cx: &mut Context<Self>) {
         let Some(confirm) = self.pending_delete_confirm.take() else {
             return;
         };
         self.action_notice = None;
         match resolve_delete_confirm_action(confirm) {
-            DeleteConfirmBackendAction::StopAll { stop } => {
+            DeleteConfirmBackendAction::ReleaseStop => {
+                if self.bots_estop && self.surface_state.can_mutate() {
+                    self.backend.toggle_bots_estop(false);
+                } else if self.bots_estop {
+                    self.action_notice = Some((
+                        "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
+                        true,
+                    ));
+                }
+            }
+            DeleteConfirmBackendAction::PauseBot { bot_id } => {
                 if self.surface_state.can_mutate() {
-                    self.backend.toggle_bots_estop(stop);
+                    self.backend.toggle_bot_state(bot_id, "paused".to_string());
+                } else {
+                    self.action_notice = Some((
+                        "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
+                        true,
+                    ));
                 }
             }
             DeleteConfirmBackendAction::RemoveProject {
@@ -7938,7 +8210,14 @@ impl DeskApp {
                 self.backend.archive_session(project_id, session_id);
             }
             DeleteConfirmBackendAction::DeleteBot { bot_id } => {
-                self.backend.delete_bot(bot_id);
+                if self.surface_state.can_mutate() {
+                    self.backend.delete_bot(bot_id);
+                } else {
+                    self.action_notice = Some((
+                        "지금은 바꿀 수 없어요. 위쪽 알림을 먼저 확인해 주세요.".to_string(),
+                        true,
+                    ));
+                }
             }
         }
         self.schedule_workspace_focus();
@@ -8041,137 +8320,6 @@ impl DeskApp {
         self.sync_sidebar_projects(cx);
         self.sync_thread_pending_approvals(cx);
         self.sync_sidebar_selection(cx);
-    }
-
-    fn render_delete_confirm_modal(
-        &self,
-        confirm: &PendingDeleteConfirm,
-        palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let copy = build_delete_confirm_copy(confirm);
-        let highlight_style = HighlightStyle {
-            color: Some(rgb(palette.fg).into()),
-            font_weight: Some(FontWeight::SEMIBOLD),
-            ..Default::default()
-        };
-
-        let (on_danger_fg, danger_bg) = palette.danger_solid_colors();
-        render_modal_scrim(
-            palette,
-            div()
-                .id("delete-confirm-dialog")
-                .track_focus(&self.delete_confirm_focus_handle)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" && this.pending_delete_confirm.is_some() {
-                        this.pending_delete_confirm = None;
-                        this.schedule_workspace_focus();
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.delete_confirm_focus_handle.focus(window);
-                    }),
-                )
-                .w(px(dim::legacy::D400))
-                .max_w(px(dim::legacy::D420))
-                .p(px(space::legacy::PX22))
-                .rounded(px(radius::legacy::R14))
-                .bg(rgb(palette.s1))
-                .border_1()
-                .border_color(rgba(palette.line2))
-                .shadow(palette.lift_2())
-                .flex()
-                .flex_col()
-                .gap(px(space::S3_5U))
-                .child(
-                    div()
-                        .text_size(px(type_scale::MESSAGE))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(palette.fg))
-                        .child(copy.title),
-                )
-                .child(
-                    div()
-                        .text_size(px(type_scale::legacy::T13_5))
-                        .line_height(px(type_scale::legacy::LH_21))
-                        .text_color(rgb(palette.fg2))
-                        .child(
-                            StyledText::new(copy.body)
-                                .with_highlights([(copy.highlight_range, highlight_style)]),
-                        ),
-                )
-                .when_some(copy.secondary_body, |d, extra| {
-                    d.child(
-                        div()
-                            .text_size(px(type_scale::legacy::T13_5))
-                            .line_height(px(type_scale::legacy::LH_20))
-                            .text_color(rgb(palette.fg2))
-                            .child(extra),
-                    )
-                })
-                .child(
-                    div()
-                        .mt(px(space::S1_5U))
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(space::S2_5U))
-                        .child(
-                            div()
-                                .id("delete-confirm-cancel")
-                                .px(px(space::S4U))
-                                .py(px(space::S2U))
-                                .rounded(px(radius::MD))
-                                .bg(rgb(palette.s2))
-                                .border_1()
-                                .border_color(rgba(palette.line2))
-                                .text_size(px(type_scale::legacy::T13))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.fg))
-                                .hover(|s| s.bg(rgb(palette.s3)))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pending_delete_confirm = None;
-                                    this.schedule_workspace_focus();
-                                    cx.notify();
-                                }))
-                                .child("취소"),
-                        )
-                        .child(
-                            div()
-                                .id("delete-confirm-submit")
-                                .px(px(space::S4U))
-                                .py(px(space::S2U))
-                                .rounded(px(radius::MD))
-                                .bg(danger_bg)
-                                .text_size(px(type_scale::legacy::T13))
-                                .text_color(on_danger_fg)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .shadow(palette.lift_1())
-                                .hover(|s| s.shadow(palette.lift_2()))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm_pending_delete(cx);
-                                }))
-                                .child(copy.confirm_label),
-                        ),
-                ),
-        )
-        .id("delete-confirm-scrim")
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.pending_delete_confirm = None;
-                this.schedule_workspace_focus();
-                cx.stop_propagation();
-                cx.notify();
-            }),
-        )
     }
 
     fn set_thread_pending_questions(
@@ -10464,14 +10612,10 @@ impl DeskApp {
             let setup_unready =
                 provider_id.trim().is_empty() || self.setup_unready_for_provider(&provider_id);
             if setup_unready {
-                self.dismiss_settings_for_navigation(cx);
-                open_setup_view(&mut self.setup_state, &mut self.center_mode);
-                let req = self
-                    .backend
+                self.enter_onboarding(true, cx);
+                self.backend
                     .fetch_setup_status_request(generation, true)
-                    .map(thread_pane::login_again::LoginOpenRequest::SetupStatus);
-                self.sync_sidebar_selection(cx);
-                req
+                    .map(thread_pane::login_again::LoginOpenRequest::SetupStatus)
             } else {
                 self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::Models), cx);
                 None
@@ -12171,6 +12315,7 @@ impl DeskApp {
     ) {
         let generation = self.backend.connection_generation();
         if self.quota_connection_generation.load(Ordering::Acquire) != generation {
+            clear_role_defaults_action_notice(&mut self.action_notice);
             self.bots_pane.update(cx, |pane, cx| {
                 pane.reset_room_delivery(cx);
                 pane.release_connection_requests(cx);
@@ -12587,7 +12732,7 @@ impl DeskApp {
                     pane.wipe_session_html();
                     cx.notify();
                 });
-                self.sync_thread_work_items_writable(cx);
+                self.sync_safety_gates(cx);
                 if let Some(active_sid) = self.active_session_id.clone() {
                     self.backend.load_session_work_items(active_sid.clone());
                     if !self.is_session_in_general_project(&active_sid) {
@@ -13060,6 +13205,13 @@ impl DeskApp {
                                             pane.reload_ops(cx);
                                         });
                                     }
+                                    CenterMode::FactoryIncidents => {
+                                        if let Some(pid) = self.active_project_id.as_deref() {
+                                            self.factory_incidents_pane.update(cx, |pane, cx| {
+                                                pane.reload_for_change(pid, cx);
+                                            });
+                                        }
+                                    }
                                     CenterMode::Settings => {
                                         self.backend.refresh_settings_document();
                                         if self.is_connections_surface_active() {
@@ -13481,22 +13633,21 @@ impl DeskApp {
                 }
             }
             BackendMsg::StateError(err) => {
-                let cleared_stop_guard = self
-                    .thread_pane
-                    .update(cx, |pane, _| pane.clear_queue_stop_pending_on_error());
-                if cleared_stop_guard && let Some(sid) = self.active_session_id.clone() {
-                    self.reload_session_queue(sid, cx);
-                }
-                if Self::is_auth_locked_reason(&err) {
-                    self.clear_turn_rails_on_auth_loss(true, None, cx);
-                } else if Self::is_room_auth_revoked_error(&err) {
-                    self.clear_turn_rails_on_auth_loss(false, None, cx);
-                }
-                let formatted = crate::banners::format_connection_error_ko(&err);
+                self.clean_up_after_state_error(&err, cx);
                 self.task_pane.update(cx, |pane, cx| {
-                    pane.error_message = Some(formatted);
+                    pane.error_message = Some(crate::banners::format_connection_error_ko(&err));
                     cx.notify();
                 });
+            }
+            BackendMsg::RoleDefaultsSaved => {
+                if clear_role_defaults_action_notice(&mut self.action_notice) {
+                    cx.notify();
+                }
+            }
+            BackendMsg::RoleDefaultsFailed(err) => {
+                self.clean_up_after_state_error(&err, cx);
+                self.action_notice = Some((format_role_defaults_error_ko(&err), true));
+                cx.notify();
             }
             BackendMsg::RealtimeStartFailed { connection, error } => {
                 if connection != generation {
@@ -14547,6 +14698,7 @@ impl DeskApp {
             }
             BackendMsg::OpenGlobalSearch => {
                 if self.show_global_search_modal
+                    || (self.center_mode == CenterMode::Setup && !self.settings_open)
                     || self.thread_pane.read(cx).session_html.has_expanded()
                 {
                     return;
@@ -17549,6 +17701,8 @@ impl DeskApp {
             }
             BackendMsg::SelectBot(bot_id) => {
                 self.dismiss_settings_for_navigation(cx);
+                self.narrow_start_rail_expanded = false;
+                self.nara_fold.set_left_drawer_open(false);
                 self.pending_starter_prompt = None;
                 self.pending_target_suggestion = None;
                 self.active_bot_id = Some(bot_id.clone());
@@ -20979,11 +21133,9 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenSetupView => {
-                self.dismiss_settings_for_navigation(cx);
-                open_setup_view(&mut self.setup_state, &mut self.center_mode);
+                self.enter_onboarding(true, cx);
                 self.sync_setup_model_preview();
                 self.backend.fetch_setup_status(generation, true);
-                self.sync_sidebar_selection(cx);
                 cx.notify();
             }
             BackendMsg::OpenSessionLogin {
@@ -21039,6 +21191,7 @@ impl DeskApp {
             }
             BackendMsg::SetupStatusLoaded(_, request, res) => {
                 self.setup_state.loading = false;
+                self.settle_onboarding_scope(generation);
                 self.thread_pane.update(cx, |pane, cx| {
                     pane.finish_login_again_request(
                         thread_pane::login_again::LoginOpenRequest::SetupStatus(request),
@@ -21047,6 +21200,7 @@ impl DeskApp {
                 });
                 match res {
                     Ok((status, scope)) => {
+                        self.setup_state.status_error = None;
                         let user_navigated_away = !matches!(
                             self.center_mode,
                             CenterMode::Home | CenterMode::WorkspaceEmpty
@@ -21054,7 +21208,6 @@ impl DeskApp {
                         let should_enter = reconcile_setup_entry(
                             &mut self.setup_state,
                             &status,
-                            &self.provider_registry,
                             setup_recovery::Store::resolve(
                                 self.cloud_registry_path.as_deref(),
                                 scope.as_deref(),
@@ -21082,9 +21235,7 @@ impl DeskApp {
                             self.backend.load_usage_server_limits();
                         }
                         if should_enter {
-                            self.dismiss_settings_for_navigation(cx);
-                            self.center_mode = CenterMode::Setup;
-                            self.sync_sidebar_selection(cx);
+                            self.enter_first_run(cx);
                         }
                         self.sync_picker_auth_needed(cx);
                         for provider in signed_in_providers {
@@ -21093,7 +21244,7 @@ impl DeskApp {
                     }
                     Err(err) => {
                         self.setup_state.auto_entry_evaluated = true;
-                        self.setup_state.error_message = Some(err);
+                        self.setup_state.status_error = Some(err);
                     }
                 }
                 cx.notify();
@@ -21113,7 +21264,7 @@ impl DeskApp {
                     &mut self.pending_thread_focus,
                     res,
                 ) {
-                    self.sync_sidebar_selection(cx);
+                    self.open_finished_onboarding(cx);
                 }
                 cx.notify();
             }
@@ -21202,23 +21353,7 @@ impl DeskApp {
                         self.setup_state.toggle_model_preview();
                         self.sync_setup_model_preview();
                     }
-                    SetupAction::OpenModelSettings => {
-                        self.navigate_to_settings(Some(SettingsTab::Models), cx);
-                    }
-                    SetupAction::Complete | SetupAction::Skip => {
-                        if !self.setup_state.completing {
-                            match self.backend.complete_setup(
-                                generation,
-                                self.setup_state.recovery.as_ref(),
-                                action == SetupAction::Complete,
-                            ) {
-                                Ok(()) => begin_setup_completion(&mut self.setup_state),
-                                Err(message) => {
-                                    self.setup_state.error_message = Some(message.to_owned())
-                                }
-                            }
-                        }
-                    }
+                    action => self.navigate_onboarding(action, cx),
                 }
                 cx.notify();
             }
@@ -21348,12 +21483,19 @@ impl DeskApp {
                                     ));
                                 }
                                 if let Some(pid) = added.id {
-                                    if let Some(prefill_text) = starter_prefill {
-                                        self.pending_project_draft_prefill =
-                                            Some((pid.clone(), prefill_text));
+                                    if self.center_mode == CenterMode::Setup {
+                                        self.add_onboarding_project(pid, added.created_path);
+                                        cx.notify();
+                                    } else {
+                                        if let Some(prefill_text) = starter_prefill {
+                                            self.pending_project_draft_prefill =
+                                                Some((pid.clone(), prefill_text));
+                                        }
+                                        let _ = self
+                                            .backend
+                                            .ui_tx
+                                            .try_send(BackendMsg::SelectProject(pid));
                                     }
-                                    let _ =
-                                        self.backend.ui_tx.try_send(BackendMsg::SelectProject(pid));
                                 } else {
                                     self.sync_sidebar_selection(cx);
                                     cx.notify();
@@ -24063,12 +24205,11 @@ fn settings_estop_control(
     active: bool,
     lang: NaraDisplayLang,
 ) -> (bool, &'static str) {
-    let enabled = surface.can_mutate();
+    let enabled = active && surface.can_mutate();
     let label = match (active, enabled) {
-        (false, true) => lang.text("전체 정지", "Global stop"),
         (true, true) => lang.text("전체 정지 해제", "Clear global stop"),
-        (false, false) => lang.text("전체 정지 불가", "Can't stop"),
         (true, false) => lang.text("전체 정지 해제 불가", "Can't clear the stop"),
+        (false, _) => lang.text("정상", "OK"),
     };
     (enabled, label)
 }
@@ -24106,6 +24247,9 @@ fn build_bot_sidebar_items(views: &[BotListItemView], estop: bool) -> Vec<BotSid
                 .to_string()
             }),
             avatar_seed: bot.avatar_seed.clone(),
+            approval_mode: bot.approval_mode.clone(),
+            autonomy_level: bot.autonomy_level,
+            archived: bot.state.trim().eq_ignore_ascii_case("archived"),
         })
         .collect()
 }
@@ -24511,6 +24655,32 @@ impl DeskApp {
         )
     }
 
+    fn quit(&mut self, cx: &mut Context<Self>) {
+        self.bench.lock().expect("bench").flush();
+        self.backend.shutdown_managed_server();
+        self.backend.shutdown();
+        cx.quit();
+    }
+
+    fn render_remote_attach_progress(&self, palette: &'static ThemePalette) -> Option<gpui::Div> {
+        let progress = self.remote_attach_progress.as_ref()?;
+        let ui_tx = self.backend.ui_tx.clone();
+        let switch_tx = self.backend.ui_tx.clone();
+        Some(render_modal_scrim(
+            palette,
+            render_remote_attach_card_with_local_switch(
+                progress,
+                palette,
+                move || {
+                    let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
+                },
+                Some(Box::new(move || {
+                    let _ = switch_tx.try_send(BackendMsg::SwitchToLocalTarget);
+                })),
+            ),
+        ))
+    }
+
     fn non_settings_modal_open(&self) -> bool {
         self.show_new_session_modal
             || self.show_add_bot_modal
@@ -24686,6 +24856,20 @@ impl DeskApp {
             || lower.contains("forbidden")
     }
 
+    fn clean_up_after_state_error(&mut self, err: &str, cx: &mut Context<Self>) {
+        let cleared_stop_guard = self
+            .thread_pane
+            .update(cx, |pane, _| pane.clear_queue_stop_pending_on_error());
+        if cleared_stop_guard && let Some(sid) = self.active_session_id.clone() {
+            self.reload_session_queue(sid, cx);
+        }
+        if Self::is_auth_locked_reason(err) {
+            self.clear_turn_rails_on_auth_loss(true, None, cx);
+        } else if Self::is_room_auth_revoked_error(err) {
+            self.clear_turn_rails_on_auth_loss(false, None, cx);
+        }
+    }
+
     fn clear_turn_rails_on_auth_loss(
         &mut self,
         lock_profile: bool,
@@ -24833,6 +25017,18 @@ impl DeskApp {
             pane.set_personal_action_capability(self.capabilities.as_ref(), cx);
         });
         let active_pid = self.active_project_id.clone();
+        let can_mutate = self.surface_state.can_mutate();
+        let can_resume = crate::surface_state::can_resume_bot_in_host(
+            self.surface_state.connection.connected,
+            host_mode,
+            estop,
+        );
+        self.can_mutate_slot.store(can_mutate, Ordering::Release);
+        self.can_resume_slot.store(can_resume, Ordering::Release);
+        self.task_pane.update(cx, |pane, cx| {
+            pane.set_can_mutate_bots(can_mutate, cx);
+            pane.set_can_resume_bots(can_resume, cx);
+        });
         self.bots_pane.update(cx, |pane, cx| {
             pane.set_parity_context(self.capabilities.as_ref(), active_pid, cx);
         });
@@ -28508,8 +28704,8 @@ impl DeskApp {
                         &self.project_tasks_scroll,
                         body_col,
                     );
-                    let project_ctx_menu =
-                        self.project_detail_context_menu.clone().map(|(menu_sid, menu_pinned, pos)| {
+                    let project_ctx_menu = self.project_detail_context_menu.clone().map(
+                        |(menu_sid, menu_pinned, pos)| {
                             let lang = self.display_lang;
                             let next_pinned = !menu_pinned;
                             let label = if menu_pinned {
@@ -28547,18 +28743,20 @@ impl DeskApp {
                                 action,
                             )
                             .track_focus(&self.project_detail_context_menu_focus)
-                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                                if ev.keystroke.key.as_str() == "escape" {
-                                    cx.stop_propagation();
-                                    this.project_detail_context_menu = None;
-                                    if let Some(ret) =
-                                        this.project_detail_context_menu_return_focus.take()
-                                    {
-                                        ret.focus(window);
+                            .on_key_down(cx.listener(
+                                |this, ev: &KeyDownEvent, window, cx| {
+                                    if ev.keystroke.key.as_str() == "escape" {
+                                        cx.stop_propagation();
+                                        this.project_detail_context_menu = None;
+                                        if let Some(ret) =
+                                            this.project_detail_context_menu_return_focus.take()
+                                        {
+                                            ret.focus(window);
+                                        }
+                                        cx.notify();
                                     }
-                                    cx.notify();
-                                }
-                            }));
+                                },
+                            ));
                             let popover = crate::selectable_text::context_menu_scroll_container(
                                 "project-detail-context-menu",
                                 viewport_height,
@@ -28591,7 +28789,8 @@ impl DeskApp {
                                     .child(popover),
                             )
                             .with_priority(1)
-                        });
+                        },
+                    );
 
                     render_fill_column_clip()
                         .relative()
@@ -28613,11 +28812,7 @@ impl DeskApp {
                         .children(project_ctx_menu)
                 }
             }
-            (_, ProjectTab::Qa) => div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(self.qa_pane.clone()),
+            (_, ProjectTab::Qa) => render_fill_column_clip().child(self.qa_pane.clone()),
         };
 
         let general_notice =
@@ -29934,7 +30129,6 @@ impl DeskApp {
         if page == SettingsPage::Connections {
             return body.child(self.render_connections_hub(palette, wide_content, window, cx));
         }
-        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let estop_active = self.bots_estop;
         let (can_toggle, estop_label) =
             settings_estop_control(&self.surface_state, estop_active, lang);
@@ -30163,6 +30357,16 @@ impl DeskApp {
                     .child(self.settings_pane.update(cx, |pane, cx| {
                         pane.render_primary_roles(palette, wide_content, cx)
                     }))
+                    .child(setup_view::render_setup_model_preview(
+                        &self.setup_state,
+                        palette,
+                        {
+                            let ui_tx = self.backend.ui_tx.clone();
+                            move |action| {
+                                let _ = ui_tx.try_send(BackendMsg::SetupUiAction(action));
+                            }
+                        },
+                    ))
                     .child(
                         div()
                             .flex()
@@ -30703,79 +30907,78 @@ impl DeskApp {
                         this.switch_session_submode(CenterMode::Bots, window, cx);
                     })),
                 )
-                .child(
-                    render_settings_summary_card(palette)
-                        .child(
-                            render_fill_column_sm()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(space::S2U))
-                                        .child(
-                                            div()
-                                                .text_size(px(type_scale::legacy::T13))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(palette.text_primary))
-                                                .child(lang.text("전체 정지", "Global stop")),
-                                        )
-                                        .child(estop_badge),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::legacy::T11_5))
-                                        .text_color(rgb(palette.text_tertiary))
-                                        .child(
-                                            lang.text("모든 봇의 자동 실행을 즉시 멈추거나 다시 허용합니다.", "Stops automatic runs for every bot right away, or allows them again."),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("settings-toggle-estop")
-                                .flex_shrink_0()
-                                .px(px(space::S3U))
-                                .py(px(space::S1_5U))
-                                .rounded(px(radius::MD))
-                                .bg(if !can_toggle {
-                                    rgb(palette.surface_sunk)
-                                } else if estop_active {
-                                    rgb(palette.surface_elevated)
-                                } else {
-                                    danger_bg
-                                })
-                                .border_1()
-                                .border_color(if !can_toggle {
-                                    rgba(palette.border_subtle)
-                                } else if estop_active {
-                                    rgba(palette.border_strong)
-                                } else {
-                                    danger_border
-                                })
-                                .text_size(px(type_scale::legacy::T11_5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if !can_toggle {
-                                    rgb(palette.text_disabled)
-                                } else if estop_active {
-                                    rgb(palette.text_primary)
-                                } else {
-                                    danger_fg
-                                })
-                                .when(can_toggle, |button| {
-                                    button
-                                        .cursor_pointer()
-                                        .hover(|s| s.shadow(palette.lift_2()))
-                                        .active(|s| s.shadow(palette.lift_1()))
-                                        .shadow(palette.lift_1())
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            if this.surface_state.can_mutate() {
-                                                this.backend.toggle_bots_estop(!estop_active);
-                                            }
-                                        }))
-                                })
-                                .child(div().id("header-global-stop-btn").child(estop_label)),
-                        ),
-                )
+                .when(estop_active, |body| {
+                    body.child(
+                        render_settings_summary_card(palette)
+                            .child(
+                                render_fill_column_sm()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(space::S2U))
+                                            .child(
+                                                div()
+                                                    .text_size(px(type_scale::legacy::T13))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(palette.text_primary))
+                                                    .child(lang.text("전체 정지", "Global stop")),
+                                            )
+                                            .child(estop_badge),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::legacy::T11_5))
+                                            .text_color(rgb(palette.text_tertiary))
+                                            .child(lang.text(
+                                                "이미 켜진 전체 정지를 해제합니다.",
+                                                "Clears an active global stop.",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-toggle-estop")
+                                    .flex_shrink_0()
+                                    .px(px(space::S3U))
+                                    .py(px(space::S1_5U))
+                                    .rounded(px(radius::MD))
+                                    .bg(if !can_toggle {
+                                        rgb(palette.surface_sunk)
+                                    } else {
+                                        rgb(palette.surface_elevated)
+                                    })
+                                    .border_1()
+                                    .border_color(if !can_toggle {
+                                        rgba(palette.border_subtle)
+                                    } else {
+                                        rgba(palette.border_strong)
+                                    })
+                                    .text_size(px(type_scale::legacy::T11_5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if !can_toggle {
+                                        rgb(palette.text_disabled)
+                                    } else {
+                                        rgb(palette.text_primary)
+                                    })
+                                    .when(can_toggle, |button| {
+                                        button
+                                            .cursor_pointer()
+                                            .hover(|s| s.shadow(palette.lift_2()))
+                                            .active(|s| s.shadow(palette.lift_1()))
+                                            .shadow(palette.lift_1())
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                if this.bots_estop
+                                                    && this.surface_state.can_mutate()
+                                                {
+                                                    this.backend.toggle_bots_estop(false);
+                                                }
+                                            }))
+                                    })
+                                    .child(div().id("header-global-stop-btn").child(estop_label)),
+                            ),
+                    )
+                })
             })
             .when(page == SettingsPage::Flow, |body| {
                 body.child(self.render_factory_settings_card(palette, cx))
@@ -30788,9 +30991,15 @@ impl DeskApp {
                                     lang.text("예약 일정 열기", "Open schedules"),
                                     palette,
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.switch_session_submode(CenterMode::Schedule, window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.switch_session_submode(
+                                            CenterMode::Schedule,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
                             )
                             .child(
                                 ui_components::render_secondary_button(
@@ -30798,13 +31007,15 @@ impl DeskApp {
                                     lang.text("자동화와 예약 작업", "Automations and schedules"),
                                     palette,
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.switch_session_submode(
-                                        CenterMode::Automations,
-                                        window,
-                                        cx,
-                                    );
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.switch_session_submode(
+                                            CenterMode::Automations,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
                             ),
                     )
             })
@@ -31251,18 +31462,9 @@ impl DeskApp {
         }
         let center = match self.center_mode {
             CenterMode::Home => self.render_home_body(palette, viewport_height, cx),
-            CenterMode::Setup => {
-                let ui_tx = self.backend.ui_tx.clone();
-                render_setup_body(
-                    &self.setup_state,
-                    &self.setup_scroll,
-                    palette,
-                    move |action| {
-                        let _ = ui_tx.try_send(BackendMsg::SetupUiAction(action));
-                    },
-                )
+            CenterMode::WorkspaceEmpty | CenterMode::Setup => {
+                self.render_workspace_empty_body(palette, cx)
             }
-            CenterMode::WorkspaceEmpty => self.render_workspace_empty_body(palette, cx),
             CenterMode::Confirm => render_fill_clip().child(self.inbox_pane.clone()),
             CenterMode::Project => {
                 self.render_project_body(palette, mode_workspace_width, viewport_height, cx)
@@ -33168,7 +33370,7 @@ impl Render for DeskApp {
         if self.pending_delete_confirm_focus {
             self.pending_delete_confirm_focus = false;
             if self.pending_delete_confirm.is_some() {
-                self.delete_confirm_focus_handle.focus(window);
+                self.delete_confirm_focus.root.focus(window);
             }
         }
         if self.pending_starter_prompt.is_some() && !self.starter_modal_surface_shown(cx) {
@@ -33249,6 +33451,11 @@ impl Render for DeskApp {
                 self.end_settings_editing(cx);
                 self.settings_focus.focus(window);
             }
+        }
+
+        self.resume_first_run(cx);
+        if self.center_mode == CenterMode::Setup && !self.settings_open {
+            return self.render_onboarding_window(palette, window, cx);
         }
 
         let mut workspace_col = div()
@@ -34001,12 +34208,7 @@ impl Render for DeskApp {
             .on_action(|_: &CloseWindow, window, _| {
                 window.remove_window();
             })
-            .on_action(cx.listener(|this, _: &QuitApp, _, cx| {
-                this.bench.lock().expect("bench").flush();
-                this.backend.shutdown_managed_server();
-                this.backend.shutdown();
-                cx.quit();
-            }))
+            .on_action(cx.listener(|this, _: &QuitApp, _, cx| this.quit(cx)))
             .relative()
             .flex()
             .flex_col()
@@ -34113,24 +34315,7 @@ impl Render for DeskApp {
                     .when(show_narrow_sidebar_overlay, |d| {
                         let drawer_w = fold_tier.sidebar_drawer_width(viewport_width);
                         let sidebar = build_sidebar(self, window, cx);
-                        d.child(
-                            gpui::deferred(
-                                div()
-                                    .id("nara-narrow-sidebar-drawer")
-                                    .absolute()
-                                    .top(px(theme::nara_layout::ZERO_PX))
-                                    .left(px(theme::nara_layout::ZERO_PX))
-                                    .bottom(px(theme::nara_layout::ZERO_PX))
-                                    .w(px(drawer_w))
-                                    .max_w(px(theme::nara_layout::NARA_SIDEBAR_DRAWER_MAX_WIDTH_PX))
-                                    .bg(rgb(palette.s1))
-                                    .shadow(palette.lift_2())
-                                    .overflow_hidden()
-                                    .occlude()
-                                    .child(sidebar),
-                            )
-                            .with_priority(1),
-                        )
+                        d.child(wrap_narrow_sidebar_drawer(drawer_w, sidebar, palette))
                     })
             })
             .when(footer_height > 0., |root| {
@@ -34142,6 +34327,11 @@ impl Render for DeskApp {
                     cx,
                 ))
             });
+        if let Some(menu_overlay) = self.task_pane.update(cx, |pane, cx| {
+            pane.render_sidebar_context_menu(palette, window, cx)
+        }) {
+            root = root.child(wrap_sidebar_context_menu_overlay(menu_overlay));
+        }
         if let Some(overlay) =
             self.render_settings_overlay(palette, viewport_width, viewport_height, window, cx)
         {
@@ -34211,7 +34401,14 @@ impl Render for DeskApp {
             ));
         }
         if let Some(confirm) = self.pending_delete_confirm.clone() {
-            root = root.child(self.render_delete_confirm_modal(&confirm, palette, cx));
+            root = root.child(render_delete_confirm_modal(
+                &confirm,
+                &self.delete_confirm_focus,
+                palette,
+                Self::finish_delete_confirm,
+                window,
+                cx,
+            ));
         }
         if let Some(pending) = self.pending_starter_prompt.clone() {
             let app_append = cx.entity();
@@ -34279,23 +34476,7 @@ impl Render for DeskApp {
             );
         }
 
-        if let Some(progress) = &self.remote_attach_progress {
-            let ui_tx = self.backend.ui_tx.clone();
-            let switch_tx = self.backend.ui_tx.clone();
-            root = root.child(render_modal_scrim(
-                palette,
-                render_remote_attach_card_with_local_switch(
-                    progress,
-                    palette,
-                    move || {
-                        let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
-                    },
-                    Some(Box::new(move || {
-                        let _ = switch_tx.try_send(BackendMsg::SwitchToLocalTarget);
-                    })),
-                ),
-            ));
-        }
+        root = root.children(self.render_remote_attach_progress(palette));
 
         if let Some(modal) = self.render_limit_switch_modal(palette, window, cx) {
             root = root.child(modal);
@@ -35548,6 +35729,7 @@ fn begin_setup_refresh(state: &mut SetupViewState) {
     if !preserve_recovery {
         state.error_message = None;
     }
+    state.status_error = None;
     state.notice_message = None;
 }
 
@@ -35559,7 +35741,6 @@ fn open_setup_view(state: &mut SetupViewState, center_mode: &mut CenterMode) {
 fn evaluate_startup_setup_entry(
     state: &mut SetupViewState,
     status: &desk_protocol::SetupStatusResponse,
-    registry: &desk_protocol::ProviderRegistry,
     recovery_outcome: setup_recovery::ReconcileOutcome,
     user_navigated_away: bool,
 ) -> bool {
@@ -35571,7 +35752,6 @@ fn evaluate_startup_setup_entry(
     recover_entry
         || should_auto_enter_setup(
             status,
-            registry,
             state.settings_setup_completed,
             already_evaluated,
             user_navigated_away,
@@ -35581,7 +35761,6 @@ fn evaluate_startup_setup_entry(
 fn reconcile_setup_entry(
     state: &mut SetupViewState,
     status: &desk_protocol::SetupStatusResponse,
-    registry: &desk_protocol::ProviderRegistry,
     store: Option<setup_recovery::Store>,
     user_navigated_away: bool,
 ) -> bool {
@@ -35592,12 +35771,13 @@ fn reconcile_setup_entry(
         store,
         complete,
     );
-    evaluate_startup_setup_entry(state, status, registry, outcome, user_navigated_away)
+    evaluate_startup_setup_entry(state, status, outcome, user_navigated_away)
 }
 
 fn begin_setup_completion(state: &mut SetupViewState) {
     state.completing = true;
     state.error_message = None;
+    state.save_error = None;
     state.notice_message = None;
 }
 
@@ -35612,7 +35792,7 @@ fn apply_setup_completed(
     match res {
         Ok(done) => {
             if !done.is_completed() {
-                state.error_message = Some(
+                state.fail_save(
                     "초기 설정 완료 상태를 저장하지 못했습니다. 다시 시도해 주세요.".to_string(),
                 );
                 return false;
@@ -35623,6 +35803,7 @@ fn apply_setup_completed(
                 status.setup_completed = true;
             }
             state.error_message = None;
+            state.save_error = None;
             if *center_mode == CenterMode::Setup {
                 *center_mode = CenterMode::Home;
                 *last_workspace_mode = CenterMode::Home;
@@ -35632,8 +35813,7 @@ fn apply_setup_completed(
             false
         }
         Err(err) => {
-            state.notice_message = None;
-            state.error_message = Some(err);
+            state.fail_save(err);
             false
         }
     }
@@ -36172,20 +36352,31 @@ mod tests {
                     surface.on_transport_closed("offline");
                 }
                 let enabled = connected && matches!(mode, HostMode::Normal | HostMode::BootHold);
-                for (active, action, unavailable) in [
-                    (false, "전체 정지", "전체 정지 불가"),
-                    (true, "전체 정지 해제", "전체 정지 해제 불가"),
-                ] {
-                    assert_eq!(
-                        settings_estop_control(
-                            &surface,
-                            active,
-                            crate::ui_components::nara::NaraDisplayLang::Ko
-                        ),
-                        (enabled, if enabled { action } else { unavailable }),
-                        "{mode:?} connected={connected} active={active}"
-                    );
-                }
+                assert_eq!(
+                    settings_estop_control(
+                        &surface,
+                        false,
+                        crate::ui_components::nara::NaraDisplayLang::Ko
+                    ),
+                    (false, "정상"),
+                    "{mode:?} connected={connected} active=false"
+                );
+                assert_eq!(
+                    settings_estop_control(
+                        &surface,
+                        true,
+                        crate::ui_components::nara::NaraDisplayLang::Ko
+                    ),
+                    (
+                        enabled,
+                        if enabled {
+                            "전체 정지 해제"
+                        } else {
+                            "전체 정지 해제 불가"
+                        }
+                    ),
+                    "{mode:?} connected={connected} active=true"
+                );
             }
         }
     }
@@ -37172,12 +37363,34 @@ mod tests {
         };
         let bot_copy = build_delete_confirm_copy(&bot_confirm);
         assert_eq!(bot_copy.title, "봇을 삭제할까요?");
-        assert_eq!(bot_copy.confirm_label, "삭제");
+        assert_eq!(bot_copy.confirm_label, "봇 삭제");
         assert_eq!(bot_copy.secondary_body, None);
         assert_eq!(&bot_copy.body[bot_copy.highlight_range.clone()], "딥 드릴");
+        assert!(bot_copy.body.contains("보관"));
+        assert!(bot_copy.body.contains("보존"));
+        assert!(bot_copy.body.contains("현재 차례를 맡은 그룹방"));
         assert_eq!(
             resolve_delete_confirm_action(bot_confirm),
             DeleteConfirmBackendAction::DeleteBot {
+                bot_id: "bot-deep-drill".into(),
+            }
+        );
+
+        let pause_confirm = PendingDeleteConfirm::PauseBot {
+            bot_id: "bot-deep-drill".into(),
+            bot_name: "딥 드릴".into(),
+        };
+        let pause_copy = build_delete_confirm_copy(&pause_confirm);
+        assert_eq!(pause_copy.title, "봇 일시 정지");
+        assert_eq!(pause_copy.confirm_label, "봇 일시 정지");
+        assert_eq!(
+            &pause_copy.body[pause_copy.highlight_range.clone()],
+            "딥 드릴"
+        );
+        assert!(pause_copy.body.contains("답변 멈추기"));
+        assert_eq!(
+            resolve_delete_confirm_action(pause_confirm),
+            DeleteConfirmBackendAction::PauseBot {
                 bot_id: "bot-deep-drill".into(),
             }
         );

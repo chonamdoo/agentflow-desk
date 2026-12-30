@@ -290,6 +290,7 @@ impl BotsPane {
             .children(p.error.clone());
         Some(
             crate::ui_components::decision::Decision {
+                kind: crate::ui_components::decision::DecisionKind::Standard,
                 title: "봇 프로필 편집",
                 submit: "적용",
                 enabled: p.can_apply(),

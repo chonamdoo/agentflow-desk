@@ -2702,6 +2702,9 @@ fn github_port_error_response(
     ctx: &Batch2Context<'_>,
 ) -> Response<Full<Bytes>> {
     use crate::factory::ports::PortError;
+    if matches!(err, PortError::GhUnauthenticated(..)) {
+        ctx.state.github_connection.forget_login();
+    }
     let (st, code, msg) = match err {
         PortError::GhNotFound => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2851,7 +2854,7 @@ async fn list_project_github(
     is_pr: bool,
 ) -> Response<Full<Bytes>> {
     let (conn, res) = tokio::join!(
-        gh.connection_status(),
+        ctx.state.github_connection.recent(gh),
         run_db(ctx.db, move |db| Ok((
             if is_pr {
                 db.list_github_prs(&pid)?
@@ -2919,7 +2922,8 @@ async fn handle_github(
     let gh = crate::factory::github_gh::GhCli::new();
     let is_get = *method == Method::GET || *method == Method::HEAD;
     if path == "/github/connection" && is_get {
-        return Some(gh_json(StatusCode::OK, &gh.connection_status().await, ctx));
+        let status = ctx.state.github_connection.recheck(&gh).await;
+        return Some(gh_json(StatusCode::OK, &status, ctx));
     }
 
     if let Some(rest) = path.strip_prefix("/sessions/")
@@ -2932,7 +2936,7 @@ async fn handle_github(
             Err(resp) => return Some(*resp),
         };
         let (conn, res) = tokio::join!(
-            gh.connection_status(),
+            ctx.state.github_connection.recent(&gh),
             run_db(ctx.db, move |db| {
                 let aliases = Registry::aliases(db)?;
                 let mut links = db.list_session_github(&session_id)?;
@@ -3161,12 +3165,15 @@ async fn handle_github(
             };
             return Some(match gh.view_pr_diff(&repo, number).await {
                 Ok(diff) => gh_json(StatusCode::OK, &diff, ctx),
-                Err(PortError::GhUnauthenticated(_, message)) => gh_err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "gh_unauthenticated",
-                    &message,
-                    ctx,
-                ),
+                Err(PortError::GhUnauthenticated(_, message)) => {
+                    ctx.state.github_connection.forget_login();
+                    gh_err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "gh_unauthenticated",
+                        &message,
+                        ctx,
+                    )
+                }
                 Err(err) => github_port_error_response(err, ctx),
             });
         }

@@ -33,7 +33,8 @@ pub use crate::git_checkpoint::{TempIndexDir, run_isolated_git_env, snapshot_tre
 use crate::http_primitives::run_db;
 use crate::providers::SupportedProvider;
 use crate::routes_batch3::studios_workbench_factory::{
-    is_safe_git_ref, is_safe_repo_rel_path, run_with_workspace_write_lease,
+    WorkspaceLease, is_safe_git_ref, is_safe_repo_rel_path, run_with_optional_workspace_lease,
+    run_with_workspace_write_lease,
 };
 use crate::routes_batch3::{Batch3Context, validate_and_normalize_session_create_effort};
 use crate::routes_wave0::json_response_opts;
@@ -859,6 +860,30 @@ async fn run_fork_git_current_branch_or_head(workdir: &Path) -> Option<String> {
         }
     }
     run_fork_git_resolve_commit(workdir, "HEAD").await
+}
+
+async fn run_fork_git_branch_head(workdir: &Path) -> Option<(String, String)> {
+    let head = run_fork_git_env(workdir, &["symbolic-ref", "-q", "HEAD"], &[], None)
+        .await
+        .ok()?;
+    let full_ref = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    if !head.status.success() || !full_ref.starts_with("refs/heads/") {
+        return None;
+    }
+    let format = "--format=%(refname) %(objectname) %(refname:short)";
+    let out = run_fork_git_env(workdir, &["for-each-ref", format, &full_ref], &[], None)
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let listed = String::from_utf8_lossy(&out.stdout);
+    let (_, head) = listed
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(name, _)| *name == full_ref)?;
+    let (commit, branch) = head.split_once(' ')?;
+    Some((branch.to_string(), commit.to_string()))
 }
 
 async fn fork_snapshot_tree(top: &Path, session_id: &str) -> Result<String, String> {
@@ -1804,6 +1829,58 @@ fn update_cleanup_slot(
     update(&mut guard);
 }
 
+async fn wait_for_fork_lease(
+    repo_top: &Path,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    lease_timeout: std::time::Duration,
+) -> Result<crate::workspace_isolation::WorkspaceWriteLease, (StatusCode, &'static str, String)> {
+    let (mut cancel_rx, _bridge_guard) = match shutdown_rx {
+        Some(mut rx) => {
+            let (tx, rx_oneshot) = tokio::sync::oneshot::channel::<()>();
+            let handle = tokio::spawn(async move {
+                let _ = rx.wait_for(|stopping| *stopping).await;
+                let _ = tx.send(());
+            });
+            (Some(rx_oneshot), Some(handle))
+        }
+        None => (None, None),
+    };
+    let lease = match crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
+        repo_top,
+        cancel_rx.as_mut(),
+        lease_timeout,
+        || {},
+    )
+    .await
+    {
+        crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => lease,
+        crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
+            if let Some(handle) = _bridge_guard {
+                handle.abort();
+            }
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shutting_down",
+                "Nara server is shutting down".to_string(),
+            ));
+        }
+        crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
+            if let Some(handle) = _bridge_guard {
+                handle.abort();
+            }
+            return Err((
+                StatusCode::CONFLICT,
+                "workspace_lease_timeout",
+                "작업 폴더 사용 대기 시간이 초과되었습니다.".to_string(),
+            ));
+        }
+    };
+    if let Some(handle) = _bridge_guard {
+        handle.abort();
+    }
+    Ok(lease)
+}
+
 pub(super) async fn prepare_fork_worktree_detached(
     params: PrepareForkWorktreeParams<'_>,
 ) -> Result<PreparedForkWorktree, (StatusCode, &'static str, String)> {
@@ -1850,60 +1927,32 @@ pub(super) async fn prepare_fork_worktree_detached(
             "Nara server is shutting down".to_string(),
         ));
     }
-    let (mut cancel_rx, _bridge_guard) = match shutdown_rx {
-        Some(mut rx) => {
-            let (tx, rx_oneshot) = tokio::sync::oneshot::channel::<()>();
-            let handle = tokio::spawn(async move {
-                let _ = rx.wait_for(|stopping| *stopping).await;
-                let _ = tx.send(());
-            });
-            (Some(rx_oneshot), Some(handle))
-        }
-        None => (None, None),
+    let may_skip_lease = checkpoint_commit.is_some() && source.worktree_removed_at.is_none();
+    let free_lease = may_skip_lease
+        .then(|| crate::workspace_isolation::try_acquire_workspace_write_lease(&repo_top))
+        .flatten();
+    let busy_head = if may_skip_lease && free_lease.is_none() {
+        run_fork_git_branch_head(&repo_top).await
+    } else {
+        None
     };
-    let lease = match crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
-        &repo_top,
-        cancel_rx.as_mut(),
-        lease_timeout,
-        || {},
-    )
-    .await
-    {
-        crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => lease,
-        crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
-            if let Some(handle) = _bridge_guard {
-                handle.abort();
-            }
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "shutting_down",
-                "Nara server is shutting down".to_string(),
-            ));
-        }
-        crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
-            if let Some(handle) = _bridge_guard {
-                handle.abort();
-            }
-            return Err((
-                StatusCode::CONFLICT,
-                "workspace_lease_timeout",
-                "작업 폴더 사용 대기 시간이 초과되었습니다.".to_string(),
-            ));
-        }
+    let _lease = if free_lease.is_some() || busy_head.is_some() {
+        free_lease
+    } else {
+        Some(wait_for_fork_lease(&repo_top, shutdown_rx, lease_timeout).await?)
     };
-    if let Some(handle) = _bridge_guard {
-        handle.abort();
+    let (busy_branch, busy_commit) = busy_head.unzip();
+    let source_branch = match busy_branch {
+        Some(branch) => Some(branch),
+        None => run_fork_git_current_branch_or_head(&repo_top).await,
     }
-    let _lease = lease;
-    let source_branch = run_fork_git_current_branch_or_head(&repo_top)
-        .await
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                "fork_unsupported",
-                "Source repository has no commits or branch yet".to_string(),
-            )
-        })?;
+    .ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "fork_unsupported",
+            "Source repository has no commits or branch yet".to_string(),
+        )
+    })?;
     if !is_safe_git_ref(&source_branch) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1911,15 +1960,17 @@ pub(super) async fn prepare_fork_worktree_detached(
             "Source branch name is invalid".to_string(),
         ));
     }
-    let base_commit = run_fork_git_resolve_commit(&repo_top, "HEAD")
-        .await
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                "fork_unsupported",
-                "Source repository has no commits yet".to_string(),
-            )
-        })?;
+    let base_commit = match busy_commit {
+        Some(commit) => Some(commit),
+        None => run_fork_git_resolve_commit(&repo_top, "HEAD").await,
+    }
+    .ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "fork_unsupported",
+            "Source repository has no commits yet".to_string(),
+        )
+    })?;
     let base_branch = source
         .base_branch
         .clone()
@@ -2123,6 +2174,24 @@ fn map_derived_db_err(err: DbError, ctx: &Batch3Context<'_>) -> RouteErr {
         ));
     }
     RouteErr::db(err, ctx)
+}
+
+async fn busy_source_tip(repo_top: &Path, source_branch: &str) -> Option<String> {
+    let config_dir = repo_top.to_path_buf();
+    let needs_no_files = tokio::task::spawn_blocking(move || {
+        let found = af_desk_db::project_config::diagnose_project_config(&config_dir);
+        found.valid
+            && found
+                .config
+                .is_none_or(|config| config.setup_files.is_empty())
+    })
+    .await
+    .unwrap_or(false);
+    if !needs_no_files {
+        return None;
+    }
+    let (branch, commit) = run_fork_git_branch_head(repo_top).await?;
+    (branch == source_branch).then_some(commit)
 }
 
 async fn run_handoff_or_review(
@@ -2499,15 +2568,32 @@ async fn run_handoff_or_review(
     } else {
         source_branch.clone()
     };
-    let ref_task = start_ref.clone();
+    let may_skip_lease =
+        latest_cp.is_some() && !has_pinned_worktree && source.worktree_removed_at.is_none();
+    let free_lease = may_skip_lease
+        .then(|| crate::workspace_isolation::try_acquire_workspace_write_lease(&repo_top))
+        .flatten();
+    let busy_tip = if may_skip_lease && free_lease.is_none() {
+        busy_source_tip(&repo_top, &source_branch).await
+    } else {
+        None
+    };
+    let copy_setup_files = busy_tip.is_none();
+    let lease = match free_lease {
+        Some(lease) => WorkspaceLease::Held(lease),
+        None if busy_tip.is_some() => WorkspaceLease::Skip,
+        None => WorkspaceLease::Wait,
+    };
+    let ref_task = busy_tip.unwrap_or_else(|| start_ref.clone());
     let cp_commit = latest_cp.as_ref().map(|c| c.commit.clone());
     let lease_sid = source.id.clone();
 
     let (created_wt, created_identity, created_fingerprint, had_live_changes) =
-        run_with_workspace_write_lease(
+        run_with_optional_workspace_lease(
             ctx,
             &repo_top,
             "worktree_setup_failed",
+            lease,
             move |leased_top| async move {
                 match fs::symlink_metadata(&wt_task) {
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -2583,8 +2669,11 @@ async fn run_handoff_or_review(
                 let setup_repo = leased_top.clone();
                 let setup_wt = wt_task.clone();
                 match tokio::task::spawn_blocking(move || {
-                    let diag = af_desk_db::project_config::diagnose_project_config(&setup_repo);
-                    diag.config
+                    copy_setup_files
+                        .then(|| {
+                            af_desk_db::project_config::diagnose_project_config(&setup_repo).config
+                        })
+                        .flatten()
                         .filter(|cfg| !cfg.setup_files.is_empty())
                         .map(|cfg| {
                             crate::worktree_conflict::copy_non_secret_setup_files(

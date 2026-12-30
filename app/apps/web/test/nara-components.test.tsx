@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   NaraAlert,
@@ -130,10 +131,11 @@ describe("nara common components", () => {
     opener.remove();
   });
 
-  it("keeps checkbox and row button as siblings without click propagation leak", () => {
+  it("keeps keyboard selection independent of row navigation and locks unknown rows", async () => {
+    const user = userEvent.setup();
     const onSelect = vi.fn();
     const onToggleCheck = vi.fn();
-    render(
+    const { rerender } = render(
       <NaraRow
         title="항목"
         selectable
@@ -146,12 +148,21 @@ describe("nara common components", () => {
     const rowButton = screen.getByRole("button", { name: "항목" });
     expect(rowButton.contains(checkbox)).toBe(false);
 
-    fireEvent.click(checkbox);
+    await user.tab();
+    expect(document.activeElement).toBe(checkbox);
+    await user.keyboard(" ");
     expect(onToggleCheck).toHaveBeenCalledWith(true);
     expect(onSelect).not.toHaveBeenCalled();
 
     fireEvent.click(rowButton);
     expect(onSelect).toHaveBeenCalledTimes(1);
+    rerender(
+      <NaraRow title="항목" selectable checked state="unknown" onToggleCheck={onToggleCheck} />,
+    );
+    const locked = screen.getByRole<HTMLInputElement>("checkbox", { name: "항목", checked: true });
+    expect(locked.disabled).toBe(true);
+    await user.click(locked);
+    expect(onToggleCheck).toHaveBeenCalledTimes(1);
   });
 
   it("handles unknown outcome, offline locks, busy Enter send, and watch expandable", () => {

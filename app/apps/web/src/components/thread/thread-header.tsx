@@ -401,7 +401,9 @@ export function ThreadHeader({
               variant="ghost"
               size="icon"
               data-testid={hideProjectMenu ? undefined : "ambient-actions"}
-              data-opens-stop-all={hideProjectMenu && !viewport.phone ? undefined : ""}
+              data-opens-stop-all={
+                estopActive && !(hideProjectMenu && !viewport.phone) ? "" : undefined
+              }
               className="size-11 text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
               aria-label={t("thread.more")}
             >
@@ -654,17 +656,21 @@ export function ThreadHeader({
                 </span>
               </DropdownMenuItem>
             )}
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              data-testid={hideProjectMenu ? undefined : "ambient-estop-btn"}
-              variant="destructive"
-              onSelect={() => {
-                openingDialogRef.current = true;
-                openStopAll(true);
-              }}
-            >
-              {estopActive ? t("ambient.releaseEstop") : t("ambient.estop")}
-            </DropdownMenuItem>
+            {estopActive ? (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  data-testid={hideProjectMenu ? undefined : "ambient-estop-btn"}
+                  variant="destructive"
+                  onSelect={() => {
+                    openingDialogRef.current = true;
+                    openStopAll(true);
+                  }}
+                >
+                  {t("ambient.releaseEstop")}
+                </DropdownMenuItem>
+              </>
+            ) : null}
           </DropdownMenuContent>
         </DropdownMenu>
         {deleteOpen ? (

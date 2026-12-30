@@ -177,6 +177,17 @@ impl LiveSurfaceViewState {
             )
     }
 
+    pub fn can_capture_frame(&self, frame_generation: Option<u64>) -> bool {
+        let Some(frame_gen) = frame_generation else {
+            return false;
+        };
+        frame_gen == self.generation
+            && self.active_surface_id.is_some()
+            && self.can_control
+            && self.has_remote_control_capability()
+            && self.can_render_frame()
+    }
+
     pub fn is_offline_or_disconnected(&self) -> bool {
         !self.connected
             || matches!(

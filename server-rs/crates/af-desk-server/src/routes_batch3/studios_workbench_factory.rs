@@ -5896,6 +5896,12 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+pub(crate) enum WorkspaceLease {
+    Wait,
+    Held(crate::workspace_isolation::WorkspaceWriteLease),
+    Skip,
+}
+
 pub(crate) async fn run_with_workspace_write_lease<T, F, Fut>(
     ctx: &Batch3Context<'_>,
     workdir: &Path,
@@ -5907,7 +5913,22 @@ where
     F: FnOnce(PathBuf) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = T> + Send + 'static,
 {
-    let mut shutdown_rx = ctx.state.subscribe_shutdown();
+    run_with_optional_workspace_lease(ctx, workdir, err_code, WorkspaceLease::Wait, action).await
+}
+
+pub(crate) async fn run_with_optional_workspace_lease<T, F, Fut>(
+    ctx: &Batch3Context<'_>,
+    workdir: &Path,
+    err_code: &'static str,
+    lease: WorkspaceLease,
+    action: F,
+) -> Result<T, Box<Response<Full<Bytes>>>>
+where
+    T: Send + 'static,
+    F: FnOnce(PathBuf) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
+    let shutdown_rx = ctx.state.subscribe_shutdown();
     if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
         return Err(Box::new(ctx.err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -5915,7 +5936,41 @@ where
             "Nara server is shutting down",
         )));
     }
-    let (mut cancel_rx, _bridge_guard) = match shutdown_rx.take() {
+    let lease = match lease {
+        WorkspaceLease::Wait => {
+            Some(wait_for_workspace_write_lease(ctx, workdir, shutdown_rx).await?)
+        }
+        WorkspaceLease::Held(lease) => Some(lease),
+        WorkspaceLease::Skip => None,
+    };
+    let owned_workdir = workdir.to_path_buf();
+    let workdir_str = owned_workdir.to_string_lossy().into_owned();
+    if let Err(err) = af_desk_db::worktree_claims::ensure_paths_not_retiring(&[&workdir_str]) {
+        return Err(Box::new(ctx.err(
+            StatusCode::CONFLICT,
+            "worktree_retiring",
+            &err.to_string(),
+        )));
+    }
+    let join_handle = tokio::spawn(async move {
+        let _lease = lease;
+        action(owned_workdir).await
+    });
+    join_handle.await.map_err(|err| {
+        Box::new(ctx.err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            err_code,
+            &format!("Git task failed: {err}"),
+        ))
+    })
+}
+
+async fn wait_for_workspace_write_lease(
+    ctx: &Batch3Context<'_>,
+    workdir: &Path,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<crate::workspace_isolation::WorkspaceWriteLease, Box<Response<Full<Bytes>>>> {
+    let (mut cancel_rx, _bridge_guard) = match shutdown_rx {
         Some(mut rx) => {
             let (tx, rx_oneshot) = tokio::sync::oneshot::channel::<()>();
             let handle = tokio::spawn(async move {
@@ -5952,26 +6007,7 @@ where
         }
     };
     drop(_bridge_guard);
-    let owned_workdir = workdir.to_path_buf();
-    let workdir_str = owned_workdir.to_string_lossy().into_owned();
-    if let Err(err) = af_desk_db::worktree_claims::ensure_paths_not_retiring(&[&workdir_str]) {
-        return Err(Box::new(ctx.err(
-            StatusCode::CONFLICT,
-            "worktree_retiring",
-            &err.to_string(),
-        )));
-    }
-    let join_handle = tokio::spawn(async move {
-        let _lease = lease;
-        action(owned_workdir).await
-    });
-    join_handle.await.map_err(|err| {
-        Box::new(ctx.err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            err_code,
-            &format!("Git task failed: {err}"),
-        ))
-    })
+    Ok(lease)
 }
 
 async fn workbench_git_commit(

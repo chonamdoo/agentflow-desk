@@ -96,8 +96,10 @@ test("route changes between bot and room abort dictation and block late events w
     const botInput = page.getByTestId("bot-run-prompt-input");
     await expect(botInput).toBeEditable();
 
+    await page.setViewportSize({ width: 667, height: 200 });
     await botForm.locator(".message-voice button").first().click();
-    await expect(botForm.getByTestId("dictation-toolbar")).toBeVisible();
+    await expect(botForm.getByTestId("dictation-toolbar")).toBeInViewport({ ratio: 0.98 });
+    await page.setViewportSize({ width: 1440, height: 900 });
     const alphaRunIndex = (await page.evaluate(() => window.__voice2298?.count() ?? 0)) - 1;
     await page.evaluate((idx) => {
       window.__voice2298?.emitResult([{ isFinal: true, transcript: "알파 초안" }], idx);
@@ -154,8 +156,10 @@ test("route changes between bot and room abort dictation and block late events w
     await expectComposerValue(roomInput, "");
     expect(messagePosts).toEqual([]);
 
+    await page.setViewportSize({ width: 667, height: 200 });
     await roomForm.locator(".message-voice button").first().click();
-    await expect(roomForm.getByTestId("dictation-toolbar")).toBeVisible();
+    await expect(roomForm.getByTestId("dictation-toolbar")).toBeInViewport({ ratio: 0.98 });
+    await page.setViewportSize({ width: 1440, height: 900 });
     const roomRunIndex = (await page.evaluate(() => window.__voice2298?.count() ?? 0)) - 1;
     await page.evaluate((idx) => {
       window.__voice2298?.emitResult([{ isFinal: true, transcript: "방 음성" }], idx);
