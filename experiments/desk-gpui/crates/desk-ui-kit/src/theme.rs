@@ -559,6 +559,8 @@ pub mod nara_layout {
     pub const NARA_WIDE_MIN_WIDTH_PX: f32 = 1180.0;
     pub const NARA_MEDIUM_MIN_WIDTH_PX: f32 = 860.0;
     pub const NARA_COMPACT_MIN_HEIGHT_PX: f32 = 480.0;
+    pub const MAIN_WINDOW_MIN_WIDTH_PX: f32 = dim::legacy::D400;
+    pub const MAIN_WINDOW_MIN_HEIGHT_PX: f32 = 380.0;
     pub const NARA_OVERLAY_DRAWER_MAX_WIDTH_PX: f32 = dim::legacy::D400;
     pub const NARA_DRAWER_GUTTER_PX: f32 = space::legacy::PX56;
     pub const NARA_MEDIUM_OVERLAY_RATIO: f32 = 0.6;

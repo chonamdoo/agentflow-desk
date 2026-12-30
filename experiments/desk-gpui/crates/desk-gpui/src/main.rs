@@ -34545,6 +34545,10 @@ pub fn run() -> Result<()> {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(
+                        px(theme::nara_layout::MAIN_WINDOW_MIN_WIDTH_PX),
+                        px(theme::nara_layout::MAIN_WINDOW_MIN_HEIGHT_PX),
+                    )),
                     titlebar: Some(platform_titlebar_options()),
                     ..Default::default()
                 },
