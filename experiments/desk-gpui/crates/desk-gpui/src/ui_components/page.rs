@@ -9,6 +9,7 @@ use crate::theme::{
     MONO_FONT_FAMILY, ThemeMode, ThemePalette, border, component_size, dim, primary_action_style,
     radius, space, type_scale,
 };
+use crate::ui_components::page_text::PageText;
 use crate::ui_components::{button_frame, render_block_scroll_viewport};
 
 const COLUMN_WIDTH: f32 = space::S9U * 8.0 - space::S1U;
@@ -115,7 +116,7 @@ pub fn render_page_button(
         .bg(bg)
         .border_color(clear)
         .text_color(fg)
-        .child(label)
+        .child(PageText::new(label))
         .children(expanded.map(|open| {
             icon_svg(
                 IconName::ChevronRight,
@@ -265,7 +266,7 @@ pub fn render_page_steps(
                         }
                     }),
             )
-            .child(*label);
+            .child(PageText::new(*label));
         row = row.child(
             div()
                 .flex_shrink_0()
@@ -351,11 +352,11 @@ pub fn render_page_item(
                     .child(
                         page_text(type_scale::BODY, type_scale::LH_BODY, palette.fg)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(item.title),
+                            .child(PageText::new(item.title)),
                     )
                     .child(
                         page_text(type_scale::XS2, type_scale::LH_XS2, caption_color)
-                            .child(item.caption),
+                            .child(PageText::new(item.caption)),
                     ),
             )
             .children(item.action),
@@ -396,7 +397,7 @@ pub fn render_page_command(
             .font_family(MONO_FONT_FAMILY)
             .flex_1()
             .min_w(px(dim::legacy::D180))
-            .child(command),
+            .child(PageText::new(command)),
     )
     .child(
         div()
@@ -430,9 +431,9 @@ pub fn render_page_empty(
         .child(
             page_text(type_scale::BODY, type_scale::LH_BODY, palette.fg)
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
+                .child(PageText::new(title)),
         )
-        .child(page_text(type_scale::UI, type_scale::LH_UI, palette.fg3).child(text))
+        .child(page_text(type_scale::UI, type_scale::LH_UI, palette.fg3).child(PageText::new(text)))
 }
 
 pub struct PageFrame {
@@ -458,7 +459,7 @@ fn page_head(
     let heading = |size, leading| {
         page_text(size, leading, palette.fg)
             .font_weight(FontWeight::SEMIBOLD)
-            .child(title)
+            .child(PageText::new(title))
     };
     if compact {
         return div()
@@ -479,7 +480,10 @@ fn page_head(
         .gap(px(space::S1_5U))
         .child(logo.mb(px(space::S2U)))
         .child(heading(type_scale::DISPLAY, type_scale::LH_DISPLAY))
-        .child(page_text(type_scale::TITLE, type_scale::LH_TITLE, palette.fg3).child(hint))
+        .child(
+            page_text(type_scale::TITLE, type_scale::LH_TITLE, palette.fg3)
+                .child(PageText::new(hint)),
+        )
 }
 
 pub fn render_page(

@@ -14,6 +14,8 @@ pub(crate) mod home_project_request;
 pub(crate) mod media_lightbox;
 #[path = "ui_components/page.rs"]
 pub(crate) mod page;
+#[path = "ui_components/page_text.rs"]
+pub(crate) mod page_text;
 #[path = "ui_components/self_improvement.rs"]
 pub(crate) mod self_improvement;
 #[path = "ui_components/turn_jump_rail.rs"]

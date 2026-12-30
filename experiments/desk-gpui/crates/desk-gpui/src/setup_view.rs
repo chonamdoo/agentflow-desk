@@ -10,7 +10,10 @@ use desk_protocol::{
     BrokenExecutable, BrokenExecutableCode, ProviderRegistry, SetupCheck, SetupCheckState,
     SetupCommand, SetupStatusResponse,
 };
-use gpui::{Div, FontWeight, ParentElement, ScrollHandle, Styled, div, prelude::*, px, rgb, rgba};
+use gpui::{
+    Div, FontWeight, ParentElement, ScrollHandle, SharedString, Styled, div, prelude::*, px, rgb,
+    rgba,
+};
 
 use crate::bots_pane::LayoutProbe;
 use crate::icons::IconName;
@@ -24,6 +27,7 @@ use crate::ui_components::page::{
     render_page_button, render_page_command, render_page_empty, render_page_item, render_page_list,
     render_page_steps,
 };
+use crate::ui_components::page_text::PageText;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupToolSpec {
@@ -833,13 +837,13 @@ pub fn render_setup_model_preview(
     preview_box
 }
 
-fn setup_text(color: u32, text: impl IntoElement) -> Div {
+fn setup_text(color: u32, text: impl Into<SharedString>) -> Div {
     div()
         .w_full()
         .text_size(px(type_scale::XS2))
         .line_height(px(type_scale::LH_XS2))
         .text_color(rgb(color))
-        .child(text)
+        .child(PageText::new(text))
 }
 
 fn onboarding_tool_detail(

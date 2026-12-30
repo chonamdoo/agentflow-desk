@@ -260,17 +260,6 @@ async fn journey(cx: &mut AsyncApp) {
     );
     let hold = root.join("hold-codex");
     let codex = one_cli.join("codex");
-    std::fs::write(
-        &codex,
-        format!(
-            "#!/bin/sh\nwhile [ -e '{}' ]; do sleep 0.05; done\nexec '{}' \"$@\"\n",
-            hold.display(),
-            root.join("bin/codex").display()
-        ),
-    )
-    .expect("install one ready CLI");
-    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755))
-        .expect("make the CLI runnable");
     let start_server =
         || start_isolated_desk_server(&root, &data, &home, &af_bin, TOKEN, Some(&one_cli));
     let (url, mut server): (String, ChildGuard) = start_server();
@@ -283,13 +272,32 @@ async fn journey(cx: &mut AsyncApp) {
     desk.draw(cx);
     desk.read(cx, |app| {
         assert_eq!(app.setup_state.step, SetupStep::Tools);
-        assert!(app.setup_state.ready_provider_count() > 0);
+        assert_eq!(app.setup_state.ready_provider_count(), 0);
         assert!(!app.setup_state.reopened);
     });
+    desk.capture(cx, "none").await;
+
+    std::fs::write(
+        &codex,
+        format!(
+            "#!/bin/sh\nwhile [ -e '{}' ]; do sleep 0.05; done\nexec '{}' \"$@\"\n",
+            hold.display(),
+            root.join("bin/codex").display()
+        ),
+    )
+    .expect("install one ready CLI");
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755))
+        .expect("make the CLI runnable");
+    desk.press(cx, "shift-tab shift-tab shift-tab enter");
+    desk.wait(cx, "check again finds the installed tool", |app| {
+        !app.setup_state.loading && app.setup_state.ready_provider_count() > 0
+    })
+    .await;
+    desk.draw(cx);
     shell_shortcuts_stay_blocked(&desk, cx).await;
     desk.capture(cx, "tools").await;
 
-    desk.press(cx, "tab enter");
+    desk.press(cx, "shift-tab shift-tab shift-tab enter");
     desk.wait(cx, "keyboard opens the first tool", |app| {
         app.setup_state.expanded_details.len() == 1
     })
