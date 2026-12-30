@@ -268,7 +268,7 @@ root="$(cd "$(dirname "$0")" && pwd)"
 cmd="${1:-}"
 case "$cmd" in
   host)
-    if [ -f "$root/logs/hold-host" ] && [ ! -f "$root/logs/host-go" ]; then
+    if [ "${AGENT_FLOW_STATE_ROOT:-}" = "$root/pm-start" ] && [ ! -f "$root/logs/host-go" ]; then
       : > "$root/logs/host-ready"
       i=0
       while [ ! -f "$root/logs/host-go" ] && [ "$i" -lt 4000 ]; do
@@ -280,7 +280,11 @@ case "$cmd" in
     exit 0
     ;;
   state-root)
-    printf '{"resolved":"%s/state-root","source":"env"}\n' "$root"
+    state="$root/state-root"
+    if [ -f "$root/logs/hold-host" ] && [ "$PWD" -ef "$root/alpha" ]; then
+      state="$root/pm-start"
+    fi
+    printf '{"resolved":"%s","source":"env"}\n' "$state"
     exit 0
     ;;
   start)
@@ -609,6 +613,8 @@ impl Fx {
         .env("AFDESK_TEST", "1")
         .env("AFDESK_ISOLATED_BIN_DIR", root.join("bin"))
         .env("AFDESK_CLAUDE_LIVE_PREFLIGHT", "1")
+        .env_remove("AF_BIN")
+        .env_remove("AGENT_FLOW_STATE_ROOT")
         .env_remove("AFDESK_TEST_PROVIDER_BIN")
         .env_remove("AFDESK_B_OFF")
         .env_remove("AGY_HOME")
@@ -1572,6 +1578,7 @@ async fn estop_set_after_start_preparation_still_means_zero_af_starts() {
         &fx.sub("logs").join("host-ready"),
     )
     .await;
+    assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
     db.set_estop(true).expect("estop");
     fs::write(fx.sub("logs").join("host-go"), "1").expect("go");
     let record = fx
