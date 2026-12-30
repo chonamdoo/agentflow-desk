@@ -11,13 +11,13 @@ const [mode, query] = args;
 const hasFocusedTarget = mode === "focused" && args.length >= 2 && query !== "";
 const themes = ["dark", "light"];
 const settingsRoots = new Map([
-  ["permissionScope", ".naraLimitAccessRoot"],
-  ["limitPolicy", ".naraLimitAccessRoot"],
-  ["suggestFollowup", ".nsa-root"],
-  ["readReply", ".nsa-root"],
+  ["permissionScope", '.naraLimitAccessRoot[data-review="permissionScope"]'],
+  ["limitPolicy", '.naraLimitAccessRoot[data-review="limitPolicy"]'],
+  ["suggestFollowup", '.nsa-root[data-review="suggestFollowup"]'],
+  ["readReply", '.nsa-root[data-review="readReply"]'],
   ["forkConfirm", ".naraForkRoot"],
-  ["aboutVersions", ".naraAboutPanel"],
-  ["aboutHelp", ".naraAboutPanel"],
+  ["aboutVersions", '.naraAboutPanel [data-testid="about-versions-section"]'],
+  ["aboutHelp", '.naraAboutPanel [data-testid="about-notices-section"]'],
   ["usageTime", ".nut-shell"],
 ]);
 const composerPrefixes = ["", "browser-", "ios-", "android-", "web-"];

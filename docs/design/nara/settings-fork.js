@@ -191,7 +191,7 @@
     if (!list.length) return;
     const first = list[0];
     const last = list[list.length - 1];
-    if (event.shiftKey && (document.activeElement === first || !container.contains(document.activeElement))) {
+    if (event.shiftKey && (document.activeElement === first || !list.includes(document.activeElement))) {
       event.preventDefault();
       last.focus();
     } else if (!event.shiftKey && document.activeElement === last) {
