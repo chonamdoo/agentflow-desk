@@ -10,7 +10,7 @@
 
 | 파일 | 내용 |
 | --- | --- |
-| [index.html](index.html) | 최신 시안 795개, 피처맵 569행, 세부 동작 471개, 후속 지시와 이슈, [동작 대조 589개](Nara-피처맵.html#동작%20대조) |
+| [index.html](index.html) | 최신 시안 808개, 피처맵 575행, 세부 동작 471개, 후속 지시와 이슈, [동작 대조 589개](Nara-피처맵.html#동작%20대조) |
 | `components.html` | 부품·시나리오 회귀 검사 전용 진입점. 아래 부품 시험과 코드 예시에서 사용한다. |
 | [PARTS.md](PARTS.md) | 공통 부품 21개의 규칙과 상태 |
 | [parts.js](parts.js), [kit.js](kit.js), [states.js](states.js) | 부품을 그리는 코드 |
@@ -19,6 +19,8 @@
 | [mirror.js](mirror.js) | 실행 화면을 앱 안에서 보고 다루기. 열린 기기 표시, 미러링 바, 기기 옵션과 기기 목록, 휴대폰의 세 화면과 전체 화면 |
 | [common-parts.js](common-parts.js), [common-parts.css](common-parts.css), [icons.js](icons.js) | 메인 시안과 `components.html`이 함께 읽는 버튼, 원형 체크박스, 단계 표시, 상태와 버튼이 있는 줄, 단계 화면, 아이콘. [쓰는 곳](PARTS.md#함께-쓰는-기본-조각) |
 | [onboarding.js](onboarding.js) | 첫 실행 온보딩 전체 화면. 도구 연결, 음성과 알림(웹), 첫 프로젝트와 저장 실패. 공통 조각만 조합한다 |
+| [message-actions.js](message-actions.js), [message-actions.css](message-actions.css) | 보낸 글 복사·답변 메뉴·드래그 인용·사이드 채팅과 넓은 대화 왼쪽의 바로가기(#4275). 휴대폰에서는 기기 표시와 맨 아래로 이동을 유지한다. |
+| [pm-work-tasks.js](pm-work-tasks.js), [pm-work-tasks.css](pm-work-tasks.css) | PM 작업 세션 A안 승인 정본(`#4710` · `#2631` · `§54.7`). 기존 `.rail`, `.compose`/`.phonewrite` 재사용, [피처맵 §13.32](../../qa/desk-feature-map.md#1332-pm-작업-세션-a안-승인-정본-4710--2631--contractsmd-547) |
 | [question.js](question.js) | 질문 카드의 데이터와 기존 부품 시험. 하나·여러 개 고르기, 접기, 직접 답하기, 보내는 값 |
 | [secret.js](secret.js) | AI가 요청한 비밀 값을 받는 카드. 입력, 잠긴 카드, 끝난 뒤 한 줄 |
 | [rotate.js](rotate.js) | 구독 한도 시 자동 전환. 설정, 계정 목록, 대화의 전환 한 줄 |
@@ -821,7 +823,7 @@ AI가 만드는 카드(A2UI)로는 비밀 값을 받지 않습니다. 이 규칙
 
 ### 대화 상태와 바로가기
 
-선택한 대화의 진행 상태와 할 일은 오른쪽 스레드에 표시합니다. 대화 목록에는 상태별 집계와 필터를 두지 않습니다. [대화 바로가기](Nara-설정-비교.html?screen=jump&platform=mac&layout=b)로 질문과 답변을 찾아 이동할 수 있습니다. [별도 질문](Nara-설정-비교.html?screen=sideChat&platform=mac&layout=b)은 작업 패널에서 엽니다.
+선택한 대화의 진행 상태와 할 일은 오른쪽 스레드에 표시합니다. 대화 목록에는 상태별 집계와 필터를 두지 않습니다. 넓은 Mac·웹(`W ≥ 792px`, `H ≥ 122px`, 질문 2개+)에서는 [대화 바로가기](Nara-설정-비교.html?screen=action949&platform=mac&layout=b&size=1440x900)로 본문 왼쪽 눈금에서 질문과 답변을 찾아 이동할 수 있으며, 모바일·터치 전용·좁은 창에서는 눈금/목록/버튼/시트/빈 공간을 모두 숨깁니다(`#4275` A안 승인). [별도 질문](Nara-설정-비교.html?screen=sideChat&platform=mac&layout=b)은 작업 패널에서 엽니다.
 
 ### 휴대폰 대화 검색
 
@@ -899,7 +901,7 @@ Mac 앱의 왼쪽 목록 맨 윗줄은 높이 40이고, 창 위에서 6 아래�
 | `W < 792px` 또는 `G < 56px` 또는 `H < 122px` | 레일·카드·클릭 영역·탭 순서를 모두 숨깁니다. |
 | `792px ≤ W < 1,224px` (`56px ≤ G < 272px`, `H ≥ 122px`) | 눈금은 680px 열 왼쪽 바깥(`x = L + 8`)에 고정합니다. 호버·키보드 탐색 중에만 미리보기 카드를 본문 왼쪽 위에 일시 부유시키고 이탈·클릭·`Esc` 시 즉시 닫습니다. |
 | `W ≥ 1,224px` (`G ≥ 272px`, `H ≥ 122px`) | 눈금과 카드(`C = min(288, G - 64)`)를 본문 침범 0px로 나란히 배치합니다. |
-| 제외 범위 | 검색 결과 전용 화면, 빈 대화, 질문 0~1개, 터치 전용(`(hover: none) and (pointer: coarse)`)·모바일(눈금 대신 `바로가기` 목록, 북마크와 `맨 아래로` 제공. `원래 위치` 복귀는 시안 제공, 제품은 후속 PR). 그룹방은 내가 보낸 메시지 기준으로 눈금을 만들고 답한 봇 이름을 모두 보입니다. |
+| 제외 범위 | 검색 결과 전용 화면, 빈 대화, 질문 0~1개, 터치 전용(`(hover: none) and (pointer: coarse)`), iOS·Android 전체, 좁은 Mac·웹(`W < 792px` 또는 `H < 122px`). `#4275` A안 승인에 따라 눈금/목록/버튼/시트/빈 공간을 모두 제거하고 `맨 아래로`·기기·작업·북마크 데이터만 보존합니다. 그룹방(넓은 Mac·웹)은 내가 보낸 메시지 기준으로 눈금을 만들고 답한 봇 이름을 모두 보입니다. |
 
 - 여백과 치수는 `design/tokens/spacing.json` 13단계(`--s0_5u`–`--s9u`)만 참조합니다.
 - 색상은 `--popover`, `--line-2`, `--fg`, `--fg3`, `--running`, `--ring`, `--sel`만 씁니다.
