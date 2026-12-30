@@ -268,7 +268,60 @@ test("command palette keeps rows under a scrolled view and opens the last sessio
     await page.goto(`${server.url}/inbox`);
     await expect(page.getByTestId("app-sidebar")).toBeVisible();
     await page.keyboard.press("Control+k");
-    const input = page.getByRole("dialog").getByRole("combobox");
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    for (const size of [
+      { width: 500, height: 288 },
+      { width: 320, height: 480 },
+      { width: 568, height: 320 },
+      { width: 1920, height: 1080 },
+      { width: 1440, height: 900 },
+    ]) {
+      await page.setViewportSize(size);
+      await expect
+        .poll(
+          () =>
+            dialog.evaluate((el) => {
+              const box = el.getBoundingClientRect();
+              const inputWrap = el
+                .querySelector('[data-slot="command-input-wrapper"]')
+                ?.getBoundingClientRect();
+              const inputEl = el
+                .querySelector('[data-slot="command-input"]')
+                ?.getBoundingClientRect();
+              const listEl = el.querySelector<HTMLElement>("[cmdk-list]");
+              const listBox = listEl?.getBoundingClientRect();
+              if (!inputWrap || !inputEl || !listEl || !listBox) return null;
+              return {
+                dialogInViewport:
+                  box.top >= -1 &&
+                  box.left >= -1 &&
+                  box.right <= window.innerWidth + 1 &&
+                  box.bottom <= window.innerHeight + 1,
+                normalTopKept:
+                  window.innerHeight < 900 || Math.abs(box.top - window.innerHeight / 3) <= 1,
+                inputInDialog: inputWrap.top >= box.top - 1 && inputWrap.bottom <= box.bottom + 1,
+                inputContainsField:
+                  inputEl.top >= inputWrap.top - 1 && inputEl.bottom <= inputWrap.bottom + 1,
+                listInDialog:
+                  listBox.top >= inputWrap.bottom - 1 &&
+                  listBox.bottom <= box.bottom + 1 &&
+                  listBox.height > 0,
+                scrollable: listEl.scrollHeight > listEl.clientHeight,
+              };
+            }),
+          { message: `command palette bounds at ${size.width}x${size.height}` },
+        )
+        .toEqual({
+          dialogInViewport: true,
+          normalTopKept: true,
+          inputInDialog: true,
+          inputContainsField: true,
+          listInDialog: true,
+          scrollable: true,
+        });
+    }
+    const input = dialog.getByRole("combobox");
     const list = page.locator("[cmdk-list]");
     const rowsInView = () =>
       list.evaluate((el) => {
@@ -294,6 +347,22 @@ test("command palette keeps rows under a scrolled view and opens the last sessio
       (await selected.getAttribute("data-value"))?.startsWith(`${last.purpose} `) ?? false;
     for (let i = 0; i < 60 && !(await isLast()); i++) await input.press("ArrowUp");
     expect(await isLast()).toBe(true);
+    await expect
+      .poll(() =>
+        list.evaluate((el) => {
+          const box = el.closest('[data-slot="dialog-content"]')?.getBoundingClientRect();
+          const view = el.getBoundingClientRect();
+          const item = el.querySelector('[aria-selected="true"]')?.getBoundingClientRect();
+          if (!box || !item) return false;
+          return (
+            item.top >= view.top - 1 &&
+            item.bottom <= view.bottom + 1 &&
+            view.bottom <= box.bottom + 1 &&
+            box.bottom <= window.innerHeight + 1
+          );
+        }),
+      )
+      .toBe(true);
     await input.press("Enter");
     await expect(page).toHaveURL(new RegExp(`/sessions/${last.id}`));
   } finally {
