@@ -4,11 +4,17 @@ import Observation
 import SwiftUI
 
 private struct ProviderDirectoryKey: EnvironmentKey { static let defaultValue = ProviderDirectory() }
+private struct ProviderDirectoryScopeKey: EnvironmentKey { static let defaultValue: ProviderDirectoryScope? = nil }
 
 extension EnvironmentValues {
     var providerDirectory: ProviderDirectory {
         get { self[ProviderDirectoryKey.self] }
         set { self[ProviderDirectoryKey.self] = newValue }
+    }
+
+    var providerDirectoryScope: ProviderDirectoryScope? {
+        get { self[ProviderDirectoryScopeKey.self] }
+        set { self[ProviderDirectoryScopeKey.self] = newValue }
     }
 }
 
@@ -79,6 +85,7 @@ private struct ProviderDirectoryModifier: ViewModifier {
         let request = Request(scope: scope, isActive: scenePhase == .active, isReady: connection.state.workspace != nil)
         content
             .environment(\.providerDirectory, model.directory(for: scope))
+            .environment(\.providerDirectoryScope, scope)
             .task(id: request) {
                 guard let client = connection.state.workspace else { return }
                 await model.load(connection, isActive: request.isActive) { try await client.providerDirectory() }

@@ -527,12 +527,16 @@ describe("C13-DEFECT-2 (#979 / #1333): Bot-scoped libraryEntries ownership and g
     fireEvent.click(await screen.findByTestId("live-computer-toggle-btn"));
     expect(screen.getByTestId("live-computer-panel")).toBeTruthy();
 
-    fireEvent.click(screen.getByTestId("bot-guidance-toggle-state-btn"));
+    expect(screen.queryByTestId("bot-guidance-toggle-state-btn")).toBeNull();
+    fireEvent.click(screen.getByTestId("bot-guidance-settings-btn"));
+    expect(screen.getByTestId("bot-inspector")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("inspector-toggle-bot-state"));
     await waitFor(() =>
       expect(screen.getByTestId("bots-dispatch-error").textContent).toContain("Alpha first error"),
     );
 
-    fireEvent.click(screen.getByTestId("bot-guidance-toggle-state-btn"));
+    fireEvent.click(screen.getByTestId("inspector-toggle-bot-state"));
     await waitFor(() => expect(botAPatches).toBe(2));
 
     rerender(

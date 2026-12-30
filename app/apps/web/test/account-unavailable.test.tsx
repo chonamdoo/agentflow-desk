@@ -342,3 +342,71 @@ it("navigates to the session screen when Pick account is clicked outside main vi
   await waitFor(() => expect(history.location.pathname).toBe(`/sessions/${session.id}`));
   expect(useUiStore.getState().accountPickerRequest).toBeNull();
 });
+
+it("keeps login and identity recheck notices visible while enabled until verified, preserving draft", async () => {
+  const { client, session: base } = await chat("claude");
+  const session = { ...base, accountId: "account-0" };
+  const listed = await client.providerAccounts.list();
+  const [template] = listed.accounts;
+  if (!template) throw new Error("no mock account");
+  let verificationState: "needs_login" | "unverified" | "verified" = "needs_login";
+  client.providerAccounts.list = vi.fn(async () => ({
+    ...listed,
+    accounts: [
+      {
+        ...template,
+        account: {
+          ...template.account,
+          id: "account-0",
+          providerKind: "claude" as typeof template.account.providerKind,
+          enabled: true,
+          archivedAt: null,
+        },
+        status: { ...template.status, verificationState },
+      },
+    ],
+  }));
+  const sendMessage = vi
+    .fn()
+    .mockRejectedValueOnce(new ApiRequestError(409, "account_login_required", "login required"))
+    .mockRejectedValueOnce(
+      new ApiRequestError(409, "account_identity_unverified", "identity unverified"),
+    );
+  client.sendMessage = sendMessage;
+  act(() => useComposerStore.getState().setText(session.id, "보존할 초안"));
+
+  const { queryClient } = renderWithClient(
+    <SessionComposer session={session} running={false} />,
+    client,
+    {
+      withRouter: true,
+    },
+  );
+  await waitFor(() => expect(queryClient.getQueryData(providerAccountsKey)).toBeTruthy());
+
+  fireEvent.click(screen.getByRole("button", { name: /전송|보내기|Send/i }));
+  expect((await screen.findByRole("alert")).textContent).toContain("로그인이 필요합니다.");
+  expect(getDraft(useComposerStore.getState(), session.id).text).toBe("보존할 초안");
+  expect(toast.error).not.toHaveBeenCalled();
+
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: providerAccountsKey });
+  });
+  expect(screen.getByRole("alert").textContent).toContain("로그인이 필요합니다.");
+  expect(sendMessage).toHaveBeenCalledTimes(1);
+
+  verificationState = "unverified";
+  fireEvent.click(screen.getByRole("button", { name: /전송|보내기|Send/i }));
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "계정 신원을 아직 확인하지 못했습니다.",
+  );
+  expect(getDraft(useComposerStore.getState(), session.id).text).toBe("보존할 초안");
+  expect(sendMessage).toHaveBeenCalledTimes(2);
+
+  verificationState = "verified";
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: providerAccountsKey });
+  });
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  expect(sendMessage).toHaveBeenCalledTimes(2);
+});

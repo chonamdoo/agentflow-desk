@@ -1520,7 +1520,12 @@ async fn dispatch_session_turn_action_locked_inner(
                     autonomy,
                 },
             ) {
-                return Err(crate::policy_shadow::stop_deny_db_error(reason));
+                return Err(crate::policy_shadow::stop_deny_db_error_for_account(
+                    db,
+                    req_provider,
+                    policy_account,
+                    reason,
+                ));
             }
             if !current.is_af_bound()
                 && provider_update_action.is_provider_id_updating(req_provider)
@@ -1528,6 +1533,18 @@ async fn dispatch_session_turn_action_locked_inner(
                 return Err(crate::provider_update::provider_update_in_progress_db_error());
             }
             if chat_account_unavailable && !skip_chat_account_readiness {
+                if let Some((code, message)) =
+                    crate::policy_shadow::session_account_auth_conflict_on_db(
+                        db,
+                        req_provider,
+                        policy_account,
+                    )
+                {
+                    return Err(DbError::Conflict {
+                        code,
+                        message: message.to_string(),
+                    });
+                }
                 return Err(DbError::Conflict {
                     code: "account_unavailable",
                     message: crate::session_runner::CHAT_ACCOUNT_UNAVAILABLE.to_string(),
@@ -3827,6 +3844,8 @@ pub async fn handle(
                     &resolved,
                     &autonomy_input,
                 );
+                let req_policy_account =
+                    crate::policy_shadow::precheck_account(db, req_provider, req_account);
                 let policy_enforced = crate::policy_shadow::enforce_provider_policy(
                     crate::policy_shadow::ProviderPolicyParams {
                         db,
@@ -3836,14 +3855,21 @@ pub async fn handle(
                         project_paused: false,
                         requested_provider: req_provider,
                         requested_model: req_model,
-                        requested_account: crate::policy_shadow::precheck_account(db, req_provider, req_account),
+                        requested_account: req_policy_account,
                         account_ready: !explicit_account_missing,
                         backup_accounts: Vec::new(),
                         write_targets,
                         autonomy: autonomy_input,
                     },
                 )
-                .map_err(crate::policy_shadow::stop_deny_db_error)?;
+                .map_err(|reason| {
+                    crate::policy_shadow::stop_deny_db_error_for_account(
+                        db,
+                        req_provider,
+                        req_policy_account,
+                        reason,
+                    )
+                })?;
                 if provider_update_create
                     .is_provider_id_updating(&policy_enforced.resolved_model.provider)
                 {
@@ -4849,6 +4875,11 @@ pub async fn handle(
                     let write_targets = crate::policy_shadow::resolve_session_write_targets_on_db(
                         db, &current, &autonomy,
                     );
+                    let rec_policy_account = crate::policy_shadow::precheck_account(
+                        db,
+                        &current.provider,
+                        current.account_id.as_deref(),
+                    );
                     if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
                         crate::policy_shadow::ProviderPolicyParams {
                             db,
@@ -4858,11 +4889,7 @@ pub async fn handle(
                             project_paused: false,
                             requested_provider: &current.provider,
                             requested_model: current.model.as_deref(),
-                            requested_account: crate::policy_shadow::precheck_account(
-                                db,
-                                &current.provider,
-                                current.account_id.as_deref(),
-                            ),
+                            requested_account: rec_policy_account,
                             account_ready: true,
                             backup_accounts: Vec::new(),
                             write_targets,
@@ -4891,7 +4918,12 @@ pub async fn handle(
                                 );
                             }
                         }
-                        return Err(crate::policy_shadow::stop_deny_db_error(reason));
+                        return Err(crate::policy_shadow::stop_deny_db_error_for_account(
+                            db,
+                            &current.provider,
+                            rec_policy_account,
+                            reason,
+                        ));
                     }
                     if !current.is_af_bound()
                         && provider_update_rec.is_provider_id_updating(&current.provider)
@@ -6744,6 +6776,11 @@ async fn handle_session_switch_account(
             );
             let write_targets =
                 crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
+            let switch_policy_account = crate::policy_shadow::precheck_account(
+                db,
+                &current.provider,
+                account_id.as_deref(),
+            );
             if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
@@ -6753,18 +6790,19 @@ async fn handle_session_switch_account(
                     project_paused: false,
                     requested_provider: &current.provider,
                     requested_model: Some(req_model),
-                    requested_account: crate::policy_shadow::precheck_account(
-                        db,
-                        &current.provider,
-                        account_id.as_deref(),
-                    ),
+                    requested_account: switch_policy_account,
                     account_ready: true,
                     backup_accounts: Vec::new(),
                     write_targets,
                     autonomy,
                 },
             ) {
-                return Err(crate::policy_shadow::stop_deny_db_error(reason));
+                return Err(crate::policy_shadow::stop_deny_db_error_for_account(
+                    db,
+                    &current.provider,
+                    switch_policy_account,
+                    reason,
+                ));
             }
         }
 
@@ -6954,6 +6992,11 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
                 &norm_provider,
                 source.model.as_deref(),
             );
+            let side_policy_account = crate::policy_shadow::precheck_account(
+                db,
+                &norm_provider,
+                source.account_id.as_deref(),
+            );
             let policy_enforced = crate::policy_shadow::enforce_provider_policy(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
@@ -6963,18 +7006,21 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
                     project_paused: false,
                     requested_provider: &norm_provider,
                     requested_model: source.model.as_deref(),
-                    requested_account: crate::policy_shadow::precheck_account(
-                        db,
-                        &norm_provider,
-                        source.account_id.as_deref(),
-                    ),
+                    requested_account: side_policy_account,
                     account_ready: true,
                     backup_accounts: Vec::new(),
                     write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
                     autonomy: side_autonomy,
                 },
             )
-            .map_err(crate::policy_shadow::stop_deny_db_error)?;
+            .map_err(|reason| {
+                crate::policy_shadow::stop_deny_db_error_for_account(
+                    db,
+                    &norm_provider,
+                    side_policy_account,
+                    reason,
+                )
+            })?;
             if provider_update_side
                 .is_provider_id_updating(&policy_enforced.resolved_model.provider)
             {

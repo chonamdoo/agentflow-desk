@@ -1803,6 +1803,10 @@ pub async fn handle(
                                 std::sync::Mutex<Option<(AccountProbeSnapshot, bool, bool)>>,
                             > = std::sync::Arc::new(std::sync::Mutex::new(None));
                             let probe_result_cell_run = std::sync::Arc::clone(&probe_result_cell);
+                            let defer_quota_refresh_cell =
+                                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let defer_quota_refresh_run =
+                                std::sync::Arc::clone(&defer_quota_refresh_cell);
                             let acc_for_probe = acc.clone();
                             let secrets_for_probe = secrets.clone();
                             let probe_started = now_iso();
@@ -1895,7 +1899,21 @@ pub async fn handle(
                                                     )
                                                     .await
                                                 {
-                                                    let quota_fresh = if route_out
+                                                    let will_bump_gen = route_out
+                                                        .snapshot
+                                                        .effective_verification_state()
+                                                        == "verified"
+                                                        && route_out
+                                                            .snapshot
+                                                            .auth_generation
+                                                            .is_some_and(|g| g > acc_gen);
+                                                    let quota_fresh = if will_bump_gen {
+                                                        defer_quota_refresh_run.store(
+                                                            true,
+                                                            std::sync::atomic::Ordering::Release,
+                                                        );
+                                                        None
+                                                    } else if route_out
                                                         .snapshot
                                                         .effective_verification_state()
                                                         == "verified"
@@ -2001,10 +2019,49 @@ pub async fn handle(
                             let is_ready = captured
                                 .as_ref()
                                 .is_some_and(|(s, _, _)| s.auth_state == "ready");
+                            let mut effective_acc_gen = acc_gen;
+                            let mut acc = acc;
+                            let mut committed_verified = false;
                             let final_ok = match captured {
                                 Some((_, ok, false)) => ok,
                                 other if !epoch_current => other.is_some_and(|(_, ok, _)| ok),
                                 other => {
+                                    if let Some((ref snap, _, _)) = other
+                                        && snap.effective_verification_state() == "verified"
+                                        && let Some(target_gen) = snap.auth_generation
+                                        && target_gen > acc_gen
+                                        && matches!(
+                                            outcome,
+                                            crate::account_auth_runtime::AuthCommitOutcome::Committed(_)
+                                        )
+                                    {
+                                        let gid = acc_id.clone();
+                                        if let Ok(Some(next_gen)) = run_db(ctx.db, move |db| {
+                                            db.bump_provider_account_auth_generation_if_eq(
+                                                &gid,
+                                                acc_gen,
+                                                target_gen,
+                                            )
+                                        })
+                                        .await
+                                        {
+                                            effective_acc_gen = next_gen;
+                                            ctx.state.auth_checks.sync_generation(&acc_id, next_gen);
+                                            if let Some(p) = resolved {
+                                                p.sync_account_auth_generation(
+                                                    ctx.data_dir,
+                                                    &acc_id,
+                                                    next_gen,
+                                                );
+                                            }
+                                            if let Some(obj) = acc.as_object_mut() {
+                                                obj.insert(
+                                                    "authGeneration".to_string(),
+                                                    json!(next_gen),
+                                                );
+                                            }
+                                        }
+                                    }
                                     let can_mark_codex_stale = resolved.is_some_and(|p| {
                                         p.marks_stale_on_probe_failure()
                                             && eligible_quota_subscription_for(&acc, p)
@@ -2032,7 +2089,7 @@ pub async fn handle(
                                         ctx.state,
                                         ctx.data_dir,
                                         &acc_id,
-                                        acc_gen,
+                                        effective_acc_gen,
                                         outcome,
                                         other.map(|(s, _, _)| s),
                                     )
@@ -2047,6 +2104,7 @@ pub async fn handle(
                                             && persist_outcome
                                                 == ProbePersistOutcome::DuplicateIdentity);
                                     let ok = persist_outcome == ProbePersistOutcome::Verified;
+                                    committed_verified = ok;
                                     if should_mark_codex_stale
                                         && let Some(stale_provider) = resolved
                                     {
@@ -2060,7 +2118,7 @@ pub async fn handle(
                                                         .get("authGeneration")
                                                         .and_then(Value::as_i64)
                                                 })
-                                                == Some(acc_gen);
+                                                == Some(effective_acc_gen);
                                         if gen_matches {
                                             ctx.state.usage_cache.invalidate_account(&acc_id);
                                             let stale_provider_id = stale_provider.id();
@@ -2076,7 +2134,7 @@ pub async fn handle(
                                                         af_desk_db::RateLimitWriteScope {
                                                             provider: stale_provider_id.to_string(),
                                                             account_id: apply_key,
-                                                            auth_generation: acc_gen,
+                                                            auth_generation: effective_acc_gen,
                                                         };
                                                     let started = probe_started.clone();
                                                     if let Err(err) = run_db(ctx.db, move |db| {
@@ -2106,6 +2164,27 @@ pub async fn handle(
                                     ok
                                 }
                             };
+                            if should_run_deferred_quota_refresh(
+                                committed_verified,
+                                defer_quota_refresh_cell.load(std::sync::atomic::Ordering::Acquire),
+                            ) && let Some(provider) = resolved
+                            {
+                                let deferred_fresh =
+                                    refresh_account_quota(provider, &acc, ctx, manual_refresh)
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                if deferred_fresh == Some(true) && is_ready {
+                                    let op_lock = ctx.state.account_op_lock(&acc_id);
+                                    let _op_guard = op_lock.lock().await;
+                                    let _ = crate::account_selection::update_probe_quota_status_if_ready(
+                                        ctx.data_dir,
+                                        &acc_id,
+                                        effective_acc_gen,
+                                        "ok",
+                                    );
+                                }
+                            }
                             if final_ok
                                 && is_ready
                                 && let Some(provider) = resolved
@@ -5176,6 +5255,10 @@ fn commit_probe_snapshot_checking_duplicate(
         Some(found) => ProbeCommitResult::Duplicate(found),
         None => ProbeCommitResult::Committed,
     }
+}
+
+fn should_run_deferred_quota_refresh(committed_verified: bool, deferred: bool) -> bool {
+    committed_verified && deferred
 }
 
 async fn persist_checked_probe_outcome_parts(
@@ -10259,5 +10342,13 @@ exit 1
             "unavailable"
         );
         assert!(codex_stale_gen["status"]["usage"]["limitingRemainingPercent"].is_null());
+    }
+
+    #[test]
+    fn deferred_quota_refresh_only_runs_when_probe_commit_verified() {
+        assert!(!super::should_run_deferred_quota_refresh(false, true));
+        assert!(!super::should_run_deferred_quota_refresh(true, false));
+        assert!(!super::should_run_deferred_quota_refresh(false, false));
+        assert!(super::should_run_deferred_quota_refresh(true, true));
     }
 }

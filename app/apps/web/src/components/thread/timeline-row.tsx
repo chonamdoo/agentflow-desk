@@ -11,7 +11,10 @@ import {
 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { ExecutableFileAlert } from "@/components/common/executable-file-alert";
-import { useChatAccountUnavailableForTurn } from "@/components/composer/account-unavailable";
+import {
+  isAccountBlockedCode,
+  useChatAccountUnavailableForTurn,
+} from "@/components/composer/account-unavailable";
 import { useTurnCostText } from "@/components/usage/session-cost";
 import { TurnTimingLimits, useTurnTiming } from "@/components/work-assist/turn-timing";
 import { useClient } from "@/lib/api";
@@ -353,7 +356,12 @@ function AccountUnavailableTurnFooter({
   row: Extract<Row, { type: "turn-end" }>;
   sessionId: string;
 }) {
-  const showOwnCard = useChatAccountUnavailableForTurn(sessionId, row.latest ? row.turn.id : null);
+  const code = isAccountBlockedCode(row.cardErrorCode) ? row.cardErrorCode : "account_unavailable";
+  const showOwnCard = useChatAccountUnavailableForTurn(
+    sessionId,
+    row.latest ? row.turn.id : null,
+    code,
+  );
   return (
     <TurnFooter
       row={showOwnCard ? row : { ...row, cardErrorCode: undefined }}
@@ -434,7 +442,7 @@ export function TimelineRowView({
         />
       );
     case "turn-end":
-      return row.cardErrorCode === "account_unavailable" ? (
+      return isAccountBlockedCode(row.cardErrorCode) ? (
         <AccountUnavailableTurnFooter row={row} sessionId={sessionId} />
       ) : (
         <TurnFooter row={row} sessionId={sessionId} />
@@ -449,10 +457,7 @@ export function TimelineRowView({
             <QuestionCard
               item={item}
               sessionId={sessionId}
-              docked={
-                item.status === "in_progress" &&
-                dockedQuestionRequestId === item.requestId
-              }
+              docked={item.status === "in_progress" && dockedQuestionRequestId === item.requestId}
               closed={closedQuestionRequestIds?.has(item.requestId) ?? false}
             />
           );

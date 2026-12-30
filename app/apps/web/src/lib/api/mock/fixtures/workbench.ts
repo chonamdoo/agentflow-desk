@@ -8,6 +8,8 @@ const diffFile = (
   change: DiffFile["change"] = "modify",
 ): DiffFile => ({
   path,
+  sessionPath: path,
+  projectPath: path,
   change,
   patch,
   ...countLines(patch),

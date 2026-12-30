@@ -306,6 +306,12 @@ path = "tests/entrypoints/run_lsp_real_server_journey.rs"
 harness = false
 
 [[test]]
+name = "file_read_boundary_real_server_journey"
+path = "tests/entrypoints/run_file_read_boundary_real_server_journey.rs"
+harness = false
+required-features = ["gallery-observe"]
+
+[[test]]
 name = "model_defaults_source_real_server_journey"
 path = "tests/entrypoints/run_model_defaults_source_real_server_journey.rs"
 harness = false

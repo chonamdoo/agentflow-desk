@@ -150,6 +150,40 @@ internal fun groupModelsByProvider(
         .map { (provider, items) -> provider to items }
 }
 
+internal fun filterHiddenModels(
+    models: List<ChatModelOption>,
+    hidden: Map<String, List<String>>,
+    selected: ChatModelOption? = null,
+    currentModel: String? = null,
+    currentProvider: String? = null,
+    currentAccountId: String? = null,
+): List<ChatModelOption> {
+    if (hidden.isEmpty() || models.isEmpty()) return models
+    val normalizedHidden = hidden.entries
+        .groupBy({ it.key.trim().lowercase() }) { it.value }
+        .mapValues { (_, lists) ->
+            lists.flatten().map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        }
+    val cleanCurrentModel = currentModel?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanCurrentProvider = currentProvider?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanCurrentAccount = currentAccountId?.trim()?.takeIf { it.isNotEmpty() }
+    val selectedProvider = selected?.provider?.trim()?.takeIf { it.isNotEmpty() }
+    return models.filter { option ->
+        val hiddenIds = normalizedHidden[option.provider.trim().lowercase()].orEmpty()
+        if (option.model.trim().lowercase() !in hiddenIds) return@filter true
+        val isSelected = selected != null &&
+            selected.accountId == option.accountId &&
+            selected.model.equals(option.model, ignoreCase = true) &&
+            (selectedProvider == null || option.provider.equals(selectedProvider, ignoreCase = true))
+        val isCurrent = cleanCurrentModel != null &&
+            (option.model.equals(cleanCurrentModel, ignoreCase = true) ||
+                option.label.equals(cleanCurrentModel, ignoreCase = true)) &&
+            (cleanCurrentProvider == null || option.provider.equals(cleanCurrentProvider, ignoreCase = true)) &&
+            (cleanCurrentAccount == null || option.accountId == cleanCurrentAccount)
+        isSelected || isCurrent
+    }
+}
+
 internal fun resolveScopedModelOption(
     choices: List<ChatModelOption>,
     targetModel: String?,

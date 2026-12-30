@@ -1640,6 +1640,10 @@ pub struct DiffFile {
     pub path: String,
     #[serde(default)]
     pub previous_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
     pub change: DiffChange,
     pub additions: u64,
     pub deletions: u64,
@@ -1719,6 +1723,10 @@ pub struct SessionFileContentResponse {
 pub struct SessionGitStatusFile {
     pub path: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

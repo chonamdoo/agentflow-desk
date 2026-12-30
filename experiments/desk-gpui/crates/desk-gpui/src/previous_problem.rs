@@ -740,6 +740,8 @@ fn reason_line(code: Option<&str>) -> &'static str {
         "auth_required" => "로그인이나 키를 확인해야 해서 작업이 멈췄어요",
         "usage_limit_reached" => "사용 한도에 도달해 작업이 멈췄어요",
         "account_unavailable" => "연결한 계정을 쓸 수 없어 작업이 멈췄어요",
+        "account_login_required" => "계정 로그인이 필요해 작업이 멈췄어요",
+        "account_identity_unverified" => "계정 신원을 확인하지 못해 작업이 멈췄어요",
         "context_full" => "대화가 너무 길어져 작업이 멈췄어요",
         "turn_timeout" | "cli_startup_timeout" => "응답이 너무 늦어 작업이 멈췄어요",
         "worktree_missing" | "invalid_session_cwd" => "작업 폴더를 찾지 못해 작업이 멈췄어요",

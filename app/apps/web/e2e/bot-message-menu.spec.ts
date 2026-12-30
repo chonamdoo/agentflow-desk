@@ -126,7 +126,11 @@ for (const harness of ["claude", "brand-new-cli"]) {
         await expect(settings.getByRole("tab", { selected: true })).toBeFocused();
         if (process.env.SHOTS)
           await page.screenshot({ path: `${process.env.SHOTS}/settings-${harness}-${width}.png` });
-        await choose("봇 설정 닫기");
+        if (width < 1024) {
+          await page.getByTestId("toggle-inspector-btn").click();
+        } else {
+          await choose("봇 설정 닫기");
+        }
         await expect(settings).toHaveCount(0);
 
         await expectComposerValue(composer, "유지할 초안");

@@ -249,6 +249,7 @@ data class BriefingUiState(
     val sessionId: String? = null,
     val currentModel: String? = null,
     val currentProvider: String? = null,
+    val currentAccountId: String? = null,
     val selectedModel: ChatModelOption? = null,
     val selectedProjectId: String? = null,
     val projectRequestState: HomeProjectRequestUiState = HomeProjectRequestUiState.Idle,
@@ -430,6 +431,7 @@ object BriefingReducer {
             sessionId = session.sessionId,
             currentModel = session.model?.takeIf { it.isNotBlank() } ?: state.currentModel,
             currentProvider = session.provider?.takeIf { it.isNotBlank() } ?: state.currentProvider,
+            currentAccountId = session.accountId?.takeIf { it.isNotBlank() } ?: if (sessionChanged) null else state.currentAccountId,
             selectedModel = if (sessionChanged) null else state.selectedModel,
             isAwaitingReply = state.isAwaitingReply || session.isActiveTurn,
         )
@@ -505,6 +507,7 @@ object BriefingReducer {
             sessionId = detail.session.sessionId,
             currentModel = detail.session.model?.takeIf { it.isNotBlank() },
             currentProvider = detail.session.provider?.takeIf { it.isNotBlank() },
+            currentAccountId = detail.session.accountId?.takeIf { it.isNotBlank() },
             selectedModel = if (sessionChanged) null else state.selectedModel,
             isLoading = false,
             isAwaitingReply = detail.session.isActiveTurn || nextPending != null,
