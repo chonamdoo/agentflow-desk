@@ -2637,11 +2637,29 @@ async fn handle_automations(
                 let res = run_db(ctx.db, move |db| {
                     let aliases = Registry::aliases(db)?;
                     let orig = db.get_automation(&id)?;
+                    let mut trig = orig.trigger.clone();
+                    if let Some(obj) = trig.as_object_mut()
+                        && obj
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| t.eq_ignore_ascii_case("cron"))
+                        && obj.get("timezoneRule").is_none_or(Value::is_null)
+                    {
+                        obj.insert(
+                            "timezoneRule".to_string(),
+                            json!(af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LEGACY),
+                        );
+                    }
+                    if let Err((code, msg)) =
+                        crate::timezone::validate_local_cron_trigger_timezone(&trig, None, false)
+                    {
+                        return Err(af_desk_db::DbError::InvalidInput { code, message: msg });
+                    }
                     let mut copy = json!({
                         "name": format!("{} (copy)", orig.name),
                         "description": orig.description,
                         "enabled": false,
-                        "trigger": orig.trigger,
+                        "trigger": trig,
                         "action": orig.action,
                         "target": orig.target,
                         "guards": orig.guards,

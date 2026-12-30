@@ -123,7 +123,8 @@ export function TriggerEditor({
   const { t } = useI18n();
   const switchTo = (type: AutomationTrigger["type"]) => {
     if (type === trigger.type) return;
-    if (type === "cron") onChange({ type: "cron", expression: "0 9 * * 1-5" });
+    if (type === "cron")
+      onChange({ type: "cron", expression: "0 9 * * 1-5", timezoneRule: "local" });
     else if (type === "event") onChange({ type: "event", event: "pr.checks_failed" });
     else onChange({ type: "manual" });
   };

@@ -372,18 +372,92 @@ impl ParsedCron {
         let Some(tz) = CronTimezone::resolve_local(tz_name) else {
             return (None, 0);
         };
+        let start_ms = start_ms_exclusive.saturating_add(1);
+        let Some(start_utc) = DateTime::from_timestamp_millis(start_ms) else {
+            return (None, 0);
+        };
+        let Some(end_utc) = DateTime::from_timestamp_millis(end_ms_inclusive) else {
+            return (None, 0);
+        };
+        let start_naive = tz.naive_local(start_utc) - chrono::Duration::hours(3);
+        let Some(mut cur_naive) = (tz.naive_local(end_utc) + chrono::Duration::hours(3))
+            .with_second(0)
+            .and_then(|dt| dt.with_nanosecond(0))
+        else {
+            return (None, 0);
+        };
         let mut latest = None;
         let mut count = 0usize;
-        self.for_each_local_cron_instant(
-            start_ms_exclusive.saturating_add(1),
-            end_ms_inclusive,
-            tz,
-            |ts| {
-                latest = Some(ts);
+        let mut last_ts: Option<i64> = None;
+        let mut steps = 0usize;
+        while cur_naive >= start_naive && steps < MAX_CRON_EXPAND_STEPS {
+            steps += 1;
+            let month = cur_naive.month() as usize;
+            if !self.months[month] {
+                let Some(prev) = retreat_to_prev_month(cur_naive, &self.months) else {
+                    break;
+                };
+                cur_naive = prev;
+                continue;
+            }
+            let dom = cur_naive.day();
+            let dow = cur_naive.weekday().num_days_from_sunday();
+            if !self.matches_day(dom, dow) {
+                let Some(prev) = retreat_to_prev_day(cur_naive) else {
+                    break;
+                };
+                cur_naive = prev;
+                continue;
+            }
+            let hour = cur_naive.hour() as usize;
+            if !self.hours[hour] {
+                if let Some(prev_h) = (0..hour).rev().find(|&h| self.hours[h]) {
+                    let Some(prev) = cur_naive.date().and_hms_opt(prev_h as u32, 59, 0) else {
+                        break;
+                    };
+                    cur_naive = prev;
+                } else {
+                    let Some(prev) = retreat_to_prev_day(cur_naive) else {
+                        break;
+                    };
+                    cur_naive = prev;
+                }
+                continue;
+            }
+            let minute = cur_naive.minute() as usize;
+            if !self.minutes[minute] {
+                if let Some(prev_m) = (0..minute).rev().find(|&m| self.minutes[m]) {
+                    let Some(prev) = cur_naive.date().and_hms_opt(hour as u32, prev_m as u32, 0)
+                    else {
+                        break;
+                    };
+                    cur_naive = prev;
+                } else if let Some(prev_h) = (0..hour).rev().find(|&h| self.hours[h]) {
+                    let Some(prev) = cur_naive.date().and_hms_opt(prev_h as u32, 59, 0) else {
+                        break;
+                    };
+                    cur_naive = prev;
+                } else {
+                    let Some(prev) = retreat_to_prev_day(cur_naive) else {
+                        break;
+                    };
+                    cur_naive = prev;
+                }
+                continue;
+            }
+            if let Some(ts) = resolve_local_cron_instant(tz, cur_naive)
+                && ts >= start_ms
+                && ts <= end_ms_inclusive
+                && last_ts != Some(ts)
+            {
+                last_ts = Some(ts);
+                if latest.is_none() {
+                    latest = Some(ts);
+                }
                 count += 1;
-                true
-            },
-        );
+            }
+            cur_naive -= chrono::Duration::minutes(1);
+        }
         (latest, count)
     }
 
@@ -1006,8 +1080,7 @@ pub fn expand_routine_occurrences(
             let Some(tz) = CronTimezone::resolve_local(tz_name) else {
                 return Vec::new();
             };
-            let anchor = DateTime::from_timestamp_millis(start_ms).unwrap_or_else(Utc::now);
-            i64::from(tz.offset_seconds(anchor)) * 1000
+            i64::from(tz.offset_seconds(DateTime::<Utc>::UNIX_EPOCH)) * 1000
         } else {
             let offset = resolve_timezone_offset(tz_name, fallback_tz_offset_minutes);
             i64::from(offset.local_minus_utc()) * 1000
@@ -1067,8 +1140,7 @@ pub fn latest_routine_occurrence_in_window(
     if mode == "interval" {
         let offset_ms = if is_local {
             let tz = CronTimezone::resolve_local(tz_name)?;
-            let anchor = DateTime::from_timestamp_millis(end_ms).unwrap_or_else(Utc::now);
-            i64::from(tz.offset_seconds(anchor)) * 1000
+            i64::from(tz.offset_seconds(DateTime::<Utc>::UNIX_EPOCH)) * 1000
         } else {
             let offset = resolve_timezone_offset(tz_name, fallback_tz_offset_minutes);
             i64::from(offset.local_minus_utc()) * 1000
@@ -1374,7 +1446,17 @@ pub(crate) fn build_schedule_calendar(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .unwrap_or_else(|| timezone_label_for_offset(query.tz_offset_minutes));
+            .unwrap_or_else(|| {
+                if routine_tz_rule == af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL {
+                    let at_utc =
+                        DateTime::from_timestamp_millis(query.now_ms).unwrap_or_else(Utc::now);
+                    CronTimezone::resolve_local(None)
+                        .map(|tz| tz.display_label(at_utc))
+                        .unwrap_or_else(|| timezone_label_for_offset(query.tz_offset_minutes))
+                } else {
+                    timezone_label_for_offset(query.tz_offset_minutes)
+                }
+            });
 
         let next_run_at_ms = if paused {
             None
@@ -2608,9 +2690,9 @@ pub fn collect_due_routine_slots(
                 continue;
             }
             if !critical
-                && quiet_hours
-                    .as_ref()
-                    .is_some_and(|qh| slot_in_quiet_hours(now_ms, qh, default_offset))
+                && quiet_hours.as_ref().is_some_and(|qh| {
+                    slot_in_quiet_hours_for_meta(now_ms, qh, &meta, default_offset)
+                })
             {
                 continue;
             }
@@ -2643,16 +2725,19 @@ pub fn collect_due_routine_slots(
             let sched_ver = routine_schedule_version(&meta);
             let cursor =
                 db.load_or_init_routine_wake_cursor(bot_id, routine_id, sched_ver, true, now_ms)?;
-            let eval_from = cursor.evaluated_through_ms;
+            let rule_changed_at = meta.get("timezoneRuleChangedAtMs").and_then(Value::as_i64);
+            let eval_from = cursor
+                .evaluated_through_ms
+                .max(rule_changed_at.unwrap_or(i64::MIN));
             let candidate_slot_ms = if now_ms > eval_from {
                 latest_routine_occurrence_in_window(&meta, eval_from.saturating_add(1), now_ms, 0)
             } else {
                 None
             };
             let in_quiet = !critical
-                && quiet_hours
-                    .as_ref()
-                    .is_some_and(|qh| slot_in_quiet_hours(now_ms, qh, default_offset));
+                && quiet_hours.as_ref().is_some_and(|qh| {
+                    slot_in_quiet_hours_for_meta(now_ms, qh, &meta, default_offset)
+                });
             if overlap_policy == "skip" && db.has_active_bot_routine_run(bot_id, routine_id)? {
                 continue;
             }
@@ -2739,7 +2824,12 @@ pub fn collect_due_routine_slots(
             "catch_up" | "run_once" => now_ms.saturating_sub(86_400_000),
             _ => now_ms.saturating_sub(DEFAULT_MISSED_GRACE_MS),
         };
-        let expand_start = since_ms.saturating_add(1).max(lookback_floor);
+        let rule_changed_at = meta.get("timezoneRuleChangedAtMs").and_then(Value::as_i64);
+        let expand_start = since_ms.saturating_add(1).max(lookback_floor).max(
+            rule_changed_at
+                .map(|t| t.saturating_add(1))
+                .unwrap_or(i64::MIN),
+        );
         let (window_occurrences, latest_opt) = if persist_cursor {
             collect_window_occurrences_tail(
                 &meta,
@@ -2794,7 +2884,9 @@ pub fn collect_due_routine_slots(
         let due_slots: Vec<i64> = if !critical && let Some(ref qh) = quiet_hours {
             due_slots
                 .into_iter()
-                .filter(|&slot_ms| !slot_in_quiet_hours(slot_ms, qh, default_offset))
+                .filter(|&slot_ms| {
+                    !slot_in_quiet_hours_for_meta(slot_ms, qh, &meta, default_offset)
+                })
                 .collect()
         } else {
             due_slots
@@ -3167,6 +3259,52 @@ fn validate_days_of_week(
     }
 }
 
+fn slot_in_quiet_hours_for_meta(
+    slot_ms: i64,
+    quiet: &Value,
+    meta: &Value,
+    default_offset: FixedOffset,
+) -> bool {
+    if !is_local_routine_timezone_rule(meta) {
+        return slot_in_quiet_hours(slot_ms, quiet, default_offset);
+    }
+    let Some(start) = parse_time_of_day(quiet.get("start").and_then(Value::as_str)) else {
+        return false;
+    };
+    let Some(end) = parse_time_of_day(quiet.get("end").and_then(Value::as_str)) else {
+        return false;
+    };
+    let start_mins = start.0 * 60 + start.1;
+    let end_mins = end.0 * 60 + end.1;
+    if start_mins == end_mins {
+        return false;
+    }
+    let Some(dt_utc) = DateTime::from_timestamp_millis(slot_ms) else {
+        return false;
+    };
+    let tz_str = quiet
+        .get("timezone")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            meta.get("timezone")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let Some(tz) = CronTimezone::resolve_local(tz_str) else {
+        return false;
+    };
+    let local = tz.naive_local(dt_utc);
+    let slot_mins = local.hour() * 60 + local.minute();
+    if start_mins < end_mins {
+        slot_mins >= start_mins && slot_mins < end_mins
+    } else {
+        slot_mins >= start_mins || slot_mins < end_mins
+    }
+}
+
 fn slot_in_quiet_hours(slot_ms: i64, quiet: &Value, default_offset: FixedOffset) -> bool {
     let Some(start) = parse_time_of_day(quiet.get("start").and_then(Value::as_str)) else {
         return false;
@@ -3443,9 +3581,14 @@ pub fn evaluate_bot_routine_dry_run_at(
         push_unique_code(&mut warnings, "unrecognized_timezone");
     }
     let offset = resolve_timezone_offset(explicit_tz, fallback_tz_offset_minutes);
-    let timezone_label = explicit_tz
-        .map(ToString::to_string)
-        .unwrap_or_else(|| timezone_label_for_offset(fallback_tz_offset_minutes));
+    let timezone_label = explicit_tz.map(ToString::to_string).unwrap_or_else(|| {
+        if let Some(tz) = local_tz {
+            let at_utc = DateTime::from_timestamp_millis(now_ms).unwrap_or_else(Utc::now);
+            tz.display_label(at_utc)
+        } else {
+            timezone_label_for_offset(fallback_tz_offset_minutes)
+        }
+    });
 
     let missed_policy = validate_policy_str(
         &meta,
@@ -3473,11 +3616,16 @@ pub fn evaluate_bot_routine_dry_run_at(
 
     let (quiet_hours, quiet_hours_valid) = match normalize_quiet_hours(meta.get("quietHours")) {
         Ok(Some(qh)) => {
-            if let Some(qh_tz) = qh.get("timezone").and_then(Value::as_str)
-                && named_timezone_offset_minutes(qh_tz).is_none()
-                && parse_utc_offset_minutes(qh_tz).is_none()
-            {
-                push_unique_code(&mut warnings, "unrecognized_timezone");
+            if let Some(qh_tz) = qh.get("timezone").and_then(Value::as_str) {
+                let recognized = if is_local_rule {
+                    CronTimezone::resolve_local(Some(qh_tz)).is_some()
+                } else {
+                    named_timezone_offset_minutes(qh_tz).is_some()
+                        || parse_utc_offset_minutes(qh_tz).is_some()
+                };
+                if !recognized {
+                    push_unique_code(&mut warnings, "unrecognized_timezone");
+                }
             }
             (qh, true)
         }
@@ -3531,15 +3679,16 @@ pub fn evaluate_bot_routine_dry_run_at(
         valid = false;
     }
 
-    let in_quiet_hours_now =
-        !critical && quiet_hours_valid && slot_in_quiet_hours(now_ms, &quiet_hours, offset);
+    let in_quiet_hours_now = !critical
+        && quiet_hours_valid
+        && slot_in_quiet_hours_for_meta(now_ms, &quiet_hours, &meta, offset);
     if in_quiet_hours_now {
         push_unique_code(&mut warnings, "currently_in_quiet_hours");
     }
     if !critical
         && quiet_hours_valid
         && let Some(slot_ms) = next_scheduled_slot_ms
-        && slot_in_quiet_hours(slot_ms, &quiet_hours, offset)
+        && slot_in_quiet_hours_for_meta(slot_ms, &quiet_hours, &meta, offset)
     {
         push_unique_code(&mut warnings, "next_slot_in_quiet_hours");
     }
@@ -4753,9 +4902,9 @@ pub async fn run_routine_scheduler_tick(
             let default_offset =
                 resolve_timezone_offset(meta.get("timezone").and_then(Value::as_str), 0);
             if !critical
-                && quiet_hours
-                    .as_ref()
-                    .is_some_and(|qh| slot_in_quiet_hours(tick_now, qh, default_offset))
+                && quiet_hours.as_ref().is_some_and(|qh| {
+                    slot_in_quiet_hours_for_meta(tick_now, qh, &meta, default_offset)
+                })
             {
                 continue;
             }
@@ -8689,11 +8838,15 @@ mod tests {
         assert_eq!(switched["meta"]["timezone"], "Asia/Kolkata");
         assert_eq!(switched["meta"]["quietHours"]["timezone"], "Asia/Seoul");
 
-        let t_switch = ts_ms("2026-07-15T04:00:00Z");
+        let switched_at = switched["meta"]["timezoneRuleChangedAtMs"]
+            .as_i64()
+            .expect("timezoneRuleChangedAtMs");
+        let t_switch = switched_at.saturating_sub(60_000);
         let cursor_after_switch = db
             .load_or_init_routine_wake_cursor(&bot_id, "legacy-kolkata", local_ver, true, t_switch)
             .expect("cursor reset");
-        assert_eq!(cursor_after_switch.evaluated_through_ms, t_switch);
+        assert_eq!(cursor_after_switch.schedule_version, local_ver);
+        assert_eq!(cursor_after_switch.evaluated_through_ms, switched_at);
         assert!(cursor_after_switch.pending_slot_ms.is_none());
 
         let reverted = db
@@ -8764,6 +8917,133 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|e| e == "no_upcoming_occurrence")
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_rule_quiet_hours_interval_long_gap_and_switch_floor() {
+        let kolkata_meta = json!({
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "Asia/Kolkata",
+            "timezoneRule": "local",
+            "quietHours": { "start": "22:00", "end": "07:00" }
+        });
+        let legacy_offset = resolve_timezone_offset(Some("Asia/Kolkata"), 0);
+        let ist_9am = ts_ms("2026-07-15T03:30:00Z");
+        assert!(super::slot_in_quiet_hours(
+            ist_9am,
+            &kolkata_meta["quietHours"],
+            legacy_offset
+        ));
+        assert!(!super::slot_in_quiet_hours_for_meta(
+            ist_9am,
+            &kolkata_meta["quietHours"],
+            &kolkata_meta,
+            legacy_offset
+        ));
+        let ist_11pm = ts_ms("2026-07-15T17:30:00Z");
+        assert!(super::slot_in_quiet_hours_for_meta(
+            ist_11pm,
+            &kolkata_meta["quietHours"],
+            &kolkata_meta,
+            legacy_offset
+        ));
+
+        let interval_meta = json!({
+            "scheduleMode": "interval",
+            "intervalHours": 2,
+            "timezone": "America/New_York",
+            "timezoneRule": "local"
+        });
+        let dst_start = ts_ms("2026-03-08T00:00:00Z");
+        let dst_end = ts_ms("2026-03-09T00:00:00Z");
+        let expanded = expand_routine_occurrences(&interval_meta, dst_start, dst_end, 0, 50);
+        let latest =
+            super::latest_routine_occurrence_in_window(&interval_meta, dst_start, dst_end, 0);
+        assert_eq!(expanded.last().copied(), latest);
+
+        let every_min = ParsedCron::parse("* * * * *").expect("every minute");
+        let long_start = ts_ms("2026-01-01T00:00:00Z");
+        let long_end = ts_ms("2026-07-01T12:34:00Z");
+        let (latest_long, _) =
+            every_min.latest_due_in_range_tz_local(long_start, long_end, Some("Asia/Seoul"));
+        assert_eq!(latest_long, Some(long_end));
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-tz-switch-floor-{}-{}",
+            std::process::id(),
+            af_desk_db::write::now_millis()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = DeskDb::open(&dir.join("desk.db"), None).expect("open db");
+        let bot = db
+            .create_bot(&json!({ "displayName": "전환 봇", "role": "ops" }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "skip-switch",
+                "title": "스킵 전환",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "America/New_York",
+                "timezoneRule": "legacy",
+                "missedPolicy": "skip",
+                "paused": false
+            }),
+        )
+        .expect("create routine");
+        let switched = db
+            .patch_bot_routine(&bot_id, "skip-switch", &json!({ "timezoneRule": "local" }))
+            .expect("switch to local");
+        let routine_id = switched["routineId"]
+            .as_str()
+            .expect("routineId")
+            .to_string();
+        assert!(
+            switched["meta"]["timezoneRuleChangedAtMs"]
+                .as_i64()
+                .is_some()
+        );
+        let set_changed_at = |ts: i64| {
+            let mut wm = json!({ "routineMeta": switched["meta"].clone() });
+            wm["routineMeta"]["timezoneRuleChangedAtMs"] = json!(ts);
+            let wm_str = serde_json::to_string(&wm).expect("serialize wm");
+            let updated = db
+                .with_conn(|conn| {
+                    Ok(conn.execute(
+                        "UPDATE bot_watch_cursors SET watermark_json = ?3 WHERE bot_id = ?1 AND routine_id = ?2",
+                        af_desk_db::rusqlite::params![bot_id, routine_id, wm_str],
+                    )?)
+                })
+                .expect("update changed_at");
+            assert_eq!(updated, 1);
+        };
+        let slot_1300 = ts_ms("2026-07-15T13:00:00Z");
+        let after_slot_switch = ts_ms("2026-07-15T13:00:40Z");
+        set_changed_at(after_slot_switch);
+        let mut state_after = super::RoutineSchedulerState::new(ts_ms("2026-07-15T12:59:30Z"));
+        let due_after =
+            super::collect_due_routine_slots(&db, &mut state_after, ts_ms("2026-07-15T13:00:50Z"))
+                .expect("collect due after slot switch");
+        assert!(
+            due_after.is_empty(),
+            "must not replay 13:00 slot when switched at 13:00:40"
+        );
+
+        let before_slot_switch = ts_ms("2026-07-15T12:59:50Z");
+        set_changed_at(before_slot_switch);
+        let mut state_before = super::RoutineSchedulerState::new(ts_ms("2026-07-15T12:59:30Z"));
+        let due_before =
+            super::collect_due_routine_slots(&db, &mut state_before, ts_ms("2026-07-15T13:00:10Z"))
+                .expect("collect due before slot switch");
+        assert_eq!(
+            due_before.iter().map(|s| s.slot_ms).collect::<Vec<_>>(),
+            vec![slot_1300]
         );
 
         let _ = std::fs::remove_dir_all(dir);

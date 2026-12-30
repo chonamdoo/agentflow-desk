@@ -73,7 +73,7 @@ function calendarRoutineToEditorItem(routine: ScheduleCalendarRoutine): RoutineE
     paused: routine.paused,
     ...(routine.promptMd ? { promptMd: routine.promptMd } : {}),
     ...(mode ? { scheduleMode: mode } : {}),
-    timezone: normalizeRoutineTimezone(routine.timezone),
+    ...(routine.timezone ? { timezone: routine.timezone } : {}),
     ...(routine.timezoneRule ? { timezoneRule: routine.timezoneRule } : {}),
     ...(routine.timeOfDay ? { timeOfDay: routine.timeOfDay } : {}),
     ...(Array.isArray(routine.daysOfWeek) ? { daysOfWeek: routine.daysOfWeek } : {}),
@@ -662,23 +662,25 @@ export function SchedulesSettings({
                       {detailItem.timezone ?? "-"}
                     </dd>
                   </div>
-                  <div>
-                    <dt className="text-muted-foreground">
-                      {isKo ? "시간대 계산 규칙" : "Timezone rule"}
-                    </dt>
-                    <dd
-                      data-testid="settings-schedule-detail-timezone-rule"
-                      className="mt-0.5 font-medium text-foreground"
-                    >
-                      {detailItem.timezoneRule === "local"
-                        ? isKo
-                          ? "지역 시간대"
-                          : "Local timezone"
-                        : isKo
-                          ? "기존 규칙"
-                          : "Legacy rule"}
-                    </dd>
-                  </div>
+                  {detailItem.scheduleMode !== "off" && detailItem.scheduleMode !== "first_chat" ? (
+                    <div>
+                      <dt className="text-muted-foreground">
+                        {isKo ? "시간대 계산 규칙" : "Timezone rule"}
+                      </dt>
+                      <dd
+                        data-testid="settings-schedule-detail-timezone-rule"
+                        className="mt-0.5 font-medium text-foreground"
+                      >
+                        {detailItem.timezoneRule === "local"
+                          ? isKo
+                            ? "지역 시간대"
+                            : "Local timezone"
+                          : isKo
+                            ? "기존 규칙"
+                            : "Legacy rule"}
+                      </dd>
+                    </div>
+                  ) : null}
                   <div>
                     <dt className="text-muted-foreground">{isKo ? "다음 실행" : "Next run"}</dt>
                     <dd className="mt-0.5 font-medium text-foreground">

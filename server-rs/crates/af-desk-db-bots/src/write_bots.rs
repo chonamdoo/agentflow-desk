@@ -8094,6 +8094,10 @@ impl BotsDb<'_> {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .map(str::to_ascii_lowercase);
+                let prev_timezone_rule =
+                    crate::workflow_routine_webhook::resolve_routine_timezone_rule(&Value::Object(
+                        meta.clone(),
+                    ));
                 let mut reset_first_chat_state = false;
                 let mut paused_patched = false;
                 if let Some(patch_obj) = patch.as_object() {
@@ -8202,6 +8206,14 @@ impl BotsDb<'_> {
                     .get("precheckConfigRev")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
+                let next_timezone_rule =
+                    crate::workflow_routine_webhook::resolve_routine_timezone_rule(&Value::Object(
+                        meta.clone(),
+                    ));
+                let timezone_rule_switched = next_timezone_rule != prev_timezone_rule;
+                if timezone_rule_switched {
+                    meta.insert("timezoneRuleChangedAtMs".to_string(), json!(now));
+                }
                 let next_schedule_version =
                     crate::workflow_routine_webhook::routine_schedule_version(&Value::Object(
                         meta.clone(),
@@ -8234,7 +8246,24 @@ impl BotsDb<'_> {
                         params![bid, resolved, next_wm, i64::from(new_disabled), now],
                     )?;
                 }
-                if new_disabled != prev_disabled {
+                if timezone_rule_switched {
+                    let init_status = if new_disabled { "disabled" } else { "idle" };
+                    tx.execute(
+                        "INSERT INTO routine_wake_cursors \
+                         (bot_id, routine_id, schedule_version, evaluated_through_ms, \
+                          last_claimed_slot_ms, pending_slot_ms, claimed_run_id, status, updated_at) \
+                         VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, ?5, ?4) \
+                         ON CONFLICT(bot_id, routine_id) DO UPDATE SET \
+                             schedule_version = excluded.schedule_version, \
+                             evaluated_through_ms = MAX(routine_wake_cursors.evaluated_through_ms, excluded.evaluated_through_ms), \
+                             last_claimed_slot_ms = NULL, \
+                             pending_slot_ms = NULL, \
+                             claimed_run_id = NULL, \
+                             status = excluded.status, \
+                             updated_at = MAX(routine_wake_cursors.updated_at, excluded.updated_at)",
+                        params![bid, resolved, next_schedule_version, now, init_status],
+                    )?;
+                } else if new_disabled != prev_disabled {
                     crate::workflow_routine_webhook::sync_routine_cursor_pause_state_on_tx(
                         tx,
                         &bid,

@@ -191,10 +191,12 @@ function nextIntervalRuns(
   timezone: string,
   count: number,
   after: Date = new Date(),
+  useFixedAnchor = false,
 ): Date[] {
   const stepMs = Math.max(1, Math.trunc(stepMinutes)) * 60_000;
   const intlTz = toIntlTimeZone(timezone) ?? "UTC";
-  const offsetMs = timezoneOffsetMinutes(intlTz, after) * 60_000;
+  const offsetAnchor = useFixedAnchor ? new Date(0) : after;
+  const offsetMs = timezoneOffsetMinutes(intlTz, offsetAnchor) * 60_000;
   const startMs = after.getTime() + 1;
   const shiftedStart = startMs + offsetMs;
   const rem = ((shiftedStart % stepMs) + stepMs) % stepMs;
@@ -332,6 +334,7 @@ export function RoutineDraftForm({
       promptMd: initialRoutine?.promptMd ?? "",
       mode: resolvedMode,
       timezone: normalizeRoutineTimezone(initialRoutine?.timezone, defaultTz),
+      rawTimezone: initialRoutine?.timezone?.trim() ?? "",
       timezoneRule: (initialRoutine?.timezoneRule ??
         (mode === "create" ? "local" : "legacy")) as "legacy" | "local",
       timeOfDay: initialRoutine?.timeOfDay ?? parseCronFixedTime(initialRoutine?.cron) ?? "09:00",
@@ -440,14 +443,31 @@ export function RoutineDraftForm({
     if (!intlTimeZone) return [];
     if (scheduleMode === "interval") {
       if (!intervalValid) return [];
-      return nextIntervalRuns(intervalMinutesTotal, intlTimeZone, 3);
+      return nextIntervalRuns(
+        intervalMinutesTotal,
+        intlTimeZone,
+        3,
+        undefined,
+        timezoneRuleDraft === "local",
+      );
     }
     if (!previewCron) return [];
     return nextRuns(previewCron, intlTimeZone, 3);
-  }, [intervalMinutesTotal, intervalValid, intlTimeZone, previewCron, scheduleMode]);
+  }, [
+    intervalMinutesTotal,
+    intervalValid,
+    intlTimeZone,
+    previewCron,
+    scheduleMode,
+    timezoneRuleDraft,
+  ]);
 
   const tzChoices = useMemo(() => {
-    const set = new Set<string>([defaultTz, ...COMMON_TIMEZONES]);
+    const canonicalDefault = canonicalizeTimezoneAlias(defaultTz);
+    const set = new Set<string>([
+      canonicalDefault,
+      ...COMMON_TIMEZONES,
+    ]);
     if (timezoneDraft) set.add(timezoneDraft);
     return [...set];
   }, [defaultTz, timezoneDraft]);
@@ -542,7 +562,14 @@ export function RoutineDraftForm({
           }
         : {}),
       ...(missedPolicyChanged ? { missedPolicy: effectiveMissedPolicy } : {}),
-      ...(timezoneRuleChanged ? { timezoneRule: timezoneRuleDraft } : {}),
+      ...(timezoneRuleChanged
+        ? {
+            timezoneRule: timezoneRuleDraft,
+            ...(timezoneRuleDraft === "local" && !scheduleChanged
+              ? { timezone: timezoneDraft }
+              : {}),
+          }
+        : {}),
       ...(overlapPolicyChanged ? { overlapPolicy } : {}),
       ...(quietChanged
         ? {
@@ -669,7 +696,10 @@ export function RoutineDraftForm({
           </div>
         ) : null}
 
-        {needsPreview && intlTimeZone && zoneObservesDst(intlTimeZone) ? (
+        {needsPreview &&
+        timezoneRuleDraft === "local" &&
+        intlTimeZone &&
+        zoneObservesDst(intlTimeZone) ? (
           <div
             data-testid="routine-dst-note"
             className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
@@ -677,6 +707,14 @@ export function RoutineDraftForm({
             {lang === "en"
               ? "DST transition: skipped times run at the first valid time after the gap; repeated times run once (first occurrence)."
               : "서머타임 전환일: 사라진 시각은 전환 직후 첫 유효 시각에, 반복 시각은 첫 1회만 실행됩니다."}
+          </div>
+        ) : null}
+
+        {needsPreview && mode === "edit" && timezoneRuleDraft === "legacy" ? (
+          <div className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2.5 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground">
+            {lang === "en"
+              ? `Legacy rule active (stored timezone: ${baseline.rawTimezone || "unset"}). Actual runs follow the server legacy offset until switched.`
+              : `기존 규칙 유지 중(저장 시간대: ${baseline.rawTimezone || "미지정"}). 전환 전까지 실제 실행은 서버 기존 시차를 따릅니다.`}
           </div>
         ) : null}
 

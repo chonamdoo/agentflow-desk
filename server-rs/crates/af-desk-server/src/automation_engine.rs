@@ -606,6 +606,11 @@ pub fn normalize_trigger_for_contract(trigger: &Value) -> Value {
             if let Some(tz) = jstr(trigger, "timezone") {
                 out["timezone"] = json!(tz);
             }
+            if let Some(rule) = jstr(trigger, "timezoneRule")
+                .and_then(af_desk_db::workflow_routine_webhook::parse_timezone_rule)
+            {
+                out["timezoneRule"] = json!(rule);
+            }
             out
         }
         "event" => {
@@ -1118,6 +1123,15 @@ pub fn parse_markdown_automation_item(file_name: &str, content: &str) -> Value {
                 if let Some(tz) = jstr(t, "timezone") {
                     out["timezone"] = json!(tz);
                 }
+                if let Some(raw_rule) = t.get("timezoneRule").filter(|v| !v.is_null()) {
+                    let Some(rule) = raw_rule
+                        .as_str()
+                        .and_then(af_desk_db::workflow_routine_webhook::parse_timezone_rule)
+                    else {
+                        return fail("timezoneRule must be 'legacy' or 'local'".to_string());
+                    };
+                    out["timezoneRule"] = json!(rule);
+                }
                 out
             }
             "event" => {
@@ -1388,6 +1402,12 @@ pub fn import_sharing_source(
             continue;
         }
         let d = &item["automation"];
+        if let Err((_, msg)) =
+            crate::timezone::validate_local_cron_trigger_timezone(&d["trigger"], None, true)
+        {
+            failed.push(json!({ "fileName": fname, "error": msg }));
+            continue;
+        }
         let rec = db.create_automation_with_actor(
             &json!({
                 "name": d["name"], "description": d["description"], "enabled": false,
@@ -4112,17 +4132,26 @@ pub async fn run_automation_scheduler_tick(
                             clear_pending: false,
                         });
             }
+            let rule_changed_at = auto
+                .trigger
+                .get("timezoneRuleChangedAtMs")
+                .and_then(Value::as_i64);
             let lookback_start = match existing_cursor.as_ref() {
-                Some((ver, eval_ms, _, _)) if ver == &sched_ver => *eval_ms,
-                _ => window_start,
+                Some((ver, eval_ms, _, _)) if ver == &sched_ver => {
+                    (*eval_ms).max(rule_changed_at.unwrap_or(i64::MIN))
+                }
+                _ => rule_changed_at.unwrap_or(window_start),
             };
             let is_local_tz = is_local_automation_timezone_rule(&auto.trigger);
             let is_live_window = now_ms.saturating_sub(window_start) <= LIVE_TICK_MAX_WINDOW_MS;
-            let (live_due_opt, _) = if is_live_window {
+            let live_start = rule_changed_at
+                .map(|c| window_start.max(c))
+                .unwrap_or(window_start);
+            let (live_due_opt, _) = if is_live_window && live_start < now_ms {
                 if is_local_tz {
-                    parsed.latest_due_in_range_tz_local(window_start, now_ms, tz_name)
+                    parsed.latest_due_in_range_tz_local(live_start, now_ms, tz_name)
                 } else {
-                    parsed.latest_due_in_range_tz(window_start, now_ms, tz_name)
+                    parsed.latest_due_in_range_tz(live_start, now_ms, tz_name)
                 }
             } else {
                 (None, 0)

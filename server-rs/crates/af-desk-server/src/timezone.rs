@@ -20,9 +20,13 @@ pub fn validate_local_cron_trigger_timezone(
     if !is_cron {
         return Ok(());
     }
+    let existing_is_cron = existing_trigger
+        .and_then(|t| t.get("type"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("cron"));
     let effective_rule = match obj.get("timezoneRule") {
         None | Some(serde_json::Value::Null) => {
-            if default_local {
+            if default_local || (existing_trigger.is_some() && !existing_is_cron) {
                 af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL
             } else {
                 existing_trigger
@@ -47,15 +51,19 @@ pub fn validate_local_cron_trigger_timezone(
             ));
         }
     };
-    if effective_rule == af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL
-        && let Some(tz_raw) = obj
-            .get("timezone")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        && CronTimezone::resolve_local(Some(tz_raw)).is_none()
-    {
-        return Err(("invalid_timezone", INVALID_TIMEZONE_MESSAGE.to_string()));
+    if effective_rule == af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL {
+        match obj.get("timezone") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(s)) => {
+                let tz_raw = s.trim();
+                if !tz_raw.is_empty() && CronTimezone::resolve_local(Some(tz_raw)).is_none() {
+                    return Err(("invalid_timezone", INVALID_TIMEZONE_MESSAGE.to_string()));
+                }
+            }
+            Some(_) => {
+                return Err(("invalid_timezone", INVALID_TIMEZONE_MESSAGE.to_string()));
+            }
+        }
     }
     Ok(())
 }
@@ -130,6 +138,34 @@ impl CronTimezone {
             Self::Iana(tz) => dt_utc.with_timezone(&tz).naive_local(),
             Self::Local => dt_utc.with_timezone(&chrono::Local).naive_local(),
             Self::Fixed(offset) => dt_utc.with_timezone(&offset).naive_local(),
+        }
+    }
+
+    pub fn display_label(self, at_utc: DateTime<Utc>) -> String {
+        match self {
+            Self::Iana(tz) => tz.name().to_string(),
+            Self::Local => {
+                if let Ok(env_tz) = std::env::var("TZ") {
+                    let trimmed = env_tz.trim();
+                    if !trimmed.is_empty() && trimmed.parse::<chrono_tz::Tz>().is_ok() {
+                        return trimmed.to_string();
+                    }
+                }
+                let mins = self.offset_seconds(at_utc) / 60;
+                let sign = if mins >= 0 { '+' } else { '-' };
+                let abs = mins.abs();
+                format!("UTC{sign}{:02}:{:02}", abs / 60, abs % 60)
+            }
+            Self::Fixed(offset) => {
+                let mins = offset.local_minus_utc() / 60;
+                if mins == 0 {
+                    "UTC".to_string()
+                } else {
+                    let sign = if mins >= 0 { '+' } else { '-' };
+                    let abs = mins.abs();
+                    format!("UTC{sign}{:02}:{:02}", abs / 60, abs % 60)
+                }
+            }
         }
     }
 

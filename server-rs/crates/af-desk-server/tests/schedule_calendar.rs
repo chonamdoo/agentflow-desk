@@ -2131,7 +2131,7 @@ async fn timezone_rule_http_round_trip_and_unknown_zone_rejection() {
     let (st, reverted_auto) = send_request(
         port,
         "PATCH",
-        &format!("/api/automations/{legacy_auto_id}"),
+        &format!("/api/automations/{legacy_auto_id}?format=list"),
         Some(TEST_TOKEN),
         Some(&json!({
             "trigger": {
@@ -2144,8 +2144,201 @@ async fn timezone_rule_http_round_trip_and_unknown_zone_rejection() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{reverted_auto}");
-    assert_eq!(reverted_auto["trigger"]["timezoneRule"], "legacy");
-    assert_eq!(reverted_auto["trigger"]["timezone"], "Asia/Kolkata");
+    assert_eq!(
+        reverted_auto["automation"]["trigger"]["timezoneRule"],
+        "legacy"
+    );
+    assert_eq!(
+        reverted_auto["automation"]["trigger"]["timezone"],
+        "Asia/Kolkata"
+    );
+
+    let (st, bad_rule_and_zone) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "routineId": "bad-both",
+            "title": "규칙 우선 오류",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "Missing/Zone",
+            "timezoneRule": "invalid",
+            "paused": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_rule_and_zone}");
+    assert_eq!(bad_rule_and_zone["error"]["code"], "invalid_timezone_rule");
+
+    let (st, non_str_tz) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "routineId": "num-tz",
+            "title": "숫자 시간대",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": 123,
+            "paused": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{non_str_tz}");
+    assert_eq!(non_str_tz["error"]["code"], "invalid_timezone");
+
+    let (st, list_after_switch) = send_request(
+        port,
+        "GET",
+        &format!("/api/automations/{legacy_auto_id}?format=list"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{list_after_switch}");
+    assert_eq!(
+        list_after_switch["automation"]["trigger"]["timezoneRule"],
+        "legacy"
+    );
+
+    let (st, manual_auto) = send_request(
+        port,
+        "POST",
+        "/api/automations?format=list",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "name": "수동 자동화",
+            "enabled": false,
+            "trigger": { "type": "manual" },
+            "action": { "type": "message-pm", "prompt": "hi" },
+            "target": { "type": "all_projects" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{manual_auto}");
+    let manual_id = manual_auto["automation"]["id"]
+        .as_str()
+        .expect("manual id")
+        .to_string();
+
+    let (st, bad_promote) = send_request(
+        port,
+        "PATCH",
+        &format!("/api/automations/{manual_id}?format=list"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "trigger": {
+                "type": "cron",
+                "expression": "0 9 * * *",
+                "timezone": "Missing/Zone"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_promote}");
+    assert_eq!(bad_promote["error"]["code"], "invalid_timezone");
+
+    let (st, ok_promote) = send_request(
+        port,
+        "PATCH",
+        &format!("/api/automations/{manual_id}?format=list"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "trigger": {
+                "type": "cron",
+                "expression": "0 9 * * *",
+                "timezone": "Asia/Seoul"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_promote}");
+    assert_eq!(ok_promote["automation"]["trigger"]["timezoneRule"], "local");
+
+    let (st, dup_legacy) = send_request(
+        port,
+        "POST",
+        &format!("/api/automations/{legacy_auto_id}/duplicate?format=list"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{dup_legacy}");
+    assert_eq!(
+        dup_legacy["automation"]["trigger"]["timezoneRule"],
+        "legacy"
+    );
+
+    let (st, unset_rt) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "routineId": "unset-local",
+            "title": "미지정 로컬",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "paused": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{unset_rt}");
+    let unset_rid = unset_rt["routineId"]
+        .as_str()
+        .expect("unset rid")
+        .to_string();
+    let (st, unset_dry) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines/{unset_rid}/run"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "dryRun": true, "tzOffsetMinutes": -480 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{unset_dry}");
+    assert_ne!(unset_dry["dryRun"]["timezone"], "UTC-08:00");
+
+    let (st, kolkata_qh_rt) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "routineId": "kolkata-qh",
+            "title": "콜카타 방해금지",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "Asia/Kolkata",
+            "quietHours": { "start": "22:00", "end": "07:00", "timezone": "Asia/Kolkata" },
+            "paused": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{kolkata_qh_rt}");
+    let kq_rid = kolkata_qh_rt["routineId"]
+        .as_str()
+        .expect("kq rid")
+        .to_string();
+    let (st, kq_dry) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines/{kq_rid}/run"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "dryRun": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{kq_dry}");
+    assert!(
+        !kq_dry["dryRun"]["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .any(|w| w == "unrecognized_timezone")
+    );
 
     let (st, autos_list) =
         send_request(port, "GET", "/api/automations", Some(TEST_TOKEN), None).await;

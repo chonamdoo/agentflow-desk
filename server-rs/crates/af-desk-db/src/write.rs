@@ -27,6 +27,7 @@ fn normalize_automation_trigger_timezone_rule(
     trigger: &mut Value,
     existing_trigger: Option<&Value>,
     default_local: bool,
+    changed_at_ms: Option<i64>,
 ) -> Result<(), DbError> {
     let Some(obj) = trigger.as_object_mut() else {
         return Ok(());
@@ -38,23 +39,37 @@ fn normalize_automation_trigger_timezone_rule(
     if !is_cron {
         return Ok(());
     }
-    match obj.get("timezoneRule") {
+    let existing_is_cron = existing_trigger
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("cron"));
+    let prev_rule = existing_trigger
+        .and_then(|t| t.get("timezoneRule"))
+        .and_then(Value::as_str)
+        .and_then(crate::workflow_routine_webhook::parse_timezone_rule)
+        .unwrap_or(crate::workflow_routine_webhook::TIMEZONE_RULE_LEGACY);
+    let next_rule = match obj.get("timezoneRule") {
         None | Some(Value::Null) => {
-            if default_local {
+            if default_local || (existing_trigger.is_some() && !existing_is_cron) {
                 obj.insert(
                     "timezoneRule".to_string(),
                     Value::String(crate::workflow_routine_webhook::TIMEZONE_RULE_LOCAL.to_string()),
                 );
-            } else if let Some(prev) = existing_trigger
-                .and_then(|t| t.get("timezoneRule"))
-                .and_then(Value::as_str)
-                .and_then(crate::workflow_routine_webhook::parse_timezone_rule)
+                crate::workflow_routine_webhook::TIMEZONE_RULE_LOCAL
+            } else if existing_is_cron
+                && existing_trigger
+                    .and_then(|t| t.get("timezoneRule"))
+                    .is_some()
             {
-                obj.insert("timezoneRule".to_string(), Value::String(prev.to_string()));
+                obj.insert(
+                    "timezoneRule".to_string(),
+                    Value::String(prev_rule.to_string()),
+                );
+                prev_rule
             } else {
                 obj.remove("timezoneRule");
+                crate::workflow_routine_webhook::TIMEZONE_RULE_LEGACY
             }
-            Ok(())
         }
         Some(Value::String(raw)) => {
             let Some(normalized) = crate::workflow_routine_webhook::parse_timezone_rule(raw) else {
@@ -67,13 +82,27 @@ fn normalize_automation_trigger_timezone_rule(
                 "timezoneRule".to_string(),
                 Value::String(normalized.to_string()),
             );
-            Ok(())
+            normalized
         }
-        Some(_) => Err(DbError::InvalidInput {
-            code: "invalid_timezone_rule",
-            message: "timezoneRule must be 'legacy' or 'local'".to_string(),
-        }),
+        Some(_) => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_timezone_rule",
+                message: "timezoneRule must be 'legacy' or 'local'".to_string(),
+            });
+        }
+    };
+    if let Some(ts) = changed_at_ms {
+        if !existing_is_cron || prev_rule != next_rule {
+            obj.insert("timezoneRuleChangedAtMs".to_string(), json!(ts));
+        } else if let Some(prev_ts) = existing_trigger
+            .and_then(|t| t.get("timezoneRuleChangedAtMs"))
+            .and_then(Value::as_i64)
+        {
+            obj.entry("timezoneRuleChangedAtMs".to_string())
+                .or_insert_with(|| json!(prev_ts));
+        }
     }
+    Ok(())
 }
 
 pub enum GlobalFactoryCommand {
@@ -2640,7 +2669,7 @@ impl DeskDb {
             .unwrap_or("user")
             .to_string();
         let mut trigger_val = input.get("trigger").unwrap_or(&json!({})).clone();
-        normalize_automation_trigger_timezone_rule(&mut trigger_val, None, true)?;
+        normalize_automation_trigger_timezone_rule(&mut trigger_val, None, true, None)?;
         crate::validation::validate_schedule_payload_dates(&trigger_val)?;
         crate::validation::validate_schedule_payload_dates(input)?;
         let trigger = serde_json::to_string(&trigger_val)?;
@@ -2704,10 +2733,8 @@ impl DeskDb {
         actor: &str,
         is_owner: bool,
     ) -> Result<AutomationRecord, DbError> {
-        let existing_auto = self.get_automation(id)?;
-        let mut normalized_trigger_patch = patch.get("trigger").cloned();
-        if let Some(ref mut trig) = normalized_trigger_patch {
-            normalize_automation_trigger_timezone_rule(trig, Some(&existing_auto.trigger), false)?;
+        let _ = self.get_automation(id)?;
+        if let Some(trig) = patch.get("trigger") {
             crate::validation::validate_schedule_payload_dates(trig)?;
         }
         crate::validation::validate_schedule_payload_dates(patch)?;
@@ -2715,9 +2742,6 @@ impl DeskDb {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let aid = id.to_string();
         let mut patch_clone = patch.clone();
-        if let (Some(obj), Some(trig)) = (patch_clone.as_object_mut(), normalized_trigger_patch) {
-            obj.insert("trigger".to_string(), trig);
-        }
         let actor_owned = actor.trim().to_string();
         let touches_exec_scope = patch_clone.get("approvedAutonomy").is_some()
             || patch_clone.get("action").is_some()
@@ -2728,6 +2752,27 @@ impl DeskDb {
             || patch_clone.get("name").is_some();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if let Some(mut trig) = patch_clone.get("trigger").cloned() {
+                    let existing_trig_raw: Option<String> = tx
+                        .query_row(
+                            "SELECT trigger FROM automations WHERE id = ?1",
+                            [&aid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let existing_trig = existing_trig_raw
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                    normalize_automation_trigger_timezone_rule(
+                        &mut trig,
+                        existing_trig.as_ref(),
+                        false,
+                        Some(now_ms),
+                    )?;
+                    if let Some(obj) = patch_clone.as_object_mut() {
+                        obj.insert("trigger".to_string(), trig);
+                    }
+                }
                 if let Some(name) = patch_clone.get("name").and_then(Value::as_str) {
                     tx.execute(
                         "UPDATE automations SET name = ?1, updated_at = ?2 WHERE id = ?3",

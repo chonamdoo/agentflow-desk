@@ -296,11 +296,20 @@ export function SchedulePicker({
           ))}
         </datalist>
       </Field>
-      {!preview.error && zoneObservesDst(tz) ? (
+      {!preview.error &&
+      (!showTimezoneRule || trigger.timezoneRule === "local") &&
+      zoneObservesDst(tz) ? (
         <p className="t-2xs ink3">
           {lang === "en"
             ? "DST transition: skipped times run at the first valid time after the gap; repeated times run once (first occurrence)."
             : "서머타임 전환일: 사라진 시각은 전환 직후 첫 유효 시각에, 반복 시각은 첫 1회만 실행됩니다."}
+        </p>
+      ) : null}
+      {showTimezoneRule && trigger.timezoneRule !== "local" ? (
+        <p className="t-2xs ink3">
+          {lang === "en"
+            ? "Legacy rule active. Actual runs follow the previous server rule until switched."
+            : "기존 규칙 유지 중. 전환 전까지 실제 실행은 이전 서버 규칙을 따릅니다."}
         </p>
       ) : null}
       {showTimezoneRule ? (

@@ -834,7 +834,10 @@ describe("SchedulesSettings (#4288)", () => {
         ([input, init]) => init?.method === "PATCH" && String(input).includes("/routines/rt-legacy"),
       );
       expect(patchCall).toBeTruthy();
-      expect(JSON.parse(String(patchCall?.[1]?.body))).toEqual({ timezoneRule: "local" });
+      expect(JSON.parse(String(patchCall?.[1]?.body))).toEqual({
+        timezoneRule: "local",
+        timezone: "Asia/Kolkata",
+      });
     });
   });
 
@@ -883,6 +886,10 @@ describe("SchedulesSettings (#4288)", () => {
     expect(screen.queryByTestId("routine-dst-note")).toBeNull();
 
     fireEvent.change(tzSelect, { target: { value: "America/New_York" } });
+    expect(screen.queryByTestId("routine-dst-note")).toBeNull();
+    const ruleSelectForDst = screen.getByTestId("routine-timezone-rule-select");
+    fireEvent.keyDown(ruleSelectForDst, { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: "지역 시간대로 통일" }));
     expect(screen.getByTestId("routine-dst-note").textContent).toContain("서머타임");
 
     fireEvent.change(tzSelect, { target: { value: "Europe/London" } });

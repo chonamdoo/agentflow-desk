@@ -216,6 +216,7 @@ export const RoutineSafeDryRunDetailSchema = z.strictObject({
   scheduleSummary: z.string().min(1).max(4_000),
   cron: z.string().min(1).nullable(),
   timezone: z.string().min(1),
+  timezoneRule: z.enum(["legacy", "local"]),
   nextRunAtMs: z.number().int().nonnegative().nullable(),
   nextScheduledSlotMs: z.number().int().nonnegative().nullable(),
   nextRunLabel: z.string().min(1).nullable(),
