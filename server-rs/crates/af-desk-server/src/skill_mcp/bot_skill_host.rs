@@ -550,33 +550,36 @@ fn selection_query(prompt: &str) -> String {
 
 pub(super) fn opted_out(text: &str, names: &[&str]) -> bool {
     [
-        "스킬 없이",
-        "스킬을 쓰지",
-        "스킬 쓰지",
-        "스킬 사용하지",
-        "스킬을 사용하지",
-        "스킬 적용하지",
-        "스킬을 적용하지",
         "without skills",
         "no skills",
         "do not use skills",
         "don't use skills",
         "without using skills",
-        "스킬 사용 안",
-        "스킬 적용 안",
     ]
     .iter()
-    .any(|key| {
-        text.match_indices(key).any(|(i, _)| {
+    .any(|key| text.contains(key))
+        || text.match_indices("스킬").any(|(i, word)| {
+            let after = text[i + word.len()..].trim_start_matches([' ', '\t']);
             let before = text[..i].trim_end().trim_end_matches('`');
-            !key.starts_with("스킬")
-                || !names.iter().any(|name| {
+            [
+                "없이",
+                "을 쓰지",
+                "쓰지",
+                "사용하지",
+                "을 사용하지",
+                "적용하지",
+                "을 적용하지",
+                "사용 안",
+                "적용 안",
+            ]
+            .iter()
+            .any(|phrase| after.starts_with(phrase))
+                && !names.iter().any(|name| {
                     before
                         .strip_suffix(name)
                         .is_some_and(|prefix| !prefix.ends_with(skill_name_part))
                 })
         })
-    })
 }
 
 pub(super) fn declines_named_skill(text: &str, name: &str) -> bool {

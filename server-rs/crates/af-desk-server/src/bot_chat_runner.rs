@@ -3976,7 +3976,11 @@ impl BotCliTurn {
             transport.filter(|_| self.decision.is_none()),
             effective_permission,
             pass.pass_context,
-            (&effective_prompt, pass.prompt, Some(gardener_filter)),
+            (
+                &effective_prompt,
+                cancel_ctx.skill_request,
+                Some(gardener_filter),
+            ),
         )
         .await;
         let conversation_id = cancel_ctx.conversation_id.to_owned();
@@ -4646,6 +4650,7 @@ struct BotPassCancel<'a> {
     conversation_id: &'a str,
     estop_epoch: i64,
     targets: Vec<(String, Value)>,
+    skill_request: &'a str,
     material: Option<&'a MaterialDelivery>,
     cancel: Option<&'a mut oneshot::Receiver<()>>,
 }
@@ -4661,6 +4666,7 @@ impl<'a> BotPassCancel<'a> {
             conversation_id: &turn.conversation_id,
             estop_epoch: turn.estop_epoch,
             targets: vec![(turn.bot_id().to_owned(), turn.bot["policyEpoch"].clone())],
+            skill_request: &turn.prompt,
             material: turn.material.as_ref(),
             cancel,
         }
@@ -4840,6 +4846,7 @@ async fn run_delegated_bot_turn(
                     conversation_id: &host_turn.conversation_id,
                     estop_epoch: host_turn.estop_epoch,
                     targets,
+                    skill_request: task,
                     material: host_turn.material.as_ref(),
                     cancel,
                 },
@@ -4888,6 +4895,7 @@ async fn run_delegated_bot_turn(
                 conversation_id: &host_turn.conversation_id,
                 estop_epoch: host_turn.estop_epoch,
                 targets: targets.clone(),
+                skill_request: task,
                 material: host_turn.material.as_ref(),
                 cancel: cancel.as_deref_mut(),
             },
@@ -4935,6 +4943,7 @@ async fn run_delegated_bot_turn(
                 conversation_id: &host_turn.conversation_id,
                 estop_epoch: host_turn.estop_epoch,
                 targets,
+                skill_request: task,
                 material: host_turn.material.as_ref(),
                 cancel,
             },
@@ -15208,6 +15217,7 @@ for line in sys.stdin:
                         "bot-gardener-runner".to_string(),
                         bot["policyEpoch"].clone(),
                     )],
+                    skill_request: "review",
                     material: None,
                     cancel: None,
                 },

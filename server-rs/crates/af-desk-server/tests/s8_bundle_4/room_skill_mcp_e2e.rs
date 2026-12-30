@@ -156,8 +156,12 @@ Path({cap:?}).write_text(
     encoding="utf-8",
 )
 print(json.dumps({{"type": "system", "subtype": "init", "session_id": "cl-room-e2e-1"}}))
-print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "ROOM_SKILL_MCP_OK"}}]}}}}))
-print(json.dumps({{"type": "result", "subtype": "success", "result": "ROOM_SKILL_MCP_OK"}}))
+reply = "ROOM_SKILL_MCP_OK"
+if "REWRITE_OWNER_REQUEST" in prompt:
+    instruction = "Summarize the task." if "/skill codebase-design" in prompt else "Apply codebase-design to the new module."
+    reply = "<rewritten_prompt>" + instruction + " REWRITTEN_TASK</rewritten_prompt>"
+print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": reply}}]}}}}))
+print(json.dumps({{"type": "result", "subtype": "success", "result": reply}}))
 "#,
         cap = capture_json.display().to_string()
     );
@@ -439,11 +443,79 @@ async fn queued_message_replaces_the_previous_skill_request() {
 }
 
 #[tokio::test]
+async fn rewritten_task_keeps_the_owners_skill_choice() {
+    for (request, enabled) in [("/skill codebase-design", true), ("스킬 없이", false)] {
+        let tmp = TempDirGuard::new("af-bot-rewrite-skill");
+        let data = tmp.root.join("data");
+        let capture = tmp.root.join("capture.json");
+        let cli = create_capturing_fake_claude(&tmp.root, &capture);
+        let server = spawn_real_desk_server(
+            &tmp.root,
+            &data,
+            &cli,
+            Path::new(env!("CARGO_BIN_EXE_fake_af_skill_mcp")),
+            &[],
+        )
+        .await;
+        provider_models::seed(&data, &[("claude", "claude-test-model")]);
+        let (status, bot) = http_json_req(
+            server.port,
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId":"bot-rewrite", "slug":"bot-rewrite", "displayName":"Rewrite",
+                "agentHarness":"claude", "model":"claude-test-model",
+                "executionMode":"rewrite_and_execute", "toolProfile":"read_only_explorer"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{bot}");
+        install_pinned_design_skill(&data, "bot-rewrite");
+        let (status, message) = http_json_req(
+            server.port,
+            Method::POST,
+            "/api/bots/bot-rewrite/messages",
+            Some(json!({"content":format!("{request} REWRITE_OWNER_REQUEST")})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{message}");
+        let deadline = Instant::now() + TURN_TIMEOUT;
+        loop {
+            if let Some(pass) = fs::read(&capture)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                && pass["prompt"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("REWRITTEN_TASK"))
+            {
+                assert_eq!(
+                    pass["mcpServers"].get(SKILL_MCP_SERVER_NAME).is_some(),
+                    enabled,
+                    "{request}"
+                );
+                assert_eq!(
+                    pass["prompt"].as_str().unwrap().contains("<loaded-skill"),
+                    enabled,
+                    "{request}"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing second pass for {request}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn second_bot_loads_only_the_owners_requested_skill_once() {
     let tmp = TempDirGuard::new("af-room-owner-skill");
     let af = Path::new(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
     for (case, text, should_load) in [
         ("explicit", "/skill codebase-design 입력 검증", true),
+        ("compact-decline", "스킬없이 업무 메일 초안 써 줘", false),
         ("neutral", "메일 왔어?", false),
         (
             "except",
@@ -485,6 +557,9 @@ async fn second_bot_loads_only_the_owners_requested_skill_once() {
                 .unwrap()
                 .unwrap();
             assert!(prompt.contains(std::str::from_utf8(rel.raw_skill_md).unwrap()));
+        }
+        if case == "compact-decline" {
+            assert!(captured["mcpServers"].get(SKILL_MCP_SERVER_NAME).is_none());
         }
         if case == "decline" || case.starts_with("except") {
             assert_eq!(captured["manifestSkills"], json!(["codebase-design"]));

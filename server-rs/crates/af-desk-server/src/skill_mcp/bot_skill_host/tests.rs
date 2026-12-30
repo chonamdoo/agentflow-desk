@@ -151,7 +151,17 @@ fn writing_requests_load_only_matching_skills() {
             "{query}"
         );
     }
-    assert!(opted_out("스킬 없이 메일 초안 써 줘", &[]));
+    for phrase in ["스킬 없이", "스킬없이", "스킬  없이", "스킬\t없이"] {
+        let names = ["write-for-work", "edit-manuscript"];
+        let request = format!("{phrase} 메일 초안 써 줘");
+        assert!(opted_out(&selection_query(&request), &names), "{request}");
+        let named = format!("write-for-work {request}");
+        assert!(!opted_out(&named, &names), "{named}");
+        assert!(declines_named_skill(&named, names[0]));
+        assert!(!declines_named_skill(&named, names[1]));
+        let example = format!("메일 초안 써 줘\n> {request}\n```\n{request}\n```");
+        assert!(!opted_out(&selection_query(&example), &names));
+    }
     assert!(opted_out("Draft an email without skills", &[]));
     assert!(requested("/skill example", "example"));
     assert!(!requested("/skill example other", "other"));
