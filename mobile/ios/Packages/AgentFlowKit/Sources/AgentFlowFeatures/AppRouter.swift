@@ -475,7 +475,7 @@ public final class AppRouter {
         isFirstRunPairingActive = false
     }
 
-    public func handleDeepLink(_ url: URL) {
+    public func handleDeepLink(_ url: URL, currentPairingStage: PairingStage = .idle) {
         if let anchor = QaPushNotificationPayload.parseDeepLink(url) {
             openQaAnchor(anchor)
             return
@@ -484,16 +484,22 @@ public final class AppRouter {
         guard scheme == "agentflow" || scheme == "afdesk-pair" else { return }
         hasEvaluatedFirstRunPairing = true
         if AppLink.isPairing(url) {
-            pendingDeepLinkURI = url.absoluteString
-            isPairingPresented = true
+            if !isPairingPresented {
+                sheetCoordinator.reset()
+                isPairingPresented = true
+            }
+            if isPairingPresented {
+                pendingDeepLinkURI = url.absoluteString
+            }
         } else if let link = AppLink.parse(url) {
-            isFirstRunPairingActive = false
             receive(link)
         } else {
-            if isFirstRunPairingActive {
-                skipFirstRunPairing()
-            } else {
-                isPairingPresented = false
+            if currentPairingStage == .idle {
+                if isFirstRunPairingActive {
+                    skipFirstRunPairing()
+                } else {
+                    isPairingPresented = false
+                }
             }
             linkNotice = "링크 주소가 올바르지 않아 화면을 열지 않았습니다."
         }
@@ -508,7 +514,6 @@ public final class AppRouter {
 
     func receive(_ link: AppLink) {
         hasEvaluatedFirstRunPairing = true
-        isFirstRunPairingActive = false
         linkNotice = nil
         pendingAppLink = link
         appLinkRequests += 1
@@ -518,10 +523,14 @@ public final class AppRouter {
         guard let link = pendingAppLink else { return }
         guard let profile = connection.activeProfile else {
             if connection.hasLoadedProfiles {
+                if isFirstRunPairingActive {
+                    skipFirstRunPairing()
+                }
                 linkNotice = "연결된 컴퓨터가 없습니다. 컴퓨터를 연결하면 이 링크를 엽니다."
             }
             return
         }
+        isFirstRunPairingActive = false
         let currentDeviceId = connection.devices.first(where: \.isCurrent)?.id
         let needsDevice = link.deviceId != nil && currentDeviceId == nil
             && link.isAddressed(to: profile, deviceId: link.deviceId)

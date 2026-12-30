@@ -134,4 +134,75 @@ final class FirstRunPairingTests: XCTestCase {
         XCTAssertEqual(PairingParseError.missingHost.errorDescription, "연결 주소에 호스트가 없습니다.")
         XCTAssertEqual(PairingParseError.missingCredential.errorDescription, "연결 코드 또는 세션 토큰이 없습니다.")
     }
+
+    @MainActor
+    func testInvalidNonPairingDeepLinkPreservesInFlightPairingAndPairingLinkResetsSheet() throws {
+        let (defaults, suiteName) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let router = AppRouter(lastSessionDefaults: defaults)
+        router.isPairingPresented = true
+        router.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://unknown")), currentPairingStage: .permissions)
+        XCTAssertTrue(router.isPairingPresented)
+        XCTAssertNotNil(router.linkNotice)
+
+        let (resetDefaults, resetSuite) = makeDefaults()
+        defer { resetDefaults.removePersistentDomain(forName: resetSuite) }
+        let resetRouter = AppRouter(lastSessionDefaults: resetDefaults)
+        XCTAssertTrue(resetRouter.sheetCoordinator.presentSheet(id: "usage-sheet"))
+        let pairURL = try XCTUnwrap(URL(string: "agentflow://pair?host=https://desk.tail.ts.net&code=afp_1"))
+        resetRouter.handleDeepLink(pairURL)
+        XCTAssertTrue(resetRouter.isPairingPresented)
+        XCTAssertEqual(resetRouter.pendingDeepLinkURI, pairURL.absoluteString)
+
+        let (unregDefaults, unregSuite) = makeDefaults()
+        defer { unregDefaults.removePersistentDomain(forName: unregSuite) }
+        let unregRouter = AppRouter(lastSessionDefaults: unregDefaults)
+        var emptyLoaded = ConnectionState()
+        emptyLoaded.hasLoadedProfiles = true
+        XCTAssertTrue(unregRouter.evaluateFirstRunPairing(connection: emptyLoaded))
+        unregRouter.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://bot?botId=x")))
+        unregRouter.openPendingAppLink(connection: emptyLoaded, bots: [], projects: [])
+        XCTAssertFalse(unregRouter.isPairingPresented)
+        XCTAssertTrue(unregRouter.hasSkippedFirstRunPairing)
+        XCTAssertEqual(unregRouter.linkNotice, "연결된 컴퓨터가 없습니다. 컴퓨터를 연결하면 이 링크를 엽니다.")
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testConsecutiveInvalidDeepLinksKeepErrorAndCancelledLinkDoesNotHijackManualError() {
+        let store = MviStore<ConnectionState, ConnectionIntent, ConnectionEffect>(
+            initialState: ConnectionState(),
+            reducer: ConnectionReducer()
+        ) { _, _ in }
+        let screen = RenderedScreen(
+            PairingFlowView(
+                connection: store,
+                onRegisterBiometrics: {},
+                onRequestNotifications: {},
+                onClose: {}
+            )
+        )
+        defer { screen.close() }
+
+        store.send(.receiveDeepLinkURI("bad1://x"))
+        screen.settle()
+        XCTAssertTrue(screen.shows("지원하지 않는 연결 주소 방식입니다: bad1."))
+        XCTAssertTrue(screen.shows("bad1://x"))
+
+        store.send(.receiveDeepLinkURI("bad2://y"))
+        screen.settle()
+        XCTAssertTrue(screen.shows("지원하지 않는 연결 주소 방식입니다: bad2."))
+        XCTAssertTrue(screen.shows("bad2://y"))
+        XCTAssertEqual(store.state.deepLinkRevision, 2)
+
+        store.send(.cancelPendingPairing)
+        XCTAssertEqual(store.state.pairingInput, "")
+        let beforeManualErrorRev = store.state.deepLinkRevision
+        store.send(.startManualPairing(host: "https://evil.example", credential: "afp_1"))
+        screen.settle()
+        XCTAssertTrue(screen.shows("외부 공개 주소로는 연결할 수 없습니다: evil.example."))
+        XCTAssertEqual(store.state.deepLinkRevision, beforeManualErrorRev)
+    }
+    #endif
 }

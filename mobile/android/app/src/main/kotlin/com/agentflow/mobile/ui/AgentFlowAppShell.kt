@@ -506,6 +506,8 @@ fun AgentFlowAppShell(
 
     LaunchedEffect(incomingQaAnchor) {
         val anchor = incomingQaAnchor ?: return@LaunchedEffect
+        firstRunPairingEvaluated = true
+        firstRunPairingActive = false
         val target = AppDestination.QaDetail(
             afRun = anchor.afRun,
             requestId = anchor.requestId,
@@ -525,6 +527,8 @@ fun AgentFlowAppShell(
 
     LaunchedEffect(incomingNotificationRoute) {
         val route = incomingNotificationRoute ?: return@LaunchedEffect
+        firstRunPairingEvaluated = true
+        firstRunPairingActive = false
         val target = route.request.target
         val qaTarget = (target as? com.agentflow.mobile.core.model.NotificationDeepLinkTarget.QaDetail)?.anchor?.let { anchor ->
             AppDestination.QaDetail(

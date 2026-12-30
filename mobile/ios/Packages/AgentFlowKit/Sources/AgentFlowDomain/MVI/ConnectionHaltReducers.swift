@@ -51,6 +51,7 @@ public struct ConnectionState: Sendable, Equatable {
     public var isCheckingHealth: Bool
     public var isPairing: Bool
     public var pairingInput: String
+    public private(set) var deepLinkRevision: Int = 0
     public var pendingConfirmation: PendingPairingConfirmation?
     public var stage: PairingStage
     /// Set only after a failure that left the same QR safe to use again.
@@ -58,6 +59,10 @@ public struct ConnectionState: Sendable, Equatable {
     public var pairingAttemptId: UInt64
     public private(set) var pairedGeneration: UInt64 = 0
     public var hasLoadedProfiles = false
+
+    mutating func didReceiveDeepLink() {
+        deepLinkRevision &+= 1
+    }
 
     mutating func didPair() {
         pairedGeneration &+= 1
@@ -275,6 +280,7 @@ public struct ConnectionReducer: MviReducer {
         case .receiveDeepLinkURI(let rawURI):
             let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
             next.startNewPairingAttempt()
+            next.didReceiveDeepLink()
             next.pairingInput = trimmed
             next.biometricRegistrationError = nil
             next.errorMessage = nil
@@ -429,6 +435,7 @@ public struct ConnectionReducer: MviReducer {
             next.startNewPairingAttempt()
             next.pendingConfirmation = nil
             next.pairingRetry = nil
+            next.pairingInput = ""
             next.hostEnvironment = .idle
             next.biometricRegistrationError = nil
             next.errorMessage = nil
@@ -439,6 +446,7 @@ public struct ConnectionReducer: MviReducer {
             next.startNewPairingAttempt()
             next.pendingConfirmation = nil
             next.pairingRetry = nil
+            next.pairingInput = ""
             next.hostEnvironment = .idle
             next.biometricRegistrationError = nil
             next.stage = .idle

@@ -12,6 +12,7 @@ public struct PairingFlowView: View {
     }
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     @State private var cameraAccess = PairingCameraAccess.unavailable
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -29,6 +30,7 @@ public struct PairingFlowView: View {
     @State private var manualCredential = ""
     @State private var showingRelaunchGuide = false
     @State private var isRequestingCamera = false
+    @State private var lastConsumedDeepLinkRevision = 0
 
     public init(
         connection: ConnectionStore,
@@ -149,19 +151,80 @@ public struct PairingFlowView: View {
         connection.send(.startManualPairing(host: manualHost, credential: manualCredential))
     }
 
+    private var pastedBinding: Binding<String> {
+        Binding(
+            get: { pasted },
+            set: { next in
+                pasted = next
+                if connection.state.errorMessage != nil {
+                    connection.send(.clearPairingError)
+                }
+            }
+        )
+    }
+
+    private var manualHostBinding: Binding<String> {
+        Binding(
+            get: { manualHost },
+            set: { next in
+                manualHost = next
+                if connection.state.errorMessage != nil {
+                    connection.send(.clearPairingError)
+                }
+            }
+        )
+    }
+
+    private var manualCredentialBinding: Binding<String> {
+        Binding(
+            get: { manualCredential },
+            set: { next in
+                manualCredential = next
+                if connection.state.errorMessage != nil {
+                    connection.send(.clearPairingError)
+                }
+            }
+        )
+    }
+
     private func syncIncomingDeepLinkIfNeeded() {
+        let revision = connection.state.deepLinkRevision
+        guard revision != lastConsumedDeepLinkRevision else { return }
+        lastConsumedDeepLinkRevision = revision
         let incoming = connection.state.pairingInput
-        guard connection.state.stage == .idle,
-              connection.state.errorMessage != nil,
-              !incoming.isEmpty else {
-            return
-        }
-        if pasted != incoming {
-            pasted = incoming
-        }
-        if entryMode != .uri {
+        guard !incoming.isEmpty, connection.state.errorMessage != nil else { return }
+        pasted = incoming
+        if connection.state.stage == .idle, entryMode != .uri {
             entryMode = .uri
         }
+    }
+
+    private func openAppSettings() {
+        #if os(iOS)
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            openURL(url)
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private func pastedLinkControls(palette: AgentFlowPalette) -> some View {
+        TextField("agentflow://pair?…", text: pastedBinding, axis: .vertical)
+            .urlInputTraits()
+            .font(AgentFlowFont.monoSmall)
+            .padding(AgentFlowSpace.u3)
+            .frame(minHeight: 44)
+            .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
+            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
+        InlineNotice(
+            tone: .failed,
+            icon: "exclamationmark.shield",
+            title: "본인 소유의 Tailnet 호스트인지 확인하세요",
+            detail: "이름이 비슷한 다른 호스트에 붙으면 승인 권한이 넘어갑니다."
+        )
+        Button("호스트 확인하고 연결") { startPairing(pasted) }
+            .buttonStyle(AchromaticPrimaryButtonStyle())
+            .disabled(pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     private func triggerLaterOrClose() {
@@ -254,10 +317,13 @@ public struct PairingFlowView: View {
                         entryMode = .manual
                     }
                     .buttonStyle(AchromaticPrimaryButtonStyle())
-                    Button("다시 시도") {
-                        openQrScanner()
+                    Button("설정 열기") {
+                        openAppSettings()
                     }
                     .buttonStyle(SurfaceSecondaryButtonStyle())
+                    Text("데스크톱의 기기 연결 화면에 뜬 연결 주소를 붙여 넣으세요.")
+                        .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
+                    pastedLinkControls(palette: palette)
                     if showsLaterAction {
                         Button("나중에 연결") {
                             triggerLaterOrClose()
@@ -278,27 +344,7 @@ public struct PairingFlowView: View {
                     }
                     Text(cameraAccess == .ready ? "데스크톱의 기기 연결 화면에 뜬 QR을 읽거나, 연결 주소를 붙여 넣으세요." : "데스크톱의 기기 연결 화면에 뜬 연결 주소를 붙여 넣으세요.")
                         .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
-                    TextField("agentflow://pair?…", text: $pasted, axis: .vertical)
-                        .urlInputTraits()
-                        .font(AgentFlowFont.monoSmall)
-                        .padding(AgentFlowSpace.u3)
-                        .frame(minHeight: 44)
-                        .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
-                        .onChange(of: pasted) { _, _ in
-                            if connection.state.errorMessage != nil {
-                                connection.send(.clearPairingError)
-                            }
-                        }
-                    InlineNotice(
-                        tone: .failed,
-                        icon: "exclamationmark.shield",
-                        title: "본인 소유의 Tailnet 호스트인지 확인하세요",
-                        detail: "이름이 비슷한 다른 호스트에 붙으면 승인 권한이 넘어갑니다."
-                    )
-                    Button("호스트 확인하고 연결") { startPairing(pasted) }
-                        .buttonStyle(AchromaticPrimaryButtonStyle())
-                        .disabled(pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    pastedLinkControls(palette: palette)
                     Button("주소와 코드로 연결") {
                         connection.send(.clearPairingError)
                         entryMode = .manual
@@ -320,33 +366,23 @@ public struct PairingFlowView: View {
                     Text("호스트 주소")
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg3)
-                    TextField("https://desk.tail.ts.net 또는 http://127.0.0.1:4317", text: $manualHost)
+                    TextField("https://desk.tail.ts.net 또는 http://127.0.0.1:4317", text: manualHostBinding)
                         .urlInputTraits()
                         .font(AgentFlowFont.monoSmall)
                         .padding(AgentFlowSpace.u3)
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
-                        .onChange(of: manualHost) { _, _ in
-                            if connection.state.errorMessage != nil {
-                                connection.send(.clearPairingError)
-                            }
-                        }
                     Text("연결 코드 또는 세션 토큰")
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg3)
-                    SecureField("연결 코드(afp_…) 또는 토큰(cds_…)", text: $manualCredential)
+                    SecureField("연결 코드(afp_…) 또는 토큰(cds_…)", text: manualCredentialBinding)
                         .urlInputTraits()
                         .font(AgentFlowFont.monoSmall)
                         .padding(AgentFlowSpace.u3)
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
-                        .onChange(of: manualCredential) { _, _ in
-                            if connection.state.errorMessage != nil {
-                                connection.send(.clearPairingError)
-                            }
-                        }
                     Text("권한은 데스크톱이 연결 코드를 만들 때 정해지고, 연결 뒤 이 화면에 표시됩니다.")
                         .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                 }
@@ -381,10 +417,7 @@ public struct PairingFlowView: View {
         .onChange(of: scenePhase) { _, phase in
             cameraAccess = phase == .active ? PairingCameraAccess.statusOnly() : .unavailable
         }
-        .onChange(of: connection.state.pairingInput) { _, _ in
-            syncIncomingDeepLinkIfNeeded()
-        }
-        .onChange(of: connection.state.errorMessage) { _, _ in
+        .onChange(of: connection.state.deepLinkRevision) { _, _ in
             syncIncomingDeepLinkIfNeeded()
         }
         .onDisappear { cameraAccess = .unavailable }

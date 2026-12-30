@@ -113,4 +113,38 @@ class FirstRunPairingPolicyTest {
         assertEquals(listOf(host), loaded.profiles)
         assertEquals(host, loaded.activeProfile)
     }
+
+    @Test
+    fun invalidDeepLinkWhileRegisteringKeepsInFlightStepAndSuccessClearsError() {
+        val payload = PairingPayload(
+            primaryBaseUrl = "https://desk.tail.ts.net",
+            tailscaleHost = "https://desk.tail.ts.net",
+            lanHost = null,
+            pairingCodeOrToken = "afp_123",
+            environmentId = null,
+            scope = "mobile:standard",
+            serverVersion = null,
+            agUiTemplate = "/api/ag-ui/bots/{botId}/stream",
+            transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+            isExchangeCode = true,
+        )
+        val registering = ConnectionUiState(
+            pairingStep = PairingStep.REGISTERING,
+            inFlightPayload = payload,
+            isBusy = true,
+        )
+        val failed = ConnectionReducer.reduce(registering, ConnectionUiIntent.IncomingPairingDeepLink("bad://link"))
+        assertEquals(PairingStep.REGISTERING, failed.state.pairingStep)
+        assertEquals(payload, failed.state.inFlightPayload)
+        assertTrue(failed.state.isBusy)
+        assertTrue(failed.effects.size == 1)
+
+        val succeeded = ConnectionReducer.reduce(
+            failed.state.copy(errorMessage = "이전 오류"),
+            ConnectionUiIntent.PairingSucceeded,
+        ).state
+        assertEquals(PairingStep.PERMISSIONS, succeeded.pairingStep)
+        assertNull(succeeded.errorMessage)
+        assertNull(succeeded.inFlightPayload)
+    }
 }

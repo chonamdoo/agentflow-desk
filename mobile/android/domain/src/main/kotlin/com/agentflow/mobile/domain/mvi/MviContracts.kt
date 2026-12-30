@@ -1264,19 +1264,25 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
             ConnectionUiIntent.ClearPairingError -> Reduction(state.copy(errorMessage = null))
             is ConnectionUiIntent.IncomingPairingDeepLink -> {
                 when (val parsed = PairingUriParser.parse(intent.rawPayload)) {
-                    is PairingParseResult.Failure -> Reduction(
-                        state.copy(
-                            isBusy = false,
-                            pendingPairingConfirmation = null,
-                            inFlightPayload = null,
-                            pairingFailure = null,
-                            hostPreview = null,
-                            pairingStep = PairingStep.ENTRY,
-                            errorMessage = parsed.reason,
-                            statusMessage = null,
-                        ),
-                        listOf(ConnectionUiEffect.Notify(parsed.reason, isError = true)),
-                    )
+                    is PairingParseResult.Failure -> {
+                        val nextState = if (state.inFlightPayload != null) {
+                            state
+                        } else {
+                            state.copy(
+                                isBusy = false,
+                                pendingPairingConfirmation = null,
+                                pairingFailure = null,
+                                hostPreview = null,
+                                pairingStep = PairingStep.ENTRY,
+                                errorMessage = parsed.reason,
+                                statusMessage = null,
+                            )
+                        }
+                        Reduction(
+                            nextState,
+                            listOf(ConnectionUiEffect.Notify(parsed.reason, isError = true)),
+                        )
+                    }
                     is PairingParseResult.Success -> {
                         val payload = parsed.payload
                         val hostName = payload.primaryBaseUrl.substringAfter("://").substringBefore("/")
@@ -1353,6 +1359,7 @@ object ConnectionReducer : MviReducer<ConnectionUiState, ConnectionUiIntent, Con
                     pairingFailure = null,
                     inFlightPayload = null,
                     pairingInput = "",
+                    errorMessage = null,
                 ),
             )
             ConnectionUiIntent.FinishPairing -> Reduction(state.copy(pairingStep = PairingStep.DONE))
