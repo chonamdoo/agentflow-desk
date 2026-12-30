@@ -360,12 +360,14 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-STOP
         await (await hostStatusReady).finished();
 
         const actionsTrigger = page.getByTestId("ambient-actions");
+        const botSettingsItem = page.getByRole("menuitem", { name: "봇 설정" });
         await expect(actionsTrigger).toBeVisible();
         await actionsTrigger.click();
-        await expect(page.getByRole("menuitem", { name: "봇 설정" })).toBeVisible();
-        await expect(page.getByTestId("ambient-estop-btn")).toBeVisible();
+        await expect(actionsTrigger).toHaveAttribute("aria-expanded", "true");
+        await expect(botSettingsItem).toBeVisible();
         await page.keyboard.press("Escape");
-        await expect(page.getByTestId("ambient-estop-btn")).toHaveCount(0);
+        await expect(botSettingsItem).toHaveCount(0);
+        await expect(actionsTrigger).toHaveAttribute("aria-expanded", "false");
         await expect(actionsTrigger).toBeFocused();
 
         const estopPosts: string[] = [];
