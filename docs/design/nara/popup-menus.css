@@ -356,88 +356,112 @@
   padding-block: 12px;
 }
 
-.naraBotRoot {
-  position: fixed;
-  inset: 0;
-  z-index: 40;
-  display: flex;
-  flex-direction: column;
-  background: var(--bg);
-  color: var(--fg);
-  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
-  --h: 40px;
-  overflow: hidden;
-}
-
-.naraBotMid {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-  min-width: 0;
-  background: var(--bg);
+.naraBotHeaderHost {
+  display: flex !important;
+  align-items: center !important;
+  grid-template-columns: none !important;
+  padding-inline: 12px 8px !important;
   position: relative;
+  z-index: 3;
+  background: var(--bg);
 }
 
-.naraBotToolbar {
-  flex: none;
+.phoneheader.naraBotHeaderHost {
+  height: auto !important;
+  min-height: 52px;
+  padding: 4px 6px !important;
   border-bottom: 1px solid var(--line);
 }
 
-.naraBotHead {
-  height: 56px;
-  display: flex;
-  align-items: center;
-  gap: 0;
-  padding: 0 8px;
+.phoneheader.naraBotHeaderHost .naraBotOffline {
+  width: auto;
+  height: auto;
   min-width: 0;
+  min-height: 20px;
+  padding: 0 4px;
+  border-radius: var(--r1);
+  background: transparent;
+  box-shadow: none;
 }
 
-.naraBotHead[hidden] {
-  display: none;
-}
-
-.naraBotHead .ib {
-  width: var(--h);
-  height: var(--h);
-  min-width: var(--h);
-  min-height: var(--h);
-  padding: 0;
-  display: grid;
-  place-items: center;
-  border-radius: var(--r2);
-  color: var(--fg3);
-  flex: none;
-}
-
-.naraBotHead .ib:hover:not(:disabled),
-.naraBotHead .ib[aria-expanded="true"] {
+.phoneheader.naraBotHeaderHost .naraBotOffline:hover {
   background: var(--s2);
   color: var(--fg);
 }
 
-.naraBotHead .ib:disabled {
-  opacity: 0.38;
-  cursor: default;
+.phoneMain.naraBotPhoneMain {
+  display: flex !important;
+  flex-direction: column !important;
+  grid-template-rows: none !important;
 }
 
-.naraBotFaceWrap {
+.phoneMain.naraBotPhoneMain > .phonebody {
+  flex: 1 1 0 !important;
+  min-height: 0 !important;
+  overflow: hidden !important;
+  position: relative;
+  z-index: 1;
+}
+
+.phoneMain.naraBotPhoneMain > .phoneheader,
+.phoneMain.naraBotPhoneMain > .naraBotEvents,
+.phoneMain.naraBotPhoneMain > .naraBotConfirmHost,
+.phoneMain.naraBotPhoneMain > .phonewrite,
+.phoneMain.naraBotPhoneMain > .phonetabs {
+  flex: none !important;
+}
+
+.naraBotHeaderHost > :not(.naraBotHeaderSlot) {
+  display: none !important;
+}
+
+.naraBotHeaderSlot {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.naraBotRow {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+.naraBotRow[hidden] {
+  display: none;
+}
+
+.naraBotAction,
+.naraBotBack {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+}
+
+.naraBotBack[hidden] {
+  display: none;
+}
+
+.naraBotAvatarHost {
   display: flex;
   flex: none;
-  margin-inline: 4px 9px;
+  align-items: center;
 }
 
-.naraBotFace {
+.naraBotAvatarHost .avatar {
+  width: 24px;
+  height: 24px;
   flex: none;
-  overflow: visible;
-}
-
-.naraBotFace path {
-  fill: var(--a5);
-}
-
-.naraBotFace rect {
-  fill: var(--bg);
 }
 
 .naraBotTitle {
@@ -451,10 +475,9 @@
 
 .naraBotTitle h1 {
   margin: 0;
-  font-size: var(--t4);
+  min-width: 0;
+  font-size: var(--t3);
   font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
   color: var(--fg);
 }
 
@@ -498,52 +521,36 @@
   background: var(--s2);
 }
 
-.naraBotResults {
-  padding-left: 12px;
-  gap: 2px;
-}
-
 .naraBotSk0 {
   flex: 1;
   min-width: 0;
   display: flex;
   align-items: center;
   gap: 7px;
+  height: 36px;
   padding: 0 10px;
   border-radius: var(--r2);
   background: var(--well);
   color: var(--fg3);
-  height: 40px;
 }
 
 .naraBotSk0:focus-within {
   background: var(--s2);
 }
 
-.naraBotRoot button:focus-visible {
-  outline: 1.5px solid var(--fg3);
-  outline-offset: -1.5px;
-}
-
-.naraBotRoot .naraBotSk0 input {
+.naraBotSk0 input {
   border: 0 !important;
   outline: 0 !important;
   box-shadow: none !important;
   background: transparent !important;
   border-radius: 0 !important;
-  appearance: none;
   flex: 1;
   min-width: 0;
   width: 0;
   height: 100%;
   padding: 0;
-  font-size: 16px;
+  font-size: 14px;
   color: var(--fg);
-}
-
-.naraBotRoot .naraBotSk0 input::-webkit-search-cancel-button,
-.naraBotRoot .naraBotSk0 input::-webkit-search-decoration {
-  display: none;
 }
 
 .naraBotSk0 input::placeholder {
@@ -553,7 +560,7 @@
 
 .naraBotSk0 output {
   flex: none;
-  font-size: 13px;
+  font-size: 12px;
   color: var(--fg3);
   white-space: nowrap;
 }
@@ -564,11 +571,15 @@
 
 .naraBotEvents {
   flex: none;
+  position: relative;
+  z-index: 2;
+  background: var(--bg);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px 12px;
-  padding: 8px 16px 0;
+  gap: 2px 10px;
+  padding: 5px 14px;
+  border-bottom: 1px solid var(--line);
   font-size: var(--t1);
 }
 
@@ -585,6 +596,7 @@
   border-radius: var(--r1);
   color: var(--fg3);
   font-size: var(--t1);
+  max-width: 100%;
 }
 
 .naraBotEvents button[hidden] {
@@ -605,71 +617,25 @@
   color: var(--fg4);
 }
 
-.naraBotRunning {
-  color: var(--fg2);
-}
-
 .naraBotPending {
   color: var(--blue);
   margin-left: auto;
 }
 
-.naraBotMsgs {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 18px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-}
-
-.naraBotMe {
-  margin: 0 0 0 auto;
-  width: fit-content;
-  max-width: min(88%, 528px);
-  padding: 10px 14px;
-  border-radius: var(--r3);
-  background: var(--s2);
-  color: var(--fg);
-  font-size: var(--t4);
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-.naraBotSay {
-  display: grid;
-  grid-template-columns: 20px minmax(0, 1fr);
-  gap: 0 10px;
-  font-size: var(--t4);
-  line-height: 1.55;
-  color: var(--fg);
-  overflow-wrap: anywhere;
-}
-
-.naraBotNm {
-  font-size: var(--t2);
-  font-weight: 600;
-  color: var(--fg2);
-  line-height: 20px;
-  margin-bottom: 2px;
-}
-
-.naraBotMsgs mark {
+.historyLog mark[data-bot-hit] {
   border-radius: 3px;
   background: var(--ambs);
   color: var(--fg);
 }
 
-.naraBotMsgs mark.on {
+.historyLog mark[data-bot-hit].on {
   background: var(--amb);
   color: var(--ink);
 }
 
 .naraBotConfirmHost {
   flex: none;
-  padding: 0 12px 8px;
+  padding: 0 16px 8px;
 }
 
 .naraBotConfirmHost[hidden] {
@@ -677,24 +643,19 @@
 }
 
 .naraBotConfirm {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   border-radius: var(--r3);
   background: var(--s1);
   border: 1px solid var(--edge);
   padding: 12px 14px;
 }
 
-.naraBotConfirmTitle {
-  margin: 0 0 4px;
+.naraBotConfirm p {
+  margin: 0;
   font-weight: 600;
-  font-size: var(--t3);
   color: var(--fg);
-}
-
-.naraBotConfirmDesc {
-  margin: 0 0 10px;
-  font-size: var(--t2);
-  color: var(--fg3);
-  line-height: 1.45;
 }
 
 .naraBotConfirmActions {
@@ -703,154 +664,12 @@
   gap: 8px;
 }
 
-.naraBotConfirmBtn {
-  min-height: 32px;
-  padding: 0 12px;
-  border-radius: var(--r2);
-  background: var(--s2);
-  color: var(--fg);
-  font-size: var(--t2);
-  font-weight: 500;
-}
-
-.naraBotConfirmBtn.primary {
-  background: var(--solid);
-  color: var(--ink);
-  font-weight: 600;
-}
-
-.naraBotConfirmBtn.danger {
-  background: var(--red);
-  color: var(--ink);
-  font-weight: 600;
-}
-
-.naraBotFoot {
-  flex: none;
-  padding: 0 12px 12px;
-}
-
-.naraBotComp {
-  background: var(--lift);
-  border-radius: var(--sz-composer-radius, var(--r4));
-  padding: 10px 12px 8px;
-}
-
-.naraBotRoot .naraBotComp textarea {
-  display: block;
-  width: 100%;
-  resize: none;
-  border: 0 !important;
-  outline: 0 !important;
-  box-shadow: none !important;
-  background: transparent !important;
-  border-radius: 0 !important;
-  appearance: none;
-  caret-color: var(--fg);
-  min-height: 30px;
-  max-height: 100px;
-  overflow-y: auto;
-  padding: 0 4px;
-  font-size: var(--t4);
-  line-height: 1.45;
-  color: var(--fg);
-}
-
-.naraBotComp textarea::placeholder {
-  color: var(--fg4);
-  opacity: 1;
-}
-
-.naraBotBar {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  margin-top: 4px;
-}
-
-.naraBotBar .ib {
-  width: 34px;
-  height: 34px;
-  min-width: 34px;
-  min-height: 34px;
-  padding: 0;
-  display: grid;
-  place-items: center;
-  border-radius: var(--r2);
-  color: var(--fg3);
-  flex: none;
-}
-
-.naraBotBar .ib:hover:not(:disabled) {
-  background: var(--s2);
-  color: var(--fg);
-}
-
-.naraBotTo {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  height: 34px;
-  min-height: 34px;
-  padding: 0 8px;
-  border-radius: var(--r2);
-  color: var(--fg2);
-  font-size: var(--t2);
-}
-
-.naraBotTo:hover {
-  background: var(--s2);
-}
-
-.naraBotTn {
-  display: flex;
-  gap: 6px;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-}
-
-.naraBotTn b {
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.naraBotTn i {
-  font-style: normal;
-  color: var(--fg3);
-  flex: none;
-}
-
-.naraBotSend {
-  width: 36px;
-  height: 36px;
-  min-width: 36px;
-  min-height: 36px;
-  padding: 0;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  background: var(--solid);
-  color: var(--ink);
-  margin-left: 4px;
-  flex: none;
-}
-
-.naraBotSend:disabled {
-  background: var(--s2);
-  color: var(--fg4);
-  cursor: default;
-}
-
 .naraBotStatus {
-  position: absolute;
+  position: fixed;
   bottom: 12px;
   left: 50%;
   transform: translateX(-50%);
-  max-width: calc(100% - 24px);
+  max-width: calc(100vw - 24px);
   border-radius: var(--r2);
   background: var(--solid);
   color: var(--ink);
@@ -859,7 +678,23 @@
   text-overflow: ellipsis;
   font-size: 12px;
   padding: 6px 12px;
-  z-index: 60;
+  z-index: 120;
+}
+
+.naraBotHeaderSlot[data-phone="1"] .naraBotAction,
+.naraBotHeaderSlot[data-phone="1"] .naraBotBack {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.naraBotHeaderSlot[data-android="1"] .naraBotAction,
+.naraBotHeaderSlot[data-android="1"] .naraBotBack {
+  width: 48px;
+  height: 48px;
+  min-width: 48px;
+  min-height: 48px;
 }
 
 @media (max-width: 653px) {
@@ -867,20 +702,15 @@
     flex-direction: column;
     align-items: flex-start;
     gap: 1px;
-    line-height: 1.25;
+    line-height: 1.2;
   }
 
   .naraBotTitle h1 {
     max-width: 100%;
   }
 
-  .naraBotFaceWrap {
-    margin-left: 2px;
-  }
-
-  .naraBotMsgs {
-    padding: 14px 12px;
-    gap: 14px;
+  .naraBotEvents {
+    padding: 4px 12px;
   }
 }
 
@@ -892,102 +722,32 @@
   .naraBotSk0 {
     padding-inline: 8px;
   }
-
-  .naraBotSk0 input {
-    font-size: 14px;
-  }
-
-  .naraBotResults {
-    padding-inline: 8px 4px;
-  }
-
-  .naraBotTn b {
-    display: none;
-  }
 }
 
 @media (max-height: 360px) {
-  .naraBotHead {
-    height: 48px;
+  .phoneheader.naraBotHeaderHost {
+    min-height: 44px;
+    padding: 2px 4px !important;
   }
 
   .naraBotEvents {
-    padding: 4px 12px 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 2px 10px;
+    gap: 0 10px;
   }
 
-  .naraBotMsgs {
-    padding: 10px 12px;
-    gap: 10px;
+  .naraBotEvents button {
+    white-space: nowrap;
+    flex: none;
+    min-height: 24px !important;
+    height: 24px !important;
+    padding: 0 4px !important;
   }
 
-  .naraBotFoot {
-    padding: 0 8px 8px;
-  }
-
-  .naraBotComp {
-    padding: 6px 10px;
-  }
-
-  .naraBotComp textarea {
-    min-height: 24px;
-    font-size: 14px;
-  }
-}
-
-.naraBotRoot[data-phone="1"] {
-  --h: 44px;
-}
-
-.naraBotRoot[data-phone="1"] .naraBotBar .ib,
-.naraBotRoot[data-phone="1"] .naraBotSend,
-.naraBotRoot[data-phone="1"] .naraBotTo,
-.naraBotRoot[data-phone="1"] .naraBotConfirmBtn {
-  min-height: 44px;
-}
-
-.naraBotRoot[data-phone="1"] .naraBotBar .ib,
-.naraBotRoot[data-phone="1"] .naraBotSend {
-  min-width: 44px;
-  width: 44px;
-  height: 44px;
-}
-
-.naraBotRoot[data-android="1"] {
-  --h: 48px;
-}
-
-.naraBotRoot[data-android="1"] .naraBotBar .ib,
-.naraBotRoot[data-android="1"] .naraBotSend,
-.naraBotRoot[data-android="1"] .naraBotTo,
-.naraBotRoot[data-android="1"] .naraBotConfirmBtn {
-  min-height: 48px;
-}
-
-.naraBotRoot[data-android="1"] .naraBotBar .ib,
-.naraBotRoot[data-android="1"] .naraBotSend {
-  min-width: 48px;
-  width: 48px;
-  height: 48px;
-}
-
-@media (max-height: 360px) {
-  .naraBotRoot[data-phone="1"] .naraBotHead {
-    height: 48px;
-  }
-
-  .naraBotRoot[data-android="1"] .naraBotHead {
-    height: 52px;
-  }
-
-  .naraBotRoot[data-phone="1"] .naraBotSk0 {
-    height: 38px;
-  }
-
-  .naraBotRoot[data-phone="1"] .naraBotFoot {
-    padding: 0 8px 6px;
-  }
-
-  .naraBotRoot[data-phone="1"] .naraBotComp {
-    padding: 4px 8px;
+  .phoneMain.naraBotPhoneMain > .phonebody .historyHead {
+    padding-block: 2px;
+    min-height: 26px;
   }
 }

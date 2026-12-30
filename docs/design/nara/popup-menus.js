@@ -1,5 +1,5 @@
 (() => {
-  const SCREENS = new Set(["menuBot", "menuThread", "menuProject", "menuMessage", "firstProject", "botHeader"]);
+  const SCREENS = new Set(["menuBot", "menuThread", "menuProject", "menuMessage", "firstProject"]);
   const VIEWPORT_PAD = 8;
 
   let isPhone = false;
@@ -402,35 +402,14 @@
       const pt = r ? { x: r.left, y: r.bottom + 4 } : null;
       openMenu("bot", trigger, pt, opts || null);
     };
-    if (!SCREENS.has(screen)) return;
+    if (!SCREENS.has(screen) && params.get("botHeader") !== "1") return;
 
-    const icon = (name, size = 20) => {
-      if (window.NaraIcons && typeof window.NaraIcons.icon === "function") {
-        return window.NaraIcons.icon(name, size);
-      }
-      const paths = {
-        back: "M19 12H5m6-6-6 6 6 6",
-        search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14Zm5-2 4 4",
-        dots: "M6 12h.01M12 12h.01M18 12h.01",
-        d: "m6 9.500 6 6 6-6",
-        r: "m9.500 6 6 6-6 6",
-        x: "m6 6 12 12M18 6 6 18",
-        warn: "M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16ZM12 8.500v4.500M12 16h.01",
-        plus: "M12 5v14M5 12h14",
-        mic: "M12 15a3 3 0 0 0 3-3V7a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3Zm-6-3a6 6 0 0 0 12 0m-6 6v3",
-        up: "M12 19V6m-6 6 6-6 6 6",
-      };
-      const sw = name === "dots" ? (size < 18 ? 2.7 : 2.2275) : (size < 18 ? 2 : 1.65);
-      return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[name] || ""}"/></svg>`;
-    };
-
-    const faceSvg = size =>
-      `<svg class="naraBotFace" width="${size}" height="${size}" viewBox="0 0 100 100" aria-hidden="true"><path d="M31 25a21 21 0 0 1 38-6 19 19 0 0 1 19 25 20 20 0 0 1-9 36 23 23 0 0 1-33 7 22 22 0 0 1-33-14 21 21 0 0 1 4-31 20 20 0 0 1 14-17z"/><rect x="30" y="40" width="17" height="11" rx="5.5"/><rect x="54" y="35" width="15.5" height="10" rx="5"/></svg>`;
-
-    const renderBotHeaderScreen = () => {
-      const botName = params.get("botName") || "딥 드릴";
+    const mountBotHeader = () => {
+      const icon = (name, size = 18) => NaraIcons.icon(name, size);
+      const botName = params.get("botName") || "한결";
       const initialView = params.get("botView") || "normal";
-      const initialQuery = params.get("botQuery") ?? (initialView === "searching" ? "점검" : "");
+      const initialQuery = params.get("botQuery") ?? (initialView === "searching" ? "위치" : "");
+      const initialDraft = params.get("botDraft") ?? "이번 주 변경 사항도 포함해 줘.";
       const parsedBoard = Number.parseInt(params.get("botBoard") || "0", 10);
       const state = {
         searching: initialView === "searching",
@@ -446,52 +425,45 @@
         confirm: null,
         activeHit: 0,
         savedScrollTop: 0,
+        draftSeeded: false,
+        initialOpened: false,
+        boundHead: null,
+        boundLog: null,
+        statusTimer: null,
       };
-      const themeName = params.get("theme") === "light" ? "light" : "dark";
-      const sampleTurns = [
-        { role: "me", text: "이번 주 점검할 항목을 정리해 줘." },
-        { role: "bot", text: "먼저 변경 파일을 확인하고 점검하겠습니다." },
-        { role: "me", text: "오프라인 상태에서도 초안은 그대로 남아야 해." },
-        { role: "bot", text: "네, 연결이 끊겨도 작성 중인 초안과 원형 전송 버튼 자리는 그대로 유지합니다." },
-        { role: "me", text: "검색을 닫으면 이전 위치와 초점으로 돌아오는지도 점검해 줘." },
-        { role: "bot", text: "검색을 열고 Enter와 Shift+Enter로 결과를 오간 뒤 Esc나 닫기로 이전 위치와 찾기 버튼 초점을 복원합니다." },
-      ];
+      const josa = () => {
+        const ch = botName.charCodeAt(botName.length - 1) - 44032;
+        return ch >= 0 && ch < 11172 ? (ch % 28 ? "을" : "를") : "을";
+      };
 
-      const root = document.createElement("div");
-      root.className = "naraBotRoot";
-      root.dataset.testid = "screen-botHeader";
-      if (isPhone) root.dataset.phone = "1";
-      if (isAndroid) root.dataset.android = "1";
+      const slot = document.createElement("div");
+      slot.className = "naraBotHeaderSlot";
+      slot.dataset.testid = "screen-botHeader";
+      if (isPhone) slot.dataset.phone = "1";
+      if (isAndroid) slot.dataset.android = "1";
 
-      const mid = document.createElement("div");
-      mid.className = "naraBotMid";
-
-      const toolbar = document.createElement("div");
-      toolbar.className = "naraBotToolbar";
-
-      const head = document.createElement("header");
-      head.className = "naraBotHead";
-      head.dataset.part = "head";
-
+      const normalRow = document.createElement("div");
+      normalRow.className = "naraBotRow";
       const backBtn = document.createElement("button");
       backBtn.type = "button";
-      backBtn.className = "ib naraBotBack";
-      backBtn.disabled = !isPhone;
+      backBtn.className = "icon naraBotBack";
       backBtn.setAttribute("aria-label", "뒤로");
       backBtn.title = "뒤로";
-      backBtn.innerHTML = icon("back", 20);
+      backBtn.innerHTML = icon("back", 18);
 
-      const faceWrap = document.createElement("span");
-      faceWrap.className = "naraBotFaceWrap";
-      faceWrap.innerHTML = faceSvg(26);
+      const avatarHost = document.createElement("span");
+      avatarHost.className = "naraBotAvatarHost";
+      avatarHost.setAttribute("aria-hidden", "true");
 
       const titleBox = document.createElement("div");
       titleBox.className = "naraBotTitle";
       const titleEl = document.createElement("h1");
+      titleEl.className = "cut";
       titleEl.textContent = botName;
+      titleEl.title = botName;
       const headOfflineBtn = document.createElement("button");
       headOfflineBtn.type = "button";
-      headOfflineBtn.className = "naraBotOffline naraBotHeadOffline";
+      headOfflineBtn.className = "naraBotOffline";
       headOfflineBtn.dataset.testid = "bot-header-offline-btn";
       headOfflineBtn.setAttribute("aria-label", "오프라인, 다시 연결");
       headOfflineBtn.title = "오프라인 · 눌러서 다시 연결";
@@ -503,32 +475,32 @@
 
       const findBtn = document.createElement("button");
       findBtn.type = "button";
-      findBtn.className = "ib naraBotFind";
+      findBtn.className = "icon naraBotAction";
       findBtn.dataset.testid = "bot-header-search-btn";
       findBtn.setAttribute("aria-label", "대화에서 찾기");
       findBtn.title = "대화에서 찾기";
-      findBtn.innerHTML = icon("search", 20);
+      findBtn.innerHTML = icon("search", 18);
 
       const menuBtn = document.createElement("button");
       menuBtn.type = "button";
-      menuBtn.className = "ib naraBotMenuBtn";
+      menuBtn.className = "icon naraBotAction";
       menuBtn.dataset.testid = "bot-header-menu-btn";
       menuBtn.setAttribute("aria-label", "봇 메뉴");
       menuBtn.title = "봇 메뉴";
       menuBtn.setAttribute("aria-haspopup", "menu");
       menuBtn.setAttribute("aria-expanded", "false");
-      menuBtn.innerHTML = icon("dots", 20);
+      menuBtn.innerHTML = icon("dots", 18);
 
-      head.append(backBtn, faceWrap, titleBox, findBtn, menuBtn);
+      normalRow.append(backBtn, avatarHost, titleBox, findBtn, menuBtn);
 
-      const searchHead = document.createElement("header");
-      searchHead.className = "naraBotHead naraBotResults";
-      searchHead.dataset.testid = "bot-header-search-bar";
-      searchHead.setAttribute("aria-label", "대화 내 검색");
+      const searchRow = document.createElement("div");
+      searchRow.className = "naraBotRow naraBotSearchRow";
+      searchRow.dataset.testid = "bot-header-search-bar";
+      searchRow.setAttribute("aria-label", "대화 내 검색");
 
       const searchWell = document.createElement("div");
       searchWell.className = "naraBotSk0";
-      searchWell.innerHTML = icon("search", 17);
+      searchWell.innerHTML = icon("search", 16);
       const searchInput = document.createElement("input");
       searchInput.type = "text";
       searchInput.inputMode = "search";
@@ -545,30 +517,30 @@
 
       const prevBtn = document.createElement("button");
       prevBtn.type = "button";
-      prevBtn.className = "ib naraBotPrev";
+      prevBtn.className = "icon naraBotAction naraBotPrev";
       prevBtn.dataset.testid = "bot-header-search-prev";
       prevBtn.setAttribute("aria-label", "이전 결과");
       prevBtn.title = "이전 결과";
-      prevBtn.innerHTML = icon("d", 20);
+      prevBtn.innerHTML = icon("d", 18);
 
       const nextBtn = document.createElement("button");
       nextBtn.type = "button";
-      nextBtn.className = "ib naraBotNext";
+      nextBtn.className = "icon naraBotAction";
       nextBtn.dataset.testid = "bot-header-search-next";
       nextBtn.setAttribute("aria-label", "다음 결과");
       nextBtn.title = "다음 결과";
-      nextBtn.innerHTML = icon("d", 20);
+      nextBtn.innerHTML = icon("d", 18);
 
       const exitBtn = document.createElement("button");
       exitBtn.type = "button";
-      exitBtn.className = "ib naraBotExit";
+      exitBtn.className = "icon naraBotAction";
       exitBtn.dataset.testid = "bot-header-search-close";
       exitBtn.setAttribute("aria-label", "검색 닫기");
       exitBtn.title = "검색 닫기";
-      exitBtn.innerHTML = icon("x", 20);
+      exitBtn.innerHTML = icon("x", 18);
 
-      searchHead.append(searchWell, prevBtn, nextBtn, exitBtn);
-      toolbar.append(head, searchHead);
+      searchRow.append(searchWell, prevBtn, nextBtn, exitBtn);
+      slot.append(normalRow, searchRow);
 
       const events = document.createElement("div");
       events.className = "naraBotEvents";
@@ -576,7 +548,7 @@
 
       const eventsOfflineBtn = document.createElement("button");
       eventsOfflineBtn.type = "button";
-      eventsOfflineBtn.className = "naraBotOffline naraBotEventsOffline";
+      eventsOfflineBtn.className = "naraBotOffline";
       eventsOfflineBtn.dataset.testid = "bot-header-events-offline";
       eventsOfflineBtn.setAttribute("aria-label", "오프라인, 다시 연결");
       eventsOfflineBtn.title = "오프라인 · 눌러서 다시 연결";
@@ -586,107 +558,24 @@
       noticeBtn.type = "button";
       noticeBtn.className = "naraBotNotice";
       noticeBtn.dataset.testid = "bot-header-device-warning";
-      noticeBtn.innerHTML = `${icon("warn", 15)}<span>MacBook Pro가 바빠요 <em>CPU 96%</em></span>${icon("r", 15)}`;
+      noticeBtn.innerHTML = `${icon("warn", 14)}<span class="cut">MacBook Pro가 바빠요 <em>CPU 96%</em></span>${icon("r", 14)}`;
 
       const runningBtn = document.createElement("button");
       runningBtn.type = "button";
-      runningBtn.className = "naraBotRunning";
       runningBtn.dataset.testid = "bot-header-running";
-      runningBtn.innerHTML = `진행 중 1`;
+      runningBtn.textContent = "진행 중 1";
 
       const pendingBtn = document.createElement("button");
       pendingBtn.type = "button";
       pendingBtn.className = "naraBotPending";
       pendingBtn.dataset.testid = "bot-header-pending";
-      pendingBtn.innerHTML = `확인 필요 1 ${icon("r", 15)}`;
+      pendingBtn.innerHTML = `확인 필요 1 ${icon("r", 14)}`;
 
       events.append(eventsOfflineBtn, noticeBtn, runningBtn, pendingBtn);
-
-      const msgs = document.createElement("div");
-      msgs.className = "naraBotMsgs";
-      msgs.dataset.testid = "bot-header-messages";
-
-      const msgTextNodes = sampleTurns.map(turn => {
-        if (turn.role === "me") {
-          const p = document.createElement("p");
-          p.className = "naraBotMe";
-          p.dataset.part = "msg";
-          const span = document.createElement("span");
-          span.textContent = turn.text;
-          p.append(span);
-          msgs.append(p);
-          return { el: span, text: turn.text };
-        }
-        const wrap = document.createElement("div");
-        wrap.className = "naraBotSay";
-        wrap.dataset.part = "msg";
-        const avatar = document.createElement("span");
-        avatar.innerHTML = faceSvg(20);
-        const body = document.createElement("div");
-        const nm = document.createElement("div");
-        nm.className = "naraBotNm";
-        nm.textContent = botName;
-        const span = document.createElement("span");
-        span.textContent = turn.text;
-        body.append(nm, span);
-        wrap.append(avatar, body);
-        msgs.append(wrap);
-        return { el: span, text: turn.text };
-      });
 
       const confirmHost = document.createElement("div");
       confirmHost.className = "naraBotConfirmHost";
       confirmHost.hidden = true;
-
-      const foot = document.createElement("div");
-      foot.className = "naraBotFoot";
-      const comp = document.createElement("div");
-      comp.className = "naraBotComp";
-      comp.dataset.part = "input";
-      comp.dataset.theme = themeName;
-      comp.dataset.testid = "bot-header-composer";
-
-      const draftInput = document.createElement("textarea");
-      draftInput.setAttribute("aria-label", "메시지");
-      draftInput.placeholder = "메시지";
-      draftInput.rows = 1;
-      draftInput.dataset.testid = "bot-header-draft";
-      draftInput.value = "이번 주 변경 사항도 포함해 줘.";
-
-      const bar = document.createElement("div");
-      bar.className = "naraBotBar";
-
-      const attachBtn = document.createElement("button");
-      attachBtn.type = "button";
-      attachBtn.className = "ib";
-      attachBtn.setAttribute("aria-label", "붙이기");
-      attachBtn.innerHTML = icon("plus", 20);
-
-      const grow = document.createElement("span");
-      grow.className = "grow";
-
-      const toBtn = document.createElement("button");
-      toBtn.type = "button";
-      toBtn.className = "naraBotTo";
-      toBtn.setAttribute("aria-label", `받는 이와 모델: ${botName}, 자동`);
-      toBtn.innerHTML = `${faceSvg(16)}<span class="naraBotTn"><b>${botName}</b><i>자동</i></span>`;
-
-      const micBtn = document.createElement("button");
-      micBtn.type = "button";
-      micBtn.className = "ib";
-      micBtn.setAttribute("aria-label", "말하기");
-      micBtn.innerHTML = icon("mic", 20);
-
-      const sendBtn = document.createElement("button");
-      sendBtn.type = "button";
-      sendBtn.className = "send naraBotSend";
-      sendBtn.dataset.testid = "bot-header-send";
-      sendBtn.setAttribute("aria-label", "보내기");
-      sendBtn.innerHTML = icon("up", 20);
-
-      bar.append(attachBtn, grow, toBtn, micBtn, sendBtn);
-      comp.append(draftInput, bar);
-      foot.append(comp);
 
       statusEl = document.createElement("div");
       statusEl.className = "naraBotStatus";
@@ -694,22 +583,33 @@
       statusEl.setAttribute("aria-live", "polite");
       statusEl.hidden = true;
 
-      mid.append(toolbar, events, msgs, confirmHost, foot, statusEl);
-      root.append(mid);
-      document.body.append(root);
-
-      let statusTimer = null;
       const showToast = msg => {
         statusEl.textContent = msg;
         statusEl.hidden = false;
-        if (statusTimer) clearTimeout(statusTimer);
-        statusTimer = setTimeout(() => { statusEl.hidden = true; }, 1800);
+        if (!statusEl.isConnected) document.body.append(statusEl);
+        if (state.statusTimer) clearTimeout(state.statusTimer);
+        state.statusTimer = setTimeout(() => { statusEl.hidden = true; }, 1800);
+      };
+
+      const getComposer = () => document.querySelector("[data-part=input]");
+      const getDraftEl = () => document.querySelector("[data-part=input] textarea");
+      const getSendBtn = () => document.querySelector("[data-part=input] .send, [data-part=input] button[aria-label='보내기']");
+      const getLogEl = () => document.querySelector(".historyLog, .scroll");
+
+      const syncSendLock = () => {
+        const ta = getDraftEl();
+        const sendBtn = getSendBtn();
+        if (ta) ta.disabled = state.archived;
+        if (!sendBtn) return;
+        const canSend = !state.offline && !state.readOnly && !state.archived && Boolean(ta && ta.value.trim().length > 0);
+        sendBtn.disabled = !canSend;
       };
 
       const syncChrome = () => {
-        root.classList.toggle("searching", state.searching);
-        head.hidden = state.searching;
-        searchHead.hidden = !state.searching;
+        normalRow.hidden = state.searching;
+        searchRow.hidden = !state.searching;
+        const compactPhone = Boolean(state.boundHead && state.boundHead.classList.contains("phoneheader"));
+        backBtn.hidden = !compactPhone;
         headOfflineBtn.hidden = !state.offline || state.searching;
         eventsOfflineBtn.hidden = !state.offline || !state.searching;
         noticeBtn.hidden = !state.warning;
@@ -729,32 +629,56 @@
           stateBadge.textContent = "";
           stateBadge.hidden = true;
         }
-        const canSend = !state.offline && !state.readOnly && !state.archived && draftInput.value.trim().length > 0;
-        sendBtn.disabled = !canSend;
-        draftInput.disabled = state.archived;
+        syncSendLock();
+      };
+
+      const clearMarks = log => {
+        if (!log) return;
+        const marks = [...log.querySelectorAll("mark[data-bot-hit]")];
+        for (const m of marks) {
+          const p = m.parentNode;
+          if (!p) continue;
+          p.replaceChild(document.createTextNode(m.textContent || ""), m);
+          p.normalize();
+        }
       };
 
       const renderMatches = (delta = 0, scrollActive = false) => {
+        const log = getLogEl();
+        clearMarks(log);
         const q = state.searching ? searchInput.value.trim().toLocaleLowerCase() : "";
         const hits = [];
-        for (const item of msgTextNodes) {
-          item.el.replaceChildren();
-          if (!q) {
-            item.el.append(item.text);
-            continue;
+        if (log && q) {
+          const scope = log.querySelector("article") || log;
+          const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT, {
+            acceptNode: node => {
+              const val = node.nodeValue || "";
+              if (!val.trim()) return NodeFilter.FILTER_REJECT;
+              const p = node.parentElement;
+              if (!p || p.closest("script, style, button, svg, mark, .sr-only, .historyHead")) return NodeFilter.FILTER_REJECT;
+              return val.toLocaleLowerCase().includes(q) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+            },
+          });
+          const targets = [];
+          while (walker.nextNode()) targets.push(walker.currentNode);
+          for (const node of targets) {
+            const text = node.nodeValue || "";
+            const lower = text.toLocaleLowerCase();
+            const frag = document.createDocumentFragment();
+            let pos = 0;
+            let idx;
+            while ((idx = lower.indexOf(q, pos)) >= 0) {
+              if (idx > pos) frag.append(text.slice(pos, idx));
+              const mk = document.createElement("mark");
+              mk.dataset.botHit = "1";
+              mk.textContent = text.slice(idx, idx + q.length);
+              frag.append(mk);
+              hits.push(mk);
+              pos = idx + q.length;
+            }
+            if (pos < text.length) frag.append(text.slice(pos));
+            node.parentNode.replaceChild(frag, node);
           }
-          const lower = item.text.toLocaleLowerCase();
-          let pos = 0;
-          let idx;
-          while ((idx = lower.indexOf(q, pos)) >= 0) {
-            item.el.append(item.text.slice(pos, idx));
-            const mark = document.createElement("mark");
-            mark.textContent = item.text.slice(idx, idx + q.length);
-            item.el.append(mark);
-            hits.push(mark);
-            pos = idx + q.length;
-          }
-          item.el.append(item.text.slice(pos));
         }
         const count = hits.length;
         state.activeHit = count ? (state.activeHit + count + delta) % count : 0;
@@ -785,43 +709,36 @@
         box.dataset.testid = kind === "archive" ? "bot-header-archive-confirm" : "bot-header-pause-confirm";
 
         const title = document.createElement("p");
-        title.className = "naraBotConfirmTitle";
-        const josa = (() => {
-          const ch = botName.charCodeAt(botName.length - 1) - 44032;
-          return ch >= 0 && ch < 11172 ? (ch % 28 ? "을" : "를") : "을";
-        })();
-        title.textContent = kind === "archive" ? `${botName}${josa} 삭제할까요?` : `${botName}${josa} 일시 정지할까요?`;
+        title.textContent = kind === "archive" ? `${botName}${josa()} 삭제할까요?` : `${botName}${josa()} 일시 정지할까요?`;
         box.append(title);
-
         if (kind === "archive") {
-          const body = document.createElement("p");
-          body.className = "naraBotConfirmDesc";
+          const body = document.createElement("small");
           body.textContent = "목록에서 사라지지만 대화와 기억은 남아요. 이 봇이 답하고 있는 그룹 대화가 멈추고, 대기 중인 요청은 거절돼요.";
           box.append(body);
         }
 
         const actions = document.createElement("div");
-        actions.className = "naraBotConfirmActions";
+        actions.className = "bar naraBotConfirmActions";
         const cancelBtn = document.createElement("button");
         cancelBtn.type = "button";
-        cancelBtn.className = "naraBotConfirmBtn";
         cancelBtn.dataset.testid = kind === "archive" ? "bot-header-archive-cancel" : "bot-header-pause-cancel";
         cancelBtn.textContent = "취소";
         cancelBtn.addEventListener("click", () => closeConfirm(true));
 
         const submitBtn = document.createElement("button");
         submitBtn.type = "button";
-        submitBtn.className = kind === "archive" ? "naraBotConfirmBtn danger" : "naraBotConfirmBtn primary";
+        submitBtn.className = "primary";
+        if (kind === "archive") submitBtn.style.background = "var(--red)";
         submitBtn.dataset.testid = kind === "archive" ? "bot-header-archive-submit" : "bot-header-pause-submit";
         submitBtn.textContent = kind === "archive" ? "봇 삭제" : "봇 일시 정지";
         submitBtn.addEventListener("click", () => {
           if (state.readOnly || state.archived) return;
           if (kind === "archive") {
             state.archived = true;
-            showToast(`${botName}${josa} 보관하고 목록에서 제외했습니다.`);
+            showToast(`${botName}${josa()} 보관하고 목록에서 제외했습니다.`);
           } else {
             state.paused = true;
-            showToast(`${botName}${josa} 일시 정지했어요.`);
+            showToast(`${botName}${josa()} 일시 정지했어요.`);
           }
           closeConfirm(true);
           syncChrome();
@@ -837,8 +754,9 @@
       const setSearch = active => {
         if (active === state.searching) return;
         closeMenu(false);
+        const log = getLogEl();
         if (active) {
-          state.savedScrollTop = msgs.scrollTop;
+          state.savedScrollTop = log ? log.scrollTop : 0;
           state.searching = true;
           state.activeHit = 0;
           syncChrome();
@@ -849,7 +767,7 @@
           state.activeHit = 0;
           syncChrome();
           renderMatches(0, false);
-          msgs.scrollTop = state.savedScrollTop;
+          if (log) log.scrollTop = state.savedScrollTop;
           findBtn.focus({ preventScroll: true });
         }
       };
@@ -870,15 +788,15 @@
           onApproval: next => {
             if (state.readOnly || state.archived) return;
             state.approval = next;
-            const labels = { always: "매번 확인", risky: "위험할 때만 확인", direct: "바로 실행" };
-            showToast(`확인 기준: ${labels[next]}`);
+            const map = { always: "매번 확인", risky: "위험할 때만 확인", direct: "바로 실행" };
+            showToast(`확인 기준: ${map[next]}`);
           },
           onTogglePause: () => {
             if (state.readOnly || state.archived) return;
             if (state.paused) {
               state.paused = false;
               syncChrome();
-              showToast(`${botName} 재개했어요.`);
+              showToast(`${botName}${josa()} 재개했어요.`);
               return;
             }
             openConfirm("pause");
@@ -894,15 +812,9 @@
         });
         if (openMenuEl) {
           const boardItem = openMenuEl.querySelector("[data-item-id=bot-board]");
-          if (boardItem) {
-            boardItem.addEventListener("click", () => {
-              showToast(state.boardCount ? `작업 보드 ${state.boardCount}건 열기 (시안)` : "작업 보드 0건 · 메뉴에서만 접근");
-            });
-          }
+          if (boardItem) boardItem.addEventListener("click", () => showToast(state.boardCount ? `작업 보드 ${state.boardCount}건 (시안)` : "작업 보드 0건 · 메뉴에만 표시"));
           const copyItem = openMenuEl.querySelector("[data-item-id=bot-copy-id]");
-          if (copyItem) {
-            copyItem.addEventListener("click", () => showToast("봇 ID 복사 (시안)"));
-          }
+          if (copyItem) copyItem.addEventListener("click", () => showToast("봇 ID 복사 (시안)"));
         }
       };
 
@@ -919,8 +831,8 @@
         syncChrome();
         showToast("기기 상태를 확인하고 경고를 해제했어요 (시안).");
       });
-      runningBtn.addEventListener("click", () => showToast("진행 중인 작업 1건 (시안)"));
-      pendingBtn.addEventListener("click", () => showToast("확인 필요한 일 1건 (시안)"));
+      runningBtn.addEventListener("click", () => showToast("진행 중 1건 (시안)"));
+      pendingBtn.addEventListener("click", () => showToast("확인 필요 1건 (시안)"));
       backBtn.addEventListener("click", () => showToast("봇 목록으로 이동 (시안)"));
       findBtn.addEventListener("click", () => setSearch(true));
       exitBtn.addEventListener("click", () => setSearch(false));
@@ -941,17 +853,17 @@
         if (openMenuEl) closeMenu(true);
         else openHeaderMenu(null);
       });
-      head.addEventListener("contextmenu", event => {
+      normalRow.addEventListener("contextmenu", event => {
         event.preventDefault();
         openHeaderMenu({ x: event.clientX, y: event.clientY });
       });
-      head.addEventListener("keydown", event => {
+      normalRow.addEventListener("keydown", event => {
         if ((event.shiftKey && event.key === "F10") || event.key === "ContextMenu") {
           event.preventDefault();
           openHeaderMenu(null);
         }
       });
-      head.addEventListener("touchstart", event => {
+      normalRow.addEventListener("touchstart", event => {
         if (longPressTimer) clearTimeout(longPressTimer);
         const t = event.touches[0];
         longPressTimer = setTimeout(() => {
@@ -965,20 +877,11 @@
           longPressTimer = null;
         }
       };
-      head.addEventListener("touchend", clearHeadLP, { passive: true });
-      head.addEventListener("touchmove", clearHeadLP, { passive: true });
-      head.addEventListener("touchcancel", clearHeadLP, { passive: true });
+      normalRow.addEventListener("touchend", clearHeadLP, { passive: true });
+      normalRow.addEventListener("touchmove", clearHeadLP, { passive: true });
+      normalRow.addEventListener("touchcancel", clearHeadLP, { passive: true });
 
-      draftInput.addEventListener("input", syncChrome);
-      attachBtn.addEventListener("click", () => showToast("파일 붙이기 (시안)"));
-      toBtn.addEventListener("click", () => showToast(`${botName} · 자동 모델 (시안)`));
-      micBtn.addEventListener("click", () => showToast("말하면 글로 적어요 (시안)"));
-      sendBtn.addEventListener("click", () => {
-        if (sendBtn.disabled) return;
-        showToast("시안에서는 보내지 않고 초안을 유지해요.");
-      });
-
-      root.addEventListener("keydown", event => {
+      document.addEventListener("keydown", event => {
         if (event.key === "Escape" && !event.isComposing) {
           if (state.confirm) {
             event.preventDefault();
@@ -994,26 +897,76 @@
             setSearch(false);
           }
         }
-      });
+      }, true);
 
+      const attach = () => {
+        const head = document.querySelector(".stage > .titlebar, .phoneMain > .phoneheader");
+        const log = getLogEl();
+        const comp = getComposer();
+        if (!head || !log || !comp) return false;
+
+        if (state.boundHead !== head) {
+          if (state.boundHead) {
+            state.boundHead.classList.remove("naraBotHeaderHost");
+            state.boundHead.parentElement?.classList.remove("naraBotPhoneMain");
+          }
+          state.boundHead = head;
+          head.classList.add("naraBotHeaderHost");
+          if (head.classList.contains("phoneheader")) head.parentElement?.classList.add("naraBotPhoneMain");
+          head.append(slot);
+          head.after(events);
+        }
+        if (!avatarHost.childElementCount) {
+          const av = log.querySelector(".avatar.preset");
+          if (av) avatarHost.append(av.cloneNode(true));
+        }
+        const compSlot = comp.classList.contains("phonewrite") ? comp : (comp.closest(".compose") || comp);
+        if (confirmHost.nextElementSibling !== compSlot) {
+          compSlot.before(confirmHost);
+        }
+        if (!state.draftSeeded) {
+          const ta = getDraftEl();
+          if (ta) {
+            state.draftSeeded = true;
+            if (!ta.value && initialDraft) {
+              const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+              setter.call(ta, initialDraft);
+              ta.dispatchEvent(new Event("input", { bubbles: true }));
+            }
+            ta.addEventListener("input", () => requestAnimationFrame(syncSendLock));
+          }
+        }
+        syncChrome();
+        if (state.boundLog !== log || !state.initialOpened) {
+          state.boundLog = log;
+          state.savedScrollTop = log.scrollTop;
+          if (state.searching) renderMatches(0, !state.initialOpened);
+        }
+        if (!state.initialOpened) {
+          state.initialOpened = true;
+          if (initialView === "searching") requestAnimationFrame(() => searchInput.focus({ preventScroll: true }));
+          else if (initialView === "menu") requestAnimationFrame(() => openHeaderMenu(null));
+        }
+        return true;
+      };
+
+      const mo = new MutationObserver(() => {
+        if (!state.boundHead || !state.boundHead.isConnected || !slot.isConnected) attach();
+        else syncSendLock();
+      });
+      attach();
+      mo.observe(document.body, { childList: true, subtree: true });
       window.addEventListener("resize", () => {
+        attach();
         if (openMenuEl && lastTriggerEl === menuBtn) {
           const r = menuBtn.getBoundingClientRect();
           clampPosition(openMenuEl, r.right - 224, r.bottom + 4);
         }
       });
-
-      syncChrome();
-      renderMatches(0, false);
-      if (initialView === "searching") {
-        requestAnimationFrame(() => searchInput.focus({ preventScroll: true }));
-      } else if (initialView === "menu") {
-        requestAnimationFrame(() => openHeaderMenu(null));
-      }
     };
 
-    if (screen === "botHeader") {
-      renderBotHeaderScreen();
+    if (params.get("botHeader") === "1") {
+      mountBotHeader();
       return;
     }
 
