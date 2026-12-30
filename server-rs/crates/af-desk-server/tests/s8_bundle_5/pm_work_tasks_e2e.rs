@@ -152,6 +152,7 @@ case "${1:-}" in
     fi
     if [ -f "$root/no-answer" ]; then exit 0; fi
     n=$(grep -c '^start ' "$root/af.log")
+    printf '%s\000' "$@" > "$root/start-$n.argv"
     printf '{"run":"run-%s","branch":"af/run-%s","worktree":"%s/wt"}\n' "$n" "$n" "$root"
     ;;
   status)
@@ -2816,6 +2817,180 @@ impl Fx {
         self.ok(Method::POST, &path, Some(body)).await;
         plan
     }
+}
+
+#[tokio::test]
+async fn only_the_confirmed_option_reaches_the_next_approved_development_task() {
+    let fx = Fx::start("selected-result").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+    let selected = "첫 화면 제목을 \"봄맞이\"로 표시\n둘째 줄에는 날짜만 표시";
+    fx.rule(
+        "# poster",
+        json!([work_tool(
+            "submit_result",
+            json!({
+                "title": "시안을 골라 주세요",
+                "options": [
+                    { "title": "1안", "content": "UNSELECTED_ORANGE" },
+                    { "title": "2안", "content": selected }
+                ]
+            })
+        )]),
+    );
+    fx.rule(
+        "# notes",
+        json!([work_tool(
+            "submit_result",
+            json!({
+                "title": "기록", "content": "다른 자료".repeat(800)
+            })
+        )]),
+    );
+    let plan = fx
+        .plan(
+            &desk,
+            json!([
+                slice("poster", "claude", json!({ "completion": "human_choice" })),
+                approval_task("notes", json!({}))
+            ]),
+        )
+        .await;
+    assert_eq!(fx.approve(&desk, &plan).await.0, StatusCode::OK);
+    let pending = fx
+        .until_status(
+            &desk,
+            &[
+                ("poster", "needs_review", Some("result")),
+                ("notes", "needs_review", Some("result")),
+            ],
+        )
+        .await;
+    let poster = task(&pending, "poster");
+    let notes = task(&pending, "notes");
+    let lookup = |card: &Value| {
+        json!({
+            "server":"afdesk_pm","tool":"get_project_status",
+            "arguments":{"filter":"selected_result","card":card}
+        })
+    };
+    fx.rule("선택 전 조회", json!([lookup(&poster["id"])]));
+    fx.say(&desk.pm, "선택 전 조회").await;
+    let rows = |turn: &Value, index: usize| {
+        turn["results"][index]["result"]["structuredContent"]["data"]["rows"].clone()
+    };
+    assert_eq!(rows(&fx.turn("선택 전 조회").await, 0), json!([]));
+    let choice = json!({ "kind":"answer", "answers":{"choice":["option-2"]} });
+    assert_eq!(fx.answer(&poster, choice).await.0, StatusCode::OK);
+    assert_eq!(
+        fx.answer(&notes, json!({"kind":"approval","decision":"allow_once"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    fx.until_status(&desk, &[("poster", "done", None), ("notes", "done", None)])
+        .await;
+    let (status, sibling) = fx
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({"projectId": desk.project_id, "role": "pm", "provider": "claude"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{sibling}");
+    let sibling = sibling["session"]["id"].as_str().expect("another PM");
+    assert_ne!(sibling, desk.pm);
+    for (pm, text) in [
+        (other.pm.as_str(), "다른 프로젝트 조회"),
+        (sibling, "다른 대화 조회"),
+    ] {
+        fx.rule(text, json!([lookup(&poster["id"])]));
+        fx.say(pm, text).await;
+        assert_eq!(rows(&fx.turn(text).await, 0), json!([]));
+    }
+    let request = "포스터에서 고른 안으로 앱 첫 화면도 바꿔 줘";
+    fx.rule(request,json!([
+        {"list":"afdesk_pm"},
+        {"server":"afdesk_pm","tool":"get_project_status","arguments":{"filter":"selected_result"}},
+        lookup(&poster["id"]), lookup(&notes["id"])
+    ]));
+    fx.say(&desk.pm, request).await;
+    let turn = fx.turn(request).await;
+    let listed = rows(&turn, 1);
+    assert_eq!(listed.as_array().map(Vec::len), Some(2), "{listed}");
+    assert!(turn["results"][0].to_string().contains("selected_result"));
+    assert!(!listed.to_string().contains("봄맞이"));
+    assert!(!turn.to_string().contains("UNSELECTED_ORANGE"));
+    assert!(!turn["prompt"].as_str().unwrap().contains("봄맞이"));
+    let detail = rows(&turn, 2);
+    assert_eq!(detail[0]["id"], poster["id"]);
+    let source = detail[0]["summary"].as_str().expect("selected result");
+    let data: Value = serde_json::from_str(source).expect("quoted evidence");
+    assert_eq!(data["content"], selected);
+    assert_eq!(data["choiceId"], "option-2");
+    assert_eq!(data["taskId"], poster["id"]);
+    assert_eq!(data["ref"], "poster");
+    assert_eq!(data["attempt"], 0);
+    let too_long = rows(&turn, 3);
+    assert_eq!(too_long[0]["state"], "needs_clarification");
+    assert!(!too_long.to_string().contains("다른 자료"));
+    assert!(fx.af_calls("start").is_empty());
+    let mut development = fx
+        .plan(
+            &desk,
+            json!([
+                slice(
+                    "home",
+                    "claude",
+                    json!({
+                        "task":format!("첫 화면 초안 {source}"), "completion":"checks", "ownedPaths":["src/a.rs"],
+                        "acceptanceCommand":"cargo test"
+                    })
+                ),
+                approval_task("review", json!({"dependsOn":["home"]}))
+            ]),
+        )
+        .await;
+    let proposed = development["data"].clone();
+    let instruction =
+        format!("src/a.rs의 첫 화면에만 적용하고 cargo test로 확인할 확정 자료 {source}");
+    let path = format!("/api/projects/{}/swarm/batches", desk.project_id);
+    let edited = fx.ok(Method::PATCH,
+        &format!("{path}/{}", proposed["plan_id"].as_str().expect("development plan")),
+        Some(json!({"planSha": proposed["plan_sha"], "slices": [
+            {"ref":"home","task":instruction,"ownedPaths":["src/a.rs"],"acceptanceCommand":"cargo test","provider":"claude","model":"claude-sonnet-4-5"},
+            {"ref":"review","task":"review 작업을 해요","ownedPaths":[],"acceptanceCommand":"","provider":"claude","model":"claude-sonnet-4-5"}
+        ]})),
+    ).await;
+    assert_ne!(edited["planSha"], proposed["plan_sha"]);
+    let batches = fx.ok(Method::GET, &path, None).await;
+    let shown = batches["batches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["batchId"] == development["data"]["plan_id"])
+        .unwrap();
+    assert_eq!(shown["slices"][0]["task"], instruction);
+    assert_eq!(shown["planSha"], edited["planSha"]);
+    let (status, refusal) = fx.approve(&desk, &development).await;
+    assert!(!status.is_success(), "{refusal}");
+    assert_eq!(refusal["error"]["code"], "plan_sha_mismatch");
+    assert!(fx.af_calls("start").is_empty());
+    development["data"]["plan_sha"] = shown["planSha"].clone();
+    assert_eq!(fx.approve(&desk, &development).await.0, StatusCode::OK);
+    let started = fx
+        .until(&desk, "approved run id", |view| {
+            task(view, "home")["runId"] == "run-1"
+        })
+        .await;
+    assert_eq!(task(&started, "home")["status"], "running");
+    assert_eq!(task(&started, "review")["reason"], "dependency");
+    let args = fs::read_to_string(fx.root.join("start-1.argv")).expect("af start arguments");
+    assert!(args.split('\0').any(|arg| arg == instruction), "{args:?}");
+    assert!(!args.contains("UNSELECTED_ORANGE"));
+    assert_eq!(fx.af_calls("start").len(), 1);
+    assert!(fx.outbox.bodies.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
