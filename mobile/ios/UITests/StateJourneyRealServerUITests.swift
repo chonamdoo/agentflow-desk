@@ -762,7 +762,7 @@ final class StateJourneyRealServerUITests: XCTestCase {
         }
         let (reportStatus, reportBody) = try sendJSONRequest(
             method: "GET",
-            urlString: "\(serverURLString)/api/usage/report?from=\(dayString(fromDate))&to=\(dayString(today))",
+            urlString: "\(serverURLString)/api/usage/report?from=\(dayString(fromDate))&to=\(dayString(today))&tzOffsetMinutes=\(calendar.timeZone.secondsFromGMT(for: today) / 60)",
             token: ownerToken
         )
         XCTAssertEqual(reportStatus, 200)
@@ -874,9 +874,12 @@ final class StateJourneyRealServerUITests: XCTestCase {
             let expectedHeadline = anyKnown && anyUnpriced
                 ? "확인된 비용 \(usdString(sumKnown))"
                 : (anyKnown ? usdString(sumKnown) : "가격을 몰라요")
-            XCTAssertTrue(app.staticTexts[expectedHeadline].waitForExistence(timeout: 5), "Expected account headline '\(expectedHeadline)'")
+            XCTAssertTrue(card.staticTexts[expectedHeadline].firstMatch.waitForExistence(timeout: 5), "Expected account headline '\(expectedHeadline)'")
             let expectedBody = anyKnown ? usdString(sumKnown) : "가격을 몰라요"
-            XCTAssertTrue(app.staticTexts[expectedBody].waitForExistence(timeout: 5), "Expected body headline '\(expectedBody)'")
+            let body = app.staticTexts.matching(
+                NSPredicate(format: "identifier == %@ AND label == %@", "nara-usage-metric-total", expectedBody)
+            ).firstMatch
+            XCTAssertTrue(body.waitForExistence(timeout: 5), "Expected body headline '\(expectedBody)'")
         }
 
         for (rangeId, startStr) in [("day", todayStr), ("week", weekStartStr), ("month", monthStartStr)] {

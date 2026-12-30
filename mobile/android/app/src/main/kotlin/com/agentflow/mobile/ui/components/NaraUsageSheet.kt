@@ -81,6 +81,7 @@ import com.agentflow.mobile.core.model.LimitWindowRow
 import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.UsageSeriesItem
 import com.agentflow.mobile.core.model.UsageSnapshot
+import com.agentflow.mobile.core.model.UsageTokenTotals
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.ui.UiFormat
 import java.time.DayOfWeek
@@ -626,19 +627,29 @@ internal fun computeUsageReportSection(
         providerEvaluations
     }
 
-    val tokenTotalsStatus = snapshot.tokenTotals?.costStatus?.trim()?.lowercase().orEmpty()
-    val fallbackKnownCost = when {
-        snapshot.totalCostUsd != null -> snapshot.totalCostUsd
-        accountBreakdown.hasKnownCost -> accountBreakdown.knownCostTotal
-        tokenTotalsStatus == "partial" -> snapshot.tokenTotals?.costUsd?.takeIf(Double::isFinite) ?: 0.0
-        else -> null
-    }
     val emptyForFilter = selectedProviderId != null && filteredProviders.isEmpty()
+    val fallbackTotals = snapshot.tokenTotals.takeIf { isFullRange }
+    val overallAmount = snapshot.totalCostUsd?.takeIf { isFullRange && it.isFinite() }
+    val fallbackStatus = fallbackTotals?.costStatus?.trim()?.lowercase().orEmpty()
+    val selectedDays = if (isCost && !isFullRange && selectedProviderId == null && filteredProviders.isEmpty()) {
+        currDayStrings.mapNotNull { snapshot.dailyTotals[it] }
+    } else {
+        emptyList()
+    }
+    val selectedAmounts = selectedDays.mapNotNull { it.knownAmount() }
+    val fallbackKnownCost = when {
+        fallbackTotals?.resolvedCostUsd?.isFinite() == true -> fallbackTotals.resolvedCostUsd
+        overallAmount != null && (fallbackStatus != "unknown" || overallAmount > 0.0) -> overallAmount
+        accountBreakdown.hasKnownCost -> accountBreakdown.knownCostTotal
+        selectedAmounts.isNotEmpty() -> selectedAmounts.sum()
+        else -> fallbackTotals?.knownAmount()
+    }
     val fallbackHasUnpriced = filteredProviders.isEmpty() && (
-        tokenTotalsStatus == "partial" ||
-            tokenTotalsStatus == "unknown" ||
-            (snapshot.tokenTotals?.unpricedTurns ?: 0) > 0 ||
-            accountBreakdown.unpricedProviders.isNotEmpty()
+        fallbackTotals?.hasUnpricedAmount() == true ||
+            accountBreakdown.unpricedProviders.isNotEmpty() ||
+            selectedDays.any { it.hasUnpricedAmount() } ||
+            (!isFullRange && currIndices.isNotEmpty() && !accountBreakdown.hasKnownCost &&
+                selectedDays.size < currIndices.size)
         )
     val fallbackAllUnpriced = isCost &&
         !emptyForFilter &&
@@ -873,6 +884,23 @@ internal fun computeUsageReportSection(
     )
 }
 
+private fun UsageTokenTotals.hasUnpricedAmount(): Boolean =
+    costStatus.trim().lowercase() in setOf("partial", "unknown") || unpricedTurns > 0 ||
+        (resolvedCostUsd == null && costUsd == null && (turns > 0 || totalTokens > 0L))
+
+private fun UsageTokenTotals.knownAmount(): Double? {
+    resolvedCostUsd?.takeIf(Double::isFinite)?.let { return it }
+    val status = costStatus.trim().lowercase()
+    val raw = costUsd?.takeIf(Double::isFinite)
+    return when {
+        raw != null && raw > 0.0 -> raw
+        status == "unknown" -> null
+        status == "partial" -> raw ?: 0.0
+        unpricedTurns > 0 && turns <= unpricedTurns -> null
+        else -> raw
+    }
+}
+
 private data class AccountBreakdownResult(
     val card: UsageProviderBreakdownData?,
     val emptyMessage: String?,
@@ -932,7 +960,7 @@ private fun computeAccountBreakdown(
     }
 
     val aggregates = linkedMapOf<String, AccountAggregateEntry>()
-    fun record(provider: String, accountId: String, label: String, totals: com.agentflow.mobile.core.model.UsageTokenTotals) {
+    fun record(provider: String, accountId: String, label: String, totals: UsageTokenTotals) {
         val key = "${provider.trim().lowercase()}:${accountId.trim()}"
         val entry = aggregates.getOrPut(key) {
             AccountAggregateEntry(

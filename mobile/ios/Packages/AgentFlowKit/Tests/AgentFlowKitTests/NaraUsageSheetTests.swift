@@ -1069,6 +1069,35 @@ final class NaraUsageSheetTests: XCTestCase {
         XCTAssertTrue(earlyNoAccountState.isPartial)
         XCTAssertFalse(earlyNoAccountState.isUnpriced)
 
+        let oldReport = """
+        {
+          "days": ["2026-12-23", "2026-12-24"],
+          "totals": {"costUsd": 5.0, "totalTokens": 2000},
+          "byDay": [
+            {"key": "2026-12-23", "totals": {"costUsd": 3.5, "turns": 1}},
+            {"key": "2026-12-24", "totals": {"costUsd": 1.5, "turns": 1}}
+          ]
+        }
+        """
+        var legacy = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: Data(oldReport.utf8)),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: Data(#"{"windows":[]}"#.utf8)),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        let today = ["2026-12-24"]
+        func periodCost(_ labels: [String]) -> (cost: Double, state: NaraUsageSliceCostState) {
+            NaraUsageMetricsNotice.periodFallback(
+                overview: legacy, labels: labels, accountResult: emptyAccount, isTokens: false
+            )
+        }
+        XCTAssertEqual(periodCost(legacy.fullDailyLabels).cost, 5)
+        XCTAssertEqual(periodCost(today).cost, 1.5)
+        XCTAssertFalse(periodCost(today).state.isUnpriced)
+        legacy.dailyTotals = [:]
+        XCTAssertTrue(periodCost(today).state.isUnpriced)
+        XCTAssertEqual(periodCost(legacy.fullDailyLabels).cost, 5)
+
         let positiveAccountFallback = NaraUsageAccountBreakdown.Result(
             totalLabel: "확인된 비용 $1.50",
             rows: [.init(label: "개인", value: "$1.50 (일부)")],

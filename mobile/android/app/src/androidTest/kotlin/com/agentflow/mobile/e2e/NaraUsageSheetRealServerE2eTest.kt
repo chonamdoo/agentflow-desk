@@ -19,6 +19,7 @@ import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
@@ -56,7 +57,7 @@ class NaraUsageSheetRealServerE2eTest {
             composeRule.onNodeWithContentDescription("빠른 메뉴 열기").performClick()
 
             waitForTag("drawer-usage-row", timeoutMs = 10_000L)
-            composeRule.onNodeWithTag("drawer-usage-row").assertIsDisplayed().performClick()
+            composeRule.onNodeWithTag("drawer-usage-row").performScrollTo().assertIsDisplayed().performClick()
 
             waitForTag("nara-usage-screen", timeoutMs = 10_000L)
             composeRule.onNodeWithTag("nara-usage-screen").assertIsDisplayed()
@@ -131,7 +132,7 @@ class NaraUsageSheetRealServerE2eTest {
             composeRule.onNodeWithContentDescription("빠른 메뉴 열기").performClick()
 
             waitForTag("drawer-usage-row", timeoutMs = 10_000L)
-            composeRule.onNodeWithTag("drawer-usage-row").assertIsDisplayed().performClick()
+            composeRule.onNodeWithTag("drawer-usage-row").performScrollTo().assertIsDisplayed().performClick()
 
             waitForTag("nara-usage-screen", timeoutMs = 10_000L)
             composeRule.onNodeWithTag("nara-usage-tab-비용").assertIsDisplayed().performClick()
@@ -242,7 +243,7 @@ class NaraUsageSheetRealServerE2eTest {
             val accountMatcher = hasAnyAncestor(hasTestTag("nara-usage-account-breakdown"))
             composeRule.onAllNodes(hasText(expectedAccountHeadline) and accountMatcher, useUnmergedTree = true)
                 .onFirst()
-                .assertIsDisplayed()
+                .performScrollTo().assertIsDisplayed()
             expectedAccounts.forEach { acc ->
                 val expectedRowValue = when {
                     acc.hasKnown && acc.hasUnpriced -> "${formatUsd(acc.knownCost)} (일부)"
@@ -252,7 +253,7 @@ class NaraUsageSheetRealServerE2eTest {
                 }
                 composeRule.onAllNodes(hasText(expectedRowValue) and accountMatcher, useUnmergedTree = true)
                     .onFirst()
-                    .assertIsDisplayed()
+                    .performScrollTo().assertIsDisplayed()
             }
 
             val expectedBodyText = when {
@@ -263,7 +264,7 @@ class NaraUsageSheetRealServerE2eTest {
             val totalMatcher = hasAnyAncestor(hasTestTag("nara-usage-report-total"))
             composeRule.onAllNodes(hasText(expectedBodyText) and totalMatcher, useUnmergedTree = true)
                 .onFirst()
-                .assertIsDisplayed()
+                .performScrollTo().assertIsDisplayed()
         } else {
             composeRule.onAllNodesWithTag("nara-usage-account-breakdown", useUnmergedTree = true)
                 .assertCountEquals(0)

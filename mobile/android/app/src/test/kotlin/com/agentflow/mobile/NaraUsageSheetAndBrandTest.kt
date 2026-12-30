@@ -1740,6 +1740,32 @@ class NaraUsageSheetAndBrandTest {
         assertTrue(fallbackZeroComputed.hasPartialUnpriced)
         assertEquals("$0.00", fallbackZeroComputed.totalValueText)
 
+        val legacyTotals = UsageTokenTotals(costUsd = 5.0, totalTokens = 2000L, turns = 2)
+        val legacyNoSeries = fallbackZeroPartialNoAccounts.copy(
+            allDays = listOf("2026-12-23", "2026-12-24"),
+            tokenTotals = legacyTotals,
+            totalCostUsd = 5.0,
+            dailyTotals = emptyMap(),
+        )
+        fun legacyCost(snapshot: UsageSnapshot, range: NaraUsageRange = NaraUsageRange.DAY) =
+            computeUsageReportSection(snapshot, NaraUsageTab.COST, range, null, nowEpochMs = nowMs)
+        assertEquals("$5.00", legacyCost(legacyNoSeries, NaraUsageRange.WEEK).totalValueText)
+        assertEquals("가격을 몰라요", legacyCost(legacyNoSeries).totalValueText)
+        val legacyWithDays = legacyNoSeries.copy(
+            dailyTotals = mapOf(
+                "2026-12-23" to UsageTokenTotals(costUsd = 3.5, turns = 1),
+                "2026-12-24" to UsageTokenTotals(costUsd = 1.5, turns = 1),
+            ),
+        )
+        assertEquals("$1.50", legacyCost(legacyWithDays).totalValueText)
+        val unknown = legacyNoSeries.copy(
+            allDays = emptyList(),
+            totalCostUsd = 0.0,
+            tokenTotals = legacyTotals.copy(costUsd = 0.0, costStatus = "unknown"),
+        )
+        assertEquals("가격을 몰라요", legacyCost(unknown).totalValueText)
+        assertFalse(legacyCost(unknown).hasPartialUnpriced)
+
         listOf(listOf<Double?>(null), emptyList()).forEach { resolvedDaily ->
             val fullRangePartialNoAccounts = multiAccountSnapshot().copy(
                 allDays = listOf("2026-12-24"),
