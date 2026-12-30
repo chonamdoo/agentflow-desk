@@ -1256,10 +1256,6 @@
     inline-size: var(--sz-icon-md);
     color: var(--fg3);
   }
-  .cm-sub {
-    flex: none;
-    color: var(--fg3);
-  }
   span:has(> svg.od-icon:only-child) {
     display: inline-flex;
     align-items: center;

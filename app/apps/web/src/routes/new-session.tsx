@@ -85,7 +85,7 @@ import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
  * the session; the draft (text, options, work key) is kept in the browser until then.
  */
 export function ProjectlessNewSessionPage() {
-  const { lang, t } = useI18n();
+  const { t } = useI18n();
   const { phone } = useViewport();
   const viewportWidth = useWindowWidth();
   const rightOpen = useLayoutStore((s) => s.rightOpen);
@@ -111,15 +111,11 @@ export function ProjectlessNewSessionPage() {
     else setNarrowThreadOpen((prev) => !prev);
   };
 
-  const threadLabel = lang === "ko" ? "스레드" : "Thread";
-  const panelLabel = lang === "ko" ? "작업 패널" : "Work panel";
-  const panelDisabledReason =
-    lang === "ko"
-      ? "대화를 시작한 뒤 작업 패널을 열 수 있어요"
-      : "Start the conversation to open the work panel";
-  const pinLabel = lang === "ko" ? "대화 고정" : "Pin chat";
-  const pinDisabledReason =
-    lang === "ko" ? "대화를 시작한 뒤 고정할 수 있어요" : "Start the conversation to pin it";
+  const threadLabel = t("newChat.thread");
+  const panelLabel = t("newChat.workPanel");
+  const panelDisabledReason = t("newChat.workPanelDisabled");
+  const pinLabel = t("newChat.pin");
+  const pinDisabledReason = t("newChat.pinDisabled");
 
   const threadColumn = (
     <aside
@@ -139,7 +135,7 @@ export function ProjectlessNewSessionPage() {
           </span>
           <span className="inline-flex shrink-0 items-center gap-[var(--s1_5u)] text-[length:var(--t-2xs)] text-[var(--fg3)]">
             <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--fg3)]" />
-            <span>{lang === "ko" ? "시작 전" : "Before start"}</span>
+            <span>{t("newChat.beforeStart")}</span>
           </span>
         </div>
         <HostLocationRow hideKind className="px-0" />
@@ -149,15 +145,13 @@ export function ProjectlessNewSessionPage() {
         <div className="flex items-center gap-[var(--s2u)]">
           <ClipboardList className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />
           <span className="text-[length:var(--t-body)] font-medium text-[var(--fg)]">
-            {lang === "ko" ? "할 일" : "Tasks"}
+            {t("newChat.tasks")}
           </span>
           <span className="ml-auto text-[length:var(--t-2xs)] text-[var(--fg3)]">
-            {lang === "ko" ? "없음" : "None"}
+            {t("newChat.tasksNone")}
           </span>
         </div>
-        <p className="text-[length:var(--t-ui)] text-[var(--fg3)]">
-          {lang === "ko" ? "결과가 나오면 여기에 모여요." : "Results will appear here."}
-        </p>
+        <p className="text-[length:var(--t-ui)] text-[var(--fg3)]">{t("newChat.tasksEmpty")}</p>
       </div>
 
       <div className="flex items-center justify-between gap-[var(--s2u)] border-t border-[var(--line)] p-[var(--s4u)]">
@@ -238,7 +232,7 @@ export function ProjectlessNewSessionPage() {
         {!canDockRight && narrowThreadOpen && (
           <button
             type="button"
-            aria-label={lang === "ko" ? "스레드 닫기" : "Close thread"}
+            aria-label={t("newChat.closeThread")}
             onClick={() => setNarrowThreadOpen(false)}
             className="absolute inset-0 z-20 cursor-default bg-[var(--sheet-scrim)]"
           />

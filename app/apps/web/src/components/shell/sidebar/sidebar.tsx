@@ -158,6 +158,13 @@ export function Sidebar({
   const { projectId, sessionId } = useParams({ strict: false });
   const [filter, setFilter] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
+  const filterFocusRef = useRef(false);
+  const bindFilterInput = useCallback((input: HTMLInputElement | null) => {
+    if (!input || !filterFocusRef.current) return;
+    filterFocusRef.current = false;
+    input.focus();
+    input.select();
+  }, []);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [showProjects, setShowProjects] = useState(false);
   const [generalChatsCollapsed, setGeneralChatsCollapsed] = useState(false);
@@ -176,17 +183,17 @@ export function Sidebar({
 
   const bindFilterEvent = useCallback((node: HTMLElement | null) => {
     if (!node) return;
-    const focusInput = () => {
-      requestAnimationFrame(() => {
-        const input = node.querySelector<HTMLInputElement>('[data-testid="sidebar-filter-input"]');
-        input?.focus();
-        input?.select();
-      });
-    };
     const onOpen = () => {
       useUiStore.getState().setSidebarFilterPending(false);
+      const existing = node.querySelector<HTMLInputElement>('[data-testid="sidebar-filter-input"]');
+      if (existing) {
+        filterFocusRef.current = false;
+        existing.focus();
+        existing.select();
+        return;
+      }
+      filterFocusRef.current = true;
       setFilterOpen(true);
-      focusInput();
     };
     if (useUiStore.getState().sidebarFilterPending) {
       onOpen();
@@ -447,6 +454,7 @@ export function Sidebar({
             <SidebarFilter
               filter={filter}
               setFilter={setFilter}
+              inputRef={bindFilterInput}
               onBlurEmpty={() => setFilterOpen(false)}
             />
           )}
@@ -544,6 +552,7 @@ export function Sidebar({
                     filter={filter}
                     setFilter={setFilter}
                     hideShortcut
+                    inputRef={bindFilterInput}
                     onBlurEmpty={() => setFilterOpen(false)}
                   />
                 )}
@@ -821,16 +830,21 @@ export function Sidebar({
                         )}
                         onClick={() => {
                           if (filterOpen && !filter.length) {
+                            filterFocusRef.current = false;
                             setFilterOpen(false);
                             return;
                           }
+                          const existing = document.querySelector<HTMLInputElement>(
+                            '[data-testid="sidebar-filter-input"]',
+                          );
+                          if (existing) {
+                            filterFocusRef.current = false;
+                            existing.focus();
+                            existing.select();
+                            return;
+                          }
+                          filterFocusRef.current = true;
                           setFilterOpen(true);
-                          requestAnimationFrame(() => {
-                            const input = document.querySelector<HTMLInputElement>(
-                              '[data-testid="sidebar-filter-input"]',
-                            );
-                            input?.focus();
-                          });
                         }}
                       >
                         <ListFilter className="size-3.5" aria-hidden="true" />

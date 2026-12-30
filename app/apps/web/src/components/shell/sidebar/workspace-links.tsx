@@ -48,11 +48,13 @@ export function SidebarFilter({
   setFilter,
   hideShortcut = false,
   onBlurEmpty,
+  inputRef,
 }: {
   filter: string;
   setFilter: (value: string) => void;
   hideShortcut?: boolean;
   onBlurEmpty?: () => void;
+  inputRef?: (node: HTMLInputElement | null) => void;
 }) {
   const { t } = useI18n();
   return (
@@ -61,6 +63,7 @@ export function SidebarFilter({
         <Search className="size-4" />
       </span>
       <input
+        ref={inputRef}
         type="search"
         data-testid="sidebar-filter-input"
         className="min-w-0 flex-1 self-stretch border-0 bg-transparent pr-2 text-[length:var(--t-ui)] shadow-none caret-[var(--fg)] outline-none"

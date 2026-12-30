@@ -1,4 +1,4 @@
-import { Check, Ellipsis } from "lucide-react";
+import { Ellipsis } from "lucide-react";
 import {
   type ComponentType,
   type KeyboardEvent,
@@ -34,9 +34,6 @@ import { cn } from "@/lib/utils";
 export interface RowMenuAction {
   label: string;
   hint?: string;
-  icon?: ReactNode;
-  shortcut?: string;
-  checked?: boolean;
   children?: RowMenuAction[];
   onSelect: () => void;
   disabled?: boolean;
@@ -94,29 +91,15 @@ interface MenuPrimitives {
 }
 
 function ActionLabel({ entry }: { entry: RowMenuAction }) {
-  return (
-    <>
-      {entry.hint ? (
-        <span className="flex min-w-0 flex-1 flex-col py-[var(--s0_5u)]">
-          <span className="truncate">{entry.label}</span>
-          <span className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
-            {entry.hint}
-          </span>
-        </span>
-      ) : (
-        <span className="min-w-0 flex-1 truncate">{entry.label}</span>
-      )}
-      {entry.shortcut && (
-        <span className="ml-auto shrink-0 font-mono text-[length:var(--t-2xs)] text-[var(--fg4)]">
-          {entry.shortcut}
-        </span>
-      )}
-      {entry.checked && (
-        <span className="ml-auto inline-flex shrink-0 items-center text-[var(--fg3)]">
-          <Check className="size-3.5" aria-hidden="true" />
-        </span>
-      )}
-    </>
+  return entry.hint ? (
+    <span className="flex min-w-0 flex-1 flex-col py-[var(--s0_5u)]">
+      <span className="truncate">{entry.label}</span>
+      <span className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
+        {entry.hint}
+      </span>
+    </span>
+  ) : (
+    <span className="min-w-0 flex-1 truncate">{entry.label}</span>
   );
 }
 
