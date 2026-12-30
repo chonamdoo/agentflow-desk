@@ -124,6 +124,12 @@ fn check_request_heads() {
 
 type UsageLog = Arc<Mutex<Vec<(Instant, String)>>>;
 
+struct CompactGate {
+    match_prefix: String,
+    reached: AtomicBool,
+    release: AtomicBool,
+}
+
 struct UsageRequestCounter {
     url: String,
     seen: UsageLog,
@@ -131,6 +137,10 @@ struct UsageRequestCounter {
 
 impl UsageRequestCounter {
     fn start(target: &str) -> Self {
+        Self::start_with_gate(target, None)
+    }
+
+    fn start_with_gate(target: &str, gate: Option<Arc<CompactGate>>) -> Self {
         let target = target.trim_start_matches("http://").to_string();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind usage counter");
         let url = format!("http://{}", listener.local_addr().expect("counter addr"));
@@ -145,14 +155,24 @@ impl UsageRequestCounter {
                 else {
                     continue;
                 };
-                Self::pump(client, server_out, Some(Arc::clone(&log)));
-                Self::pump(server, client_out, None);
+                Self::pump(
+                    client,
+                    server_out,
+                    Some(Arc::clone(&log)),
+                    gate.as_ref().map(Arc::clone),
+                );
+                Self::pump(server, client_out, None, None);
             }
         });
         Self { url, seen }
     }
 
-    fn pump(mut from: TcpStream, mut to: TcpStream, log: Option<UsageLog>) {
+    fn pump(
+        mut from: TcpStream,
+        mut to: TcpStream,
+        log: Option<UsageLog>,
+        gate: Option<Arc<CompactGate>>,
+    ) {
         std::thread::spawn(move || {
             let mut heads = RequestHeads::default();
             let mut buf = vec![0u8; 65536];
@@ -169,6 +189,16 @@ impl UsageRequestCounter {
                             .filter_map(|line| RequestHeads::usage_session(line))
                             .map(|session| (at, session)),
                     );
+                    if let Some(gate) = &gate
+                        && sessions
+                            .iter()
+                            .any(|line| line.starts_with(&gate.match_prefix))
+                    {
+                        gate.reached.store(true, Ordering::Release);
+                        while !gate.release.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
                 }
                 if to.write_all(&buf[..n]).is_err() {
                     let _ = from.shutdown(Shutdown::Read);
@@ -552,6 +582,140 @@ async fn wait_for(
             .timer(Duration::from_millis(25))
             .await;
     }
+}
+
+fn post_zero_turn(base_url: &str, token: &str, sid: &str, text: &str, min_turns: usize) {
+    let (st, _) = http_json(
+        base_url,
+        "POST",
+        &format!("/api/sessions/{sid}/messages"),
+        Some(token),
+        Some(&json!({ "text": format!("[USAGE:zero] {text}") })),
+    );
+    assert_eq!(st, 200);
+    wait_server_session_idle(base_url, token, sid, min_turns);
+}
+
+fn manual_compact_count(base_url: &str, token: &str, sid: &str) -> Value {
+    let (st, body) = http_json(
+        base_url,
+        "GET",
+        &format!("/api/usage/sessions/{sid}"),
+        Some(token),
+        None,
+    );
+    assert_eq!(st, 200);
+    body["contextUsage"]["compaction"]["manualCompactCount"].clone()
+}
+
+fn compaction_phase(cx: &mut AsyncApp, app_entity: &Entity<DeskApp>) -> Option<&'static str> {
+    app_entity
+        .read_with(cx, |app, cx| {
+            app.thread_pane.read(cx).visible_compaction_phase()
+        })
+        .expect("read compaction phase")
+}
+
+async fn wait_session_items(
+    cx: &mut AsyncApp,
+    app_entity: &Entity<DeskApp>,
+    target: &str,
+    after: Option<(usize, &str)>,
+) {
+    let label = if after.is_some() {
+        "session reloaded with new reply"
+    } else {
+        "session displayed"
+    };
+    wait_for(cx, label, Duration::from_secs(15), |cx| {
+        app_entity
+            .read_with(cx, |app, cx| {
+                let pane = app.thread_pane.read(cx);
+                pane.session_id.as_deref() == Some(target)
+                    && pane.displayed_session_id.as_deref() == Some(target)
+                    && !pane.loading
+                    && match after {
+                        Some((len, prev_id)) => {
+                            pane.items.len() >= len + 2
+                                && pane.items.last().is_some_and(|it| it.id != prev_id)
+                        }
+                        None => !pane.items.is_empty(),
+                    }
+            })
+            .unwrap_or(false)
+    })
+    .await;
+}
+
+async fn compact_a_and_finish_while_viewing_b(
+    cx: &mut AsyncApp,
+    app_entity: &Entity<DeskApp>,
+    ui_tx: &async_channel::Sender<BackendMsg>,
+    compact_gate: &Arc<CompactGate>,
+    sid_a: &str,
+    sid_b: &str,
+) -> (usize, String) {
+    let baseline = app_entity
+        .read_with(cx, |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            (
+                pane.items.len(),
+                pane.items.last().expect("A item").id.clone(),
+            )
+        })
+        .expect("read A baseline");
+    compact_gate.reached.store(false, Ordering::Release);
+    compact_gate.release.store(false, Ordering::Release);
+    wait_for(cx, "A ready to compact", Duration::from_secs(15), |cx| {
+        app_entity
+            .read_with(cx, |app, cx| {
+                app.thread_pane.read(cx).can_retry_manual_compact()
+            })
+            .unwrap_or(false)
+    })
+    .await;
+    app_entity
+        .update(cx, |app, cx| {
+            app.thread_pane
+                .update(cx, |pane, cx| pane.trigger_manual_compact(cx));
+        })
+        .expect("trigger compact A");
+    wait_for(
+        cx,
+        "A compact busy and reached gate",
+        Duration::from_secs(15),
+        |cx| {
+            compact_gate.reached.load(Ordering::Acquire)
+                && compaction_phase(cx, app_entity) == Some("busy")
+        },
+    )
+    .await;
+    ui_tx
+        .try_send(BackendMsg::SelectSession(sid_b.to_string()))
+        .expect("select B");
+    wait_session_items(cx, app_entity, sid_b, None).await;
+    let b_phase_busy = compaction_phase(cx, app_entity);
+    let b_pending = app_entity
+        .read_with(cx, |app, cx| app.thread_pane.read(cx).is_compact_pending())
+        .expect("read B pending");
+    compact_gate.release.store(true, Ordering::Release);
+    assert_eq!(b_phase_busy, None);
+    assert!(!b_pending);
+    wait_for(
+        cx,
+        "A compact finished while viewing B",
+        Duration::from_secs(15),
+        |cx| {
+            app_entity
+                .read_with(cx, |app, cx| {
+                    !app.thread_pane.read(cx).is_session_compact_pending(sid_a)
+                })
+                .unwrap_or(false)
+        },
+    )
+    .await;
+    assert_eq!(compaction_phase(cx, app_entity), None);
+    baseline
 }
 
 fn run_auto_context_only() {
@@ -1866,6 +2030,125 @@ pub fn run() {
                 eprintln!("C58_STEP6_READONLY_REVOKE_AND_RESTART_PERSISTENCE_VERIFIED");
                 auto_context.survives_restart(cx, &base_url_after).await;
                 auto_context.refuse_view_only(cx, &base_url_after).await;
+
+                let create_session = |title: &str| {
+                    let (st, body) = http_json(
+                        &base_url_after,
+                        "POST",
+                        "/api/sessions",
+                        Some(host_token),
+                        Some(&json!({
+                            "projectId": project_id,
+                            "provider": "claude",
+                            "model": "claude-sonnet-4-6",
+                            "role": "worker",
+                            "title": title,
+                            "cwd": repo_dir.display().to_string(),
+                        })),
+                    );
+                    assert!(st == 200 || st == 201, "create {title}: {st} {body}");
+                    let created_sid = body["sessionId"]
+                        .as_str()
+                        .or_else(|| body["session"]["id"].as_str())
+                        .expect("session id")
+                        .to_string();
+                    post_zero_turn(
+                        &base_url_after,
+                        host_token,
+                        &created_sid,
+                        &format!("{title} seed"),
+                        1,
+                    );
+                    created_sid
+                };
+                let sid_a = create_session("C58 Return Compact A");
+                let sid_b = create_session("C58 Return Compact B");
+                let compact_gate = Arc::new(CompactGate {
+                    match_prefix: format!("POST /api/sessions/{sid_a}/compact "),
+                    reached: AtomicBool::new(false),
+                    release: AtomicBool::new(false),
+                });
+                let gated_proxy = UsageRequestCounter::start_with_gate(
+                    &base_url_after,
+                    Some(Arc::clone(&compact_gate)),
+                );
+                let gen_step7 = backend.connection_generation();
+                backend.connect_client(
+                    DeskClient::new(
+                        DeskConfig::new(&gated_proxy.url, host_token).expect("cfg step7"),
+                    )
+                    .expect("client step7"),
+                );
+                wait_for(
+                    cx,
+                    "step7 sessions listed on gated connection",
+                    Duration::from_secs(15),
+                    |cx| {
+                        backend.connection_generation() > gen_step7
+                            && app_entity
+                                .read_with(cx, |app, _| {
+                                    app.sessions_meta.contains_key(&sid_a)
+                                        && app.sessions_meta.contains_key(&sid_b)
+                                })
+                                .unwrap_or(false)
+                    },
+                )
+                .await;
+
+                ui_tx
+                    .try_send(BackendMsg::SelectSession(sid_a.clone()))
+                    .expect("select A");
+                wait_session_items(cx, &app_entity, &sid_a, None).await;
+
+                let (a_len_1, a_id_1) = compact_a_and_finish_while_viewing_b(
+                    cx,
+                    &app_entity,
+                    &ui_tx,
+                    &compact_gate,
+                    &sid_a,
+                    &sid_b,
+                )
+                .await;
+                post_zero_turn(
+                    &base_url_after,
+                    host_token,
+                    &sid_a,
+                    "A reply before return",
+                    2,
+                );
+                assert_eq!(compaction_phase(cx, &app_entity), None);
+                ui_tx
+                    .try_send(BackendMsg::SelectSession(sid_a.clone()))
+                    .expect("return to A after reply");
+                wait_session_items(cx, &app_entity, &sid_a, Some((a_len_1, &a_id_1))).await;
+                assert_eq!(compaction_phase(cx, &app_entity), None);
+                assert_eq!(manual_compact_count(&base_url_after, host_token, &sid_a), 1);
+
+                let (a_len_2, a_id_2) = compact_a_and_finish_while_viewing_b(
+                    cx,
+                    &app_entity,
+                    &ui_tx,
+                    &compact_gate,
+                    &sid_a,
+                    &sid_b,
+                )
+                .await;
+                ui_tx
+                    .try_send(BackendMsg::SelectSession(sid_a.clone()))
+                    .expect("return to A before reply");
+                wait_session_items(cx, &app_entity, &sid_a, None).await;
+                assert_eq!(compaction_phase(cx, &app_entity), Some("done"));
+                post_zero_turn(
+                    &base_url_after,
+                    host_token,
+                    &sid_a,
+                    "A reply after return",
+                    3,
+                );
+                wait_session_items(cx, &app_entity, &sid_a, Some((a_len_2, &a_id_2))).await;
+                assert_eq!(compaction_phase(cx, &app_entity), None);
+                assert_eq!(manual_compact_count(&base_url_after, host_token, &sid_a), 2);
+                eprintln!("C58_STEP7_RETURN_AFTER_COMPACT_AWAY_VERIFIED");
 
                 journey.cleanup();
                 journey_completed_app.store(true, Ordering::SeqCst);

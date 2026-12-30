@@ -3205,15 +3205,18 @@ public struct SessionCompactionStatus: Sendable, Equatable {
     public var phase: SessionCompactionPhase
     public var focus: String?
     public var anchorMessageId: String?
+    public var anchorCaptured: Bool
 
     public init(
         phase: SessionCompactionPhase,
         focus: String? = nil,
-        anchorMessageId: String? = nil
+        anchorMessageId: String? = nil,
+        anchorCaptured: Bool = false
     ) {
         self.phase = phase
         self.focus = focus
         self.anchorMessageId = anchorMessageId
+        self.anchorCaptured = anchorCaptured || anchorMessageId != nil
     }
 }
 
@@ -3830,6 +3833,27 @@ public struct ProjectSessionReducer: MviReducer {
                 next.selectedModel = ComposerModel.defaultReset(provider: provider)
             }
             next.messages = detail.messages
+            if let entry = next.compactionStatusBySessionId[detail.session.id] {
+                if case .done = entry.phase, entry.anchorCaptured {
+                    let latestSentId = detail.messages.last { $0.turnState.isSent }?.id
+                    let hasNewMessage = entry.anchorMessageId.map { anchorId in
+                        latestSentId != nil && latestSentId != anchorId
+                    } ?? (latestSentId != nil)
+                    if hasNewMessage {
+                        next.compactionStatusBySessionId.removeValue(forKey: detail.session.id)
+                        if next.compactedSessionId == detail.session.id {
+                            next.compactedSessionId = nil
+                        }
+                    }
+                } else if case .busy(let pendingToken) = entry.phase, !entry.anchorCaptured {
+                    next.compactionStatusBySessionId[detail.session.id] = SessionCompactionStatus(
+                        phase: .busy(sendToken: pendingToken),
+                        focus: entry.focus,
+                        anchorMessageId: detail.messages.last { $0.turnState.isSent }?.id,
+                        anchorCaptured: true
+                    )
+                }
+            }
             next.loads += 1
             next.reportedTodoLists = detail.reportedTodoLists
             if next.followups?.itemId != detail.followups?.itemId {
@@ -4585,14 +4609,17 @@ public struct ProjectSessionReducer: MviReducer {
 
         case .compactSucceeded(let compactedSessionId, let sendToken):
             _ = Self.reconcileSubmittedSessionDraft(in: &next, sessionId: compactedSessionId, sendToken: sendToken)
-            if case .busy(let pendingToken) = next.compactionStatusBySessionId[compactedSessionId]?.phase,
+            if let existing = next.compactionStatusBySessionId[compactedSessionId],
+               case .busy(let pendingToken) = existing.phase,
                pendingToken == sendToken {
-                let focus = next.compactionStatusBySessionId[compactedSessionId]?.focus
-                let anchorMessageId = next.sessionId == compactedSessionId ? next.messages.last?.id : nil
+                let anchor = existing.anchorCaptured
+                    ? (messageId: existing.anchorMessageId, captured: true)
+                    : Self.currentCompactionAnchor(in: next, sessionId: compactedSessionId)
                 next.compactionStatusBySessionId[compactedSessionId] = SessionCompactionStatus(
                     phase: .done,
-                    focus: focus,
-                    anchorMessageId: anchorMessageId
+                    focus: existing.focus,
+                    anchorMessageId: anchor.messageId,
+                    anchorCaptured: anchor.captured
                 )
             }
             guard next.sessionId == compactedSessionId, next.activeSendToken == sendToken else {
@@ -4650,9 +4677,12 @@ public struct ProjectSessionReducer: MviReducer {
             next.isSending = true
             next.sendingAttachmentCount = 0
             next.errorMessage = nil
+            let anchor = Self.currentCompactionAnchor(in: next, sessionId: next.sessionId)
             next.compactionStatusBySessionId[next.sessionId] = SessionCompactionStatus(
                 phase: .busy(sendToken: token),
-                focus: current?.focus
+                focus: current?.focus,
+                anchorMessageId: anchor.messageId,
+                anchorCaptured: anchor.captured
             )
             return ReduceResult(
                 state: next,
@@ -5021,13 +5051,29 @@ public struct ProjectSessionReducer: MviReducer {
                     sentModel: nil
                 )
             )
+            let anchor = Self.currentCompactionAnchor(in: next, sessionId: next.sessionId)
             next.compactionStatusBySessionId[next.sessionId] = SessionCompactionStatus(
                 phase: .busy(sendToken: token),
-                focus: command.focus
+                focus: command.focus,
+                anchorMessageId: anchor.messageId,
+                anchorCaptured: anchor.captured
             )
             return ReduceResult(state: next, effects: [.compactSession(sessionId: next.sessionId, focus: command.focus, sendToken: token)])
         }
         return ReduceResult(state: next)
+    }
+
+    private static func currentCompactionAnchor(
+        in state: ProjectSessionState,
+        sessionId: String
+    ) -> (messageId: String?, captured: Bool) {
+        guard state.sessionId == sessionId else {
+            return (nil, false)
+        }
+        if state.messages.isEmpty && (state.isLoading || state.isFetching) {
+            return (nil, false)
+        }
+        return (state.messages.last { $0.turnState.isSent }?.id, true)
     }
 
     private static func reconcileSubmittedSessionDraft(
