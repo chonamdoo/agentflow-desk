@@ -4137,7 +4137,7 @@
     padding: var(--s1_5u) var(--s3u);
   }
 
-  @media (max-height: 479.98px) {
+  @media (max-height: 479.98px), (pointer: coarse) {
     [data-e810-shell="true"][data-phone-landscape="true"]
       .message-box:not(:has(.message-responsive[data-expanded="true"]))
       > * {
@@ -4145,7 +4145,7 @@
     }
   }
 
-  @media (max-height: 479.98px) {
+  @media (max-height: 479.98px), (pointer: coarse) {
     [data-e810-shell="true"][data-phone-landscape="true"]
       .message-box:not(:has(.message-responsive[data-expanded="true"]))
       > .message-body,
@@ -4166,7 +4166,7 @@
     gap: var(--s1u);
   }
 
-  @media (max-height: 479.98px) {
+  @media (max-height: 479.98px), (pointer: coarse) {
     [data-e810-shell="true"][data-phone-landscape="true"]
       .voice-composer
       .message-box:has(> .message-responsive:not([data-expanded="true"]) > .message-attach) {
@@ -4230,7 +4230,7 @@
     justify-content: center;
   }
 
-  @media (max-height: 479.98px) {
+  @media (max-height: 479.98px), (pointer: coarse) {
     [data-e810-shell="true"][data-phone-landscape="true"]
       .message-box:not(:has(.message-responsive[data-expanded="true"]))
       .message-tools
