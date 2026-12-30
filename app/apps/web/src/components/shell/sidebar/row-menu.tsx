@@ -154,6 +154,14 @@ function Entries({
                 <ActionLabel entry={child} />
               </Item>
             ))}
+            {entry.hint && (
+              <>
+                <Separator />
+                <div className="px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
+                  {entry.hint}
+                </div>
+              </>
+            )}
           </SubContent>
         </Sub>
       );

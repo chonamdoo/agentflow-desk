@@ -1,5 +1,5 @@
 import { t } from "@/lib/i18n";
-import { EXPORT_HINT, type SessionActions } from "@/lib/session-actions";
+import type { SessionActions } from "@/lib/session-actions";
 import type { RowMenuEntry } from "./row-menu";
 
 export function sessionMenuEntries(
@@ -24,26 +24,23 @@ export function sessionMenuEntries(
     { label: t("sessionMenu.copyLink"), onSelect: () => void actions.copyLink() },
     {
       label: t("sessionMenu.export"),
+      hint: t("sessionMenu.exportRedactHint"),
       onSelect: () => undefined,
       children: [
         {
           label: t("sessionMenu.copyMarkdown"),
-          hint: EXPORT_HINT,
           onSelect: actions.copyMarkdown,
         },
         {
           label: t("sessionMenu.downloadMarkdown"),
-          hint: EXPORT_HINT,
           onSelect: actions.downloadMarkdown,
         },
         {
           label: t("sessionMenu.copyJson"),
-          hint: EXPORT_HINT,
           onSelect: actions.copyJson,
         },
         {
           label: t("sessionMenu.downloadJson"),
-          hint: EXPORT_HINT,
           onSelect: actions.downloadJson,
         },
       ],

@@ -17,7 +17,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
 import { useAnsweringBotIds } from "@/components/bots/bot-chat-progress";
 import type { BotApiSummaryRow } from "@/components/bots/bots-api";
-import { Hotkey, SectionLabel } from "@/components/common/bits";
+import { SectionLabel } from "@/components/common/bits";
 import { computeSidebarUsageAlert } from "@/components/nara/usage-overlay-model";
 import { Button } from "@/components/ui/button";
 import { DsContextMenu, type DsContextMenuEntry } from "@/components/ui/context-menu";
@@ -31,7 +31,7 @@ import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
 import { isActiveConversation, isSessionPinned } from "@/lib/session-filter";
 import { sidebarPalette } from "@/lib/shell-metrics";
-import { formatCombo, shortcut } from "@/lib/shortcuts";
+import { formatComboParts, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
@@ -337,8 +337,11 @@ export function Sidebar({
       </span>
       <span className="min-w-0 flex-1 truncate">{t("footer.settings")}</span>
       <SidebarUpdateNotice />
-      <span aria-hidden="true" className="ml-auto shrink-0 max-md:hidden pointer-coarse:hidden">
-        <Hotkey keys={formatCombo(shortcut("settings").combo)} className="text-[var(--fg4)]" />
+      <span
+        aria-hidden="true"
+        className="ml-auto shrink-0 font-mono text-[length:var(--t-2xs)] tracking-wider text-[var(--fg4)] max-md:hidden pointer-coarse:hidden"
+      >
+        {formatComboParts(shortcut("settings").combo).join(" ")}
       </span>
     </NavRow>
   );

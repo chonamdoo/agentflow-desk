@@ -691,7 +691,7 @@ export function StartComposer({
         placeholder={t(
           focusedStart
             ? "pm.start.placeholder"
-            : isEmptyOrchestratorProjects
+            : role === "orchestrator" || isEmptyOrchestratorProjects
               ? "composer.placeholder.orchestratorEmpty"
               : composerPlaceholderKeys[role],
         )}
@@ -943,7 +943,7 @@ export function RoleChat({
         <header
           data-chat-header="true"
           data-mobile-topbar="true"
-          className="flex h-[52px] shrink-0 items-center gap-2 bg-[var(--bg)] px-2 max-md:h-12 md:pr-3 md:pl-6"
+          className="flex h-[52px] shrink-0 items-center gap-2 border-b border-[var(--line)] bg-[var(--bg)] px-2 max-md:h-12 md:pr-3 md:pl-6"
         >
           <MobileNavButton />
           <h1 className="truncate text-[length:var(--t-body)] font-semibold text-[var(--fg)] max-md:flex-1 max-md:text-center max-md:text-[length:var(--t-title)]">

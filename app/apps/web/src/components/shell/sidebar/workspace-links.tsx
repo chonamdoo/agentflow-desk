@@ -15,7 +15,7 @@ import type { ReactNode } from "react";
 import { isImeComposingEvent } from "@/components/af/af-task-navigation";
 import { Hotkey } from "@/components/common/bits";
 import { useI18n } from "@/lib/i18n";
-import { formatCombo, shortcut } from "@/lib/shortcuts";
+import { formatCombo, formatComboParts, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { Logo } from "../logo";
 import { NavRow } from "./nav-row";
@@ -176,7 +176,7 @@ export function WorkspaceLinks({ totalConfirmCount = 0 }: { totalConfirmCount?: 
       icon: <WorkspaceIcon icon={Search} />,
       label: t("nav.search"),
       testId: "sidebar-search-btn",
-      hotkey: formatCombo(shortcut("palette").combo),
+      hotkey: formatComboParts(shortcut("palette").combo).join(" "),
     },
     {
       to: "/inbox",
@@ -199,8 +199,11 @@ export function WorkspaceLinks({ totalConfirmCount = 0 }: { totalConfirmCount?: 
       </span>
       <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
       {"hotkey" in rest && rest.hotkey && (
-        <span aria-hidden="true" className="ml-auto shrink-0 max-md:hidden pointer-coarse:hidden">
-          <Hotkey keys={rest.hotkey} className="text-[var(--fg4)]" />
+        <span
+          aria-hidden="true"
+          className="ml-auto shrink-0 font-mono text-[length:var(--t-2xs)] tracking-wider text-[var(--fg4)] max-md:hidden pointer-coarse:hidden"
+        >
+          {rest.hotkey}
         </span>
       )}
       {to === "/inbox" && totalConfirmCount > 0 && (

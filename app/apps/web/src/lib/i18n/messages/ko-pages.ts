@@ -1274,7 +1274,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.stopSession": "작업 끝내기",
   "composer.filesTitle": "파일",
   "composer.placeholder.orchestrator": "이어서 시키기",
-  "composer.placeholder.orchestratorEmpty": "이어서 시키기",
+  "composer.placeholder.orchestratorEmpty": "메시지 보내기",
   "composer.placeholder.pm": "이어서 시키기",
   "composer.placeholder.agent": "이어서 시키기",
   "composer.placeholder.running":
@@ -2903,6 +2903,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "sessionMenu.rename": "이름 바꾸기…",
   "sessionMenu.copyLink": "링크 복사",
   "sessionMenu.export": "내보내기",
+  "sessionMenu.exportRedactHint": "비밀 값은 가려요",
   "sessionMenu.copyMarkdown": "Markdown으로 복사",
   "sessionMenu.downloadMarkdown": "Markdown으로 내려받기",
   "sessionMenu.copyJson": "JSON으로 복사",

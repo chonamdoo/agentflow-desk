@@ -598,7 +598,8 @@ describe("session row menu", () => {
   it("copies and downloads the transcript as Markdown and JSON, saying secrets are redacted", () => {
     const actions = fake({});
     const entries = sessionMenuEntries(actions, vi.fn());
-    const exportChildren = action(entries, "Export")?.children ?? [];
+    const exportEntry = action(entries, "Export");
+    const exportChildren = exportEntry?.children ?? [];
     action(exportChildren, "Copy as Markdown")?.onSelect();
     expect(actions.copyMarkdown).toHaveBeenCalled();
     action(exportChildren, "Download as Markdown")?.onSelect();
@@ -607,10 +608,11 @@ describe("session row menu", () => {
     expect(actions.copyJson).toHaveBeenCalled();
     action(exportChildren, "Download as JSON")?.onSelect();
     expect(actions.downloadJson).toHaveBeenCalled();
-    expect(action(exportChildren, "Copy as Markdown")?.hint).toBe("Secrets redacted");
-    expect(action(exportChildren, "Download as Markdown")?.hint).toBe("Secrets redacted");
-    expect(action(exportChildren, "Copy as JSON")?.hint).toBe("Secrets redacted");
-    expect(action(exportChildren, "Download as JSON")?.hint).toBe("Secrets redacted");
+    expect(exportEntry?.hint).toBe("Secrets redacted");
+    expect(action(exportChildren, "Copy as Markdown")?.hint).toBeUndefined();
+    expect(action(exportChildren, "Download as Markdown")?.hint).toBeUndefined();
+    expect(action(exportChildren, "Copy as JSON")?.hint).toBeUndefined();
+    expect(action(exportChildren, "Download as JSON")?.hint).toBeUndefined();
   });
 
   it("offers Unarchive for archived sessions and keeps focus for Rename", () => {

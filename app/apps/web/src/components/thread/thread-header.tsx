@@ -53,7 +53,7 @@ import {
 } from "@/lib/pm-work-tasks";
 import { useProject, useSession } from "@/lib/queries";
 import { runnerStatusText } from "@/lib/runner-status";
-import { EXPORT_HINT, useSessionActions } from "@/lib/session-actions";
+import { useSessionActions } from "@/lib/session-actions";
 import { isWorkSession } from "@/lib/session-filter";
 import { hasOverviewPanel, hasRightPanel, hasSessionPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
@@ -516,40 +516,24 @@ export function ThreadHeader({
               <DropdownMenuSubTrigger>{t("sessionMenu.export")}</DropdownMenuSubTrigger>
               <DropdownMenuSubContent>
                 <DropdownMenuItem onSelect={actions.copyMarkdown}>
-                  <span className="flex min-w-0 flex-col py-[var(--s0_5u)]">
-                    {t("thread.copyMarkdown")}
-                    <span className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
-                      {EXPORT_HINT}
-                    </span>
-                  </span>
+                  {t("thread.copyMarkdown")}
                 </DropdownMenuItem>
                 <DropdownMenuItem onSelect={actions.downloadMarkdown}>
-                  <span className="flex min-w-0 flex-col py-[var(--s0_5u)]">
-                    {t("thread.downloadMarkdown")}
-                    <span className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
-                      {EXPORT_HINT}
-                    </span>
-                  </span>
+                  {t("thread.downloadMarkdown")}
                 </DropdownMenuItem>
                 <DropdownMenuItem onSelect={actions.copyJson} data-testid="thread-copy-json">
-                  <span className="flex min-w-0 flex-col py-[var(--s0_5u)]">
-                    {t("thread.copyJson")}
-                    <span className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
-                      {EXPORT_HINT}
-                    </span>
-                  </span>
+                  {t("thread.copyJson")}
                 </DropdownMenuItem>
                 <DropdownMenuItem
                   onSelect={actions.downloadJson}
                   data-testid="thread-download-json"
                 >
-                  <span className="flex min-w-0 flex-col py-[var(--s0_5u)]">
-                    {t("thread.downloadJson")}
-                    <span className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
-                      {EXPORT_HINT}
-                    </span>
-                  </span>
+                  {t("thread.downloadJson")}
                 </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <div className="px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
+                  {t("sessionMenu.exportRedactHint")}
+                </div>
               </DropdownMenuSubContent>
             </DropdownMenuSub>
             {!everyday && hasDetailsPanel && (

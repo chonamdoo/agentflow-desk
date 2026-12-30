@@ -26,10 +26,12 @@ export function OrchestratorChatView({
   sessionId,
   focusItemId,
   headerEnd,
+  hideHeader = false,
 }: {
   sessionId?: string;
   focusItemId?: string;
   headerEnd?: ReactNode;
+  hideHeader?: boolean;
 }) {
   const { lang } = useI18n();
   const session = useRoleSession("orchestrator", null);
@@ -44,6 +46,7 @@ export function OrchestratorChatView({
       key={effectiveSessionId ?? "orchestrator-new"}
       kind="orchestrator"
       projectId={null}
+      hideHeader={hideHeader}
       headerEnd={headerEnd}
       focusItemId={focusItemId}
       homeController={controller}
