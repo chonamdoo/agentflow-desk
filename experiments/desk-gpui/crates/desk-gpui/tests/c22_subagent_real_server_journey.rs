@@ -74,20 +74,21 @@ case "$*" in
     printf '%s\n' '{"type":"system","subtype":"init","session_id":"cl-c22-1"}'
     printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c22-todo-1","name":"TodoWrite","input":{"todos":[{"content":"신청 화면과 저장 위치 찾기","status":"completed","activeForm":"찾는 중"},{"content":"모집 기간과 남은 자리 표시","status":"completed","activeForm":"표시하는 중"},{"content":"신청 마감 처리","status":"in_progress","activeForm":"처리하는 중"},{"content":"검사 4개 실행","status":"pending","activeForm":"실행하는 중"}]}}]}}'
     printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c22-todo-1","is_error":false,"content":"ok"}]}}'
-    case "$*" in
+    input=$(/bin/cat)
+    case "$* $input" in
       *"[C22:todo-live]"*)
         waited=0
-        while [ ! -e "$(dirname "$0")/todo-release" ]; do
+        while [ ! -e "${0%/*}/todo-release" ]; do
           waited=$((waited + 1))
           [ "$waited" -le 600 ] || exit 1
-          sleep 0.1
+          /bin/sleep 0.1
         done
         printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c22-todo-2","name":"TodoWrite","input":{"todos":[{"content":"신청 화면과 저장 위치 찾기","status":"completed","activeForm":"찾는 중"},{"content":"모집 기간과 남은 자리 표시","status":"completed","activeForm":"표시하는 중"},{"content":"신청 마감 처리","status":"completed","activeForm":"처리하는 중"},{"content":"검사 4개 실행","status":"in_progress","activeForm":"실행하는 중"}]}}]}}'
         printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c22-todo-2","is_error":false,"content":"ok"}]}}'
-        while [ ! -e "$(dirname "$0")/turn-release" ]; do
+        while [ ! -e "${0%/*}/turn-release" ]; do
           waited=$((waited + 1))
           [ "$waited" -le 600 ] || exit 1
-          sleep 0.1
+          /bin/sleep 0.1
         done
         printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"검사는 다음에 이어서 합니다","session_id":"cl-c22-1"}'
         exit 0

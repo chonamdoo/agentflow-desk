@@ -6,12 +6,6 @@ use crate::bots_pane::LayoutProbe;
 const LIMIT: Duration = Duration::from_secs(20);
 const CARD: &str = "thread-moved-chat";
 const DRAFT: &str = "남겨 둘 초안";
-const PROVIDERS: [(&str, &str); 3] = [
-    ("claude", "claude-sonnet-4-6"),
-    ("codex", "gpt-5.4"),
-    ("agy", "gemini-4-neon"),
-];
-
 struct Desk {
     win: LiveGpuiWindow,
     probe: LayoutProbe,
