@@ -2119,7 +2119,7 @@ impl DeskDb {
                                 CASE WHEN isrc.text IS NULL THEN i.data END,
                                 i.thread_id, i.kind, s.root_thread_id, s.project_id
                          FROM items i
-                         JOIN sessions s ON s.id = i.session_id
+                         CROSS JOIN sessions s ON s.id = i.session_id
                          LEFT JOIN item_search isrc
                            ON isrc.session_id = i.session_id AND isrc.item_id = i.id
                          WHERE {}
@@ -2163,7 +2163,7 @@ impl DeskDb {
                     args.push(SqlValue::Integer(lower));
                     clauses.push(format!("i.rowid > ?{}", args.len()));
                 }
-                if scope.session_id.is_none() {
+                if scope.session_id.is_none() && scope.project_id.is_some() {
                     let id_sql = format!(
                         "SELECT i.rowid
                          FROM items i
