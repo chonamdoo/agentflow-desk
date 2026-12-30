@@ -683,6 +683,20 @@ export function ComposerInlineEditor({
     if (pendingSel && document.activeElement === root) {
       pendingSelectionRef.current = null;
       setDomSelection(root, pendingSel);
+      const selection = window.getSelection();
+      if (selection?.isCollapsed && selection.rangeCount && root.scrollHeight > root.clientHeight) {
+        const range = selection.getRangeAt(0);
+        const next = root.childNodes[range.startOffset];
+        const caret =
+          range.startContainer === root && next instanceof HTMLElement
+            ? next.getBoundingClientRect()
+            : range.getBoundingClientRect();
+        if (caret.height > 0) {
+          const box = root.getBoundingClientRect();
+          if (caret.bottom > box.bottom) root.scrollTop += Math.ceil(caret.bottom - box.bottom);
+          else if (caret.top < box.top) root.scrollTop -= Math.ceil(box.top - caret.top);
+        }
+      }
     }
   }, [disabled, doc.attachments, doc.segments, doc.selection, docSig, lang, readOnly]);
 

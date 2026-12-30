@@ -70,13 +70,23 @@ test("composer renders inline [Image #N] chips, renumbers on remove, and cycles 
     await expectComposerValue(editor, "[Image #1]");
 
     await editor.focus();
-    await page.keyboard.press("ControlOrMeta+End");
+    await page.keyboard.press("ArrowRight");
     await page.keyboard.insertText("첫 줄");
     await page.keyboard.press("Shift+Enter");
     await expectComposerValue(editor, "[Image #1]첫 줄\n");
     await page.keyboard.press("Shift+Enter");
     await page.keyboard.insertText("다음 줄");
     await expectComposerValue(editor, "[Image #1]첫 줄\n\n다음 줄");
+    for (let i = 0; i < 8; i++) await page.keyboard.press("Shift+Enter");
+    await expect
+      .poll(() =>
+        editor.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          const line = el.querySelector("[data-composer-sentinel]")?.getBoundingClientRect();
+          return line?.height ? Math.max(box.top - line.top, line.bottom - box.bottom) : Infinity;
+        }),
+      )
+      .toBeLessThanOrEqual(1);
   } finally {
     await server.stop();
   }
