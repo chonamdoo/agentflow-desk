@@ -5117,6 +5117,10 @@ pub(crate) mod tests {
                             );
                         }
                         SupportedProvider::Agy | SupportedProvider::Grok => unreachable!(),
+                        #[cfg(feature = "synthetic-provider")]
+                        SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
+                            unreachable!()
+                        }
                     }
                 }
             }

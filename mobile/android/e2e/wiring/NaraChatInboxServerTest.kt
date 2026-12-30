@@ -61,6 +61,11 @@ class NaraChatInboxServerTest : WiringServerCase() {
         val loadedBefore = runBlocking { device.sessions.loadSession(sessionId).getOrThrow() }
         assertEquals(listOf(queuedOne, queuedTwo), loadedBefore.queuedMessages.map { it.messageId })
         assertEquals(listOf("첫 대기 말", "둘째 대기 말"), loadedBefore.queuedMessages.map { it.text })
+        assertEquals(loadedBefore, runBlocking { device.sessions.loadSession(sessionId).getOrThrow() })
+        assertEquals(
+            listOf("200 /api/sessions/$sessionId", "304 /api/sessions/$sessionId"),
+            device.answered.filter { it.endsWith("/api/sessions/$sessionId") },
+        )
 
         val cancelResult = runBlocking { device.sessions.cancelQueuedMessage(sessionId, queuedOne) }
         assertTrue("expected DELETE queue 2xx, got: ${cancelResult.exceptionOrNull()}", cancelResult.isSuccess)

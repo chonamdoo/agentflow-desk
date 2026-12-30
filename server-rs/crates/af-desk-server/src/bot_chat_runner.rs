@@ -422,6 +422,7 @@ where
     F: FnMut(CliProgressSignal),
 {
     let provider_label = handles.provider_label;
+    let disabled_providers = handles.disabled_providers;
     let tracker =
         StreamingUsageTracker::with_ingestor(Box::new(LegacySubagentIngestor::new(harness)), None);
     let out = execute_managed_one_shot(
@@ -474,6 +475,7 @@ where
         error_output,
         &String::from_utf8_lossy(&out.stderr_bytes),
         out.status.code(),
+        disabled_providers,
     );
     err.usage = usage.map(Box::new);
     Err(err)
@@ -4396,8 +4398,11 @@ impl BotCliTurn {
                     pending::<()>().await;
                 }
             };
+            let disabled_providers =
+                af_desk_db::settings::disabled_providers_from_settings(&bot_settings);
             let handles = TurnHandles {
                 provider_label: &self.provider,
+                disabled_providers: &disabled_providers,
                 heartbeat_interval: pass.heartbeat_interval,
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: self.file_sink.clone(),
@@ -5069,6 +5074,7 @@ struct SubagentPoolResolution {
     max_concurrency: u8,
     failover_on_limit: bool,
     default_account_by_provider: BTreeMap<String, String>,
+    disabled_providers: Vec<String>,
 }
 
 impl SubagentPoolResolution {
@@ -5486,6 +5492,7 @@ fn resolve_subagent_pool_on_db(
         max_concurrency: config.max_concurrency.clamp(1, SUBAGENT_MAX_SLOTS as u8),
         failover_on_limit: config.failover_on_limit,
         default_account_by_provider,
+        disabled_providers: disabled,
     })
 }
 
@@ -5956,12 +5963,18 @@ async fn emit_bot_failover_realtime_event(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let target = match to_meta.as_ref() {
+        Some(to) => crate::account_failover::FailoverEventTarget::Switched(to),
+        None => crate::account_failover::FailoverEventTarget::Exhausted {
+            disabled_providers: &pool.disabled_providers,
+        },
+    };
     let payload = crate::account_failover::build_failover_event_payload(
         &crate::account_failover::FailoverEventInput {
             scope: "bot",
             reason,
             from: &from_meta,
-            to: to_meta.as_ref(),
+            to: target,
             resets_at,
             target_id: turn.bot_id(),
             project_id,
@@ -13175,6 +13188,7 @@ done
             LegacySubagentHarness::Cursor,
             TurnHandles {
                 provider_label: "cursor",
+                disabled_providers: &[],
                 heartbeat_interval: Duration::from_millis(200),
                 usage_sink: None,
                 file_sink: None,

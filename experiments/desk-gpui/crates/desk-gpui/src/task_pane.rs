@@ -865,9 +865,10 @@ pub struct TaskListPane {
     known_pinned_session_ids: BTreeSet<String>,
     sidebar_context_menu: Option<SidebarContextMenu>,
     pub external_context_menu: bool,
-    pub(crate) bot_menu_focus: FocusHandle,
+    sidebar_context_menu_focus: FocusHandle,
+    sidebar_context_menu_return_focus: Option<FocusHandle>,
+    sidebar_context_menu_scroll: ScrollHandle,
     bot_menu_index: Option<usize>,
-    bot_menu_scroll: ScrollHandle,
     bot_cell_bounds: Rc<std::cell::RefCell<BTreeMap<String, Bounds<Pixels>>>>,
     on_toggle_session_pin: Option<Arc<dyn Fn(String, bool) + Send + Sync>>,
     on_bot_menu_action: Option<Arc<dyn Fn(BotMenuAction, &mut App) + Send + Sync>>,
@@ -946,9 +947,10 @@ impl TaskListPane {
             known_pinned_session_ids: BTreeSet::new(),
             sidebar_context_menu: None,
             external_context_menu: false,
-            bot_menu_focus: cx.focus_handle(),
+            sidebar_context_menu_focus: cx.focus_handle(),
+            sidebar_context_menu_return_focus: None,
+            sidebar_context_menu_scroll: ScrollHandle::new(),
             bot_menu_index: None,
-            bot_menu_scroll: ScrollHandle::new(),
             bot_cell_bounds: Rc::new(std::cell::RefCell::new(BTreeMap::new())),
             on_toggle_session_pin: None,
             on_bot_menu_action: None,
@@ -1207,13 +1209,6 @@ impl TaskListPane {
         items
     }
 
-    fn close_sidebar_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_context_menu = None;
-        self.bot_menu_index = None;
-        self.focus_handle.focus(window);
-        cx.notify();
-    }
-
     fn toggle_pinned_section_collapse(&mut self, cx: &mut Context<Self>) {
         self.pinned_section_collapsed = !self.pinned_section_collapsed;
         cx.notify();
@@ -1232,13 +1227,21 @@ impl TaskListPane {
         session_id: String,
         pinned: bool,
         position: Point<Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.sidebar_context_menu.is_none() {
+            self.sidebar_context_menu_return_focus = window.focused(cx);
+        }
+        self.sidebar_context_menu_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.bot_menu_index = None;
         self.sidebar_context_menu = Some(SidebarContextMenu::Session {
             session_id,
             pinned,
             position,
         });
+        self.sidebar_context_menu_focus.focus(window);
         cx.notify();
     }
 
@@ -1259,9 +1262,35 @@ impl TaskListPane {
                     .first()
                     .copied()
             });
+        if self.sidebar_context_menu.is_none() {
+            self.sidebar_context_menu_return_focus = window.focused(cx);
+        }
+        self.sidebar_context_menu_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         self.sidebar_context_menu = Some(SidebarContextMenu::Bot { bot_id, position });
         self.bot_menu_index = first_idx;
-        self.bot_menu_focus.focus(window);
+        self.sidebar_context_menu_focus.focus(window);
+        cx.notify();
+    }
+
+    fn close_sidebar_context_menu(
+        &mut self,
+        window: &mut Window,
+        restore_focus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_context_menu = None;
+        self.bot_menu_index = None;
+        self.sidebar_context_menu_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        let ret = self.sidebar_context_menu_return_focus.take();
+        if restore_focus {
+            if let Some(handle) = ret {
+                handle.focus(window);
+            } else {
+                self.focus_handle.focus(window);
+            }
+        }
         cx.notify();
     }
 
@@ -1691,12 +1720,11 @@ impl TaskListPane {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         if self.sidebar_context_menu.is_some() && ks.key.as_str() == "escape" {
-            self.sidebar_context_menu = None;
+            self.close_sidebar_context_menu(window, true, cx);
             cx.stop_propagation();
-            cx.notify();
             return;
         }
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
@@ -2976,12 +3004,13 @@ impl TaskListPane {
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.open_session_context_menu(
                                     sid_ctx.clone(),
                                     true,
                                     ev.position,
+                                    window,
                                     cx,
                                 );
                             }),
@@ -3254,12 +3283,7 @@ impl TaskListPane {
                         MouseButton::Right,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            this.open_bot_context_menu(
-                                bot_id_ctx.clone(),
-                                ev.position,
-                                window,
-                                cx,
-                            );
+                            this.open_bot_context_menu(bot_id_ctx.clone(), ev.position, window, cx);
                         }),
                     )
                     .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
@@ -3829,12 +3853,13 @@ impl TaskListPane {
                     .when(can_pin, |el| {
                         el.on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.open_session_context_menu(
                                     sid_ctx.clone(),
                                     false,
                                     ev.position,
+                                    window,
                                     cx,
                                 );
                             }),
@@ -3974,82 +3999,101 @@ impl TaskListPane {
         self.sidebar_context_menu.clone().map(|menu| {
             let lang = self.display_lang;
             let viewport = window.viewport_size();
+            let viewport_h = f32::from(viewport.height);
+            let inset = px(space::S2U);
             let (origin, content) = match menu {
                 SidebarContextMenu::Session {
                     session_id,
                     pinned,
                     position,
                 } => {
-                    let sid = session_id.clone();
-                    let sid_key = session_id;
                     let next_pinned = !pinned;
                     let label = if pinned {
                         lang.text("고정 해제", "Unpin")
                     } else {
                         lang.text("고정하기", "Pin")
                     };
-                    let item = div()
-                        .id("sidebar-session-context-pin")
-                        .w_full()
-                        .px(px(space::S2U))
-                        .py(px(space::S1_5U))
-                        .rounded(px(radius::SM))
-                        .focusable()
-                        .tab_index(0)
-                        .focus(|s| s.bg(rgba(palette.hov)))
-                        .hover(|s| s.bg(rgba(palette.hov)))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2U))
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                            match ev.keystroke.key.as_str() {
-                                "enter" | "space" => {
-                                    cx.stop_propagation();
-                                    this.request_toggle_pin(sid_key.clone(), next_pinned, cx);
-                                }
+                    let pane_pin = cx.weak_entity();
+                    let action: std::rc::Rc<dyn Fn(&mut Window, &mut App)> =
+                        std::rc::Rc::new(move |window, cx| {
+                            let sid = session_id.clone();
+                            let _ = pane_pin.update(cx, |this, cx| {
+                                this.close_sidebar_context_menu(window, true, cx);
+                                this.request_toggle_pin(sid, next_pinned, cx);
+                            });
+                        });
+                    let item = crate::selectable_text::context_menu_item_styled(
+                        "sidebar-session-context-pin",
+                        label,
+                        None,
+                        true,
+                        false,
+                        palette,
+                        action,
+                    )
+                    .track_focus(&self.sidebar_context_menu_focus)
+                    .on_key_down(cx.listener(
+                        |this, ev: &KeyDownEvent, window, cx| {
+                            let ks = &ev.keystroke;
+                            match ks.key.as_str() {
                                 "escape" => {
                                     cx.stop_propagation();
-                                    this.sidebar_context_menu = None;
-                                    cx.notify();
+                                    window.prevent_default();
+                                    this.close_sidebar_context_menu(window, true, cx);
+                                }
+                                "tab"
+                                    if !ks.modifiers.control
+                                        && !ks.modifiers.alt
+                                        && !ks.modifiers.platform =>
+                                {
+                                    cx.stop_propagation();
+                                    window.prevent_default();
                                 }
                                 _ => {}
                             }
-                        }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.request_toggle_pin(sid.clone(), next_pinned, cx);
-                        }))
-                        .child(icon_svg(
-                            IconName::Pin,
-                            space::S3U,
-                            Hsla::from(rgb(palette.fg2)),
-                        ))
-                        .child(label);
-                    let card = div()
-                        .id("sidebar-session-context-menu")
-                        .occlude()
-                        .min_w(px(crate::theme::dim::legacy::D140))
-                        .p(px(space::S1U))
-                        .rounded(px(radius::MD))
-                        .bg(rgb(palette.surface_card))
-                        .border_1()
-                        .border_color(rgba(palette.line2))
-                        .shadow(palette.lift_2())
-                        .child(item)
-                        .into_any_element();
+                        },
+                    ));
+                    let popover = crate::selectable_text::context_menu_scroll_container(
+                        "sidebar-session-context-menu",
+                        viewport_h,
+                        &self.sidebar_context_menu_scroll,
+                        palette,
+                    )
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        let ks = &ev.keystroke;
+                        match ks.key.as_str() {
+                            "escape" => {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                this.close_sidebar_context_menu(window, true, cx);
+                            }
+                            "tab"
+                                if !ks.modifiers.control
+                                    && !ks.modifiers.alt
+                                    && !ks.modifiers.platform =>
+                            {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(item)
+                    .into_any_element();
+                    let menu_w = px(crate::selectable_text::CONTEXT_MENU_WIDTH_PX)
+                        .min(viewport.width - inset - inset);
                     let clamped = crate::ui_components::choice_menu::clamp_popup_origin(
-                        gpui::point(px(space::S2U), position.y),
+                        position,
                         viewport,
-                        px(crate::theme::dim::legacy::D140),
+                        menu_w,
                         px(component_size::CONTROL_LG),
                     );
-                    (clamped, card)
+                    (clamped, popover)
                 }
                 SidebarContextMenu::Bot { bot_id, position } => {
                     let Some(bot) = self.bots.iter().find(|b| b.bot_id == bot_id).cloned() else {
@@ -4068,10 +4112,9 @@ impl TaskListPane {
                     let pane_close = cx.weak_entity();
                     let on_close: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |window, cx| {
                         let _ = pane_close.update(cx, |this, cx| {
-                            this.close_sidebar_context_menu(window, cx);
+                            this.close_sidebar_context_menu(window, true, cx);
                         });
                     });
-                    let inset = px(space::S2U);
                     let max_h = (viewport.height - inset - inset)
                         .min(px(crate::theme::settings_layout::MENU_HEIGHT));
                     let card_w = px(crate::theme::settings_layout::MENU_WIDTH)
@@ -4082,20 +4125,21 @@ impl TaskListPane {
                         selected,
                         viewport.width,
                         max_h,
-                        &self.bot_menu_scroll,
+                        &self.sidebar_context_menu_scroll,
                         palette,
                         on_close,
                     )
-                    .track_focus(&self.bot_menu_focus)
+                    .track_focus(&self.sidebar_context_menu_focus)
                     .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                         let items = this.build_bot_menu_items(&key_bot, cx);
                         let enabled =
                             crate::ui_components::choice_menu::enabled_menu_indices(&items);
-                        match ev.keystroke.key.as_str() {
+                        let ks = &ev.keystroke;
+                        match ks.key.as_str() {
                             "escape" => {
                                 cx.stop_propagation();
                                 window.prevent_default();
-                                this.close_sidebar_context_menu(window, cx);
+                                this.close_sidebar_context_menu(window, true, cx);
                             }
                             "down" | "up" => {
                                 cx.stop_propagation();
@@ -4104,10 +4148,28 @@ impl TaskListPane {
                                     crate::ui_components::choice_menu::moved_enabled(
                                         this.bot_menu_index,
                                         &enabled,
-                                        ev.keystroke.key.as_str() == "up",
+                                        ks.key.as_str() == "up",
                                     );
                                 if let Some(ix) = this.bot_menu_index {
-                                    this.bot_menu_scroll.scroll_to_item(ix);
+                                    this.sidebar_context_menu_scroll.scroll_to_item(ix);
+                                }
+                                cx.notify();
+                            }
+                            "tab"
+                                if !ks.modifiers.control
+                                    && !ks.modifiers.alt
+                                    && !ks.modifiers.platform =>
+                            {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                this.bot_menu_index =
+                                    crate::ui_components::choice_menu::moved_enabled(
+                                        this.bot_menu_index,
+                                        &enabled,
+                                        ks.modifiers.shift,
+                                    );
+                                if let Some(ix) = this.bot_menu_index {
+                                    this.sidebar_context_menu_scroll.scroll_to_item(ix);
                                 }
                                 cx.notify();
                             }
@@ -4116,7 +4178,7 @@ impl TaskListPane {
                                 window.prevent_default();
                                 this.bot_menu_index = enabled.first().copied();
                                 if let Some(ix) = this.bot_menu_index {
-                                    this.bot_menu_scroll.scroll_to_item(ix);
+                                    this.sidebar_context_menu_scroll.scroll_to_item(ix);
                                 }
                                 cx.notify();
                             }
@@ -4125,7 +4187,7 @@ impl TaskListPane {
                                 window.prevent_default();
                                 this.bot_menu_index = enabled.last().copied();
                                 if let Some(ix) = this.bot_menu_index {
-                                    this.bot_menu_scroll.scroll_to_item(ix);
+                                    this.sidebar_context_menu_scroll.scroll_to_item(ix);
                                 }
                                 cx.notify();
                             }
@@ -4136,14 +4198,16 @@ impl TaskListPane {
                                     .bot_menu_index
                                     .filter(|ix| enabled.contains(ix))
                                     .or_else(|| enabled.first().copied())
-                                    && let Some(crate::ui_components::choice_menu::MenuItem::Action {
-                                        disabled: false,
-                                        action,
-                                        ..
-                                    }) = items.get(ix)
+                                    && let Some(
+                                        crate::ui_components::choice_menu::MenuItem::Action {
+                                            disabled: false,
+                                            action,
+                                            ..
+                                        },
+                                    ) = items.get(ix)
                                 {
                                     let action = action.clone();
-                                    this.close_sidebar_context_menu(window, cx);
+                                    this.close_sidebar_context_menu(window, true, cx);
                                     window.defer(cx, move |window, cx| {
                                         action(window, cx);
                                     });
@@ -4170,22 +4234,16 @@ impl TaskListPane {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
-                        this.close_sidebar_context_menu(window, cx);
+                        this.close_sidebar_context_menu(window, false, cx);
                     }),
                 )
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, _, window, cx| {
-                        this.close_sidebar_context_menu(window, cx);
+                        this.close_sidebar_context_menu(window, false, cx);
                     }),
                 )
-                .child(
-                    div()
-                        .absolute()
-                        .top(origin.y)
-                        .left(origin.x)
-                        .child(content),
-                );
+                .child(div().absolute().top(origin.y).left(origin.x).child(content));
             #[cfg(any(test, feature = "test-support"))]
             let backdrop = backdrop.when_some(menu_probe, |el, probe| {
                 el.on_children_prepainted(move |children, window, _| {
@@ -5140,9 +5198,15 @@ fn render_sidebar_project_task_row(
             let is_pinned = is_session_pinned(task.pinned_at.as_deref());
             el.on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.open_session_context_menu(sid_ctx.clone(), is_pinned, ev.position, cx);
+                    this.open_session_context_menu(
+                        sid_ctx.clone(),
+                        is_pinned,
+                        ev.position,
+                        window,
+                        cx,
+                    );
                 }),
             )
         })
@@ -5612,12 +5676,13 @@ fn render_task_row(
                 .when_some(pin_meta.clone(), |el, (sid_ctx, is_pinned)| {
                     el.on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             this.open_session_context_menu(
                                 sid_ctx.clone(),
                                 is_pinned,
                                 ev.position,
+                                window,
                                 cx,
                             );
                         }),

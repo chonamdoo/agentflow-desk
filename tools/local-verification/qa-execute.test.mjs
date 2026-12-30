@@ -597,21 +597,19 @@ test('catalog changes run the current screens and hold a broken prototype indepe
   assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['approvals'])))
   assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
   assert.ok(readCalls().every(argv => !argv.includes('')))
-  resetCalls()
-  const menuScript=commit(dir+'popup-menus.js','const menus = true\n')
-  const menuScriptRun=run(menuScript,{base:approvalsScript})
-  assert.deepEqual([menuScriptRun.result.state,menuScriptRun.result.targets],['passed',['design-catalog']])
-  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused','menus'])))
-  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
-  assert.ok(readCalls().every(argv => !argv.includes('')))
-  resetCalls()
-  const menuStyle=commit(dir+'popup-menus.css','.naraPopupMenu { display: block }\n')
-  const menuStyleRun=run(menuStyle,{base:menuScript})
-  assert.deepEqual([menuStyleRun.result.state,menuStyleRun.result.targets],['passed',['design-catalog']])
-  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused','menus'])))
-  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
-  assert.ok(readCalls().every(argv => !argv.includes('')))
-  let onboardingBase=menuStyle
+  let onboardingBase=approvalsScript
+  for (const [name,query] of [['popup-menus','menus'],['gallery-screens','gallery']]) {
+    for (const [ext,text] of [['js','const current = true\n'],['css','.current { display: block }\n']]) {
+      resetCalls()
+      const file=name+'.'+ext
+      const head=commit(dir+file,text)
+      const {result}=run(head,{base:onboardingBase})
+      assert.deepEqual([result.state,result.targets],['passed',['design-catalog']],file)
+      const focused=readCalls().filter(([mode]) => mode === 'focused')
+      assert.deepEqual(focused,[['focused',query],['focused']],file)
+      onboardingBase=head
+    }
+  }
   for (const [file,text,targets=['design-catalog','design-preview']] of [['onboarding.js','const onboarding = true\n',['design-catalog']],['common-parts.js','const parts = true\n'],['common-parts.css','.npg { display: flex }\n'],['icons.js','const icons = true\n']]) {
     resetCalls()
     const head=commit(dir+file,text)

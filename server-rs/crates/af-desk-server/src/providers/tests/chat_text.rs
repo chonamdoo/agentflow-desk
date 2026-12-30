@@ -240,6 +240,7 @@ impl Drop for Workspace {
 fn handles<'a>(cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>) -> TurnHandles<'a> {
     TurnHandles {
         provider_label: "provider",
+        disabled_providers: &[],
         heartbeat_interval: Duration::from_secs(1),
         usage_sink: None,
         file_sink: None,

@@ -574,6 +574,52 @@ final class ConversationPinAndParityTests: XCTestCase {
         XCTAssertEqual(errors.count, 1)
     }
 
+    func testTimestampParsingMatchesISO8601FormatterAcrossFormatsAndCalendarEdges() throws {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+
+        var inputs = [
+            "2026-12-30T04:18:14.687949+00:00", "2026-02-30T00:00:00Z", "2027-02-29T00:00:00Z",
+            "2026-04-31T00:00:00Z", "2026-00-10T00:00:00Z", "2026-13-01T00:00:00Z", "2026-12-00T00:00:00Z",
+            "2026-12-30T24:00:00Z", "2026-12-30T04:60:00Z", "2026-12-30T23:59:60Z", "2026-12-30t04:15:00z",
+            "2026-12-30T04:15:00.123+09:00", "2026-12-30T04:15:00-00:00", "2026-12-30T04:15:00+0000",
+            "2026-12-30T04:15:00.Z", "2026-12-30T04:15:00.12x4Z", "2026-12-30T04:15:00.123x+00:00",
+            "2026-12-30T04:15:00,123Z", "2026-12-30 04:15:00Z", "2026-12-30T04:15:00", "2026-12-30",
+            "+026-12-30T04:15:00Z", "0001-01-01T00:00:00Z", "1582-10-10T00:00:00Z", "", "+00:00"
+        ]
+        let fractions = ["", ".1", ".12", ".123", ".9999", ".00099", ".687949", ".1239999", ".99999999", ".123456789", ".1234567891"]
+        let days = ["01-01", "02-28", "02-29", "03-01", "04-30", "12-31"]
+        var step = 0
+        for year in [1582, 1583, 1600, 1900, 1969, 1970, 2000, 2001, 2024, 2026, 2100, 9999] {
+            for day in days {
+                for fraction in fractions {
+                    let clock = String(format: "%02d:%02d:%02d", step * 7 % 24, step * 11 % 60, step * 13 % 60)
+                    inputs.append("\(year)-\(day)T\(clock)\(fraction)\(step % 2 == 0 ? "Z" : "+00:00")")
+                    step += 1
+                }
+            }
+        }
+        for input in inputs {
+            let expected = fractional.date(from: input) ?? standard.date(from: input)
+            XCTAssertEqual(ConversationPinOrdering.parseTimestamp(input), expected, input)
+            XCTAssertEqual(ConversationPinOrdering.parseTimestamp(" \(input)\n"), expected, input)
+        }
+
+        let decoded = try JSONDecoder().decode(
+            [FlexibleTimestamp].self,
+            from: Data(#"["2026-12-30T04:18:14.687949+00:00", 1767068294687, 1767068294687.5, "1767068294687", null, true]"#.utf8)
+        )
+        XCTAssertEqual(decoded.map(\.text), ["2026-12-30T04:18:14.687949+00:00", nil, nil, "1767068294687", nil, nil])
+        XCTAssertEqual(decoded.map(\.date), [
+            fractional.date(from: "2026-12-30T04:18:14.687949+00:00"),
+            Date(timeIntervalSince1970: 1_767_068_294.687),
+            Date(timeIntervalSince1970: 1_767_068_294.6875),
+            nil, nil, nil
+        ])
+    }
+
     func testPreParsedTimestampsAndDrawerGroupsCacheBox() throws {
         let pinnedOld = ProjectSessionSummary(
             id: "s-old",
