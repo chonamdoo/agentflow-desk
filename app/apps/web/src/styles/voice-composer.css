@@ -430,8 +430,3 @@ body:has([data-e810-shell="true"]:is([data-responsive-tier="phone"], [data-phone
   margin-top: 0;
   margin-inline: 0;
 }
-[data-e810-shell="true"][data-keyboard-open="true"][data-phone-landscape="true"]
-  .voice-composer
-  .voice-toolbar {
-  height: var(--voice-hit);
-}

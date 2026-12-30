@@ -68,6 +68,15 @@ test("composer renders inline [Image #N] chips, renumbers on remove, and cycles 
     await expect(chips.nth(0)).toHaveText("[Image #1]");
     await expect(chips.nth(0)).toHaveAttribute("data-image-rank", "1");
     await expectComposerValue(editor, "[Image #1]");
+
+    await editor.focus();
+    await page.keyboard.press("ControlOrMeta+End");
+    await page.keyboard.insertText("첫 줄");
+    await page.keyboard.press("Shift+Enter");
+    await expectComposerValue(editor, "[Image #1]첫 줄\n");
+    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.insertText("다음 줄");
+    await expectComposerValue(editor, "[Image #1]첫 줄\n\n다음 줄");
   } finally {
     await server.stop();
   }

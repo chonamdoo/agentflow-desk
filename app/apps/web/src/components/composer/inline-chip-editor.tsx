@@ -695,6 +695,21 @@ export function ComposerInlineEditor({
     [onDocChange, onSelectionChange],
   );
 
+  useLayoutEffect(() => {
+    const root = internalRef.current;
+    if (!root || disabled || readOnly) return;
+    const insertBreak = (event: InputEvent) => {
+      if (event.inputType !== "insertParagraph" && event.inputType !== "insertLineBreak") return;
+      if (!event.cancelable || event.defaultPrevented || event.isComposing || composingRef.current)
+        return;
+      event.preventDefault();
+      const { anchor, focus } = readSelectionFromDom(root, doc.segments);
+      emitDoc(replaceRangeAtomic(doc, anchor, focus, "\n"), true);
+    };
+    root.addEventListener("beforeinput", insertBreak);
+    return () => root.removeEventListener("beforeinput", insertBreak);
+  }, [disabled, doc, emitDoc, readOnly]);
+
   const syncFromDom = useCallback(
     (recordHistory: boolean) => {
       const root = internalRef.current;
