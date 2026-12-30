@@ -108,7 +108,11 @@ pub fn is_plain_disconnect_error(raw: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "realtime disconnected" | "heartbeat timeout" | "offline" | "not connected" | "not connected to nara server"
+        "realtime disconnected"
+            | "heartbeat timeout"
+            | "offline"
+            | "not connected"
+            | "not connected to nara server"
     ) {
         return true;
     }
@@ -118,6 +122,7 @@ pub fn is_plain_disconnect_error(raw: &str) -> bool {
             | "서버 응답이 없어 연결이 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요."
             | "서버가 응답하지 않아 연결이 거부됐습니다. 서버가 켜져 있는지 확인한 뒤 다시 연결해 주세요."
             | "서버와의 연결이 예기치 않게 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요."
+            | "서버 연결에 문제가 생겼습니다. 서버 실행 상태를 확인한 뒤 다시 연결해 주세요."
             | "Nara 서버에 연결되지 않았습니다. 서버를 실행한 뒤 다시 연결해 주세요."
             | "연결이 끊겨 새 작업을 시작할 수 없습니다."
     ) {
@@ -1076,8 +1081,10 @@ fn is_local_server_startup_diagnostic(lower: &str) -> bool {
 fn has_raw_tech_marker(lower: &str) -> bool {
     lower.starts_with("io error:")
         || lower.starts_with("transport error:")
+        || lower.contains("transport error:")
         || lower.starts_with("websocket")
         || lower.starts_with("error sending request")
+        || lower.contains("error sending request for url")
         || lower.contains("(os error ")
 }
 
@@ -1645,6 +1652,7 @@ mod tests {
             "connection reset by peer",
             "not connected to nara server",
             "실시간 연결이 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요.",
+            "서버 연결에 문제가 생겼습니다. 서버 실행 상태를 확인한 뒤 다시 연결해 주세요.",
         ] {
             assert!(
                 !super::is_actionable_connection_error(raw),

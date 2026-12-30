@@ -89,9 +89,9 @@ use crate::model_picker::{
 };
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
-    SharedChatTextSelection, context_menu_container, context_menu_divider, context_menu_header,
-    context_menu_item, context_menu_section_label, excerpt_for_followup, make_block_id,
-    matches_chat_search, render_copy_chip, render_labeled_copy_chip, selection_highlight_color,
+    SharedChatTextSelection, context_menu_container, context_menu_divider, context_menu_item,
+    context_menu_section_label, excerpt_for_followup, make_block_id, matches_chat_search,
+    render_copy_chip, render_labeled_copy_chip, selection_highlight_color,
 };
 use crate::task_pane::normalize_session_title;
 use crate::theme::{
@@ -16688,18 +16688,11 @@ impl Render for ThreadPane {
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| item_id.clone());
-            let header_title = normalize_session_title(&self.session_title);
-
             let mut popover = context_menu_container("thread-context-menu", palette)
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.context_menu = None;
                     cx.notify();
                 }))
-                .child(context_menu_header(
-                    header_title,
-                    Some(session_or_item_id.clone()),
-                    palette,
-                ))
                 .child(context_menu_section_label("복사", palette));
 
             if has_selection {
@@ -16901,21 +16894,11 @@ impl Render for ThreadPane {
             let transitions = work_item_more_menu_transitions(&menu.status);
             if !transitions.is_empty() {
                 let pane_entity = cx.entity().clone();
-                let subtitle = match menu.status.as_str() {
-                    "verified_done" => "끝난 할 일",
-                    "dropped_by_user" => "제외한 할 일",
-                    _ => "상태 바꾸기",
-                };
                 let mut popover = context_menu_container("work-item-more-menu", palette)
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         this.work_item_menu = None;
                         cx.notify();
-                    }))
-                    .child(context_menu_header(
-                        menu.title.clone(),
-                        Some(subtitle.to_string()),
-                        palette,
-                    ));
+                    }));
                 for (target_status, label) in transitions {
                     let p = pane_entity.clone();
                     let target_id = menu.item_id.clone();

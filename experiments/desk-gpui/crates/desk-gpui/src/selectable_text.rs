@@ -449,58 +449,22 @@ pub fn context_menu_container(
         .id(id)
         .relative()
         .w(px(CONTEXT_MENU_WIDTH_PX))
-        .p(px(space::legacy::PX5))
-        .rounded(px(radius::LG))
+        .p(px(space::S1U))
+        .rounded(px(radius::MD))
         .bg(rgb(palette.s1))
         .border_1()
-        .border_color(rgba(palette.line2))
-        .shadow(palette.lift_3())
-        .flex()
-        .flex_col()
-}
-
-pub fn context_menu_header(
-    title: impl Into<SharedString>,
-    subtitle: Option<impl Into<SharedString>>,
-    palette: &'static ThemePalette,
-) -> Div {
-    let mut hd = div()
-        .px(px(space::legacy::PX9))
-        .pt(px(space::legacy::PX9))
-        .pb(px(space::legacy::PX7))
-        .mb(px(space::legacy::PX5))
-        .border_b_1()
         .border_color(rgba(palette.line))
+        .shadow(palette.lift_2())
         .flex()
         .flex_col()
-        .gap(px(space::legacy::PX3))
-        .child(
-            div()
-                .text_size(px(type_scale::legacy::T12))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg))
-                .truncate()
-                .child(title.into()),
-        );
-    if let Some(sub) = subtitle {
-        hd = hd.child(
-            div()
-                .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(type_scale::legacy::T10_5))
-                .text_color(rgb(palette.fg4))
-                .truncate()
-                .child(sub.into()),
-        );
-    }
-    hd
 }
 
 pub fn context_menu_divider(palette: &'static ThemePalette) -> Div {
     div()
         .w_full()
         .h(px(border::HAIRLINE))
-        .my(px(space::legacy::PX5))
-        .px(px(space::legacy::PX7))
+        .my(px(space::S1U))
+        .px(px(space::S2U))
         .child(
             div()
                 .w_full()
@@ -511,11 +475,11 @@ pub fn context_menu_divider(palette: &'static ThemePalette) -> Div {
 
 pub fn context_menu_section_label(label: &'static str, palette: &'static ThemePalette) -> Div {
     div()
-        .px(px(space::legacy::PX9))
-        .pt(px(space::S2U))
-        .pb(px(space::legacy::PX5))
+        .px(px(space::S2U))
+        .py(px(space::S0_5U))
         .text_size(px(type_scale::XS3))
-        .font_weight(FontWeight::BOLD)
+        .line_height(px(type_scale::LH_XS3))
+        .font_weight(FontWeight::NORMAL)
         .text_color(rgb(palette.fg4))
         .child(label)
 }
@@ -530,15 +494,17 @@ pub fn context_menu_item(
     let mut row = div()
         .id(id)
         .w_full()
-        .px(px(space::legacy::PX9))
-        .py(px(space::legacy::PX7))
-        .rounded(px(radius::MD))
+        .min_h(px(component_size::CONTROL_SM))
+        .px(px(space::S2U))
+        .py(px(space::S0_5U))
+        .rounded(px(radius::SM))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(space::S2_5U))
-        .hover(|s| s.bg(rgb(palette.s2)))
-        .active(|s| s.bg(rgb(palette.s3)))
+        .gap(px(space::S2U))
+        .text_color(rgb(palette.fg2))
+        .hover(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
+        .active(|s| s.bg(rgb(palette.s3)).text_color(rgb(palette.fg)))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
@@ -551,9 +517,9 @@ pub fn context_menu_item(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(type_scale::UI))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(palette.fg2))
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .font_weight(FontWeight::NORMAL)
                 .truncate()
                 .child(label.into()),
         );
@@ -562,7 +528,7 @@ pub fn context_menu_item(
         row = row.child(
             div()
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(type_scale::legacy::T10_5))
+                .text_size(px(type_scale::XS3))
                 .text_color(rgb(palette.fg4))
                 .whitespace_nowrap()
                 .child(kbd),
@@ -580,17 +546,24 @@ pub fn context_menu_toggle_item(
     palette: &'static ThemePalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
+    let mut row = div()
         .id(id)
         .w_full()
-        .px(px(space::legacy::PX9))
-        .py(px(space::legacy::PX7))
-        .rounded(px(radius::MD))
+        .min_h(px(component_size::CONTROL_SM))
+        .px(px(space::S2U))
+        .py(px(space::S0_5U))
+        .rounded(px(radius::SM))
         .flex()
         .items_center()
-        .gap(px(space::S2_5U))
-        .hover(|s| s.bg(rgb(palette.s2)))
-        .active(|s| s.bg(rgb(palette.s3)))
+        .justify_between()
+        .gap(px(space::S2U))
+        .text_color(if checked {
+            rgb(palette.fg)
+        } else {
+            rgb(palette.fg2)
+        })
+        .hover(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
+        .active(|s| s.bg(rgb(palette.s3)).text_color(rgb(palette.fg)))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
@@ -601,33 +574,29 @@ pub fn context_menu_toggle_item(
         })
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .font_weight(FontWeight::NORMAL)
+                .truncate()
+                .child(label.into()),
+        );
+    if checked {
+        row = row.child(
+            div()
+                .flex_shrink_0()
                 .w(px(component_size::ICON_MD))
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(type_scale::legacy::T12))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(palette.ember))
-                .child(if checked { "✓" } else { "" }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(type_scale::UI))
-                .font_weight(if checked {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if checked {
-                    rgb(palette.fg)
-                } else {
-                    rgb(palette.fg2)
-                })
-                .truncate()
-                .child(label.into()),
-        )
+                .text_size(px(type_scale::XS3))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg3))
+                .child("✓"),
+        );
+    }
+    row
 }
 
 #[allow(dead_code)]
@@ -640,13 +609,16 @@ pub fn context_menu_human_item(
     div()
         .id(id)
         .w_full()
-        .px(px(space::legacy::PX9))
-        .py(px(space::legacy::PX7))
-        .rounded(px(radius::MD))
+        .min_h(px(component_size::CONTROL_SM))
+        .px(px(space::S2U))
+        .py(px(space::S0_5U))
+        .rounded(px(radius::SM))
         .flex()
         .items_center()
-        .gap(px(space::S2_5U))
-        .hover(|s| s.bg(rgb(palette.s2)))
+        .gap(px(space::S2U))
+        .text_color(rgb(palette.fg2))
+        .hover(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
+        .active(|s| s.bg(rgb(palette.s3)).text_color(rgb(palette.fg)))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
@@ -657,21 +629,11 @@ pub fn context_menu_human_item(
         })
         .child(
             div()
-                .w(px(component_size::ICON_MD))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(type_scale::legacy::T12))
-                .text_color(rgb(palette.needs))
-                .child("●"),
-        )
-        .child(
-            div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(type_scale::UI))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(palette.fg2))
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .font_weight(FontWeight::NORMAL)
                 .truncate()
                 .child(label.into()),
         )
@@ -687,12 +649,13 @@ pub fn context_menu_danger_item(
     div()
         .id(id)
         .w_full()
-        .px(px(space::legacy::PX9))
-        .py(px(space::legacy::PX7))
-        .rounded(px(radius::MD))
+        .min_h(px(component_size::CONTROL_SM))
+        .px(px(space::S2U))
+        .py(px(space::S0_5U))
+        .rounded(px(radius::SM))
         .flex()
         .items_center()
-        .gap(px(space::S2_5U))
+        .gap(px(space::S2U))
         .hover(|s| s.bg(palette.tint_bg(palette.failed)))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -706,8 +669,9 @@ pub fn context_menu_danger_item(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(type_scale::UI))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .font_weight(FontWeight::NORMAL)
                 .text_color(rgb(palette.failed))
                 .truncate()
                 .child(label.into()),
@@ -727,18 +691,23 @@ pub fn context_menu_disabled_item(
         .child(
             div()
                 .w_full()
-                .px(px(space::legacy::PX9))
-                .py(px(space::legacy::PX7))
-                .text_size(px(type_scale::UI))
+                .min_h(px(component_size::CONTROL_SM))
+                .px(px(space::S2U))
+                .py(px(space::S0_5U))
+                .flex()
+                .items_center()
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
                 .text_color(rgb(palette.fg4))
                 .truncate()
                 .child(label.into()),
         )
         .child(
             div()
-                .px(px(space::legacy::PX9))
-                .pb(px(space::legacy::PX7))
-                .text_size(px(type_scale::legacy::T10_5))
+                .px(px(space::S2U))
+                .pb(px(space::S1U))
+                .text_size(px(type_scale::XS3))
+                .line_height(px(type_scale::LH_XS3))
                 .text_color(rgb(palette.fg4))
                 .child(reason.into()),
         )

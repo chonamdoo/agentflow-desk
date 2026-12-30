@@ -3699,19 +3699,21 @@ impl TaskListPane {
                     let item = div()
                         .id("sidebar-session-context-pin")
                         .w_full()
+                        .min_h(px(component_size::CONTROL_SM))
                         .px(px(space::S2U))
-                        .py(px(space::S1_5U))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::SM))
                         .focusable()
                         .tab_index(0)
-                        .focus(|s| s.bg(rgba(palette.hov)))
-                        .hover(|s| s.bg(rgba(palette.hov)))
+                        .text_color(rgb(palette.fg2))
+                        .focus(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
+                        .hover(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap(px(space::S2U))
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg))
+                        .text_size(px(type_scale::BODY))
+                        .line_height(px(type_scale::LH_BODY))
+                        .font_weight(FontWeight::NORMAL)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
@@ -3733,11 +3735,6 @@ impl TaskListPane {
                             cx.stop_propagation();
                             this.request_toggle_pin(sid.clone(), next_pinned, cx);
                         }))
-                        .child(icon_svg(
-                            IconName::Pin,
-                            space::S3U,
-                            Hsla::from(rgb(palette.fg2)),
-                        ))
                         .child(label)
                         .into_any_element();
                     (position.y, item)
@@ -3748,18 +3745,20 @@ impl TaskListPane {
                     let item = div()
                         .id("sidebar-bot-context-delete")
                         .w_full()
+                        .min_h(px(component_size::CONTROL_SM))
                         .px(px(space::S2U))
-                        .py(px(space::S1_5U))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::SM))
                         .focusable()
                         .tab_index(0)
-                        .focus(|s| s.bg(rgba(palette.hov)))
-                        .hover(|s| s.bg(rgba(palette.hov)))
+                        .focus(|s| s.bg(palette.tint_bg(palette.failed)))
+                        .hover(|s| s.bg(palette.tint_bg(palette.failed)))
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap(px(space::S2U))
-                        .text_size(px(type_scale::XS2))
+                        .text_size(px(type_scale::BODY))
+                        .line_height(px(type_scale::LH_BODY))
+                        .font_weight(FontWeight::NORMAL)
                         .text_color(rgb(palette.failed))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
@@ -3784,11 +3783,6 @@ impl TaskListPane {
                             this.sidebar_context_menu = None;
                             this.handle_bot_delete_click(&bid, cx);
                         }))
-                        .child(icon_svg(
-                            IconName::Trash,
-                            space::S3U,
-                            Hsla::from(rgb(palette.failed)),
-                        ))
                         .child(lang.text("봇 삭제", "Delete bot"))
                         .into_any_element();
                     (position.y, item)
@@ -3822,9 +3816,9 @@ impl TaskListPane {
                         .min_w(px(crate::theme::dim::legacy::D140))
                         .p(px(space::S1U))
                         .rounded(px(radius::MD))
-                        .bg(rgb(palette.surface_card))
+                        .bg(rgb(palette.s1))
                         .border_1()
-                        .border_color(rgba(palette.line2))
+                        .border_color(rgba(palette.line))
                         .shadow(palette.lift_2())
                         .child(item_el),
                 )

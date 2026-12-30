@@ -261,7 +261,7 @@ async fn capture_connection_frames(
             .read_with(screen.cx, |app, _| app.surface_state.connection.reconnecting)
             .map_err(|err| err.to_string())?;
         let want_reconnecting = stage == "connecting";
-        for (width, height) in [(400, 380), (1440, 900), (1920, 1080)] {
+        for (width, height) in [(400, 380), (960, 720), (1440, 900), (1920, 1080)] {
             let wanted = size(px(width as f32), px(height as f32));
             screen
                 .window
@@ -316,7 +316,7 @@ async fn capture_connection_frames(
                         f32::from(b.size.height),
                     ]
                 };
-                let (w, h, mut bytes, rows, has_btn, has_hint, has_dup) = screen
+                let (w, h, mut bytes, rows, has_btn, has_hint, has_dup, leaked_text) = screen
                     .window
                     .update(screen.cx, |_, win, cx| {
                         win.refresh();
@@ -333,6 +333,19 @@ async fn capture_connection_frames(
                         let has_btn = visible("disconnect-banner-reconnect-btn");
                         let has_hint = visible("composer-offline-hint");
                         let has_dup = visible("retry-server-btn");
+                        let leaked_text = nodes.iter().find_map(|n| {
+                            let text = n.text.as_ref()?.text.as_str();
+                            let lower = text.to_ascii_lowercase();
+                            if lower.contains("transport error")
+                                || lower.contains("/api/snapshot")
+                                || lower.contains("/snapshot")
+                                || text.contains("서버 연결에 문제가 생겼습니다. 서버 실행 상")
+                            {
+                                Some(text.to_string())
+                            } else {
+                                None
+                            }
+                        });
                         let rows = nodes
                             .into_iter()
                             .filter(|n| n.id.is_some() || n.text.is_some())
@@ -348,9 +361,14 @@ async fn capture_connection_frames(
                         let (w, h, bytes) = win
                             .observe_render_image()
                             .expect("capture Metal frame");
-                        (w, h, bytes, rows, has_btn, has_hint, has_dup)
+                        (w, h, bytes, rows, has_btn, has_hint, has_dup, leaked_text)
                     })
                     .map_err(|err| err.to_string())?;
+                if let Some(leaked) = leaked_text {
+                    return Err(format!(
+                        "{stage} {width}x{height} {theme} leaked disconnect diagnostic text: {leaked:?}"
+                    ));
+                }
                 same(
                     &format!("{stage} {width}x{height} {theme} reconnect btn"),
                     has_btn,

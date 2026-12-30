@@ -12949,11 +12949,6 @@ impl Render for BotsPane {
                         this.context_menu = None;
                         cx.notify();
                     }))
-                    .child(crate::selectable_text::context_menu_header(
-                        source_bot_title.clone(),
-                        Some(item_id.clone()),
-                        palette,
-                    ))
                     .child(context_menu_section_label("복사", palette));
 
             if has_selection {
@@ -13057,7 +13052,7 @@ impl Render for BotsPane {
                     let p = pane_entity.clone();
                     let text = msg_text.clone();
                     let src_title = source_bot_title.clone();
-                    let label = format!("↳ {target_title}");
+                    let label = target_title;
                     popover = popover.child(context_menu_item(
                         ("bots-ctx-handoff", b_ix),
                         label,

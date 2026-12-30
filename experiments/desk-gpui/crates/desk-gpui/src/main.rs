@@ -13150,6 +13150,12 @@ impl DeskApp {
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.clear_all_failover_notices();
                             pane.on_work_items_connection_reset();
+                            if pane.error_message.as_deref().is_some_and(|err| {
+                                !crate::banners::is_actionable_connection_error(err)
+                                    || err.to_ascii_lowercase().contains("transport error")
+                            }) {
+                                pane.error_message = None;
+                            }
                             cx.notify();
                         });
                         self.mobile_pairing_view.update(cx, |view, cx| {
@@ -13482,10 +13488,44 @@ impl DeskApp {
                 } else if Self::is_room_auth_revoked_error(&err) {
                     self.clear_turn_rails_on_auth_loss(false, None, cx);
                 }
+                let formatted = crate::banners::format_connection_error_ko(&err);
+                let is_plain_disconnect =
+                    !crate::banners::is_actionable_connection_error(&formatted);
+                if is_plain_disconnect && self.surface_state.connection.connected {
+                    self.server_error = Some(formatted.clone());
+                    self.handle_transport_closed(formatted.clone(), cx);
+                    self.qa_pane.update(cx, |pane, cx| {
+                        pane.connected = false;
+                        cx.notify();
+                    });
+                    self.mcp_marketplace_pane.update(cx, |pane, cx| {
+                        pane.connected = false;
+                        pane.busy_install_id = None;
+                        cx.notify();
+                    });
+                    self.thread_pane.update(cx, |pane, cx| {
+                        if pane.error_message.as_deref().is_some_and(|msg| {
+                            !crate::banners::is_actionable_connection_error(msg)
+                                || msg.to_ascii_lowercase().contains("transport error")
+                        }) {
+                            pane.error_message = None;
+                        }
+                        cx.notify();
+                    });
+                }
+                let hide_sidebar_duplicate =
+                    is_plain_disconnect && !self.surface_state.connection.connected;
                 self.task_pane.update(cx, |pane, cx| {
-                    pane.error_message = Some(crate::banners::format_connection_error_ko(&err));
+                    pane.error_message = if hide_sidebar_duplicate {
+                        None
+                    } else {
+                        Some(formatted)
+                    };
                     cx.notify();
                 });
+                if hide_sidebar_duplicate {
+                    cx.notify();
+                }
             }
             BackendMsg::RealtimeConnectionBound => {}
             BackendMsg::RealtimeGapResynced => {
@@ -15539,6 +15579,9 @@ impl DeskApp {
                         let should_wipe_html = Self::is_room_auth_revoked_error(&err)
                             || crate::banners::has_http_status_token(&err_lower, "401")
                             || crate::banners::has_http_status_token(&err_lower, "404");
+                        let formatted = crate::banners::format_connection_error_ko(&err);
+                        let suppress_disconnect_card = !self.surface_state.connection.connected
+                            && !crate::banners::is_actionable_connection_error(&formatted);
                         self.thread_pane.update(cx, |pane, cx| {
                             if should_wipe_html {
                                 pane.wipe_session_html();
@@ -15546,7 +15589,11 @@ impl DeskApp {
                             pane.loading = false;
                             pane.awaiting_turn_confirmation = false;
                             pane.sync_working_timer(cx);
-                            pane.error_message = Some(err);
+                            pane.error_message = if suppress_disconnect_card {
+                                None
+                            } else {
+                                Some(formatted)
+                            };
                             cx.notify();
                         });
                     }
@@ -28474,27 +28521,29 @@ impl DeskApp {
                                         .min_w(px(crate::theme::dim::legacy::D140))
                                         .p(px(space::S1U))
                                         .rounded(px(radius::MD))
-                                        .bg(rgb(palette.surface_card))
+                                        .bg(rgb(palette.s1))
                                         .border_1()
-                                        .border_color(rgba(palette.line2))
+                                        .border_color(rgba(palette.line))
                                         .shadow(palette.lift_2())
                                         .child(
                                             div()
                                                 .id("project-detail-context-pin")
                                                 .w_full()
+                                                .min_h(px(component_size::CONTROL_SM))
                                                 .px(px(space::S2U))
-                                                .py(px(space::S1_5U))
+                                                .py(px(space::S0_5U))
                                                 .rounded(px(radius::SM))
                                                 .track_focus(&self.project_detail_context_menu_focus)
                                                 .tab_index(0)
-                                                .focus(|s| s.bg(rgba(palette.hov)))
-                                                .hover(|s| s.bg(rgba(palette.hov)))
+                                                .text_color(rgb(palette.fg2))
+                                                .focus(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
+                                                .hover(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
                                                 .cursor_pointer()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(space::S2U))
-                                                .text_size(px(type_scale::XS2))
-                                                .text_color(rgb(palette.fg))
+                                                .text_size(px(type_scale::BODY))
+                                                .line_height(px(type_scale::LH_BODY))
+                                                .font_weight(FontWeight::NORMAL)
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation();
                                                 })
@@ -28534,11 +28583,6 @@ impl DeskApp {
                                                     );
                                                     cx.notify();
                                                 }))
-                                                .child(icon_svg(
-                                                    IconName::Pin,
-                                                    space::S3U,
-                                                    Hsla::from(rgb(palette.fg2)),
-                                                ))
                                                 .child(label),
                                         ),
                                 )
