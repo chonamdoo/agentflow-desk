@@ -271,4 +271,24 @@ describe("browser speech recognition in the composer", () => {
     expect(readComposerText(textbox())).toBe(`Fix ${prefix}tentative`);
     expect(send).not.toHaveBeenCalled();
   });
+
+  it("unmounts toolbar tooltips immediately when dictation hides the toolbar", () => {
+    renderWithClient(
+      <ComposerBox
+        draftKey={KEY}
+        placeholder="Message"
+        onKeyDown={() => {}}
+        dictationEngine={createBrowserStt()}
+      >
+        <span />
+      </ComposerBox>,
+    );
+    const micButton = mic();
+    fireEvent.pointerMove(micButton);
+    fireEvent.focus(micButton);
+    expect(document.querySelector('[data-slot="tooltip-content"]')).not.toBeNull();
+    fireEvent.click(micButton);
+    expect(screen.getByTestId("dictation-toolbar")).toBeTruthy();
+    expect(document.querySelector('[data-slot="tooltip-content"]')).toBeNull();
+  });
 });

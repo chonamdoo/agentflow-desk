@@ -117,7 +117,7 @@ function ForkedEmpty({ origin }: { origin: ForkOrigin }) {
   const { upTo } = forkOriginText(origin);
   if (isSideChat(origin)) {
     return (
-      <EmptyState icon={<MessageSquareText />} title="곁대화" className="flex-1">
+      <EmptyState icon={<MessageSquareText />} title="곁대화" className="my-auto shrink-0">
         <Link
           to="/sessions/$sessionId"
           params={{ sessionId: sourceId }}
@@ -132,7 +132,7 @@ function ForkedEmpty({ origin }: { origin: ForkOrigin }) {
   }
   if (isReview(origin)) {
     return (
-      <EmptyState icon={<ScanSearch />} title="검토 대화" className="flex-1">
+      <EmptyState icon={<ScanSearch />} title="검토 대화" className="my-auto shrink-0">
         <Link
           to="/sessions/$sessionId"
           params={{ sessionId: sourceId }}
@@ -147,7 +147,7 @@ function ForkedEmpty({ origin }: { origin: ForkOrigin }) {
   }
   if (isHandoff(origin)) {
     return (
-      <EmptyState icon={<ArrowRightLeft />} title="이어받은 대화" className="flex-1">
+      <EmptyState icon={<ArrowRightLeft />} title="이어받은 대화" className="my-auto shrink-0">
         <Link
           to="/sessions/$sessionId"
           params={{ sessionId: sourceId }}
@@ -161,7 +161,7 @@ function ForkedEmpty({ origin }: { origin: ForkOrigin }) {
     );
   }
   return (
-    <EmptyState icon={<GitFork />} title="갈래 대화" className="flex-1">
+    <EmptyState icon={<GitFork />} title="갈래 대화" className="my-auto shrink-0">
       <Link
         to="/sessions/$sessionId"
         params={{ sessionId: sourceId }}
@@ -215,7 +215,11 @@ export function SessionPage({
   const empty = forkedFrom ? (
     <ForkedEmpty origin={forkedFrom} />
   ) : (
-    <EmptyState icon={<MessageSquareDashed />} title={t("session.empty.title")} className="flex-1">
+    <EmptyState
+      icon={<MessageSquareDashed />}
+      title={t("session.empty.title")}
+      className="my-auto shrink-0"
+    >
       {t(everyday ? "session.empty.everyday" : "session.empty.agent")}
     </EmptyState>
   );
