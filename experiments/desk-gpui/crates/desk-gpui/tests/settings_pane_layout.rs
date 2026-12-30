@@ -2288,7 +2288,7 @@ fn verify_adr35_pr10_reconnect_capability_lifecycle(
     });
     assert_all_available(cx, "after-snapshot-recovery-gen1")?;
 
-    let _gen2 = backend.realtime_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    let gen2 = backend.realtime_gen.fetch_add(1, Ordering::AcqRel) + 1;
     app.update(cx, |a, cx| {
         a.handle_backend_msg(BackendMsg::ConnectionGenerationChanged, &session_slot, cx);
     });
@@ -2303,7 +2303,7 @@ fn verify_adr35_pr10_reconnect_capability_lifecycle(
     });
     assert_all_cleared(cx, "after-recovery-failure-gen2")?;
 
-    let kept_profile = app.update(cx, |a, cx| {
+    let (kept_profile, auth_notice) = app.update(cx, |a, cx| {
         a.turn_bookmarks
             .set_active_profile_id(Some("p-role-defaults".to_string()));
         a.handle_backend_msg(
@@ -2311,10 +2311,120 @@ fn verify_adr35_pr10_reconnect_capability_lifecycle(
             &session_slot,
             cx,
         );
-        a.turn_bookmarks.set_active_profile_id(None)
+        (
+            a.turn_bookmarks.set_active_profile_id(None),
+            a.action_notice.clone(),
+        )
     });
     if kept_profile {
         return Err("a 401 on a home model edit must lock the turn bookmarks".to_string());
+    }
+    if !auth_notice.as_ref().is_some_and(|(msg, is_err)| {
+        *is_err
+            && msg.starts_with("기본 모델을 저장하지 못했습니다. ")
+            && msg.contains("인증")
+            && !msg.contains("http error")
+            && !msg.contains("unauthorized")
+    }) {
+        return Err(format!("unexpected 401 role defaults notice: {auth_notice:?}"));
+    }
+
+    let other_notice = Some(("다른 알림".to_string(), true));
+    let invalid_raw = r#"http error 400: {"error":{"code":"invalid_provider_id","message":"providers.disabled must be an array of known provider IDs"}}"#;
+    let role_notice = app.update(cx, |a, cx| {
+        a.handle_backend_msg(
+            BackendMsg::RoleDefaultsFailed(invalid_raw.to_string()),
+            &session_slot,
+            cx,
+        );
+        a.action_notice.clone()
+    });
+    if !role_notice.as_ref().is_some_and(|(msg, is_err)| {
+        *is_err && msg == "기본 모델을 저장하지 못했습니다. 설정값을 다시 선택해 주세요."
+    }) {
+        return Err(format!("unexpected 400 role defaults notice: {role_notice:?}"));
+    }
+
+    let after_save = app.update(cx, |a, cx| {
+        a.handle_backend_msg(BackendMsg::RoleDefaultsSaved, &session_slot, cx);
+        a.action_notice.clone()
+    });
+    if after_save.is_some() {
+        return Err(format!("RoleDefaultsSaved must clear its error: {after_save:?}"));
+    }
+
+    let kept_after_save = app.update(cx, |a, cx| {
+        a.action_notice = other_notice.clone();
+        a.handle_backend_msg(BackendMsg::RoleDefaultsSaved, &session_slot, cx);
+        a.action_notice.clone()
+    });
+    if kept_after_save != other_notice {
+        return Err(format!("RoleDefaultsSaved must preserve other notice: {kept_after_save:?}"));
+    }
+
+    backend.realtime_gen.fetch_add(1, Ordering::AcqRel);
+    let kept_after_switch = app.update(cx, |a, cx| {
+        a.handle_backend_msg(BackendMsg::ConnectionGenerationChanged, &session_slot, cx);
+        a.action_notice.clone()
+    });
+    if kept_after_switch != other_notice {
+        return Err(format!("server switch must preserve other notice: {kept_after_switch:?}"));
+    }
+
+    let cleared_after_switch = app.update(cx, |a, cx| {
+        a.handle_backend_msg(
+            BackendMsg::RoleDefaultsFailed(invalid_raw.to_string()),
+            &session_slot,
+            cx,
+        );
+        backend.realtime_gen.fetch_add(1, Ordering::AcqRel);
+        a.handle_backend_msg(BackendMsg::ConnectionGenerationChanged, &session_slot, cx);
+        a.action_notice.clone()
+    });
+    if cleared_after_switch.is_some() {
+        return Err(format!("server switch must clear role defaults error: {cleared_after_switch:?}"));
+    }
+
+    let (kept_after_stale_save, kept_after_stale_fail, kept_profile_after_stale_401) = app
+        .update(cx, |a, cx| {
+            a.handle_backend_msg(
+                BackendMsg::RoleDefaultsFailed(invalid_raw.to_string()),
+                &session_slot,
+                cx,
+            );
+            let current_err = a.action_notice.clone();
+            a.handle_backend_msg(
+                BackendMsg::Scoped {
+                    connection: gen2,
+                    msg: Box::new(BackendMsg::RoleDefaultsSaved),
+                },
+                &session_slot,
+                cx,
+            );
+            let after_stale_save = a.action_notice == current_err;
+            a.action_notice = other_notice.clone();
+            a.turn_bookmarks
+                .set_active_profile_id(Some("p-current-server".to_string()));
+            a.handle_backend_msg(
+                BackendMsg::Scoped {
+                    connection: gen2,
+                    msg: Box::new(BackendMsg::RoleDefaultsFailed(
+                        "http error 401: unauthorized".to_string(),
+                    )),
+                },
+                &session_slot,
+                cx,
+            );
+            (
+                after_stale_save,
+                a.action_notice == other_notice,
+                a.turn_bookmarks.set_active_profile_id(None),
+            )
+        });
+    if !kept_after_stale_save || !kept_after_stale_fail || !kept_profile_after_stale_401 {
+        return Err(format!(
+            "stale server role defaults response leaked: save={kept_after_stale_save} fail={kept_after_stale_fail} profile={kept_profile_after_stale_401}"
+        ));
     }
 
     println!(

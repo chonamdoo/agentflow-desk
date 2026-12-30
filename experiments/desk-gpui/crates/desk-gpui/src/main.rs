@@ -1958,6 +1958,31 @@ const SIDE_CHAT_ACTION_NOTICES: &[&str] = &[
     "The project is archived, so nothing can be added.",
 ];
 
+const ROLE_DEFAULTS_ERROR_PREFIX: &str = "기본 모델을 저장하지 못했습니다. ";
+
+fn format_role_defaults_error_ko(raw: &str) -> String {
+    let detail = crate::banners::classify_connection_error_ko(raw).unwrap_or_else(|| {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("host_boot_hold") {
+            "호스트를 재개한 뒤 다시 시도해 주세요."
+        } else if lower.contains("invalid_provider_id")
+            || crate::banners::has_http_status_token(&lower, "400")
+            || crate::banners::has_http_status_token(&lower, "422")
+        {
+            "설정값을 다시 선택해 주세요."
+        } else {
+            "잠시 뒤 다시 시도해 주세요."
+        }
+    });
+    format!("{ROLE_DEFAULTS_ERROR_PREFIX}{detail}")
+}
+
+fn clear_role_defaults_action_notice(action_notice: &mut Option<(String, bool)>) -> bool {
+    action_notice
+        .take_if(|(text, is_error)| *is_error && text.starts_with(ROLE_DEFAULTS_ERROR_PREFIX))
+        .is_some()
+}
+
 fn clear_side_chat_action_notice(action_notice: &mut Option<(String, bool)>) {
     action_notice.take_if(|(text, _)| SIDE_CHAT_ACTION_NOTICES.contains(&text.as_str()));
 }
@@ -12141,6 +12166,7 @@ impl DeskApp {
     ) {
         let generation = self.backend.connection_generation();
         if self.quota_connection_generation.load(Ordering::Acquire) != generation {
+            clear_role_defaults_action_notice(&mut self.action_notice);
             self.bots_pane.update(cx, |pane, cx| {
                 pane.reset_room_delivery(cx);
                 pane.release_connection_requests(cx);
@@ -13451,9 +13477,14 @@ impl DeskApp {
                     cx.notify();
                 });
             }
+            BackendMsg::RoleDefaultsSaved => {
+                if clear_role_defaults_action_notice(&mut self.action_notice) {
+                    cx.notify();
+                }
+            }
             BackendMsg::RoleDefaultsFailed(err) => {
                 self.clean_up_after_state_error(&err, cx);
-                self.action_notice = Some((crate::banners::format_connection_error_ko(&err), true));
+                self.action_notice = Some((format_role_defaults_error_ko(&err), true));
                 cx.notify();
             }
             BackendMsg::RealtimeConnectionBound => {}

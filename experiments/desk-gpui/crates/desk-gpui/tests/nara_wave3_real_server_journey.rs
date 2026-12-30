@@ -2857,8 +2857,22 @@ pub fn run() {
                         .expect("home model draft")
                         .is_none()
                         && app.action_notice.as_ref().is_some_and(|(msg, is_err)| {
-                            *is_err && msg.contains("providers.disabled")
+                            *is_err && msg == "기본 모델을 저장하지 못했습니다. 설정값을 다시 선택해 주세요."
                         })
+                })
+                .await;
+
+                app.update(cx, |app, _| {
+                    app.backend.update_role_provider_defaults(
+                        "orchestrator",
+                        "codex".to_string(),
+                        None,
+                        None,
+                    );
+                })
+                .expect("retry the home model edit with a valid role");
+                wait_until(cx, &app, "home model error cleared on success", |app| {
+                    app.action_notice.is_none()
                 })
                 .await;
 

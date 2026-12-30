@@ -396,6 +396,7 @@ pub enum BackendMsg {
     StateUpdated(Box<DeskState>),
     ConnectionSnapshotUpdated(u64, Box<DeskState>),
     StateError(String),
+    RoleDefaultsSaved,
     RoleDefaultsFailed(String),
     RealtimeConnectionBound,
     RealtimeGapResynced,
@@ -7157,12 +7158,30 @@ impl BackendController {
             });
             if let Err(err) = client.patch_settings(&patch).await {
                 let _ = tx
-                    .send(BackendMsg::RoleDefaultsFailed(err.to_string()))
+                    .send(BackendMsg::Scoped {
+                        connection,
+                        msg: Box::new(BackendMsg::RoleDefaultsFailed(err.to_string())),
+                    })
                     .await;
                 refresh_after_failed_edit(&client, &rt_slot, &tx, (&rt_gen, connection)).await;
                 return;
             }
-            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            let _ = tx
+                .send(BackendMsg::Scoped {
+                    connection,
+                    msg: Box::new(BackendMsg::RoleDefaultsSaved),
+                })
+                .await;
+            if rt_gen.load(Ordering::Acquire) == connection {
+                let _ = fetch_and_emit_snapshot(
+                    &client,
+                    &rt_slot,
+                    &tx,
+                    Some((&rt_gen, connection)),
+                    false,
+                )
+                .await;
+            }
         });
     }
 
@@ -19594,7 +19613,26 @@ mod tests {
                 fail("PATCH /api/settings").await;
                 assert!(matches!(
                     rx.recv().await.unwrap(),
-                    BackendMsg::RoleDefaultsFailed(_)
+                    BackendMsg::Scoped {
+                        connection: c,
+                        msg,
+                    } if c == connection && matches!(*msg, BackendMsg::RoleDefaultsFailed(_))
+                ));
+                serve_snapshot().await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ConnectionSnapshotUpdated(c, _) if c == connection
+                ));
+
+                backend.update_role_provider_defaults("orchestrator", "codex".into(), None, None);
+                let ok_patch = settings_http(&listener, "PATCH /api/settings").await.0;
+                settings_reply(ok_patch, "200 OK", "{}").await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::Scoped {
+                        connection: c,
+                        msg,
+                    } if c == connection && matches!(*msg, BackendMsg::RoleDefaultsSaved)
                 ));
                 serve_snapshot().await;
                 assert!(matches!(
