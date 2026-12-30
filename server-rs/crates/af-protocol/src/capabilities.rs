@@ -35,6 +35,7 @@ define_capability_ids!(
     WorkbenchBrowser => "workbench.browser",
     VoiceSpeech => "voice.speech",
     VoiceLocalStt => "voice.local_stt",
+    VoiceSttExplicitEngine => "voice.stt_explicit_engine",
     StudiosBackupVerify => "studios.backup_verify",
     StudiosBotCommand => "studios.bot_command",
     BotsBrowser => "bots.browser",

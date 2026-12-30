@@ -1,4 +1,11 @@
-use super::{Capability, Row, Verb, available, live_browser_available, route};
+use super::{
+    Capability, ProbeCtx, Row, State, Verb, available, capability_state, live_browser_available,
+    route,
+};
+
+fn voice_stt_explicit_engine(probe: &ProbeCtx<'_>) -> State {
+    capability_state(Capability::VoiceSpeech, probe)
+}
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -27,6 +34,11 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Any, "/api/voice/local/**"),
         ],
         state: available,
+    },
+    Row {
+        capability: Capability::VoiceSttExplicitEngine,
+        routes: &[],
+        state: voice_stt_explicit_engine,
     },
     Row {
         capability: Capability::StudiosBackupVerify,

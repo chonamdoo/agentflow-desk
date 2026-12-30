@@ -13,6 +13,7 @@ export const CapabilityId = z.enum([
   "workbench.browser",
   "voice.speech",
   "voice.local_stt",
+  "voice.stt_explicit_engine",
   "studios.backup_verify",
   "studios.bot_command",
   "bots.browser",

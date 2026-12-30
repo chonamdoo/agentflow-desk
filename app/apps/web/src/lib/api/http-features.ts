@@ -37,6 +37,7 @@ import {
   McpServerTestResult,
   McpServerWriteResponse,
   SecretsStatus,
+  SttQuery,
   SttResponse,
   VoiceListResponse,
 } from "@codeden/contracts";
@@ -238,7 +239,8 @@ export function httpVoiceApi(http: Fetcher): VoiceApi {
       return res.blob();
     },
     async stt(audio, query, signal) {
-      const res = await http.raw("POST", `/stt${qs(query)}`, {
+      const parsedQuery = SttQuery.parse(query);
+      const res = await http.raw("POST", `/stt${qs(parsedQuery)}`, {
         body: audio,
         signal,
         contentType: audio.type || "audio/webm",
