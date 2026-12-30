@@ -1,4 +1,4 @@
-import type { InboxItem, RateLimitsResponse } from "@codeden/contracts";
+import type { InboxItem, RateLimitsResponse, Snapshot } from "@codeden/contracts";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
@@ -32,6 +32,33 @@ afterEach(() => {
   });
   useConnectionStore.setState({ viewOnly: false, viewOnlyPeriod: 0 });
 });
+
+async function openPaletteWithSessions(count: number) {
+  const client = createMockClient();
+  const snapshot = await client.getSnapshot();
+  const base = snapshot.sessions.find((s) => s.role === "agent");
+  if (!base) throw new Error("Expected an agent session in mock snapshot");
+  const titles = [
+    ...Array.from({ length: count - 1 }, (_, i) => `Chunked ${1000 + i}`),
+    "Zebra stripes",
+  ];
+  vi.spyOn(client, "getSnapshot").mockResolvedValue({
+    ...snapshot,
+    sessions: titles.map((title, i) => ({ ...base, id: `s-chunk-${i}`, workKey: `k-${i}`, title })),
+  });
+  act(() => {
+    useUiStore.setState({ paletteOpen: true });
+  });
+  const { queryClient } = renderWithClient(<CommandPalette />, client, { withRouter: true });
+  await screen.findByText(titles[0] ?? "");
+  const selected = () => {
+    const value = document
+      .querySelector('[cmdk-item][aria-selected="true"]')
+      ?.getAttribute("data-value");
+    return titles.find((title) => value?.startsWith(`${title} `));
+  };
+  return { titles, input: screen.getByRole("combobox"), selected, queryClient };
+}
 
 describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () => {
   it("fits the default sidebar to the window without overwriting a resized width", () => {
@@ -220,6 +247,49 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(screen.getByText("Latest session after updates")).toBeTruthy();
     expect(dateParseSpy).toHaveBeenCalled();
     expect(getSnapshotSpy).not.toHaveBeenCalled();
+  });
+
+  it("walks every session in CommandPalette by keyboard past the first chunk", async () => {
+    const { titles, input, selected } = await openPaletteWithSessions(120);
+    const seen: string[] = [];
+    for (let i = 0; i < 200; i++) {
+      const title = selected();
+      if (title) seen.push(title);
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+    }
+    expect([...new Set(seen)]).toEqual(titles);
+  });
+
+  it("finds a session beyond the first chunk and reaches the last one upward from the end", async () => {
+    const { titles, input, selected } = await openPaletteWithSessions(120);
+    const last = titles.at(-1);
+    expect(screen.queryByText(last ?? "")).toBeNull();
+    fireEvent.change(input, { target: { value: "Zebra" } });
+    expect(selected()).toBe(last);
+    fireEvent.change(input, { target: { value: "" } });
+    fireEvent.keyDown(input, { key: "End" });
+    expect(selected()).toBeUndefined();
+    for (let i = 0; i < 60 && !selected(); i++) fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(selected()).toBe(last);
+  });
+
+  it("keeps the selected session when a refetch inserts sessions above it", async () => {
+    const { titles, input, selected, queryClient } = await openPaletteWithSessions(60);
+    for (let i = 0; i < 80 && selected() !== titles[48]; i++) {
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+    }
+    act(() => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, (old) => {
+        const base = old?.sessions[0];
+        if (!old || !base) return old;
+        const arrived = [1, 2].map((n) => ({ ...base, id: `s-new-${n}`, title: `Arrived ${n}` }));
+        return { ...old, sessions: [...arrived, ...old.sessions] };
+      });
+    });
+    await screen.findByText("Arrived 1");
+    expect(selected()).toBe(titles[48]);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(useUiStore.getState().paletteOpen).toBe(false);
   });
 
   it("opens StopAllDialog from CommandPalette, keeps failures unlatched, and reflects already-stopped state", async () => {

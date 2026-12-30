@@ -234,3 +234,69 @@ test("command palette opens the shared stop-all dialog and reflects stopped stat
     await server.stop();
   }
 });
+
+test("command palette keeps rows under a scrolled view and opens the last session by keyboard", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const server = await startE2eServer();
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    const api = async (method: string, path: string, data?: unknown) => {
+      const res = await page.request.fetch(`${server.url}/api${path}`, { method, headers, data });
+      expect(res.ok(), `${method} ${path}: ${await res.text()}`).toBe(true);
+      return res.json();
+    };
+    await api("POST", "/setup/complete", {});
+    await api("PATCH", "/settings", { appearance: { language: "ko" } });
+    const { project } = await api("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    for (let i = 0; i < 160; i++) {
+      await api("POST", "/sessions", {
+        projectId: project.id,
+        role: "agent",
+        provider: "claude",
+        purpose: `chunked talk ${1000 + i}`,
+        cwd: server.repo,
+      });
+    }
+    const { sessions } = await api("GET", "/snapshot");
+    const last = sessions.filter((s: { role: string }) => s.role === "agent").at(-1);
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/inbox`);
+    await expect(page.getByTestId("app-sidebar")).toBeVisible();
+    await page.keyboard.press("Control+k");
+    const input = page.getByRole("dialog").getByRole("combobox");
+    const list = page.locator("[cmdk-list]");
+    const rowsInView = () =>
+      list.evaluate((el) => {
+        const view = el.getBoundingClientRect();
+        return [...el.querySelectorAll("[cmdk-item]")].filter((row) => {
+          const box = row.getBoundingClientRect();
+          return box.bottom > view.top && box.top < view.bottom;
+        }).length;
+      });
+    await input.fill("chun");
+    await expect(list.getByRole("option").first()).toContainText("chunked talk");
+    await list.evaluate((el) => el.scrollTo(0, 4500));
+    await expect.poll(() => list.evaluate((el) => el.scrollTop)).toBeGreaterThan(4000);
+    await input.press("k");
+    await expect(input).toHaveValue("chunk");
+    expect(await list.evaluate((el) => el.scrollTop)).toBeGreaterThan(4000);
+    await expect.poll(rowsInView).toBeGreaterThan(8);
+
+    await input.fill("");
+    await input.press("End");
+    const selected = list.locator('[aria-selected="true"]');
+    const isLast = async () =>
+      (await selected.getAttribute("data-value"))?.startsWith(`${last.purpose} `) ?? false;
+    for (let i = 0; i < 60 && !(await isLast()); i++) await input.press("ArrowUp");
+    expect(await isLast()).toBe(true);
+    await input.press("Enter");
+    await expect(page).toHaveURL(new RegExp(`/sessions/${last.id}`));
+  } finally {
+    await server.stop();
+  }
+});
