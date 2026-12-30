@@ -127,6 +127,9 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
             is_primary: true,
             permission_hint: Some("읽기".into()),
             avatar_seed: None,
+            approval_mode: Some("ask_every_time".into()),
+            autonomy_level: 0,
+            archived: false,
         }];
         p.rooms = vec![RoomSidebarItem {
             room_id: "room-1".into(),

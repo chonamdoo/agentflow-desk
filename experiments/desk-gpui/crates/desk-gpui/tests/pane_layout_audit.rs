@@ -3196,6 +3196,9 @@ fn measure_task_pane(
         is_primary: false,
         permission_hint: perm.map(str::to_string),
         avatar_seed: Some(id.to_string()),
+        approval_mode: None,
+        autonomy_level: 0,
+        archived: false,
     })
     .collect();
     let sample_rooms: Vec<RoomSidebarItem> = vec![
@@ -3439,6 +3442,9 @@ fn sidebar_scroll_fixture(pane: &mut TaskListPane) {
             is_primary: false,
             permission_hint: None,
             avatar_seed: Some(format!("b{b}")),
+            approval_mode: None,
+            autonomy_level: 0,
+            archived: false,
         })
         .collect();
     pane.rooms = (0..8)
@@ -4261,6 +4267,9 @@ fn sidebar_pinned_and_bot_fixture(pane: &mut TaskListPane) {
             is_primary: false,
             permission_hint: None,
             avatar_seed: Some("b-consent".to_string()),
+            approval_mode: None,
+            autonomy_level: 0,
+            archived: false,
         },
         BotSidebarItem {
             bot_id: "b-deposit".to_string(),
@@ -4272,6 +4281,9 @@ fn sidebar_pinned_and_bot_fixture(pane: &mut TaskListPane) {
             is_primary: false,
             permission_hint: None,
             avatar_seed: Some("b-deposit".to_string()),
+            approval_mode: None,
+            autonomy_level: 0,
+            archived: false,
         },
     ];
 }

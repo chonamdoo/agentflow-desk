@@ -1665,6 +1665,10 @@ pub(crate) enum PendingDeleteConfirm {
         bot_id: String,
         bot_name: String,
     },
+    PauseBot {
+        bot_id: String,
+        bot_name: String,
+    },
     StopAll {
         stop: bool,
     },
@@ -1710,6 +1714,9 @@ enum DeleteConfirmBackendAction {
     DeleteBot {
         bot_id: String,
     },
+    PauseBot {
+        bot_id: String,
+    },
     StopAll {
         stop: bool,
     },
@@ -1735,6 +1742,9 @@ fn resolve_delete_confirm_action(confirm: PendingDeleteConfirm) -> DeleteConfirm
         },
         PendingDeleteConfirm::Bot { bot_id, .. } => {
             DeleteConfirmBackendAction::DeleteBot { bot_id }
+        }
+        PendingDeleteConfirm::PauseBot { bot_id, .. } => {
+            DeleteConfirmBackendAction::PauseBot { bot_id }
         }
         PendingDeleteConfirm::StopAll { stop } => DeleteConfirmBackendAction::StopAll { stop },
     }
@@ -1801,18 +1811,34 @@ pub(crate) fn build_delete_confirm_copy(confirm: &PendingDeleteConfirm) -> Delet
             let target = if bot_name.trim().is_empty() {
                 "봇"
             } else {
-                bot_name.as_str()
+                bot_name.trim()
             };
-            let suffix =
-                "을(를) 활성 봇 목록에서 삭제합니다. 연결된 멘션 후보에서도 함께 제거됩니다.";
-            let start = PREFIX.len();
+            let body = crate::bots_pane::bot_archive_impact_copy(target);
+            let start = body.find(target).unwrap_or(0);
             let end = start + target.len();
             DeleteConfirmDialogCopy {
                 title: "봇을 삭제할까요?",
-                body: format!("{PREFIX}{target}{suffix}"),
+                body,
                 secondary_body: None,
                 highlight_range: start..end,
-                confirm_label: "삭제",
+                confirm_label: "봇 삭제",
+            }
+        }
+        PendingDeleteConfirm::PauseBot { bot_name, .. } => {
+            let target = if bot_name.trim().is_empty() {
+                "봇"
+            } else {
+                bot_name.trim()
+            };
+            let body = crate::bots_pane::bot_pause_impact_copy(target);
+            let start = body.find(target).unwrap_or(0);
+            let end = start + target.len();
+            DeleteConfirmDialogCopy {
+                title: "봇 일시 정지",
+                body,
+                secondary_body: None,
+                highlight_range: start..end,
+                confirm_label: "봇 일시 정지",
             }
         }
         PendingDeleteConfirm::StopAll { stop } => {
@@ -1856,7 +1882,11 @@ fn prune_pending_delete_confirm(
                     .iter()
                     .any(|t| t.session_id.as_deref() == Some(session_id.as_str()))
         }),
-        Some(PendingDeleteConfirm::Bot { .. } | PendingDeleteConfirm::StopAll { .. }) => true,
+        Some(
+            PendingDeleteConfirm::Bot { .. }
+            | PendingDeleteConfirm::PauseBot { .. }
+            | PendingDeleteConfirm::StopAll { .. },
+        ) => true,
     };
     if keep {
         false
@@ -1871,7 +1901,10 @@ fn prune_pending_bot_delete_confirm(
     bot_ids: &[&str],
 ) -> bool {
     let keep = match pending.as_ref() {
-        Some(PendingDeleteConfirm::Bot { bot_id, .. }) => bot_ids.contains(&bot_id.as_str()),
+        Some(
+            PendingDeleteConfirm::Bot { bot_id, .. }
+            | PendingDeleteConfirm::PauseBot { bot_id, .. },
+        ) => bot_ids.contains(&bot_id.as_str()),
         _ => return false,
     };
     if keep {
@@ -4547,6 +4580,7 @@ impl DeskApp {
         let task_create_room_tx = backend.ui_tx.clone();
         let task_toggle_pin_tx = backend.ui_tx.clone();
         let task_fresh_app = cx.weak_entity();
+        let task_bot_menu_app = task_fresh_app.clone();
         let task_pane = cx.new(|cx| {
             let mut pane = TaskListPane::new(
                 cx,
@@ -4669,6 +4703,40 @@ impl DeskApp {
             pane.set_on_toggle_session_pin(Arc::new(move |session_id, pinned| {
                 let _ = task_toggle_pin_tx
                     .try_send(BackendMsg::RequestToggleSessionPin { session_id, pinned });
+            }));
+            pane.set_on_bot_menu_action(Arc::new(move |action, cx| {
+                let _ = task_bot_menu_app.update(cx, |this, cx| match action {
+                    task_pane::BotMenuAction::OpenSettings(bot_id) => {
+                        this.bots_pane.update(cx, |pane, cx| {
+                            pane.inspector_open = true;
+                            cx.notify();
+                        });
+                        let _ = this.backend.ui_tx.try_send(BackendMsg::SelectBot(bot_id));
+                    }
+                    task_pane::BotMenuAction::SetApprovalMode {
+                        bot_id,
+                        approval_mode,
+                        autonomy_level,
+                    } => {
+                        if this.surface_state.can_mutate() {
+                            this.backend.update_bot_approval_mode(
+                                bot_id,
+                                approval_mode,
+                                autonomy_level,
+                            );
+                        }
+                    }
+                    task_pane::BotMenuAction::RequestPause(bot_id) => {
+                        if this.surface_state.can_mutate() {
+                            this.open_bot_pause_confirm(&bot_id, cx);
+                        }
+                    }
+                    task_pane::BotMenuAction::Resume(bot_id) => {
+                        if this.surface_state.can_mutate() && !this.bots_estop {
+                            this.backend.toggle_bot_state(bot_id, "active".to_string());
+                        }
+                    }
+                });
             }));
             pane
         });
@@ -7860,11 +7928,40 @@ impl DeskApp {
         cx.notify();
     }
 
-    fn request_toggle_stop_all(&mut self, cx: &mut Context<Self>) {
-        if self.surface_state.can_mutate() {
-            self.pending_delete_confirm = Some(PendingDeleteConfirm::StopAll {
-                stop: !self.bots_estop,
+    fn open_bot_pause_confirm(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        let bot_name = self
+            .bots_pane
+            .read(cx)
+            .bot_display_name(bot_id)
+            .or_else(|| {
+                self.bot_options
+                    .iter()
+                    .find(|(id, _)| id == bot_id)
+                    .map(|(_, name)| name.clone())
             });
+        let Some(bot_name) = bot_name else {
+            return;
+        };
+        self.pending_delete_confirm = Some(PendingDeleteConfirm::PauseBot {
+            bot_id: bot_id.to_string(),
+            bot_name,
+        });
+        self.pending_delete_confirm_focus = true;
+        cx.notify();
+    }
+
+    fn request_toggle_stop_all(&mut self, cx: &mut Context<Self>) {
+        if !self.bots_estop {
+            self.action_notice = Some((
+                "전체 정지는 새로 켤 수 없어요. 각 봇 메뉴나 설정에서 봇별로 일시 정지해 주세요."
+                    .to_string(),
+                false,
+            ));
+            cx.notify();
+            return;
+        }
+        if self.surface_state.can_mutate() {
+            self.pending_delete_confirm = Some(PendingDeleteConfirm::StopAll { stop: false });
             self.pending_delete_confirm_focus = true;
         } else {
             self.action_notice = Some((
@@ -7882,8 +7979,13 @@ impl DeskApp {
         self.action_notice = None;
         match resolve_delete_confirm_action(confirm) {
             DeleteConfirmBackendAction::StopAll { stop } => {
+                if !stop && self.surface_state.can_mutate() {
+                    self.backend.toggle_bots_estop(false);
+                }
+            }
+            DeleteConfirmBackendAction::PauseBot { bot_id } => {
                 if self.surface_state.can_mutate() {
-                    self.backend.toggle_bots_estop(stop);
+                    self.backend.toggle_bot_state(bot_id, "paused".to_string());
                 }
             }
             DeleteConfirmBackendAction::RemoveProject {
@@ -8050,7 +8152,13 @@ impl DeskApp {
             ..Default::default()
         };
 
+        let is_pause = matches!(confirm, PendingDeleteConfirm::PauseBot { .. });
         let (on_danger_fg, danger_bg) = palette.danger_solid_colors();
+        let (submit_fg, submit_bg) = if is_pause {
+            (rgb(palette.action_fg), rgb(palette.action_bg))
+        } else {
+            (on_danger_fg, danger_bg)
+        };
         render_modal_scrim(
             palette,
             div()
@@ -8142,9 +8250,9 @@ impl DeskApp {
                                 .px(px(space::S4U))
                                 .py(px(space::S2U))
                                 .rounded(px(radius::MD))
-                                .bg(danger_bg)
+                                .bg(submit_bg)
                                 .text_size(px(type_scale::legacy::T13))
-                                .text_color(on_danger_fg)
+                                .text_color(submit_fg)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .shadow(palette.lift_1())
                                 .hover(|s| s.shadow(palette.lift_2()))
@@ -23968,12 +24076,11 @@ fn settings_estop_control(
     active: bool,
     lang: NaraDisplayLang,
 ) -> (bool, &'static str) {
-    let enabled = surface.can_mutate();
+    let enabled = active && surface.can_mutate();
     let label = match (active, enabled) {
-        (false, true) => lang.text("전체 정지", "Global stop"),
         (true, true) => lang.text("전체 정지 해제", "Clear global stop"),
-        (false, false) => lang.text("전체 정지 불가", "Can't stop"),
         (true, false) => lang.text("전체 정지 해제 불가", "Can't clear the stop"),
+        (false, _) => lang.text("정상", "OK"),
     };
     (enabled, label)
 }
@@ -24011,6 +24118,9 @@ fn build_bot_sidebar_items(views: &[BotListItemView], estop: bool) -> Vec<BotSid
                 .to_string()
             }),
             avatar_seed: bot.avatar_seed.clone(),
+            approval_mode: bot.approval_mode.clone(),
+            autonomy_level: bot.autonomy_level,
+            archived: bot.state.trim().eq_ignore_ascii_case("archived"),
         })
         .collect()
 }
@@ -24738,6 +24848,9 @@ impl DeskApp {
             pane.set_personal_action_capability(self.capabilities.as_ref(), cx);
         });
         let active_pid = self.active_project_id.clone();
+        self.task_pane.update(cx, |pane, cx| {
+            pane.set_can_mutate_bots(self.surface_state.can_mutate(), cx);
+        });
         self.bots_pane.update(cx, |pane, cx| {
             pane.set_parity_context(self.capabilities.as_ref(), active_pid, cx);
         });
@@ -29798,7 +29911,6 @@ impl DeskApp {
         if page == SettingsPage::Connections {
             return body.child(self.render_connections_hub(palette, wide_content, window, cx));
         }
-        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let estop_active = self.bots_estop;
         let (can_toggle, estop_label) =
             settings_estop_control(&self.surface_state, estop_active, lang);
@@ -30567,79 +30679,78 @@ impl DeskApp {
                         this.switch_session_submode(CenterMode::Bots, window, cx);
                     })),
                 )
-                .child(
-                    render_settings_summary_card(palette)
-                        .child(
-                            render_fill_column_sm()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(space::S2U))
-                                        .child(
-                                            div()
-                                                .text_size(px(type_scale::legacy::T13))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(palette.text_primary))
-                                                .child(lang.text("전체 정지", "Global stop")),
-                                        )
-                                        .child(estop_badge),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::legacy::T11_5))
-                                        .text_color(rgb(palette.text_tertiary))
-                                        .child(
-                                            lang.text("모든 봇의 자동 실행을 즉시 멈추거나 다시 허용합니다.", "Stops automatic runs for every bot right away, or allows them again."),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("settings-toggle-estop")
-                                .flex_shrink_0()
-                                .px(px(space::S3U))
-                                .py(px(space::S1_5U))
-                                .rounded(px(radius::MD))
-                                .bg(if !can_toggle {
-                                    rgb(palette.surface_sunk)
-                                } else if estop_active {
-                                    rgb(palette.surface_elevated)
-                                } else {
-                                    danger_bg
-                                })
-                                .border_1()
-                                .border_color(if !can_toggle {
-                                    rgba(palette.border_subtle)
-                                } else if estop_active {
-                                    rgba(palette.border_strong)
-                                } else {
-                                    danger_border
-                                })
-                                .text_size(px(type_scale::legacy::T11_5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if !can_toggle {
-                                    rgb(palette.text_disabled)
-                                } else if estop_active {
-                                    rgb(palette.text_primary)
-                                } else {
-                                    danger_fg
-                                })
-                                .when(can_toggle, |button| {
-                                    button
-                                        .cursor_pointer()
-                                        .hover(|s| s.shadow(palette.lift_2()))
-                                        .active(|s| s.shadow(palette.lift_1()))
-                                        .shadow(palette.lift_1())
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            if this.surface_state.can_mutate() {
-                                                this.backend.toggle_bots_estop(!estop_active);
-                                            }
-                                        }))
-                                })
-                                .child(div().id("header-global-stop-btn").child(estop_label)),
-                        ),
-                )
+                .when(estop_active, |body| {
+                    body.child(
+                        render_settings_summary_card(palette)
+                            .child(
+                                render_fill_column_sm()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(space::S2U))
+                                            .child(
+                                                div()
+                                                    .text_size(px(type_scale::legacy::T13))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(palette.text_primary))
+                                                    .child(lang.text("전체 정지", "Global stop")),
+                                            )
+                                            .child(estop_badge),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::legacy::T11_5))
+                                            .text_color(rgb(palette.text_tertiary))
+                                            .child(lang.text(
+                                                "이미 켜진 전체 정지를 해제합니다.",
+                                                "Clears an active global stop.",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-toggle-estop")
+                                    .flex_shrink_0()
+                                    .px(px(space::S3U))
+                                    .py(px(space::S1_5U))
+                                    .rounded(px(radius::MD))
+                                    .bg(if !can_toggle {
+                                        rgb(palette.surface_sunk)
+                                    } else {
+                                        rgb(palette.surface_elevated)
+                                    })
+                                    .border_1()
+                                    .border_color(if !can_toggle {
+                                        rgba(palette.border_subtle)
+                                    } else {
+                                        rgba(palette.border_strong)
+                                    })
+                                    .text_size(px(type_scale::legacy::T11_5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if !can_toggle {
+                                        rgb(palette.text_disabled)
+                                    } else {
+                                        rgb(palette.text_primary)
+                                    })
+                                    .when(can_toggle, |button| {
+                                        button
+                                            .cursor_pointer()
+                                            .hover(|s| s.shadow(palette.lift_2()))
+                                            .active(|s| s.shadow(palette.lift_1()))
+                                            .shadow(palette.lift_1())
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                if this.bots_estop
+                                                    && this.surface_state.can_mutate()
+                                                {
+                                                    this.backend.toggle_bots_estop(false);
+                                                }
+                                            }))
+                                    })
+                                    .child(div().id("header-global-stop-btn").child(estop_label)),
+                            ),
+                    )
+                })
             })
             .when(page == SettingsPage::Flow, |body| {
                 body.child(self.render_factory_settings_card(palette, cx))
@@ -36012,20 +36123,31 @@ mod tests {
                     surface.on_transport_closed("offline");
                 }
                 let enabled = connected && matches!(mode, HostMode::Normal | HostMode::BootHold);
-                for (active, action, unavailable) in [
-                    (false, "전체 정지", "전체 정지 불가"),
-                    (true, "전체 정지 해제", "전체 정지 해제 불가"),
-                ] {
-                    assert_eq!(
-                        settings_estop_control(
-                            &surface,
-                            active,
-                            crate::ui_components::nara::NaraDisplayLang::Ko
-                        ),
-                        (enabled, if enabled { action } else { unavailable }),
-                        "{mode:?} connected={connected} active={active}"
-                    );
-                }
+                assert_eq!(
+                    settings_estop_control(
+                        &surface,
+                        false,
+                        crate::ui_components::nara::NaraDisplayLang::Ko
+                    ),
+                    (false, "정상"),
+                    "{mode:?} connected={connected} active=false"
+                );
+                assert_eq!(
+                    settings_estop_control(
+                        &surface,
+                        true,
+                        crate::ui_components::nara::NaraDisplayLang::Ko
+                    ),
+                    (
+                        enabled,
+                        if enabled {
+                            "전체 정지 해제"
+                        } else {
+                            "전체 정지 해제 불가"
+                        }
+                    ),
+                    "{mode:?} connected={connected} active=true"
+                );
             }
         }
     }
@@ -37012,12 +37134,34 @@ mod tests {
         };
         let bot_copy = build_delete_confirm_copy(&bot_confirm);
         assert_eq!(bot_copy.title, "봇을 삭제할까요?");
-        assert_eq!(bot_copy.confirm_label, "삭제");
+        assert_eq!(bot_copy.confirm_label, "봇 삭제");
         assert_eq!(bot_copy.secondary_body, None);
         assert_eq!(&bot_copy.body[bot_copy.highlight_range.clone()], "딥 드릴");
+        assert!(bot_copy.body.contains("보관"));
+        assert!(bot_copy.body.contains("보존"));
+        assert!(bot_copy.body.contains("현재 차례를 맡은 그룹방"));
         assert_eq!(
             resolve_delete_confirm_action(bot_confirm),
             DeleteConfirmBackendAction::DeleteBot {
+                bot_id: "bot-deep-drill".into(),
+            }
+        );
+
+        let pause_confirm = PendingDeleteConfirm::PauseBot {
+            bot_id: "bot-deep-drill".into(),
+            bot_name: "딥 드릴".into(),
+        };
+        let pause_copy = build_delete_confirm_copy(&pause_confirm);
+        assert_eq!(pause_copy.title, "봇 일시 정지");
+        assert_eq!(pause_copy.confirm_label, "봇 일시 정지");
+        assert_eq!(
+            &pause_copy.body[pause_copy.highlight_range.clone()],
+            "딥 드릴"
+        );
+        assert!(pause_copy.body.contains("개별 중지"));
+        assert_eq!(
+            resolve_delete_confirm_action(pause_confirm),
+            DeleteConfirmBackendAction::PauseBot {
                 bot_id: "bot-deep-drill".into(),
             }
         );
