@@ -36,52 +36,17 @@
     saving: false,
     saveFailed: scene === "saveError",
   };
-  const paths = {
-    ready: "M5 12.5l4.5 4.5L19 7.5",
-    login: "M12 7v6M12 16.5v.5",
-    broken: "M7 7l10 10M17 7L7 17",
-    down: "M6 9.5l6 6 6-6",
-    folder: "M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z",
-    refresh: "M19.5 12a7.5 7.5 0 1 1-2.2-5.3M19.5 4v4h-4",
-    mic: "M12 4a2.5 2.5 0 0 1 2.5 2.5v5a2.5 2.5 0 0 1-5 0v-5A2.5 2.5 0 0 1 12 4zM6.5 11.5a5.5 5.5 0 0 0 11 0M12 17v3",
-    volume: "M4.5 10v4h3l4 3.5v-11l-4 3.5zM15.5 9.5a3.5 3.5 0 0 1 0 5M18 7a7 7 0 0 1 0 10",
-    bell: "M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.5 1.5h-14zM10 20.5h4",
-  };
-  const icon = name => {
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("viewBox", "0 0 24 24");
-    svg.setAttribute("aria-hidden", "true");
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", paths[name] || "");
-    svg.append(path);
-    return svg;
-  };
-  const make = (tag, className, ...children) => {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    node.append(...children.filter(child => child !== null && child !== undefined && child !== false && child !== ""));
-    return node;
-  };
-  const button = (text, className, onClick, options = {}) => {
-    const node = make("button", className, text);
-    node.type = "button";
-    node.disabled = Boolean(options.disabled);
-    if (options.id) node.dataset.action = options.id;
-    if (options.pressed !== undefined) {
-      node.setAttribute("role", "switch");
-      node.setAttribute("aria-checked", String(options.pressed));
-    }
-    if (options.expanded !== undefined) node.setAttribute("aria-expanded", String(options.expanded));
-    if (options.label) node.setAttribute("aria-label", options.label);
-    node.addEventListener("click", onClick);
-    return node;
-  };
-  const root = make("div", "onb");
-  root.dataset.surface = surface;
+  const { button, mark, steps: progress, item, list, empty, command, row, note, page } = NaraParts;
+  const tones = { ready: "checked", login: "warning", broken: "failed", checking: "busy" };
+  const root = document.createElement("div");
+  root.className = "npg";
+  root.dataset.cover = "";
+  if (surface === "phone") root.dataset.touch = "";
   root.dataset.testid = "onboarding";
   root.setAttribute("role", "main");
   root.setAttribute("aria-label", "초기 설정");
-  const live = make("p", "onbLive");
+  const live = document.createElement("p");
+  live.className = "nlive";
   live.setAttribute("role", "status");
   let shell = null;
   let timer = 0;
@@ -135,43 +100,32 @@
       render("recheck");
     }, 350);
   };
-  const toolDetail = (id, status) => {
-    const tool = tools[id];
-    const command = status === "login" ? tool.login : tool.install;
-    const note = text => () => {
-      state.note = text;
-      render("keep");
-    };
-    return make("div", "onbDetail",
-      status === "broken" && make("p", "", "파일은 있지만 실행되지 않아요. 다시 설치하거나 남은 파일을 직접 지우세요. 앱은 이 파일을 바꾸지 않아요."),
-      status === "broken" && make("code", "onbPath", "[끊긴 링크] /opt/homebrew/bin/grok — 없는 파일을 가리킵니다 (/opt/homebrew/lib/node_modules/grok/cli.js)"),
-      make("div", "onbCommand",
-        make("code", "", command),
-        make("span", "onbTools",
-          button("명령 복사", "onbSoft", note("명령을 복사했어요."), { id: "copy" }),
-          button("터미널에서 열기", "onbSoft", note("터미널을 열었어요. 끝나면 다시 확인을 누르세요."), { id: "terminal" }))));
+  const say = text => {
+    state.note = text;
+    render("keep");
   };
+  const act = (id, label, options = {}) => button({ label, ...options, data: { "data-action": id, ...options.data } });
   const toolRow = id => {
     const status = state.checks[id];
+    const tool = tools[id];
     const expanded = state.open === id;
     const action = actions[status];
-    const mark = make("span", "onbMark", icon(status));
-    const row = make("li", "onbRow", make("div", "onbLine", mark,
-      make("div", "onbName", make("b", "", tools[id].name), make("small", "", status === "ready" ? "준비됨 · 개인 계정" : labels[status])),
-      action && button(make("span", "", action), "onbSoft", () => {
-        state.open = expanded ? "" : id;
-        render("keep");
-      }, { id: `tool-${id}`, expanded, label: `${tools[id].name} ${action}` })));
-    if (action) row.querySelector("button").append(icon("down"));
-    row.dataset.state = status;
-    row.dataset.tool = id;
-    if (expanded) row.append(toolDetail(id, status));
-    return row;
-  };
-  const alertBox = (title, text, action) => {
-    const box = make("div", "onbAlert", make("div", "", make("b", "", title), make("p", "", text)), action);
-    box.setAttribute("role", "alert");
-    return box;
+    const more = expanded && [
+      status === "broken" ? "<p>파일은 있지만 실행되지 않아요. 다시 설치하거나 남은 파일을 직접 지우세요. 앱은 이 파일을 바꾸지 않아요.</p><code>[끊긴 링크] /opt/homebrew/bin/grok — 없는 파일을 가리킵니다 (/opt/homebrew/lib/node_modules/grok/cli.js)</code>" : "",
+      command(status === "login" ? tool.login : tool.install, [
+        act("copy", "명령 복사", { kind: "tonal", size: "line" }),
+        act("terminal", "터미널에서 열기", { kind: "tonal", size: "line" }),
+      ]),
+    ].join("");
+    return item({
+      lead: mark(tones[status] || "empty"),
+      title: tool.name,
+      sub: status === "ready" ? "준비됨 · 개인 계정" : labels[status],
+      tone: { login: "warning", broken: "failed" }[status],
+      action: action && act(`tool-${id}`, action, { kind: "tonal", size: "line", trailing: "r", expanded, name: `${tool.name} ${action}` }),
+      more,
+      data: { "data-state": status, "data-tool": id },
+    });
   };
   const toolsStep = () => {
     const ids = Object.keys(tools).sort((a, b) => order.indexOf(state.checks[a]) - order.indexOf(state.checks[b]));
@@ -180,59 +134,37 @@
       : state.statusFailed ? "아래 도구의 상태를 아직 몰라요."
         : readyCount() ? `준비된 도구 ${readyCount()}개`
           : "준비된 도구가 없어요. 건너뛰고 나중에 연결해도 돼요.";
-    const refresh = button("다시 확인", "onbQuiet", recheck, { id: "recheck", disabled: checking });
-    refresh.prepend(icon("refresh"));
     return [
-      state.statusFailed && alertBox("도구 상태를 확인하지 못했어요", "서버 연결을 확인한 뒤 다시 확인을 누르세요."),
-      make("ul", "onbCard", ...ids.map(toolRow)),
-      make("div", "onbSummary", make("span", "", state.note || summary), refresh),
-    ];
+      state.statusFailed ? note({ kind: "bad", title: "도구 상태를 확인하지 못했어요", sub: "서버 연결을 확인한 뒤 다시 확인을 누르세요." }) : "",
+      list(ids.map(toolRow)),
+      `<div class="nsm"><span>${state.note || summary}</span>${act("recheck", "다시 확인", { kind: "text", size: "page", disabled: checking })}</div>`,
+    ].join("");
   };
   const extrasStep = () => {
-    const row = (name, title, text, control) => make("li", "onbRow", make("div", "onbLine",
-      make("span", "onbMark", icon(name)), make("div", "onbName", make("b", "", title), make("small", "", text)), control));
-    const toggle = key => {
-      const node = button(make("i", ""), "switch", () => {
-        state[key] = !state[key];
-        render("keep");
-      }, { id: key, pressed: state[key], label: key === "notify" ? "브라우저 알림" : "답변 읽어 주기" });
-      return node;
-    };
-    return [make("ul", "onbCard",
-      row("mic", "음성 받아쓰기", "이 브라우저에서 쓸 수 있어요", make("small", "onbGood", "사용 가능")),
-      row("volume", "답변 읽어 주기", "다른 탭에 있을 때 끝난 답변을 읽어요", toggle("readAloud")),
-      row("bell", "브라우저 알림", "답이 필요하거나 작업이 끝나면 알려요", toggle("notify")))];
+    const icon = name => `<i class="ld">${NaraIcons.icon(name, 20)}</i>`;
+    const toggle = (key, name) => `<button type="button" class="switch" role="switch" aria-checked="${state[key]}" aria-label="${name}" data-action="${key}"><i></i></button>`;
+    return list([
+      item({ lead: icon("mic"), title: "음성 받아쓰기", sub: "이 브라우저에서 쓸 수 있어요", tone: "good", action: "<small>사용 가능</small>" }),
+      item({ lead: icon("say"), title: "답변 읽어 주기", sub: "다른 탭에 있을 때 끝난 답변을 읽어요", action: toggle("readAloud", "답변 읽어 주기") }),
+      item({ lead: icon("bell"), title: "브라우저 알림", sub: "답이 필요하거나 작업이 끝나면 알려요", action: toggle("notify", "브라우저 알림") }),
+    ]);
   };
-  const projectStep = () => {
-    if (state.project) {
-      const row = make("li", "onbRow", make("div", "onbLine", make("span", "onbMark", icon("ready")),
-        make("div", "onbName", make("b", "", state.project), make("small", "", "~/Projects/우리 동네 지도"))));
-      row.dataset.state = "ready";
-      return [make("ul", "onbCard", row)];
-    }
-    return [make("div", "onbCard onbEmpty", icon("folder"), make("b", "", "아직 프로젝트가 없어요"),
-      make("p", "", "폴더를 고르거나, 저장소 주소를 넣거나, 이름만 정해 새로 만들 수 있어요."))];
-  };
+  const projectStep = () => state.project
+    ? list([item({ lead: mark("checked"), title: state.project, sub: `~/Projects/${state.project}`, data: { "data-state": "ready" } })])
+    : empty({ ic: "folder", title: "아직 프로젝트가 없어요", sub: "폴더를 고르거나, 저장소 주소를 넣거나, 이름만 정해 새로 만들 수 있어요." });
   const openPicker = () => {
-    const dialog = make("dialog", "onbDialog");
+    const dialog = document.createElement("dialog");
+    dialog.className = "other";
     dialog.setAttribute("aria-label", "프로젝트 추가");
-    const input = make("input", "");
-    input.setAttribute("aria-label", "프로젝트 이름");
-    input.placeholder = "예: 우리 동네 지도";
-    const add = name => {
-      state.project = name;
-      dialog.close();
-      finish();
-    };
-    const create = button("새로 만들기", "primary", () => add(input.value.trim()), { id: "create", disabled: true });
-    input.addEventListener("input", () => { create.disabled = !input.value.trim(); });
+    dialog.innerHTML = `<div class="inside"><div class="modalhead"><h2>프로젝트 추가</h2><span class="grow"></span><button type="button" class="icon" aria-label="닫기" data-action="cancel">${NaraIcons.icon("x", 18)}</button></div><div class="otherbody"><input aria-label="프로젝트 이름" placeholder="예: 우리 동네 지도">${row([
+      act("folder", "폴더 선택", { kind: "tonal", size: "page" }), act("clone", "저장소 가져오기", { kind: "tonal", size: "page" }),
+      `<span class="grow"></span>`, act("cancel", "취소", { kind: "text", size: "page" }), act("create", "새로 만들기", { kind: "primary", size: "page", disabled: true }),
+    ])}</div></div>`;
+    const input = dialog.querySelector("input");
+    input.addEventListener("input", () => { dialog.querySelector("[data-action=create]").disabled = !input.value.trim(); });
     input.addEventListener("keydown", event => {
       if (event.key === "Enter" && !event.isComposing && input.value.trim()) add(input.value.trim());
     });
-    dialog.append(make("h2", "", "프로젝트 추가"), input, make("div", "onbDialogActions",
-      button("폴더 선택", "onbSoft", () => add("agentflow-desk"), { id: "folder" }),
-      button("저장소 가져오기", "onbSoft", () => add("nara-mobile"), { id: "clone" })),
-    make("div", "onbDialogActions end", button("취소", "onbQuiet", () => dialog.close()), create));
     dialog.addEventListener("close", () => {
       dialog.remove();
       root.querySelector("[data-action=next]")?.focus();
@@ -241,52 +173,63 @@
     dialog.showModal();
     input.focus();
   };
+  const add = name => {
+    state.project = name;
+    root.querySelector("dialog").close();
+    finish();
+  };
+  const last = () => state.step === steps.length - 1;
+  const handlers = {
+    back: () => go(state.step - 1),
+    next: () => !last() ? go(state.step + 1) : state.project ? finish() : openPicker(),
+    skip: finish,
+    retry: finish,
+    recheck,
+    close: () => leave("설정으로 돌아왔어요."),
+    copy: () => say("명령을 복사했어요."),
+    terminal: () => say("터미널을 열었어요. 끝나면 다시 확인을 누르세요."),
+    cancel: () => root.querySelector("dialog").close(),
+    create: () => add(root.querySelector("dialog input").value.trim()),
+    folder: () => add("agentflow-desk"),
+    clone: () => add("nara-mobile"),
+  };
+  root.addEventListener("click", event => {
+    const id = event.target.closest("[data-action]")?.dataset.action;
+    if (!id) return;
+    if (handlers[id]) handlers[id]();
+    else if (id.startsWith("step-")) go(steps.findIndex(step => step.id === id.slice(5)));
+    else if (id.startsWith("tool-")) {
+      state.open = state.open === id.slice(5) ? "" : id.slice(5);
+      render("keep");
+    } else {
+      state[id] = !state[id];
+      render("keep");
+    }
+  });
   const render = focus => {
     clearTimeout(timer);
     const kept = document.activeElement?.dataset?.action;
-    const top = root.querySelector(".onbScroll")?.scrollTop || 0;
+    const top = root.querySelector(".npgs")?.scrollTop || 0;
     const step = steps[state.step];
-    const last = state.step === steps.length - 1;
-    const bar = make("div", "onbBar");
-    if (surface === "mac") bar.append(make("span", "lights", make("i"), make("i"), make("i")));
-    if (reopened) bar.append(button("닫기", "onbQuiet onbClose", () => leave("설정으로 돌아왔어요."), { id: "close" }));
-    const title = make("h1", "", step.title);
-    title.tabIndex = -1;
-    const logo = document.createElement("img");
-    logo.alt = "";
-    logo.src = "../../../design/ui/agentflow/icons/web/favicon.svg";
-    const progress = make("ol", "onbSteps", ...steps.map((item, index) => {
-      const node = button(make("span", "", String(index + 1)), "", () => go(index), { id: `step-${item.id}`, disabled: index > state.step || state.saving });
-      node.append(make("em", "", item.name));
-      if (index === state.step) node.setAttribute("aria-current", "step");
-      if (index < state.step) node.firstChild.replaceChildren(icon("ready"));
-      return make("li", "", node);
-    }));
-    progress.setAttribute("aria-label", "초기 설정 단계");
-    const body = { tools: toolsStep, extras: extrasStep, project: projectStep }[step.id]();
-    const scroll = make("div", "onbScroll", make("div", "onbColumn",
-      make("header", "onbHead", logo, title, make("p", "", step.hint)), progress, ...body));
-    const nextLabel = state.saving ? "저장 중…" : !last ? "다음" : state.project ? "시작하기" : "프로젝트 추가";
-    const next = button(nextLabel, "primary", () => {
-      if (!last) go(state.step + 1);
-      else if (state.project) finish();
-      else openPicker();
-    }, { id: "next", disabled: state.saving || (surface !== "mac" && step.id === "tools" && !readyCount() && !state.statusFailed) });
-    const footer = make("footer", "onbFoot",
-      state.saveFailed && alertBox("설정을 저장하지 못했어요", "아직 초기 설정 화면이에요. 연결을 확인하고 다시 시도하세요.",
-        button("다시 시도", "onbSoft", finish, { id: "retry" })),
-      make("div", "onbNav",
-        button("이전", "onbQuiet", () => go(state.step - 1), { id: "back", disabled: state.step === 0 || state.saving }),
-        make("span", "grow"),
-        !reopened && button("건너뛰기", "onbQuiet", finish, { id: "skip", disabled: state.saving }),
-        next));
-    root.replaceChildren(bar, scroll, footer);
-    if (focus === "title") title.focus({ preventScroll: true });
+    const nextLabel = state.saving ? "저장 중…" : !last() ? "다음" : state.project ? "시작하기" : "프로젝트 추가";
+    root.innerHTML = page({
+      bar: [surface === "mac" ? `<span class="lights"><i></i><i></i><i></i></span>` : reopened ? "<span></span>" : "", reopened ? act("close", "닫기", { kind: "text", size: "page" }) : ""].join(""),
+      logo: "../../../design/ui/agentflow/icons/web/favicon.svg",
+      title: step.title,
+      sub: step.hint,
+      progress: progress(steps, state.step, { label: "초기 설정 단계", pick: item => ({ "data-action": `step-${item.id}`, disabled: state.saving || steps.indexOf(item) > state.step }) }),
+      body: { tools: toolsStep, extras: extrasStep, project: projectStep }[step.id](),
+      notice: state.saveFailed ? note({ kind: "bad", title: "설정을 저장하지 못했어요", sub: "아직 초기 설정 화면이에요. 연결을 확인하고 다시 시도하세요.", action: act("retry", "다시 시도", { kind: "tonal", size: "line" }) }) : "",
+      start: act("back", "이전", { kind: "text", size: "page", disabled: state.step === 0 || state.saving }),
+      end: [reopened ? "" : act("skip", "건너뛰기", { kind: "text", size: "page", disabled: state.saving }),
+        act("next", nextLabel, { kind: "primary", size: "page", disabled: state.saving || (surface !== "mac" && step.id === "tools" && !readyCount() && !state.statusFailed) })].join(""),
+    });
+    if (focus === "title") root.querySelector("h1").focus({ preventScroll: true });
     else {
-      scroll.scrollTop = top;
+      root.querySelector(".npgs").scrollTop = top;
       const target = focus === "keep" || focus === "save" ? kept : focus;
       root.querySelector(`[data-action="${target}"]`)?.focus({ preventScroll: true });
-      if (focus === "keep") root.querySelector(".onbDetail")?.scrollIntoView({ block: "nearest" });
+      if (focus === "keep") root.querySelector(".nitm")?.scrollIntoView({ block: "nearest" });
     }
   };
   addEventListener("keydown", event => {

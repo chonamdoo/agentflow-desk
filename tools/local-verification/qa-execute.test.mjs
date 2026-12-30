@@ -605,12 +605,13 @@ test('catalog changes run the current screens and hold a broken prototype indepe
   assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
   assert.ok(readCalls().every(argv => !argv.includes('')))
   let onboardingBase=menuStyle
-  for (const [file,text] of [['onboarding.js','const onboarding = true\n'],['onboarding.css','.onboarding { display: grid }\n']]) {
+  for (const [file,text,targets=['design-catalog','design-preview']] of [['onboarding.js','const onboarding = true\n',['design-catalog']],['common-parts.js','const parts = true\n'],['common-parts.css','.npg { display: flex }\n'],['icons.js','const icons = true\n']]) {
     resetCalls()
     const head=commit(dir+file,text)
     const {result}=run(head,{base:onboardingBase})
-    assert.deepEqual([result.state,result.targets],['passed',['design-catalog']])
-    assert.deepEqual(readCalls().filter(([mode])=>mode!=='pair'),[['onboarding'],['focused']])
+    assert.deepEqual([result.state,result.targets],['passed',targets])
+    assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['onboarding'])))
+    assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
     onboardingBase=head
   }
   const style=commit(dir+'composer.css','.voiceComposer { display: grid }\n')

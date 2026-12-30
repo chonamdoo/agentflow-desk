@@ -984,7 +984,7 @@
 
 ### 13.27 첫 실행 온보딩 (First-run Onboarding)
 
-시안: [도구 연결](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardTools) · [음성과 알림(웹)](../design/nara/Nara-설정-비교.html?platform=web&layout=b&screen=onboardExtras) · [첫 프로젝트](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardProject) · [저장 실패](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardSaveError) · [다시 열기](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardReopen) · [HTML 피처맵](../design/nara/Nara-피처맵.html?row=991) · [#4643](https://github.com/chonamdoo/agentflow-desk/issues/4643). 시안은 승인됐다(2026-12-30). 아래 표는 승인된 시안의 목표 동작이다. Mac과 웹 구현은 `t3/onboarding-fullscreen` 브랜치에서 진행 중이고 `main`에는 아직 없다.
+시안: [도구 연결](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardTools) · [음성과 알림(웹)](../design/nara/Nara-설정-비교.html?platform=web&layout=b&screen=onboardExtras) · [첫 프로젝트](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardProject) · [저장 실패](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardSaveError) · [다시 열기](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardReopen) · [HTML 피처맵](../design/nara/Nara-피처맵.html?row=991) · [#4643](https://github.com/chonamdoo/agentflow-desk/issues/4643). 시안은 승인됐다(2026-12-30). 버튼, 원형 상태 표시, 단계 표시, 도구 줄, 단계 화면은 [함께 쓰는 기본 조각](../design/nara/PARTS.md#함께-쓰는-기본-조각)만 조합한다. 아래 표는 승인된 시안의 목표 동작이다. Mac과 웹 구현은 `t3/onboarding-fullscreen` 브랜치에서 진행 중이고 `main`에는 아직 없다.
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|

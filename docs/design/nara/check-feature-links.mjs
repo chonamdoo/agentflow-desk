@@ -812,7 +812,7 @@ try {
       await frame.getByText("스케줄 이름을 입력해 주세요.", { exact: true }).waitFor();
     }
     const selector = steps?.length && !target.startsWith("answer") ? '[data-detail="' + target.slice(6) + '"]'
-      : target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : target.startsWith("onboard") ? ".onb" : ".stage,.phone";
+      : target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : target.startsWith("onboard") ? ".npg" : ".stage,.phone";
     const content = frame.locator(selector).first();
     await content.waitFor().catch(error => {
       throw new Error([label, target, theme, error.message].join(" · "), { cause: error });
@@ -1410,12 +1410,12 @@ try {
         if (await expand.count()) await expand.click({ timeout: 5000 }).catch(error => assert.fail(`${label}: ${error.message}`));
         const problems = await frame.locator("body").evaluate(async body => {
           await body.ownerDocument.fonts.ready;
-          const root = body.querySelector(".onb");
+          const root = body.querySelector(".npg");
           const { innerWidth, innerHeight } = body.ownerDocument.defaultView;
           const found = [];
           if (body.ownerDocument.documentElement.classList.contains("light") !== (new URLSearchParams(body.ownerDocument.defaultView.naraParams).get("theme") === "light")) found.push("theme");
           if (!body.querySelector("#root").inert || getComputedStyle(body.querySelector("#root")).visibility !== "hidden") found.push("shell");
-          for (const button of root.querySelectorAll(".onbNav button, .onbFoot .onbAlert button")) {
+          for (const button of root.querySelectorAll(".npgn button, .npgf .note0 button")) {
             const box = button.getBoundingClientRect();
             if (getComputedStyle(button).visibility === "hidden") continue;
             if (box.left < 0 || box.top < 0 || box.right > innerWidth + 1 || box.bottom > innerHeight + 1) found.push("outside " + button.textContent);
@@ -1426,13 +1426,13 @@ try {
             const box = node.getBoundingClientRect();
             if (box.left < -1 || box.right > innerWidth + 1) found.push("overflow " + node.textContent);
           }
-          const scroll = root.querySelector(".onbScroll");
+          const scroll = root.querySelector(".npgs");
           if (scroll.scrollWidth > scroll.clientWidth + 1) found.push("horizontal scroll");
           if (scroll.clientHeight < 96) found.push("content " + scroll.clientHeight);
           scroll.scrollTop = scroll.scrollHeight;
-          const last = scroll.querySelector(".onbColumn").lastElementChild.getBoundingClientRect();
+          const last = scroll.querySelector(".npgc").lastElementChild.getBoundingClientRect();
           if (last.bottom > scroll.getBoundingClientRect().bottom + 1) found.push("last row hidden");
-          if (root.querySelectorAll(".primary").length !== 1) found.push("primary");
+          if (root.querySelectorAll('[data-kind="primary"]').length !== 1) found.push("primary");
           return found;
         });
         assert.deepEqual(problems, [], label);
@@ -1454,14 +1454,19 @@ try {
       const page = await context.newPage();
       let frame = await openScene(page, "mac", null, "onboardTools", "960x720", theme);
       assert.deepEqual(await frame.locator("[data-tool]").evaluateAll(rows => rows.map(row => row.dataset.state)), ["ready", "login", "broken", "missing"]);
-      assert.equal(await frame.locator(".onbCommand").count(), 0);
+      assert.equal(await frame.locator(".ncm").count(), 0);
       await pressKey(page, frame, "tool-claude");
-      await frame.locator(".onbCommand").getByText("npm install -g @anthropic-ai/claude-code").waitFor();
+      await frame.locator(".ncm").getByText("npm install -g @anthropic-ai/claude-code").waitFor();
       await page.keyboard.press("Meta+k");
       await page.keyboard.press("Meta+n");
       await frame.getByTestId("onboarding").waitFor();
       await pressKey(page, frame, "next");
       await frame.getByRole("heading", { name: "첫 프로젝트를 추가하세요" }).waitFor();
+      assert.equal(await frame.getByRole("button", { name: "첫 프로젝트" }).getAttribute("aria-current"), "step");
+      await pressKey(page, frame, "step-tools");
+      await frame.getByRole("heading", { name: "사용할 도구를 연결하세요" }).waitFor();
+      assert.equal(await frame.getByRole("button", { name: "첫 프로젝트" }).isDisabled(), true);
+      await pressKey(page, frame, "next");
       await pressKey(page, frame, "back");
       await frame.getByRole("heading", { name: "사용할 도구를 연결하세요" }).waitFor();
       await pressKey(page, frame, "next");

@@ -17,7 +17,8 @@
 | [screens.js](screens.js)와 `screens-2.js`~`screens-4.js` | 화면 |
 | [activity.js](activity.js) | 실행 상태 캡슐(`LiveActivityPill`)과 `맨 아래로` 버튼을 묶는 `ActivityDock`, 목록과 상세를 여는 `AgentsSheet` |
 | [mirror.js](mirror.js) | 실행 화면을 앱 안에서 보고 다루기. 열린 기기 표시, 미러링 바, 기기 옵션과 기기 목록, 휴대폰의 세 화면과 전체 화면 |
-| [onboarding.js](onboarding.js), [onboarding.css](onboarding.css) | 첫 실행 온보딩 전체 화면. 도구 연결, 음성과 알림(웹), 첫 프로젝트와 저장 실패 |
+| [common-parts.js](common-parts.js), [common-parts.css](common-parts.css), [icons.js](icons.js) | 메인 시안과 `components.html`이 함께 읽는 버튼, 원형 체크박스, 단계 표시, 상태와 버튼이 있는 줄, 단계 화면, 아이콘. [쓰는 곳](PARTS.md#함께-쓰는-기본-조각) |
+| [onboarding.js](onboarding.js) | 첫 실행 온보딩 전체 화면. 도구 연결, 음성과 알림(웹), 첫 프로젝트와 저장 실패. 공통 조각만 조합한다 |
 | [question.js](question.js) | 질문 카드의 데이터와 기존 부품 시험. 하나·여러 개 고르기, 접기, 직접 답하기, 보내는 값 |
 | [secret.js](secret.js) | AI가 요청한 비밀 값을 받는 카드. 입력, 잠긴 카드, 끝난 뒤 한 줄 |
 | [rotate.js](rotate.js) | 구독 한도 시 자동 전환. 설정, 계정 목록, 대화의 전환 한 줄 |
@@ -953,9 +954,9 @@ node docs/design/nara/check-feature-links.mjs onboarding
 node docs/design/nara/check.mjs
 ```
 
-한 묶음만 볼 때는 이름을 붙입니다. 예: `node docs/design/nara/check.mjs host stack`. 묶음은 `v2Rubric`, `pins`, `scrollDock`, `ergonomics`, `scenarios`, `screens`, `spacing`, `geometry`, `stack`, `host`, `ux`, `mirror`, `vault`, `remote`, `composer`, `model`, `usage`, `question`, `tiers`, `lists`, `suggestions`, `load`입니다. 시안을 변경해 올리기 전에는 이름 없이 모두 실행합니다.
+한 묶음만 볼 때는 이름을 붙입니다. 예: `node docs/design/nara/check.mjs host stack`. 묶음은 `v2Rubric`, `pins`, `scrollDock`, `ergonomics`, `scenarios`, `screens`, `spacing`, `geometry`, `stack`, `host`, `ux`, `mirror`, `vault`, `remote`, `composer`, `model`, `usage`, `question`, `tiers`, `lists`, `suggestions`, `common`, `load`입니다. 시안을 변경해 올리기 전에는 이름 없이 모두 실행합니다.
 
-`load`는 [PARTS.md](PARTS.md)의 부품 제목에 적은 ID 21개와 [data.js](data.js)의 `PARTS`를 대조합니다. 새 스크립트를 `components.html`에 연결할 때는 [로컬 QA](../../../tools/local-verification/qa-execute.mjs)의 `designFiles`에도 등록합니다. 메인 시안 전용 스크립트는 `catalogFiles`에 등록합니다. 공용 스타일과 참조하는 생성 파일은 `sharedDesignStyles`에 등록해 두 시안을 함께 검사합니다. 로컬 QA의 검색·연결 검사는 시안 전체 검사와 별개입니다.
+`load`는 [PARTS.md](PARTS.md)의 부품 제목에 적은 ID 21개와 [data.js](data.js)의 `PARTS`를 대조합니다. 새 스크립트를 `components.html`에 연결할 때는 [로컬 QA](../../../tools/local-verification/qa-execute.mjs)의 `designFiles`에도 등록합니다. 메인 시안 전용 스크립트는 `catalogFiles`에 등록합니다. 두 시안이 함께 읽는 파일은 두 목록에 모두 등록해 두 시안을 함께 검사합니다. 로컬 QA의 검색·연결 검사는 시안 전체 검사와 별개입니다.
 
 시나리오를 Mac, 웹, iPhone, Android, 모바일 웹에서 끝까지 누르고, 모든 화면의 다크와 라이트에서 대비 4.5:1, 누르는 곳 크기(휴대폰 44, 컴퓨터 28), 잘린 글자, 없는 화면으로 가는 버튼, 눌러도 반응이 없는 버튼과 누른 뒤에 나온 버튼, 없는 아이콘, 걸리는 곳이 없는 휴대폰 잠금 규칙, 기능 찾기의 링크, 추천 문구의 키 동작, 지난 시간의 표기, 한도의 방향과 색, 끊겼을 때의 한 줄과 멈춘 표시를 봅니다.
 
