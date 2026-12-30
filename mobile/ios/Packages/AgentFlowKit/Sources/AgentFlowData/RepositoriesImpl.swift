@@ -893,6 +893,49 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         return DtoMapper.mapParsedSchedule(response)
     }
 
+    public func previewScheduleNextRuns(_ request: SchedulePreviewRequest) async throws -> SchedulePreviewResponse {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 다음 실행 미리보기를 사용할 수 없습니다.")
+        }
+        do {
+            let response: SchedulePreviewResponseDTO = try await apiClient.post(
+                baseURL: profile.baseURL,
+                path: "/api/schedules/preview",
+                body: SchedulePreviewRequestDTO(request),
+                bearerToken: token
+            )
+            return try DtoMapper.mapSchedulePreview(response, expectedTimezone: request.timezone)
+        } catch let error as DomainError {
+            switch error {
+            case .serverRefused(let code, _):
+                let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if normalized == "http_404"
+                    || normalized == "http_405"
+                    || normalized == "http_501"
+                    || normalized == "not_found"
+                    || normalized == "method_not_allowed"
+                    || normalized == "not_implemented" {
+                    throw DomainError.serverRefused(
+                        code: "preview_unsupported",
+                        message: "연결된 서버가 다음 3회 미리보기를 아직 지원하지 않습니다."
+                    )
+                }
+            case .networkFailure(let raw):
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed == "HTTP 404" || trimmed == "HTTP 405" || trimmed == "HTTP 501" {
+                    throw DomainError.serverRefused(
+                        code: "preview_unsupported",
+                        message: "연결된 서버가 다음 3회 미리보기를 아직 지원하지 않습니다."
+                    )
+                }
+            default:
+                break
+            }
+            throw error
+        }
+    }
+
     public func createBotRoutine(botId: String, spec: RoutineWriteSpec) async throws -> BotRoutineSummary {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
@@ -900,6 +943,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         }
         let encodedBot = try encodedSegment(botId, field: "botId")
         let createPaused = spec.paused ?? true
+        let resolvedRule = spec.timezoneRule ?? ScheduleDraftInput.timezoneRuleLocal
         let response: CreateRoutineResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/bots/\(encodedBot)/routines",
@@ -910,8 +954,11 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 timeOfDay: spec.timeOfDay,
                 daysOfWeek: spec.daysOfWeek,
                 dayOfMonth: spec.dayOfMonth,
+                intervalMinutes: spec.intervalMinutes,
+                intervalHours: spec.intervalHours,
                 cron: spec.cron,
                 timezone: spec.timezone,
+                timezoneRule: resolvedRule,
                 deepDrill: spec.deepDrill,
                 paused: createPaused
             ),
@@ -930,7 +977,10 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             cron: spec.cron,
             timeOfDay: spec.timeOfDay,
             timezone: spec.timezone,
+            timezoneRule: resolvedRule,
             scheduleMode: spec.scheduleMode,
+            intervalMinutes: spec.intervalMinutes,
+            intervalHours: spec.intervalHours,
             deepDrill: spec.deepDrill
         )
     }
@@ -942,6 +992,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         }
         let encodedBot = try encodedSegment(botId, field: "botId")
         let encodedRoutine = try encodedSegment(routineId, field: "routineId")
+        let forwardedRule = spec.omitTimezoneRule ? nil : spec.timezoneRule
         let response: PatchRoutineResponseDTO = try await apiClient.patch(
             baseURL: profile.baseURL,
             path: "/api/bots/\(encodedBot)/routines/\(encodedRoutine)",
@@ -953,8 +1004,11 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 timeOfDay: spec.omitScheduleFields ? nil : spec.timeOfDay,
                 daysOfWeek: spec.omitScheduleFields ? nil : spec.daysOfWeek,
                 dayOfMonth: spec.omitScheduleFields ? nil : spec.dayOfMonth,
+                intervalMinutes: spec.omitScheduleFields ? nil : spec.intervalMinutes,
+                intervalHours: spec.omitScheduleFields ? nil : spec.intervalHours,
                 cron: spec.omitScheduleFields ? nil : spec.cron,
                 timezone: spec.omitTimezone ? nil : spec.timezone,
+                timezoneRule: forwardedRule,
                 deepDrill: spec.omitDeepDrill ? nil : spec.deepDrill
             ),
             bearerToken: token
@@ -975,7 +1029,10 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             cron: spec.cron,
             timeOfDay: spec.timeOfDay,
             timezone: spec.timezone,
+            timezoneRule: forwardedRule,
             scheduleMode: spec.scheduleMode,
+            intervalMinutes: spec.intervalMinutes,
+            intervalHours: spec.intervalHours,
             deepDrill: spec.deepDrill
         )
     }

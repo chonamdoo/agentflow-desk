@@ -2098,12 +2098,16 @@ public struct RootView: View {
                 }
             )
         case .schedules:
+            let profile = stores.connection.state.activeProfile
+            let scheduleHostContextKey = "\(profile?.id ?? "offline"):\(profile?.baseURL.absoluteString ?? ""):\(stores.connection.state.pairedGeneration):\(profile?.scope.rawValue ?? "none")"
             SchedulesView(
                 botRepo: stores.botRepo,
                 bots: stores.bots.state.bots,
-                sessionScope: stores.connection.state.activeProfile?.scope,
+                sessionScope: profile?.scope,
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
+                hostContextKey: scheduleHostContextKey,
+                isOnline: isHostReachableOnline,
                 initialRoutineId: router.pendingScheduleRoutineId,
                 onConsumeInitialRoutineId: { router.pendingScheduleRoutineId = nil },
                 onOpenBot: { bot in

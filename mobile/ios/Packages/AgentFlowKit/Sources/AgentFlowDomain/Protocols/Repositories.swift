@@ -186,6 +186,7 @@ public protocol BotRepository: Sendable {
     func fetchScheduleCalendar(tzOffsetMinutes: Int) async throws -> ScheduleCalendarSnapshot
     func fetchScheduleCalendar(tzOffsetMinutes: Int, startMs: Int64?, endMs: Int64?) async throws -> ScheduleCalendarSnapshot
     func parseNaturalLanguageSchedule(text: String, tzOffsetMinutes: Int) async throws -> ParsedScheduleDraft
+    func previewScheduleNextRuns(_ request: SchedulePreviewRequest) async throws -> SchedulePreviewResponse
     func createBotRoutine(botId: String, spec: RoutineWriteSpec) async throws -> BotRoutineSummary
     func updateBotRoutine(botId: String, routineId: String, spec: RoutineWriteSpec) async throws -> BotRoutineSummary
     func deleteBotRoutine(botId: String, routineId: String) async throws
@@ -493,6 +494,10 @@ public extension BotRepository {
 
     func parseNaturalLanguageSchedule(text: String, tzOffsetMinutes: Int) async throws -> ParsedScheduleDraft {
         throw DomainError.serverRefused(code: "not_supported", message: "스케줄 해석 기능을 지원하지 않습니다.")
+    }
+
+    func previewScheduleNextRuns(_ request: SchedulePreviewRequest) async throws -> SchedulePreviewResponse {
+        throw DomainError.serverRefused(code: "preview_unsupported", message: "연결된 서버가 다음 3회 미리보기를 아직 지원하지 않습니다.")
     }
 
     func createBotRoutine(botId: String, spec: RoutineWriteSpec) async throws -> BotRoutineSummary {

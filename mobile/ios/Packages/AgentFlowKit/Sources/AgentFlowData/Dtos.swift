@@ -179,13 +179,17 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
         public let timeOfDay: String?
         public let daysOfWeek: [Int]?
         public let dayOfMonth: Int?
+        public let intervalMinutes: Int?
+        public let intervalHours: Int?
         public let timezone: String?
+        public let timezoneRule: String?
         public let deepDrill: Bool?
         public let executionMode: String?
 
         private enum CodingKeys: String, CodingKey {
             case title, name, promptMd, cron, scheduleExpr, scheduleMode, scheduleKind
-            case timeOfDay, daysOfWeek, dayOfMonth, timezone, deepDrill, executionMode
+            case timeOfDay, daysOfWeek, dayOfMonth, intervalMinutes, intervalHours
+            case timezone, timezoneRule, deepDrill, executionMode
         }
 
         public init(from decoder: Decoder) throws {
@@ -200,7 +204,10 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
             timeOfDay = try container.decodeIfPresent(String.self, forKey: .timeOfDay)
             daysOfWeek = FlexibleWeekdayToken.decodeArray(from: container, forKey: .daysOfWeek)
             dayOfMonth = try container.decodeIfPresent(Int.self, forKey: .dayOfMonth)
+            intervalMinutes = try container.decodeIfPresent(Int.self, forKey: .intervalMinutes)
+            intervalHours = try container.decodeIfPresent(Int.self, forKey: .intervalHours)
             timezone = try container.decodeIfPresent(String.self, forKey: .timezone)
+            timezoneRule = try container.decodeIfPresent(String.self, forKey: .timezoneRule)
             deepDrill = try container.decodeIfPresent(Bool.self, forKey: .deepDrill)
             executionMode = try container.decodeIfPresent(String.self, forKey: .executionMode)
         }
@@ -220,7 +227,10 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
         public let timeOfDay: String?
         public let daysOfWeek: [Int]?
         public let dayOfMonth: Int?
+        public let intervalMinutes: Int?
+        public let intervalHours: Int?
         public let timezone: String?
+        public let timezoneRule: String?
         public let scheduleMode: String?
         public let scheduleSummary: String?
         public let deepDrill: Bool?
@@ -232,7 +242,8 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
 
         private enum CodingKeys: String, CodingKey {
             case routineId, botId, botName, title, promptMd, triggerKind, state, paused
-            case watchDisabled, cron, timeOfDay, daysOfWeek, dayOfMonth, timezone
+            case watchDisabled, cron, timeOfDay, daysOfWeek, dayOfMonth
+            case intervalMinutes, intervalHours, timezone, timezoneRule
             case scheduleMode, scheduleSummary, deepDrill, botExecutionMode
             case nextRunAtMs, consecutiveErrors, needsYouCardId, meta
         }
@@ -252,7 +263,10 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
             timeOfDay = try container.decodeIfPresent(String.self, forKey: .timeOfDay)
             daysOfWeek = FlexibleWeekdayToken.decodeArray(from: container, forKey: .daysOfWeek)
             dayOfMonth = try container.decodeIfPresent(Int.self, forKey: .dayOfMonth)
+            intervalMinutes = try container.decodeIfPresent(Int.self, forKey: .intervalMinutes)
+            intervalHours = try container.decodeIfPresent(Int.self, forKey: .intervalHours)
             timezone = try container.decodeIfPresent(String.self, forKey: .timezone)
+            timezoneRule = try container.decodeIfPresent(String.self, forKey: .timezoneRule)
             scheduleMode = try container.decodeIfPresent(String.self, forKey: .scheduleMode)
             scheduleSummary = try container.decodeIfPresent(String.self, forKey: .scheduleSummary)
             deepDrill = try container.decodeIfPresent(Bool.self, forKey: .deepDrill)
@@ -1479,11 +1493,16 @@ extension DtoMapper {
         let resolvedTimezone = [dto.timezone, dto.meta?.timezone]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty })
+        let resolvedTimezoneRule = [dto.timezoneRule, dto.meta?.timezoneRule]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .first(where: { $0 == "local" || $0 == "legacy" })
         let resolvedScheduleMode = [dto.scheduleMode, dto.meta?.scheduleMode, dto.meta?.scheduleKind]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty })
         let resolvedDays = dto.daysOfWeek ?? dto.meta?.daysOfWeek ?? []
         let resolvedDom = dto.dayOfMonth ?? dto.meta?.dayOfMonth
+        let resolvedIntervalMinutes = dto.intervalMinutes ?? dto.meta?.intervalMinutes
+        let resolvedIntervalHours = dto.intervalHours ?? dto.meta?.intervalHours
         let resolvedDeepDrill = dto.deepDrill
             ?? dto.meta?.deepDrill
             ?? dto.meta?.executionMode.map { $0.lowercased() == "rewrite_and_execute" }
@@ -1500,10 +1519,13 @@ extension DtoMapper {
             cron: resolvedCron,
             timeOfDay: resolvedTimeOfDay,
             timezone: resolvedTimezone,
+            timezoneRule: resolvedTimezoneRule,
             scheduleMode: resolvedScheduleMode,
             scheduleSummary: dto.scheduleSummary,
             daysOfWeek: resolvedDays,
             dayOfMonth: resolvedDom,
+            intervalMinutes: resolvedIntervalMinutes,
+            intervalHours: resolvedIntervalHours,
             deepDrill: resolvedDeepDrill,
             nextRunAtMs: dto.nextRunAtMs,
             consecutiveErrors: dto.consecutiveErrors ?? 0,
@@ -1556,6 +1578,24 @@ extension DtoMapper {
             deepDrill: dto.deepDrill ?? false,
             scheduleSummary: dto.scheduleSummary ?? ""
         )
+    }
+
+    static func mapSchedulePreview(
+        _ dto: SchedulePreviewResponseDTO,
+        expectedTimezone: String
+    ) throws -> SchedulePreviewResponse {
+        let mapped = SchedulePreviewResponse(
+            timezoneRule: dto.timezoneRule,
+            timezone: dto.timezone,
+            nextRunsMs: dto.nextRunsMs
+        )
+        guard mapped.isValid(for: expectedTimezone) else {
+            throw DomainError.serverRefused(
+                code: "invalid_preview_response",
+                message: "서버의 다음 실행 미리보기 응답 형식이 올바르지 않습니다."
+            )
+        }
+        return mapped
     }
 
     static func mapWorkflowRun(_ dto: WorkflowRunDTO) -> WorkflowRunSummary {
@@ -1673,8 +1713,11 @@ public struct CreateRoutineRequestDTO: Encodable, Sendable {
     public let timeOfDay: String?
     public let daysOfWeek: [Int]?
     public let dayOfMonth: Int?
+    public let intervalMinutes: Int?
+    public let intervalHours: Int?
     public let cron: String?
     public let timezone: String
+    public let timezoneRule: String
     public let deepDrill: Bool
     public let paused: Bool
 }
@@ -1693,8 +1736,11 @@ public struct PatchRoutineRequestDTO: Encodable, Sendable {
     public let timeOfDay: String?
     public let daysOfWeek: [Int]?
     public let dayOfMonth: Int?
+    public let intervalMinutes: Int?
+    public let intervalHours: Int?
     public let cron: String?
     public let timezone: String?
+    public let timezoneRule: String?
     public let deepDrill: Bool?
 
     public init(
@@ -1705,8 +1751,11 @@ public struct PatchRoutineRequestDTO: Encodable, Sendable {
         timeOfDay: String? = nil,
         daysOfWeek: [Int]? = nil,
         dayOfMonth: Int? = nil,
+        intervalMinutes: Int? = nil,
+        intervalHours: Int? = nil,
         cron: String? = nil,
         timezone: String? = nil,
+        timezoneRule: String? = nil,
         deepDrill: Bool? = nil
     ) {
         self.paused = paused
@@ -1716,8 +1765,11 @@ public struct PatchRoutineRequestDTO: Encodable, Sendable {
         self.timeOfDay = timeOfDay
         self.daysOfWeek = daysOfWeek
         self.dayOfMonth = dayOfMonth
+        self.intervalMinutes = intervalMinutes
+        self.intervalHours = intervalHours
         self.cron = cron
         self.timezone = timezone
+        self.timezoneRule = timezoneRule
         self.deepDrill = deepDrill
     }
 }
@@ -1773,6 +1825,36 @@ public struct ScheduleCalendarResponseDTO: Decodable, Sendable {
 public struct ParseScheduleRequestDTO: Encodable, Sendable {
     public let text: String
     public let tzOffsetMinutes: Int
+}
+
+public struct SchedulePreviewRequestDTO: Encodable, Sendable {
+    public let timezoneRule: String
+    public let timezone: String
+    public let scheduleMode: String
+    public let timeOfDay: String?
+    public let daysOfWeek: [String]?
+    public let dayOfMonth: Int?
+    public let intervalMinutes: Int?
+    public let intervalHours: Int?
+    public let cron: String?
+
+    public init(_ request: SchedulePreviewRequest) {
+        self.timezoneRule = request.timezoneRule
+        self.timezone = request.timezone
+        self.scheduleMode = request.scheduleMode
+        self.timeOfDay = request.timeOfDay
+        self.daysOfWeek = request.daysOfWeek
+        self.dayOfMonth = request.dayOfMonth
+        self.intervalMinutes = request.intervalMinutes
+        self.intervalHours = request.intervalHours
+        self.cron = request.cron
+    }
+}
+
+public struct SchedulePreviewResponseDTO: Decodable, Sendable {
+    public let timezoneRule: String
+    public let timezone: String
+    public let nextRunsMs: [Int64]
 }
 
 public struct ParseScheduleResponseDTO: Decodable, Sendable {
