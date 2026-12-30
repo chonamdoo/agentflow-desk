@@ -1566,4 +1566,169 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       await api("PATCH", "/settings", { appearance: prevAppearance });
     }
   });
+
+  test("short-height wide composers expose attach and model pickers via expand across /new, session, bot, and room, and forms keep 0px side padding under 768px", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const api = makeApi(page, server);
+    const suffix = Date.now().toString(36);
+    const botA = `short-bot-a-${suffix}`;
+    const botB = `short-bot-b-${suffix}`;
+    const roomId = `short-room-${suffix}`;
+
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    const { project } = await api<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const session = await api<{ sessionId: string }>("POST", "/sessions", {
+      projectId: project.id,
+      provider: "claude",
+      role: "agent",
+      autonomy: "supervised",
+      purpose: "Short-height expand verification",
+    });
+    for (const id of [botA, botB]) {
+      await api("POST", "/bots", {
+        botId: id,
+        slug: id,
+        displayName: id,
+        role: "writer",
+        instructionsMd: "Answer briefly.",
+      });
+    }
+    await api("POST", "/bots/rooms", {
+      roomId,
+      name: "짧은 높이 확장 검증",
+      mode: "coordinator",
+      coordinatorBotId: botA,
+      members: [botA, botB],
+    });
+
+    const surfaces = [
+      { label: "new", url: `${server.url}/new`, isForm: false, hasOverflowMenu: false },
+      {
+        label: "session",
+        url: `${server.url}/sessions/${session.sessionId}`,
+        isForm: false,
+        hasOverflowMenu: true,
+      },
+      { label: "bot", url: `${server.url}/bots/${botA}`, isForm: true, hasOverflowMenu: false },
+      {
+        label: "room",
+        url: `${server.url}/bots?room=${roomId}`,
+        isForm: true,
+        hasOverflowMenu: false,
+      },
+    ] as const;
+
+    for (const surface of surfaces) {
+      await page.setViewportSize({ width: 1440, height: 400 });
+      await page.goto(surface.url, { waitUntil: "domcontentloaded" });
+      await expect(page.locator('[data-e810-shell="true"]')).toHaveAttribute(
+        "data-phone-landscape",
+        "true",
+      );
+      const attach = surface.hasOverflowMenu
+        ? page.locator('button.message-attach[aria-haspopup="menu"]').first()
+        : page.locator("button.message-attach").first();
+      await expect(attach).toBeVisible();
+
+      if (surface.isForm) {
+        for (const formSize of [
+          { width: 500, height: 288 },
+          { width: 568, height: 320 },
+          { width: 667, height: 320 },
+        ] as const) {
+          await page.setViewportSize(formSize);
+          const pads = await page
+            .locator("form.message-dock")
+            .first()
+            .evaluate((el) => {
+              const cs = getComputedStyle(el);
+              return {
+                left: Number.parseFloat(cs.paddingLeft),
+                right: Number.parseFloat(cs.paddingRight),
+              };
+            });
+          expect(
+            pads,
+            `${surface.label} form.message-dock side padding at ${formSize.width}x${formSize.height}`,
+          ).toEqual({
+            left: 0,
+            right: 0,
+          });
+        }
+      }
+
+      for (const size of [
+        { width: 1024, height: 288 },
+        { width: 1440, height: 288 },
+        { width: 1440, height: 400 },
+      ] as const) {
+        await page.setViewportSize(size);
+        await expect(page.locator('[data-e810-shell="true"]')).toHaveAttribute(
+          "data-phone-landscape",
+          "true",
+        );
+        await expect(
+          attach,
+          `${surface.label} attach at ${size.width}x${size.height}`,
+        ).toBeVisible();
+        if (surface.hasOverflowMenu) {
+          await attach.click();
+          await expect(page.getByRole("menuitem", { name: "파일 첨부" })).toBeVisible();
+          const moreToggle = page.getByRole("menuitemcheckbox", { name: "더보기" });
+          await expect(moreToggle).toBeVisible();
+          await moreToggle.click();
+          await expect(page.getByRole("menu")).toHaveCount(0);
+          await expect(
+            page.locator('.message-responsive[data-expanded="true"]').first(),
+          ).toBeVisible();
+          await expect(
+            page.locator(".message-settings").getByRole("button", { name: "계획" }),
+          ).toBeVisible();
+          const queueToggle = page
+            .locator(".message-actions")
+            .getByRole("button", { name: "대기열" });
+          const steerToggle = page
+            .locator(".message-actions")
+            .getByRole("button", { name: "즉시 전달" });
+          if ((await queueToggle.count()) > 0) {
+            await expect(queueToggle).toBeVisible();
+            await expect(steerToggle).toBeVisible();
+            await steerToggle.click();
+            await expect(steerToggle).toHaveAttribute("aria-pressed", "true");
+            await queueToggle.click();
+            await expect(queueToggle).toHaveAttribute("aria-pressed", "true");
+          }
+        } else {
+          expect(
+            await page.locator(".message-settings button, .message-actions button").count(),
+            `${surface.label} must not hide buttons without overflow toggle`,
+          ).toBe(0);
+        }
+
+        const modelPicker = page.locator('button[data-composer-picker="model"]').first();
+        if ((await modelPicker.count()) > 0 && (await modelPicker.isVisible())) {
+          await modelPicker.click();
+          await expect(
+            page.locator('[role="menu"], [role="dialog"], [role="listbox"]').last(),
+          ).toBeVisible();
+          await page.keyboard.press("Escape");
+        }
+
+        if (surface.hasOverflowMenu) {
+          await attach.click();
+          await expect(page.getByRole("menuitemcheckbox", { name: "더보기" })).toBeVisible();
+          await page.getByRole("menuitemcheckbox", { name: "더보기" }).click();
+          await expect(page.getByRole("menu")).toHaveCount(0);
+          await expect(page.locator('.message-responsive[data-expanded="true"]')).toHaveCount(0);
+        }
+      }
+    }
+    expect(pageErrors).toEqual([]);
+  });
 });

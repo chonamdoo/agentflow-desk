@@ -4662,7 +4662,7 @@
   }
 
   @media (max-width: 767.98px) {
-    .message-dock {
+    .message-dock:not(form) {
       padding: 0 8px max(6px, env(safe-area-inset-bottom));
     }
 
@@ -5835,7 +5835,7 @@
       overscroll-behavior: contain;
 
       .nara-qsi {
-        margin-top: 0;
+        margin-top: var(--s2_5u);
         padding-block: var(--s1_5u);
       }
 

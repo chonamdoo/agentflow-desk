@@ -197,9 +197,12 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
 
   const readProjectTabsOffset = async () => {
     const tabsBox = await page.getByTestId("project-tabs").boundingBox();
-    const ambientBox = await page.getByTestId("ambient-bar").boundingBox();
-    if (!tabsBox || !ambientBox) return null;
-    return Math.round((tabsBox.y - ambientBox.y) * 100) / 100;
+    if (!tabsBox) return null;
+    const alertBar = page.locator('[data-part="host-resources-bar"]').first();
+    const alertHeight = (await alertBar.isVisible())
+      ? ((await alertBar.boundingBox())?.height ?? 0)
+      : 0;
+    return Math.round((tabsBox.y - alertHeight) * 100) / 100;
   };
   const chatTabsY = await readProjectTabsOffset();
 
@@ -210,6 +213,10 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await expect(page.getByTestId("project-more-btn")).toHaveCount(1);
   await expect(page.locator("[data-opens-stop-all]")).toHaveCount(1);
   const workTabsY = await readProjectTabsOffset();
+  expect(chatTabsY).not.toBeNull();
+  expect(chatTabsY ?? 0).toBeGreaterThan(0);
+  expect(workTabsY).not.toBeNull();
+  expect(workTabsY ?? 0).toBeGreaterThan(0);
   expect(chatTabsY).toBe(workTabsY);
 
   await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/nonexistent-session-id`);
