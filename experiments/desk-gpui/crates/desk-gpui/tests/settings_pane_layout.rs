@@ -2303,6 +2303,20 @@ fn verify_adr35_pr10_reconnect_capability_lifecycle(
     });
     assert_all_cleared(cx, "after-recovery-failure-gen2")?;
 
+    let kept_profile = app.update(cx, |a, cx| {
+        a.turn_bookmarks
+            .set_active_profile_id(Some("p-role-defaults".to_string()));
+        a.handle_backend_msg(
+            BackendMsg::RoleDefaultsFailed("http error 401: unauthorized".to_string()),
+            &session_slot,
+            cx,
+        );
+        a.turn_bookmarks.set_active_profile_id(None)
+    });
+    if kept_profile {
+        return Err("a 401 on a home model edit must lock the turn bookmarks".to_string());
+    }
+
     println!(
         "adr35_pr10_reconnect_capability_lifecycle: PASSED (enabled -> reconnect hidden -> recovered enabled; recovery failure stays hidden)"
     );

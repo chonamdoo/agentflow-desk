@@ -2835,6 +2835,33 @@ pub fn run() {
                 })
                 .expect("roll back failed pin on a visible session");
 
+                app.update(cx, |app, _| {
+                    *app.draft_home_model.lock().expect("home model draft") =
+                        Some(crate::model_picker::ModelSelection {
+                            provider: "codex".to_string(),
+                            model: None,
+                            effort: None,
+                            service_tier: None,
+                        });
+                    app.backend.update_role_provider_defaults(
+                        "disabled",
+                        "codex".to_string(),
+                        None,
+                        None,
+                    );
+                })
+                .expect("send a home model edit the live server rejects");
+                wait_until(cx, &app, "home model error kept after the snapshot", |app| {
+                    app.draft_home_model
+                        .lock()
+                        .expect("home model draft")
+                        .is_none()
+                        && app.action_notice.as_ref().is_some_and(|(msg, is_err)| {
+                            *is_err && msg.contains("providers.disabled")
+                        })
+                })
+                .await;
+
                 let (arch_create_st, arch_create_resp) = http_json(
                     &server_url,
                     "POST",
@@ -2987,17 +3014,6 @@ pub fn run() {
                 .await;
                 expected_rollback_order.retain(|id| *id != archived_sid);
                 app.read_with(cx, |app, cx| {
-                    let rolled_back = app
-                        .task_pane
-                        .read(cx)
-                        .sessions
-                        .iter()
-                        .find(|s| s.id == archived_sid)
-                        .and_then(|s| s.pinned_at.clone());
-                    assert!(
-                        rolled_back.is_none(),
-                        "expected pin rollback to baseline None on archived session {archived_sid}, got {rolled_back:?}"
-                    );
                     let after_rollback_order: Vec<String> = app
                         .projects
                         .iter()

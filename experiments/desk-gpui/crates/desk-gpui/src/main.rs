@@ -13445,21 +13445,16 @@ impl DeskApp {
                 }
             }
             BackendMsg::StateError(err) => {
-                let cleared_stop_guard = self
-                    .thread_pane
-                    .update(cx, |pane, _| pane.clear_queue_stop_pending_on_error());
-                if cleared_stop_guard && let Some(sid) = self.active_session_id.clone() {
-                    self.reload_session_queue(sid, cx);
-                }
-                if Self::is_auth_locked_reason(&err) {
-                    self.clear_turn_rails_on_auth_loss(true, None, cx);
-                } else if Self::is_room_auth_revoked_error(&err) {
-                    self.clear_turn_rails_on_auth_loss(false, None, cx);
-                }
+                self.clean_up_after_state_error(&err, cx);
                 self.task_pane.update(cx, |pane, cx| {
                     pane.error_message = Some(crate::banners::format_connection_error_ko(&err));
                     cx.notify();
                 });
+            }
+            BackendMsg::RoleDefaultsFailed(err) => {
+                self.clean_up_after_state_error(&err, cx);
+                self.action_notice = Some((crate::banners::format_connection_error_ko(&err), true));
+                cx.notify();
             }
             BackendMsg::RealtimeConnectionBound => {}
             BackendMsg::RealtimeGapResynced => {
@@ -24591,6 +24586,20 @@ impl DeskApp {
             || lower.contains("forbidden")
     }
 
+    fn clean_up_after_state_error(&mut self, err: &str, cx: &mut Context<Self>) {
+        let cleared_stop_guard = self
+            .thread_pane
+            .update(cx, |pane, _| pane.clear_queue_stop_pending_on_error());
+        if cleared_stop_guard && let Some(sid) = self.active_session_id.clone() {
+            self.reload_session_queue(sid, cx);
+        }
+        if Self::is_auth_locked_reason(err) {
+            self.clear_turn_rails_on_auth_loss(true, None, cx);
+        } else if Self::is_room_auth_revoked_error(err) {
+            self.clear_turn_rails_on_auth_loss(false, None, cx);
+        }
+    }
+
     fn clear_turn_rails_on_auth_loss(
         &mut self,
         lock_profile: bool,
@@ -31659,23 +31668,23 @@ impl DeskApp {
                 } else {
                     overview_rail::OverviewPlacement::Hidden
                 };
-            let overview_card = if mirror_overview_placement != overview_rail::OverviewPlacement::Hidden
-            {
-                let stack_height =
-                    (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
-                        .max(theme::nara_layout::ZERO_PX);
-                let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
-                self.render_overview(
-                    confirm_count,
-                    viewport_height,
-                    None,
-                    pip_collapsed,
-                    palette,
-                    cx,
-                )
-            } else {
-                div()
-            };
+            let overview_card =
+                if mirror_overview_placement != overview_rail::OverviewPlacement::Hidden {
+                    let stack_height =
+                        (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
+                            .max(theme::nara_layout::ZERO_PX);
+                    let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
+                    self.render_overview(
+                        confirm_count,
+                        viewport_height,
+                        None,
+                        pip_collapsed,
+                        palette,
+                        cx,
+                    )
+                } else {
+                    div()
+                };
             return render_fill_row_clip()
                 .relative()
                 .child(Self::place_overview(
@@ -31688,8 +31697,9 @@ impl DeskApp {
         }
 
         let overview_card = if overview != overview_rail::OverviewPlacement::Hidden {
-            let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
-                .max(theme::nara_layout::ZERO_PX);
+            let stack_height =
+                (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
+                    .max(theme::nara_layout::ZERO_PX);
             let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
             let pip = if show_overview_pip {
                 self.live_surface_panel
