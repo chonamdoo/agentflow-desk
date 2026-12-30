@@ -169,9 +169,16 @@ export function BotsUnifiedHeader({
   };
 
   const stackHeaderRows = estopActive || view === "bot";
+  const detailsElRef = useRef<HTMLDetailsElement | null>(null);
+  const currentTargetKey = `${view}:${activeBot?.botId ?? ""}:${activeRoom?.roomId ?? ""}`;
+  useLayoutEffect(() => {
+    void currentTargetKey;
+    if (detailsElRef.current?.open) detailsElRef.current.open = false;
+  }, [currentTargetKey]);
 
   const statusPopoverRef = useCallback(
     (node: HTMLDetailsElement | null) => {
+      detailsElRef.current = node;
       if (!node) return;
       const innerCleanup = statusMenuRef(node);
       const onPointerDown = (event: PointerEvent) => {
@@ -188,11 +195,26 @@ export function BotsUnifiedHeader({
       const reposition = () => {
         if (node.open) positionStatusPopover(node);
       };
+      const wrap = node.closest<HTMLElement>("[data-mobile-topbar-wrap]");
+      const observer = typeof ResizeObserver === "function" ? new ResizeObserver(reposition) : null;
+      let disposed = false;
+      observer?.observe(node);
+      if (wrap) observer?.observe(wrap);
+      queueMicrotask(() => {
+        if (disposed || !observer) return;
+        const content = document.querySelector<HTMLElement>("[data-testid=bots-content-scroll]");
+        if (content) observer.observe(content);
+        const botsPage = node.closest<HTMLElement>("[data-testid=bots-page]");
+        if (botsPage) observer.observe(botsPage);
+      });
       summary?.addEventListener("click", onSummaryClick);
       document.addEventListener("pointerdown", onPointerDown);
       window.addEventListener("scroll", reposition, true);
       window.addEventListener("resize", reposition);
       return () => {
+        disposed = true;
+        detailsElRef.current = null;
+        observer?.disconnect();
         summary?.removeEventListener("click", onSummaryClick);
         document.removeEventListener("pointerdown", onPointerDown);
         window.removeEventListener("scroll", reposition, true);

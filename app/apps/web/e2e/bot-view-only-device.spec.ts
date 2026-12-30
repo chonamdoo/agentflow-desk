@@ -8,8 +8,8 @@ import {
   type Page,
   test,
 } from "@playwright/test";
-import { expectComposerValue } from "./support/composer";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { expectComposerValue } from "./support/composer";
 import { proxyPageTraffic } from "./support/proxied-server";
 import { startE2eServer } from "./support/server";
 
@@ -149,9 +149,17 @@ const composer = (page: Page) => page.getByTestId("bot-run-prompt-input");
 const notice = (page: Page) => page.getByTestId("bot-view-only-notice");
 
 async function openSettings(page: Page) {
-  await page.getByLabel("운영 상태 더보기").click();
   await page.getByTestId("toggle-inspector-btn").click();
   await page.getByTestId("inspector-disclosure-routines").locator("summary").click();
+}
+
+async function expectLockedEstop(page: Page) {
+  await page.getByLabel("운영 상태 더보기").click();
+  const estop = page.getByTestId("estop-toggle-btn");
+  await expect(estop).toBeVisible();
+  await expect(estop).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(estop).toBeHidden();
 }
 
 async function expectLockedAttachmentControl(page: Page, trigger: Locator, fileInput: Locator) {
@@ -226,7 +234,6 @@ async function expectLocked(page: Page, width = 1440) {
     page.getByTestId("edit-bot-avatar"),
     page.getByTestId("inspector-toggle-bot-state"),
     page.getByTestId("inspector-archive-bot"),
-    page.getByTestId("estop-toggle-btn"),
     page.getByTestId("routine-create-btn"),
     page.locator('[data-testid^="routine-edit-btn-"]'),
     page.locator('[data-testid^="routine-toggle-"]'),
@@ -251,6 +258,7 @@ async function expectLocked(page: Page, width = 1440) {
       await expect(control).toBeVisible();
       await expect(control).toBeDisabled();
     }
+    await expectLockedEstop(page);
     await expect(page.getByTestId("inspector-view-only-notice")).toHaveText(CHANGE_REASON);
     await expect(page.locator("body")).not.toContainText(RAW_REFUSAL);
     return;
@@ -259,6 +267,7 @@ async function expectLocked(page: Page, width = 1440) {
     await expect(control).toBeVisible();
     await expect(control).toBeDisabled();
   }
+  await expectLockedEstop(page);
   await expectLockedAttachmentControl(
     page,
     page.getByTestId("bot-attach-btn"),

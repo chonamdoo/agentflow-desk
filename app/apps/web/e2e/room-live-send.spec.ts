@@ -8,7 +8,7 @@ import {
 } from "node:http";
 import { type AddressInfo, connect as netConnect, type Socket } from "node:net";
 import { join } from "node:path";
-import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
+import { gunzipSync } from "node:zlib";
 import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { expectComposerValue } from "./support/composer";
@@ -102,13 +102,7 @@ async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
                     .trim()
                     .toLowerCase();
                   const decodedRes =
-                    encoding === "gzip" || encoding === "x-gzip"
-                      ? gunzipSync(rawRes)
-                      : encoding === "deflate"
-                        ? inflateSync(rawRes)
-                        : encoding === "br"
-                          ? brotliDecompressSync(rawRes)
-                          : rawRes;
+                    encoding === "gzip" || encoding === "x-gzip" ? gunzipSync(rawRes) : rawRes;
                   const parsed = JSON.parse(decodedRes.toString("utf8")) as {
                     queueItem?: { queueId?: string };
                     message?: { messageId?: string };
@@ -319,6 +313,9 @@ for (const [width, height] of [
       try {
         await page.setViewportSize({ width, height });
         const token = new URL(server.launchUrl).searchParams.get("token") ?? "";
+        const hostStatusReady = page.waitForResponse((res) =>
+          res.url().endsWith("/api/host/status"),
+        );
         const landing = await page.goto(
           `${proxy.url}/bots/retry-focus?token=${encodeURIComponent(token)}`,
         );
@@ -328,6 +325,7 @@ for (const [width, height] of [
         );
         expect(landing?.request().redirectedFrom()?.redirectedFrom()).toBeNull();
         await expect(page).toHaveURL(`${proxy.url}/bots/retry-focus`);
+        await (await hostStatusReady).finished();
         const input = page.getByTestId("bot-run-prompt-input");
         const more = page.getByLabel("운영 상태 더보기");
         const stop = page.getByTestId("estop-toggle-btn");
