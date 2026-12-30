@@ -1,4 +1,5 @@
 import type { Project } from "@codeden/contracts";
+import { t } from "@/lib/i18n";
 import { useProjectActions } from "@/lib/project-actions";
 import type { RowMenuEntry } from "./row-menu";
 
@@ -18,17 +19,17 @@ export function useProjectMenu(
   if (!options?.fixedOrder) {
     entries.push(
       {
-        label: project.pinned ? "고정 해제" : "고정",
+        label: project.pinned ? t("projectMenu.unpin") : t("projectMenu.pin"),
         onSelect: () => void actions.setPinned(project, !project.pinned),
       },
       "separator",
       {
-        label: "위로 이동",
+        label: t("projectMenu.moveUp"),
         disabled: position.index === 0,
         onSelect: () => void actions.moveTo(project.id, position.index - 1),
       },
       {
-        label: "아래로 이동",
+        label: t("projectMenu.moveDown"),
         disabled: position.index >= position.count - 1,
         onSelect: () => void actions.moveTo(project.id, position.index + 1),
       },
@@ -37,7 +38,7 @@ export function useProjectMenu(
   if (onArchive) {
     if (entries.length > 0) entries.push("separator");
     entries.push({
-      label: "프로젝트 삭제…",
+      label: t("projectMenu.delete"),
       variant: "destructive",
       onSelect: onArchive,
     });

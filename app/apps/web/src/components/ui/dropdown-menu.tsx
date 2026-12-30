@@ -43,20 +43,17 @@ function DropdownMenuGroup({ ...props }: React.ComponentProps<typeof DropdownMen
 
 function DropdownMenuItem({
   className,
-  inset,
   variant = "default",
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Item> & {
-  inset?: boolean;
   variant?: "default" | "destructive";
 }) {
   return (
     <DropdownMenuPrimitive.Item
       data-slot="dropdown-menu-item"
-      data-inset={inset}
       data-variant={variant}
       className={cn(
-        "group/dropdown-menu-item relative flex min-h-[var(--sz-control-sm)] cursor-default items-center gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s2u)] py-0 text-[length:var(--t-body)] leading-[var(--lh-body)] text-[var(--fg2)] outline-hidden select-none focus:bg-[var(--s2)] focus:text-[var(--fg)] data-[variant=destructive]:text-[var(--failed)] data-[variant=destructive]:focus:bg-[color-mix(in_oklch,var(--failed)_12%,transparent)] data-[variant=destructive]:focus:text-[var(--failed)] data-disabled:pointer-events-none data-disabled:opacity-50 pointer-coarse:min-h-[var(--sz-control-lg)] [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
+        "group/dropdown-menu-item relative flex min-h-[var(--sz-control-sm)] cursor-default items-center gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s2u)] py-[calc((var(--sz-control-sm)-var(--lh-body))/2)] text-[length:var(--t-body)] leading-[var(--lh-body)] text-[var(--fg2)] outline-hidden select-none focus:bg-[var(--s2)] focus:text-[var(--fg)] data-[variant=destructive]:text-[var(--failed)] data-[variant=destructive]:focus:bg-[color-mix(in_oklch,var(--failed)_12%,transparent)] data-[variant=destructive]:focus:text-[var(--failed)] data-disabled:pointer-events-none data-disabled:opacity-50 pointer-coarse:min-h-[var(--sz-control-lg)] [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
         className,
       )}
       {...props}
@@ -68,17 +65,13 @@ function DropdownMenuCheckboxItem({
   className,
   children,
   checked,
-  inset,
   ...props
-}: React.ComponentProps<typeof DropdownMenuPrimitive.CheckboxItem> & {
-  inset?: boolean;
-}) {
+}: React.ComponentProps<typeof DropdownMenuPrimitive.CheckboxItem>) {
   return (
     <DropdownMenuPrimitive.CheckboxItem
       data-slot="dropdown-menu-checkbox-item"
-      data-inset={inset}
       className={cn(
-        "relative flex min-h-[var(--sz-control-sm)] cursor-default items-center gap-[var(--s2u)] rounded-[var(--r-sm)] py-0 pr-[var(--s7u)] pl-[var(--s2u)] text-[length:var(--t-body)] leading-[var(--lh-body)] text-[var(--fg2)] outline-hidden select-none focus:bg-[var(--s2)] focus:text-[var(--fg)] data-disabled:pointer-events-none data-disabled:opacity-50 pointer-coarse:min-h-[var(--sz-control-lg)] [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
+        "relative flex min-h-[var(--sz-control-sm)] cursor-default items-center gap-[var(--s2u)] rounded-[var(--r-sm)] py-[calc((var(--sz-control-sm)-var(--lh-body))/2)] pr-[var(--s7u)] pl-[var(--s2u)] text-[length:var(--t-body)] leading-[var(--lh-body)] text-[var(--fg2)] outline-hidden select-none focus:bg-[var(--s2)] focus:text-[var(--fg)] data-disabled:pointer-events-none data-disabled:opacity-50 pointer-coarse:min-h-[var(--sz-control-lg)] [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
         className,
       )}
       checked={checked}
@@ -106,17 +99,13 @@ function DropdownMenuRadioGroup({
 function DropdownMenuRadioItem({
   className,
   children,
-  inset,
   ...props
-}: React.ComponentProps<typeof DropdownMenuPrimitive.RadioItem> & {
-  inset?: boolean;
-}) {
+}: React.ComponentProps<typeof DropdownMenuPrimitive.RadioItem>) {
   return (
     <DropdownMenuPrimitive.RadioItem
       data-slot="dropdown-menu-radio-item"
-      data-inset={inset}
       className={cn(
-        "relative flex min-h-[var(--sz-control-sm)] cursor-default items-center gap-[var(--s2u)] rounded-[var(--r-sm)] py-0 pr-[var(--s7u)] pl-[var(--s2u)] text-[length:var(--t-body)] leading-[var(--lh-body)] text-[var(--fg2)] outline-hidden select-none focus:bg-[var(--s2)] focus:text-[var(--fg)] data-disabled:pointer-events-none data-disabled:opacity-50 pointer-coarse:min-h-[var(--sz-control-lg)] [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
+        "relative flex min-h-[var(--sz-control-sm)] cursor-default items-center gap-[var(--s2u)] rounded-[var(--r-sm)] py-[calc((var(--sz-control-sm)-var(--lh-body))/2)] pr-[var(--s7u)] pl-[var(--s2u)] text-[length:var(--t-body)] leading-[var(--lh-body)] text-[var(--fg2)] outline-hidden select-none focus:bg-[var(--s2)] focus:text-[var(--fg)] data-disabled:pointer-events-none data-disabled:opacity-50 pointer-coarse:min-h-[var(--sz-control-lg)] [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
         className,
       )}
       {...props}
@@ -147,7 +136,7 @@ function DropdownMenuSubTrigger({
     <DropdownMenuPrimitive.SubTrigger
       data-slot="dropdown-menu-sub-trigger"
       className={cn(
-        "flex min-h-[var(--sz-control-sm)] cursor-default items-center gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s2u)] py-0 text-[length:var(--t-body)] leading-[var(--lh-body)] text-[var(--fg2)] outline-hidden select-none focus:bg-[var(--s2)] focus:text-[var(--fg)] data-[state=open]:bg-[var(--s2)] data-[state=open]:text-[var(--fg)] pointer-coarse:min-h-[var(--sz-control-lg)]",
+        "flex min-h-[var(--sz-control-sm)] cursor-default items-center gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s2u)] py-[calc((var(--sz-control-sm)-var(--lh-body))/2)] text-[length:var(--t-body)] leading-[var(--lh-body)] text-[var(--fg2)] outline-hidden select-none focus:bg-[var(--s2)] focus:text-[var(--fg)] data-[state=open]:bg-[var(--s2)] data-[state=open]:text-[var(--fg)] pointer-coarse:min-h-[var(--sz-control-lg)]",
         className,
       )}
       {...props}
@@ -164,15 +153,19 @@ function DropdownMenuSubTrigger({
 function DropdownMenuSubContent({
   className,
   collisionPadding = 8,
+  sideOffset,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.SubContent>) {
+  const resolvedSideOffset =
+    sideOffset ?? (typeof window !== "undefined" && window.innerWidth < 440 ? -192 : undefined);
   return (
     <DropdownMenuPrimitive.Portal>
       <DropdownMenuPrimitive.SubContent
         data-slot="dropdown-menu-sub-content"
         collisionPadding={collisionPadding}
+        sideOffset={resolvedSideOffset}
         className={cn(
-          "z-50 min-w-44 origin-(--radix-dropdown-menu-content-transform-origin) overflow-x-hidden overflow-y-auto rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s1u)] text-fg shadow-[var(--lift-2)] duration-[var(--dur-1)] data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+          "z-50 max-h-(--radix-dropdown-menu-content-available-height) min-w-44 max-w-[calc(100dvw-2*var(--s2u))] origin-(--radix-dropdown-menu-content-transform-origin) overflow-x-hidden overflow-y-auto rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s1u)] text-fg shadow-[var(--lift-2)] duration-[var(--dur-1)] data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
           className,
         )}
         {...props}
@@ -183,15 +176,11 @@ function DropdownMenuSubContent({
 
 function DropdownMenuLabel({
   className,
-  inset,
   ...props
-}: React.ComponentProps<typeof DropdownMenuPrimitive.Label> & {
-  inset?: boolean;
-}) {
+}: React.ComponentProps<typeof DropdownMenuPrimitive.Label>) {
   return (
     <DropdownMenuPrimitive.Label
       data-slot="dropdown-menu-label"
-      data-inset={inset}
       className={cn(
         "px-[var(--s2u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-normal text-[var(--fg4)]",
         className,

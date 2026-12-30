@@ -2,7 +2,12 @@ import type { ArchiveSessionResponse, Session } from "@codeden/contracts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ArchivedSessionsList, SessionsList } from "@/components/project/lists";
-import type { RowMenuAction, RowMenuEntry } from "@/components/shell/sidebar/row-menu";
+import {
+  type RowMenuAction,
+  RowMenuButton,
+  type RowMenuEntry,
+  useRowMenu,
+} from "@/components/shell/sidebar/row-menu";
 import { sessionMenuEntries } from "@/components/shell/sidebar/session-menu";
 import { forkableTurn } from "@/components/thread/fork-from-here";
 import { createMockClient } from "@/lib/api/mock";
@@ -613,6 +618,35 @@ describe("session row menu", () => {
     expect(action(exportChildren, "Download as Markdown")?.hint).toBeUndefined();
     expect(action(exportChildren, "Copy as JSON")?.hint).toBeUndefined();
     expect(action(exportChildren, "Download as JSON")?.hint).toBeUndefined();
+  });
+
+  it("opens the Export submenu with keyboard, selects an item with Enter, and closes with Escape", async () => {
+    const actions = fake({});
+    const entries = sessionMenuEntries(actions, vi.fn());
+    function Harness() {
+      const menu = useRowMenu();
+      return <RowMenuButton menu={menu} label="Session actions" entries={entries} />;
+    }
+    renderWithClient(<Harness />);
+    const trigger = screen.getByRole("button", { name: "Session actions" });
+    trigger.focus();
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    const exportItem = await screen.findByRole("menuitem", { name: "Export" });
+    exportItem.focus();
+    fireEvent.keyDown(exportItem, { key: "ArrowRight" });
+    const copyMd = await screen.findByRole("menuitem", { name: "Copy as Markdown" });
+    fireEvent.keyDown(copyMd, { key: "Enter" });
+    expect(actions.copyMarkdown).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    const reopenedExport = await screen.findByRole("menuitem", { name: "Export" });
+    reopenedExport.focus();
+    fireEvent.keyDown(reopenedExport, { key: "ArrowRight" });
+    const reopenedCopyMd = await screen.findByRole("menuitem", { name: "Copy as Markdown" });
+    fireEvent.keyDown(reopenedCopyMd, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByRole("menuitem", { name: "Copy as Markdown" })).toBeNull(),
+    );
   });
 
   it("offers Unarchive for archived sessions and keeps focus for Rename", () => {

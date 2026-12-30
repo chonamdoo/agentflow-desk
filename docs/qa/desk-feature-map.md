@@ -808,7 +808,7 @@
 
 | 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
 | --- | --- | --- | --- |
-| 사이드바 상태 필터 (제거됨 · `#4275`/`#4363`/`#4642`) | `testid:sidebar-filter-input` | 사이드바가 열려 있다. 상태 필터 컴포넌트(`status-filter.tsx`)는 `#4275`/`#4363`으로, 머리줄 검색 토글(`sidebar-filter-toggle`)은 `#4642`로 제거됨. | `#4275`/`#4363`에서 상태 필터를, `#4642`에서 `sidebar-filter-toggle` 버튼을 제거했다(의도적 제거). 텍스트 필터 입력(`testid:sidebar-filter-input`)은 단축키(`mod+1`)로 열 수 있다. |
+| 사이드바 목록 필터 (`sidebar.tsx`, `workspace-links.tsx`) | `testid:sidebar-project-filter-btn`, `testid:sidebar-filter-input` | 사이드바가 열려 있다. | `프로젝트` 제목 줄의 `+` 왼쪽 `testid:sidebar-project-filter-btn`은 마우스 기기에서 해당 줄에 올리거나 초점이 갔을 때, 터치 기기에서는 항상 보인다. 버튼 클릭 또는 단축키(`mod+1`)로 `testid:sidebar-filter-input`을 연다. |
 | 입력창 대기 말 3버튼 (`queued-messages.tsx`) | `testid:queued-waiting-toggle`, `testid:queued-send-now-btn`, `testid:queued-after-turn-btn`, `testid:queued-cancel-btn` | 세션에 대기 중인 말이 1건 이상 있다. `queued-waiting-toggle`은 2건 이상일 때만 보인다. | `queued-send-now-btn`은 도는 턴을 멈추고 즉시 보낸다(`POST /api/sessions/:id/queue/:messageId/send-now`). `queued-after-turn-btn`은 기본 활성 토글이다. `queued-cancel-btn`은 대기열에서 지우고(`DELETE`) 입력창 초안을 복원한다. `queued-waiting-toggle`은 이전 대기 말을 접고 펼친다. |
 | 턴 요약 줄과 파일 묶음 (`timeline-row.tsx`) | `testid:turn-summary-row`, `testid:turn-bundle-file` | 도구 호출이나 파일 변경이 있는 완료된 턴이 대화에 표시된다. | `turn-summary-row`를 누르면 단계별 걸린 시간을 펼치고 접는다. `turn-bundle-file`은 일반 파일이면 파일 패널을 열고, 서버 `isExecutable` 또는 확장자 가드에 걸리는 실행 파일이면 안전 안내 알럿을 띄운다. |
 | 공유 아티팩트 실행 가드 (`shared-artifact-card.tsx`) | `testid:shared-artifact` | `shared_artifact` 알림이 대화에 있고 `isExecutable` 또는 실행 확장자로 판별된다. | 바로 내려받거나 실행하지 않고 안전 안내 알럿을 열어 `내용 보기`로 열기를 안내한다. |

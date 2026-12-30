@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   LayoutGrid,
+  ListFilter,
   PanelLeft,
   Plus,
   Settings,
@@ -14,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
 import { useAnsweringBotIds } from "@/components/bots/bot-chat-progress";
 import type { BotApiSummaryRow } from "@/components/bots/bots-api";
@@ -33,6 +35,7 @@ import { isActiveConversation, isSessionPinned } from "@/lib/session-filter";
 import { sidebarPalette } from "@/lib/shell-metrics";
 import { formatComboParts, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
+import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { NavRow, rowBase } from "./nav-row";
@@ -240,17 +243,23 @@ export function Sidebar({
     }
   }, [client, data]);
 
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+
   const patchSidebarBot = async (botId: string, body: Record<string, unknown>) => {
     try {
-      await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}`, {
+      const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}`, {
         method: "PATCH",
         credentials: "include",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       });
+      if (!res.ok) {
+        toast.error(t("botMenu.updateFailed"));
+        return;
+      }
       await queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
     } catch {
-      return;
+      toast.error(t("botMenu.updateFailed"));
     }
   };
 
@@ -399,7 +408,7 @@ export function Sidebar({
         "flex h-full min-h-0 shrink-0 flex-col overflow-hidden bg-[var(--bg)] text-sidebar-foreground scroll-thin",
         isDrawer
           ? "overscroll-none pt-[max(8px,env(safe-area-inset-top))] pr-3 pb-[max(12px,env(safe-area-inset-bottom))] pl-[max(12px,env(safe-area-inset-left))]"
-          : "px-2 py-2 [@media(max-height:479.98px)]:overflow-y-auto",
+          : "border-r border-[var(--line)] px-2 py-2 [@media(max-height:479.98px)]:overflow-y-auto",
       )}
     >
       <div data-testid="sidebar-pinned-header" className="shrink-0">
@@ -611,7 +620,7 @@ export function Sidebar({
                 </Link>
               </div>
 
-              {!botsCollapsed && (
+              {!botsCollapsed && bots.length > 0 && (
                 <div className="grid grid-cols-3 gap-1 px-1 pt-2 pb-3">
                   {bots.map((bot) => {
                     const status = sidebarBotStatus(bot, rooms, waitingBotIds, answering);
@@ -790,26 +799,61 @@ export function Sidebar({
             )}
 
             <section aria-label={t("nav.projects")} className="flex flex-col gap-0.5">
-              <div className="flex min-h-7 items-center px-2">
+              <div className="group/projects-header flex min-h-7 items-center px-2">
                 <SectionLabel className="font-sans text-[length:var(--t-ui)] font-medium tracking-normal text-[var(--fg3)] normal-case">
                   <span>{t("nav.projects")}</span>
                   {others.length > 0 ? ` · ${others.length}` : ""}
                 </SectionLabel>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      variant="ghost"
-                      size="icon-xs"
-                      data-testid="sidebar-add-project-btn"
-                      className="ml-auto text-muted-foreground pointer-coarse:size-11"
-                      aria-label={t("nav.addProject")}
-                      onClick={() => openAddProject(true)}
-                    >
-                      <Plus />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>{t("nav.addProject")}</TooltipContent>
-                </Tooltip>
+                <div className="ml-auto flex shrink-0 items-center gap-0.5">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        data-testid="sidebar-project-filter-btn"
+                        aria-label={t("nav.filterProjects")}
+                        aria-pressed={filterOpen || filter.length > 0}
+                        className={cn(
+                          "text-muted-foreground transition-opacity pointer-coarse:size-11 pointer-coarse:opacity-100",
+                          filterOpen || filter.length > 0
+                            ? "opacity-100"
+                            : "opacity-0 group-hover/projects-header:opacity-100 group-focus-within/projects-header:opacity-100",
+                        )}
+                        onClick={() => {
+                          if (filterOpen && !filter.length) {
+                            setFilterOpen(false);
+                            return;
+                          }
+                          setFilterOpen(true);
+                          requestAnimationFrame(() => {
+                            const input = document.querySelector<HTMLInputElement>(
+                              '[data-testid="sidebar-filter-input"]',
+                            );
+                            input?.focus();
+                          });
+                        }}
+                      >
+                        <ListFilter className="size-3.5" aria-hidden="true" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>{t("nav.filterProjects")}</TooltipContent>
+                  </Tooltip>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        data-testid="sidebar-add-project-btn"
+                        className="text-muted-foreground pointer-coarse:size-11"
+                        aria-label={t("nav.addProject")}
+                        onClick={() => openAddProject(true)}
+                      >
+                        <Plus />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>{t("nav.addProject")}</TooltipContent>
+                  </Tooltip>
+                </div>
               </div>
               <SortableProjectGroup
                 projects={others}
@@ -939,11 +983,12 @@ export function Sidebar({
           entries={((): DsContextMenuEntry[] => {
             const target = botCtxMenu.bot;
             const level = target.autonomyLevel ?? 0;
+            const viewOnlyReason = viewOnly ? t("connection.viewOnlyReadonly") : undefined;
             return [
               {
                 kind: "item",
                 id: "open-chat",
-                label: "대화 열기",
+                label: t("botMenu.openChat"),
                 onSelect: () => {
                   void navigate({ to: "/bots/$botId", params: { botId: target.botId } });
                 },
@@ -951,18 +996,20 @@ export function Sidebar({
               {
                 kind: "item",
                 id: "copy-id",
-                label: "봇 ID 복사",
+                label: t("botMenu.copyId"),
                 onSelect: () => {
                   void navigator.clipboard?.writeText(target.botId);
                 },
               },
               { kind: "separator" },
-              { kind: "group", label: "확인 기준" },
+              { kind: "group", label: t("botMenu.confirmRule") },
               {
                 kind: "item",
                 id: "tier-0",
-                label: "매번 확인",
+                label: t("botMenu.confirmAlways"),
                 checked: level === 0,
+                disabled: viewOnly,
+                disabledReason: viewOnlyReason,
                 onSelect: () => {
                   void patchSidebarBot(target.botId, { autonomyLevel: 0 });
                 },
@@ -970,8 +1017,10 @@ export function Sidebar({
               {
                 kind: "item",
                 id: "tier-1",
-                label: "위험할 때만 확인",
+                label: t("botMenu.confirmRisky"),
                 checked: level === 1,
+                disabled: viewOnly,
+                disabledReason: viewOnlyReason,
                 onSelect: () => {
                   void patchSidebarBot(target.botId, { autonomyLevel: 1 });
                 },
@@ -979,8 +1028,10 @@ export function Sidebar({
               {
                 kind: "item",
                 id: "tier-2",
-                label: "바로 실행",
+                label: t("botMenu.confirmAuto"),
                 checked: level >= 2,
+                disabled: viewOnly,
+                disabledReason: viewOnlyReason,
                 onSelect: () => {
                   void patchSidebarBot(target.botId, { autonomyLevel: 2 });
                 },
