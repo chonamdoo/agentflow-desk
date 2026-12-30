@@ -37,15 +37,21 @@ test("setup and the connector catalog follow the provider list of a real server"
     await expect(page.getByText("연결·채널", { exact: true }).first()).toBeVisible();
     await page.goto(`${server.url}/setup`);
     const list = page.getByTestId("setup-checklist");
-    for (const { id, loginCommand } of registry) {
-      const row = list.locator(`[data-check="${id}"]`);
-      await expect(row).toBeVisible();
-      await expect(row.getByText("구독 CLI", { exact: true })).toHaveCount(loginCommand ? 1 : 0);
+    await expect(list.locator('[data-status="checking"]')).toHaveCount(0, { timeout: 60_000 });
+    for (const id of ids) {
+      await expect(list.locator(`[data-check="${id}"]`)).toBeVisible();
     }
-    const order = await list
+    const rows = await list
       .locator("[data-check]")
-      .evaluateAll((rows) => rows.map((row) => row.getAttribute("data-check")));
-    expect(order.filter((id) => id && ids.includes(id))).toEqual(ids);
+      .evaluateAll((els) => els.map((el) => [el.dataset.check ?? "", el.dataset.status ?? ""]));
+    const providerRows = rows.filter(([id]) => id && ids.includes(id));
+    const inRegistryOrder = [...providerRows].sort(
+      ([a = ""], [b = ""]) => ids.indexOf(a) - ids.indexOf(b),
+    );
+    expect(providerRows).toEqual([
+      ...inRegistryOrder.filter(([, status]) => status === "ready"),
+      ...inRegistryOrder.filter(([, status]) => status !== "ready"),
+    ]);
     await shot(page, "1-setup");
 
     const openCatalog = async () => {

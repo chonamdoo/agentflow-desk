@@ -469,7 +469,7 @@ pub fn render_view(
     let height = viewport.height;
     let width = match frame {
         Frame::Center => viewport.width - SIDEBAR_WIDTH_PX,
-        Frame::Modal => viewport.width,
+        Frame::Window | Frame::Modal => viewport.width,
     };
     let palette = ThemePalette::for_mode(theme);
     let slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
@@ -482,7 +482,7 @@ pub fn render_view(
         };
         let root: Div = div().w(px(width)).h(px(height));
         let root = match frame {
-            Frame::Center => root.on_children_prepainted(measure).child(view()),
+            Frame::Center | Frame::Window => root.on_children_prepainted(measure).child(view()),
             Frame::Modal => root
                 .relative()
                 .child(render_modal_scrim(palette, view()).on_children_prepainted(measure)),
@@ -507,7 +507,7 @@ pub fn render_view(
         }
     }
     let modal = match frame {
-        Frame::Center => None,
+        Frame::Center | Frame::Window => None,
         Frame::Modal => first_child(&nodes, 0).and_then(|scrim| first_child(&nodes, scrim)),
     };
     Rendered {

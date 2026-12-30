@@ -1,5 +1,4 @@
 use crate::theme::dim;
-use crate::ui_components::render_wrap_row_between_clamped;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -11,18 +10,20 @@ use desk_protocol::{
     SetupCommand, SetupStatusResponse,
 };
 use gpui::{
-    Div, FontWeight, Hsla, InteractiveElement, ParentElement, ScrollHandle, Styled, div,
-    prelude::*, px, rgb, rgba,
+    Div, FontWeight, Hsla, InteractiveElement, ParentElement, ScrollHandle, Styled, Transformation,
+    div, percentage, prelude::*, px, rgb, rgba,
 };
 
 use crate::bots_pane::LayoutProbe;
-use crate::icons::{IconName, icon_svg};
+use crate::icons::{IconName, brand_logo_with_ring, icon_svg};
 use crate::model_picker::ResolvedModelSelection;
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemePalette, card_surface, danger_pill_colors,
-    primary_action_style, radius, space, status_pill, type_scale, well_surface,
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, border, component_size, danger_pill_colors, radius,
+    space, status_pill, type_scale, well_surface,
 };
-use crate::ui_components::render_centered_block_scroll_viewport;
+use crate::ui_components::{
+    render_block_scroll_viewport, render_primary_button, render_secondary_button,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupToolSpec {
@@ -57,9 +58,51 @@ pub enum SetupAction {
     },
     ToggleDetails(String),
     ToggleModelPreview,
-    OpenModelSettings,
+    GoTo(SetupStep),
+    AddProject,
     Complete,
     Skip,
+    Retry,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SetupStep {
+    #[default]
+    Tools,
+    Project,
+}
+
+impl SetupStep {
+    pub const ALL: [Self; 2] = [Self::Tools, Self::Project];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Tools => "도구 연결",
+            Self::Project => "첫 프로젝트",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Tools => "사용할 도구를 연결하세요",
+            Self::Project => "첫 프로젝트를 추가하세요",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Tools => "구독 중인 도구 하나만 준비되면 시작할 수 있어요.",
+            Self::Project => "추가하면 그 프로젝트의 새 대화가 바로 열려요.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupProject {
+    pub id: Option<String>,
+    pub name: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -78,6 +121,12 @@ pub struct SetupViewState {
     pub ready_provider_names: Vec<String>,
     pub role_model_previews: Vec<SetupRoleModelPreview>,
     pub model_preview_collapsed: bool,
+    pub step: SetupStep,
+    pub reopened: bool,
+    pub project: Option<SetupProject>,
+    pub existing_projects: usize,
+    pub save_error: Option<String>,
+    pub skipping: bool,
 }
 
 impl SetupViewState {
@@ -96,6 +145,29 @@ impl SetupViewState {
         self.ready_provider_names.clear();
         self.role_model_previews.clear();
         self.model_preview_collapsed = false;
+        self.begin_onboarding(false);
+    }
+
+    pub fn begin_onboarding(&mut self, reopened: bool) {
+        self.step = SetupStep::Tools;
+        self.reopened = reopened;
+        self.project = None;
+        self.save_error = None;
+        self.skipping = false;
+        self.expanded_details.clear();
+    }
+
+    pub fn fail_save(&mut self, message: String) {
+        self.notice_message = None;
+        self.save_error = Some(message.clone());
+        self.error_message = Some(message);
+    }
+
+    pub fn save_failure(&self) -> Option<&str> {
+        self.error_message.as_deref().filter(|message| {
+            self.save_error.as_deref() == Some(message)
+                || crate::setup_recovery::is_banner_message(Some(message))
+        })
     }
 
     pub fn toggle_model_preview(&mut self) {
@@ -103,7 +175,9 @@ impl SetupViewState {
     }
 
     pub fn toggle_details(&mut self, tool_id: &str) {
-        if !self.expanded_details.remove(tool_id) {
+        let expanded = self.expanded_details.remove(tool_id);
+        self.expanded_details.clear();
+        if !expanded {
             self.expanded_details.insert(tool_id.to_string());
         }
     }
@@ -166,54 +240,101 @@ pub fn should_auto_enter_setup(
     status.ready_primary_provider_count(registry) == 0
 }
 
-pub fn setup_row_badge(
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SetupToolStatus {
+    Ready,
+    Deferred,
+    LoginNeeded,
+    NeedsCheck,
+    Failed,
+    Broken,
+    Missing,
+    Unknown,
+    Checking,
+}
+
+impl SetupToolStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "준비됨",
+            Self::Deferred => "세션 시작 시 확인",
+            Self::LoginNeeded => "로그인 필요",
+            Self::NeedsCheck => "확인 필요",
+            Self::Failed => "오류",
+            Self::Broken => "깨진 설치",
+            Self::Missing => "미설치",
+            Self::Unknown => "확인하지 못함",
+            Self::Checking => "확인 중",
+        }
+    }
+
+    pub fn tone(self) -> StatusTone {
+        match self {
+            Self::Ready => StatusTone::Done,
+            Self::LoginNeeded | Self::NeedsCheck => StatusTone::Needs,
+            Self::Failed | Self::Broken => StatusTone::Failed,
+            Self::Deferred | Self::Missing | Self::Unknown | Self::Checking => StatusTone::Idle,
+        }
+    }
+
+    fn icon(self) -> Option<IconName> {
+        match self {
+            Self::Ready => Some(IconName::Check),
+            Self::LoginNeeded | Self::NeedsCheck => Some(IconName::Alert),
+            Self::Failed | Self::Broken => Some(IconName::Close),
+            Self::Checking => Some(IconName::Refresh),
+            Self::Deferred | Self::Missing | Self::Unknown => None,
+        }
+    }
+
+    fn action_label(self, has_more: bool) -> Option<&'static str> {
+        match self {
+            Self::LoginNeeded => Some("로그인"),
+            Self::Broken => Some("다시 설치"),
+            Self::Missing => Some("설치"),
+            Self::Deferred | Self::NeedsCheck | Self::Failed => Some("자세히"),
+            Self::Ready if has_more => Some("자세히"),
+            Self::Ready | Self::Unknown | Self::Checking => None,
+        }
+    }
+}
+
+pub fn setup_tool_status(
     login_deferred_to_session: bool,
     check: Option<&SetupCheck>,
     loading: bool,
-) -> (&'static str, &'static str, StatusTone) {
-    if loading && check.is_none() {
-        return ("◌", "확인 중", StatusTone::Idle);
-    }
+) -> SetupToolStatus {
     let Some(c) = check else {
-        if login_deferred_to_session {
-            return ("◌", "세션 시작 시 확인", StatusTone::Idle);
-        }
-        return ("○", "미확인", StatusTone::Idle);
+        return if loading {
+            SetupToolStatus::Checking
+        } else {
+            SetupToolStatus::Unknown
+        };
     };
     if c.is_broken_install() {
-        return ("✕", "깨진 설치", StatusTone::Failed);
-    }
-    if c.login_deferred_to_session || login_deferred_to_session {
-        if !c.installed {
-            return ("○", "미설치", StatusTone::Idle);
-        }
-        if c.state == SetupCheckState::Error {
-            return ("✕", "오류", StatusTone::Failed);
-        }
-        if c.state == SetupCheckState::Ok && c.logged_in == Some(true) {
-            return ("✓", "준비됨", StatusTone::Done);
-        }
-        if c.logged_in == Some(false) {
-            return ("●", "로그인 필요", StatusTone::Needs);
-        }
-        return ("◌", "세션 시작 시 확인", StatusTone::Idle);
+        return SetupToolStatus::Broken;
     }
     if !c.installed {
-        return ("○", "미설치", StatusTone::Idle);
+        return SetupToolStatus::Missing;
+    }
+    if c.login_deferred_to_session || login_deferred_to_session {
+        return match (c.state, c.logged_in) {
+            (SetupCheckState::Error, _) => SetupToolStatus::Failed,
+            (SetupCheckState::Ok, Some(true)) => SetupToolStatus::Ready,
+            (_, Some(false)) => SetupToolStatus::LoginNeeded,
+            _ => SetupToolStatus::Deferred,
+        };
     }
     if c.is_provider_ready() {
-        return ("✓", "준비됨", StatusTone::Done);
+        return SetupToolStatus::Ready;
     }
     if c.state == SetupCheckState::Error {
-        return ("✕", "오류", StatusTone::Failed);
+        return SetupToolStatus::Failed;
     }
     if c.logged_in == Some(false) || c.state == SetupCheckState::Missing {
-        return ("●", "로그인 필요", StatusTone::Needs);
+        return SetupToolStatus::LoginNeeded;
     }
-    if c.state == SetupCheckState::Warning {
-        return ("!", "확인 필요", StatusTone::Needs);
-    }
-    ("◌", "확인 필요", StatusTone::Idle)
+    SetupToolStatus::NeedsCheck
 }
 
 pub fn format_setup_command(fix: &SetupCommand) -> String {
@@ -520,666 +641,12 @@ pub fn open_command_in_external_terminal(
     }
 }
 
-fn secondary_btn(
+pub fn render_setup_model_preview(
+    state: &SetupViewState,
     palette: &'static ThemePalette,
-    id: impl Into<gpui::ElementId>,
-    label: impl Into<gpui::SharedString>,
-    disabled: bool,
-    on_click: impl Fn() + 'static,
+    on_action: impl Fn(SetupAction) + Clone + 'static,
 ) -> gpui::Stateful<Div> {
-    div()
-        .id(id)
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px(px(space::S2_5U))
-        .py(px(space::legacy::PX5))
-        .rounded(px(radius::MD))
-        .bg(rgb(palette.surface_elevated))
-        .border_1()
-        .border_color(rgba(palette.border_strong))
-        .text_size(px(type_scale::XS2))
-        .line_height(px(type_scale::LH_XS2))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(if disabled {
-            palette.text_disabled
-        } else {
-            palette.text_primary
-        }))
-        .when(!disabled, |btn| {
-            btn.cursor_pointer()
-                .hover(|s| s.bg(rgb(palette.surface_popover)))
-                .on_click(move |_, _, _| on_click())
-        })
-        .child(label.into())
-}
-
-struct SetupRowProbeKeys {
-    meta_chip: &'static str,
-    message: &'static str,
-    details: &'static str,
-    details_first: &'static str,
-    details_last: &'static str,
-    title: &'static str,
-    badge: &'static str,
-    cmd: &'static str,
-    actions: &'static str,
-}
-
-macro_rules! setup_row_probe_entry {
-    ($idx:expr) => {
-        SetupRowProbeKeys {
-            meta_chip: concat!("setup-row-", $idx, "-meta-chip"),
-            message: concat!("setup-row-", $idx, "-message"),
-            details: concat!("setup-row-", $idx, "-details"),
-            details_first: concat!("setup-row-", $idx, "-details-first"),
-            details_last: concat!("setup-row-", $idx, "-details-last"),
-            title: concat!("setup-row-", $idx, "-title"),
-            badge: concat!("setup-row-", $idx, "-badge"),
-            cmd: concat!("setup-row-", $idx, "-cmd"),
-            actions: concat!("setup-row-", $idx, "-actions"),
-        }
-    };
-}
-
-const SETUP_ROW_PROBE_KEYS: [SetupRowProbeKeys; 16] = [
-    setup_row_probe_entry!(0),
-    setup_row_probe_entry!(1),
-    setup_row_probe_entry!(2),
-    setup_row_probe_entry!(3),
-    setup_row_probe_entry!(4),
-    setup_row_probe_entry!(5),
-    setup_row_probe_entry!(6),
-    setup_row_probe_entry!(7),
-    setup_row_probe_entry!(8),
-    setup_row_probe_entry!(9),
-    setup_row_probe_entry!(10),
-    setup_row_probe_entry!(11),
-    setup_row_probe_entry!(12),
-    setup_row_probe_entry!(13),
-    setup_row_probe_entry!(14),
-    setup_row_probe_entry!(15),
-];
-
-fn render_setup_tool_row(
-    idx: usize,
-    spec: &SetupToolSpec,
-    check: Option<&SetupCheck>,
-    state: &SetupViewState,
-    palette: &'static ThemePalette,
-    on_action: impl Fn(SetupAction) + Clone + 'static,
-    probe: Option<LayoutProbe>,
-) -> Div {
-    let (badge_glyph, badge_label, badge_tone) =
-        setup_row_badge(spec.login_deferred_to_session, check, state.loading);
-    let message = setup_row_message(spec, check, state.loading);
-    let (command, use_login_api) = resolve_tool_command(spec, check);
-    let is_opening = state.opening_terminal_tool.as_deref() == Some(spec.id.as_str());
-    let has_details = check.is_some_and(|c| c.detail.is_some() || !c.broken.is_empty());
-    let details_open = state.expanded_details.contains(spec.id.as_str());
-
-    let meta_chip = check.and_then(|c| {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(account) = c
-            .account
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            parts.push(account.to_string());
-        }
-        if let Some(ver) = c
-            .version
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            parts.push(ver.to_string());
-        }
-        if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join(" · "))
-        }
-    });
-
-    let keys = &SETUP_ROW_PROBE_KEYS[idx.min(SETUP_ROW_PROBE_KEYS.len() - 1)];
-    let meta_chip_key = keys.meta_chip;
-    let message_key = keys.message;
-    let details_key = keys.details;
-    let details_first_key = keys.details_first;
-    let details_last_key = keys.details_last;
-    let title_key = keys.title;
-    let badge_key = keys.badge;
-    let cmd_key = keys.cmd;
-    let actions_key = keys.actions;
-
-    let header_row = render_wrap_row_between_clamped()
-        .when_some(probe.clone(), |el, p| {
-            el.on_children_prepainted(move |children, _, _| {
-                if let Ok(mut map) = p.lock() {
-                    if let Some(b) = children.first().copied() {
-                        map.insert(title_key, b);
-                    }
-                    if let Some(b) = children.get(1).copied() {
-                        map.insert(badge_key, b);
-                    }
-                }
-            })
-        })
-        .child(
-            div()
-                .min_w(px(dim::legacy::D160))
-                .max_w_full()
-                .flex_1()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S2U))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_size(px(type_scale::legacy::T13_5))
-                        .line_height(px(type_scale::legacy::LH_19))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.text_primary))
-                        .child(spec.display_name.clone()),
-                )
-                .when(!spec.subtitle.trim().is_empty(), |el| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(px(type_scale::XS2))
-                            .line_height(px(type_scale::LH_XS2))
-                            .text_color(rgb(palette.text_tertiary))
-                            .child(spec.subtitle.clone()),
-                    )
-                }),
-        )
-        .child(status_pill(palette, badge_glyph, badge_label, badge_tone));
-
-    let mut header_section = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(space::S1_5U))
-        .child(header_row);
-    if let Some(meta) = meta_chip {
-        header_section = header_section
-            .when_some(probe.clone(), |el, p| {
-                el.on_children_prepainted(move |children, _, _| {
-                    if let Ok(mut map) = p.lock()
-                        && let Some(chip) = children.get(1).copied()
-                    {
-                        map.insert(meta_chip_key, chip);
-                    }
-                })
-            })
-            .child(
-                div()
-                    .w_full()
-                    .px(px(space::S1_5U))
-                    .py(px(space::legacy::PX1_5))
-                    .rounded(px(radius::SM))
-                    .bg(rgb(palette.s3))
-                    .text_size(px(type_scale::XS3))
-                    .line_height(px(type_scale::LH_XS3))
-                    .text_color(rgb(palette.text_secondary))
-                    .child(meta),
-            );
-    }
-
-    let copy_cb = on_action.clone();
-    let copy_tool = spec.id.to_string();
-    let copy_cmd = command.clone();
-    let term_cb = on_action.clone();
-    let term_tool = spec.id.to_string();
-    let term_cmd = command.clone();
-
-    let cmd_well = well_surface(palette)
-        .w_full()
-        .px(px(space::S2_5U))
-        .py(px(space::S2U))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(space::S2U))
-        .when_some(probe.clone(), |el, p| {
-            el.on_children_prepainted(move |children, _, _| {
-                if let Ok(mut map) = p.lock() {
-                    if let Some(b) = children.first().copied() {
-                        map.insert(cmd_key, b);
-                    }
-                    if let Some(b) = children.get(1).copied() {
-                        map.insert(actions_key, b);
-                    }
-                }
-            })
-        })
-        .child(
-            div()
-                .min_w(px(dim::legacy::D140))
-                .flex_1()
-                .font_family(MONO_FONT_FAMILY)
-                .text_size(px(type_scale::legacy::T11_5))
-                .line_height(px(type_scale::legacy::LH_16))
-                .text_color(rgb(palette.fg))
-                .child(command.clone()),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S1_5U))
-                .child(secondary_btn(
-                    palette,
-                    ("setup-copy-cmd", idx),
-                    "명령 복사",
-                    false,
-                    move || {
-                        copy_cb(SetupAction::CopyCommand {
-                            tool_id: copy_tool.clone(),
-                            command: copy_cmd.clone(),
-                        });
-                    },
-                ))
-                .child(secondary_btn(
-                    palette,
-                    ("setup-open-term", idx),
-                    if is_opening {
-                        "열고 있음…"
-                    } else if check.is_some_and(SetupCheck::is_broken_install) {
-                        "터미널에서 설치"
-                    } else {
-                        "터미널에서 열기"
-                    },
-                    is_opening,
-                    move || {
-                        term_cb(SetupAction::OpenInTerminal {
-                            tool_id: term_tool.clone(),
-                            fallback_command: term_cmd.clone(),
-                            use_login_api,
-                        });
-                    },
-                )),
-        );
-
-    let show_details = has_details && check.is_some() && details_open;
-    let mut row = div()
-        .w_full()
-        .p(px(space::S3U))
-        .rounded(px(radius::LG))
-        .bg(rgb(palette.s2))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .flex()
-        .flex_col()
-        .gap(px(space::S2U))
-        .when_some(probe.clone(), |el, p| {
-            let has_cmd = !command.trim().is_empty();
-            let details_child_idx = if has_cmd { 4 } else { 3 };
-            el.on_children_prepainted(move |children, _, _| {
-                if let Ok(mut map) = p.lock() {
-                    if let Some(msg) = children.get(1).copied() {
-                        map.insert(message_key, msg);
-                    }
-                    if show_details && let Some(details) = children.get(details_child_idx).copied()
-                    {
-                        map.insert(details_key, details);
-                    }
-                }
-            })
-        })
-        .child(header_section)
-        .child(
-            div()
-                .w_full()
-                .min_w(px(dim::legacy::D180))
-                .text_size(px(type_scale::UI))
-                .line_height(px(type_scale::LH_UI))
-                .text_color(rgb(palette.text_secondary))
-                .child(message),
-        );
-    if !command.trim().is_empty() {
-        row = row.child(cmd_well);
-    }
-
-    if has_details && let Some(c) = check {
-        let toggle_cb = on_action.clone();
-        let toggle_id = spec.id.to_string();
-        row = row.child(
-            div()
-                .id(("setup-details-toggle", idx))
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(space::S1U))
-                .cursor_pointer()
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .text_color(rgb(palette.text_tertiary))
-                .hover(|s| s.text_color(rgb(palette.text_secondary)))
-                .on_click(move |_, _, _| {
-                    toggle_cb(SetupAction::ToggleDetails(toggle_id.clone()));
-                })
-                .child(icon_svg(
-                    if details_open {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    },
-                    12.0,
-                    Hsla::from(rgb(palette.text_tertiary)),
-                ))
-                .child("문제 해결 정보"),
-        );
-
-        if details_open {
-            let mut details_col = well_surface(palette)
-                .w_full()
-                .p(px(space::S2U))
-                .flex()
-                .flex_col()
-                .gap(px(space::S1U))
-                .when_some(probe, |el, p| {
-                    el.on_children_prepainted(move |children, _, _| {
-                        if let Ok(mut map) = p.lock() {
-                            if let Some(first) = children.first().copied() {
-                                map.insert(details_first_key, first);
-                            }
-                            if let Some(last) = children.last().copied() {
-                                map.insert(details_last_key, last);
-                            }
-                        }
-                    })
-                });
-            if let Some(guidance) = broken_copies_guidance(c) {
-                details_col = details_col.child(
-                    div()
-                        .w_full()
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .text_color(rgb(palette.text_secondary))
-                        .child(guidance),
-                );
-            }
-            for broken in &c.broken {
-                let line = broken_copy_line(broken);
-                details_col = details_col.child(
-                    div()
-                        .w_full()
-                        .font_family(MONO_FONT_FAMILY)
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .text_color(rgb(palette.text_tertiary))
-                        .child(line),
-                );
-            }
-            if let Some(detail) = c.detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                details_col = details_col.child(
-                    div()
-                        .w_full()
-                        .font_family(MONO_FONT_FAMILY)
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .text_color(rgb(palette.text_tertiary))
-                        .child(detail.to_string()),
-                );
-            }
-            row = row.child(details_col);
-        }
-    }
-
-    row
-}
-
-pub fn render_setup_body(
-    state: &SetupViewState,
-    scroll_handle: &ScrollHandle,
-    palette: &'static ThemePalette,
-    on_action: impl Fn(SetupAction) + Clone + 'static,
-) -> Div {
-    render_setup_body_observed(state, scroll_handle, palette, on_action, None)
-}
-
-pub fn render_setup_body_observed(
-    state: &SetupViewState,
-    scroll_handle: &ScrollHandle,
-    palette: &'static ThemePalette,
-    on_action: impl Fn(SetupAction) + Clone + 'static,
-    probe: Option<LayoutProbe>,
-) -> Div {
-    let (primary_bg, primary_fg) = primary_action_style(palette, !state.completing);
-    let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-    let ready_count = state.ready_provider_count();
-    let deferred_label = state.installed_neutral_deferred_label();
-
-    let footer_summary = if state.loading && state.status.is_none() {
-        "설치된 CLI 상태를 확인하고 있습니다. 지금 건너뛰고 나중에 설정해도 됩니다.".to_string()
-    } else if ready_count > 0 {
-        format!(
-            "준비된 프로바이더 {ready_count}개 · 바로 시작하거나 추가 CLI에 로그인할 수 있습니다."
-        )
-    } else if let Some(label) = deferred_label {
-        format!("{label} CLI가 감지되었습니다. 로그인 상태는 첫 세션 시작 시 확인합니다.")
-    } else {
-        "준비된 프로바이더 0개 · 지금 로그인하거나 나중에 설정에서 다시 열 수 있습니다.".to_string()
-    };
-
-    let refresh_cb = on_action.clone();
-    let header = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_wrap()
-        .items_start()
-        .justify_between()
-        .gap(px(space::S3U))
-        .when_some(probe.clone(), |el, p| {
-            el.on_children_prepainted(move |children, _, _| {
-                if let Ok(mut map) = p.lock() {
-                    if let Some(b) = children.first().copied() {
-                        map.insert("setup-header-copy", b);
-                    }
-                    if let Some(b) = children.get(1).copied() {
-                        map.insert("setup-header-refresh", b);
-                    }
-                }
-            })
-        })
-        .child(
-            div()
-                .min_w(px(dim::legacy::D220))
-                .max_w_full()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap(px(space::S1U))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(space::S2U))
-                        .child(icon_svg(
-                            IconName::Terminal,
-                            16.0,
-                            Hsla::from(rgb(palette.ember)),
-                        ))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .text_size(px(type_scale::H2))
-                                .line_height(px(type_scale::LH_H2))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.text_primary))
-                                .child("CLI 프로바이더 시작하기"),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(dim::legacy::D200))
-                        .text_size(px(type_scale::UI))
-                        .line_height(px(type_scale::LH_UI))
-                        .text_color(rgb(palette.text_tertiary))
-                        .child(
-                            "사용할 구독 CLI에 로그인하면 바로 작업을 시작할 수 있습니다. 지금 건너뛰고 나중에 설정에서 다시 열어도 됩니다.",
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .id("setup-refresh-btn")
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .flex()
-                .items_center()
-                .gap(px(space::S1_5U))
-                .px(px(space::S2_5U))
-                .py(px(space::S1_5U))
-                .rounded(px(radius::MD))
-                .bg(rgb(palette.surface_elevated))
-                .border_1()
-                .border_color(rgba(palette.border_strong))
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(if state.loading {
-                    palette.text_disabled
-                } else {
-                    palette.text_primary
-                }))
-                .when(!state.loading, |btn| {
-                    btn.cursor_pointer()
-                        .hover(|s| s.bg(rgb(palette.surface_popover)))
-                        .on_click(move |_, _, _| refresh_cb(SetupAction::Refresh))
-                })
-                .child(icon_svg(
-                    IconName::Refresh,
-                    12.5,
-                    Hsla::from(rgb(if state.loading {
-                        palette.text_disabled
-                    } else {
-                        palette.text_secondary
-                    })),
-                ))
-                .child(if state.loading {
-                    "확인 중…"
-                } else {
-                    "다시 확인"
-                }),
-        );
-
-    let has_err = state.error_message.is_some();
-    let has_notice = state.notice_message.is_some();
-    let mut card = card_surface(palette)
-        .w_full()
-        .p(px(space::S5U))
-        .flex()
-        .flex_col()
-        .gap(px(space::S3_5U))
-        .when_some(probe.clone(), |el, p| {
-            el.on_children_prepainted(move |children, _, _| {
-                if let Ok(mut map) = p.lock() {
-                    if let Some(first) = children.first().copied() {
-                        map.insert("setup-card-first-child", first);
-                    }
-                    if has_err && let Some(err_b) = children.get(1).copied() {
-                        map.insert("setup-error-banner", err_b);
-                    }
-                    if has_notice
-                        && let Some(notice_b) = children.get(1 + usize::from(has_err)).copied()
-                    {
-                        map.insert("setup-notice-banner", notice_b);
-                    }
-                    if let Some(last) = children.last().copied() {
-                        map.insert("setup-card-last-child", last);
-                    }
-                }
-            })
-        })
-        .child(header);
-
-    if let Some(err) = &state.error_message {
-        card = card.child(
-            div()
-                .w_full()
-                .px(px(space::S2_5U))
-                .py(px(space::S2U))
-                .rounded(px(radius::MD))
-                .bg(danger_bg)
-                .border_1()
-                .border_color(danger_border)
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .text_color(danger_fg)
-                .child(err.clone()),
-        );
-    }
-
-    if let Some(notice) = &state.notice_message {
-        let (fg, bg, border) = palette.badge_colors(StatusTone::Running);
-        card = card.child(
-            div()
-                .w_full()
-                .px(px(space::S2_5U))
-                .py(px(space::S2U))
-                .rounded(px(radius::MD))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .text_color(fg)
-                .child(notice.clone()),
-        );
-    }
-
-    let specs = state.setup_tool_specs();
-    let mut list = div().w_full().flex().flex_col().gap(px(space::S2_5U));
-    if specs.is_empty() {
-        let empty_copy = if state.loading {
-            "프로바이더 목록과 설치 상태를 불러오고 있습니다."
-        } else {
-            "등록된 프로바이더가 없습니다. 서버 연결 후 다시 확인해 주세요."
-        };
-        list = list.child(
-            div()
-                .w_full()
-                .p(px(space::S3_5U))
-                .rounded(px(radius::LG))
-                .bg(rgb(palette.s2))
-                .border_1()
-                .border_color(rgba(palette.line))
-                .text_size(px(type_scale::UI))
-                .line_height(px(type_scale::LH_UI))
-                .text_color(rgb(palette.text_tertiary))
-                .child(empty_copy),
-        );
-    } else {
-        for (idx, spec) in specs.iter().enumerate() {
-            let check = state.status.as_ref().and_then(|s| s.check_by_id(&spec.id));
-            list = list.child(render_setup_tool_row(
-                idx,
-                spec,
-                check,
-                state,
-                palette,
-                on_action.clone(),
-                probe.clone(),
-            ));
-        }
-    }
-    card = card.child(list);
-
-    let toggle_preview_cb = on_action.clone();
-    let open_settings_cb = on_action.clone();
+    let toggle_preview_cb = on_action;
     let active_ready_count = if state.status.is_some() {
         state.ready_provider_names.len()
     } else {
@@ -1269,26 +736,6 @@ pub fn render_setup_body_observed(
                                 } else {
                                     "미리보기 닫기"
                                 }),
-                        )
-                        .child(
-                            div()
-                                .id("setup-open-model-settings-btn")
-                                .tab_index(0)
-                                .px(px(space::S2U))
-                                .py(px(space::S1U))
-                                .rounded(px(radius::SM))
-                                .bg(rgb(palette.surface_elevated))
-                                .hover(|s| s.bg(rgb(palette.surface_popover)))
-                                .border_1()
-                                .border_color(rgba(palette.border_strong))
-                                .text_size(px(type_scale::XS2))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.text_primary))
-                                .cursor_pointer()
-                                .on_click(move |_, _, _| {
-                                    open_settings_cb(SetupAction::OpenModelSettings);
-                                })
-                                .child("모델 설정에서 변경"),
                         ),
                 ),
         );
@@ -1303,7 +750,7 @@ pub fn render_setup_body_observed(
                     .line_height(px(type_scale::LH_XS2))
                     .text_color(rgb(palette.text_tertiary))
                     .child(
-                        "활성 프로바이더가 없습니다. 위에서 CLI에 로그인하면 역할별 기본 모델이 적용됩니다.",
+                        "활성 프로바이더가 없습니다. 도구에 로그인하면 역할별 기본 모델이 적용됩니다.",
                     ),
             );
         } else if state.role_model_previews.is_empty() {
@@ -1385,121 +832,843 @@ pub fn render_setup_body_observed(
             preview_box = preview_box.child(roles_col);
         }
     }
+    preview_box
+}
 
-    card = card.child(preview_box);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnboardingButton {
+    Primary,
+    Soft,
+    Quiet,
+}
 
-    let skip_cb = on_action.clone();
-    let complete_cb = on_action;
-    let footer = div()
+fn onboarding_button(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    kind: OnboardingButton,
+    enabled: bool,
+    palette: &'static ThemePalette,
+    on_click: impl Fn() + 'static,
+) -> gpui::Stateful<Div> {
+    let button = match kind {
+        OnboardingButton::Primary => render_primary_button(id, label, palette, enabled),
+        OnboardingButton::Soft => render_secondary_button(id, label, palette)
+            .bg(rgb(palette.surface_popover))
+            .border_color(gpui::transparent_black())
+            .text_color(rgb(palette.fg)),
+        OnboardingButton::Quiet => render_secondary_button(id, label, palette)
+            .bg(gpui::transparent_black())
+            .border_color(gpui::transparent_black()),
+    };
+    button
+        .text_size(px(type_scale::UI))
+        .line_height(px(type_scale::LH_UI))
+        .focus(|s| s.border_color(rgb(palette.ring)))
+        .when(!enabled, |el| {
+            el.cursor_default().text_color(rgb(palette.text_disabled))
+        })
+        .when(enabled, |el| {
+            el.tab_index(0).tab_stop(true).on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                on_click();
+            })
+        })
+}
+
+fn observed(el: Div, probe: Option<&LayoutProbe>, keys: Vec<&'static str>) -> Div {
+    let Some(probe) = probe.cloned() else {
+        return el;
+    };
+    el.on_children_prepainted(move |children, _, _| {
+        if let Ok(mut map) = probe.lock() {
+            for (key, bounds) in keys.iter().zip(children.iter()) {
+                map.insert(key, *bounds);
+            }
+        }
+    })
+}
+
+fn onboarding_text(size: f32, leading: f32, color: u32) -> Div {
+    div()
+        .text_size(px(size))
+        .line_height(px(leading))
+        .text_color(rgb(color))
+}
+
+fn onboarding_mark(status: SetupToolStatus, palette: &'static ThemePalette) -> Div {
+    let tone = palette.tone_hex(status.tone());
+    let neutral = status.tone() == StatusTone::Idle;
+    div()
+        .flex_shrink_0()
+        .size(px(space::S6U))
+        .rounded(px(radius::PILL))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(neutral, |el| {
+            el.border(px(border::HAIRLINE))
+                .border_color(rgba(palette.border_strong))
+        })
+        .when(!neutral, |el| el.bg(palette.badge_colors(status.tone()).1))
+        .children(status.icon().map(|icon| {
+            icon_svg(
+                icon,
+                component_size::ICON_SM,
+                Hsla::from(rgb(if neutral { palette.fg3 } else { tone })),
+            )
+        }))
+}
+
+struct OnboardingRow {
+    status: SetupToolStatus,
+    title: String,
+    caption: String,
+    action: Option<gpui::Stateful<Div>>,
+}
+
+fn onboarding_row(
+    first: bool,
+    row: OnboardingRow,
+    probe: Option<&LayoutProbe>,
+    palette: &'static ThemePalette,
+) -> Div {
+    let caption_color = match row.status.tone() {
+        StatusTone::Needs | StatusTone::Failed => palette.tone_hex(row.status.tone()),
+        _ => palette.fg3,
+    };
+    div()
         .w_full()
-        .pt(px(space::S1_5U))
-        .border_t_1()
-        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .when(!first, |el| {
+            el.border_t(px(border::HAIRLINE))
+                .border_color(rgba(palette.line))
+        })
+        .child(
+            observed(
+                div(),
+                probe,
+                vec!["setup-row-mark", "setup-row-name", "setup-row-action"],
+            )
+            .w_full()
+            .min_h(px(space::legacy::PX56))
+            .px(px(space::S3_5U))
+            .py(px(space::S2U))
+            .flex()
+            .items_center()
+            .gap(px(space::S3U))
+            .child(onboarding_mark(row.status, palette))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        onboarding_text(type_scale::BODY, type_scale::LH_UI, palette.fg)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(row.title),
+                    )
+                    .child(
+                        onboarding_text(type_scale::XS2, type_scale::LH_XS2, caption_color)
+                            .child(row.caption),
+                    ),
+            )
+            .children(row.action),
+        )
+}
+
+fn onboarding_tool_detail(
+    idx: usize,
+    spec: &SetupToolSpec,
+    check: &SetupCheck,
+    state: &SetupViewState,
+    palette: &'static ThemePalette,
+    on_action: impl Fn(SetupAction) + Clone + 'static,
+    probe: Option<&LayoutProbe>,
+) -> Div {
+    let mono = |text: String| {
+        onboarding_text(type_scale::XS2, type_scale::LH_XS2, palette.fg3)
+            .w_full()
+            .font_family(MONO_FONT_FAMILY)
+            .child(text)
+    };
+    let (command, use_login_api) = resolve_tool_command(spec, Some(check));
+    let opening = state.opening_terminal_tool.as_deref() == Some(spec.id.as_str());
+    let mut detail = div()
+        .w_full()
+        .pl(px(space::S3_5U + space::S6U + space::S3U))
+        .pr(px(space::S3_5U))
+        .pb(px(space::S3_5U))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .child(
+            onboarding_text(type_scale::UI, type_scale::LH_UI, palette.fg2)
+                .w_full()
+                .child(setup_row_message(spec, Some(check), state.loading)),
+        );
+    if let Some(guidance) = broken_copies_guidance(check) {
+        detail = detail.child(
+            onboarding_text(type_scale::XS2, type_scale::LH_XS2, palette.fg3)
+                .w_full()
+                .child(guidance),
+        );
+    }
+    detail = detail
+        .children(check.broken.iter().map(|copy| mono(broken_copy_line(copy))))
+        .children(
+            check
+                .detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(|text| mono(text.to_string())),
+        );
+    if command.trim().is_empty() {
+        return detail;
+    }
+    let copy = on_action.clone();
+    let copy_tool = spec.id.clone();
+    let copy_command = command.clone();
+    let terminal_tool = spec.id.clone();
+    let terminal_command = command.clone();
+    detail.child(
+        observed(
+            well_surface(palette),
+            probe,
+            vec!["setup-command-text", "setup-command-actions"],
+        )
+        .w_full()
+        .px(px(space::S3U))
+        .py(px(space::S2_5U))
         .flex()
         .flex_wrap()
         .items_center()
-        .justify_between()
-        .gap(px(space::S3U))
-        .when_some(probe.clone(), |el, p| {
-            el.on_children_prepainted(move |children, _, _| {
-                if let Ok(mut map) = p.lock() {
-                    if let Some(b) = children.first().copied() {
-                        map.insert("setup-footer-summary", b);
-                    }
-                    if let Some(b) = children.get(1).copied() {
-                        map.insert("setup-footer-actions", b);
-                    }
-                }
-            })
-        })
+        .gap(px(space::S2U))
         .child(
-            div()
-                .min_w(px(dim::legacy::D180))
+            mono(command)
+                .w_auto()
                 .flex_1()
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .text_color(rgb(palette.text_tertiary))
-                .child(footer_summary),
+                .min_w(px(dim::legacy::D180))
+                .text_color(rgb(palette.fg)),
         )
         .child(
             div()
                 .flex_shrink_0()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S2U))
-                .child(secondary_btn(
+                .gap(px(space::S1_5U))
+                .child(onboarding_button(
+                    ("setup-copy-cmd", idx),
+                    "명령 복사",
+                    OnboardingButton::Soft,
+                    true,
                     palette,
-                    "setup-skip-btn",
-                    "나중에 설정하기",
-                    state.completing,
-                    move || skip_cb(SetupAction::Skip),
-                ))
-                .child(
-                    div()
-                        .id("setup-start-btn")
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px(px(space::S3_5U))
-                        .py(px(space::S1_5U))
-                        .rounded(px(radius::MD))
-                        .bg(primary_bg)
-                        .text_size(px(type_scale::UI))
-                        .line_height(px(type_scale::LH_UI))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(primary_fg)
-                        .when(!state.completing, |btn| {
-                            btn.cursor_pointer()
-                                .hover(|s| s.shadow(palette.lift_2()))
-                                .on_click(move |_, _, _| complete_cb(SetupAction::Complete))
+                    move || {
+                        copy(SetupAction::CopyCommand {
+                            tool_id: copy_tool.clone(),
+                            command: copy_command.clone(),
                         })
-                        .child(if state.completing {
-                            "이동 중…"
-                        } else {
-                            "시작하기"
-                        }),
-                ),
-        );
+                    },
+                ))
+                .child(onboarding_button(
+                    ("setup-open-term", idx),
+                    if opening {
+                        "열고 있음…"
+                    } else {
+                        "터미널에서 열기"
+                    },
+                    OnboardingButton::Soft,
+                    !opening,
+                    palette,
+                    move || {
+                        on_action(SetupAction::OpenInTerminal {
+                            tool_id: terminal_tool.clone(),
+                            fallback_command: terminal_command.clone(),
+                            use_login_api,
+                        })
+                    },
+                )),
+        ),
+    )
+}
 
-    card = card.child(footer);
-
-    let measured_card = div()
-        .w_full()
-        .min_w_0()
-        .max_w(px(dim::legacy::D680))
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .when_some(probe, |el, p| {
-            el.on_children_prepainted(move |children, _, _| {
-                if let Ok(mut map) = p.lock()
-                    && let Some(b) = children.first().copied()
-                {
-                    map.insert("setup-card-outer", b);
-                }
-            })
-        })
-        .child(card);
-
-    let scroll = render_centered_block_scroll_viewport(
-        "setup-onboarding-scroll",
-        scroll_handle,
-        24.0,
-        24.0,
-        24.0,
-        measured_card,
-    );
-
+fn onboarding_card(palette: &'static ThemePalette) -> Div {
     div()
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .h_full()
-        .bg(rgb(palette.bg))
+        .w_full()
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.nara_lift()))
         .flex()
         .flex_col()
         .overflow_hidden()
-        .child(scroll)
+}
+
+fn onboarding_alert(
+    title: String,
+    text: Option<String>,
+    action: Option<gpui::Stateful<Div>>,
+    palette: &'static ThemePalette,
+) -> Div {
+    div()
+        .w_full()
+        .px(px(space::S3_5U))
+        .py(px(space::S2_5U))
+        .rounded(px(radius::MD))
+        .bg(danger_pill_colors(palette).1)
+        .flex()
+        .items_center()
+        .gap(px(space::S3U))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    onboarding_text(type_scale::UI, type_scale::LH_UI, palette.fg)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .children(text.map(|text| {
+                    onboarding_text(type_scale::XS2, type_scale::LH_XS2, palette.fg2).child(text)
+                })),
+        )
+        .children(action)
+}
+
+fn onboarding_steps(
+    state: &SetupViewState,
+    palette: &'static ThemePalette,
+    on_action: impl Fn(SetupAction) + Clone + 'static,
+) -> Div {
+    let mut row = div().w_full().flex().justify_center().items_center();
+    for (index, step) in SetupStep::ALL.into_iter().enumerate() {
+        let current = step == state.step;
+        let done = step < state.step;
+        let go = on_action.clone();
+        if index > 0 {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(space::S5U))
+                    .h(px(border::HAIRLINE))
+                    .bg(rgba(palette.border_strong)),
+            );
+        }
+        row = row.child(
+            div()
+                .id(("setup-step", index))
+                .flex_shrink_0()
+                .min_h(px(component_size::CONTROL_SM))
+                .px(px(space::S2U))
+                .rounded(px(radius::MD))
+                .border(px(border::HAIRLINE))
+                .border_color(gpui::transparent_black())
+                .flex()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .text_color(rgb(if current { palette.fg } else { palette.fg3 }))
+                .when(current, |el| el.font_weight(FontWeight::SEMIBOLD))
+                .when(done && !state.completing, |el| {
+                    el.cursor_pointer()
+                        .tab_index(0)
+                        .tab_stop(true)
+                        .focus(|s| s.border_color(rgb(palette.ring)))
+                        .on_click(move |_, _, _| go(SetupAction::GoTo(step)))
+                })
+                .child(
+                    div()
+                        .size(px(space::S5U))
+                        .flex_shrink_0()
+                        .rounded(px(radius::PILL))
+                        .bg(rgb(if current {
+                            palette.action_bg
+                        } else {
+                            palette.surface_popover
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .when(current, |el| el.text_color(rgb(palette.action_fg)))
+                        .map(|el| {
+                            if done {
+                                el.child(icon_svg(
+                                    IconName::Check,
+                                    space::S3U,
+                                    Hsla::from(rgb(palette.fg3)),
+                                ))
+                            } else {
+                                el.child((index + 1).to_string())
+                            }
+                        }),
+                )
+                .child(step.label()),
+        );
+    }
+    row
+}
+
+fn onboarding_head(state: &SetupViewState, compact: bool, palette: &'static ThemePalette) -> Div {
+    let logo = brand_logo_with_ring(if compact { space::S6U } else { space::S8U }, palette);
+    if compact {
+        return div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .items_center()
+            .gap(px(space::S2U))
+            .child(logo)
+            .child(
+                onboarding_text(type_scale::H2, type_scale::LH_H2, palette.fg)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(state.step.title()),
+            );
+    }
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(space::S1_5U))
+        .child(logo.mb(px(space::S2U)))
+        .child(
+            onboarding_text(type_scale::DISPLAY, type_scale::LH_DISPLAY, palette.fg)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_center()
+                .child(state.step.title()),
+        )
+        .child(
+            onboarding_text(type_scale::MESSAGE, type_scale::LH_MESSAGE, palette.fg3)
+                .text_center()
+                .child(state.step.hint()),
+        )
+}
+
+fn onboarding_tools(
+    state: &SetupViewState,
+    palette: &'static ThemePalette,
+    on_action: impl Fn(SetupAction) + Clone + 'static,
+    probe: Option<&LayoutProbe>,
+) -> Vec<Div> {
+    let mut parts = Vec::new();
+    let status_failed = state.status.is_none() && !state.loading && state.error_message.is_some();
+    if let Some(error) = state
+        .error_message
+        .clone()
+        .filter(|_| state.save_failure().is_none())
+    {
+        parts.push(onboarding_alert(
+            if status_failed {
+                "도구 상태를 확인하지 못했어요"
+            } else {
+                "명령을 열지 못했어요"
+            }
+            .to_string(),
+            Some(error),
+            None,
+            palette,
+        ));
+    }
+
+    let mut rows: Vec<_> = state
+        .setup_tool_specs()
+        .into_iter()
+        .map(|spec| {
+            let check = state.status.as_ref().and_then(|s| s.check_by_id(&spec.id));
+            let status = setup_tool_status(spec.login_deferred_to_session, check, state.loading);
+            (status, spec, check)
+        })
+        .collect();
+    rows.sort_by_key(|(status, _, _)| *status);
+
+    let mut card = onboarding_card(palette);
+    if rows.is_empty() {
+        card = card.child(
+            onboarding_text(type_scale::UI, type_scale::LH_UI, palette.fg3)
+                .p(px(space::S3_5U))
+                .child(if state.loading {
+                    "도구 목록을 불러오고 있어요."
+                } else {
+                    "등록된 도구가 없어요. 서버 연결을 확인한 뒤 다시 확인을 누르세요."
+                }),
+        );
+    }
+    for (idx, (status, spec, check)) in rows.into_iter().enumerate() {
+        let has_more = check.is_some_and(|c| c.detail.is_some() || c.shadowed_broken_count() > 0);
+        let expanded = state.expanded_details.contains(&spec.id);
+        let caption = [
+            Some(status.label()),
+            check.and_then(|c| c.account.as_deref()),
+            check.and_then(|c| c.version.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let toggle = on_action.clone();
+        let tool_id = spec.id.clone();
+        let action = status.action_label(has_more).map(|label| {
+            onboarding_button(
+                ("setup-tool-toggle", idx),
+                label,
+                OnboardingButton::Soft,
+                true,
+                palette,
+                move || toggle(SetupAction::ToggleDetails(tool_id.clone())),
+            )
+            .child(
+                icon_svg(
+                    IconName::ChevronDown,
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(palette.fg2)),
+                )
+                .when(expanded, |icon| {
+                    icon.with_transformation(Transformation::rotate(percentage(0.5)))
+                }),
+            )
+        });
+        let mut row = onboarding_row(
+            idx == 0,
+            OnboardingRow {
+                status,
+                title: spec.display_name.clone(),
+                caption,
+                action,
+            },
+            probe,
+            palette,
+        );
+        if expanded && let Some(check) = check {
+            row = row.child(onboarding_tool_detail(
+                idx,
+                &spec,
+                check,
+                state,
+                palette,
+                on_action.clone(),
+                probe,
+            ));
+        }
+        card = card.child(row);
+    }
+    parts.push(card);
+
+    let ready = state.ready_provider_count();
+    let summary = if let Some(notice) = &state.notice_message {
+        notice.clone()
+    } else if state.loading && state.status.is_none() {
+        "설치와 로그인 상태를 확인하고 있어요.".to_string()
+    } else if status_failed {
+        "아래 도구의 상태를 아직 몰라요.".to_string()
+    } else if ready > 0 {
+        format!("준비된 도구 {ready}개")
+    } else if let Some(label) = state.installed_neutral_deferred_label() {
+        format!("{label} 로그인 상태는 첫 대화에서 확인해요.")
+    } else {
+        "준비된 도구가 없어요. 건너뛰고 나중에 연결해도 돼요.".to_string()
+    };
+    parts.push(
+        div()
+            .w_full()
+            .pl(px(space::S1U))
+            .flex()
+            .items_center()
+            .gap(px(space::S3U))
+            .child(
+                onboarding_text(type_scale::UI, type_scale::LH_UI, palette.fg3)
+                    .flex_1()
+                    .min_w_0()
+                    .child(summary),
+            )
+            .child(
+                onboarding_button(
+                    "setup-refresh-btn",
+                    if state.loading {
+                        "확인 중…"
+                    } else {
+                        "다시 확인"
+                    },
+                    OnboardingButton::Quiet,
+                    !state.loading,
+                    palette,
+                    move || on_action(SetupAction::Refresh),
+                )
+                .flex_row_reverse()
+                .child(icon_svg(
+                    IconName::Refresh,
+                    component_size::ICON_SM,
+                    Hsla::from(rgb(palette.fg2)),
+                )),
+            ),
+    );
+    parts
+}
+
+fn onboarding_project(
+    state: &SetupViewState,
+    palette: &'static ThemePalette,
+    on_action: impl Fn(SetupAction) + Clone + 'static,
+    probe: Option<&LayoutProbe>,
+) -> Vec<Div> {
+    if let Some(project) = &state.project {
+        return vec![onboarding_card(palette).child(onboarding_row(
+            true,
+            OnboardingRow {
+                status: SetupToolStatus::Ready,
+                title: project.name.clone(),
+                caption: project.path.clone(),
+                action: None,
+            },
+            probe,
+            palette,
+        ))];
+    }
+    if state.existing_projects > 0 {
+        return vec![onboarding_card(palette).child(onboarding_row(
+            true,
+            OnboardingRow {
+                status: SetupToolStatus::Ready,
+                title: format!("프로젝트 {}개가 이미 있어요", state.existing_projects),
+                caption: "바로 시작하거나 새 프로젝트를 추가할 수 있어요.".to_string(),
+                action: Some(onboarding_button(
+                    "setup-add-project-btn",
+                    "프로젝트 추가",
+                    OnboardingButton::Soft,
+                    !state.completing,
+                    palette,
+                    move || on_action(SetupAction::AddProject),
+                )),
+            },
+            probe,
+            palette,
+        ))];
+    }
+    vec![
+        onboarding_card(palette)
+            .px(px(space::S6U))
+            .py(px(space::S7U))
+            .items_center()
+            .gap(px(space::S1_5U))
+            .child(icon_svg(
+                IconName::Folder,
+                component_size::AVATAR_MD,
+                Hsla::from(rgb(palette.fg3)),
+            ))
+            .child(
+                onboarding_text(type_scale::BODY, type_scale::LH_BODY, palette.fg)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("아직 프로젝트가 없어요"),
+            )
+            .child(
+                onboarding_text(type_scale::UI, type_scale::LH_UI, palette.fg3)
+                    .text_center()
+                    .child(
+                        "폴더를 고르거나, 저장소 주소를 넣거나, 이름만 정해 새로 만들 수 있어요.",
+                    ),
+            ),
+    ]
+}
+
+fn onboarding_footer(
+    state: &SetupViewState,
+    compact: bool,
+    palette: &'static ThemePalette,
+    on_action: impl Fn(SetupAction) + Clone + 'static,
+    probe: Option<&LayoutProbe>,
+) -> Div {
+    let idle = !state.completing;
+    let send = |action: SetupAction| {
+        let on_action = on_action.clone();
+        move || on_action(action.clone())
+    };
+    let (next_id, next_label, next_action) = match state.step {
+        SetupStep::Tools => (
+            "setup-next-btn",
+            "다음",
+            SetupAction::GoTo(SetupStep::Project),
+        ),
+        SetupStep::Project if state.project.is_some() || state.existing_projects > 0 => {
+            ("setup-start-btn", "시작하기", SetupAction::Complete)
+        }
+        SetupStep::Project => (
+            "setup-add-project-btn",
+            "프로젝트 추가",
+            SetupAction::AddProject,
+        ),
+    };
+    let nav_button = |id, label, kind, action| {
+        onboarding_button(id, label, kind, idle, palette, send(action))
+            .min_h(px(component_size::CONTROL_MD))
+            .px(px(space::S3_5U))
+    };
+    let mut nav = observed(
+        div(),
+        probe,
+        vec![
+            "setup-nav-start",
+            "setup-nav-space",
+            "setup-nav-end",
+            "setup-nav-primary",
+        ],
+    )
+    .w_full()
+    .flex()
+    .items_center()
+    .gap(px(space::S2U))
+    .child(
+        div()
+            .flex_shrink_0()
+            .when(state.step != SetupStep::Tools, |el| {
+                el.child(nav_button(
+                    "setup-back-btn",
+                    "이전",
+                    OnboardingButton::Quiet,
+                    SetupAction::GoTo(SetupStep::Tools),
+                ))
+            }),
+    )
+    .child(div().flex_1().min_w_0())
+    .child(div().flex_shrink_0().when(!state.reopened, |el| {
+        el.child(nav_button(
+            "setup-skip-btn",
+            "건너뛰기",
+            OnboardingButton::Quiet,
+            SetupAction::Skip,
+        ))
+    }));
+    nav = nav.child(nav_button(
+        next_id,
+        if idle { next_label } else { "저장 중…" },
+        OnboardingButton::Primary,
+        next_action,
+    ));
+
+    let mut column = div()
+        .flex_1()
+        .min_w_0()
+        .max_w(px(dim::legacy::D580))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2_5U));
+    if let Some(error) = state.save_failure() {
+        let (title, text) = if compact {
+            (error.to_string(), None)
+        } else {
+            (
+                "설정을 저장하지 못했어요".to_string(),
+                Some(error.to_string()),
+            )
+        };
+        column = column.child(onboarding_alert(
+            title,
+            text,
+            Some(onboarding_button(
+                "setup-retry-btn",
+                "다시 시도",
+                OnboardingButton::Soft,
+                idle,
+                palette,
+                send(SetupAction::Retry),
+            )),
+            palette,
+        ));
+    }
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(if compact { space::S4U } else { space::S6U }))
+        .py(px(if compact { space::S2U } else { space::S3U }))
+        .border_t(px(border::HAIRLINE))
+        .border_color(rgba(palette.line))
+        .flex()
+        .justify_center()
+        .child(column.child(nav))
+}
+
+pub fn render_onboarding(
+    state: &SetupViewState,
+    scroll_handle: &ScrollHandle,
+    viewport_height: f32,
+    palette: &'static ThemePalette,
+    on_action: impl Fn(SetupAction) + Clone + 'static,
+    probe: Option<LayoutProbe>,
+) -> Div {
+    let compact = viewport_height <= dim::legacy::D560;
+    let probe = probe.as_ref();
+    let body = match state.step {
+        SetupStep::Tools => onboarding_tools(state, palette, on_action.clone(), probe),
+        SetupStep::Project => onboarding_project(state, palette, on_action.clone(), probe),
+    };
+    let column = div()
+        .flex_1()
+        .min_w_0()
+        .max_w(px(dim::legacy::D580))
+        .flex()
+        .flex_col()
+        .gap(px(if compact { space::S3U } else { space::S5U }))
+        .child(onboarding_head(state, compact, palette))
+        .child(onboarding_steps(state, palette, on_action.clone()))
+        .children(body);
+    let centered = observed(div(), probe, vec!["setup-column"])
+        .w_full()
+        .px(px(if compact { space::S4U } else { space::S6U }))
+        .py(px(if compact { space::S2U } else { space::S6U }))
+        .flex()
+        .justify_center()
+        .child(column);
+    let close = on_action.clone();
+    observed(
+        div(),
+        probe,
+        vec!["setup-bar", "setup-scroll", "setup-footer"],
+    )
+    .size_full()
+    .min_h_0()
+    .flex()
+    .flex_col()
+    .overflow_hidden()
+    .bg(rgb(palette.bg))
+    .text_color(rgb(palette.fg))
+    .child(
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .h(px(component_size::CONTROL_LG))
+            .px(px(space::S4U))
+            .flex()
+            .items_center()
+            .justify_end()
+            .when(state.reopened, |bar| {
+                bar.child(onboarding_button(
+                    "setup-close-btn",
+                    "닫기",
+                    OnboardingButton::Quiet,
+                    !state.completing,
+                    palette,
+                    move || close(SetupAction::Close),
+                ))
+            }),
+    )
+    .child(
+        div()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(
+                render_block_scroll_viewport("setup-onboarding-scroll", scroll_handle, centered)
+                    .flex_initial(),
+            ),
+    )
+    .child(onboarding_footer(state, compact, palette, on_action, probe))
 }
 
 #[cfg(test)]
@@ -1711,9 +1880,11 @@ mod tests {
             true,
             "세션 시작 시 확인",
         );
-        let (_, label, tone) = setup_row_badge(true, Some(&agy_unknown), false);
-        assert_eq!(label, "세션 시작 시 확인");
-        assert_eq!(tone, StatusTone::Idle);
+        let status = setup_tool_status(true, Some(&agy_unknown), false);
+        assert_eq!(
+            (status.label(), status.tone()),
+            ("세션 시작 시 확인", StatusTone::Idle)
+        );
 
         let claude_ok = make_check(
             "claude",
@@ -1724,8 +1895,8 @@ mod tests {
             "준비됨",
         );
         assert_eq!(
-            setup_row_badge(false, Some(&claude_ok), false).2,
-            StatusTone::Done
+            setup_tool_status(false, Some(&claude_ok), false),
+            SetupToolStatus::Ready
         );
 
         let codex_login = make_check(
@@ -1736,9 +1907,11 @@ mod tests {
             false,
             "로그인 필요",
         );
-        let (_, label, tone) = setup_row_badge(false, Some(&codex_login), false);
-        assert_eq!(label, "로그인 필요");
-        assert_eq!(tone, StatusTone::Needs);
+        let status = setup_tool_status(false, Some(&codex_login), false);
+        assert_eq!(
+            (status.label(), status.tone()),
+            ("로그인 필요", StatusTone::Needs)
+        );
 
         let missing = make_check(
             "claude",
@@ -1748,9 +1921,11 @@ mod tests {
             false,
             "미설치",
         );
-        let (_, label, tone) = setup_row_badge(false, Some(&missing), false);
-        assert_eq!(label, "미설치");
-        assert_eq!(tone, StatusTone::Idle);
+        let status = setup_tool_status(false, Some(&missing), false);
+        assert_eq!(
+            (status.label(), status.tone()),
+            ("미설치", StatusTone::Idle)
+        );
     }
 
     #[test]
@@ -1872,12 +2047,12 @@ mod tests {
             url: None,
         });
         assert_eq!(
-            setup_row_badge(false, Some(&broken), false),
-            ("✕", "깨진 설치", StatusTone::Failed)
+            setup_tool_status(false, Some(&broken), false),
+            SetupToolStatus::Broken
         );
         assert_eq!(
-            setup_row_badge(true, Some(&broken), false),
-            ("✕", "깨진 설치", StatusTone::Failed)
+            setup_tool_status(true, Some(&broken), false),
+            SetupToolStatus::Broken
         );
         let missing = make_check(
             "claude",
@@ -1888,8 +2063,8 @@ mod tests {
             "미설치",
         );
         assert_eq!(
-            setup_row_badge(false, Some(&missing), false),
-            ("○", "미설치", StatusTone::Idle)
+            setup_tool_status(false, Some(&missing), false),
+            SetupToolStatus::Missing
         );
         assert_eq!(
             broken_copy_line(&broken.broken[0]),
@@ -1927,8 +2102,8 @@ mod tests {
             target: None,
         }];
         assert_eq!(
-            setup_row_badge(false, Some(&shadowed), false),
-            ("✓", "준비됨", StatusTone::Done)
+            setup_tool_status(false, Some(&shadowed), false),
+            SetupToolStatus::Ready
         );
         assert_eq!(
             setup_row_message(&spec, Some(&shadowed), false),
@@ -1954,11 +2129,13 @@ mod tests {
                 expanded_details: ["claude".to_string()].into_iter().collect(),
                 ..Default::default()
             };
-            let _ = render_setup_body(
+            let _ = render_onboarding(
                 &state,
                 &ScrollHandle::new(),
+                dim::legacy::D860,
                 ThemePalette::for_mode(mode),
                 |_| {},
+                None,
             );
         }
     }

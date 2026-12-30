@@ -1,6 +1,6 @@
 import type { ClaudeSdkStatus } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Download, Loader2, RotateCw, X } from "lucide-react";
+import { Download, Loader2, RotateCw, X } from "lucide-react";
 import { useCallback } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/design-system";
@@ -36,17 +36,8 @@ export function useInstallClaudeSdk() {
   }, [client, queryClient, t]);
 }
 
-function statusMessage(
-  status: ClaudeSdkStatus | undefined,
-  t: ReturnType<typeof useI18n>["t"],
-): string {
-  if (!status) return t("setup.checking");
+function statusMessage(status: ClaudeSdkStatus, t: ReturnType<typeof useI18n>["t"]): string {
   switch (status.state) {
-    case "ready":
-      if (status.version === "built-in") return t("setup.claudeSupportBuiltIn");
-      return status.source === "workspace"
-        ? t("setup.claudeSupportWorkspace", { version: status.version })
-        : t("setup.claudeSupportInstalled", { version: status.version });
     case "installing":
       return status.progress ?? t("setup.claudeSupportInstalling");
     case "failed":
@@ -60,24 +51,16 @@ export function ClaudeSupportRow() {
   const { t } = useI18n();
   const { data } = useClaudeSdkStatus(true);
   const install = useInstallClaudeSdk();
-  const state = data?.state;
-  const markState =
-    state === "ready"
-      ? "ok"
-      : state === "failed"
-        ? "no"
-        : state === "installing" || !data
-          ? "idle"
-          : "skip";
+  if (!data || data.state === "ready") return null;
+  const { state } = data;
+  const markState = state === "failed" ? "no" : state === "installing" ? "idle" : "skip";
   const text = statusMessage(data, t);
   return (
     <div className="wrow sub" data-check="claude-sdk">
       <span className="mk shrink-0 transition-all duration-300" data-r={markState}>
-        {state === "ready" ? (
-          <Check className="size-4" strokeWidth={2.75} aria-hidden="true" />
-        ) : state === "failed" ? (
+        {state === "failed" ? (
           <X className="size-3.5" strokeWidth={2.75} aria-hidden="true" />
-        ) : state === "installing" || !data ? (
+        ) : state === "installing" ? (
           <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
         ) : (
           <Download className="size-3.5" aria-hidden="true" />

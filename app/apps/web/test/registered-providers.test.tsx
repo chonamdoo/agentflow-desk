@@ -295,11 +295,11 @@ describe("screens follow the server's provider list", () => {
       .mockReturnValueOnce(second);
 
     const { queryClient } = renderWithClient(<SetupChecklist />, { ...base, getSetupStatus });
-    await screen.findByRole("button", { name: "Sign in" });
+    fireEvent.click(await screen.findByRole("button", { name: "Brand New CLI Install" }));
     fireEvent.click(screen.getByRole("button", { name: "Re-check" }));
     await waitFor(() => expect(getSetupStatus).toHaveBeenCalledTimes(2));
 
-    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open in terminal" }));
     fireEvent.click(await screen.findByRole("button", { name: "Done, re-check" }));
     await waitFor(() => expect(getSetupStatus).toHaveBeenCalledTimes(3));
 

@@ -76,6 +76,7 @@ test.describe("provider CLI manual update (§32)", () => {
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/setup`);
     await expect(page).toHaveURL(/\/setup$/);
+    await page.locator("[data-check=claude]").getByTestId("setup-tool-toggle").click();
 
     const row = page.getByTestId("provider-cli-update-row-claude");
     await expect(row).toBeVisible({ timeout: 30_000 });

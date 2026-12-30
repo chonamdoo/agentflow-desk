@@ -15,7 +15,7 @@ async function openAddProjectDialog(
 ): Promise<import("@playwright/test").Locator> {
   await page.goto(server.launchUrl);
   await expect(page).toHaveURL(/\/setup$/);
-  await page.getByRole("button", { name: /Skip setup|설정 건너뛰기/ }).click();
+  await page.getByRole("button", { name: /Skip setup|건너뛰기/ }).click();
   await page
     .getByRole("button", { name: /Add project|프로젝트 추가/ })
     .first()

@@ -75,7 +75,7 @@ use crate::schedule_pane::{
     CalendarAvailability, SchedulePane, SchedulePaneCallbacks, ScheduleViewMode,
 };
 use crate::settings_pane::{SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab};
-use crate::setup_view::{SetupViewState, render_setup_body_observed};
+use crate::setup_view::{SetupViewState, render_onboarding};
 use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane, StudiosThinkTab};
 use crate::surface_state::{PinnedAbortEntry, RequestBanner};
 use crate::task_pane::{
@@ -7446,9 +7446,10 @@ fn measure_all_secondary_screens(
         }),
         ..Default::default()
     };
-    let setup_el = render_setup_body_observed(
+    let setup_el = render_onboarding(
         &setup_state,
         &setup_scroll,
+        pane_h,
         palette,
         |_| {},
         Some(Arc::clone(&setup_probe)),
