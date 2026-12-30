@@ -116,7 +116,11 @@ impl Journey {
         let address = format!("127.0.0.1:{}", self.port);
         let mut stream = TcpStream::connect(&address).ok()?;
         stream.set_read_timeout(Some(WAIT)).ok()?;
-        write!(stream, "GET /api/health HTTP/1.0\r\nHost: {address}\r\n\r\n").ok()?;
+        write!(
+            stream,
+            "GET /api/health HTTP/1.0\r\nHost: {address}\r\n\r\n"
+        )
+        .ok()?;
         let mut reply = String::new();
         stream.read_to_string(&mut reply).ok()?;
         let (_, body) = reply.split_once("\r\n\r\n")?;
@@ -258,23 +262,38 @@ async fn capture_connection_frames(
             .map_err(|err| err.to_string())?;
         let saved_reconnecting = screen
             .app
-            .read_with(screen.cx, |app, _| app.surface_state.connection.reconnecting)
+            .read_with(screen.cx, |app, _| {
+                app.surface_state.connection.reconnecting
+            })
             .map_err(|err| err.to_string())?;
         let want_reconnecting = stage == "connecting";
-        for (width, height) in [(400, 380), (1440, 900), (1920, 1080)] {
+        let mut capture_err: Option<String> = None;
+        'sizes: for (width, height) in [(400, 380), (960, 720), (1440, 900), (1920, 1080)] {
             let wanted = size(px(width as f32), px(height as f32));
-            screen
+            if let Err(err) = screen
                 .window
                 .update(screen.cx, |_, w, _| w.resize(wanted))
-                .map_err(|err| err.to_string())?;
-            screen
-                .wait_for("capture resize", |_, _| true)
-                .await?;
+                .map_err(|err| err.to_string())
+            {
+                capture_err = Some(err);
+                break 'sizes;
+            }
+            if let Err(err) = screen.wait_for("capture resize", |_, _| true).await {
+                capture_err = Some(err);
+                break 'sizes;
+            }
             for _ in 0..8 {
-                let reached = screen
+                let reached = match screen
                     .window
                     .update(screen.cx, |_, w, _| w.viewport_size() == wanted)
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| err.to_string())
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        capture_err = Some(err);
+                        break 'sizes;
+                    }
+                };
                 if reached {
                     break;
                 }
@@ -288,25 +307,33 @@ async fn capture_connection_frames(
                 ("dark", crate::theme::ThemeMode::Dark),
                 ("light", crate::theme::ThemeMode::Light),
             ] {
-                screen
+                if let Err(err) = screen
                     .app
                     .update(screen.cx, |app, cx| {
                         app.set_theme_mode(mode, cx);
                     })
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| err.to_string())
+                {
+                    capture_err = Some(err);
+                    break 'sizes;
+                }
                 screen
                     .cx
                     .background_executor()
                     .timer(Duration::from_millis(30))
                     .await;
                 if want_reconnecting {
-                    screen
+                    if let Err(err) = screen
                         .app
                         .update(screen.cx, |app, _| {
                             app.surface_state.connection.connected = false;
                             app.surface_state.connection.reconnecting = true;
                         })
-                        .map_err(|err| err.to_string())?;
+                        .map_err(|err| err.to_string())
+                    {
+                        capture_err = Some(err);
+                        break 'sizes;
+                    }
                 }
                 let rect = |b: Bounds<gpui::Pixels>| {
                     [
@@ -316,23 +343,49 @@ async fn capture_connection_frames(
                         f32::from(b.size.height),
                     ]
                 };
-                let (w, h, mut bytes, rows, has_btn, has_hint, has_dup) = screen
+                let (w, h, mut bytes, rows, has_btn, has_hint, has_dup, leaked_text) = match screen
                     .window
                     .update(screen.cx, |_, win, cx| {
                         win.refresh();
                         win.observe_begin();
                         win.draw(cx).clear();
                         let nodes = win.observe_take();
-                        let visible = |id: &str| {
+                        let in_viewport = |id: &str| {
+                            nodes.iter().any(|n| {
+                                n.id.as_deref() == Some(id)
+                                    && n.bounds.size.width > px(0.)
+                                    && n.bounds.size.height > px(0.)
+                                    && f32::from(n.bounds.origin.x) >= -1.0
+                                    && f32::from(n.bounds.origin.y) >= -1.0
+                                    && f32::from(n.bounds.origin.x + n.bounds.size.width)
+                                        <= width as f32 + 1.0
+                                    && f32::from(n.bounds.origin.y + n.bounds.size.height)
+                                        <= height as f32 + 1.0
+                            })
+                        };
+                        let any_visible = |id: &str| {
                             nodes.iter().any(|n| {
                                 n.id.as_deref() == Some(id)
                                     && n.bounds.size.width > px(0.)
                                     && n.bounds.size.height > px(0.)
                             })
                         };
-                        let has_btn = visible("disconnect-banner-reconnect-btn");
-                        let has_hint = visible("composer-offline-hint");
-                        let has_dup = visible("retry-server-btn");
+                        let has_btn = in_viewport("disconnect-banner-reconnect-btn");
+                        let has_hint = in_viewport("composer-offline-hint");
+                        let has_dup = any_visible("retry-server-btn");
+                        let leaked_text = nodes.iter().find_map(|n| {
+                            let text = n.text.as_ref()?.text.as_str();
+                            let lower = text.to_ascii_lowercase();
+                            if lower.contains("transport error")
+                                || lower.contains("/api/snapshot")
+                                || lower.contains("/snapshot")
+                                || text.contains("서버 연결에 문제가 생겼습니다. 서버 실행 상")
+                            {
+                                Some(text.to_string())
+                            } else {
+                                None
+                            }
+                        });
                         let rows = nodes
                             .into_iter()
                             .filter(|n| n.id.is_some() || n.text.is_some())
@@ -345,44 +398,73 @@ async fn capture_connection_frames(
                                 })
                             })
                             .collect::<Vec<_>>();
-                        let (w, h, bytes) = win
-                            .observe_render_image()
-                            .expect("capture Metal frame");
-                        (w, h, bytes, rows, has_btn, has_hint, has_dup)
+                        let (w, h, bytes) =
+                            win.observe_render_image().expect("capture Metal frame");
+                        (w, h, bytes, rows, has_btn, has_hint, has_dup, leaked_text)
                     })
-                    .map_err(|err| err.to_string())?;
-                same(
+                    .map_err(|err| err.to_string())
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        capture_err = Some(err);
+                        break 'sizes;
+                    }
+                };
+                if let Some(leaked) = leaked_text {
+                    capture_err = Some(format!(
+                        "{stage} {width}x{height} {theme} leaked disconnect diagnostic text: {leaked:?}"
+                    ));
+                    break 'sizes;
+                }
+                if let Err(err) = same(
                     &format!("{stage} {width}x{height} {theme} reconnect btn"),
                     has_btn,
                     expect_reconnect_btn,
-                )?;
-                same(
+                ) {
+                    capture_err = Some(err);
+                    break 'sizes;
+                }
+                if let Err(err) = same(
                     &format!("{stage} {width}x{height} {theme} offline hint"),
                     has_hint,
                     expect_offline_hint,
-                )?;
-                same(
+                ) {
+                    capture_err = Some(err);
+                    break 'sizes;
+                }
+                if let Err(err) = same(
                     &format!("{stage} {width}x{height} {theme} no duplicate retry-server-btn"),
                     has_dup,
                     false,
-                )?;
+                ) {
+                    capture_err = Some(err);
+                    break 'sizes;
+                }
                 for p in bytes.chunks_exact_mut(4) {
                     p.swap(0, 2);
                 }
                 let name = format!("conn-{stage}-{width}x{height}-{theme}");
-                image::save_buffer(
+                if let Err(err) = image::save_buffer(
                     folder.join(format!("{name}.png")),
                     &bytes,
                     w,
                     h,
                     image::ColorType::Rgba8,
                 )
-                .map_err(|err| err.to_string())?;
-                std::fs::write(
+                .map_err(|err| err.to_string())
+                {
+                    capture_err = Some(err);
+                    break 'sizes;
+                }
+                if let Err(err) = std::fs::write(
                     folder.join(format!("{name}.json")),
                     serde_json::to_vec(&rows).map_err(|err| err.to_string())?,
                 )
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| err.to_string())
+                {
+                    capture_err = Some(err);
+                    break 'sizes;
+                }
                 println!("CONN_FRAME {name} {w}x{h}");
             }
         }
@@ -400,13 +482,18 @@ async fn capture_connection_frames(
             .update(screen.cx, |_, w, _| w.resize(original))
             .map_err(|err| err.to_string())?;
         screen.draw()?;
+        if let Some(err) = capture_err {
+            return Err(err);
+        }
         Ok(())
     }
 }
 
 #[cfg(feature = "gallery-observe")]
 fn click_observed_element(screen: &mut Screen<'_>, id: &str) -> Result<(), String> {
-    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    use gpui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+    };
 
     screen
         .window
@@ -466,7 +553,9 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
         .await?;
     let initial_reconnecting = screen
         .app
-        .read_with(screen.cx, |app, _| app.surface_state.connection.reconnecting)
+        .read_with(screen.cx, |app, _| {
+            app.surface_state.connection.reconnecting
+        })
         .map_err(|err| err.to_string())?;
     same(
         "first disconnect enters reconnecting phase before first auto-retry fails",
@@ -489,7 +578,10 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
                 })
             };
             if has_visible("disconnect-banner-reconnect-btn") {
-                return Err("disconnect-banner-reconnect-btn shown while first auto-retry is connecting".to_string());
+                return Err(
+                    "disconnect-banner-reconnect-btn shown while first auto-retry is connecting"
+                        .to_string(),
+                );
             }
             if !has_visible("composer-offline-hint") {
                 return Err("composer-offline-hint missing while reconnecting".to_string());
@@ -551,7 +643,9 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
             .map_err(|err| err.to_string())?;
         let reconnecting = screen
             .app
-            .read_with(screen.cx, |app, _| app.surface_state.connection.reconnecting)
+            .read_with(screen.cx, |app, _| {
+                app.surface_state.connection.reconnecting
+            })
             .map_err(|err| err.to_string())?;
         same(
             &format!("auto-retry cycle {cycle} keeps reconnecting=false"),
@@ -564,9 +658,15 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
     while Instant::now() < soak_deadline {
         let reconnecting = screen
             .app
-            .read_with(screen.cx, |app, _| app.surface_state.connection.reconnecting)
+            .read_with(screen.cx, |app, _| {
+                app.surface_state.connection.reconnecting
+            })
             .map_err(|err| err.to_string())?;
-        same("background auto-retry keeps manual button without flicker", reconnecting, false)?;
+        same(
+            "background auto-retry keeps manual button without flicker",
+            reconnecting,
+            false,
+        )?;
         #[cfg(feature = "gallery-observe")]
         screen
             .window
@@ -583,13 +683,18 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
                     })
                 };
                 if !visible("disconnect-banner-reconnect-btn") {
-                    return Err("disconnect-banner-reconnect-btn flickered off during auto-retry".to_string());
+                    return Err(
+                        "disconnect-banner-reconnect-btn flickered off during auto-retry"
+                            .to_string(),
+                    );
                 }
                 if !visible("composer-offline-hint") {
                     return Err("composer-offline-hint missing during auto-retry".to_string());
                 }
                 if visible("retry-server-btn") {
-                    return Err("duplicate retry-server-btn rendered while disconnected".to_string());
+                    return Err(
+                        "duplicate retry-server-btn rendered while disconnected".to_string()
+                    );
                 }
                 Ok(())
             })
@@ -614,6 +719,47 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
                     && app.server_error.is_some()
             })
             .await?;
+        let manual_retry_dup_banner = screen
+            .app
+            .read_with(screen.cx, |app, _| {
+                let reason = app.surface_state.connection.disconnect_reason.as_deref();
+                let cloud = app.cloud_hosts_load_error.as_deref();
+                app.server_error.as_deref().is_some_and(|err| {
+                    crate::should_render_server_error_banner(
+                        !app.surface_state.connection.connected,
+                        err,
+                        reason,
+                        cloud,
+                    )
+                })
+            })
+            .map_err(|err| err.to_string())?;
+        same(
+            "manual reconnect failure must not show duplicate server error banner",
+            manual_retry_dup_banner,
+            false,
+        )?;
+        screen
+            .window
+            .update(screen.cx, |_, win, cx| -> Result<(), String> {
+                win.refresh();
+                win.observe_begin();
+                win.draw(cx).clear();
+                let nodes = win.observe_take();
+                let dup_btn = nodes.iter().any(|n| {
+                    n.id.as_deref() == Some("retry-server-btn")
+                        && n.bounds.size.width > px(0.)
+                        && n.bounds.size.height > px(0.)
+                });
+                if dup_btn {
+                    return Err(
+                        "duplicate retry-server-btn rendered after manual reconnect failure"
+                            .to_string(),
+                    );
+                }
+                Ok(())
+            })
+            .map_err(|err| err.to_string())??;
         println!("MANUAL_RETRY_DOWN_RETURNED_TO_BUTTON");
     }
     let disconnect_line = screen
@@ -743,7 +889,11 @@ fn band_clock(screen: &Screen<'_>, started: NaiveTime) -> Result<(), String> {
     Ok(())
 }
 
-async fn back_online(screen: &mut Screen<'_>, journey: &Journey, draft: &str) -> Result<(), String> {
+async fn back_online(
+    screen: &mut Screen<'_>,
+    journey: &Journey,
+    draft: &str,
+) -> Result<(), String> {
     let scope_before = screen
         .app
         .read_with(screen.cx, |app, _| {
@@ -780,8 +930,16 @@ async fn back_online(screen: &mut Screen<'_>, journey: &Journey, draft: &str) ->
     println!(
         "DRAFT_CHECK composer_before_settle={composer_before_settle:?} after_settle={kept_draft:?} scope_before={scope_before} scope_after={scope_after} id_after={id_after:?}"
     );
-    same("thread pane connected after reconnect", thread_connected, true)?;
-    same("new work restored after reconnect", can_start_new_work, true)?;
+    same(
+        "thread pane connected after reconnect",
+        thread_connected,
+        true,
+    )?;
+    same(
+        "new work restored after reconnect",
+        can_start_new_work,
+        true,
+    )?;
     if kept_draft != draft {
         return Err(format!(
             "draft preserved without auto-send: {kept_draft:?} != {draft:?} (before_settle={composer_before_settle:?} scope_before={scope_before} scope_after={scope_after} id_after={id_after:?})"
@@ -954,176 +1112,186 @@ async fn first_run_af_guidance_respects_local_remote_and_scope(
 async fn keyboard_single_activation_and_hover_tooltips(
     screen: &mut Screen<'_>,
 ) -> Result<(), String> {
-        use gpui::{
-            Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
-            MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PlatformInput, Render,
-            Styled, Window, div, point,
-        };
-        use std::sync::atomic::AtomicUsize;
+    use gpui::{
+        Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
+        MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PlatformInput, Render, Styled,
+        Window, div, point,
+    };
+    use std::sync::atomic::AtomicUsize;
 
-        struct ReconnectButtonHarness {
-            hits: Arc<AtomicUsize>,
-        }
+    struct ReconnectButtonHarness {
+        hits: Arc<AtomicUsize>,
+    }
 
-        impl Render for ReconnectButtonHarness {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-                let palette = crate::theme::ThemePalette::for_mode(crate::theme::ThemeMode::Dark);
-                let state = crate::ui_components::nara::NaraConnectionLineState::Disconnected {
-                    received_until: Some("10:15:00".to_string()),
-                    reconnect_label: crate::ui_components::nara::UiCopyKey::ShellStatusReconnectAction
-                        .ko()
-                        .to_string(),
-                };
-                let hits = self.hits.clone();
-                div().w_full().h_full().child(
-                    crate::ui_components::nara::nara_connection_line_for_lang(
-                        &state,
-                        crate::ui_components::nara::NaraDisplayLang::Ko,
-                        palette,
-                        Some(Arc::new(move || {
-                            hits.fetch_add(1, Ordering::SeqCst);
-                        })),
-                    ),
-                )
-            }
-        }
-
-        let focus_without_click = |win: &mut Window,
-                                   cx: &mut gpui::App,
-                                   target: Point<gpui::Pixels>|
-         -> Option<gpui::FocusHandle> {
-            let outside = point(px(1.0), px(1.0));
-            let modifiers = Modifiers::default();
-            win.observe_dispatch_event(
-                PlatformInput::MouseMove(MouseMoveEvent {
-                    position: target,
-                    pressed_button: None,
-                    modifiers,
-                }),
-                cx,
-            );
-            win.observe_dispatch_event(
-                PlatformInput::MouseDown(MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: target,
-                    modifiers,
-                    click_count: 1,
-                    first_mouse: false,
-                }),
-                cx,
-            );
-            let handle = win.focused(cx);
-            win.observe_dispatch_event(
-                PlatformInput::MouseMove(MouseMoveEvent {
-                    position: outside,
-                    pressed_button: Some(MouseButton::Left),
-                    modifiers,
-                }),
-                cx,
-            );
-            win.observe_dispatch_event(
-                PlatformInput::MouseUp(MouseUpEvent {
-                    button: MouseButton::Left,
-                    position: outside,
-                    modifiers,
-                    click_count: 1,
-                }),
-                cx,
-            );
-            handle
-        };
-
-        let press_key = |win: &mut Window, cx: &mut gpui::App, key: &str| {
-            let keystroke = Keystroke::parse(key).expect("parse activation key");
-            win.observe_dispatch_event(
-                PlatformInput::KeyDown(KeyDownEvent {
-                    keystroke: keystroke.clone(),
-                    is_held: false,
-                }),
-                cx,
-            );
-            win.observe_dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
-        };
-
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_for_view = hits.clone();
-        let harness_window = screen
-            .cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(0.0), px(0.0)),
-                        size(px(640.0), px(120.0)),
-                    ))),
-                    show: false,
-                    ..Default::default()
-                },
-                move |_, cx| {
-                    cx.new(|_| ReconnectButtonHarness {
-                        hits: hits_for_view,
-                    })
-                },
+    impl Render for ReconnectButtonHarness {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = crate::theme::ThemePalette::for_mode(crate::theme::ThemeMode::Dark);
+            let state = crate::ui_components::nara::NaraConnectionLineState::Disconnected {
+                received_until: Some("10:15:00".to_string()),
+                reconnect_label: crate::ui_components::nara::UiCopyKey::ShellStatusReconnectAction
+                    .ko()
+                    .to_string(),
+            };
+            let hits = self.hits.clone();
+            div().w_full().h_full().child(
+                crate::ui_components::nara::nara_connection_line_for_lang(
+                    &state,
+                    crate::ui_components::nara::NaraDisplayLang::Ko,
+                    palette,
+                    Some(Arc::new(move || {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    })),
+                ),
             )
-            .map_err(|err| format!("open reconnect harness window: {err}"))?;
-        let harness_any: AnyWindowHandle = harness_window.into();
-        let reconnect_result = harness_any
-            .update(screen.cx, |_, win, cx| -> Result<(), String> {
-                win.observe_begin();
-                win.draw(cx).clear();
-                let nodes = win.observe_take();
-                let node = nodes
-                    .iter()
-                    .find(|n| n.id.as_deref() == Some("disconnect-banner-reconnect-btn"))
-                    .ok_or("disconnect-banner-reconnect-btn missing in harness")?;
-                let center = node.bounds.center();
-                let handle = focus_without_click(win, cx, center)
-                    .ok_or("disconnect-banner-reconnect-btn did not accept focus")?;
-                handle.focus(win);
-                win.draw(cx).clear();
-                press_key(win, cx, "enter");
-                same("reconnect enter activation count", hits.load(Ordering::SeqCst), 1)?;
-                press_key(win, cx, "space");
-                same("reconnect space activation count", hits.load(Ordering::SeqCst), 2)?;
-                Ok(())
-            })
-            .map_err(|err| format!("update reconnect harness: {err}"))?;
-        reconnect_result?;
-        let _ = harness_any.update(screen.cx, |_, win, _| win.remove_window());
+        }
+    }
 
-        let saved = screen
-            .app
-            .read_with(screen.cx, |app, _| {
-                (
-                    app.center_mode,
-                    app.active_project_id.clone(),
-                    app.active_session_id.clone(),
-                    app.settings_open,
-                    app.right_panel.diff_open,
-                    app.projects.first().map(|p| p.id.clone()),
-                    app.projects
-                        .first()
-                        .and_then(|p| app.project_modes_by_id.get(&p.id).cloned()),
-                )
-            })
-            .map_err(|err| err.to_string())?;
-        let project_id = saved.5.clone().ok_or("missing project for header checks")?;
+    let focus_without_click = |win: &mut Window,
+                               cx: &mut gpui::App,
+                               target: Point<gpui::Pixels>|
+     -> Option<gpui::FocusHandle> {
+        let outside = point(px(1.0), px(1.0));
+        let modifiers = Modifiers::default();
+        win.observe_dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: target,
+                pressed_button: None,
+                modifiers,
+            }),
+            cx,
+        );
+        win.observe_dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: target,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        let handle = win.focused(cx);
+        win.observe_dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: outside,
+                pressed_button: Some(MouseButton::Left),
+                modifiers,
+            }),
+            cx,
+        );
+        win.observe_dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: outside,
+                modifiers,
+                click_count: 1,
+            }),
+            cx,
+        );
+        handle
+    };
 
-        screen
-            .app
-            .update(screen.cx, |app, cx| {
-                app.center_mode = crate::CenterMode::Project;
-                app.active_session_id = None;
-                app.active_project_id = Some(project_id.clone());
-                app.project_modes_by_id
-                    .insert(project_id.clone(), "coding".to_string());
-                app.settings_open = false;
-                app.right_panel.set_diff_open(false);
-                cx.notify();
-            })
-            .map_err(|err| err.to_string())?;
-        let wp_handle = screen
-            .window
-            .update(screen.cx, |_, win, cx| -> Result<gpui::FocusHandle, String> {
+    let press_key = |win: &mut Window, cx: &mut gpui::App, key: &str| {
+        let keystroke = Keystroke::parse(key).expect("parse activation key");
+        win.observe_dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+            }),
+            cx,
+        );
+        win.observe_dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+    };
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_view = hits.clone();
+    let harness_window = screen
+        .cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(640.0), px(120.0)),
+                ))),
+                show: false,
+                ..Default::default()
+            },
+            move |_, cx| {
+                cx.new(|_| ReconnectButtonHarness {
+                    hits: hits_for_view,
+                })
+            },
+        )
+        .map_err(|err| format!("open reconnect harness window: {err}"))?;
+    let harness_any: AnyWindowHandle = harness_window.into();
+    let reconnect_result = harness_any
+        .update(screen.cx, |_, win, cx| -> Result<(), String> {
+            win.observe_begin();
+            win.draw(cx).clear();
+            let nodes = win.observe_take();
+            let node = nodes
+                .iter()
+                .find(|n| n.id.as_deref() == Some("disconnect-banner-reconnect-btn"))
+                .ok_or("disconnect-banner-reconnect-btn missing in harness")?;
+            let center = node.bounds.center();
+            let handle = focus_without_click(win, cx, center)
+                .ok_or("disconnect-banner-reconnect-btn did not accept focus")?;
+            handle.focus(win);
+            win.draw(cx).clear();
+            press_key(win, cx, "enter");
+            same(
+                "reconnect enter activation count",
+                hits.load(Ordering::SeqCst),
+                1,
+            )?;
+            press_key(win, cx, "space");
+            same(
+                "reconnect space activation count",
+                hits.load(Ordering::SeqCst),
+                2,
+            )?;
+            Ok(())
+        })
+        .map_err(|err| format!("update reconnect harness: {err}"))?;
+    reconnect_result?;
+    let _ = harness_any.update(screen.cx, |_, win, _| win.remove_window());
+
+    let saved = screen
+        .app
+        .read_with(screen.cx, |app, _| {
+            (
+                app.center_mode,
+                app.active_project_id.clone(),
+                app.active_session_id.clone(),
+                app.settings_open,
+                app.right_panel.diff_open,
+                app.projects.first().map(|p| p.id.clone()),
+                app.projects
+                    .first()
+                    .and_then(|p| app.project_modes_by_id.get(&p.id).cloned()),
+            )
+        })
+        .map_err(|err| err.to_string())?;
+    let project_id = saved.5.clone().ok_or("missing project for header checks")?;
+
+    screen
+        .app
+        .update(screen.cx, |app, cx| {
+            app.center_mode = crate::CenterMode::Project;
+            app.active_session_id = None;
+            app.active_project_id = Some(project_id.clone());
+            app.project_modes_by_id
+                .insert(project_id.clone(), "coding".to_string());
+            app.settings_open = false;
+            app.right_panel.set_diff_open(false);
+            cx.notify();
+        })
+        .map_err(|err| err.to_string())?;
+    let wp_handle = screen
+        .window
+        .update(
+            screen.cx,
+            |_, win, cx| -> Result<gpui::FocusHandle, String> {
                 win.blur();
                 win.refresh();
                 win.observe_begin();
@@ -1140,119 +1308,597 @@ async fn keyboard_single_activation_and_hover_tooltips(
                 win.draw(cx).clear();
                 press_key(win, cx, "enter");
                 Ok(handle)
-            })
-            .map_err(|err| err.to_string())??;
-        let after_enter = screen
-            .app
-            .read_with(screen.cx, |app, _| app.right_panel.diff_open)
-            .map_err(|err| err.to_string())?;
-        same("header-work-panel-btn enter toggles once", after_enter, true)?;
-        screen
-            .window
-            .update(screen.cx, |_, win, cx| {
-                wp_handle.focus(win);
-                win.draw(cx).clear();
-                press_key(win, cx, "space");
-            })
-            .map_err(|err| err.to_string())?;
-        let after_space = screen
-            .app
-            .read_with(screen.cx, |app, _| app.right_panel.diff_open)
-            .map_err(|err| err.to_string())?;
-        same("header-work-panel-btn space toggles once", after_space, false)?;
+            },
+        )
+        .map_err(|err| err.to_string())??;
+    let after_enter = screen
+        .app
+        .read_with(screen.cx, |app, _| app.right_panel.diff_open)
+        .map_err(|err| err.to_string())?;
+    same(
+        "header-work-panel-btn enter toggles once",
+        after_enter,
+        true,
+    )?;
+    screen
+        .window
+        .update(screen.cx, |_, win, cx| {
+            wp_handle.focus(win);
+            win.draw(cx).clear();
+            press_key(win, cx, "space");
+        })
+        .map_err(|err| err.to_string())?;
+    let after_space = screen
+        .app
+        .read_with(screen.cx, |app, _| app.right_panel.diff_open)
+        .map_err(|err| err.to_string())?;
+    same(
+        "header-work-panel-btn space toggles once",
+        after_space,
+        false,
+    )?;
 
-        for (label, mode, settings_open, room_id) in [
-            ("bots", crate::CenterMode::Bots, false, None),
-            (
-                "room",
-                crate::CenterMode::Bots,
-                false,
-                Some("room-hover-check"),
-            ),
-            ("settings", crate::CenterMode::Project, true, None),
-            ("project-closed", crate::CenterMode::Project, false, None),
-        ] {
-            screen
-                .app
-                .update(screen.cx, |app, cx| {
-                    app.center_mode = mode;
-                    app.settings_open = settings_open;
-                    app.right_panel.set_diff_open(false);
-                    app.bots_pane.update(cx, |bp, cx| {
-                        if let Some(rid) = room_id {
-                            bp.set_rooms(
-                                vec![desk_protocol::rooms::RoomSummary {
-                                    room_id: rid.to_string(),
-                                    name: "Hover Check Room".to_string(),
-                                    mode: "pipeline".to_string(),
-                                    state: "IDLE".to_string(),
-                                    ..Default::default()
-                                }],
-                                cx,
-                            );
-                            bp.select_room(Some(rid.to_string()), cx);
-                        } else {
-                            bp.select_room(None, cx);
-                        }
-                    });
-                    cx.notify();
-                })
-                .map_err(|err| err.to_string())?;
-            screen
-                .window
-                .update(screen.cx, |_, win, cx| -> Result<(), String> {
-                    win.refresh();
-                    win.observe_begin();
-                    win.draw(cx).clear();
-                    let nodes = win.observe_take();
-                    let mut hovered = Vec::new();
-                    for id in ["header-work-panel-btn", "header-toggle-overview-btn"] {
-                        let node = nodes
-                            .iter()
-                            .find(|n| {
-                                n.id.as_deref() == Some(id)
-                                    && n.bounds.size.width > px(0.)
-                                    && n.bounds.size.height > px(0.)
-                            })
-                            .ok_or_else(|| format!("{id} missing while checking hover on {label}"))?;
-                        win.observe_dispatch_event(
-                            PlatformInput::MouseMove(MouseMoveEvent {
-                                position: node.bounds.center(),
-                                pressed_button: None,
-                                modifiers: Modifiers::default(),
-                            }),
-                            cx,
-                        );
-                        win.draw(cx).clear();
-                        hovered.push(id);
-                    }
-                    println!("HOVER_OK {label} hovered={hovered:?}");
-                    Ok(())
-                })
-                .map_err(|err| err.to_string())??;
-        }
-
+    for (label, mode, settings_open, room_id) in [
+        ("bots", crate::CenterMode::Bots, false, None),
+        (
+            "room",
+            crate::CenterMode::Bots,
+            false,
+            Some("room-hover-check"),
+        ),
+        ("settings", crate::CenterMode::Project, true, None),
+        ("project-closed", crate::CenterMode::Project, false, None),
+    ] {
         screen
             .app
             .update(screen.cx, |app, cx| {
-                app.center_mode = saved.0;
-                app.active_project_id = saved.1;
-                app.active_session_id = saved.2;
-                app.settings_open = saved.3;
-                app.right_panel.set_diff_open(saved.4);
-                match saved.6 {
-                    Some(mode) => {
-                        app.project_modes_by_id.insert(project_id, mode);
+                app.center_mode = mode;
+                app.settings_open = settings_open;
+                app.right_panel.set_diff_open(false);
+                app.bots_pane.update(cx, |bp, cx| {
+                    if let Some(rid) = room_id {
+                        bp.set_rooms(
+                            vec![desk_protocol::rooms::RoomSummary {
+                                room_id: rid.to_string(),
+                                name: "Hover Check Room".to_string(),
+                                mode: "pipeline".to_string(),
+                                state: "IDLE".to_string(),
+                                ..Default::default()
+                            }],
+                            cx,
+                        );
+                        bp.select_room(Some(rid.to_string()), cx);
+                    } else {
+                        bp.select_room(None, cx);
                     }
-                    None => {
-                        app.project_modes_by_id.remove(&project_id);
-                    }
-                }
-                app.bots_pane.update(cx, |bp, cx| bp.select_room(None, cx));
+                });
                 cx.notify();
             })
             .map_err(|err| err.to_string())?;
+        screen
+            .window
+            .update(screen.cx, |_, win, cx| -> Result<(), String> {
+                win.refresh();
+                win.observe_begin();
+                win.draw(cx).clear();
+                let nodes = win.observe_take();
+                let mut hovered = Vec::new();
+                for id in ["header-work-panel-btn", "header-toggle-overview-btn"] {
+                    let node = nodes
+                        .iter()
+                        .find(|n| {
+                            n.id.as_deref() == Some(id)
+                                && n.bounds.size.width > px(0.)
+                                && n.bounds.size.height > px(0.)
+                        })
+                        .ok_or_else(|| format!("{id} missing while checking hover on {label}"))?;
+                    win.observe_dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: node.bounds.center(),
+                            pressed_button: None,
+                            modifiers: Modifiers::default(),
+                        }),
+                        cx,
+                    );
+                    win.draw(cx).clear();
+                    hovered.push(id);
+                }
+                println!("HOVER_OK {label} hovered={hovered:?}");
+                Ok(())
+            })
+            .map_err(|err| err.to_string())??;
+    }
+
+    screen
+        .app
+        .update(screen.cx, |app, cx| {
+            app.center_mode = saved.0;
+            app.active_project_id = saved.1;
+            app.active_session_id = saved.2;
+            app.settings_open = saved.3;
+            app.right_panel.set_diff_open(saved.4);
+            match saved.6 {
+                Some(mode) => {
+                    app.project_modes_by_id.insert(project_id, mode);
+                }
+                None => {
+                    app.project_modes_by_id.remove(&project_id);
+                }
+            }
+            app.bots_pane.update(cx, |bp, cx| bp.select_room(None, cx));
+            cx.notify();
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn context_menu_keyboard_and_scroll_regressions(
+    screen: &mut Screen<'_>,
+) -> Result<(), String> {
+    use gpui::{
+        Context, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
+        ParentElement, PlatformInput, Render, StatefulInteractiveElement, Styled, Window, div,
+        point,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    let press_key = |win: &mut Window, cx: &mut gpui::App, key: &str| {
+        let keystroke = Keystroke::parse(key).expect("parse key");
+        win.observe_dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+            }),
+            cx,
+        );
+        win.refresh();
+        win.draw(cx).clear();
+        win.observe_dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+    };
+
+    let original_size = screen
+        .window
+        .update(screen.cx, |_, w, _| w.viewport_size())
+        .map_err(|err| err.to_string())?;
+    let wanted = size(px(400.0), px(380.0));
+    screen
+        .window
+        .update(screen.cx, |_, w, _| w.resize(wanted))
+        .map_err(|err| err.to_string())?;
+    screen.wait_for("menu test resize", |_, _| true).await?;
+
+    let saved_center = screen
+        .app
+        .read_with(screen.cx, |app, _| app.center_mode)
+        .map_err(|err| err.to_string())?;
+
+    let bot_check: Result<(), String> = (|| {
+        let bots_entity = screen
+            .app
+            .read_with(screen.cx, |app, _| app.bots_pane.clone())
+            .map_err(|err| err.to_string())?;
+        screen
+            .app
+            .update(screen.cx, |app, cx| {
+                app.center_mode = crate::CenterMode::Bots;
+                cx.notify();
+            })
+            .map_err(|err| err.to_string())?;
+        screen
+            .window
+            .update(screen.cx, |_, win, cx| -> Result<(), String> {
+                bots_entity.update(cx, |pane, cx| {
+                    pane.composer.clear();
+                    pane.composer.replace_text_in_range(None, "keep-bot-draft");
+                    pane.open_context_menu(
+                        crate::selectable_text::ContextMenuTarget {
+                            position: point(px(120.0), px(120.0)),
+                            message_text: "봇 메시지".to_string(),
+                            item_id: "bot-msg-1".to_string(),
+                        },
+                        win,
+                        cx,
+                    );
+                });
+                win.refresh();
+                win.draw(cx).clear();
+
+                let (open0, ix0, _) = bots_entity.read(cx).context_menu_nav_state();
+                same("bot menu opened", open0, true)?;
+                same("bot menu initial index", ix0, 0)?;
+
+                press_key(win, cx, "down");
+                win.draw(cx).clear();
+                let (_, ix1, _) = bots_entity.read(cx).context_menu_nav_state();
+                same("bot menu down moves selection", ix1, 1)?;
+
+                press_key(win, cx, "end");
+                win.draw(cx).clear();
+                let (_, ix_end, _) = bots_entity.read(cx).context_menu_nav_state();
+                if ix_end <= ix1 {
+                    return Err(format!("bot menu end did not advance selection: {ix_end}"));
+                }
+
+                bots_entity.update(cx, |pane, _| pane.scroll_context_menu_for_test(-40.0));
+                bots_entity.update(cx, |pane, cx| {
+                    pane.open_context_menu(
+                        crate::selectable_text::ContextMenuTarget {
+                            position: point(px(120.0), px(120.0)),
+                            message_text: "봇 메시지".to_string(),
+                            item_id: "bot-msg-1".to_string(),
+                        },
+                        win,
+                        cx,
+                    );
+                });
+                win.draw(cx).clear();
+                let (reopen_ok, reopen_ix, reopen_scroll) =
+                    bots_entity.read(cx).context_menu_nav_state();
+                same("bot menu reopened", reopen_ok, true)?;
+                same("bot menu reopen resets index", reopen_ix, 0)?;
+                if reopen_scroll.abs() > 0.5 {
+                    return Err(format!(
+                        "bot menu reopen did not reset scroll: {reopen_scroll}"
+                    ));
+                }
+
+                press_key(win, cx, "down");
+                press_key(win, cx, "down");
+                win.draw(cx).clear();
+                same(
+                    "bot menu search index",
+                    bots_entity.read(cx).context_menu_nav_state().1,
+                    2,
+                )?;
+                press_key(win, cx, "enter");
+                Ok(())
+            })
+            .map_err(|err| err.to_string())??;
+        screen
+            .window
+            .update(screen.cx, |_, win, cx| -> Result<(), String> {
+                win.draw(cx).clear();
+                let (after_enter_open, _, _) = bots_entity.read(cx).context_menu_nav_state();
+                same("bot menu enter closes menu", after_enter_open, false)?;
+                let draft_after = bots_entity.read(cx).composer.text().to_string();
+                same(
+                    "bot menu enter must not send composer draft",
+                    draft_after.as_str(),
+                    "keep-bot-draft",
+                )?;
+                Ok(())
+            })
+            .map_err(|err| err.to_string())??;
         Ok(())
+    })();
+
+    let thread_check: Result<(), String> = (|| {
+        let thread_entity = screen
+            .app
+            .read_with(screen.cx, |app, _| app.thread_pane.clone())
+            .map_err(|err| err.to_string())?;
+        screen
+            .app
+            .update(screen.cx, |app, cx| {
+                app.center_mode = crate::CenterMode::Project;
+                cx.notify();
+            })
+            .map_err(|err| err.to_string())?;
+        screen
+            .window
+            .update(screen.cx, |_, win, cx| -> Result<(), String> {
+                thread_entity.update(cx, |pane, cx| {
+                    pane.composer.clear();
+                    pane.composer
+                        .replace_text_in_range(None, "keep-thread-draft");
+                    pane.open_context_menu(
+                        crate::selectable_text::ContextMenuTarget {
+                            position: point(px(120.0), px(120.0)),
+                            message_text: "대화 메시지".to_string(),
+                            item_id: "thread-msg-1".to_string(),
+                        },
+                        win,
+                        cx,
+                    );
+                });
+                win.refresh();
+                win.draw(cx).clear();
+                press_key(win, cx, "end");
+                win.draw(cx).clear();
+                let (_, end_ix, _) = thread_entity.read(cx).context_menu_nav_state();
+                if end_ix < 2 {
+                    return Err(format!("thread menu end index too small: {end_ix}"));
+                }
+
+                thread_entity.update(cx, |pane, cx| {
+                    pane.open_sample_work_item_menu_for_test(point(px(120.0), px(120.0)), win, cx);
+                });
+                win.draw(cx).clear();
+                let (_, reset_ix, reset_scroll) = thread_entity.read(cx).context_menu_nav_state();
+                same("work item menu open resets index", reset_ix, 0)?;
+                if reset_scroll.abs() > 0.5 {
+                    return Err(format!(
+                        "work item menu open did not reset scroll: {reset_scroll}"
+                    ));
+                }
+
+                thread_entity.update(cx, |pane, _| {
+                    pane.set_context_menu_active_index_for_test(99)
+                });
+                press_key(win, cx, "enter");
+                win.draw(cx).clear();
+                let thread_draft = thread_entity.read(cx).composer.text().to_string();
+                same(
+                    "out-of-range menu enter must not send thread draft",
+                    thread_draft.as_str(),
+                    "keep-thread-draft",
+                )?;
+                press_key(win, cx, "escape");
+                win.draw(cx).clear();
+                Ok(())
+            })
+            .map_err(|err| err.to_string())??;
+        Ok(())
+    })();
+
+    let _ = screen.app.update(screen.cx, |app, cx| {
+        app.center_mode = saved_center;
+        cx.notify();
+    });
+    let _ = screen
+        .window
+        .update(screen.cx, |_, w, _| w.resize(original_size));
+    let _ = screen.draw();
+
+    bot_check?;
+    thread_check?;
+
+    struct MenuSingleActivateHarness {
+        bg_focus: gpui::FocusHandle,
+        menu_focus: gpui::FocusHandle,
+        bg_hits: Arc<AtomicUsize>,
+        menu_hits: Arc<AtomicUsize>,
+    }
+
+    impl Render for MenuSingleActivateHarness {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = crate::theme::ThemePalette::for_mode(crate::theme::ThemeMode::Dark);
+            let bg_hits = self.bg_hits.clone();
+            let menu_hits = self.menu_hits.clone();
+            let bg_focus = self.bg_focus.clone();
+            let action: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)> =
+                std::rc::Rc::new(move |window, _| {
+                    menu_hits.fetch_add(1, Ordering::SeqCst);
+                    bg_focus.focus(window);
+                });
+            div()
+                .w_full()
+                .h_full()
+                .child(
+                    div()
+                        .id("bg-row")
+                        .track_focus(&self.bg_focus)
+                        .tab_index(0)
+                        .on_click(move |_, _, _| {
+                            bg_hits.fetch_add(1, Ordering::SeqCst);
+                        })
+                        .child("row"),
+                )
+                .child(
+                    crate::selectable_text::context_menu_item_styled(
+                        "menu-pin-item",
+                        "고정하기",
+                        None,
+                        true,
+                        false,
+                        palette,
+                        action,
+                    )
+                    .track_focus(&self.menu_focus),
+                )
+        }
+    }
+
+    let bg_hits = Arc::new(AtomicUsize::new(0));
+    let menu_hits = Arc::new(AtomicUsize::new(0));
+    let bg_for_win = bg_hits.clone();
+    let menu_for_win = menu_hits.clone();
+    let test_win = screen
+        .cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(400.0), px(380.0)),
+                ))),
+                show: false,
+                ..Default::default()
+            },
+            |_, cx| {
+                cx.new(|cx| MenuSingleActivateHarness {
+                    bg_focus: cx.focus_handle(),
+                    menu_focus: cx.focus_handle(),
+                    bg_hits: bg_for_win,
+                    menu_hits: menu_for_win,
+                })
+            },
+        )
+        .map_err(|err| err.to_string())?;
+    let entity = test_win.entity(screen.cx).map_err(|err| err.to_string())?;
+    let focus_menu = |win: &mut Window, cx: &mut gpui::App| {
+        let fh = entity.read(cx).menu_focus.clone();
+        fh.focus(win);
+        win.refresh();
+        win.draw(cx).clear();
+    };
+    let result = gpui::AnyWindowHandle::from(test_win)
+        .update(screen.cx, |_, win, cx| -> Result<(), String> {
+            focus_menu(win, cx);
+            press_key(win, cx, "enter");
+            win.draw(cx).clear();
+            same(
+                "menu enter activates menu once",
+                menu_hits.load(Ordering::SeqCst),
+                1,
+            )?;
+            same(
+                "menu enter must not trigger restored row click on KeyUp",
+                bg_hits.load(Ordering::SeqCst),
+                0,
+            )?;
+            focus_menu(win, cx);
+            press_key(win, cx, "space");
+            win.draw(cx).clear();
+            same(
+                "menu space activates menu once",
+                menu_hits.load(Ordering::SeqCst),
+                2,
+            )?;
+            same(
+                "menu space must not trigger restored row click on KeyUp",
+                bg_hits.load(Ordering::SeqCst),
+                0,
+            )?;
+            Ok(())
+        })
+        .map_err(|err| err.to_string());
+    let _ = test_win.update(screen.cx, |_, win, _| win.remove_window());
+    result?
+}
+
+async fn state_error_and_realtime_start_failed_separation(
+    screen: &mut Screen<'_>,
+) -> Result<(), String> {
+    let generation = screen
+        .app
+        .read_with(screen.cx, |app, _| app.backend.connection_generation())
+        .map_err(|err| err.to_string())?;
+    let (connected_after_req_err, reconnecting_after_req_err, sidebar_err) = screen
+        .app
+        .update(screen.cx, |app, cx| {
+            let slot = Arc::new(Mutex::new(app.active_session_id.clone()));
+            app.handle_backend_msg(
+                crate::backend::BackendMsg::StateError(
+                    "transport error: request timed out".to_string(),
+                ),
+                &slot,
+                cx,
+            );
+            (
+                app.surface_state.connection.connected,
+                app.surface_state.connection.reconnecting,
+                app.task_pane.read(cx).error_message.clone(),
+            )
+        })
+        .map_err(|err| err.to_string())?;
+    same(
+        "connected StateError keeps connection alive",
+        connected_after_req_err,
+        true,
+    )?;
+    same(
+        "connected StateError keeps reconnecting false",
+        reconnecting_after_req_err,
+        false,
+    )?;
+    let msg = sidebar_err.ok_or("connected StateError must remain visible in sidebar")?;
+    if msg.to_ascii_lowercase().contains("transport error") {
+        return Err(format!("StateError leaked transport error: {msg:?}"));
+    }
+
+    let stale_stays_connected = screen
+        .app
+        .update(screen.cx, |app, cx| {
+            let slot = Arc::new(Mutex::new(app.active_session_id.clone()));
+            app.handle_backend_msg(
+                crate::backend::BackendMsg::RealtimeStartFailed {
+                    connection: generation.saturating_add(99),
+                    error: "transport error: error sending request for url (http://127.0.0.1:1/api/snapshot)".to_string(),
+                },
+                &slot,
+                cx,
+            );
+            app.surface_state.connection.connected
+        })
+        .map_err(|err| err.to_string())?;
+    same(
+        "stale RealtimeStartFailed ignored",
+        stale_stays_connected,
+        true,
+    )?;
+
+    let (conn_after_start_fail, qa_conn, mcp_conn, task_err_after_fail, dup_banner) = screen
+        .app
+        .update(screen.cx, |app, cx| {
+            let slot = Arc::new(Mutex::new(app.active_session_id.clone()));
+            app.handle_backend_msg(
+                crate::backend::BackendMsg::RealtimeStartFailed {
+                    connection: generation,
+                    error: "transport error: error sending request for url (http://127.0.0.1:1/api/snapshot)".to_string(),
+                },
+                &slot,
+                cx,
+            );
+            let reason = app.surface_state.connection.disconnect_reason.as_deref();
+            let cloud = app.cloud_hosts_load_error.as_deref();
+            let dup = app.server_error.as_deref().is_some_and(|err| {
+                crate::should_render_server_error_banner(
+                    !app.surface_state.connection.connected,
+                    err,
+                    reason,
+                    cloud,
+                )
+            });
+            (
+                app.surface_state.connection.connected,
+                app.qa_pane.read(cx).connected,
+                app.mcp_marketplace_pane.read(cx).connected,
+                app.task_pane.read(cx).error_message.clone(),
+                dup,
+            )
+        })
+        .map_err(|err| err.to_string())?;
+    same(
+        "RealtimeStartFailed transitions to disconnected",
+        conn_after_start_fail,
+        false,
+    )?;
+    same("RealtimeStartFailed syncs qa_pane guard", qa_conn, false)?;
+    same(
+        "RealtimeStartFailed syncs mcp_marketplace_pane guard",
+        mcp_conn,
+        false,
+    )?;
+    same(
+        "RealtimeStartFailed clears duplicate sidebar error",
+        task_err_after_fail,
+        None,
+    )?;
+    same(
+        "RealtimeStartFailed shows no duplicate server error banner",
+        dup_banner,
+        false,
+    )?;
+
+    screen
+        .app
+        .update(screen.cx, |app, cx| {
+            let slot = Arc::new(Mutex::new(app.active_session_id.clone()));
+            app.handle_backend_msg(
+                crate::backend::BackendMsg::RealtimeConnectionChanged(
+                    desk_protocol::ConnectionState::Open,
+                ),
+                &slot,
+                cx,
+            );
+            app.task_pane.update(cx, |pane, cx| {
+                pane.error_message = None;
+                cx.notify();
+            });
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(())
 }
 
 async fn run_journey(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), String> {
@@ -1303,9 +1949,20 @@ async fn run_journey(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), S
             "keyboard enter/space single activation and hover tooltips",
             keyboard_single_activation_and_hover_tooltips(screen).await,
         ),
+        #[cfg(feature = "gallery-observe")]
+        (
+            "context menu keyboard nav, scroll reset, and single enter activation",
+            context_menu_keyboard_and_scroll_regressions(screen).await,
+        ),
+        (
+            "StateError stays connected while RealtimeStartFailed disconnects with guards",
+            state_error_and_realtime_start_failed_separation(screen).await,
+        ),
     ];
     #[cfg(not(feature = "gallery-observe"))]
-    println!("SKIP keyboard enter/space single activation and hover tooltips (requires --features gallery-observe)");
+    println!(
+        "SKIP keyboard enter/space single activation and hover tooltips (requires --features gallery-observe)"
+    );
     let mut lost = 0;
     for (what, outcome) in outcomes {
         match outcome {

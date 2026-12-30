@@ -8,8 +8,8 @@ use gpui::{
     App, Bounds, CursorStyle, DispatchPhase, Div, Element, ElementId, FocusHandle, FontWeight,
     GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement, IntoElement,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Rgba, SharedString, Stateful, Styled, StyledText, TextLayout, Window, div, fill, point,
-    prelude::*, px, rgb, rgba, size,
+    Point, Rgba, ScrollHandle, SharedString, Stateful, Styled, StyledText, TextLayout, Window, div,
+    fill, point, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::theme::{ThemeMode, ThemePalette, border, radius, space, transparent, type_scale};
@@ -441,6 +441,33 @@ pub fn matches_chat_search(query: &str, haystack: &str) -> bool {
 
 pub const CONTEXT_MENU_WIDTH_PX: f32 = dim::legacy::D248;
 
+pub type ContextMenuAction = (usize, Rc<dyn Fn(&mut Window, &mut App)>);
+
+pub fn context_menu_max_height(viewport_height: f32) -> f32 {
+    (viewport_height - space::S4U).max(component_size::CONTROL_LG)
+}
+
+pub fn wrap_menu_index(current: usize, delta: isize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let cur = (current.min(count - 1)) as isize;
+    let total = count as isize;
+    ((cur + delta).rem_euclid(total)) as usize
+}
+
+pub fn context_menu_scroll_container(
+    id: impl Into<ElementId>,
+    viewport_height: f32,
+    scroll_handle: &ScrollHandle,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    context_menu_container(id, palette)
+        .max_h(px(context_menu_max_height(viewport_height)))
+        .overflow_y_scroll()
+        .track_scroll(scroll_handle)
+}
+
 pub fn context_menu_container(
     id: impl Into<ElementId>,
     palette: &'static ThemePalette,
@@ -449,58 +476,23 @@ pub fn context_menu_container(
         .id(id)
         .relative()
         .w(px(CONTEXT_MENU_WIDTH_PX))
-        .p(px(space::legacy::PX5))
-        .rounded(px(radius::LG))
+        .p(px(space::S1U))
+        .rounded(px(radius::MD))
         .bg(rgb(palette.s1))
         .border_1()
-        .border_color(rgba(palette.line2))
-        .shadow(palette.lift_3())
-        .flex()
-        .flex_col()
-}
-
-pub fn context_menu_header(
-    title: impl Into<SharedString>,
-    subtitle: Option<impl Into<SharedString>>,
-    palette: &'static ThemePalette,
-) -> Div {
-    let mut hd = div()
-        .px(px(space::legacy::PX9))
-        .pt(px(space::legacy::PX9))
-        .pb(px(space::legacy::PX7))
-        .mb(px(space::legacy::PX5))
-        .border_b_1()
         .border_color(rgba(palette.line))
+        .shadow(palette.lift_2())
         .flex()
         .flex_col()
-        .gap(px(space::legacy::PX3))
-        .child(
-            div()
-                .text_size(px(type_scale::legacy::T12))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg))
-                .truncate()
-                .child(title.into()),
-        );
-    if let Some(sub) = subtitle {
-        hd = hd.child(
-            div()
-                .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(type_scale::legacy::T10_5))
-                .text_color(rgb(palette.fg4))
-                .truncate()
-                .child(sub.into()),
-        );
-    }
-    hd
 }
 
 pub fn context_menu_divider(palette: &'static ThemePalette) -> Div {
     div()
         .w_full()
+        .flex_shrink_0()
         .h(px(border::HAIRLINE))
-        .my(px(space::legacy::PX5))
-        .px(px(space::legacy::PX7))
+        .my(px(space::S1U))
+        .px(px(space::S2U))
         .child(
             div()
                 .w_full()
@@ -511,34 +503,52 @@ pub fn context_menu_divider(palette: &'static ThemePalette) -> Div {
 
 pub fn context_menu_section_label(label: &'static str, palette: &'static ThemePalette) -> Div {
     div()
-        .px(px(space::legacy::PX9))
-        .pt(px(space::S2U))
-        .pb(px(space::legacy::PX5))
+        .flex_shrink_0()
+        .px(px(space::S2U))
+        .py(px(space::S0_5U))
         .text_size(px(type_scale::XS3))
-        .font_weight(FontWeight::BOLD)
+        .line_height(px(type_scale::LH_XS3))
+        .font_weight(FontWeight::NORMAL)
         .text_color(rgb(palette.fg4))
         .child(label)
 }
 
-pub fn context_menu_item(
+fn context_menu_item_base(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     shortcut: Option<&'static str>,
+    active: bool,
+    danger: bool,
     palette: &'static ThemePalette,
-    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    on_click: Rc<dyn Fn(&mut Window, &mut App)>,
 ) -> Stateful<Div> {
     let mut row = div()
         .id(id)
         .w_full()
-        .px(px(space::legacy::PX9))
-        .py(px(space::legacy::PX7))
-        .rounded(px(radius::MD))
+        .flex_shrink_0()
+        .min_h(px(component_size::CONTROL_SM))
+        .px(px(space::S2U))
+        .py(px(space::S0_5U))
+        .rounded(px(radius::SM))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(space::S2_5U))
-        .hover(|s| s.bg(rgb(palette.s2)))
-        .active(|s| s.bg(rgb(palette.s3)))
+        .gap(px(space::S2U))
+        .when(danger, |el| {
+            el.text_color(rgb(palette.failed))
+                .when(active, |s| s.bg(palette.tint_bg(palette.failed)))
+                .hover(|s| s.bg(palette.tint_bg(palette.failed)))
+        })
+        .when(!danger, |el| {
+            el.text_color(if active {
+                rgb(palette.fg)
+            } else {
+                rgb(palette.fg2)
+            })
+            .when(active, |s| s.bg(rgb(palette.s2)))
+            .hover(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
+            .active(|s| s.bg(rgb(palette.s3)).text_color(rgb(palette.fg)))
+        })
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
@@ -551,9 +561,9 @@ pub fn context_menu_item(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(type_scale::UI))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(palette.fg2))
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .font_weight(FontWeight::NORMAL)
                 .truncate()
                 .child(label.into()),
         );
@@ -562,7 +572,7 @@ pub fn context_menu_item(
         row = row.child(
             div()
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(type_scale::legacy::T10_5))
+                .text_size(px(type_scale::XS3))
                 .text_color(rgb(palette.fg4))
                 .whitespace_nowrap()
                 .child(kbd),
@@ -570,6 +580,62 @@ pub fn context_menu_item(
     }
 
     row
+}
+
+pub fn context_menu_nav_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    active: bool,
+    danger: bool,
+    palette: &'static ThemePalette,
+    on_activate: Rc<dyn Fn(&mut Window, &mut App)>,
+) -> Stateful<Div> {
+    context_menu_item_base(id, label, shortcut, active, danger, palette, on_activate)
+}
+
+pub fn context_menu_item_styled(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    active: bool,
+    danger: bool,
+    palette: &'static ThemePalette,
+    on_activate: Rc<dyn Fn(&mut Window, &mut App)>,
+) -> Stateful<Div> {
+    context_menu_item_base(id, label, shortcut, active, danger, palette, on_activate)
+        .focusable()
+        .tab_index(0)
+        .when(danger, |el| {
+            el.focus(|s| s.bg(palette.tint_bg(palette.failed)))
+        })
+        .when(!danger, |el| {
+            el.focus(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
+        })
+        .on_key_down(|ev: &gpui::KeyDownEvent, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        })
+}
+
+pub fn context_menu_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    palette: &'static ThemePalette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    context_menu_item_styled(
+        id,
+        label,
+        shortcut,
+        false,
+        false,
+        palette,
+        Rc::new(on_click),
+    )
 }
 
 #[allow(dead_code)]
@@ -580,17 +646,25 @@ pub fn context_menu_toggle_item(
     palette: &'static ThemePalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
+    let mut row = div()
         .id(id)
         .w_full()
-        .px(px(space::legacy::PX9))
-        .py(px(space::legacy::PX7))
-        .rounded(px(radius::MD))
+        .flex_shrink_0()
+        .min_h(px(component_size::CONTROL_SM))
+        .px(px(space::S2U))
+        .py(px(space::S0_5U))
+        .rounded(px(radius::SM))
         .flex()
         .items_center()
-        .gap(px(space::S2_5U))
-        .hover(|s| s.bg(rgb(palette.s2)))
-        .active(|s| s.bg(rgb(palette.s3)))
+        .justify_between()
+        .gap(px(space::S2U))
+        .text_color(if checked {
+            rgb(palette.fg)
+        } else {
+            rgb(palette.fg2)
+        })
+        .hover(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
+        .active(|s| s.bg(rgb(palette.s3)).text_color(rgb(palette.fg)))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
@@ -601,33 +675,29 @@ pub fn context_menu_toggle_item(
         })
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .font_weight(FontWeight::NORMAL)
+                .truncate()
+                .child(label.into()),
+        );
+    if checked {
+        row = row.child(
+            div()
+                .flex_shrink_0()
                 .w(px(component_size::ICON_MD))
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(type_scale::legacy::T12))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(palette.ember))
-                .child(if checked { "✓" } else { "" }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(type_scale::UI))
-                .font_weight(if checked {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if checked {
-                    rgb(palette.fg)
-                } else {
-                    rgb(palette.fg2)
-                })
-                .truncate()
-                .child(label.into()),
-        )
+                .text_size(px(type_scale::XS3))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg3))
+                .child("✓"),
+        );
+    }
+    row
 }
 
 #[allow(dead_code)]
@@ -640,13 +710,17 @@ pub fn context_menu_human_item(
     div()
         .id(id)
         .w_full()
-        .px(px(space::legacy::PX9))
-        .py(px(space::legacy::PX7))
-        .rounded(px(radius::MD))
+        .flex_shrink_0()
+        .min_h(px(component_size::CONTROL_SM))
+        .px(px(space::S2U))
+        .py(px(space::S0_5U))
+        .rounded(px(radius::SM))
         .flex()
         .items_center()
-        .gap(px(space::S2_5U))
-        .hover(|s| s.bg(rgb(palette.s2)))
+        .gap(px(space::S2U))
+        .text_color(rgb(palette.fg2))
+        .hover(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
+        .active(|s| s.bg(rgb(palette.s3)).text_color(rgb(palette.fg)))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
@@ -657,21 +731,11 @@ pub fn context_menu_human_item(
         })
         .child(
             div()
-                .w(px(component_size::ICON_MD))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(type_scale::legacy::T12))
-                .text_color(rgb(palette.needs))
-                .child("●"),
-        )
-        .child(
-            div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(type_scale::UI))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(palette.fg2))
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .font_weight(FontWeight::NORMAL)
                 .truncate()
                 .child(label.into()),
         )
@@ -684,34 +748,7 @@ pub fn context_menu_danger_item(
     palette: &'static ThemePalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
-        .id(id)
-        .w_full()
-        .px(px(space::legacy::PX9))
-        .py(px(space::legacy::PX7))
-        .rounded(px(radius::MD))
-        .flex()
-        .items_center()
-        .gap(px(space::S2_5U))
-        .hover(|s| s.bg(palette.tint_bg(palette.failed)))
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            on_click(window, cx);
-        })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(type_scale::UI))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(palette.failed))
-                .truncate()
-                .child(label.into()),
-        )
+    context_menu_item_styled(id, label, None, false, true, palette, Rc::new(on_click))
 }
 
 #[allow(dead_code)]
@@ -722,23 +759,29 @@ pub fn context_menu_disabled_item(
 ) -> Div {
     div()
         .w_full()
+        .flex_shrink_0()
         .flex()
         .flex_col()
         .child(
             div()
                 .w_full()
-                .px(px(space::legacy::PX9))
-                .py(px(space::legacy::PX7))
-                .text_size(px(type_scale::UI))
+                .min_h(px(component_size::CONTROL_SM))
+                .px(px(space::S2U))
+                .py(px(space::S0_5U))
+                .flex()
+                .items_center()
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
                 .text_color(rgb(palette.fg4))
                 .truncate()
                 .child(label.into()),
         )
         .child(
             div()
-                .px(px(space::legacy::PX9))
-                .pb(px(space::legacy::PX7))
-                .text_size(px(type_scale::legacy::T10_5))
+                .px(px(space::S2U))
+                .pb(px(space::S1U))
+                .text_size(px(type_scale::XS3))
+                .line_height(px(type_scale::LH_XS3))
                 .text_color(rgb(palette.fg4))
                 .child(reason.into()),
         )
