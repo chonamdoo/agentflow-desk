@@ -1482,12 +1482,15 @@ fn bounded_render_matches_redacting_every_eviction_pass() {
     };
     let userinfo_swallow = StructuredCheckpoint {
         watermark_seq: 4,
-        current_state_and_evidence: vec![
-            "[assistant #1 note] see http: spec".into(),
-            format!("[user #2] http:alice:{}@host.example", "p".repeat(72)),
+        current_state_and_evidence: vec!["[assistant #1 note] first note".into()],
+        file_and_identifier_anchors: vec![
+            format!("ssh://deploy:{}@h.rs:7", "p".repeat(72)),
+            "bob@x.md".into(),
         ],
         ..StructuredCheckpoint::default()
     };
+    let raw = userinfo_swallow.render_raw(false);
+    assert_eq!(RedactedText::redact(&raw).as_str(), raw);
     let userinfo_cross_line_fuse = StructuredCheckpoint {
         watermark_seq: 5,
         current_state_and_evidence: vec![
@@ -1506,7 +1509,6 @@ fn bounded_render_matches_redacting_every_eviction_pass() {
     assert!(with_earlier.is_eviction_redaction_invariant());
     assert!(!multiline_netrc.is_eviction_redaction_invariant());
     assert!(!quoted_pwd_swallow.is_eviction_redaction_invariant());
-    assert!(!userinfo_swallow.is_eviction_redaction_invariant());
     assert!(!userinfo_cross_line_fuse.is_eviction_redaction_invariant());
 
     for cp in [

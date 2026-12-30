@@ -492,7 +492,7 @@ impl StructuredCheckpoint {
             .chain(self.earlier_summary.iter().map(String::as_str));
 
         let mut has_at = false;
-        let mut has_trailing_authority_prefix = false;
+        let mut has_authority_prefix = false;
         for field in fields {
             if !field_is_single_line_safe(field)
                 || contains_percent_hex(field)
@@ -502,15 +502,20 @@ impl StructuredCheckpoint {
                 return false;
             }
             if field.contains('@') {
-                has_at = true;
-                if contains_special_url_scheme_colon(field) {
+                if field.contains(':') {
                     return false;
                 }
+                has_at = true;
             }
-            if !has_trailing_authority_prefix && ends_with_authority_start(field) {
-                has_trailing_authority_prefix = true;
-            }
-            if has_at && has_trailing_authority_prefix {
+            has_authority_prefix |= field
+                .trim_end()
+                .trim_end_matches(['/', '\\'])
+                .ends_with(':')
+                || field
+                    .as_bytes()
+                    .windows(2)
+                    .any(|pair| matches!(pair, [b'/' | b'\\', b'/' | b'\\']));
+            if has_at && has_authority_prefix {
                 return false;
             }
         }
@@ -1306,9 +1311,6 @@ fn is_user_correction(line: &str) -> bool {
             || text.to_ascii_lowercase().starts_with("correction:"))
 }
 
-const SPECIAL_URL_SCHEME_COLONS: &[&str] = &["http:", "https:", "ws:", "wss:", "ftp:", "file:"];
-const QUOTED_KEY_SCAN_LIMIT: usize = 256;
-
 fn trailing_trim_bytes(last_entry: Option<&str>) -> usize {
     match last_entry {
         Some(entry) => {
@@ -1349,47 +1351,17 @@ fn has_quoted_sensitive_key_hazard(field: &str) -> bool {
     if field.contains('\\') {
         return true;
     }
-    let bytes = field.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b != b'"' {
-            continue;
+    let mut start = None;
+    for (end, _) in field.match_indices('"') {
+        if let Some(begin) = start
+            && field[end + 1..].trim_start().starts_with(':')
+            && is_sensitive_key(&field[begin..end])
+        {
+            return true;
         }
-        let key_start = i + 1;
-        let limit = bytes.len().min(key_start + QUOTED_KEY_SCAN_LIMIT);
-        if let Some(rel_end) = bytes[key_start..limit].iter().position(|&b| b == b'"') {
-            let key_end = key_start + rel_end;
-            let mut colon = key_end + 1;
-            while colon < bytes.len() && bytes[colon] == b' ' {
-                colon += 1;
-            }
-            if bytes.get(colon) == Some(&b':') && is_sensitive_key(&field[key_start..key_end]) {
-                return true;
-            }
-        }
+        start = Some(end + 1);
     }
     false
-}
-
-fn contains_special_url_scheme_colon(field: &str) -> bool {
-    SPECIAL_URL_SCHEME_COLONS
-        .iter()
-        .any(|scheme| contains_ascii_ignore_case(field, scheme))
-}
-
-fn ends_with_authority_start(field: &str) -> bool {
-    let trimmed = field.trim_end();
-    if let [.., prev, last] = trimmed.as_bytes()
-        && matches!(prev, b'/' | b'\\')
-        && matches!(last, b'/' | b'\\')
-    {
-        return true;
-    }
-    let stem = trimmed.trim_end_matches(['/', '\\']);
-    SPECIAL_URL_SCHEME_COLONS.iter().any(|scheme| {
-        stem.len()
-            .checked_sub(scheme.len())
-            .is_some_and(|start| stem.as_bytes()[start..].eq_ignore_ascii_case(scheme.as_bytes()))
-    })
 }
 
 fn evict_lowest_priority_entry(cp: &mut StructuredCheckpoint) -> Option<usize> {
