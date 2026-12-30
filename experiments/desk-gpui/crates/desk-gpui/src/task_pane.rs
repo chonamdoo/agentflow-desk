@@ -3683,9 +3683,7 @@ impl TaskListPane {
                 .as_ref()
                 .filter(|shown| !shown.scrolled)
                 .map(|shown| shown.id.clone());
-            let waiting_selection = (reveal.needed && reveal.fallback_needed)
-                .then(|| self.sidebar_reveal_key())
-                .flatten();
+            let waiting_selection = reveal.needed.then(|| self.sidebar_reveal_key()).flatten();
             let geometry_key = (self.projects.len() > project_window::MIN_PROJECTS).then(|| {
                 self.project_geometry_key(
                     (&waiting_session, &waiting_selection),

@@ -4613,7 +4613,12 @@ fn check_sidebar_offscreen_projects(
             sidebar_set_offset(&pane, cx, offset);
             draws(2, cx);
             pane.update(cx, |pane, cx| change(pane, cx));
-            draws(if case.starts_with("after ") { 2 } else { 1 }, cx);
+            let frames = match case.split(' ').next() {
+                Some("settled") => 3,
+                Some("after") => 2,
+                _ => 1,
+            };
+            draws(frames, cx);
             let shown = sidebar_built(&pane, cx);
             pane.read(cx).project_window.forget();
             draws(1, cx);
@@ -4777,10 +4782,36 @@ fn check_sidebar_offscreen_projects(
             full.view,
         );
         let full = check(
-            "after choosing a session not listed yet",
+            "settled after choosing a session that never arrives",
             -6000.0,
             true,
-            &|pane, _| pane.active_session_id = Some("late".to_string()),
+            &|pane, _| {
+                pane.active_selection = SidebarSelection::Project("p22".to_string());
+                pane.active_session_id = Some("never".to_string());
+            },
+            cx,
+        );
+        in_view(
+            "project of a missing task",
+            full.header(&pane, "p22", cx),
+            full.view,
+        );
+        let full = check(
+            "settled after scrolling away from it",
+            -1200.0,
+            true,
+            &scroll_to(-4800.0),
+            cx,
+        );
+        assert_eq!(full.offset, px(-4800.0), "the view moved back");
+        let full = check(
+            "settled after choosing a session not listed yet",
+            -6000.0,
+            true,
+            &|pane, _| {
+                pane.active_selection = SidebarSelection::Project("p17".to_string());
+                pane.active_session_id = Some("late".to_string());
+            },
             cx,
         );
         in_view(
@@ -4799,6 +4830,32 @@ fn check_sidebar_offscreen_projects(
             cx,
         );
         in_view("late task", full.task_row(&pane, "p17", 2, cx), full.view);
+        let full = check(
+            "after choosing another project",
+            -100.0,
+            true,
+            &|pane, _| {
+                pane.active_selection = SidebarSelection::Project("p0".to_string());
+                pane.active_session_id = None;
+            },
+            cx,
+        );
+        in_view("other project", full.header(&pane, "p0", cx), full.view);
+        let full = check(
+            "after choosing the late session again",
+            -6000.0,
+            true,
+            &|pane, _| {
+                pane.active_selection = SidebarSelection::Project("p17".to_string());
+                pane.active_session_id = Some("late".to_string());
+            },
+            cx,
+        );
+        in_view(
+            "late task again",
+            full.task_row(&pane, "p17", 2, cx),
+            full.view,
+        );
         let pin = |pane: &mut TaskListPane, pinned: bool| {
             let session = pane.sessions.iter_mut().find(|s| s.id == "s-17-3").unwrap();
             session.pinned_at = pinned.then(|| "2026-12-28T12:00:00Z".to_string());
@@ -4825,6 +4882,13 @@ fn check_sidebar_offscreen_projects(
             "unpinned task",
             full.task_row(&pane, "p17", 3, cx),
             full.view,
+        );
+        check(
+            "after choosing a bot that is not listed",
+            -6000.0,
+            true,
+            &|pane, _| pane.active_selection = SidebarSelection::Bot("gone".to_string()),
+            cx,
         );
         check(
             "after choosing a room in a closed section",
