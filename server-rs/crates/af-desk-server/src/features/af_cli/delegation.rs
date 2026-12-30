@@ -771,20 +771,71 @@ enum RunDoneRead {
     Interrupted,
 }
 
+struct RunStatusRead<'a> {
+    db: &'a Arc<DeskDb>,
+    data_dir: &'a Path,
+    project_path: &'a Path,
+    project_id: &'a str,
+    af_run_id: &'a str,
+    shutdown_rx: Option<&'a watch::Receiver<bool>>,
+}
+
+impl AfDelegationPollContext {
+    fn status_read(&self) -> RunStatusRead<'_> {
+        RunStatusRead {
+            db: &self.db,
+            data_dir: &self.data_dir,
+            project_path: &self.project_path,
+            project_id: &self.project_id,
+            af_run_id: &self.af_run_id,
+            shutdown_rx: self.shutdown_rx.as_ref(),
+        }
+    }
+}
+
+pub(crate) async fn run_done_event_digest(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    project_path: &Path,
+    project_id: &str,
+    af_run_id: &str,
+    budget: Duration,
+) -> Option<String> {
+    if [project_id, af_run_id].iter().any(|id| {
+        id.is_empty()
+            || id.starts_with('-')
+            || id.chars().any(|c| c.is_control() || c.is_whitespace())
+    }) {
+        return None;
+    }
+    let source = RunStatusRead {
+        db,
+        data_dir,
+        project_path,
+        project_id,
+        af_run_id,
+        shutdown_rx: None,
+    };
+    match read_run_done_line(&source, EventReadBudget::Digest(budget), &mut None).await {
+        RunDoneRead::Found(line) => Some(run_done_line_sha256(&line)),
+        _ => None,
+    }
+}
+
 async fn invoke_project_status(
-    ctx: &AfDelegationPollContext,
+    ctx: &RunStatusRead<'_>,
     tail: Vec<String>,
     timeout: Option<Duration>,
 ) -> Option<AfInvokeResult> {
     let mut argv = vec![
         "status".to_string(),
         "--project".to_string(),
-        ctx.project_id.clone(),
+        ctx.project_id.to_owned(),
     ];
     argv.extend(tail);
     let out = invoke_af_with_options(AfInvokeOptions {
-        home_dir: &ctx.data_dir,
-        cwd: &ctx.project_path,
+        home_dir: ctx.data_dir,
+        cwd: ctx.project_path,
         argv: &argv,
         kind: AfCallKind::Read,
         human: false,
@@ -798,16 +849,21 @@ async fn invoke_project_status(
     (!out.timed_out).then_some(out)
 }
 
-async fn poll_interrupted(ctx: &AfDelegationPollContext) -> bool {
-    ctx.shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
-        || run_db(&ctx.db, |d| d.is_estop_active())
+async fn poll_interrupted(ctx: &RunStatusRead<'_>) -> bool {
+    ctx.shutdown_rx.is_some_and(|rx| *rx.borrow())
+        || run_db(ctx.db, |d| d.is_estop_active())
             .await
             .unwrap_or(true)
 }
 
+enum EventReadBudget {
+    Poll(Duration),
+    Digest(Duration),
+}
+
 async fn read_run_done_line(
-    ctx: &AfDelegationPollContext,
-    budget: Duration,
+    ctx: &RunStatusRead<'_>,
+    budget: EventReadBudget,
     cursor: &mut Option<u64>,
 ) -> RunDoneRead {
     let started = Instant::now();
@@ -816,12 +872,15 @@ async fn read_run_done_line(
         if poll_interrupted(ctx).await {
             return RunDoneRead::Interrupted;
         }
-        if started.elapsed() >= budget {
-            return RunDoneRead::Unavailable;
-        }
+        let elapsed = started.elapsed();
+        let timeout = match budget {
+            EventReadBudget::Poll(limit) if elapsed < limit => RUN_DONE_READ_TIMEOUT,
+            EventReadBudget::Digest(limit) if elapsed < limit => limit - elapsed,
+            _ => return RunDoneRead::Unavailable,
+        };
         let mut tail = vec![
             "--run".to_string(),
-            ctx.af_run_id.clone(),
+            ctx.af_run_id.to_owned(),
             "--watch".to_string(),
             "--events".to_string(),
         ];
@@ -829,13 +888,13 @@ async fn read_run_done_line(
             tail.push("--after-seq".to_string());
             tail.push(seq.to_string());
         }
-        let Some(out) = invoke_project_status(ctx, tail, Some(RUN_DONE_READ_TIMEOUT)).await else {
+        let Some(out) = invoke_project_status(ctx, tail, Some(timeout)).await else {
             return RunDoneRead::Unavailable;
         };
         if !matches!(out.code, Some(0 | 1)) {
             return RunDoneRead::Unavailable;
         }
-        if let Some(line) = extract_run_done_line(&out.stdout, &ctx.af_run_id) {
+        if let Some(line) = extract_run_done_line(&out.stdout, ctx.af_run_id) {
             if let Some(existing) = found_line.as_deref()
                 && existing != line
             {
@@ -862,11 +921,12 @@ async fn verify_finished_run(
     budget: Duration,
     cursor: &mut Option<u64>,
 ) -> DoneVerdict {
-    if poll_interrupted(ctx).await {
+    let source = ctx.status_read();
+    if poll_interrupted(&source).await {
         return DoneVerdict::Interrupted;
     }
     let Some(summary_out) = invoke_project_status(
-        ctx,
+        &source,
         vec![
             "--run".to_string(),
             ctx.af_run_id.clone(),
@@ -893,7 +953,7 @@ async fn verify_finished_run(
     else {
         return DoneVerdict::Unmet("summary_conditions_unmet");
     };
-    match read_run_done_line(ctx, budget, cursor).await {
+    match read_run_done_line(&source, EventReadBudget::Poll(budget), cursor).await {
         RunDoneRead::Found(line) => DoneVerdict::Verified {
             summary_sha,
             run_done_event_sha256: run_done_line_sha256(&line),
@@ -3580,7 +3640,7 @@ pub async fn poll_af_delegation_until_terminal(
         }
 
         let status_res = invoke_project_status(
-            &ctx,
+            &ctx.status_read(),
             vec![
                 "--board".to_string(),
                 "--run".to_string(),
@@ -4079,7 +4139,7 @@ async fn evaluate_tamper_condition(
         verdict_sha256: None,
         violations: Value::Null,
     };
-    if poll_interrupted(ctx).await {
+    if poll_interrupted(&ctx.status_read()).await {
         return TamperCondition::Interrupted;
     }
     let did = ctx.delegation_id.clone();
@@ -4135,7 +4195,7 @@ async fn finalize_delegation(
     receipt: Value,
     terminal_status: &PolledAfRunStatus,
 ) -> FinalizeOutcome {
-    if poll_interrupted(ctx).await {
+    if poll_interrupted(&ctx.status_read()).await {
         return FinalizeOutcome::Interrupted;
     }
     let Finalization {
@@ -4161,7 +4221,7 @@ async fn finalize_delegation(
     let mut transitioned = None;
     let mut pending_workflow_resume: Option<(String, i64)> = None;
     for attempt in 0..FINALIZE_DB_ATTEMPTS {
-        if attempt > 0 && poll_interrupted(ctx).await {
+        if attempt > 0 && poll_interrupted(&ctx.status_read()).await {
             return FinalizeOutcome::Interrupted;
         }
         if is_workflow

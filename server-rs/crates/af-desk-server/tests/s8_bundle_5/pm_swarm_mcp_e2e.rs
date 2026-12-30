@@ -175,6 +175,11 @@ if "afdesk_pm" in servers:
         pm.append(["message_session", pm_tool("message_session", {"sessionId": ctx["sameSession"], "message": "hello from the PM"})])
         pm.append(["message_cross_project", pm_tool("message_session", {"sessionId": ctx["otherSession"], "message": "hello"})])
         pm.append(["message_card", pm_tool("message_session", {"cardId": "card-1", "message": "hello"})])
+    elif scenario == "card_report":
+        for card in ("live", "card-x", "missing"):
+            pm.append(["message_" + card, pm_tool("message_session", {"cardId": card, "message": "DONT_FORWARD_THIS"})])
+        for card in ("live", "finished", "wrong", "stale", "conflict", "card-x"):
+            pm.append([card, pm_tool("read_worker_digest", {"cardId": card, "maxLines": 1 if card == "finished" else 10})])
     elif scenario == "stage4":
         slices = [{"ref": name, "task": "  Update module " + name + " reporting  ", "ownedPaths": ["src/" + name + ".rs"], "acceptanceCommand": "cargo test", "provider": "claude", "model": "claude-sonnet-4-5"} for name in ("a", "b")]
         pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
@@ -302,6 +307,15 @@ case "$cmd" in
     exit 0
     ;;
   status)
+    if [ "${2:-}" = "--project" ] && [ "${4:-}" = "--run" ] && [ "${6:-}" = "--watch" ] && [ "${7:-}" = "--events" ]; then
+      printf '%s\n' "$*" >> "$root/event-reads.log"
+      if [ "$5" = "run-1" ] && [ "${8:-}" != "--after-seq" ]; then
+        printf '%s\n' 'resume --after-seq 4' >&2
+        exit 1
+      fi
+      cat "$root/done-event"
+      exit 0
+    fi
     if [ "${2:-}" = "--all" ]; then printf 'read\n' >> "$root/board-all-reads.log"; fi
     if [ "${2:-}" = "--all" ] && [ -f "$root/board-all.fail" ]; then exit 1; fi
     if [ "${2:-}" = "--all" ] && [ -f "$root/board-all.json" ]; then
@@ -1416,6 +1430,119 @@ async fn pm_turn_serves_five_tools_with_real_effects_and_strict_arguments() {
             .all(|m| !m.text.contains("hello from the PM")),
         "the PM-delivered message is excluded from the quotable corpus"
     );
+}
+
+#[tokio::test]
+async fn card_change_is_not_delivered_and_only_its_current_run_can_prove_completion() {
+    let fx = Fx::start("card-evidence", &[]).await;
+    let seeded = fx.seed().await;
+    let path = fx.sub("board-all.json");
+    let mut board: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let project = &mut board["projects"][0];
+    project["cards"] = json!([
+        {"key":"card:live","run":"run-live","card_state":"WORKING"},
+        {"key":"card:finished","run":"run-1","card_state":"DONE"},
+        {"key":"card:wrong","run":"run-2","card_state":"DONE"},
+        {"key":"card:stale","run":"run-next","card_state":"DONE"},
+        {"key":"card:conflict","run":"run-1","card_state":"DONE"}
+    ]);
+    project["runs"] = json!([
+        {"run":"run-live","origin":"card:live","desired":"live","card_state":"WORKING"},
+        {"run":"run-1","origin":"card:finished","desired":"done","card_state":"DONE"},
+        {"run":"run-2","origin":"card:wrong","desired":"done","card_state":"DONE","provider":"UNVERIFIED_PROVIDER"},
+        {"run":"run-old","origin":"card:stale","desired":"done","card_state":"DONE"}
+    ]);
+    fs::write(path, board.to_string()).unwrap();
+    let event = r#"{"schema":"af-events/1","name":"run.done","attributes":{"agent_flow.run_id":"run-1","agent_flow.seq":5,"private":"RAW_EVENT_DATA"}}"#;
+    fs::write(fx.sub("done-event"), format!("{event}\n")).unwrap();
+    let prior = fx.session_turn_count(&seeded.same_session).await;
+    let record = fx
+        .pm_turn(
+            &seeded,
+            "card_report",
+            "작업 중인 카드에 변경을 요청하고 반영 여부를 확인해 줘",
+        )
+        .await;
+    let response = pm_entry(&record, "message_live");
+    assert_eq!(error_code(response).as_deref(), Some("unsupported_target"));
+    let error = envelope(response);
+    let text = error["error"]["message"].as_str().unwrap();
+    for part in ["미전달", "read_worker_digest", "검토", "승인"] {
+        assert!(text.contains(part), "{text}");
+    }
+    for (key, code) in [
+        ("message_card-x", "cross_project_target"),
+        ("message_missing", "target_not_found"),
+        ("card-x", "cross_project_target"),
+    ] {
+        assert_eq!(error_code(pm_entry(&record, key)).as_deref(), Some(code));
+    }
+    let digest = |key| {
+        let data = assert_ok_envelope(pm_entry(&record, key), "afdesk.pm-worker-digest/1");
+        let line = data["lines"][0].as_str().unwrap().to_owned();
+        assert!(
+            line.contains("[에이전트 보고(미검증)]") && line.contains("변경 반영 미확인"),
+            "{line}"
+        );
+        line
+    };
+    let done = digest("finished");
+    assert!(
+        done.contains("card:finished") && done.contains("run-1"),
+        "{done}"
+    );
+    assert!(
+        done.contains(&format!(
+            "run.done sha256={:x}",
+            Sha256::digest(event.as_bytes())
+        )),
+        "{done}"
+    );
+    for key in ["live", "wrong", "stale", "conflict"] {
+        let line = digest(key);
+        assert!(
+            line.contains("완료 미확인") && !line.contains("run.done"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("run-old") && !line.contains("run-1"),
+            "{line}"
+        );
+    }
+    let reads = fs::read_to_string(fx.sub("event-reads.log")).unwrap();
+    let project = &seeded.project_id;
+    assert_eq!(
+        reads.lines().collect::<Vec<_>>(),
+        [
+            format!("status --project {project} --run run-1 --watch --events"),
+            format!("status --project {project} --run run-1 --watch --events --after-seq 4"),
+            format!("status --project {project} --run run-2 --watch --events"),
+        ]
+    );
+    let results = record["pm"].to_string();
+    for private in [
+        "DONT_FORWARD_THIS",
+        "RAW_EVENT_DATA",
+        "UNVERIFIED_PROVIDER",
+        "run-x",
+        "run-old",
+    ] {
+        assert!(!results.contains(private), "{private}");
+    }
+    assert!(fx.af_start_lines().is_empty());
+    assert_eq!(fx.session_turn_count(&seeded.same_session).await, prior);
+    let db = fx.db();
+    assert!(db.list_pm_swarm_slices(project).unwrap().is_empty());
+    let notes: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM pm_swarm_notes WHERE project_id=?1",
+                [project],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(notes, 0);
 }
 
 #[tokio::test]
