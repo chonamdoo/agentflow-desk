@@ -1784,7 +1784,6 @@ struct WorkItemDraftKey {
 #[derive(Debug, Clone)]
 struct WorkItemMenuTarget {
     item_id: String,
-    title: String,
     status: String,
     revision: i64,
     position: Point<Pixels>,
@@ -4657,7 +4656,6 @@ impl ThreadPane {
                         let is_pending = self.work_item_pending_ids.contains(&item.id);
                         let item_revision = item.revision;
                         let item_id_more = item.id.clone();
-                        let item_title_more = item.title.clone();
                         let item_status_more = item.status.clone();
                         let mut row_actions = div()
                             .flex()
@@ -4786,7 +4784,6 @@ impl ThreadPane {
                                             } else {
                                                 this.work_item_menu = Some(WorkItemMenuTarget {
                                                     item_id: item_id_more.clone(),
-                                                    title: item_title_more.clone(),
                                                     status: item_status_more.clone(),
                                                     revision: item_revision,
                                                     position: event.position,
@@ -15633,7 +15630,9 @@ impl Render for ThreadPane {
             && !compact_short_height
             && active_question_payload.is_some()
             && has_pending_approval_cards;
-        let offline_hint = (!self.connected && !compact_short_height).then(|| {
+        let hide_offline_hint_for_compact_cards = compact_short_height
+            && (active_question_payload.is_some() || has_pending_approval_cards);
+        let offline_hint = (!self.connected && !hide_offline_hint_for_compact_cards).then(|| {
             div()
                 .id("composer-offline-hint")
                 .w_full()

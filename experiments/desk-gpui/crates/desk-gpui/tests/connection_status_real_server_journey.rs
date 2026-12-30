@@ -261,20 +261,33 @@ async fn capture_connection_frames(
             .read_with(screen.cx, |app, _| app.surface_state.connection.reconnecting)
             .map_err(|err| err.to_string())?;
         let want_reconnecting = stage == "connecting";
-        for (width, height) in [(400, 380), (960, 720), (1440, 900), (1920, 1080)] {
+        let mut capture_err: Option<String> = None;
+        'sizes: for (width, height) in [(400, 380), (960, 720), (1440, 900), (1920, 1080)] {
             let wanted = size(px(width as f32), px(height as f32));
-            screen
+            if let Err(err) = screen
                 .window
                 .update(screen.cx, |_, w, _| w.resize(wanted))
-                .map_err(|err| err.to_string())?;
-            screen
-                .wait_for("capture resize", |_, _| true)
-                .await?;
+                .map_err(|err| err.to_string())
+            {
+                capture_err = Some(err);
+                break 'sizes;
+            }
+            if let Err(err) = screen.wait_for("capture resize", |_, _| true).await {
+                capture_err = Some(err);
+                break 'sizes;
+            }
             for _ in 0..8 {
-                let reached = screen
+                let reached = match screen
                     .window
                     .update(screen.cx, |_, w, _| w.viewport_size() == wanted)
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| err.to_string())
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        capture_err = Some(err);
+                        break 'sizes;
+                    }
+                };
                 if reached {
                     break;
                 }
@@ -288,25 +301,33 @@ async fn capture_connection_frames(
                 ("dark", crate::theme::ThemeMode::Dark),
                 ("light", crate::theme::ThemeMode::Light),
             ] {
-                screen
+                if let Err(err) = screen
                     .app
                     .update(screen.cx, |app, cx| {
                         app.set_theme_mode(mode, cx);
                     })
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| err.to_string())
+                {
+                    capture_err = Some(err);
+                    break 'sizes;
+                }
                 screen
                     .cx
                     .background_executor()
                     .timer(Duration::from_millis(30))
                     .await;
                 if want_reconnecting {
-                    screen
+                    if let Err(err) = screen
                         .app
                         .update(screen.cx, |app, _| {
                             app.surface_state.connection.connected = false;
                             app.surface_state.connection.reconnecting = true;
                         })
-                        .map_err(|err| err.to_string())?;
+                        .map_err(|err| err.to_string())
+                    {
+                        capture_err = Some(err);
+                        break 'sizes;
+                    }
                 }
                 let rect = |b: Bounds<gpui::Pixels>| {
                     [
@@ -316,7 +337,7 @@ async fn capture_connection_frames(
                         f32::from(b.size.height),
                     ]
                 };
-                let (w, h, mut bytes, rows, has_btn, has_hint, has_dup, leaked_text) = screen
+                let (w, h, mut bytes, rows, has_btn, has_hint, has_dup, leaked_text) = match screen
                     .window
                     .update(screen.cx, |_, win, cx| {
                         win.refresh();
@@ -363,44 +384,69 @@ async fn capture_connection_frames(
                             .expect("capture Metal frame");
                         (w, h, bytes, rows, has_btn, has_hint, has_dup, leaked_text)
                     })
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| err.to_string())
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        capture_err = Some(err);
+                        break 'sizes;
+                    }
+                };
                 if let Some(leaked) = leaked_text {
-                    return Err(format!(
+                    capture_err = Some(format!(
                         "{stage} {width}x{height} {theme} leaked disconnect diagnostic text: {leaked:?}"
                     ));
+                    break 'sizes;
                 }
-                same(
+                if let Err(err) = same(
                     &format!("{stage} {width}x{height} {theme} reconnect btn"),
                     has_btn,
                     expect_reconnect_btn,
-                )?;
-                same(
+                ) {
+                    capture_err = Some(err);
+                    break 'sizes;
+                }
+                if let Err(err) = same(
                     &format!("{stage} {width}x{height} {theme} offline hint"),
                     has_hint,
                     expect_offline_hint,
-                )?;
-                same(
+                ) {
+                    capture_err = Some(err);
+                    break 'sizes;
+                }
+                if let Err(err) = same(
                     &format!("{stage} {width}x{height} {theme} no duplicate retry-server-btn"),
                     has_dup,
                     false,
-                )?;
+                ) {
+                    capture_err = Some(err);
+                    break 'sizes;
+                }
                 for p in bytes.chunks_exact_mut(4) {
                     p.swap(0, 2);
                 }
                 let name = format!("conn-{stage}-{width}x{height}-{theme}");
-                image::save_buffer(
+                if let Err(err) = image::save_buffer(
                     folder.join(format!("{name}.png")),
                     &bytes,
                     w,
                     h,
                     image::ColorType::Rgba8,
                 )
-                .map_err(|err| err.to_string())?;
-                std::fs::write(
+                .map_err(|err| err.to_string())
+                {
+                    capture_err = Some(err);
+                    break 'sizes;
+                }
+                if let Err(err) = std::fs::write(
                     folder.join(format!("{name}.json")),
                     serde_json::to_vec(&rows).map_err(|err| err.to_string())?,
                 )
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| err.to_string())
+                {
+                    capture_err = Some(err);
+                    break 'sizes;
+                }
                 println!("CONN_FRAME {name} {w}x{h}");
             }
         }
@@ -418,6 +464,9 @@ async fn capture_connection_frames(
             .update(screen.cx, |_, w, _| w.resize(original))
             .map_err(|err| err.to_string())?;
         screen.draw()?;
+        if let Some(err) = capture_err {
+            return Err(err);
+        }
         Ok(())
     }
 }
