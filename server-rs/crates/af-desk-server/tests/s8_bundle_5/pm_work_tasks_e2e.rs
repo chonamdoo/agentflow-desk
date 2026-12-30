@@ -172,7 +172,7 @@ case "${1:-}" in
   abort)
     if [ "${2:-}" = "--request" ] && [ -n "${3:-}" ]; then
       python3 - "$root" "$3" <<'PY'
-import json, pathlib, sys
+import json, os, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 req_id = sys.argv[2]
 for name in ("project-board.json", "board.json"):
@@ -192,7 +192,7 @@ for name in ("project-board.json", "board.json"):
         board = proj.get("board")
         if isinstance(board, dict) and isinstance(board.get("requests"), list):
             patch(board["requests"])
-    pending = path.with_suffix(".abort-part")
+    pending = path.with_suffix(f".{os.getpid()}.abort-part")
     pending.write_text(json.dumps(data))
     pending.replace(path)
 PY
