@@ -819,16 +819,6 @@ const BOT_WORKSPACE_COMMANDS: ReadonlyArray<BotSlashEntry> = [
     kind: "command",
   },
   {
-    name: "pause",
-    description: "이 봇의 자동 실행을 멈춥니다",
-    kind: "command",
-  },
-  {
-    name: "resume",
-    description: "멈춘 봇을 다시 켭니다",
-    kind: "command",
-  },
-  {
     name: "skills",
     description: "현재 봇에서 사용할 수 있는 스킬 목록을 확인합니다",
     kind: "command",
@@ -934,7 +924,7 @@ function ComposerVoiceSlot(props: Parameters<typeof ActiveComposerVoiceSlot>[0])
 
 function isPausedAllowedLocalCommand(prompt: string): boolean {
   const token = prompt.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? "";
-  return token === "/resume" || token === "/status" || token === "/skills";
+  return token === "/status" || token === "/skills";
 }
 
 const BOT_BUILTIN_SKILLS: ReadonlyArray<BotSlashEntry> = [
@@ -2105,6 +2095,32 @@ export function BotWorkspace({
     panel
       ?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
       ?.focus({ preventScroll: true });
+  };
+  const openBotSettings = (fromMenu = false) => {
+    const focusAndScroll = () => {
+      scrollInspectorTarget('[data-testid="inspector-toggle-bot-state"]');
+      const panel = inspectorRef.current;
+      if (!panel) return;
+      const target = panel.querySelector<HTMLElement>('[data-testid="inspector-toggle-bot-state"]');
+      const canFocusTarget = target && !(target instanceof HTMLButtonElement && target.disabled);
+      const focusEl =
+        (canFocusTarget ? target : null) ??
+        panel.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+      focusEl?.focus({ preventScroll: true });
+    };
+    if (fromMenu && onBeforeOpenOverlay) {
+      onBeforeOpenOverlay(focusAndScroll);
+      flushSync(() => {
+        setInspectorOpen(true);
+        setInspectorTab("overview");
+      });
+      return;
+    }
+    flushSync(() => {
+      setInspectorOpen(true);
+      setInspectorTab("overview");
+    });
+    focusAndScroll();
   };
   const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
   const [workflowsDisclosureOpen, setWorkflowsDisclosureOpen] = useState(false);
@@ -4801,16 +4817,6 @@ export function BotWorkspace({
     const live = useBotDraftStore.getState().readDraft(activeHandle);
     if (live?.text !== runPrompt || live.attachments !== botFiles) return;
     const commandToken = trimmed.split(/\s+/, 1)[0]?.toLowerCase() ?? "";
-    if (commandToken === "/pause") {
-      onToggleBotState?.(activeBot.botId, "paused");
-      clearRunPromptInput();
-      return;
-    }
-    if (commandToken === "/resume") {
-      onToggleBotState?.(activeBot.botId, "active");
-      clearRunPromptInput();
-      return;
-    }
     if (commandToken === "/status") {
       setInspectorOpen(true);
       setInspectorTab("overview");
@@ -5103,11 +5109,7 @@ export function BotWorkspace({
         ) : null}
         <DropdownMenuItem
           onSelect={() => {
-            flushSync(() => {
-              setInspectorOpen(true);
-              setInspectorTab("overview");
-            });
-            scrollInspectorTarget('[data-testid="inspector-toggle-bot-state"]');
+            openBotSettings(true);
           }}
         >
           봇 설정
@@ -5571,11 +5573,7 @@ export function BotWorkspace({
                     size="sm"
                     data-testid="bot-guidance-settings-btn"
                     onClick={() => {
-                      flushSync(() => {
-                        setInspectorOpen(true);
-                        setInspectorTab("overview");
-                      });
-                      scrollInspectorTarget('[data-testid="inspector-toggle-bot-state"]');
+                      openBotSettings(false);
                     }}
                     className="max-md:min-h-[var(--sz-control-lg)]"
                   >
@@ -6746,7 +6744,7 @@ export function BotWorkspace({
                         }
                         placeholder={
                           activeBot.status === "paused"
-                            ? "이 봇이 멈췄습니다. /resume 으로 다시 켤 수 있습니다."
+                            ? "이 봇이 멈췄습니다. 봇 설정에서 다시 켤 수 있습니다."
                             : `${activeBot.name}에게 바로 말해보세요… (Enter 전송 · Shift+Enter 줄바꿈)`
                         }
                         className="message-body keep min-w-0 flex-1 disabled:opacity-45 [@container_writing_(width<=556px)]:min-h-[max(var(--sz-control-lg),2lh)]"
