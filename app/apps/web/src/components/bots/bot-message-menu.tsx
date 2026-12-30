@@ -51,7 +51,6 @@ export function BotMessageMenu({
       open
       x={target.x}
       y={target.y}
-      header={{ title: target.sender, subtitle: target.messageId }}
       entries={[
         { kind: "group", label: t("bots.menu.message") },
         ...(target.selection

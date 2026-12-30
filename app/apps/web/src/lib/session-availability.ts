@@ -5,6 +5,7 @@ import {
   type Session,
 } from "@codeden/contracts";
 import { isReview, isSideChat } from "@/lib/fork-origin";
+import { t } from "@/lib/i18n";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useProject } from "./queries";
 
@@ -78,7 +79,7 @@ export function handoffBlocked(
   if (canStop(session)) return "Wait for the running turn to finish";
   if (NOT_STARTED.has(session.status)) return "The session hasn't started yet";
   if (!session.branch) return "Only sessions on a git branch can be handed off";
-  if (turns === 0) return "Nothing to hand off yet";
+  if (turns === 0) return t("sessionAvailability.nothingToHandOff");
   return null;
 }
 
@@ -125,7 +126,7 @@ export function reviewBlocked(
   if (canStop(session)) return "Wait for the running turn to finish";
   if (NOT_STARTED.has(session.status)) return "The session hasn't started yet";
   if (!session.branch) return "Only sessions on a git branch can be reviewed";
-  if (turns === 0) return "No changes to review yet";
+  if (turns === 0) return t("sessionAvailability.noChangesToReview");
   return null;
 }
 
