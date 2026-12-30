@@ -281,7 +281,7 @@ case "$cmd" in
     ;;
   state-root)
     state="$root/state-root"
-    if [ -f "$root/logs/hold-host" ] && [ "$PWD" -ef "$root/alpha" ]; then
+    if [ -f "$root/logs/hold-host" ] && [ . -ef "$root/alpha" ]; then
       state="$root/pm-start"
     fi
     printf '{"resolved":"%s","source":"env"}\n' "$state"
