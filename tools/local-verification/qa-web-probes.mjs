@@ -430,7 +430,9 @@ export function designCatalogProbes({ root, scratch, scratchFor, changes = [] })
       check(realpathSync(join(folder, path)).startsWith(base + sep), 'design_path_escape')
     }
     const temp = scratchFor ? scratchFor('design-catalog-' + mode) : scratch
-    const { stdout } = await execFileAsync(process.execPath, [join(folder, 'check-feature-links.mjs'), mode, query], {
+    const argv = [join(folder, 'check-feature-links.mjs'), mode]
+    if (query !== '') argv.push(query)
+    const { stdout } = await execFileAsync(process.execPath, argv, {
       cwd: base, env: playwrightEnv(temp), signal, timeout: 360_000
     })
     return JSON.parse(stdout)
@@ -443,6 +445,12 @@ export function designCatalogProbes({ root, scratch, scratchFor, changes = [] })
       run: async signal => {
         if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/composer\.(css|js)$/.test(file)))) {
           await run('sizes', signal)
+        }
+        if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/thread-approvals\.(css|js)$/.test(file)))) {
+          await run('approvals', signal)
+        }
+        if (changes.some(({ path, oldPath }) => [path, oldPath].some(file => /^docs\/design\/nara\/popup-menus\.(css|js)$/.test(file)))) {
+          await run('focused', signal, 'menus')
         }
         return run('focused', signal)
       }

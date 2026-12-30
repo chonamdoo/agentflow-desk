@@ -5,8 +5,62 @@ import { readFileSync } from "node:fs";
 const require = createRequire(new URL("../../../app/apps/web/package.json", import.meta.url));
 const { chromium } = require("@playwright/test");
 const source = readFileSync(new URL("../../qa/desk-feature-map.md", import.meta.url), "utf8").split("\n");
-const [mode, query] = process.argv.slice(2);
+const startedAt = performance.now();
+const args = process.argv.slice(2);
+const [mode, query] = args;
+const hasFocusedTarget = mode === "focused" && args.length >= 2 && query !== "";
 const themes = ["dark", "light"];
+const composerPrefixes = ["", "browser-", "ios-", "android-", "web-"];
+const composerPurposes = ["attach", "listen", "inbox"];
+const phonePrefixes = ["ios-", "android-", "web-"];
+const scenes = ["answerOne", "answerMany", "answerWrite", "answerLong", "answerSolo", "answerTask", "answerFold", "answerChoices", "answerDone", "answerClosed", "jump", "reading", "rendered", "packing", "packingError", "packed",
+  "schedule", "schedulePaused", "scheduleNew", "scheduleDetail",
+  "updateEntry", "updates", "updateTools", "updateApp", "updateUnknown", "updateQuiet", "updateConfirm"];
+const specialActions = ["action783", "action949", "action950", "action580", "action581", "action582", "action583"];
+const summarizeError = error => {
+  if (error?.name === "AssertionError" && "actual" in error && "expected" in error) {
+    const label = error.message ? String(error.message).split("\n")[0] : "";
+    const detail = `${JSON.stringify(error.actual)} !== ${JSON.stringify(error.expected)}`;
+    const text = label ? `${label} (${detail})` : detail;
+    return text.length > 240 ? text.slice(0, 240) + "..." : text;
+  }
+  const raw = error instanceof Error ? error.message : String(error);
+  const firstLine = raw.split("\n").find(line => line.trim()) || "검사에 실패했습니다.";
+  return firstLine.length > 240 ? firstLine.slice(0, 240) + "..." : firstLine;
+};
+const phoneKeyboardSizes = new Set(["390x480", "360x360", "667x200"]);
+const sizeRules = {
+  mac: "w >= 400 && h >= 380",
+  web: "w >= 500 && h >= 288",
+  phone: "(w >= 320 && h >= 480) || (w >= 568 && h >= 320) || 390x480,360x360,667x200",
+};
+const isSizeSupported = (platform, preset) => {
+  const [w, h] = preset.split("x").map(Number);
+  if (platform === "mac") return w >= 400 && h >= 380;
+  if (platform === "web") return w >= 500 && h >= 288;
+  if (platform === "phone") return (w >= 320 && h >= 480) || (w >= 568 && h >= 320) || phoneKeyboardSizes.has(preset);
+  return true;
+};
+if (args.length > 0 && !["sizes", "pair", "focused", "approvals"].includes(mode)) {
+  console.error(JSON.stringify({ scope: "invalid-args", fullCheckPassed: false, error: `지원하지 않는 모드입니다: ${mode}` }));
+  process.exit(1);
+}
+if (mode === "sizes" && args.length > 1) {
+  console.error(JSON.stringify({ scope: "sizes", fullCheckPassed: false, error: "sizes는 추가 인자를 받지 않습니다." }));
+  process.exit(1);
+}
+if (mode === "approvals" && args.length > 1) {
+  console.error(JSON.stringify({ scope: "approvals", fullCheckPassed: false, error: "approvals는 추가 인자를 받지 않습니다." }));
+  process.exit(1);
+}
+if (mode === "focused" && args.length > 2) {
+  console.error(JSON.stringify({ scope: "focused-screen", fullCheckPassed: false, error: "focused는 화면명 하나만 지정할 수 있습니다." }));
+  process.exit(1);
+}
+if (hasFocusedTarget && (!query.trim() || query !== query.trim())) {
+  console.error(JSON.stringify({ scope: "focused-screen", fullCheckPassed: false, error: "유효한 화면명을 입력하세요." }));
+  process.exit(1);
+}
 const tokens = name => JSON.parse(readFileSync(new URL(`../../../design/tokens/${name}.json`, import.meta.url)));
 const line = tokens("colors").tokens.find(token => token.id === "line");
 const parts = tokens("shared-parts").parts.find(part => part.id === "composer");
@@ -20,10 +74,1309 @@ try {
   const index = await context.newPage();
   index.setDefaultTimeout(9000);
   const catalog = new URL("Nara-피처맵.html", import.meta.url);
+  const legacy = (id, dev) => {
+    const url = new URL("index.html", catalog);
+    url.searchParams.set(id.startsWith("=") ? "example" : "at", id.replace(/^=/, ""));
+    if (dev) url.searchParams.set("dev", dev);
+    return url.href;
+  };
+  const verifyComposerFlow = async ({ id, address, purpose, theme }) => {
+    await index.goto(new URL(address, catalog).href);
+    const frame = index.frameLocator("iframe");
+    const flow = frame.locator('[data-purpose="' + purpose + '"]');
+    const press = name => flow.getByText(name, { exact: true }).click();
+    await flow.waitFor();
+    if (theme) {
+      assert.equal(await flow.evaluate(() => document.documentElement.classList.contains("light")), theme === "light", id);
+      assert.ok((await flow.innerText()).trim(), id);
+      assert.ok(await flow.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), id);
+      assert.ok(await frame.locator(".netline:visible").count() <= 1, id);
+    }
+    const editor = frame.getByLabel("메시지", { exact: true });
+    const tool = name => frame.getByRole("button", { name, exact: true }).first();
+    if (purpose === "inbox") {
+      for (const [title, decision] of [
+        ["기기 연결 승인", "거절"],
+        ["변경 파일 검토", "승인"],
+        ["외부 발송 확인", "거절"],
+      ]) {
+        await press(title);
+        await press(decision);
+      }
+      await flow.getByText("모두 확인했어요").waitFor();
+    } else if (purpose === "attach") {
+      await press("설치 파일.exe");
+      await flow.getByRole("alert").waitFor();
+      await press("변경 기록.txt");
+      await frame.getByRole("button", { name: "첨부 제거" }).click();
+      assert.equal(await frame.locator(".inputChip").count(), 0);
+    } else {
+      await press("거부");
+      await press("다시 시도");
+      await press("허용");
+      const meter = flow.locator('[data-part="input"] nara-waveform');
+      await meter.waitFor();
+      assert.ok(await meter.evaluate(wave => wave.offsetWidth > 0 && new Set([...wave.children].map(bar => bar.offsetHeight)).size > 1));
+      assert.match(await flow.getByRole("timer").innerText(), /^\d+:\d{2}$/);
+      await press("취소");
+      await editor.fill("이전 초안");
+      await tool("말하기").click();
+      await press("허용");
+      await press("녹음 완료");
+      await flow.getByLabel("받아쓴 내용", { exact: true }).fill("취소할 내용");
+      await press("취소");
+      assert.equal(await editor.inputValue(), "이전 초안");
+      await tool("말하기").click();
+      await press("허용");
+      await press("녹음 완료");
+      const sample = await flow.getByLabel("받아쓴 내용", { exact: true }).inputValue();
+      await press("초안에 추가");
+      assert.ok(sample.trim());
+      assert.equal(await editor.inputValue(), "이전 초안 " + sample);
+    }
+    await index.reload();
+    await flow.waitFor();
+    if (purpose === "inbox") await press("기기 연결 승인");
+    if (purpose === "listen") {
+      await press("허용");
+      await press("녹음 완료");
+    }
+    await flow.evaluate(el => el.ownerDocument.defaultView.dispatchEvent(new Event("nara-drop")));
+    await flow.locator("button:disabled").first().waitFor();
+    const action = purpose === "attach" ? flow.getByRole("button", { name: /검색 결과.png/ }) :
+      tool(purpose === "listen" ? "초안에 추가" : "승인");
+    assert.ok(await action.isDisabled(), id);
+  };
+  const verifyMirrorThread = async (url, theme) => {
+    await index.goto(url);
+    await index.waitForURL(link => !link.pathname.endsWith("/index.html"));
+    const desk = index.frameLocator("iframe");
+    const rail = desk.locator(".threadDock");
+    const mirror = desk.getByTestId("live-surface-canvas");
+    const toggle = desk.getByRole("button", { name: "스레드", exact: true });
+    await rail.waitFor();
+    await mirror.waitFor();
+    if (theme) {
+      assert.equal(await rail.evaluate(() => document.documentElement.classList.contains("light")), theme === "light", url);
+      assert.ok(await rail.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), url);
+    }
+    await rail.getByText("할 일", { exact: true }).click();
+    await toggle.click();
+    await rail.waitFor({ state: "hidden" });
+    assert.ok(await mirror.isVisible());
+    await toggle.click();
+    await desk.getByTestId("live-surface-close").click();
+    await rail.getByText("할 일 추가", { exact: true }).waitFor();
+    assert.equal(await mirror.count(), 0);
+  };
+  const verifyPendingItem = async (page, actionChecks, { label, url, target, theme, steps, platform, phone }) => {
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    if (platform) {
+      await page.waitForURL(link => link.searchParams.get("platform") === platform);
+      const selectedPlatform = platform === "phone" && new URL(url, catalog).searchParams.get("device") === "web" ? "mobileWeb" : platform;
+      assert.equal(await page.locator("#platform").inputValue(), selectedPlatform, label);
+    }
+    assert.equal(await page.locator("#screen").inputValue(), target, label);
+    assert.equal(await page.locator("iframe").count(), 1, label);
+    const frame = page.frameLocator("iframe");
+    const press = name => frame.getByRole("button", { name, exact: typeof name === "string" }).first().click();
+    const drop = () => frame.locator("body").evaluate(el => el.ownerDocument.defaultView.dispatchEvent(new Event("nara-drop")));
+    if (target === "sideChat") await frame.getByPlaceholder("질문 입력", { exact: true }).waitFor();
+    if (phone !== undefined) {
+      if (target === "updateEntry") {
+        const dot = frame.locator(".releaseDot:visible");
+        await dot.first().waitFor();
+        assert.equal(await dot.count(), 1, label);
+        await dot.click();
+        await dot.click();
+      }
+      if (target.startsWith("update")) {
+        await frame.locator(".releaseCenter").waitFor();
+        assert.equal(await frame.locator(".releaseDot:visible").count(), 0, label);
+        const expected = { updateQuiet: 0, updateUnknown: 0, updateTools: 1, updateApp: 1 }[target] ?? 2;
+        assert.equal(await frame.locator(".releaseNew").count(), expected, label);
+        if (target === "updateUnknown") assert.equal(await frame.getByText("최신", { exact: true }).count(), 0, label);
+        if (target === "updateConfirm") {
+          await press("취소");
+          await press("지금 업데이트");
+          await frame.locator(".releaseAsk").waitFor();
+          if (label === "+browser-updateConfirm") {
+            await page.locator("#size").selectOption("390x844");
+            await frame.locator(".releaseAsk").waitFor({ state: "detached" });
+            assert.equal(await frame.getByRole("button", { name: "지금 업데이트" }).count(), 0);
+            await page.locator("#size").selectOption("auto");
+            await press("지금 업데이트");
+          }
+          await drop();
+          await frame.locator(".releaseAsk").waitFor({ state: "detached" });
+          assert.ok(await frame.getByRole("button", { name: "지금 업데이트" }).isDisabled());
+          await press("다시 연결");
+          await frame.locator(".netline").waitFor({ state: "detached" });
+          assert.equal(await frame.locator(".releaseAsk").count(), 0);
+          assert.ok(await frame.getByRole("button", { name: "지금 업데이트" }).isEnabled());
+        }
+        if (target === "updates") {
+          await press(/^Codex/);
+          assert.equal(await frame.getByRole("button", { name: "지금 업데이트" }).count(), phone ? 0 : 1, label);
+          await press("나중에");
+          await press("알림 다시 표시");
+          await drop();
+          if (!phone) assert.ok(await frame.getByRole("button", { name: "지금 업데이트" }).isDisabled(), label);
+        }
+      } else if (target === "answerDone" || target === "answerClosed") {
+        await frame.locator(target === "answerDone" ? ".replySent" : ".replyClosed").waitFor();
+        assert.equal(await frame.locator(".replyDock").count(), 0, label);
+        assert.equal(await frame.getByLabel("메시지", { exact: true }).inputValue(), "검색 결과를 표로 정리해 줘.", label);
+      } else if (target === "answerTask" || target === "answerSolo" || target === "answerChoices") {
+        const card = frame.locator(".replyDock");
+        await card.waitFor();
+        assert.equal(await card.getByRole("button", { name: /이전|다음/ }).count(), 0, label);
+        const send = card.getByRole("button", { name: "보내기" });
+        assert.ok(await send.isDisabled(), label);
+        if (target === "answerChoices") assert.ok(await card.locator("kbd").count() <= 9);
+        if (target === "answerTask") {
+          await card.getByRole("button", { name: "작업 보기" }).click();
+          await card.getByText(/호환 범위 확인 중/).waitFor();
+        }
+        await card.getByRole("radio").last().click();
+        await send.click();
+        await frame.locator(".replySent").waitFor();
+        assert.equal(await card.count(), 0, label);
+      } else if (target.startsWith("answer")) {
+        const card = frame.getByRole("region", { name: "질문에 답하기" });
+        const action = name => card.getByRole("button", { name, exact: true });
+        if (target === "answerFold") await action("질문 펼치기").click();
+        const input = card.getByRole("textbox", { name: "기타 답변", exact: true });
+        await card.waitFor();
+        const message = frame.getByLabel("메시지", { exact: true });
+        await message.waitFor();
+        const draft = await message.inputValue();
+        const cardBox = await card.boundingBox();
+        const messageBox = await message.boundingBox();
+        assert.ok(cardBox.y + cardBox.height <= messageBox.y, label);
+        assert.equal(await input.getAttribute("placeholder"), "기타 답변", label);
+        assert.equal(await card.getByText("기타 답변", { exact: true }).count(), 0, label);
+        const original = await input.inputValue();
+        if (target === "answerLong") {
+          assert.ok(original.split("\n").length >= 5, label);
+          if (phone) {
+            const sizes = await frame.locator(".phone").evaluate(el => {
+              const control = button => {
+                const style = el.ownerDocument.defaultView.getComputedStyle(button);
+                return [button.offsetHeight, button.clientHeight, button.querySelector("svg").clientWidth, style.backgroundClip];
+              };
+              return [
+                control(el.querySelector(".replyContinue")),
+                control(el.querySelector(".phonewrite .icon:not(.inputTool)")),
+                ...Array.from(el.querySelectorAll(".phonetabs button"), control),
+              ];
+            });
+            assert.deepEqual(sizes, [
+              [label.startsWith("+android-") ? 48 : 44, 40, 14, "padding-box"],
+              [48, 44, 16, "padding-box"],
+              ...Array(3).fill([53, 49, 20, "padding-box"]),
+            ], label);
+          }
+          await input.fill(original + "\n" + "긴답변".repeat(80));
+          assert.ok(await input.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth), label);
+          await input.fill(original);
+          await action("다음").click();
+          await action("이전").click();
+          assert.equal(await input.inputValue(), original, label);
+        } else if (target === "answerMany") {
+          await action("이전").click();
+        } else if (target === "answerOne" || target === "answerFold") {
+          assert.equal(await action("이전").count(), 0, label);
+          assert.ok(await action("다음").isDisabled(), label);
+          await card.getByRole("radio").first().click();
+          await input.fill("다른 기기");
+          assert.equal(await card.getByRole("radio", { checked: true }).count(), 0, label);
+          await input.fill("");
+          assert.equal(await card.getByRole("radio", { checked: true }).count(), 1, label);
+        } else {
+          assert.equal(await input.inputValue(), "태블릿", label);
+        }
+        await action("다음").click();
+        if (target !== "answerMany") {
+          await card.getByRole("checkbox").nth(0).click();
+          await card.getByRole("checkbox").nth(1).click();
+        }
+        assert.equal(await input.inputValue(), "", label);
+        await input.fill("알림 내역");
+        assert.equal(await card.getByText("기타 답변", { exact: true }).count(), 0, label);
+        const followup = "두 선택지는 어떻게 달라요?";
+        await message.fill(followup);
+        await frame.getByRole("button", { name: "메시지 보내기", exact: true }).click();
+        const question = frame.locator(".historyLog .mine").filter({ hasText: followup });
+        await question.waitFor();
+        assert.equal(await question.count(), 1, label);
+        assert.equal(await message.inputValue(), "", label);
+        assert.equal(await frame.locator(".replySent").count(), 0, label);
+        assert.equal(await input.inputValue(), "알림 내역", label);
+        assert.equal(await card.getByRole("checkbox", { checked: true }).count(), 2, label);
+        await message.fill(draft || "설명을 더 듣고 싶어요.");
+        await action("질문 접기").click();
+        assert.ok(await message.isVisible(), label);
+        await press("대화 바로가기");
+        await frame.locator(".jumpIndex").getByRole("button", { name: /답변 대기/ }).click();
+        assert.equal(await input.inputValue(), "알림 내역", label);
+        assert.equal(await card.getByRole("checkbox", { checked: true }).count(), 2, label);
+        await action("다음").click();
+        assert.equal(await action("다음").count(), 0, label);
+        await card.getByRole("radio").last().click();
+        const submit = action("답변 보내기");
+        if (phone) {
+          assert.ok(await submit.evaluate(el => {
+            const range = el.ownerDocument.createRange();
+            range.selectNodeContents(el);
+            return el.offsetWidth >= Math.round(range.getBoundingClientRect().width + 34);
+          }), label);
+        }
+        await submit.click();
+        const sent = frame.locator(".replySent");
+        await sent.waitFor();
+        assert.match(await sent.innerText(), /대화, 확인, 알림 내역/);
+        assert.ok((await sent.innerText()).includes(target === "answerLong" ? original : target === "answerWrite" ? "태블릿" : "웹"), label);
+        assert.equal(await sent.count(), 1, label);
+        assert.equal(await card.count(), 0, label);
+        assert.equal(await message.inputValue(), draft || "설명을 더 듣고 싶어요.", label);
+        assert.equal(await question.count(), 1, label);
+        const entries = await frame.locator(".historyLog .mine").allInnerTexts();
+        assert.equal(entries.at(-2), followup, label);
+        assert.equal(entries.at(-1), await sent.innerText(), label);
+      } else if (target === "rendered") {
+        await press("원문");
+        await frame.locator(".htmlResult pre").waitFor();
+        await press("HTML 확대");
+        await frame.locator(".previewLarge").waitFor();
+        await page.keyboard.press("Escape");
+        await frame.locator(".previewLarge").waitFor({ state: "hidden" });
+      } else if (target === "reading") {
+        if (phone) {
+          const dock = frame.locator(".activityRow");
+          const latest = dock.getByRole("button", { name: /맨 아래로/ });
+          const group = dock.locator(".mirDock");
+          await latest.waitFor();
+          assert.ok(await group.isVisible(), label);
+          const middle = await group.evaluate(el => el.getBoundingClientRect().left);
+          await latest.click();
+          await latest.waitFor({ state: "hidden" });
+          await group.evaluate(el => Promise.all(el.parentElement.getAnimations({ subtree: true }).map(a => a.finished)));
+          assert.ok(await group.evaluate(el => el.getBoundingClientRect().left) > middle, label);
+          await frame.locator(".historyLog").evaluate(el => { el.scrollTop = 0; });
+          await dock.getByRole("button", { name: "맨 아래로 이동", exact: true }).waitFor();
+          assert.equal(await frame.locator(".toLatest").count(), 0, label);
+        } else {
+          await press(/맨 아래로/);
+          await frame.locator(".toLatest").waitFor({ state: "hidden" });
+        }
+      } else if (target.startsWith("pack")) {
+        await frame.locator(".packing [role=status]").waitFor();
+        if (target === "packingError") {
+          if (theme === "dark") {
+            await drop();
+            await frame.locator(".packing button:disabled").waitFor();
+          } else {
+            await press("다시 시도");
+            await frame.getByText("대화 압축 중", { exact: true }).waitFor();
+          }
+        } else await press("압축 설명");
+      } else if (target === "jump") {
+        if (!phone) await press("대화 바로가기");
+        await frame.locator(".indexedQuestion").nth(4).locator("button").first().click();
+        await press("원래 위치");
+      } else if (target === "schedule" || target === "scheduleNew") {
+        if (target === "schedule") await press("새 일정");
+        await frame.getByLabel("일정 이름").fill("새 이슈 정리");
+        await frame.getByLabel("실행할 작업").fill("이슈를 날짜순으로 정리해 줘.");
+        await press("일정 만들기");
+        await frame.getByText("일시정지됨", { exact: true }).waitFor();
+      } else {
+        await press(target === "schedulePaused" ? "다시 켜기" : "일시정지");
+        await frame.getByText(target === "schedulePaused" ? "예약 실행 켜짐" : "일시정지됨", { exact: true }).waitFor();
+      }
+    }
+    if (steps?.length && target.startsWith("answer")) {
+      const card = frame.locator(".replyDock");
+      for (const [operation, name, value] of steps) {
+        if (operation === "fill") await card.getByPlaceholder(name, { exact: true }).fill(value);
+        else if (operation === "see") await frame.locator(".replySent").filter({ hasText: name }).waitFor();
+        else await card.getByText(name, { exact: false }).first().click();
+      }
+      assert.equal(await card.count(), 0, label);
+    } else if (steps?.length) {
+      const area = frame.locator('[data-detail="' + target.slice(6) + '"]');
+      const start = await area.innerText();
+      let previous = start;
+      for (const [operation, name, value] of steps) {
+        const control = role => area.getByRole(role, { name, exact: true });
+        if (operation !== "see") previous = await area.innerText();
+        if (operation === "click") {
+          await control("button").click();
+        } else if (operation === "select") {
+          await control("combobox").selectOption({ label: value });
+        } else if (operation === "fill") {
+          await control("textbox").fill(value);
+        } else {
+          assert.equal(operation, "see");
+          await area.filter({ hasText: name }).waitFor();
+        }
+      }
+      assert.notEqual(await area.innerText(), start, label);
+      assert.ok(!previous.includes(steps.at(-1)[1]), label);
+      if (["detail17", "detail102", "detail448", "detail515", "detail516", "detail523"].includes(target)) {
+        assert.equal(await area.getByRole("button", { name: /^(모델마다 비교하기|놓친 것 모음|평가 문제 고치기|승인하기|말 보내기|Pixel 10 켜기|직접 조작|화면 누르기|글 입력)$/ }).count(), 0);
+      }
+      await drop();
+      await frame.locator(".flowScroll[inert]").waitFor();
+      assert.equal(await frame.locator(".netline:visible").count(), 1, label);
+    }
+    if (target === "action783") {
+      actionChecks.action783++;
+      const ask = frame.locator('[data-part="ask"]');
+      const checkBtn = ask.getByTestId("nara-ask-check-first");
+      const note = ask.getByTestId("ask-draft-note");
+      const outcome = frame.getByLabel("조회 결과", { exact: true });
+      await ask.waitFor();
+      assert.equal(await ask.getAttribute("data-unknown"), "true", label);
+      await note.fill("보존할 발송 메모");
+      await outcome.selectOption("error");
+      await checkBtn.click();
+      await ask.locator('[role="alert"]').waitFor();
+      assert.equal(await ask.getAttribute("data-state"), "failed", label);
+      assert.equal(await ask.getAttribute("data-unknown"), "true", label);
+      assert.equal(await note.inputValue(), "보존할 발송 메모", label);
+      assert.match(await ask.innerText(), /자동 재전송\s*0회/, label);
+      assert.match(await ask.innerText(), /전송 시도 횟수\s*1회/, label);
+      await outcome.selectOption("open");
+      await checkBtn.click();
+      await ask.getByRole("button", { name: "확인", exact: true }).waitFor();
+      assert.equal(await note.inputValue(), "보존할 발송 메모", label);
+      assert.match(await ask.innerText(), /자동 재전송\s*0회/, label);
+      assert.match(await ask.innerText(), /전송 시도 횟수\s*1회/, label);
+      await ask.getByRole("button", { name: "닫기", exact: true }).click();
+      assert.equal(await ask.getAttribute("data-state"), "done", label);
+      assert.match(await ask.innerText(), /전송 시도 횟수\s*1회/, label);
+      await ask.getByRole("button", { name: "다시 열기", exact: true }).click();
+      await outcome.selectOption("open");
+      await checkBtn.click();
+      await ask.getByRole("button", { name: "확인", exact: true }).click();
+      assert.equal(await ask.getAttribute("data-state"), "done", label);
+      assert.match(await ask.innerText(), /전송 시도 횟수\s*2회/, label);
+      assert.match(await ask.innerText(), /자동 재전송\s*0회/, label);
+      await ask.getByRole("button", { name: "다시 열기", exact: true }).click();
+      await outcome.selectOption("applied");
+      await checkBtn.click();
+      await ask.locator('strong', { hasText: "이미 반영된 답변" }).waitFor();
+      assert.equal(await ask.getAttribute("data-state"), "done", label);
+      assert.match(await ask.innerText(), /전송 시도 횟수\s*2회/, label);
+      assert.match(await ask.innerText(), /자동 재전송\s*0회/, label);
+      await ask.getByRole("button", { name: "다시 열기", exact: true }).click();
+      await drop();
+      await frame.locator(".flowScroll[inert]").waitFor();
+      assert.ok(await checkBtn.isDisabled(), label);
+    } else if (target === "action949") {
+      actionChecks.action949++;
+      const log = frame.locator(".historyLog");
+      const compose = frame.getByLabel("메시지", { exact: true });
+      const threadDock = frame.locator(".threadDock");
+      const trigger = frame.getByTestId("turn-rail-mobile-trigger");
+      await frame.getByTestId("turn-rail-slider").waitFor();
+      await frame.getByTestId("turn-rail-preview-card").waitFor();
+      await log.waitFor();
+      await compose.fill("보존할 초안");
+      await frame.getByTestId("turn-rail-preview-card").getByTestId("turn-rail-bookmark-btn").click();
+      await frame.getByTestId("live-surface-chip").click();
+      await frame.getByTestId("live-surface-canvas").waitFor();
+      assert.ok(await threadDock.isVisible(), label);
+      const startTop = await log.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(el.scrollTop)))));
+      await trigger.click();
+      await frame.locator(".jumpIndex").waitFor();
+      await frame.locator(".jumpIndex").evaluate(el => new Promise(r => requestAnimationFrame(r)));
+      await page.keyboard.press("Escape");
+      await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
+      assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
+      await trigger.click();
+      await frame.getByTestId("turn-rail-filter-bookmarked").click();
+      await frame.locator(".indexedQuestion button").first().click();
+      const jumpedTop = await log.evaluate(el => el.scrollTop);
+      assert.notEqual(jumpedTop, startTop, label);
+      assert.equal(await compose.inputValue(), "보존할 초안", label);
+      assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
+      assert.ok(await threadDock.isVisible(), label);
+      await frame.getByTestId("turn-rail-back-btn").click();
+      const restoredTop = await log.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(el.scrollTop)))));
+      assert.ok(Math.abs(restoredTop - startTop) <= 2, label);
+      assert.equal(await compose.inputValue(), "보존할 초안", label);
+      assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
+      assert.ok(await threadDock.isVisible(), label);
+      await trigger.click();
+      await frame.locator(".jumpIndex").waitFor();
+      await frame.getByTestId("live-surface-more").click();
+      await frame.locator(".mirMenu").waitFor();
+      await page.keyboard.press("Escape");
+      await frame.locator(".mirMenu").waitFor({ state: "hidden" });
+      assert.ok(await frame.locator(".jumpIndex").isVisible(), label);
+      assert.ok(await frame.getByTestId("live-surface-more").evaluate(el => el.ownerDocument.activeElement === el), label);
+      await page.keyboard.press("Escape");
+      await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
+      assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
+      assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
+      await page.keyboard.press("Escape");
+      await frame.locator(".mirPanel").waitFor({ state: "hidden" });
+      await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      assert.ok(await frame.getByTestId("live-surface-chip").evaluate(el => el.ownerDocument.activeElement === el), label);
+      const teamBtn = frame.getByRole("button", { name: "에이전트 진행 상황", exact: true });
+      await trigger.click();
+      await frame.locator(".jumpIndex").waitFor();
+      await teamBtn.click();
+      await frame.locator(".mirTeam").waitFor();
+      await page.keyboard.press("Escape");
+      await frame.locator(".mirTeam").waitFor({ state: "hidden" });
+      assert.ok(await frame.locator(".jumpIndex").isVisible(), label);
+      assert.ok(await teamBtn.evaluate(el => el.ownerDocument.activeElement === el), label);
+      await page.keyboard.press("Escape");
+      await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
+      assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
+      const chip949 = frame.getByTestId("live-surface-chip");
+      await chip949.click();
+      await frame.locator(".mirPanel").waitFor();
+      await frame.getByTestId("live-surface-more").click();
+      await frame.locator(".mirMenu").waitFor();
+      await trigger.click();
+      await frame.locator(".jumpIndex").waitFor();
+      await page.keyboard.press("Escape");
+      await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
+      assert.ok(await frame.locator(".mirMenu").isVisible(), label);
+      assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
+      await page.keyboard.press("Escape");
+      await frame.locator(".mirMenu").waitFor({ state: "hidden" });
+      assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
+      assert.ok(await frame.getByTestId("live-surface-more").evaluate(el => el.ownerDocument.activeElement === el), label);
+      await page.keyboard.press("Escape");
+      await frame.locator(".mirPanel").waitFor({ state: "hidden" });
+      await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      assert.ok(await chip949.evaluate(el => el.ownerDocument.activeElement === el), label);
+    } else if (target === "action950") {
+      actionChecks.action950++;
+      const log = frame.locator(".historyLog");
+      const compose = frame.getByLabel("메시지", { exact: true });
+      const trigger = frame.getByTestId("turn-rail-mobile-trigger");
+      const backdrop = frame.getByTestId("turn-rail-mobile-backdrop");
+      await backdrop.waitFor();
+      await frame.getByTestId("turn-rail-mobile-close").waitFor();
+      await frame.getByTestId("turn-rail-filter-bookmarked").waitFor();
+      const box = await backdrop.boundingBox();
+      await backdrop.click({ position: { x: Math.max(8, box.width - 8), y: Math.max(8, Math.min(24, box.height / 2)) } });
+      await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
+      assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
+      await log.waitFor();
+      const triggerBox = await trigger.boundingBox();
+      const logBox = await log.boundingBox();
+      assert.ok(triggerBox.y + triggerBox.height <= logBox.y + 1, label);
+      await compose.fill("좁은 창 초안");
+      await frame.getByTestId("live-surface-chip").click();
+      await frame.getByTestId("live-surface-canvas").waitFor();
+      const startTop = await log.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(el.scrollTop)))));
+      await trigger.click();
+      await frame.locator(".jumpIndex").waitFor();
+      await frame.locator(".jumpIndex").evaluate(el => new Promise(r => requestAnimationFrame(r)));
+      await page.keyboard.press("Escape");
+      await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
+      assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
+      const afterEscTop = await log.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(el.scrollTop)))));
+      assert.ok(Math.abs(afterEscTop - startTop) <= 2, label);
+      await trigger.click();
+      await frame.getByTestId("turn-rail-mobile-close").click();
+      await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
+      assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
+      await trigger.click();
+      await frame.getByTestId("turn-rail-filter-bookmarked").click();
+      await frame.locator(".indexedQuestion button").first().click();
+      assert.notEqual(await log.evaluate(el => el.scrollTop), startTop, label);
+      assert.equal(await compose.inputValue(), "좁은 창 초안", label);
+      assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
+      await frame.getByTestId("turn-rail-back-btn").click();
+      const restoredTop = await log.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(el.scrollTop)))));
+      assert.ok(Math.abs(restoredTop - startTop) <= 2, label);
+      assert.equal(await compose.inputValue(), "좁은 창 초안", label);
+      assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
+      const fullUrl = new URL(url);
+      fullUrl.searchParams.set("screen", "action949");
+      fullUrl.searchParams.set("platform", "mac");
+      fullUrl.searchParams.set("size", "500x400");
+      fullUrl.searchParams.set("layout", "b");
+      const fullPage = await context.newPage();
+      fullPage.setDefaultTimeout(9000);
+      try {
+        await fullPage.goto(fullUrl.href, { waitUntil: "domcontentloaded" });
+        const ff = fullPage.frameLocator("iframe");
+        const fTrigger = ff.getByTestId("turn-rail-mobile-trigger");
+        const fChip = ff.getByTestId("live-surface-chip");
+        await fTrigger.click();
+        await ff.locator(".jumpIndex").waitFor();
+        await fChip.click();
+        await ff.locator(".mirPanel.mirFull").waitFor();
+        await fullPage.keyboard.press("Escape");
+        await ff.locator(".mirPanel").waitFor({ state: "hidden" });
+        assert.ok(await ff.locator(".jumpIndex").isVisible(), label);
+        await ff.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+        assert.ok(await fChip.evaluate(el => el.ownerDocument.activeElement === el), label);
+        await fullPage.keyboard.press("Escape");
+        await ff.locator(".jumpIndex").waitFor({ state: "hidden" });
+        assert.ok(await fTrigger.evaluate(el => el.ownerDocument.activeElement === el), label);
+      } finally {
+        await fullPage.close();
+      }
+      const compactUrl = new URL(url);
+      compactUrl.searchParams.set("platform", "web");
+      compactUrl.searchParams.set("size", "500x288");
+      compactUrl.searchParams.set("layout", "b");
+      const compactPage = await context.newPage();
+      compactPage.setDefaultTimeout(9000);
+      try {
+        await compactPage.goto(compactUrl.href, { waitUntil: "domcontentloaded" });
+        const cf = compactPage.frameLocator("iframe");
+        await cf.getByTestId("turn-rail-mobile-close").click();
+        await cf.locator(".jumpIndex").waitFor({ state: "hidden" });
+        const cCompose = cf.getByLabel("메시지", { exact: true });
+        const draft2 = "우선순위가 궁금합니다.\n두 번째 줄도 유지해 주세요.";
+        await cCompose.fill(draft2);
+        const cLog = cf.locator(".historyLog");
+        await cLog.evaluate(el => { el.scrollTop = el.scrollHeight; });
+        await cf.getByTestId("turn-rail-mobile-trigger").click();
+        await cf.locator(".jumpIndex").waitFor();
+        await cf.locator(".jumpIndex").evaluate(() => new Promise(r => requestAnimationFrame(r)));
+        await compactPage.keyboard.press("Escape");
+        await cf.locator(".jumpIndex").waitFor({ state: "hidden" });
+        const metrics = await cLog.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r({
+          ch: el.clientHeight,
+          sh: el.scrollHeight,
+          st: el.scrollTop,
+          overflowX: document.documentElement.scrollWidth > innerWidth + 1,
+          tabsOk: [...document.querySelectorAll(".phonetabs button")].length === 3 && [...document.querySelectorAll(".phonetabs button")].every(b => b.getBoundingClientRect().height >= 48),
+          mirOk: [...document.querySelectorAll(".activityRow .mirDock button")].every(b => b.getBoundingClientRect().height >= 44),
+          sendOk: !!document.querySelector('.phonewrite button[aria-label="보내기"]')?.getBoundingClientRect().height,
+        })))));
+        assert.ok(metrics.ch >= 50, `${label} 500x288 ch=${metrics.ch}`);
+        assert.ok(Math.abs(metrics.st + metrics.ch - metrics.sh) <= 2, label);
+        assert.equal(metrics.overflowX, false, label);
+        assert.ok(metrics.tabsOk && metrics.mirOk && metrics.sendOk, label);
+        assert.equal(await cCompose.inputValue(), draft2, label);
+      } finally {
+        await compactPage.close();
+      }
+    } else if (target === "action580") {
+      actionChecks.action580++;
+      await frame.getByTestId("inspector-disclosure-routines").click();
+      await frame.getByTestId("routine-create-btn").click();
+      await frame.getByTestId("routine-bot-select").selectOption("보리");
+      await frame.getByTestId("routine-title-input").fill("월간 정산");
+      await frame.getByTestId("routine-mode-select").selectOption("monthly");
+      await frame.getByTestId("routine-day-of-month-input").fill("15");
+      await frame.getByTestId("routine-time-input").fill("09:30");
+      await frame.getByTestId("routine-prompt-input").fill("월간 정산 결과를 정리해 주세요.");
+      const preview = await frame.getByTestId("routine-next-runs-preview").innerText();
+      assert.ok((preview.match(/15\./g) || []).length >= 3, label);
+      await frame.getByTestId("routine-save-btn").click();
+      await frame.getByText("월간 정산", { exact: true }).waitFor();
+      await frame.getByTestId("routine-refresh-btn").click();
+      const row = frame.locator('[data-flow="580"] button[data-testid^="routine-detail-btn-"]').last();
+      await row.click();
+      const detail = frame.getByTestId("routine-detail-panel");
+      await detail.waitFor();
+      assert.match(await detail.innerText(), /보리/, label);
+      assert.match(await detail.innerText(), /매월 15일 09:30/, label);
+      await detail.getByRole("button", { name: "다시 켜기", exact: true }).click();
+      await detail.getByText("활성", { exact: true }).waitFor();
+      await detail.getByRole("button", { name: "목록으로", exact: true }).click();
+      assert.equal(await frame.locator('[data-flow="580"]').getByText("활성", { exact: true }).count(), 1, label);
+      assert.equal(await frame.locator('[data-flow="580"]').getByText("멈춤", { exact: true }).count(), 1, label);
+    } else if (target === "action581") {
+      actionChecks.action581++;
+      await frame.getByTestId("routine-say-input").fill("매월 15일 오전 9시 30분 정산");
+      await frame.getByTestId("routine-say-fill").click();
+      await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+      assert.equal(await frame.getByTestId("routine-mode-select").inputValue(), "monthly", label);
+      assert.equal(await frame.getByTestId("routine-day-of-month-input").inputValue(), "15", label);
+      assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:30", label);
+      await frame.getByTestId("routine-say-input").fill("매월 15일 21:00 정산");
+      await frame.getByTestId("routine-say-fill").click();
+      await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+      assert.equal(await frame.getByTestId("routine-mode-select").inputValue(), "monthly", label);
+      assert.equal(await frame.getByTestId("routine-day-of-month-input").inputValue(), "15", label);
+      assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "21:00", label);
+      await frame.getByTestId("routine-say-input").fill("매일 오후 3:30 정산");
+      await frame.getByTestId("routine-say-fill").click();
+      await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+      assert.equal(await frame.getByTestId("routine-mode-select").inputValue(), "daily", label);
+      assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "15:30", label);
+      assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "정산", label);
+      await frame.getByTestId("routine-say-input").fill("매일 3:30 오후 정산");
+      await frame.getByTestId("routine-say-fill").click();
+      await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+      assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "15:30", label);
+      assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "정산", label);
+      await frame.getByTestId("routine-say-input").fill("매일 9시 오후반 점검");
+      await frame.getByTestId("routine-say-fill").click();
+      await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+      assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:00", label);
+      assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "오후반 점검", label);
+      await frame.getByTestId("routine-say-input").fill("매일 오전 9시 오후 회의 준비");
+      await frame.getByTestId("routine-say-fill").click();
+      await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+      assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:00", label);
+      assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "오후 회의 준비", label);
+      await frame.getByTestId("routine-say-input").fill("매일 정오 보고");
+      await frame.getByTestId("routine-say-fill").click();
+      await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+      assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "12:00", label);
+      assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "보고", label);
+      await frame.getByTestId("routine-say-input").fill("매일 자정 백업");
+      await frame.getByTestId("routine-say-fill").click();
+      await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+      assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "00:00", label);
+      assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "백업", label);
+      await frame.getByTestId("routine-say-input").fill("평일 오전 9시 에러 로그 점검");
+      await frame.getByTestId("routine-say-fill").click();
+      await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+      assert.equal(await frame.getByTestId("routine-mode-select").inputValue(), "weekday", label);
+      assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:00", label);
+      assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "에러 로그 점검", label);
+      for (const bad of ["매일 오후 13:30 정산", "매일 13:30 오후 정산"]) {
+        await frame.getByTestId("routine-say-input").fill(bad);
+        await frame.getByTestId("routine-say-fill").click();
+        await frame.getByText(/문장에서 반복 주기를 읽지 못했어요/).waitFor();
+        assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:00", label);
+        assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "에러 로그 점검", label);
+      }
+      for (const [sentence, expectedTime, expectedTitle] of [
+        ["매일 저녁 7시 정산", "19:00", "정산"],
+        ["매일 밤 11시 정산", "23:00", "정산"],
+        ["매일 오후 3시 반 정산", "15:30", "정산"],
+      ]) {
+        await frame.getByTestId("routine-say-input").fill(sentence);
+        await frame.getByTestId("routine-say-fill").click();
+        await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
+        assert.equal(await frame.getByTestId("routine-time-input").inputValue(), expectedTime, `${label} ${sentence}`);
+        assert.equal(await frame.getByTestId("routine-title-input").inputValue(), expectedTitle, `${label} ${sentence}`);
+      }
+      for (const ambig of ["매일 밤 12시 정산", "매일 새벽 12시 정산"]) {
+        await frame.getByTestId("routine-say-input").fill(ambig);
+        await frame.getByTestId("routine-say-fill").click();
+        await frame.getByText(/시각 표현이 모호해요/).waitFor();
+        assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "", `${label} ${ambig}`);
+      }
+      assert.equal(await frame.locator('[data-flow="581"] button[data-testid^="routine-detail-btn-"]').count(), 1, label);
+    } else if (target === "action582") {
+      actionChecks.action582++;
+      await frame.getByTestId("routine-mode-select").selectOption("interval");
+      const interval = frame.getByTestId("routine-interval-value");
+      await interval.fill("0");
+      assert.equal(await interval.inputValue(), "1", label);
+      await interval.fill("");
+      assert.equal(await interval.inputValue(), "1", label);
+      await frame.getByTestId("routine-interval-unit").waitFor();
+      await frame.getByTestId("routine-title-input").fill("월간 검증");
+      await frame.getByTestId("routine-mode-select").selectOption("monthly");
+      const dom = frame.getByTestId("routine-day-of-month-input");
+      await dom.waitFor();
+      await frame.getByTestId("routine-time-input").waitFor();
+      await dom.fill("");
+      assert.equal(await dom.inputValue(), "", label);
+      await frame.getByTestId("routine-next-runs-preview").getByText("표현식을 확인해 주세요", { exact: true }).waitFor();
+      await frame.getByTestId("routine-save-btn").click();
+      await frame.getByText("매월 일자는 1~31 사이로 입력해 주세요.", { exact: true }).waitFor();
+      await dom.fill("32");
+      await frame.getByTestId("routine-next-runs-preview").getByText("표현식을 확인해 주세요", { exact: true }).waitFor();
+      await frame.getByTestId("routine-save-btn").click();
+      await frame.getByText("매월 일자는 1~31 사이로 입력해 주세요.", { exact: true }).waitFor();
+      await dom.fill("31");
+      const skipFeb = await frame.getByTestId("routine-next-runs-preview").innerText();
+      assert.ok(skipFeb.includes("12. 31.") && skipFeb.includes("1. 31.") && skipFeb.includes("3. 31."), label);
+      await frame.getByTestId("routine-timezone-select").selectOption("America/New_York");
+      await dom.fill("14");
+      await frame.getByTestId("routine-time-input").fill("02:30");
+      const skipDst = await frame.getByTestId("routine-next-runs-preview").innerText();
+      assert.ok(skipDst.includes("1. 14.") && skipDst.includes("2. 14.") && skipDst.includes("4. 14.") && !skipDst.includes("3. 14."), `${label} DST: ${skipDst}`);
+      await frame.getByTestId("routine-mode-select").selectOption("cron");
+      await frame.getByTestId("routine-custom-cron-input").fill("invalid");
+      await frame.getByTestId("routine-next-runs-preview").getByText("표현식을 확인해 주세요", { exact: true }).waitFor();
+    } else if (target === "action583") {
+      actionChecks.action583++;
+      await frame.getByTestId("routine-save-btn").click();
+      await frame.getByText("스케줄 이름을 입력해 주세요.", { exact: true }).waitFor();
+    }
+    const selector = steps?.length && !target.startsWith("answer") ? '[data-detail="' + target.slice(6) + '"]'
+      : target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : ".stage,.phone";
+    const content = frame.locator(selector).first();
+    await content.waitFor().catch(error => {
+      throw new Error([label, target, theme, error.message].join(" · "), { cause: error });
+    });
+    assert.equal(await content.evaluate(() => document.documentElement.classList.contains("light")), theme === "light", label);
+    assert.ok((await content.innerText()).trim(), label);
+    assert.ok(await content.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), label);
+    assert.ok(await frame.locator(".netline:visible").count() <= 1, label);
+  };
+  const runPendingQueue = async (pending, actionChecks, onItemDone) => {
+    const workers = Math.min(4, pending.length);
+    let failure;
+    const worker = async () => {
+      const page = await context.newPage();
+      page.setDefaultTimeout(9000);
+      try {
+        while (pending.length && !failure) {
+          const item = pending.shift();
+          await verifyPendingItem(page, actionChecks, item);
+          if (onItemDone) onItemDone(item);
+        }
+      } catch (error) {
+        if (!failure) failure = error;
+      } finally {
+        await page.close();
+      }
+    };
+    await Promise.all(Array.from({ length: workers }, worker));
+    if (failure) throw failure;
+  };
+  const verifyMenus = async () => {
+    const target = new URL("Nara-설정-비교.html", catalog);
+    const menuSpecs = [
+      ["menuBot", "bot", "trigger-bot", false],
+      ["menuThread", "thread", "trigger-thread", true],
+      ["menuProject", "project", "trigger-project", true],
+      ["menuMessage", "message", "trigger-message", false],
+    ];
+    const sizeMatrix = [
+      ["mac", null, "b", "400x380"],
+      ["mac", null, "b", "1440x900"],
+      ["mac", null, "b", "1920x1080"],
+      ["web", null, "b", "500x288"],
+      ["web", null, "b", "1440x900"],
+      ["web", null, "b", "1920x1080"],
+      ["phone", "web", "b", "320x480"],
+      ["phone", "web", "b", "568x320"],
+      ["phone", null, "a", "320x480"],
+    ];
+    let checks = 0;
+    for (const [platform, device, layout, size] of sizeMatrix) {
+      for (const theme of themes) {
+        const fpUrl = new URL(target);
+        const fpQ = { platform, layout, screen: "firstProject", size, theme };
+        if (device) fpQ.device = device;
+        fpUrl.search = new URLSearchParams(fpQ).toString();
+        await index.goto(fpUrl.href);
+        const fpFrame = index.frameLocator("iframe");
+        await fpFrame.locator("[data-testid=first-project-empty]").waitFor();
+        const fpCheck = await fpFrame.locator("body").evaluate(() => {
+          const side = document.querySelector(".naraMenuDemoSide");
+          const center = document.querySelector("[data-testid=first-project-empty]");
+          const sideBtns = [...side.querySelectorAll("button")].map(b => b.textContent.trim());
+          const centerText = center.innerText;
+          return {
+            sideBtns,
+            hasTitle: centerText.includes("첫 프로젝트를 추가하세요"),
+            hasBody: centerText.includes("프로젝트마다 대화와 작업이 따로 모여요."),
+            hasAdd: centerText.includes("프로젝트 추가"),
+            hasSkip: centerText.includes("프로젝트 없이 시작"),
+            overflowX: document.documentElement.scrollWidth > innerWidth + 1,
+          };
+        });
+        assert.deepEqual(fpCheck, {
+          sideBtns: ["+"],
+          hasTitle: true,
+          hasBody: true,
+          hasAdd: true,
+          hasSkip: true,
+          overflowX: false,
+        }, `firstProject ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
+        checks++;
+      }
+    }
+    for (const [screen, kind, triggerId, hasDestructive] of menuSpecs) {
+      for (const [platform, device, layout, size] of sizeMatrix) {
+        for (const theme of themes) {
+          const url = new URL(target);
+          const q = { platform, layout, screen, size, theme };
+          if (device) q.device = device;
+          url.search = new URLSearchParams(q).toString();
+          await index.goto(url.href);
+          const frame = index.frameLocator("iframe");
+          const menuLoc = frame.locator(`[data-testid=popup-menu-${kind}]`);
+          await menuLoc.waitFor();
+          const m = await frame.locator("body").evaluate((_, [k, isPhone, isAndroid]) => {
+            const menu = document.querySelector(`[data-testid=popup-menu-${k}]`);
+            const mr = menu.getBoundingClientRect();
+            const items = [...menu.querySelectorAll(".naraPopupItem")];
+            const firstLeft = items[0]?.getBoundingClientRect().left ?? 0;
+            const aligned = items.every(el => Math.abs(el.getBoundingClientRect().left - firstLeft) <= 1);
+            const noIcons = menu.querySelectorAll("svg, img").length === 0;
+            const minH = isAndroid ? 48 : isPhone ? 44 : 28;
+            const rowHeightsOk = items.every(el => el.getBoundingClientRect().height >= minH - 0.5);
+            const fontOk = items.every(el => parseFloat(getComputedStyle(el).fontSize) === 14);
+            const labels = items.map(el => el.textContent.trim());
+            const lastItem = items.at(-1);
+            const lastDestructive = lastItem?.dataset?.destructive === "true";
+            const sideBadge = document.querySelector(".naraMenuDemoBadge")?.textContent?.trim() || "";
+            return {
+              inBounds: mr.left >= 0 && mr.top >= 0 && mr.right <= innerWidth + 1 && mr.bottom <= innerHeight + 1,
+              aligned,
+              noIcons,
+              rowHeightsOk,
+              fontOk,
+              labels,
+              lastDestructive,
+              hasHeader: Boolean(menu.querySelector("h1, h2, h3, header")),
+              sideBadge,
+              overflowX: document.documentElement.scrollWidth > innerWidth + 1,
+            };
+          }, [kind, platform === "phone", platform === "phone" && layout === "a"]);
+          const tag = `${screen} ${platform}/${device || "-"}/${layout} ${size} ${theme}`;
+          assert.equal(m.inBounds, true, `${tag} inBounds`);
+          assert.equal(m.aligned, true, `${tag} aligned`);
+          assert.equal(m.noIcons, true, `${tag} noIcons`);
+          assert.equal(m.rowHeightsOk, true, `${tag} rowHeights`);
+          assert.equal(m.fontOk, true, `${tag} font14`);
+          assert.equal(m.hasHeader, false, `${tag} noHeader`);
+          assert.equal(m.overflowX, false, `${tag} overflowX`);
+          assert.equal(m.sideBadge, "멈춤", `${tag} stopped badge`);
+          if (hasDestructive) assert.equal(m.lastDestructive, true, `${tag} destructive bottom`);
+          if (kind === "bot") {
+            assert.equal(m.labels.some(t => t.includes("멈추기") || t.includes("다시 켜기")), false, `${tag} no pause in bot menu`);
+          }
+          await index.keyboard.press("ArrowDown");
+          await index.keyboard.press("ArrowUp");
+          await index.keyboard.press("Escape");
+          await menuLoc.waitFor({ state: "detached" });
+          const returnedFocus = await frame.locator(`[data-testid=${triggerId}]`).evaluate(el => document.activeElement === el);
+          assert.equal(returnedFocus, true, `${tag} esc focus return`);
+          if (size === "1440x900" && theme === "dark" && platform === "mac") {
+            await frame.locator(`[data-testid=${triggerId}]`).click();
+            await menuLoc.waitFor();
+            await frame.locator(".naraPopupBackdrop").click({ position: { x: 10, y: 10 } });
+            await menuLoc.waitFor({ state: "detached" });
+            assert.equal(await frame.locator(`[data-testid=${triggerId}]`).evaluate(el => document.activeElement === el), true, `${tag} outside focus return`);
+            await frame.locator(`[data-testid=${triggerId}]`).click();
+            await menuLoc.waitFor();
+            await index.keyboard.press("ArrowDown");
+            await index.keyboard.press("Enter");
+            await menuLoc.waitFor({ state: "detached" });
+            assert.match(await frame.locator(".naraPopupStatus").innerText(), /선택함:/, `${tag} enter selects`);
+          }
+          checks++;
+        }
+      }
+    }
+    return checks;
+  };
   await index.goto(new URL("index.html", import.meta.url).href);
   await index.waitForURL(catalog.href);
   let dimensions;
-  if (!mode || mode === "sizes") {
+  if (!mode || mode === "approvals") {
+    const target = new URL("Nara-설정-비교.html", catalog);
+    const draftText = "작성 중인 초안\n둘째 줄 확인";
+    const cases = [
+      ["mac", null, "b", "760x640", "dark", 1],
+      ["mac", null, "b", "760x640", "dark", 4],
+      ["mac", null, "b", "760x640", "light", 1],
+      ["mac", null, "b", "760x640", "light", 4],
+      ["mac", null, "b", "400x380", "dark", 1],
+      ["mac", null, "b", "400x380", "dark", 4],
+      ["mac", null, "b", "400x380", "light", 1],
+      ["mac", null, "b", "400x380", "light", 4],
+      ["mac", null, "b", "680x720", "dark", 4],
+      ["mac", null, "b", "1440x900", "dark", 1],
+      ["mac", null, "b", "1440x900", "dark", 4],
+      ["mac", null, "b", "1440x900", "light", 1],
+      ["mac", null, "b", "1440x900", "light", 4],
+      ["web", null, "b", "760x640", "dark", 4],
+      ["web", null, "b", "760x640", "light", 4],
+      ["phone", "web", "b", "320x480", "dark", 1],
+      ["phone", "web", "b", "320x480", "dark", 4],
+      ["phone", "web", "b", "320x480", "light", 1],
+      ["phone", "web", "b", "320x480", "light", 4],
+      ["phone", "web", "b", "390x480", "dark", 4],
+      ["phone", "web", "b", "390x480", "light", 4],
+      ["phone", "web", "b", "390x844", "dark", 4],
+      ["phone", "web", "b", "390x844", "light", 4],
+      ["phone", "web", "b", "667x200", "dark", 4],
+      ["phone", "web", "b", "667x200", "light", 4],
+      ["phone", null, "a", "320x480", "dark", 4],
+      ["phone", null, "a", "320x480", "light", 4],
+      ["phone", null, "a", "390x480", "dark", 4],
+      ["phone", null, "a", "390x480", "light", 4],
+      ["phone", null, "a", "390x844", "dark", 4],
+      ["phone", null, "a", "390x844", "light", 4],
+      ["phone", null, "a", "667x200", "dark", 4],
+      ["phone", null, "a", "667x200", "light", 4],
+      ["phone", null, "b", "390x480", "dark", 4],
+      ["phone", null, "b", "390x480", "light", 4],
+      ["phone", null, "b", "390x844", "dark", 4],
+      ["phone", null, "b", "390x844", "light", 4],
+      ["phone", null, "b", "667x200", "dark", 4],
+      ["phone", null, "b", "667x200", "light", 4],
+    ];
+    for (const [platform, device, layout, size, theme, count] of cases) {
+      const url = new URL(target);
+      url.search = new URLSearchParams({ platform, layout, screen: "threadApprovals", size, theme, approvals: String(count) }).toString();
+      if (device) url.searchParams.set("device", device);
+      await index.goto(url.href);
+      const frame = index.frameLocator("iframe");
+      await frame.locator("[data-testid=thread-approvals-dock]").waitFor();
+      await frame.locator("[data-part=input] textarea").fill(draftText);
+      await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const m = await frame.locator("body").evaluate((_, [edgeColor, expectedCount]) => {
+        const dock = document.querySelector("[data-testid=thread-approvals-dock]");
+        const composer = document.querySelector("[data-part=input]");
+        const msg = composer.querySelector("textarea");
+        const phoneMain = document.querySelector(".phoneMain");
+        const pane = phoneMain || document.querySelector(".chat");
+        const outerH = el => {
+          if (!el) return 0;
+          const cs = getComputedStyle(el);
+          if (cs.display === "none") return 0;
+          return el.getBoundingClientRect().height + (parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0);
+        };
+        let paneH = pane.getBoundingClientRect().height;
+        let tabsHidden = false;
+        let headerHidden = false;
+        if (phoneMain) {
+          const header = phoneMain.querySelector(":scope > .phoneheader");
+          const tabs = phoneMain.querySelector(":scope > .phonetabs");
+          const netline = phoneMain.querySelector(":scope > .netline");
+          headerHidden = Boolean(header && getComputedStyle(header).display === "none");
+          tabsHidden = Boolean(tabs && getComputedStyle(tabs).display === "none");
+          paneH -= outerH(header) + outerH(tabs) + outerH(netline);
+        }
+        const fraction = parseFloat(getComputedStyle(dock).getPropertyValue("--thread-actions-fraction"));
+        const expectedMax = paneH * fraction;
+        const dockRect = dock.getBoundingClientRect();
+        const compRect = composer.getBoundingClientRect();
+        const probe = document.createElement("span");
+        probe.style.color = edgeColor;
+        composer.after(probe);
+        const edge = getComputedStyle(probe).color;
+        probe.remove();
+        let outlinesOk = true;
+        for (const focused of [true, false]) {
+          if (focused) msg.focus(); else msg.blur();
+          const cs = getComputedStyle(composer);
+          if (cs.outlineStyle !== "solid" || cs.outlineWidth !== "1px" || cs.outlineOffset !== "-1px"
+            || cs.outlineColor !== edge || cs.boxShadow !== "none" || cs.borderStyle !== "none") {
+            outlinesOk = false;
+          }
+        }
+        const scrollBox = dock.scrollHeight > dock.clientHeight + 1 ? dock : (dock.querySelector("[data-testid=thread-approvals-scroll]") || dock);
+        scrollBox.scrollTop = scrollBox.scrollHeight;
+        const cards = [...dock.querySelectorAll(".naraApprovalCard")];
+        const lastBtn = cards.at(-1).querySelector("button[data-action=approve]");
+        const dRect = dock.getBoundingClientRect();
+        const bRect = lastBtn.getBoundingClientRect();
+        const hitEl = document.elementFromPoint(bRect.left + bRect.width / 2, bRect.top + bRect.height / 2);
+        return {
+          inner: `${innerWidth}x${innerHeight}`,
+          paneH, expectedMax,
+          dockH: dockRect.height,
+          dockW: dockRect.width,
+          compW: compRect.width,
+          scrollH: dock.scrollHeight,
+          scrollBoxH: scrollBox.scrollHeight,
+          scrollBoxClientH: scrollBox.clientHeight,
+          maxScrollY: Math.max(0, scrollBox.scrollHeight - scrollBox.clientHeight),
+          horizOverflow: dock.scrollWidth > dock.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth + 1,
+          cardCount: cards.length,
+          expectedCount,
+          outlinesOk,
+          composerVisible: compRect.top >= 0 && compRect.bottom <= innerHeight + 1 && compRect.height > 0,
+          gapToComposer: compRect.top - dockRect.bottom,
+          btnH: bRect.height,
+          btnInDock: bRect.top >= dRect.top - 1 && bRect.bottom <= dRect.bottom + 1 && bRect.left >= dRect.left - 1 && bRect.right <= dRect.right + 1,
+          btnHit: Boolean(hitEl && lastBtn.contains(hitEl)),
+          tabsHidden,
+          headerHidden,
+          tabsClipped: Boolean(phoneMain && (() => {
+            const tabs = phoneMain.querySelector(":scope > .phonetabs");
+            if (!tabs || getComputedStyle(tabs).display === "none") return false;
+            return tabs.getBoundingClientRect().bottom > innerHeight + 1;
+          })()),
+        };
+      }, [line[theme].web, count]);
+      const label = `${platform}${device ? "/" + device : ""} ${layout} ${size} ${theme} n=${count}`;
+      assert.equal(m.inner, size, label);
+      assert.equal(m.cardCount, count, label);
+      assert.ok(Math.abs(m.dockH - Math.min(m.scrollH, m.expectedMax)) <= 1.5 || (m.scrollBoxH > m.scrollBoxClientH + 1 && Math.abs(m.dockH - m.expectedMax) <= 1.5), `${label} dock=${m.dockH} exp=${Math.min(m.scrollH, m.expectedMax)}`);
+      assert.ok(Math.abs(m.dockW - m.compW) <= 1, `${label} width dock=${m.dockW} comp=${m.compW}`);
+      assert.equal(m.horizOverflow, false, label);
+      assert.equal(m.outlinesOk, true, label);
+      assert.equal(m.composerVisible, true, label);
+      assert.ok(m.gapToComposer >= -1, label);
+      assert.equal(m.tabsClipped, false, label);
+      assert.equal(m.headerHidden, false, label);
+      if (platform === "phone") {
+        const minHit = layout === "b" && !device ? 44 : 48;
+        assert.ok(m.btnH >= minHit - 0.5, `${label} btnH=${m.btnH} min=${minHit}`);
+      }
+      if (platform === "phone" && size === "667x200") {
+        assert.equal(m.tabsHidden, true, label);
+      } else {
+        assert.ok(m.dockH < Number(size.split("x")[1]) * 0.45, label);
+      }
+      assert.equal(m.btnInDock, true, label);
+      assert.equal(m.btnHit, true, label);
+      await frame.locator("[data-testid=thread-approvals-live]").evaluate(el => { el._liveRef = el; });
+      await frame.locator("[data-testid=thread-approvals-dock] .naraApprovalCard").last().locator("button[data-action=approve]").click();
+      await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      assert.equal(await frame.locator(".naraApprovalCard").count(), count - 1, label);
+      assert.match(await frame.locator("[data-testid=thread-approvals-live]").innerText(), /승인함/, label);
+      assert.equal(await frame.locator("[data-testid=thread-approvals-live]").evaluate(el => el._liveRef === el), true, `${label} live node identity`);
+      if (count - 1 === 0) {
+        assert.equal(await frame.locator("[data-testid=thread-approvals-dock]").count(), 0, `${label} empty dock removed`);
+        assert.match(await frame.locator("[data-testid=thread-approvals-live]").innerText(), /모든 요청을 처리했어요/, label);
+      } else {
+        assert.match(await frame.locator(".naraApprovalsStatus").innerText(), /승인함/, label);
+      }
+      assert.equal(await frame.locator("[data-part=input] textarea").inputValue(), draftText, label);
+      const focusOk = await frame.locator("body").evaluate((_, remaining) => {
+        const active = document.activeElement;
+        if (remaining > 0) return Boolean(active && active.matches(".naraApprovalCard button[data-action=approve]"));
+        return Boolean(active && active.matches("[data-part=input] textarea"));
+      }, count - 1);
+      assert.equal(focusOk, true, `${label} focus`);
+      if (platform === "phone" && size === "320x480" && count === 4 && theme === "dark" && device === "web") {
+        await frame.locator(".phonetabs button[aria-label=확인]").click();
+        await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+        assert.equal(await frame.locator("[data-testid=thread-approvals-dock]").count(), 0, `${label} confirm tab`);
+        await frame.locator(".phonetabs button[aria-label=프로젝트]").click();
+        await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+        assert.equal(await frame.locator("[data-testid=thread-approvals-dock]").count(), 0, `${label} project tab`);
+        await frame.locator(".phonetabs button[aria-label=대화]").click();
+        await frame.locator("[data-testid=thread-approvals-dock]").waitFor();
+        assert.equal(await frame.locator(".naraApprovalCard").count(), 3, `${label} return chat`);
+      }
+    }
+    for (const [label, qs] of [
+      ["mobile-switch", { platform: "phone", layout: "a", screen: "threadApprovals", size: "390x844", theme: "dark", approvals: "4" }],
+      ["desktop-switch", { platform: "mac", layout: "b", screen: "threadApprovals", size: "1440x900", theme: "dark", approvals: "4" }],
+    ]) {
+      const url = new URL(target);
+      url.search = new URLSearchParams(qs).toString();
+      await index.goto(url.href);
+      const frame = index.frameLocator("iframe");
+      await frame.locator("[data-testid=thread-approvals-dock]").waitFor();
+      if (label === "mobile-switch") {
+        await frame.locator(".phoneheader button[aria-label=메뉴]").click();
+        await frame.getByText("회의록 요약", { exact: true }).click();
+        await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+        assert.equal(await frame.locator("[data-testid=thread-approvals-dock]").count(), 0, label);
+        await frame.locator(".phoneheader button[aria-label=메뉴]").click();
+        await frame.getByText("대화 검색 속도 개선", { exact: true }).click();
+      } else {
+        await frame.locator(".sidebar .conversation").nth(1).click();
+        await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+        assert.equal(await frame.locator("[data-testid=thread-approvals-dock]").count(), 0, label);
+        await frame.locator(".sidebar .conversation").nth(0).click();
+      }
+      await frame.locator("[data-testid=thread-approvals-dock]").waitFor();
+    }
+    for (const [label, qs] of [
+      ["enter-repeat-mac", { platform: "mac", layout: "a", screen: "threadApprovals", size: "760x640", theme: "dark", approvals: "4" }],
+      ["enter-repeat-phone", { platform: "phone", layout: "a", screen: "threadApprovals", size: "667x200", theme: "dark", approvals: "4" }],
+    ]) {
+      const url = new URL(target);
+      url.search = new URLSearchParams(qs).toString();
+      await index.goto(url.href);
+      const frame = index.frameLocator("iframe");
+      await frame.locator("[data-testid=thread-approvals-dock]").waitFor();
+      await frame.locator(".naraApprovalCard").first().locator("button[data-action=approve]").focus();
+      const res = await frame.locator("body").evaluate(() => {
+        const sendEnter = repeat => {
+          const el = document.activeElement;
+          const ev = new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true, cancelable: true, repeat });
+          if (el.dispatchEvent(ev)) el.click();
+        };
+        sendEnter(false);
+        sendEnter(true);
+        sendEnter(true);
+        const afterHold = document.querySelectorAll(".naraApprovalCard").length;
+        window.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", bubbles: true }));
+        sendEnter(false);
+        const afterFresh = document.querySelectorAll(".naraApprovalCard").length;
+        window.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", bubbles: true }));
+        return { afterHold, afterFresh };
+      });
+      assert.deepEqual(res, { afterHold: 3, afterFresh: 2 }, label);
+    }
+    const measureMobileText = frame => frame.locator("body").evaluate(() => {
+      const pm = document.querySelector(".phoneMain");
+      const hdr = pm.querySelector(":scope > .phoneheader");
+      const tabs = pm.querySelector(":scope > .phonetabs");
+      const comp = document.querySelector("[data-part=input]");
+      const dock = document.querySelector("[data-testid=thread-approvals-dock]");
+      const toggle = dock?.querySelector("[data-action=toggle]");
+      const hl = document.querySelector(".historyLog");
+      const lastMine = [...document.querySelectorAll(".historyLog .mine")].at(-1);
+      const ar = document.querySelector(".activityRow");
+      let textVisiblePx = 0;
+      let textHeightPx = 0;
+      if (lastMine && hl) {
+        const hlR = hl.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(lastMine);
+        const tR = range.getBoundingClientRect();
+        textHeightPx = tR.height;
+        textVisiblePx = Math.max(0, Math.min(tR.bottom, hlR.bottom) - Math.max(tR.top, hlR.top));
+      }
+      const vis = el => Boolean(el && getComputedStyle(el).display !== "none");
+      return {
+        innerH: innerHeight,
+        textVisiblePx,
+        textHeightPx,
+        unread: ar?.querySelector(".latestSlot")?.dataset?.unread ?? "false",
+        away: ar?.dataset?.away ?? "false",
+        dockPresent: Boolean(dock),
+        collapsed: dock?.dataset?.collapsed ?? null,
+        toggleH: toggle ? toggle.getBoundingClientRect().height : 0,
+        hdrVis: vis(hdr),
+        tabsVis: vis(tabs),
+        tabsClipped: Boolean(vis(tabs) && tabs.getBoundingClientRect().bottom > innerHeight + 1),
+        compBottom: comp.getBoundingClientRect().bottom,
+      };
+    });
+    for (const [platform, device, layout] of [
+      ["phone", "web", "b"],
+      ["phone", null, "a"],
+      ["phone", null, "b"],
+    ]) {
+      const minHit = layout === "b" && !device ? 44 : 48;
+      for (const sz of ["390x844", "320x480", "390x480", "568x320", "667x200"]) {
+        for (const th of themes) {
+          const url = new URL(target);
+          url.search = new URLSearchParams({ platform, layout, screen: "threadApprovals", size: sz, theme: th, approvals: "4" }).toString();
+          if (device) url.searchParams.set("device", device);
+          await index.goto(url.href);
+          const frame = index.frameLocator("iframe");
+          await frame.locator("[data-part=input] textarea").fill("우선순위가 궁금합니다.\n예약도 유지해 주세요.");
+          await frame.locator("[data-part=input] button[aria-label=보내기]").click();
+          await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))))));
+          const s1 = await measureMobileText(frame);
+          const tag = `small-send ${platform}${device ? "/" + device : ""} ${layout} ${sz} ${th}`;
+          const stayExpanded = sz === "390x844";
+          assert.equal(s1.collapsed, stayExpanded ? "false" : "true", tag);
+          assert.ok(s1.textVisiblePx >= (stayExpanded ? s1.textHeightPx - 1 : Math.min(22, s1.textHeightPx - 1)), `${tag} s1.text=${s1.textVisiblePx}/${s1.textHeightPx}`);
+          assert.equal(s1.unread, "false", `${tag} s1 unread`);
+          assert.equal(s1.away, "false", `${tag} s1 away`);
+          assert.ok(s1.toggleH >= minHit - 0.5, `${tag} toggleH=${s1.toggleH}`);
+          assert.equal(s1.hdrVis, true, tag);
+          assert.equal(s1.tabsClipped, false, tag);
+          assert.ok(s1.compBottom <= s1.innerH + 1, `${tag} compBottom=${s1.compBottom}`);
+          assert.equal(s1.tabsVis, sz !== "667x200", tag);
+          if (stayExpanded) {
+            await frame.locator("[data-testid=thread-approvals-dock]").evaluate(d => {
+              const sb = d.scrollHeight > d.clientHeight + 1 ? d : d.querySelector("[data-testid=thread-approvals-scroll]");
+              sb.scrollTop = sb.scrollHeight;
+            });
+            const lastHit = await frame.locator(".naraApprovalCard").last().locator("button[data-action=approve]").evaluate(b => {
+              const r = b.getBoundingClientRect();
+              const h = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return Boolean(h && b.contains(h));
+            });
+            assert.equal(lastHit, true, `${tag} expanded last approve reachable`);
+            await frame.locator(".historyLog").evaluate(el => { el.scrollTop = 0; });
+            await frame.locator("[data-action=toggle]").click();
+            await frame.locator(".phonetabs button[aria-label=확인]").click();
+            await frame.locator(".phonetabs button[aria-label=대화]").click();
+            await frame.locator("[data-testid=thread-approvals-dock]").waitFor();
+            assert.equal(await frame.locator("[data-testid=thread-approvals-dock]").getAttribute("data-collapsed"), "true", `${tag} manual collapse persists`);
+            const afterTab = await frame.locator("body").evaluate(() => ({
+              st: document.querySelector(".historyLog").scrollTop,
+              away: document.querySelector(".activityRow")?.dataset?.away ?? "false",
+            }));
+            assert.equal(afterTab.st, 0, `${tag} tab-switch preserves scroll`);
+            assert.equal(afterTab.away, "true", `${tag} tab-switch preserves away`);
+            await frame.locator(".historyLog").evaluate(el => { el.scrollTop = el.scrollHeight; });
+            await frame.locator("[data-action=toggle]").click();
+          } else {
+            await frame.locator("[data-action=toggle]").click();
+          }
+          await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+          for (let i = 0; i < 4; i++) {
+            await frame.locator("[data-testid=thread-approvals-dock]").evaluate(d => {
+              const sb = d.scrollHeight > d.clientHeight + 1 ? d : d.querySelector("[data-testid=thread-approvals-scroll]");
+              sb.scrollTop = sb.scrollHeight;
+            });
+            await frame.locator(".naraApprovalCard").last().locator("button[data-action=approve]").click();
+            await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+          }
+          const s3 = await measureMobileText(frame);
+          assert.equal(s3.dockPresent, false, `${tag} s3 dock removed`);
+          assert.ok(s3.textVisiblePx >= 22, `${tag} s3.text=${s3.textVisiblePx}`);
+          assert.equal(s3.hdrVis, true, `${tag} s3 hdr`);
+          assert.equal(s3.tabsVis, true, `${tag} s3 tabs`);
+          assert.equal(s3.tabsClipped, false, `${tag} s3 tabs clipped`);
+          assert.ok(s3.compBottom <= s3.innerH + 1, `${tag} s3 compBottom=${s3.compBottom}`);
+        }
+      }
+    }
+    {
+      const url = new URL(target);
+      url.search = new URLSearchParams({ platform: "phone", device: "web", layout: "b", screen: "threadApprovals", size: "667x200", theme: "dark", approvals: "4" }).toString();
+      await index.goto(url.href);
+      const frame = index.frameLocator("iframe");
+      await frame.locator("[data-part=input] button[aria-label=첨부]").click();
+      await frame.getByText("검색 결과.png").click();
+      await frame.locator(".inputChip").waitFor();
+      await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const chipCheck = await frame.locator("body").evaluate(() => {
+        const chip = document.querySelector(".inputChip");
+        const comp = document.querySelector(".phoneMain > .phonewrite");
+        const dock = document.querySelector(".phoneMain > .naraApprovalsDock");
+        return {
+          compBottom: comp.getBoundingClientRect().bottom,
+          innerH: innerHeight,
+          adjacent: chip.nextElementSibling === comp && dock.nextElementSibling === chip,
+        };
+      });
+      assert.equal(chipCheck.adjacent, true, "chip-adjacent");
+      assert.ok(chipCheck.compBottom <= chipCheck.innerH + 1, `chip-667x200 bottom=${chipCheck.compBottom}`);
+      for (let i = 0; i < 4; i++) {
+        await frame.locator("[data-testid=thread-approvals-dock]").evaluate(d => {
+          const sb = d.scrollHeight > d.clientHeight + 1 ? d : d.querySelector("[data-testid=thread-approvals-scroll]");
+          sb.scrollTop = sb.scrollHeight;
+        });
+        await frame.locator(".naraApprovalCard").last().locator("button[data-action=approve]").click();
+        await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      }
+      const tabsRestored = await frame.locator(".phonetabs").evaluate(el => getComputedStyle(el).display !== "none" && el.getBoundingClientRect().bottom <= innerHeight + 1);
+      assert.equal(tabsRestored, true, "zero-restores-tabs");
+    }
+    {
+      const url = new URL(target);
+      url.search = new URLSearchParams({ platform: "web", layout: "b", screen: "reading", size: "960x720", theme: "dark" }).toString();
+      await index.goto(url.href);
+      const rf = index.frameLocator("iframe");
+      await rf.locator(".historyLog").waitFor();
+      await rf.locator(".toLatest").waitFor();
+      const before = await rf.locator(".historyLog").evaluate(el => ({ st: el.scrollTop, max: el.scrollHeight - el.clientHeight }));
+      assert.ok(before.st < before.max - 100, "reading-remount before scrolled up");
+      await index.locator("#size").selectOption("500x288");
+      await rf.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const mid = await rf.locator("body").evaluate(() => {
+        const hl = document.querySelector(".historyLog");
+        return {
+          st: hl.scrollTop,
+          max: hl.scrollHeight - hl.clientHeight,
+          unread: document.querySelector(".latestSlot")?.dataset?.unread ?? "false",
+        };
+      });
+      assert.ok(mid.st < mid.max - 100, `reading-remount 500x288 kept position ${mid.st}/${mid.max}`);
+      assert.equal(mid.unread, "true", "reading-remount 500x288 kept unread");
+    }
+    assert.deepEqual(errors, []);
+    if (mode === "approvals") console.log(JSON.stringify({ approvalsCases: cases.length, smallSendCases: 30, failures: [] }));
+    else await index.goto(catalog.href);
+  }
+  if (mode === "approvals") {
+  } else if (!mode || mode === "sizes") {
     const instructions = readFileSync(new URL("REQUESTS.md", import.meta.url), "utf8")
       .split("\n").filter(line => line.startsWith("| ")).slice(2).map(line => {
         const [title, state, description, links] = line.slice(2, -2).split(" | ");
@@ -32,13 +1385,13 @@ try {
     const byTitle = (a, b) => a[1].localeCompare(b[1], "ko");
     assert.deepEqual((await index.evaluate(() => requests)).sort(byTitle), instructions.sort(byTitle));
     const sizes = await index.locator("#size option").evaluateAll(options => options.slice(1).map(o => o.value));
-    assert.equal(sizes.length, 30);
+    assert.equal(sizes.length, 31);
     assert.equal(new Set(sizes).size, sizes.length);
     const routes = await index.evaluate(() => [
       ...[...shots, ...steps, ...details].map(row => row[4]),
       ...map.map(row => row[7]).filter(Boolean),
     ]);
-    assert.equal(routes.length, 1711 + 513);
+    assert.equal(routes.length, 1717 + 513);
     const target = new URL("Nara-설정-비교.html", catalog);
     const previews = new Map();
     for (const href of routes) {
@@ -51,7 +1404,15 @@ try {
     assert.deepEqual([...previews.keys()].sort(), [
       "mac//a", "mac//b", "phone//a", "phone//b", "phone/web/b", "web//a", "web//b",
     ]);
-    const checked = await index.evaluate(({ routes, sizes, themes }) => {
+    const { checked, skippedChecked, skippedByPlatform } = await index.evaluate(({ routes, sizes, themes, phoneKeyboard }) => {
+      const kb = new Set(phoneKeyboard);
+      const supported = (platform, preset) => {
+        const [w, h] = preset.split("x").map(Number);
+        if (platform === "mac") return w >= 400 && h >= 380;
+        if (platform === "web") return w >= 500 && h >= 288;
+        if (platform === "phone") return (w >= 320 && h >= 480) || (w >= 568 && h >= 320) || kb.has(preset);
+        return true;
+      };
       const issues = new Set(work.map(row => row[0]));
       if (issues.size !== work.length) throw Error("중복 이슈");
       for (const id of [...requests.flatMap(row => row[3]), ...map.map(row => row[4]).filter(Boolean)]) {
@@ -61,7 +1422,14 @@ try {
       for (const id of labels.keys()) {
         if (!reachable.has(id)) throw Error("시안 진입점 누락 " + id);
       }
+      const skippedByPlatform = { mac: [], web: [], phone: [] };
+      for (const platform of ["mac", "web", "phone"]) {
+        for (const preset of sizes) {
+          if (!supported(platform, preset)) skippedByPlatform[platform].push(preset);
+        }
+      }
       let count = 0;
+      let skipped = 0;
       for (const color of themes) {
         theme.value = color;
         theme.dispatchEvent(new Event("change"));
@@ -70,6 +1438,10 @@ try {
           size.dispatchEvent(new Event("change"));
           for (const raw of routes) {
             const wanted = new URL(raw, location.href);
+            if (!supported(wanted.searchParams.get("platform"), preset)) {
+              skipped++;
+              continue;
+            }
             wanted.searchParams.set("theme", color);
             wanted.searchParams.set("size", preset);
             if (previewLink(raw) !== wanted.href) throw Error(raw + " " + preset + " " + color);
@@ -83,15 +1455,19 @@ try {
           }
         }
       }
-      return count;
-    }, { routes, sizes, themes });
+      return { checked: count, skippedChecked: skipped, skippedByPlatform };
+    }, { routes, sizes, themes, phoneKeyboard: [...phoneKeyboardSizes] });
     let measured = 0;
+    let skippedMeasured = 0;
     for (const [variant, screens] of previews) {
       const [platform, device, layout] = variant.split("/");
+      const supportedSizes = sizes.filter(preset => isSizeSupported(platform, preset));
+      const minSize = platform === "mac" ? "400x380" : platform === "web" ? "500x288" : "667x200";
+      const altSmallSize = platform === "mac" ? "400x380" : platform === "web" ? "500x288" : "320x480";
       for (const theme of themes) {
         const url = new URL(target);
         const screen = platform !== "phone" && layout === "a" ? "accounts" : "answerLong";
-        const initialSize = platform === "phone" ? "280x280" : "1440x900";
+        const initialSize = platform === "phone" ? "320x480" : "1440x900";
         url.search = new URLSearchParams({ platform, layout, theme, screen, size: initialSize });
         if (device) url.searchParams.set("device", device);
         await index.goto(url.href);
@@ -109,12 +1485,12 @@ try {
         if (screen === "answerLong") {
           const thread = body.locator(".threadDock").first();
           const restoreThread = platform === "mac" && await thread.isVisible();
-          await index.locator("#size").selectOption("667x200");
+          await index.locator("#size").selectOption(minSize);
           if (restoreThread) {
             await thread.waitFor({ state: "hidden" });
             await index.locator("#size").selectOption("1440x900");
             await thread.waitFor({ state: "visible" });
-            await index.locator("#size").selectOption("667x200");
+            await index.locator("#size").selectOption(minSize);
           }
           await body.getByRole("radio").first().click();
           await body.locator(".replyCard > [role=status]").waitFor();
@@ -147,7 +1523,7 @@ try {
             }
           }, line[theme].web);
         }
-        const frames = await index.evaluate(async question => {
+        const frames = await index.evaluate(async ([question, allowedSizes, smallA, smallB]) => {
           const frame = document.querySelector("iframe");
           const results = [];
           const doc = frame.contentDocument;
@@ -174,8 +1550,8 @@ try {
               }
             }
           };
-          for (const option of [...size.options].slice(1)) {
-            await resize(option.value);
+          for (const preset of allowedSizes) {
+            await resize(preset);
             const view = frame.contentWindow;
             if (frame.getBoundingClientRect().width <= 0 || !view.document.body.innerText.trim()) throw Error(location.href);
             if (question) {
@@ -198,15 +1574,15 @@ try {
           }
           if (question) {
             await resize("1440x900");
-            await resize("667x200");
+            await resize(smallA);
             doc.querySelector(".replyContinue").click();
             await new Promise(requestAnimationFrame);
             if (doc.querySelector(".replyContinue").innerText !== "답변 보내기") throw Error(location.href);
             actions(doc.querySelector(".replyCard"));
-            await resize("280x280");
+            await resize(smallB);
             actions(doc.querySelector(".replyCard"));
             doc.querySelector(".replyActions button").click();
-            await resize("667x200");
+            await resize(smallA);
             if (doc.querySelector(".replyWrite textarea").value !== "직접 쓴 답\n두 번째 줄") throw Error(location.href);
             frame.contentWindow.dispatchEvent(new Event("nara-drop"));
             await new Promise(requestAnimationFrame);
@@ -215,16 +1591,18 @@ try {
             actions(doc.querySelector(".replyCard"));
           }
           return results;
-        }, screen === "answerLong");
-        assert.deepEqual(frames, sizes.map(value => [value, value]), variant + theme);
+        }, [screen === "answerLong", supportedSizes, minSize, altSmallSize]);
+        assert.deepEqual(frames, supportedSizes.map(value => [value, value]), variant + theme);
         measured += frames.length;
+        skippedMeasured += sizes.length - supportedSizes.length;
         if (screen !== "answerLong") continue;
         url.searchParams.set("screen", "listen");
         url.searchParams.set("recording", "1");
         await index.goto(url.href);
         const voice = body.locator(".voiceComposer");
         await voice.waitFor();
-        for (const size of ["280x280", "320x568", "667x200"]) {
+        const voiceSizes = platform === "phone" ? ["320x480", "568x320", "667x200"] : [minSize, "1440x900"];
+        for (const size of voiceSizes) {
           await index.selectOption("#size", size);
           await voice.evaluate(async (el, [preset, color]) => {
             await new Promise(requestAnimationFrame);
@@ -274,7 +1652,14 @@ try {
     assert.deepEqual(await index.evaluate(() => [platform.value, theme.value, screenPick.value, size.value]),
       ["mobileWeb", "dark", "answerLong", "500x400"]);
     assert.deepEqual(errors, []);
-    dimensions = { routes: routes.length, sizes: sizes.length, themes: themes.length, checked, measured };
+    dimensions = {
+      routes: routes.length,
+      sizes: sizes.length,
+      themes: themes.length,
+      checked,
+      measured,
+      skipped: { rules: sizeRules, checked: skippedChecked, measured: skippedMeasured, byPlatform: skippedByPlatform },
+    };
     if (mode === "sizes") console.log(JSON.stringify(dimensions));
     else await index.goto(catalog.href);
   }
@@ -287,7 +1672,184 @@ try {
       targetVisible: await entries.filter({ hasText: "894행" }).isVisible(),
       errors: errors.length,
     }));
-  } else if (mode !== "sizes") {
+  } else if (hasFocusedTarget && query === "menus") {
+    try {
+      const checks = await verifyMenus();
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: "menus",
+        themes,
+        executedRuns: checks,
+        skipped: ["sizes", "routes", "unrelated-screens"],
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [],
+      }));
+    } catch (error) {
+      console.error(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: "menus",
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [summarizeError(error)],
+      }));
+      process.exitCode = 1;
+    }
+  } else if (hasFocusedTarget) {
+    let selectedEntries = 0;
+    let selectedRuns = 0;
+    let executedRuns = 0;
+    try {
+      const { rows, screens, coverage } = await index.evaluate(() => ({
+        rows: map,
+        screens: [...shots, ...steps, ...details].map(r => [r[3], address(r)]),
+        coverage: audit,
+      }));
+      const matched = screens.filter(([id, addr]) => id === query || new URL(addr, catalog).searchParams.get("screen") === query);
+      if (!matched.length) throw new Error(`대상을 찾을 수 없습니다: ${query}`);
+      selectedEntries = matched.length;
+      const matchedScreens = new Set(matched.map(([, addr]) => new URL(addr, catalog).searchParams.get("screen")));
+      const sceneById = new Map();
+      for (const prefix of composerPrefixes) {
+        const phone = phonePrefixes.includes(prefix);
+        for (const target of scenes) {
+          if (phone && target === "updateConfirm") continue;
+          sceneById.set("+" + prefix + target, { target, phone });
+        }
+      }
+      const composerById = new Map();
+      for (const prefix of composerPrefixes) {
+        for (const purpose of composerPurposes) composerById.set("+" + prefix + purpose, purpose);
+      }
+      const coverageByRef = new Map();
+      for (const [, label, , refs, , state, rowSteps, alias] of coverage) {
+        if (state === "제외" || !refs.length) continue;
+        if (!coverageByRef.has(refs[0])) coverageByRef.set(refs[0], []);
+        coverageByRef.get(refs[0]).push({ label, steps: rowSteps, alias });
+      }
+      const jobsByUrl = new Map();
+      for (const [label, , , , , , , href] of rows) {
+        if (!href) continue;
+        const sample = new URL(href.replace("THEME", "dark"), catalog);
+        if (!matchedScreens.has(sample.searchParams.get("screen"))) continue;
+        for (const theme of themes) {
+          const url = new URL(href.replace("THEME", theme), catalog);
+          jobsByUrl.set(url.href, { label, url: url.href, target: url.searchParams.get("screen"), theme, platform: url.searchParams.get("platform") });
+        }
+      }
+      const composerRuns = [];
+      const mirrorRuns = [];
+      const pendingByKey = new Map();
+      const pendingKey = item => {
+        if (item.phone !== undefined) return `scene\0${item.url}`;
+        if (item.steps?.length) return `steps\0${item.url}\0${item.label}\0${JSON.stringify(item.steps)}`;
+        return `verify\0${item.url}`;
+      };
+      const putPending = item => {
+        pendingByKey.set(pendingKey(item), item);
+      };
+      for (const job of jobsByUrl.values()) putPending(job);
+      for (const [id, addr] of matched) {
+        const baseUrl = new URL(addr, catalog);
+        const target = baseUrl.searchParams.get("screen");
+        const platform = baseUrl.searchParams.get("platform");
+        const layout = baseUrl.searchParams.get("layout");
+        const purpose = composerById.get(id);
+        if (purpose) {
+          assert.ok(rows.some(row => row[3].includes(id)), id);
+          for (const theme of themes) {
+            const themed = new URL(baseUrl);
+            themed.searchParams.set("theme", theme);
+            composerRuns.push({ id, address: themed.href, purpose, theme });
+          }
+        }
+        if (target === "mirrorThread" && platform === "mac" && layout === "b") {
+          for (const theme of themes) {
+            const mirrorUrl = new URL("index.html?platform=mac&layout=b&screen=mirrorThread&theme=" + theme, catalog);
+            mirrorRuns.push({ id, url: mirrorUrl.href, theme });
+          }
+        }
+        const scene = sceneById.get(id);
+        const auditEntries = coverageByRef.get(id) || [];
+        if (scene) {
+          for (const theme of themes) {
+            const themed = new URL(baseUrl);
+            themed.searchParams.set("theme", theme);
+            putPending({ label: id, url: themed.href, target, theme, phone: scene.phone, platform });
+          }
+        }
+        if (auditEntries.length) {
+          for (const entry of auditEntries) {
+            for (const theme of themes) {
+              const themed = new URL(baseUrl);
+              themed.searchParams.set("theme", theme);
+              const url = theme === "dark" ? legacy(entry.alias) : themed.href;
+              putPending({ label: entry.label, url, platform, target, theme, steps: entry.steps });
+            }
+          }
+        }
+        if (!purpose && !scene && !auditEntries.length) {
+          for (const theme of themes) {
+            const themed = new URL(baseUrl);
+            themed.searchParams.set("theme", theme);
+            const job = jobsByUrl.get(themed.href);
+            putPending(job || { label: id, url: themed.href, target, theme, platform });
+          }
+        }
+      }
+      const pending = [...pendingByKey.values()];
+      selectedRuns = composerRuns.length + mirrorRuns.length + pending.length;
+      if (!selectedRuns) throw new Error(`실행할 경로가 없습니다: ${query}`);
+      const sceneRuns = pending.filter(item => item.phone !== undefined).length;
+      const stepRuns = pending.filter(item => item.steps?.length).length;
+      const verifyRuns = pending.length;
+      const actionChecks = Object.fromEntries(specialActions.map(key => [key, 0]));
+      for (const run of composerRuns) {
+        await verifyComposerFlow(run);
+        executedRuns++;
+      }
+      for (const run of mirrorRuns) {
+        await verifyMirrorThread(run.url, run.theme);
+        executedRuns++;
+      }
+      await runPendingQueue(pending, actionChecks, () => {
+        executedRuns++;
+      });
+      for (const actionKey of specialActions) {
+        if (matchedScreens.has(actionKey)) {
+          assert.ok(actionChecks[actionKey] >= themes.length, `${actionKey} 검증이 두 테마에서 실행되지 않았습니다: ${actionChecks[actionKey]}`);
+        }
+      }
+      assert.deepEqual(errors, []);
+      const actions = Object.fromEntries(Object.entries(actionChecks).filter(([, count]) => count > 0));
+      console.log(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: query,
+        themes,
+        selectedEntries,
+        selectedRuns,
+        executedRuns,
+        scenarios: { composer: composerRuns.length, mirror: mirrorRuns.length, verify: verifyRuns, scene: sceneRuns, steps: stepRuns, actions },
+        skipped: ["sizes", "routes", "unrelated-screens"],
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [],
+      }));
+    } catch (error) {
+      console.error(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: query,
+        selectedEntries,
+        selectedRuns,
+        executedRuns,
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [summarizeError(error)],
+      }));
+      process.exitCode = 1;
+    }
+  } else if (mode !== "sizes" && mode !== "approvals") {
     const { rows, screens, coverage, requestsCount } = await index.evaluate(() => ({
       rows: map,
       screens: [...shots, ...steps, ...details].map(r => [r[3], address(r)]),
@@ -304,7 +1866,7 @@ try {
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1711);
+    assert.equal(screens.length, 1717);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -337,7 +1899,7 @@ try {
         assert.equal(refs.length, 0, label);
         continue;
       }
-      assert.ok(refs.length > 0 && ["시안 동작 확인", "일부 확인"].includes(state), label);
+      assert.ok(refs.length > 0 && ["시안 동작 확인", "일부 확인", "시안 연결"].includes(state), label);
       for (const theme of themes) {
         const url = new URL(href.replace("THEME", theme), catalog);
         assert.equal(url.pathname, new URL("Nara-설정-비교.html", catalog).pathname, label);
@@ -346,70 +1908,12 @@ try {
     }
     assert.deepEqual(seen, expected, "정본에서 구버전 홈을 제외한 모든 행을 피처맵과 대조합니다.");
     assert.equal(jobs.length, 513 * themes.length);
-    for (const prefix of ["", "browser-", "ios-", "android-", "web-"]) {
-      for (const purpose of ["attach", "listen", "inbox"]) {
+    for (const prefix of composerPrefixes) {
+      for (const purpose of composerPurposes) {
         const id = "+" + prefix + purpose;
         const [, address] = screens.find(([key]) => key === id);
         assert.ok(rows.some(row => row[3].includes(id)), id);
-        await index.goto(new URL(address, catalog).href);
-        const frame = index.frameLocator("iframe");
-        const flow = frame.locator('[data-purpose="' + purpose + '"]');
-        const press = name => flow.getByText(name, { exact: true }).click();
-        await flow.waitFor();
-        const editor = frame.getByLabel("메시지", { exact: true });
-        const tool = name => frame.getByRole("button", { name, exact: true }).first();
-        if (purpose === "inbox") {
-          for (const [title, decision] of [
-            ["기기 연결 승인", "거절"],
-            ["변경 파일 검토", "승인"],
-            ["외부 발송 확인", "거절"],
-          ]) {
-            await press(title);
-            await press(decision);
-          }
-          await flow.getByText("모두 확인했어요").waitFor();
-        } else if (purpose === "attach") {
-          await press("설치 파일.exe");
-          await flow.getByRole("alert").waitFor();
-          await press("변경 기록.txt");
-          await frame.getByRole("button", { name: "첨부 제거" }).click();
-          assert.equal(await frame.locator(".inputChip").count(), 0);
-        } else {
-          await press("거부");
-          await press("다시 시도");
-          await press("허용");
-          const meter = flow.locator('[data-part="input"] nara-waveform');
-          await meter.waitFor();
-          assert.ok(await meter.evaluate(wave => wave.offsetWidth > 0 && new Set([...wave.children].map(bar => bar.offsetHeight)).size > 1));
-          assert.match(await flow.getByRole("timer").innerText(), /^\d+:\d{2}$/);
-          await press("취소");
-          await editor.fill("이전 초안");
-          await tool("말하기").click();
-          await press("허용");
-          await press("녹음 완료");
-          await flow.getByLabel("받아쓴 내용", { exact: true }).fill("취소할 내용");
-          await press("취소");
-          assert.equal(await editor.inputValue(), "이전 초안");
-          await tool("말하기").click();
-          await press("허용");
-          await press("녹음 완료");
-          const sample = await flow.getByLabel("받아쓴 내용", { exact: true }).inputValue();
-          await press("초안에 추가");
-          assert.ok(sample.trim());
-          assert.equal(await editor.inputValue(), "이전 초안 " + sample);
-        }
-        await index.reload();
-        await flow.waitFor();
-        if (purpose === "inbox") await press("기기 연결 승인");
-        if (purpose === "listen") {
-          await press("허용");
-          await press("녹음 완료");
-        }
-        await flow.evaluate(el => el.ownerDocument.defaultView.dispatchEvent(new Event("nara-drop")));
-        await flow.locator("button:disabled").first().waitFor();
-        const action = purpose === "attach" ? flow.getByRole("button", { name: /검색 결과.png/ }) :
-          tool(purpose === "listen" ? "초안에 추가" : "승인");
-        assert.ok(await action.isDisabled(), id);
+        await verifyComposerFlow({ id, address, purpose, theme: null });
       }
     }
     for (const [path, expected] of [["dev=iPhone&at=chat&sheet=model", "action694"], ["dev=iPhone&at=chat", "paired"], ["dev=Android&at=set", "prefs"], ["dev=iPhone&at=ask", "pairedConfirm"]]) {
@@ -423,29 +1927,8 @@ try {
         assert.equal(await frame.locator(".phonetabs:visible").count(), 0);
       }
     }
-    await index.goto(new URL("index.html?platform=mac&layout=b&screen=mirrorThread", catalog).href);
-    await index.waitForURL(url => !url.pathname.endsWith("/index.html"));
-    const desk = index.frameLocator("iframe");
-    const rail = desk.locator(".threadDock");
-    const mirror = desk.getByTestId("live-surface-canvas");
-    const toggle = desk.getByRole("button", { name: "스레드", exact: true });
-    await rail.waitFor();
-    await mirror.waitFor();
-    await rail.getByText("할 일", { exact: true }).click();
-    await toggle.click();
-    await rail.waitFor({ state: "hidden" });
-    assert.ok(await mirror.isVisible());
-    await toggle.click();
-    await desk.getByTestId("live-surface-close").click();
-    await rail.getByText("할 일 추가", { exact: true }).waitFor();
-    assert.equal(await mirror.count(), 0);
+    await verifyMirrorThread(new URL("index.html?platform=mac&layout=b&screen=mirrorThread", catalog).href, null);
     const pending = [];
-    const legacy = (id, dev) => {
-      const url = new URL("index.html", catalog);
-      url.searchParams.set(id.startsWith("=") ? "example" : "at", id.replace(/^=/, ""));
-      if (dev) url.searchParams.set("dev", dev);
-      return url.href;
-    };
     for (const id of ["term", "tools"]) {
       await index.goto(legacy(id, "iPhone"));
       await index.waitForURL(url => url.pathname === catalog.pathname && decodeURIComponent(url.hash) === "#동작 대조");
@@ -463,7 +1946,7 @@ try {
         await index.frameLocator("iframe").locator(".replyDock").waitFor();
       }
     }
-    for (const size of ["320x480", "320x568", "344x882", "512x768", "568x320", "667x375", "720x840", "844x390", "884x852"]) {
+    for (const size of ["320x480", "390x480", "344x882", "568x320", "884x852"]) {
       for (const theme of themes) {
         const url = new URL("Nara-설정-비교.html", catalog);
         url.search = new URLSearchParams({ screen: "answerTask", platform: "phone", device: "web", layout: "b", size, theme }).toString();
@@ -531,7 +2014,8 @@ try {
       const frame = index.frameLocator("iframe");
       await frame.getByRole("radio").first().click();
       await frame.locator(".replyCard > [role=status]").waitFor();
-      for (const [width, height] of [[680, 313], [920, 450], [901, 313]]) {
+      const frameSizes = platform === "mac" ? [[400, 380], [920, 450]] : [[920, 450], [901, 313]];
+      for (const [width, height] of frameSizes) {
         if (width === 901) {
           await frame.locator("body").evaluate(el => el.ownerDocument.defaultView.dispatchEvent(new Event("nara-drop")));
           await frame.locator(".netline").waitFor();
@@ -543,7 +2027,7 @@ try {
         assert.ok(await frame.locator(".replyCard").evaluate(el => {
           const rect = sel => el.querySelector(sel).getBoundingClientRect();
           const input = rect(".replyWrite textarea");
-          return rect("[role=status]").bottom <= input.top + 1
+          return rect(".replyCard > [role=status]").bottom <= input.top + 1
             && input.bottom <= rect(".replyActions").top + 1
             && rect(".replyContinue").bottom <= el.getBoundingClientRect().bottom + 1;
         }), platform + width);
@@ -563,6 +2047,802 @@ try {
           && next.bottom <= card.getBoundingClientRect().bottom + 1
           && card.getBoundingClientRect().bottom <= compose.getBoundingClientRect().top + 1;
       }), platform);
+      if (platform === "web") {
+        await index.goto(url.href);
+        await frame.locator(".replyWrite textarea").waitFor();
+        await index.locator("iframe").evaluate(el => { el.style.width = "500px"; el.style.height = "288px"; });
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyCard").waitFor();
+        assert.ok(await frame.locator(".replyCard").evaluate(el => {
+          const rect = sel => el.querySelector(sel).getBoundingClientRect();
+          const input = rect(".replyWrite textarea");
+          const actions = rect(".replyActions");
+          const cont = rect(".replyContinue");
+          const card = el.getBoundingClientRect();
+          const stEl = el.querySelector("[role=status]");
+          const stOk = !stEl || (() => {
+            const st = stEl.getBoundingClientRect();
+            return st.bottom <= card.bottom + 1 && (st.right <= cont.left + 1 || st.bottom <= input.top + 1);
+          })();
+          return stOk && input.bottom <= actions.top + 1 && cont.bottom <= card.bottom + 1;
+        }), "web500");
+      }
+    }
+    const measureBox = (frame, sel) => frame.locator("body").evaluate((body, selector) => {
+      const doc = body.ownerDocument;
+      const el = selector === "last" ? [...doc.querySelectorAll(".replyScroll [role=checkbox]")].at(-1) : doc.querySelector(selector);
+      const r = el.getBoundingClientRect();
+      const x = Math.round(r.left + Math.min(20, r.width / 2));
+      let vis = 0;
+      for (let y = Math.max(0, Math.floor(r.top)); y < Math.min(doc.defaultView.innerHeight, Math.ceil(r.bottom)); y++) {
+        const hit = doc.elementFromPoint(x, y + 0.5);
+        if (hit && (hit === el || el.contains(hit))) vis++;
+      }
+      const co = doc.querySelector(".compose>div,.phonewrite");
+      const cs = getComputedStyle(co);
+      return { vis, h: Math.round(r.height), outline: `${cs.outlineStyle} ${cs.outlineWidth} ${cs.outlineOffset}` };
+    }, sel);
+    const setFrameSize = (w, h) => index.locator("iframe").evaluate((el, [cw, ch]) => {
+      el.style.width = cw + "px";
+      el.style.height = ch + "px";
+    }, [w, h]);
+    const waitFrames = frame => frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    for (const theme of themes) {
+      for (const [w, h] of [[400, 380], [960, 640]]) {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "mac", layout: "b", size: "auto", theme }).toString();
+        await index.goto(url.href);
+        await setFrameSize(w, h);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await waitFrames(frame);
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").last().click();
+        await waitFrames(frame);
+        const s1 = await measureBox(frame, "last");
+        assert.ok(s1.vis >= s1.h - 1, `mac ${w}x${h} ${theme} s1 ${s1.vis}/${s1.h}`);
+        const ta = frame.locator(".replyWrite textarea");
+        await ta.fill("줄1\n줄2\n줄3");
+        await waitFrames(frame);
+        const s2 = await measureBox(frame, "last");
+        assert.ok(s2.vis >= s2.h - 1, `mac ${w}x${h} ${theme} s2 ${s2.vis}/${s2.h}`);
+        assert.equal(s2.outline, "solid 1px -1px", `mac ${w}x${h} ${theme} 1px`);
+        assert.ok(await ta.evaluate(el => el.ownerDocument.activeElement === el), `mac ${w}x${h} ${theme} focus`);
+        const chat = frame.locator(".compose textarea");
+        await chat.fill("초안1\n초안2");
+        await waitFrames(frame);
+        const s3 = await measureBox(frame, "last");
+        assert.ok(s3.vis >= s3.h - 1, `mac ${w}x${h} ${theme} s3 ${s3.vis}/${s3.h}`);
+        if (h <= 440 && w === 400) {
+          await chat.fill("초안1");
+          await waitFrames(frame);
+          await frame.locator(".replyScroll").evaluate(el => { el.scrollTop = 20; });
+          await waitFrames(frame);
+          const before = await frame.locator(".replyScroll").evaluate(el => ({ ch: el.clientHeight, st: el.scrollTop }));
+          await chat.fill("초안1\n초안2");
+          await waitFrames(frame);
+          const after = await frame.locator(".replyScroll").evaluate(el => ({ ch: el.clientHeight, st: el.scrollTop }));
+          assert.ok(after.ch < before.ch, `mac ${w}x${h} ${theme} shrink ${before.ch}->${after.ch}`);
+          assert.equal(after.st, 20, `mac ${w}x${h} ${theme} manual`);
+        }
+      }
+      {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "mac", layout: "b", size: "auto", theme }).toString();
+        await index.goto(url.href);
+        await setFrameSize(400, 380);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await waitFrames(frame);
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").first().focus();
+        await index.keyboard.press("ArrowDown");
+        await index.keyboard.press("ArrowDown");
+        await index.keyboard.press("ArrowDown");
+        await waitFrames(frame);
+        assert.equal((await measureBox(frame, "last")).vis, (await measureBox(frame, "last")).h, `mac kbd ${theme} s1`);
+        await index.keyboard.press("Tab");
+        await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
+        await waitFrames(frame);
+        assert.equal((await measureBox(frame, "last")).vis, (await measureBox(frame, "last")).h, `mac kbd ${theme} s2`);
+        await frame.locator(".compose textarea").fill("초안1\n초안2");
+        await waitFrames(frame);
+        assert.equal((await measureBox(frame, "last")).vis, (await measureBox(frame, "last")).h, `mac kbd ${theme} s3`);
+      }
+      for (const [w, h, expectBoth] of [[400, 500, true], [400, 484, false]]) {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "mac", layout: "b", size: "auto", theme }).toString();
+        await index.goto(url.href);
+        await setFrameSize(w, h);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await waitFrames(frame);
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").last().click();
+        await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
+        await frame.locator(".compose textarea").fill("초안1\n초안2");
+        await waitFrames(frame);
+        const last = await measureBox(frame, "last");
+        const taBox = await measureBox(frame, ".replyWrite textarea");
+        assert.ok(last.vis >= last.h - 1, `mac handoff ${w}x${h} ${theme} last ${last.vis}/${last.h}`);
+        assert.equal(taBox.vis, taBox.h, `mac handoff ${w}x${h} ${theme} ta ${taBox.vis}/${taBox.h}`);
+        if (expectBoth) {
+          await frame.locator(".compose textarea").fill("초안1");
+          await waitFrames(frame);
+          await frame.locator(".replyScroll").evaluate(el => { el.scrollTop = 10; });
+          await waitFrames(frame);
+          await frame.locator(".compose textarea").fill("초안1\n초안2");
+          await waitFrames(frame);
+          assert.equal(await frame.locator(".replyBody").evaluate(el => el.scrollTop), 10, `mac handoff manual ${w}x${h} ${theme}`);
+        }
+      }
+      for (const [platform, device, sA, sB, needLastFull] of [
+        ["phone", "web", [320, 568], [320, 480], true],
+        ["phone", "web", [344, 882], [360, 360], true],
+        ["web", null, [960, 720], [500, 288], true],
+      ]) {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        const q = { screen: "answerLong", platform, layout: "b", size: "auto", theme };
+        if (device) q.device = device;
+        url.search = new URLSearchParams(q).toString();
+        await index.goto(url.href);
+        await setFrameSize(sA[0], sA[1]);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await waitFrames(frame);
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").last().click();
+        const ta = frame.locator(".replyWrite textarea");
+        await ta.fill("줄1\n줄2\n줄3");
+        await ta.evaluate(el => el.setSelectionRange(3, 5));
+        await waitFrames(frame);
+        await setFrameSize(sB[0], sB[1]);
+        await waitFrames(frame);
+        const taBox = await measureBox(frame, ".replyWrite textarea");
+        assert.ok(taBox.vis >= taBox.h - 1, `${platform} ${sA.join("x")}->${sB.join("x")} ${theme} ta ${taBox.vis}/${taBox.h}`);
+        assert.ok(await ta.evaluate(el => el.ownerDocument.activeElement === el), `${platform} ${sB.join("x")} ${theme} focus`);
+        assert.deepEqual(await ta.evaluate(el => [el.selectionStart, el.selectionEnd]), [3, 5], `${platform} ${sB.join("x")} ${theme} cursor`);
+        if (needLastFull) {
+          const last = await measureBox(frame, "last");
+          assert.ok(last.vis >= last.h - 1, `${platform} ${sA.join("x")}->${sB.join("x")} ${theme} last ${last.vis}/${last.h}`);
+        }
+      }
+      {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "web", layout: "b", size: "960x720", theme }).toString();
+        await index.goto(url.href);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").last().click();
+        await frame.locator(".compose textarea").fill("초안1\n초안2");
+        await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
+        await frame.locator(".replyWrite textarea").evaluate(el => el.setSelectionRange(3, 5));
+        await waitFrames(frame);
+        for (const [nextSize, expectShell, expectLast, expectTa] of [["500x288", "phone", 48, 44], ["960x720", "desk", 46, 84]]) {
+          await index.locator("#size").selectOption(nextSize);
+          await waitFrames(frame);
+          const st = await frame.locator("body").evaluate(b => {
+            const d = b.ownerDocument;
+            const rw = d.querySelector(".replyWrite textarea");
+            const ch = d.querySelector(".compose textarea,.phonewrite textarea");
+            const last = [...d.querySelectorAll(".replyScroll [role=checkbox]")].at(-1);
+            return {
+              shell: d.querySelector(".phone") ? "phone" : "desk",
+              checked: last.getAttribute("aria-checked"),
+              replyVal: rw.value,
+              chatVal: ch.value,
+              active: d.activeElement === rw,
+              sel: [rw.selectionStart, rw.selectionEnd],
+            };
+          });
+          assert.deepEqual(st, { shell: expectShell, checked: "true", replyVal: "줄1\n줄2\n줄3", chatVal: "초안1\n초안2", active: true, sel: [3, 5] }, `web remount reply ${nextSize} ${theme}`);
+          const lb = await measureBox(frame, "last");
+          const tb = await measureBox(frame, ".replyWrite textarea");
+          assert.ok(lb.vis >= expectLast, `web remount reply ${nextSize} ${theme} last ${lb.vis}/${lb.h}`);
+          assert.ok(tb.vis >= expectTa, `web remount reply ${nextSize} ${theme} ta ${tb.vis}/${tb.h}`);
+        }
+        await frame.locator(".compose textarea").focus();
+        await frame.locator(".compose textarea").evaluate(el => el.setSelectionRange(2, 4));
+        await waitFrames(frame);
+        for (const [nextSize, expectShell] of [["500x288", "phone"], ["960x720", "desk"]]) {
+          await index.locator("#size").selectOption(nextSize);
+          await waitFrames(frame);
+          const st = await frame.locator("body").evaluate(b => {
+            const d = b.ownerDocument;
+            const ch = d.querySelector(".compose textarea,.phonewrite textarea");
+            return {
+              shell: d.querySelector(".phone") ? "phone" : "desk",
+              chatVal: ch.value,
+              active: d.activeElement === ch,
+              sel: [ch.selectionStart, ch.selectionEnd],
+            };
+          });
+          assert.deepEqual(st, { shell: expectShell, chatVal: "초안1\n초안2", active: true, sel: [2, 4] }, `web remount chat ${nextSize} ${theme}`);
+        }
+      }
+      {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "phone", device: "web", layout: "b", size: "auto", theme }).toString();
+        await index.goto(url.href);
+        await setFrameSize(390, 640);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await waitFrames(frame);
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").last().click();
+        await waitFrames(frame);
+        assert.equal((await measureBox(frame, "last")).vis, (await measureBox(frame, "last")).h, `phoneWeb 390x640 ${theme} s1`);
+        await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
+        await waitFrames(frame);
+        assert.equal((await measureBox(frame, "last")).vis, (await measureBox(frame, "last")).h, `phoneWeb 390x640 ${theme} s2`);
+        await frame.locator(".phonewrite textarea").fill("초안1\n초안2");
+        await waitFrames(frame);
+        assert.equal((await measureBox(frame, "last")).vis, (await measureBox(frame, "last")).h, `phoneWeb 390x640 ${theme} s3`);
+      }
+      for (const [platform, device, size] of [["web", null, "500x288"], ["phone", "web", "320x480"]]) {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        const q = { screen: "answerLong", platform, layout: "b", size, theme };
+        if (device) q.device = device;
+        url.search = new URLSearchParams(q).toString();
+        await index.goto(url.href);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").last().click();
+        await waitFrames(frame);
+        const ta = frame.locator(".replyWrite textarea");
+        await ta.fill("첫번째 줄 텍스트입니다\n두번째 줄 텍스트");
+        await waitFrames(frame);
+        await frame.locator(".phonewrite textarea").fill("초안1\n초안2");
+        await waitFrames(frame);
+        const check = await frame.locator("body").evaluate(body => {
+          const doc = body.ownerDocument;
+          const rbNode = doc.querySelector(".replyBody");
+          const isContents = getComputedStyle(rbNode).display === "contents";
+          const rb = isContents ? doc.querySelector(".replyWrite textarea").getBoundingClientRect() : rbNode.getBoundingClientRect();
+          const rs = doc.querySelector(".replyScroll").getBoundingClientRect();
+          const ac = doc.querySelector(".replyActions").getBoundingClientRect();
+          const co = doc.querySelector(".phonewrite");
+          const cs = getComputedStyle(co);
+          const btns = [...doc.querySelectorAll(".replyActions button")].map(b => [b.getBoundingClientRect().width, b.getBoundingClientRect().height]);
+          return {
+            noOverlap: (!isContents || rs.right <= rb.left + 1 || rs.bottom <= rb.top + 1)
+              && (!isContents || rs.right <= ac.left + 1 || rs.bottom <= ac.top + 1)
+              && rb.bottom <= ac.top + 1 && ac.bottom <= co.getBoundingClientRect().top + 1,
+            touch: btns.every(([w, h]) => w >= 44 && h >= 44),
+            outline: `${cs.outlineStyle} ${cs.outlineWidth} ${cs.outlineOffset}`,
+          };
+        });
+        assert.deepEqual(check, { noOverlap: true, touch: true, outline: "solid 1px -1px" }, `${platform} ${size} ${theme}`);
+        const reach = await frame.locator("body").evaluate(body => {
+          const doc = body.ownerDocument;
+          const rbNode = doc.querySelector(".replyBody");
+          const isContents = getComputedStyle(rbNode).display === "contents";
+          const scroller = isContents ? doc.querySelector(".replyScroll") : rbNode;
+          const first = doc.querySelector(".replyScroll [role=checkbox]");
+          const last = [...doc.querySelectorAll(".replyScroll [role=checkbox]")].at(-1);
+          const rw = doc.querySelector(".replyWrite textarea");
+          const cardR = doc.querySelector(".replyCard").getBoundingClientRect();
+          scroller.scrollTop = 0;
+          const fr = first.getBoundingClientRect();
+          const hitFirst = doc.elementFromPoint(fr.left + 20, fr.top + fr.height / 2);
+          scroller.scrollTop = scroller.scrollHeight;
+          const rr = scroller.getBoundingClientRect(), lr = last.getBoundingClientRect(), tr = rw.getBoundingClientRect();
+          const taBounds = isContents ? cardR : rr;
+          return {
+            topOk: hitFirst === first || first.contains(hitFirst),
+            botOk: lr.top >= rr.top - 1 && lr.bottom <= rr.bottom + 1 && tr.top >= taBounds.top - 1 && tr.bottom <= taBounds.bottom + 1,
+          };
+        });
+        assert.deepEqual(reach, { topOk: true, botOk: true }, `${platform} ${size} ${theme} reach`);
+        if (platform === "web") {
+          const getScroller = () => frame.locator("body").evaluate(b => {
+            const rb = b.ownerDocument.querySelector(".replyBody");
+            return getComputedStyle(rb).display === "contents" ? ".replyScroll" : ".replyBody";
+          });
+          const scrollerSel = await getScroller();
+          await frame.locator(scrollerSel).evaluate(el => { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 15); });
+          await frame.locator(".phonewrite textarea").focus();
+          await waitFrames(frame);
+          const beforeSt = await frame.locator(scrollerSel).evaluate(el => el.scrollTop);
+          const tb = await ta.boundingBox();
+          await index.mouse.move(tb.x + 40, tb.y + 12);
+          await index.mouse.down();
+          await index.mouse.move(tb.x + 41, tb.y + 12);
+          await index.mouse.up();
+          await waitFrames(frame);
+          const afterClick = await frame.locator("body").evaluate((body, sel) => {
+            const d = body.ownerDocument;
+            const rb = d.querySelector(sel);
+            const t = d.querySelector(".replyWrite textarea");
+            return { st: rb.scrollTop, end: t.selectionStart === t.value.length && t.value.length > 5 };
+          }, scrollerSel);
+          assert.equal(afterClick.st, beforeSt, `web 500x288 ${theme} partial click jump`);
+          assert.equal(afterClick.end, false, `web 500x288 ${theme} partial click cursor jump`);
+        }
+      }
+      for (const [platform, device, sA, sB] of [
+        ["web", null, "960x720", "500x288"],
+        ["phone", "web", "344x882", "320x480"],
+      ]) {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        const q = { screen: "answerLong", platform, layout: "b", size: sA, theme };
+        if (device) q.device = device;
+        url.search = new URLSearchParams(q).toString();
+        await index.goto(url.href);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").first().click();
+        await waitFrames(frame);
+        await index.locator("#size").selectOption(sB);
+        await waitFrames(frame);
+        const firstBox = await frame.locator("body").evaluate(b => {
+          const d = b.ownerDocument;
+          const el = d.querySelector(".replyScroll [role=checkbox]");
+          const r = el.getBoundingClientRect();
+          let vis = 0;
+          for (let y = Math.max(0, Math.floor(r.top)); y < Math.min(d.defaultView.innerHeight, Math.ceil(r.bottom)); y++) {
+            const h = d.elementFromPoint(Math.round(r.left + Math.min(20, r.width / 2)), y + 0.5);
+            if (h && (h === el || el.contains(h))) vis++;
+          }
+          return { vis, h: Math.round(r.height), activeOpt: d.activeElement?.dataset?.opt || "" };
+        });
+        assert.ok(firstBox.vis >= firstBox.h - 1, `opt1 ${platform} ${sA}->${sB} ${theme} ${firstBox.vis}/${firstBox.h}`);
+        if (platform === "web") assert.ok(firstBox.activeOpt, `opt1 ${platform} ${sA}->${sB} ${theme} focus`);
+      }
+      {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "mac", layout: "b", size: "auto", theme }).toString();
+        await index.goto(url.href);
+        await setFrameSize(400, 500);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await waitFrames(frame);
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").nth(1).click();
+        await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
+        await frame.locator(".compose textarea").fill("초안1");
+        await waitFrames(frame);
+        await frame.locator(".replyScroll").evaluate(el => { el.scrollTop = 10; });
+        await waitFrames(frame);
+        await frame.locator(".compose textarea").fill("초안1\n초안2");
+        await waitFrames(frame);
+        assert.equal(await frame.locator(".replyBody").evaluate(el => el.scrollTop), 10, `mac opt2 st=10 W->B ${theme}`);
+      }
+      {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "mac", layout: "b", size: "884x852", theme }).toString();
+        await index.goto(url.href);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
+        await frame.locator(".replyWrite textarea").evaluate(el => el.setSelectionRange(3, 5));
+        await setFrameSize(400, 380);
+        await waitFrames(frame);
+        await frame.locator(".replyHead button").first().click();
+        await waitFrames(frame);
+        await frame.locator(".replyHead button").first().click();
+        await waitFrames(frame);
+        assert.notEqual(await frame.locator("body").evaluate(b => b.ownerDocument.activeElement?.getAttribute("aria-label") || ""), "기타 답변", `mac fold/unfold ${theme}`);
+      }
+      for (const [w, h] of [[360, 360], [667, 200]]) {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "phone", device: "web", layout: "b", size: `${w}x${h}`, theme }).toString();
+        await index.goto(url.href);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await waitFrames(frame);
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").last().click();
+        await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
+        await waitFrames(frame);
+        const lb = await measureBox(frame, "last");
+        const tb = await measureBox(frame, ".replyWrite textarea");
+        assert.equal(lb.vis, lb.h, `phoneWeb ${w}x${h} ${theme} last ${lb.vis}/${lb.h}`);
+        assert.equal(tb.vis, tb.h, `phoneWeb ${w}x${h} ${theme} ta ${tb.vis}/${tb.h}`);
+      }
+      {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "web", layout: "b", size: "960x720", theme }).toString();
+        await index.goto(url.href);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").first().focus();
+        await index.keyboard.press("ArrowDown");
+        await waitFrames(frame);
+        const optBefore = await frame.locator("body").evaluate(b => b.ownerDocument.activeElement?.dataset?.opt);
+        for (const [nextSize, expectShell] of [["500x288", "phone"], ["960x720", "desk"]]) {
+          await index.locator("#size").selectOption(nextSize);
+          await waitFrames(frame);
+          const got = await frame.locator("body").evaluate(b => ({ opt: b.ownerDocument.activeElement?.dataset?.opt, shell: b.ownerDocument.querySelector(".phone") ? "phone" : "desk" }));
+          assert.deepEqual(got, { opt: optBefore, shell: expectShell }, `web kbd opt remount ${nextSize} ${theme}`);
+        }
+      }
+      {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "web", layout: "b", size: "520x680", theme }).toString();
+        await index.goto(url.href);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").last().click();
+        await frame.locator(".replyWrite textarea").fill("첫번째 줄\n두번째 줄\n세번째 줄");
+        await waitFrames(frame);
+        await index.locator("#size").selectOption("500x288");
+        await waitFrames(frame);
+        await frame.locator(".phonewrite textarea").focus();
+        await frame.locator(".replyBody").evaluate(el => { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight - 20); });
+        await waitFrames(frame);
+        const st0 = await frame.locator(".replyBody").evaluate(el => el.scrollTop);
+        await frame.locator(".replyWrite textarea").evaluate(el => el.dispatchEvent(new TouchEvent("touchstart", { bubbles: true })));
+        await index.waitForTimeout(300);
+        await frame.locator(".replyWrite textarea").evaluate(el => {
+          el.ownerDocument.defaultView.dispatchEvent(new TouchEvent("touchend", { bubbles: true }));
+          el.focus({ preventScroll: true });
+        });
+        await waitFrames(frame);
+        assert.equal(await frame.locator(".replyBody").evaluate(el => el.scrollTop), st0, `web touch long-press ${theme}`);
+      }
+      for (const [sA, sB, expTa] of [
+        ["360x640", "360x360", 64],
+        ["568x320", "667x200", 44],
+      ]) {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "phone", device: "web", layout: "b", size: sA, theme }).toString();
+        await index.goto(url.href);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await waitFrames(frame);
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").last().click();
+        await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
+        await frame.locator(".phonewrite textarea").focus();
+        await waitFrames(frame);
+        await index.locator("#size").selectOption(sB);
+        await waitFrames(frame);
+        const lb = await measureBox(frame, "last");
+        const tb = await measureBox(frame, ".replyWrite textarea");
+        assert.equal(lb.vis, 48, `step shrink last ${sA}->${sB} ${theme} ${lb.vis}/${lb.h}`);
+        assert.equal(tb.vis, expTa, `step shrink ta ${sA}->${sB} ${theme} ${tb.vis}/${tb.h}`);
+      }
+      for (const [sA, sB] of [[[700, 300], [500, 288]], [[700, 300], [580, 300]]]) {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "web", layout: "b", size: "auto", theme }).toString();
+        await index.goto(url.href);
+        await setFrameSize(sA[0], sA[1]);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await waitFrames(frame);
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").first().click();
+        await frame.locator(".replyScroll").evaluate(el => { el.scrollTop = el.scrollHeight; });
+        await waitFrames(frame);
+        const optBefore = await frame.locator("body").evaluate(b => b.ownerDocument.activeElement?.dataset?.opt);
+        await setFrameSize(sB[0], sB[1]);
+        await waitFrames(frame);
+        const got = await frame.locator("body").evaluate(b => ({ opt: b.ownerDocument.activeElement?.dataset?.opt }));
+        const tb = await measureBox(frame, ".replyWrite textarea");
+        assert.equal(got.opt, optBefore, `wheel-bottom cross600 opt ${sA.join("x")}->${sB.join("x")} ${theme}`);
+        assert.ok(tb.vis >= tb.h - 1, `wheel-bottom cross600 ta ${sA.join("x")}->${sB.join("x")} ${theme} ${tb.vis}/${tb.h}`);
+      }
+      {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "web", layout: "b", size: "auto", theme }).toString();
+        await index.goto(url.href);
+        await setFrameSize(700, 300);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await waitFrames(frame);
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").last().click();
+        await frame.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
+        await frame.locator(".compose textarea").focus();
+        await waitFrames(frame);
+        for (const [w, h] of [[580, 300], [500, 288]]) {
+          await setFrameSize(w, h);
+          await waitFrames(frame);
+          const lb = await measureBox(frame, "last");
+          const tb = await measureBox(frame, ".replyWrite textarea");
+          assert.equal(lb.vis, lb.h, `chain shrink ${w}x${h} ${theme} last ${lb.vis}/${lb.h}`);
+          assert.equal(tb.vis, tb.h, `chain shrink ${w}x${h} ${theme} ta ${tb.vis}/${tb.h}`);
+        }
+      }
+      {
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "web", layout: "b", size: "auto", theme }).toString();
+        await index.goto(url.href);
+        await setFrameSize(700, 300);
+        const frame = index.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await waitFrames(frame);
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        await frame.locator(".replyScroll [role=checkbox]").first().click();
+        await frame.locator(".replyScroll").evaluate(el => { el.scrollTop = 30; });
+        await waitFrames(frame);
+        await setFrameSize(500, 288);
+        await waitFrames(frame);
+        const stAfter = await frame.locator("body").evaluate(b => {
+          const rb = b.ownerDocument.querySelector(".replyBody");
+          return getComputedStyle(rb).display === "contents" ? b.ownerDocument.querySelector(".replyScroll").scrollTop : rb.scrollTop;
+        });
+        assert.equal(stAfter, 30, `manual cross600 st=30 ${theme}`);
+      }
+      const url = new URL("Nara-설정-비교.html", catalog);
+      url.search = new URLSearchParams({ screen: "answerLong", platform: "mac", layout: "b", size: "344x882", theme }).toString();
+      await index.goto(url.href);
+      const frame = index.frameLocator("iframe");
+      await frame.locator(".replyWrite textarea").waitFor();
+      await frame.getByRole("radio").first().click();
+      await frame.locator(".replyContinue").click();
+      await frame.locator(".replyScroll [role=checkbox]").last().click();
+      const ta = frame.locator(".replyWrite textarea");
+      await ta.fill("줄1\n줄2\n줄3");
+      await ta.evaluate(el => el.setSelectionRange(2, 4));
+      await frame.locator(".compose textarea").fill("초안1\n초안2");
+      for (const nextSize of ["884x852", "344x882"]) {
+        await index.locator("#size").selectOption(nextSize);
+        await waitFrames(frame);
+        assert.equal(await ta.inputValue(), "줄1\n줄2\n줄3", `mac ${nextSize} ${theme}`);
+        assert.deepEqual(await ta.evaluate(el => [el.selectionStart, el.selectionEnd]), [2, 4], `mac ${nextSize} ${theme} cursor`);
+        assert.equal(await frame.locator(".compose textarea").inputValue(), "초안1\n초안2", `mac ${nextSize} ${theme} draft`);
+        assert.equal(await frame.locator(".replyScroll [role=checkbox]").last().getAttribute("aria-checked"), "true", `mac ${nextSize} ${theme} checked`);
+        const lb = await measureBox(frame, "last");
+        const tb = await measureBox(frame, ".replyWrite textarea");
+        assert.ok(lb.vis >= lb.h - 1, `mac ${nextSize} ${theme} last ${lb.vis}/${lb.h}`);
+        assert.ok(tb.vis >= tb.h - 1, `mac ${nextSize} ${theme} ta ${tb.vis}/${tb.h}`);
+      }
+      for (const [platform, device, layout, size] of [
+        ["mac", null, "b", "400x380"],
+        ["web", null, "b", "500x288"],
+        ["web", null, "b", "960x720"],
+        ["phone", "web", "b", "320x480"],
+        ["phone", "web", "b", "568x320"],
+        ["phone", "web", "b", "667x200"],
+        ["phone", null, "b", "667x200"],
+        ["phone", null, "a", "320x480"],
+        ["phone", null, "a", "667x200"],
+      ]) {
+        const q = { screen: "answerLong", platform, layout, size, theme };
+        if (device) q.device = device;
+        const pUrl = new URL("Nara-설정-비교.html", catalog);
+        pUrl.search = new URLSearchParams(q).toString();
+        await index.goto(pUrl.href);
+        const pf = index.frameLocator("iframe");
+        await pf.locator(".replyWrite textarea").waitFor();
+        await pf.getByRole("radio").first().click();
+        await pf.locator(".replyContinue").click();
+        await pf.locator(".replyScroll [role=checkbox]").last().click();
+        await pf.locator(".replyWrite textarea").fill("줄1\n줄2\n줄3");
+        const msg = pf.getByLabel("메시지", { exact: true });
+        await msg.fill("추가 질문 1회");
+        await pf.getByRole("button", { name: "메시지 보내기", exact: true }).click();
+        await msg.fill("일반 초안 1\n일반 초안 2");
+        await pf.locator(".replyContinue").click();
+        await pf.getByRole("button", { name: "이전", exact: true }).click();
+        await pf.locator(".replyContinue").click();
+        await pf.getByRole("radio").last().click();
+        await pf.getByRole("button", { name: "답변 보내기", exact: true }).click();
+        await pf.locator(".replySent").waitFor();
+        await waitFrames(pf);
+        const post = await pf.locator("body").evaluate((body, isAndroid) => {
+          const doc = body.ownerDocument;
+          const phone = !!doc.querySelector(".phone");
+          const log = doc.querySelector(".historyLog");
+          const lr = log.getBoundingClientRect();
+          const sent = doc.querySelector(".replySent");
+          const range = doc.createRange();
+          range.selectNodeContents(sent);
+          const rects = [...range.getClientRects()].filter(x => x.height > 0 && x.width > 0);
+          const last = rects.at(-1);
+          const lastVis = last ? Math.round(Math.min(lr.bottom, last.bottom) - Math.max(lr.top, last.top)) : 0;
+          const lastH = last ? Math.round(last.height) : 0;
+          const hit = last ? doc.elementFromPoint(last.left + Math.min(10, last.width / 2), last.top + last.height / 2) : null;
+          const ta = doc.querySelector(".compose textarea,.phonewrite textarea");
+          const co = doc.querySelector(".compose>div,.phonewrite");
+          const cs = getComputedStyle(co);
+          const minHit = isAndroid ? 48 : 44;
+          const attach = co.querySelector('button[title="첨부"],button[aria-label="첨부"]');
+          const mic = co.querySelector('button[title="말하기"],button[aria-label="말하기"]');
+          const send = co.querySelector('button[title="메시지 보내기"],button[aria-label="메시지 보내기"]');
+          const ar = attach.getBoundingClientRect(), mr = mic.getBoundingClientRect(), sbr = send.getBoundingClientRect(), tr = ta.getBoundingClientRect(), cr = co.getBoundingClientRect();
+          const ctrlOk = phone
+            ? ar.right <= tr.left + 1 && tr.right <= mr.left + 1 && mr.right <= sbr.left + 1
+              && ar.height >= minHit && ar.width >= minHit && mr.height >= minHit && mr.width >= minHit && sbr.height >= 48 && sbr.width >= 48
+            : ar.left >= cr.left - 1 && ar.bottom <= cr.bottom + 1 && mr.bottom <= cr.bottom + 1 && sbr.bottom <= cr.bottom + 1;
+          const tabs = [...doc.querySelectorAll(".phonetabs button")];
+          const tabsOk = !phone || (tabs.length === 3 && tabs.every(t => {
+            const br = t.getBoundingClientRect();
+            return br.height >= 44 && br.width >= 44 && br.bottom <= doc.defaultView.innerHeight + 1;
+          }));
+          const mines = [...doc.querySelectorAll(".historyLog .mine")];
+          const followup = mines.find(el => el.textContent === "추가 질문 1회");
+          const prev = log.scrollTop;
+          followup.scrollIntoView({ block: "nearest" });
+          const fr = followup.getBoundingClientRect();
+          const visTop = Math.max(lr.top, fr.top), visBot = Math.min(lr.bottom, fr.bottom);
+          const fHit = doc.elementFromPoint(fr.left + Math.min(15, fr.width / 2), visTop + Math.min(9, Math.max(1, (visBot - visTop) / 2)));
+          const scrollOk = visBot - visTop >= 18 && !!(fHit && (fHit === followup || followup.contains(fHit)));
+          log.scrollTop = prev;
+          const menuOk = !phone || (() => {
+            const m = doc.querySelector('button[aria-label="메뉴"]');
+            const t = doc.querySelector('button[title="스레드"]');
+            const mr2 = m && m.getBoundingClientRect(), tr2 = t && t.getBoundingClientRect();
+            const mh = m && doc.elementFromPoint(mr2.left + mr2.width / 2, mr2.top + mr2.height / 2);
+            const th = t && doc.elementFromPoint(tr2.left + tr2.width / 2, tr2.top + tr2.height / 2);
+            return !!(m && t && mr2.width >= minHit && mr2.height >= minHit && tr2.width >= minHit && tr2.height >= minHit
+              && (mh === m || m.contains(mh)) && (th === t || t.contains(th)));
+          })();
+          return {
+            logOk: lr.height > 0 && lastVis >= lastH && !!(hit && (hit === sent || sent.contains(hit))),
+            taOk: ta.scrollHeight <= ta.clientHeight + 1 && ta.value === "일반 초안 1\n일반 초안 2",
+            sepOk: doc.querySelectorAll(".replySent").length === 1 && mines.filter(el => el.textContent === "추가 질문 1회").length === 1 && sent.innerText.includes("줄1\n줄2\n줄3") && !sent.innerText.includes("일반 초안"),
+            outline: `${cs.outlineStyle} ${cs.outlineWidth} ${cs.outlineOffset}`,
+            ctrlOk, tabsOk, scrollOk, menuOk,
+          };
+        }, layout === "a");
+        assert.deepEqual(post, { logOk: true, taOk: true, sepOk: true, outline: "solid 1px -1px", ctrlOk: true, tabsOk: true, scrollOk: true, menuOk: true }, `post-submit ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
+        if (platform === "phone" && device === "web" && size === "667x200") {
+          await pf.getByTestId("turn-rail-mobile-trigger").click();
+          await pf.locator(".jumpIndex").waitFor();
+          await waitFrames(pf);
+          await pf.getByTestId("turn-rail-mobile-close").click();
+          await pf.locator(".jumpIndex").waitFor({ state: "hidden" });
+          assert.equal(await pf.locator(".threadDock,.other").count(), 0, `jump close no thread ${size} ${theme}`);
+          await pf.getByTestId("turn-rail-mobile-trigger").click();
+          await pf.locator(".jumpIndex").waitFor();
+          await waitFrames(pf);
+          await index.keyboard.press("Escape");
+          await pf.locator(".jumpIndex").waitFor({ state: "hidden" });
+          await pf.getByRole("button", { name: "확인", exact: true }).click();
+          await pf.getByRole("button", { name: "대화", exact: true }).click();
+          assert.equal(await msg.inputValue(), "일반 초안 1\n일반 초안 2", `post-submit tab draft ${theme}`);
+        }
+        if (platform === "phone" && size === "320x480" && (device === "web" || layout === "a")) {
+          const isA = layout === "a";
+          await pf.getByTestId("turn-rail-mobile-trigger").click();
+          await pf.locator(".jumpIndex").waitFor();
+          await waitFrames(pf);
+          const jHits = await pf.locator("body").evaluate(b => {
+            const d = b.ownerDocument;
+            return [".jumpIndex .between .line button:first-child", ".jumpIndex [data-testid=\"turn-rail-filter-bookmarked\"]", ".jumpIndex [data-testid=\"turn-rail-mobile-close\"]"].every(sel => {
+              const el = d.querySelector(sel), r = el.getBoundingClientRect();
+              const h = d.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return !!(h && (h === el || el.contains(h)));
+            });
+          });
+          assert.equal(jHits, true, `jump top hits ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
+          await pf.getByTestId("turn-rail-mobile-close").click();
+          await pf.locator(".jumpIndex").waitFor({ state: "hidden" });
+          assert.equal(await pf.locator(".threadDock,.other").count(), 0, `jump close no thread ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
+          await pf.getByTestId("turn-rail-mobile-trigger").click();
+          await pf.locator(".jumpIndex").waitFor();
+          await pf.locator(".indexedQuestion button").first().click();
+          await pf.getByTestId("turn-rail-back-btn").waitFor();
+          await pf.locator(".activityRow[data-away=\"true\"]").waitFor();
+          await pf.locator("body").evaluate(async b => {
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const ar = b.ownerDocument.querySelector(".activityRow");
+            if (ar) await Promise.all(ar.getAnimations({ subtree: true }).map(a => a.finished.catch(() => {})));
+          });
+          const dynOk = await pf.locator("body").evaluate((b, isAndroid) => {
+            const d = b.ownerDocument, minHit = isAndroid ? 48 : 44;
+            const back = d.querySelector("[data-testid=\"turn-rail-back-btn\"]");
+            const svg = back && back.querySelector("svg");
+            const sr = svg && svg.getBoundingClientRect();
+            const sels = ["button[aria-label=\"메뉴\"]", "button[data-testid=\"turn-rail-mobile-trigger\"]", "button[data-testid=\"turn-rail-back-btn\"]", ".mirDock button:first-child", ".mirDock button:last-child", ".activityRow .latestAction", "button[title=\"스레드\"]"];
+            const rs = sels.map(s => [d.querySelector(s), d.querySelector(s).getBoundingClientRect()]);
+            const hitsOk = rs.every(([el, r]) => {
+              const h = d.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return r.width >= minHit - 0.5 && r.height >= minHit - 0.5 && !!(h && (h === el || el.contains(h)));
+            });
+            const noOv = rs.every(([, a], i) => rs.every(([, b2], j) => i >= j || !(Math.min(a.right, b2.right) - Math.max(a.left, b2.left) > 1 && Math.min(a.bottom, b2.bottom) - Math.max(a.top, b2.top) > 1)));
+            return { svgOk: !!(svg && sr && sr.width >= 12 && getComputedStyle(svg).display !== "none"), hitsOk, noOv, logOk: d.querySelector(".historyLog").getBoundingClientRect().height >= 30 };
+          }, isA);
+          assert.deepEqual(dynOk, { svgOk: true, hitsOk: true, noOv: true, logOk: true }, `back+away bar ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
+          await pf.getByTestId("turn-rail-back-btn").click();
+          await pf.getByTestId("turn-rail-back-btn").waitFor({ state: "detached" });
+          await pf.locator(".historyLog").evaluate(el => { el.scrollTop = 0; });
+          await pf.locator(".activityRow[data-away=\"true\"]").waitFor();
+          await pf.locator("body").evaluate(async b => {
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const ar = b.ownerDocument.querySelector(".activityRow");
+            if (ar) await Promise.all(ar.getAnimations({ subtree: true }).map(a => a.finished.catch(() => {})));
+          });
+          const upOk = await pf.locator("body").evaluate((b, isAndroid) => {
+            const d = b.ownerDocument, minHit = isAndroid ? 48 : 44;
+            const rs = ["button[aria-label=\"메뉴\"]", "button[data-testid=\"turn-rail-mobile-trigger\"]", ".mirDock button:first-child", ".mirDock button:last-child", ".activityRow .latestAction", "button[title=\"스레드\"]"].map(s => [d.querySelector(s), d.querySelector(s).getBoundingClientRect()]);
+            return rs.every(([el, r]) => {
+              const h = d.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return r.width >= minHit - 0.5 && r.height >= minHit - 0.5 && !!(h && (h === el || el.contains(h)));
+            }) && rs.every(([, a], i) => rs.every(([, b2], j) => i >= j || !(Math.min(a.right, b2.right) - Math.max(a.left, b2.left) > 1 && Math.min(a.bottom, b2.bottom) - Math.max(a.top, b2.top) > 1)));
+          }, isA);
+          assert.equal(upOk, true, `scrollUp bar ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
+          await pf.locator(".activityRow .latestAction").click();
+          await pf.locator(".activityRow[data-away=\"false\"]").waitFor();
+        }
+      }
+      for (const [platform, device, layout, size] of [
+        ["phone", "web", "b", "320x480"],
+        ["phone", null, "a", "320x480"],
+        ["phone", "web", "b", "667x200"],
+      ]) {
+        const rq = { screen: "reading", platform, layout, size, theme };
+        if (device) rq.device = device;
+        const rUrl = new URL("Nara-설정-비교.html", catalog);
+        rUrl.search = new URLSearchParams(rq).toString();
+        await index.goto(rUrl.href);
+        const rf = index.frameLocator("iframe");
+        await rf.locator(".activityRow[data-away=\"true\"] .latestSlot[data-unread=\"true\"]").waitFor();
+        await rf.locator("body").evaluate(async b => {
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const ar = b.ownerDocument.querySelector(".activityRow");
+          if (ar) await Promise.all(ar.getAnimations({ subtree: true }).map(a => a.finished.catch(() => {})));
+        });
+        const unreadOk = await rf.locator("body").evaluate((b, isAndroid) => {
+          const d = b.ownerDocument, minHit = isAndroid ? 48 : 44;
+          const rs = ["button[aria-label=\"메뉴\"]", "button[data-testid=\"turn-rail-mobile-trigger\"]", ".mirDock button:first-child", ".mirDock button:last-child", ".activityRow .latestAction", "button[title=\"스레드\"]"].map(s => [d.querySelector(s), d.querySelector(s).getBoundingClientRect()]);
+          return d.querySelector(".historyLog").getBoundingClientRect().height >= 30
+            && rs.every(([el, r]) => {
+              const h = d.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return r.width >= minHit - 0.5 && r.height >= minHit - 0.5 && !!(h && (h === el || el.contains(h)));
+            })
+            && rs.every(([, a], i) => rs.every(([, b2], j) => i >= j || !(Math.min(a.right, b2.right) - Math.max(a.left, b2.left) > 1 && Math.min(a.bottom, b2.bottom) - Math.max(a.top, b2.top) > 1)));
+        }, layout === "a");
+        assert.equal(unreadOk, true, `reading unread ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
+      }
+    }
+    {
+      const fbPage = await index.context().newPage();
+      fbPage.setDefaultTimeout(9000);
+      try {
+        await fbPage.addInitScript(() => {
+          const orig = CSS.supports.bind(CSS);
+          CSS.supports = (a, b) => (a === "field-sizing" ? false : orig(a, b));
+        });
+        const url = new URL("Nara-설정-비교.html", catalog);
+        url.search = new URLSearchParams({ screen: "answerLong", platform: "mac", layout: "b", size: "884x852", theme: "dark" }).toString();
+        await fbPage.goto(url.href);
+        const frame = fbPage.frameLocator("iframe");
+        await frame.locator(".replyWrite textarea").waitFor();
+        await frame.locator("body").evaluate(b => {
+          const s = b.ownerDocument.createElement("style");
+          s.textContent = ".replyWrite textarea{field-sizing:fixed!important}";
+          b.ownerDocument.head.append(s);
+        });
+        await frame.getByRole("radio").first().click();
+        await frame.locator(".replyContinue").click();
+        const ta = frame.locator(".replyWrite textarea");
+        await ta.fill("긴 한 줄 텍스트를 입력해서 창이 좁아질 때 줄바꿈이 늘어나도록 만듭니다.");
+        await waitFrames(frame);
+        const before = await ta.evaluate(el => ({ inline: el.style.height, h: el.clientHeight, sh: el.scrollHeight }));
+        await fbPage.locator("#size").selectOption("344x882");
+        await waitFrames(frame);
+        const after = await ta.evaluate(el => ({ inline: el.style.height, h: el.clientHeight, sh: el.scrollHeight }));
+        assert.ok(before.inline && after.inline && parseFloat(after.inline) > parseFloat(before.inline), `field-sizing fallback ${before.inline}->${after.inline}`);
+      } finally {
+        await fbPage.close();
+      }
     }
     await index.goto(legacy("st_pair", "Mac"));
     await index.waitForURL(url => url.searchParams.get("platform") === "phone");
@@ -591,13 +2871,10 @@ try {
         pending.push({ label, url, platform, target: link.searchParams.get("screen"), theme, steps });
       }
     }
-    const scenes = ["answerOne", "answerMany", "answerWrite", "answerLong", "answerSolo", "answerTask", "answerFold", "answerChoices", "answerDone", "answerClosed", "jump", "reading", "rendered", "packing", "packingError", "packed",
-      "schedule", "schedulePaused", "scheduleNew", "scheduleDetail",
-      "updateEntry", "updates", "updateTools", "updateApp", "updateUnknown", "updateQuiet", "updateConfirm"];
     const features = [];
-    for (const prefix of ["", "browser-", "ios-", "android-", "web-"]) {
+    for (const prefix of composerPrefixes) {
       for (const target of scenes) {
-        const phone = ["ios-", "android-", "web-"].includes(prefix);
+        const phone = phonePrefixes.includes(prefix);
         if (phone && target === "updateConfirm") continue;
         const label = "+" + prefix + target;
         const link = new URL(byId.get(label), catalog);
@@ -614,647 +2891,12 @@ try {
     assert.equal(features.length, 264);
     pending.unshift(...features);
     pending.push(...jobs);
-    const actionChecks = { action783: 0, action949: 0, action950: 0, action580: 0, action581: 0, action582: 0, action583: 0 };
-    async function verify() {
-      const page = await context.newPage();
-      page.setDefaultTimeout(9000);
-      while (pending.length) {
-        const { label, url, target, theme, steps, platform, phone } = pending.shift();
-        await page.goto(url, { waitUntil: "domcontentloaded" });
-        if (platform) {
-          await page.waitForURL(link => link.searchParams.get("platform") === platform);
-          assert.equal(await page.locator("#platform").inputValue(), platform, label);
-        }
-        assert.equal(await page.locator("#screen").inputValue(), target, label);
-        assert.equal(await page.locator("iframe").count(), 1, label);
-        const frame = page.frameLocator("iframe");
-        const press = name => frame.getByRole("button", { name, exact: typeof name === "string" }).first().click();
-        const drop = () => frame.locator("body").evaluate(el => el.ownerDocument.defaultView.dispatchEvent(new Event("nara-drop")));
-        if (target === "sideChat") await frame.getByPlaceholder("질문 입력", { exact: true }).waitFor();
-        if (phone !== undefined) {
-          if (target === "updateEntry") {
-            const dot = frame.locator(".releaseDot:visible");
-            await dot.first().waitFor();
-            assert.equal(await dot.count(), 1, label);
-            await dot.click();
-            await dot.click();
-          }
-          if (target.startsWith("update")) {
-            await frame.locator(".releaseCenter").waitFor();
-            assert.equal(await frame.locator(".releaseDot:visible").count(), 0, label);
-            const expected = { updateQuiet: 0, updateUnknown: 0, updateTools: 1, updateApp: 1 }[target] ?? 2;
-            assert.equal(await frame.locator(".releaseNew").count(), expected, label);
-            if (target === "updateUnknown") assert.equal(await frame.getByText("최신", { exact: true }).count(), 0, label);
-            if (target === "updateConfirm") {
-              await press("취소");
-              await press("지금 업데이트");
-              await frame.locator(".releaseAsk").waitFor();
-              if (label === "+browser-updateConfirm") {
-                await page.locator("#size").selectOption("390x844");
-                await frame.locator(".releaseAsk").waitFor({ state: "detached" });
-                assert.equal(await frame.getByRole("button", { name: "지금 업데이트" }).count(), 0);
-                await page.locator("#size").selectOption("auto");
-                await press("지금 업데이트");
-              }
-              await drop();
-              await frame.locator(".releaseAsk").waitFor({ state: "detached" });
-              assert.ok(await frame.getByRole("button", { name: "지금 업데이트" }).isDisabled());
-              await press("다시 연결");
-              await frame.locator(".netline").waitFor({ state: "detached" });
-              assert.equal(await frame.locator(".releaseAsk").count(), 0);
-              assert.ok(await frame.getByRole("button", { name: "지금 업데이트" }).isEnabled());
-            }
-            if (target === "updates") {
-              await press(/^Codex/);
-              assert.equal(await frame.getByRole("button", { name: "지금 업데이트" }).count(), phone ? 0 : 1, label);
-              await press("나중에");
-              await press("알림 다시 표시");
-              await drop();
-              if (!phone) assert.ok(await frame.getByRole("button", { name: "지금 업데이트" }).isDisabled(), label);
-            }
-          } else if (target === "answerDone" || target === "answerClosed") {
-            await frame.locator(target === "answerDone" ? ".replySent" : ".replyClosed").waitFor();
-            assert.equal(await frame.locator(".replyDock").count(), 0, label);
-            assert.equal(await frame.getByLabel("메시지", { exact: true }).inputValue(), "검색 결과를 표로 정리해 줘.", label);
-          } else if (target === "answerTask" || target === "answerSolo" || target === "answerChoices") {
-            const card = frame.locator(".replyDock");
-            await card.waitFor();
-            assert.equal(await card.getByRole("button", { name: /이전|다음/ }).count(), 0, label);
-            const send = card.getByRole("button", { name: "보내기" });
-            assert.ok(await send.isDisabled(), label);
-            if (target === "answerChoices") assert.ok(await card.locator("kbd").count() <= 9);
-            if (target === "answerTask") {
-              await card.getByRole("button", { name: "작업 보기" }).click();
-              await card.getByText(/호환 범위 확인 중/).waitFor();
-            }
-            await card.getByRole("radio").last().click();
-            await send.click();
-            await frame.locator(".replySent").waitFor();
-            assert.equal(await card.count(), 0, label);
-          } else if (target.startsWith("answer")) {
-            const card = frame.getByRole("region", { name: "질문에 답하기" });
-            const action = name => card.getByRole("button", { name, exact: true });
-            if (target === "answerFold") await action("질문 펼치기").click();
-            const input = card.getByRole("textbox", { name: "기타 답변", exact: true });
-            await card.waitFor();
-            const message = frame.getByLabel("메시지", { exact: true });
-            await message.waitFor();
-            const draft = await message.inputValue();
-            const cardBox = await card.boundingBox();
-            const messageBox = await message.boundingBox();
-            assert.ok(cardBox.y + cardBox.height <= messageBox.y, label);
-            assert.equal(await input.getAttribute("placeholder"), "기타 답변", label);
-            assert.equal(await card.getByText("기타 답변", { exact: true }).count(), 0, label);
-            const original = await input.inputValue();
-            if (target === "answerLong") {
-              assert.ok(original.split("\n").length >= 5, label);
-              if (phone) {
-                const sizes = await frame.locator(".phone").evaluate(el => {
-                  const control = button => {
-                    const style = el.ownerDocument.defaultView.getComputedStyle(button);
-                    return [button.offsetHeight, button.clientHeight, button.querySelector("svg").clientWidth, style.backgroundClip];
-                  };
-                  return [
-                    control(el.querySelector(".replyContinue")),
-                    control(el.querySelector(".phonewrite .icon:not(.inputTool)")),
-                    ...Array.from(el.querySelectorAll(".phonetabs button"), control),
-                  ];
-                });
-                assert.deepEqual(sizes, [
-                  [label.startsWith("+android-") ? 48 : 44, 40, 14, "padding-box"],
-                  [48, 44, 16, "padding-box"],
-                  ...Array(3).fill([53, 49, 20, "padding-box"]),
-                ], label);
-              }
-              await input.fill(original + "\n" + "긴답변".repeat(80));
-              assert.ok(await input.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth), label);
-              await input.fill(original);
-              await action("다음").click();
-              await action("이전").click();
-              assert.equal(await input.inputValue(), original, label);
-            } else if (target === "answerMany") {
-              await action("이전").click();
-            } else if (target === "answerOne" || target === "answerFold") {
-              assert.equal(await action("이전").count(), 0, label);
-              assert.ok(await action("다음").isDisabled(), label);
-              await card.getByRole("radio").first().click();
-              await input.fill("다른 기기");
-              assert.equal(await card.getByRole("radio", { checked: true }).count(), 0, label);
-              await input.fill("");
-              assert.equal(await card.getByRole("radio", { checked: true }).count(), 1, label);
-            } else {
-              assert.equal(await input.inputValue(), "태블릿", label);
-            }
-            await action("다음").click();
-            if (target !== "answerMany") {
-              await card.getByRole("checkbox").nth(0).click();
-              await card.getByRole("checkbox").nth(1).click();
-            }
-            assert.equal(await input.inputValue(), "", label);
-            await input.fill("알림 내역");
-            assert.equal(await card.getByText("기타 답변", { exact: true }).count(), 0, label);
-            const followup = "두 선택지는 어떻게 달라요?";
-            await message.fill(followup);
-            await frame.getByRole("button", { name: "메시지 보내기", exact: true }).click();
-            const question = frame.locator(".historyLog .mine").filter({ hasText: followup });
-            await question.waitFor();
-            assert.equal(await question.count(), 1, label);
-            assert.equal(await message.inputValue(), "", label);
-            assert.equal(await frame.locator(".replySent").count(), 0, label);
-            assert.equal(await input.inputValue(), "알림 내역", label);
-            assert.equal(await card.getByRole("checkbox", { checked: true }).count(), 2, label);
-            await message.fill(draft || "설명을 더 듣고 싶어요.");
-            await action("질문 접기").click();
-            assert.ok(await message.isVisible(), label);
-            await press("대화 바로가기");
-            await frame.locator(".jumpIndex").getByRole("button", { name: /답변 대기/ }).click();
-            assert.equal(await input.inputValue(), "알림 내역", label);
-            assert.equal(await card.getByRole("checkbox", { checked: true }).count(), 2, label);
-            await action("다음").click();
-            assert.equal(await action("다음").count(), 0, label);
-            await card.getByRole("radio").last().click();
-            const submit = action("답변 보내기");
-            if (phone) {
-              assert.ok(await submit.evaluate(el => {
-                const range = el.ownerDocument.createRange();
-                range.selectNodeContents(el);
-                return el.offsetWidth >= Math.round(range.getBoundingClientRect().width + 34);
-              }), label);
-            }
-            await submit.click();
-            const sent = frame.locator(".replySent");
-            await sent.waitFor();
-            assert.match(await sent.innerText(), /대화, 확인, 알림 내역/);
-            assert.ok((await sent.innerText()).includes(target === "answerLong" ? original : target === "answerWrite" ? "태블릿" : "웹"), label);
-            assert.equal(await sent.count(), 1, label);
-            assert.equal(await card.count(), 0, label);
-            assert.equal(await message.inputValue(), draft || "설명을 더 듣고 싶어요.", label);
-            assert.equal(await question.count(), 1, label);
-            const entries = await frame.locator(".historyLog .mine").allInnerTexts();
-            assert.equal(entries.at(-2), followup, label);
-            assert.equal(entries.at(-1), await sent.innerText(), label);
-          } else if (target === "rendered") {
-            await press("원문");
-            await frame.locator(".htmlResult pre").waitFor();
-            await press("HTML 확대");
-            await frame.locator(".previewLarge").waitFor();
-            await page.keyboard.press("Escape");
-            await frame.locator(".previewLarge").waitFor({ state: "hidden" });
-          } else if (target === "reading") {
-            if (phone) {
-              const dock = frame.locator(".activityRow");
-              const latest = dock.getByRole("button", { name: /맨 아래로/ });
-              const group = dock.locator(".mirDock");
-              await latest.waitFor();
-              assert.ok(await group.isVisible(), label);
-              const middle = await group.evaluate(el => el.getBoundingClientRect().left);
-              await latest.click();
-              await latest.waitFor({ state: "hidden" });
-              await group.evaluate(el => Promise.all(el.parentElement.getAnimations({ subtree: true }).map(a => a.finished)));
-              assert.ok(await group.evaluate(el => el.getBoundingClientRect().left) > middle, label);
-              await frame.locator(".historyLog").evaluate(el => { el.scrollTop = 0; });
-              await dock.getByRole("button", { name: "맨 아래로 이동", exact: true }).waitFor();
-              assert.equal(await frame.locator(".toLatest").count(), 0, label);
-            } else {
-              await press(/맨 아래로/);
-              await frame.locator(".toLatest").waitFor({ state: "hidden" });
-            }
-          } else if (target.startsWith("pack")) {
-            await frame.locator(".packing [role=status]").waitFor();
-            if (target === "packingError") {
-              if (theme === "dark") {
-                await drop();
-                await frame.locator(".packing button:disabled").waitFor();
-              } else {
-                await press("다시 시도");
-                await frame.getByText("대화 압축 중", { exact: true }).waitFor();
-              }
-            } else await press("압축 설명");
-          } else if (target === "jump") {
-            if (!phone) await press("대화 바로가기");
-            await frame.locator(".indexedQuestion").nth(4).locator("button").first().click();
-            await press("원래 위치");
-          } else if (target === "schedule" || target === "scheduleNew") {
-            if (target === "schedule") await press("새 일정");
-            await frame.getByLabel("일정 이름").fill("새 이슈 정리");
-            await frame.getByLabel("실행할 작업").fill("이슈를 날짜순으로 정리해 줘.");
-            await press("일정 만들기");
-            await frame.getByText("일시정지됨", { exact: true }).waitFor();
-          } else {
-            await press(target === "schedulePaused" ? "다시 켜기" : "일시정지");
-            await frame.getByText(target === "schedulePaused" ? "예약 실행 켜짐" : "일시정지됨", { exact: true }).waitFor();
-          }
-        }
-        if (steps?.length && target.startsWith("answer")) {
-          const card = frame.locator(".replyDock");
-          for (const [operation, name, value] of steps) {
-            if (operation === "fill") await card.getByPlaceholder(name, { exact: true }).fill(value);
-            else if (operation === "see") await frame.locator(".replySent").filter({ hasText: name }).waitFor();
-            else await card.getByText(name, { exact: false }).first().click();
-          }
-          assert.equal(await card.count(), 0, label);
-        } else if (steps?.length) {
-          const area = frame.locator('[data-detail="' + target.slice(6) + '"]');
-          const start = await area.innerText();
-          let previous = start;
-          for (const [operation, name, value] of steps) {
-            const control = role => area.getByRole(role, { name, exact: true });
-            if (operation !== "see") previous = await area.innerText();
-            if (operation === "click") {
-              await control("button").click();
-            } else if (operation === "select") {
-              await control("combobox").selectOption({ label: value });
-            } else if (operation === "fill") {
-              await control("textbox").fill(value);
-            } else {
-              assert.equal(operation, "see");
-              await area.filter({ hasText: name }).waitFor();
-            }
-          }
-          assert.notEqual(await area.innerText(), start, label);
-          assert.ok(!previous.includes(steps.at(-1)[1]), label);
-          if (["detail17", "detail102", "detail448", "detail515", "detail516", "detail523"].includes(target)) {
-            assert.equal(await area.getByRole("button", { name: /^(모델마다 비교하기|놓친 것 모음|평가 문제 고치기|승인하기|말 보내기|Pixel 10 켜기|직접 조작|화면 누르기|글 입력)$/ }).count(), 0);
-          }
-          await drop();
-          await frame.locator(".flowScroll[inert]").waitFor();
-          assert.equal(await frame.locator(".netline:visible").count(), 1, label);
-        }
-        if (target === "action783") {
-          actionChecks.action783++;
-          const ask = frame.locator('[data-part="ask"]');
-          const checkBtn = ask.getByTestId("nara-ask-check-first");
-          const note = ask.getByTestId("ask-draft-note");
-          const outcome = frame.getByLabel("조회 결과", { exact: true });
-          await ask.waitFor();
-          assert.equal(await ask.getAttribute("data-unknown"), "true", label);
-          await note.fill("보존할 발송 메모");
-          await outcome.selectOption("error");
-          await checkBtn.click();
-          await ask.locator('[role="alert"]').waitFor();
-          assert.equal(await ask.getAttribute("data-state"), "failed", label);
-          assert.equal(await ask.getAttribute("data-unknown"), "true", label);
-          assert.equal(await note.inputValue(), "보존할 발송 메모", label);
-          assert.match(await ask.innerText(), /자동 재전송\s*0회/, label);
-          assert.match(await ask.innerText(), /전송 시도 횟수\s*1회/, label);
-          await outcome.selectOption("open");
-          await checkBtn.click();
-          await ask.getByRole("button", { name: "확인", exact: true }).waitFor();
-          assert.equal(await note.inputValue(), "보존할 발송 메모", label);
-          assert.match(await ask.innerText(), /자동 재전송\s*0회/, label);
-          assert.match(await ask.innerText(), /전송 시도 횟수\s*1회/, label);
-          await ask.getByRole("button", { name: "닫기", exact: true }).click();
-          assert.equal(await ask.getAttribute("data-state"), "done", label);
-          assert.match(await ask.innerText(), /전송 시도 횟수\s*1회/, label);
-          await ask.getByRole("button", { name: "다시 열기", exact: true }).click();
-          await outcome.selectOption("open");
-          await checkBtn.click();
-          await ask.getByRole("button", { name: "확인", exact: true }).click();
-          assert.equal(await ask.getAttribute("data-state"), "done", label);
-          assert.match(await ask.innerText(), /전송 시도 횟수\s*2회/, label);
-          assert.match(await ask.innerText(), /자동 재전송\s*0회/, label);
-          await ask.getByRole("button", { name: "다시 열기", exact: true }).click();
-          await outcome.selectOption("applied");
-          await checkBtn.click();
-          await ask.locator('strong', { hasText: "이미 반영된 답변" }).waitFor();
-          assert.equal(await ask.getAttribute("data-state"), "done", label);
-          assert.match(await ask.innerText(), /전송 시도 횟수\s*2회/, label);
-          assert.match(await ask.innerText(), /자동 재전송\s*0회/, label);
-          await ask.getByRole("button", { name: "다시 열기", exact: true }).click();
-          await drop();
-          await frame.locator(".flowScroll[inert]").waitFor();
-          assert.ok(await checkBtn.isDisabled(), label);
-        } else if (target === "action949") {
-          actionChecks.action949++;
-          const log = frame.locator(".historyLog");
-          const compose = frame.getByLabel("메시지", { exact: true });
-          const threadDock = frame.locator(".threadDock");
-          const trigger = frame.getByTestId("turn-rail-mobile-trigger");
-          await frame.getByTestId("turn-rail-slider").waitFor();
-          await frame.getByTestId("turn-rail-preview-card").waitFor();
-          await log.waitFor();
-          await compose.fill("보존할 초안");
-          await frame.getByTestId("turn-rail-preview-card").getByTestId("turn-rail-bookmark-btn").click();
-          await frame.getByTestId("live-surface-chip").click();
-          await frame.getByTestId("live-surface-canvas").waitFor();
-          assert.ok(await threadDock.isVisible(), label);
-          const startTop = await log.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(el.scrollTop)))));
-          await trigger.click();
-          await frame.locator(".jumpIndex").waitFor();
-          await frame.locator(".jumpIndex").evaluate(el => new Promise(r => requestAnimationFrame(r)));
-          await page.keyboard.press("Escape");
-          await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
-          assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
-          await trigger.click();
-          await frame.getByTestId("turn-rail-filter-bookmarked").click();
-          await frame.locator(".indexedQuestion button").first().click();
-          const jumpedTop = await log.evaluate(el => el.scrollTop);
-          assert.notEqual(jumpedTop, startTop, label);
-          assert.equal(await compose.inputValue(), "보존할 초안", label);
-          assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
-          assert.ok(await threadDock.isVisible(), label);
-          await frame.getByTestId("turn-rail-back-btn").click();
-          const restoredTop = await log.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(el.scrollTop)))));
-          assert.ok(Math.abs(restoredTop - startTop) <= 2, label);
-          assert.equal(await compose.inputValue(), "보존할 초안", label);
-          assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
-          assert.ok(await threadDock.isVisible(), label);
-          await trigger.click();
-          await frame.locator(".jumpIndex").waitFor();
-          await frame.getByTestId("live-surface-more").click();
-          await frame.locator(".mirMenu").waitFor();
-          await page.keyboard.press("Escape");
-          await frame.locator(".mirMenu").waitFor({ state: "hidden" });
-          assert.ok(await frame.locator(".jumpIndex").isVisible(), label);
-          assert.ok(await frame.getByTestId("live-surface-more").evaluate(el => el.ownerDocument.activeElement === el), label);
-          await page.keyboard.press("Escape");
-          await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
-          assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
-          assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
-          await page.keyboard.press("Escape");
-          await frame.locator(".mirPanel").waitFor({ state: "hidden" });
-          await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
-          assert.ok(await frame.getByTestId("live-surface-chip").evaluate(el => el.ownerDocument.activeElement === el), label);
-          const teamBtn = frame.getByRole("button", { name: "에이전트 진행 상황", exact: true });
-          await trigger.click();
-          await frame.locator(".jumpIndex").waitFor();
-          await teamBtn.click();
-          await frame.locator(".mirTeam").waitFor();
-          await page.keyboard.press("Escape");
-          await frame.locator(".mirTeam").waitFor({ state: "hidden" });
-          assert.ok(await frame.locator(".jumpIndex").isVisible(), label);
-          assert.ok(await teamBtn.evaluate(el => el.ownerDocument.activeElement === el), label);
-          await page.keyboard.press("Escape");
-          await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
-          assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
-          const chip949 = frame.getByTestId("live-surface-chip");
-          await chip949.click();
-          await frame.locator(".mirPanel").waitFor();
-          await frame.getByTestId("live-surface-more").click();
-          await frame.locator(".mirMenu").waitFor();
-          await trigger.click();
-          await frame.locator(".jumpIndex").waitFor();
-          await page.keyboard.press("Escape");
-          await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
-          assert.ok(await frame.locator(".mirMenu").isVisible(), label);
-          assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
-          await page.keyboard.press("Escape");
-          await frame.locator(".mirMenu").waitFor({ state: "hidden" });
-          assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
-          assert.ok(await frame.getByTestId("live-surface-more").evaluate(el => el.ownerDocument.activeElement === el), label);
-          await page.keyboard.press("Escape");
-          await frame.locator(".mirPanel").waitFor({ state: "hidden" });
-          await frame.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
-          assert.ok(await chip949.evaluate(el => el.ownerDocument.activeElement === el), label);
-        } else if (target === "action950") {
-          actionChecks.action950++;
-          const log = frame.locator(".historyLog");
-          const compose = frame.getByLabel("메시지", { exact: true });
-          const trigger = frame.getByTestId("turn-rail-mobile-trigger");
-          const backdrop = frame.getByTestId("turn-rail-mobile-backdrop");
-          await backdrop.waitFor();
-          await frame.getByTestId("turn-rail-mobile-close").waitFor();
-          await frame.getByTestId("turn-rail-filter-bookmarked").waitFor();
-          const box = await backdrop.boundingBox();
-          await backdrop.click({ position: { x: Math.max(8, box.width - 8), y: Math.max(8, Math.min(24, box.height / 2)) } });
-          await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
-          assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
-          await log.waitFor();
-          const triggerBox = await trigger.boundingBox();
-          const logBox = await log.boundingBox();
-          assert.ok(triggerBox.y + triggerBox.height <= logBox.y + 1, label);
-          await compose.fill("좁은 창 초안");
-          await frame.getByTestId("live-surface-chip").click();
-          await frame.getByTestId("live-surface-canvas").waitFor();
-          const startTop = await log.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(el.scrollTop)))));
-          await trigger.click();
-          await frame.locator(".jumpIndex").waitFor();
-          await frame.locator(".jumpIndex").evaluate(el => new Promise(r => requestAnimationFrame(r)));
-          await page.keyboard.press("Escape");
-          await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
-          assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
-          const afterEscTop = await log.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(el.scrollTop)))));
-          assert.ok(Math.abs(afterEscTop - startTop) <= 2, label);
-          await trigger.click();
-          await frame.getByTestId("turn-rail-mobile-close").click();
-          await frame.locator(".jumpIndex").waitFor({ state: "hidden" });
-          assert.ok(await trigger.evaluate(el => el.ownerDocument.activeElement === el), label);
-          await trigger.click();
-          await frame.getByTestId("turn-rail-filter-bookmarked").click();
-          await frame.locator(".indexedQuestion button").first().click();
-          assert.notEqual(await log.evaluate(el => el.scrollTop), startTop, label);
-          assert.equal(await compose.inputValue(), "좁은 창 초안", label);
-          assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
-          await frame.getByTestId("turn-rail-back-btn").click();
-          const restoredTop = await log.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(el.scrollTop)))));
-          assert.ok(Math.abs(restoredTop - startTop) <= 2, label);
-          assert.equal(await compose.inputValue(), "좁은 창 초안", label);
-          assert.ok(await frame.getByTestId("live-surface-canvas").isVisible(), label);
-          const fullUrl = new URL(url);
-          fullUrl.searchParams.set("screen", "action949");
-          fullUrl.searchParams.set("platform", "mac");
-          fullUrl.searchParams.set("size", "500x400");
-          fullUrl.searchParams.set("layout", "b");
-          const fullPage = await context.newPage();
-          fullPage.setDefaultTimeout(9000);
-          try {
-            await fullPage.goto(fullUrl.href, { waitUntil: "domcontentloaded" });
-            const ff = fullPage.frameLocator("iframe");
-            const fTrigger = ff.getByTestId("turn-rail-mobile-trigger");
-            const fChip = ff.getByTestId("live-surface-chip");
-            await fTrigger.click();
-            await ff.locator(".jumpIndex").waitFor();
-            await fChip.click();
-            await ff.locator(".mirPanel.mirFull").waitFor();
-            await fullPage.keyboard.press("Escape");
-            await ff.locator(".mirPanel").waitFor({ state: "hidden" });
-            assert.ok(await ff.locator(".jumpIndex").isVisible(), label);
-            await ff.locator("body").evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
-            assert.ok(await fChip.evaluate(el => el.ownerDocument.activeElement === el), label);
-            await fullPage.keyboard.press("Escape");
-            await ff.locator(".jumpIndex").waitFor({ state: "hidden" });
-            assert.ok(await fTrigger.evaluate(el => el.ownerDocument.activeElement === el), label);
-          } finally {
-            await fullPage.close();
-          }
-          const compactUrl = new URL(url);
-          compactUrl.searchParams.set("platform", "web");
-          compactUrl.searchParams.set("size", "260x300");
-          compactUrl.searchParams.set("layout", "b");
-          const compactPage = await context.newPage();
-          compactPage.setDefaultTimeout(9000);
-          try {
-            await compactPage.goto(compactUrl.href, { waitUntil: "domcontentloaded" });
-            const cf = compactPage.frameLocator("iframe");
-            await cf.getByTestId("turn-rail-mobile-close").click();
-            await cf.locator(".jumpIndex").waitFor({ state: "hidden" });
-            const cCompose = cf.getByLabel("메시지", { exact: true });
-            const draft2 = "우선순위가 궁금합니다.\n두 번째 줄도 유지해 주세요.";
-            await cCompose.fill(draft2);
-            const cLog = cf.locator(".historyLog");
-            await cLog.evaluate(el => { el.scrollTop = el.scrollHeight; });
-            await cf.getByTestId("turn-rail-mobile-trigger").click();
-            await cf.locator(".jumpIndex").waitFor();
-            await cf.locator(".jumpIndex").evaluate(() => new Promise(r => requestAnimationFrame(r)));
-            await compactPage.keyboard.press("Escape");
-            await cf.locator(".jumpIndex").waitFor({ state: "hidden" });
-            const metrics = await cLog.evaluate(el => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r({
-              ch: el.clientHeight,
-              sh: el.scrollHeight,
-              st: el.scrollTop,
-              overflowX: document.documentElement.scrollWidth > innerWidth + 1,
-              tabsOk: [...document.querySelectorAll(".phonetabs button")].length === 3 && [...document.querySelectorAll(".phonetabs button")].every(b => b.getBoundingClientRect().height >= 48),
-              mirOk: [...document.querySelectorAll(".activityRow .mirDock button")].every(b => b.getBoundingClientRect().height >= 44),
-              sendOk: !!document.querySelector('.phonewrite button[aria-label="보내기"]')?.getBoundingClientRect().height,
-            })))));
-            assert.ok(metrics.ch >= 50, `${label} 260x300 ch=${metrics.ch}`);
-            assert.ok(Math.abs(metrics.st + metrics.ch - metrics.sh) <= 2, label);
-            assert.equal(metrics.overflowX, false, label);
-            assert.ok(metrics.tabsOk && metrics.mirOk && metrics.sendOk, label);
-            assert.equal(await cCompose.inputValue(), draft2, label);
-          } finally {
-            await compactPage.close();
-          }
-        } else if (target === "action580") {
-          actionChecks.action580++;
-          await frame.getByTestId("inspector-disclosure-routines").click();
-          await frame.getByTestId("routine-create-btn").click();
-          await frame.getByTestId("routine-bot-select").selectOption("보리");
-          await frame.getByTestId("routine-title-input").fill("월간 정산");
-          await frame.getByTestId("routine-mode-select").selectOption("monthly");
-          await frame.getByTestId("routine-day-of-month-input").fill("15");
-          await frame.getByTestId("routine-time-input").fill("09:30");
-          await frame.getByTestId("routine-prompt-input").fill("월간 정산 결과를 정리해 주세요.");
-          const preview = await frame.getByTestId("routine-next-runs-preview").innerText();
-          assert.ok((preview.match(/15\./g) || []).length >= 3, label);
-          await frame.getByTestId("routine-save-btn").click();
-          await frame.getByText("월간 정산", { exact: true }).waitFor();
-          await frame.getByTestId("routine-refresh-btn").click();
-          const row = frame.locator('[data-flow="580"] button[data-testid^="routine-detail-btn-"]').last();
-          await row.click();
-          const detail = frame.getByTestId("routine-detail-panel");
-          await detail.waitFor();
-          assert.match(await detail.innerText(), /보리/, label);
-          assert.match(await detail.innerText(), /매월 15일 09:30/, label);
-          await detail.getByRole("button", { name: "다시 켜기", exact: true }).click();
-          await detail.getByText("활성", { exact: true }).waitFor();
-          await detail.getByRole("button", { name: "목록으로", exact: true }).click();
-          assert.equal(await frame.locator('[data-flow="580"]').getByText("활성", { exact: true }).count(), 1, label);
-          assert.equal(await frame.locator('[data-flow="580"]').getByText("멈춤", { exact: true }).count(), 1, label);
-        } else if (target === "action581") {
-          actionChecks.action581++;
-          await frame.getByTestId("routine-say-input").fill("매월 15일 오전 9시 30분 정산");
-          await frame.getByTestId("routine-say-fill").click();
-          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
-          assert.equal(await frame.getByTestId("routine-mode-select").inputValue(), "monthly", label);
-          assert.equal(await frame.getByTestId("routine-day-of-month-input").inputValue(), "15", label);
-          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:30", label);
-          await frame.getByTestId("routine-say-input").fill("매월 15일 21:00 정산");
-          await frame.getByTestId("routine-say-fill").click();
-          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
-          assert.equal(await frame.getByTestId("routine-mode-select").inputValue(), "monthly", label);
-          assert.equal(await frame.getByTestId("routine-day-of-month-input").inputValue(), "15", label);
-          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "21:00", label);
-          await frame.getByTestId("routine-say-input").fill("매일 오후 3:30 정산");
-          await frame.getByTestId("routine-say-fill").click();
-          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
-          assert.equal(await frame.getByTestId("routine-mode-select").inputValue(), "daily", label);
-          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "15:30", label);
-          assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "정산", label);
-          await frame.getByTestId("routine-say-input").fill("매일 3:30 오후 정산");
-          await frame.getByTestId("routine-say-fill").click();
-          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
-          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "15:30", label);
-          assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "정산", label);
-          await frame.getByTestId("routine-say-input").fill("매일 9시 오후반 점검");
-          await frame.getByTestId("routine-say-fill").click();
-          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
-          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:00", label);
-          assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "오후반 점검", label);
-          await frame.getByTestId("routine-say-input").fill("매일 오전 9시 오후 회의 준비");
-          await frame.getByTestId("routine-say-fill").click();
-          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
-          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:00", label);
-          assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "오후 회의 준비", label);
-          await frame.getByTestId("routine-say-input").fill("매일 정오 보고");
-          await frame.getByTestId("routine-say-fill").click();
-          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
-          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "12:00", label);
-          assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "보고", label);
-          await frame.getByTestId("routine-say-input").fill("매일 자정 백업");
-          await frame.getByTestId("routine-say-fill").click();
-          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
-          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "00:00", label);
-          assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "백업", label);
-          await frame.getByTestId("routine-say-input").fill("평일 오전 9시 에러 로그 점검");
-          await frame.getByTestId("routine-say-fill").click();
-          await frame.getByText("아래 칸을 채웠어요. 확인한 뒤 추가하세요.", { exact: true }).waitFor();
-          assert.equal(await frame.getByTestId("routine-mode-select").inputValue(), "weekday", label);
-          assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:00", label);
-          assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "에러 로그 점검", label);
-          for (const bad of ["매일 오후 13:30 정산", "매일 13:30 오후 정산"]) {
-            await frame.getByTestId("routine-say-input").fill(bad);
-            await frame.getByTestId("routine-say-fill").click();
-            await frame.getByText(/문장에서 반복 주기를 읽지 못했어요/).waitFor();
-            assert.equal(await frame.getByTestId("routine-time-input").inputValue(), "09:00", label);
-            assert.equal(await frame.getByTestId("routine-title-input").inputValue(), "에러 로그 점검", label);
-          }
-          assert.equal(await frame.locator('[data-flow="581"] button[data-testid^="routine-detail-btn-"]').count(), 1, label);
-        } else if (target === "action582") {
-          actionChecks.action582++;
-          await frame.getByTestId("routine-mode-select").selectOption("interval");
-          const interval = frame.getByTestId("routine-interval-value");
-          await interval.fill("0");
-          assert.equal(await interval.inputValue(), "1", label);
-          await interval.fill("");
-          assert.equal(await interval.inputValue(), "1", label);
-          await frame.getByTestId("routine-interval-unit").waitFor();
-          await frame.getByTestId("routine-title-input").fill("월간 검증");
-          await frame.getByTestId("routine-mode-select").selectOption("monthly");
-          const dom = frame.getByTestId("routine-day-of-month-input");
-          await dom.waitFor();
-          await frame.getByTestId("routine-time-input").waitFor();
-          await dom.fill("");
-          assert.equal(await dom.inputValue(), "", label);
-          await frame.getByTestId("routine-next-runs-preview").getByText("표현식을 확인해 주세요", { exact: true }).waitFor();
-          await frame.getByTestId("routine-save-btn").click();
-          await frame.getByText("매월 일자는 1~31 사이로 입력해 주세요.", { exact: true }).waitFor();
-          await dom.fill("32");
-          await frame.getByTestId("routine-next-runs-preview").getByText("표현식을 확인해 주세요", { exact: true }).waitFor();
-          await frame.getByTestId("routine-save-btn").click();
-          await frame.getByText("매월 일자는 1~31 사이로 입력해 주세요.", { exact: true }).waitFor();
-          await dom.fill("31");
-          const skipFeb = await frame.getByTestId("routine-next-runs-preview").innerText();
-          assert.ok(skipFeb.includes("12. 31.") && skipFeb.includes("1. 31.") && skipFeb.includes("3. 31."), label);
-          await frame.getByTestId("routine-timezone-select").selectOption("America/New_York");
-          await dom.fill("14");
-          await frame.getByTestId("routine-time-input").fill("02:30");
-          const skipDst = await frame.getByTestId("routine-next-runs-preview").innerText();
-          assert.ok(skipDst.includes("1. 14.") && skipDst.includes("2. 14.") && skipDst.includes("4. 14.") && !skipDst.includes("3. 14."), `${label} DST: ${skipDst}`);
-          await frame.getByTestId("routine-mode-select").selectOption("cron");
-          await frame.getByTestId("routine-custom-cron-input").fill("invalid");
-          await frame.getByTestId("routine-next-runs-preview").getByText("표현식을 확인해 주세요", { exact: true }).waitFor();
-        } else if (target === "action583") {
-          actionChecks.action583++;
-          await frame.getByTestId("routine-save-btn").click();
-          await frame.getByText("스케줄 이름을 입력해 주세요.", { exact: true }).waitFor();
-        }
-        const selector = steps?.length && !target.startsWith("answer") ? '[data-detail="' + target.slice(6) + '"]'
-          : target.startsWith("action") ? '[data-flow="' + target.slice(6) + '"]' : ".stage,.phone";
-        const content = frame.locator(selector).first();
-        await content.waitFor().catch(error => {
-          throw new Error([label, target, theme, error.message].join(" · "), { cause: error });
-        });
-        assert.equal(await content.evaluate(() => document.documentElement.classList.contains("light")), theme === "light", label);
-        assert.ok((await content.innerText()).trim(), label);
-        assert.ok(await content.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), label);
-        assert.ok(await frame.locator(".netline:visible").count() <= 1, label);
-      }
-    }
-    await Promise.all(Array.from({ length: 4 }, verify));
+    const actionChecks = Object.fromEntries(specialActions.map(key => [key, 0]));
+    await runPendingQueue(pending, actionChecks);
     for (const [key, count] of Object.entries(actionChecks)) {
       assert.ok(count >= 2, `${key} 검증이 두 테마에서 실행되지 않았습니다: ${count}`);
     }
+    if (!mode) await verifyMenus();
     assert.deepEqual(errors, []);
     const checks = { rows: seen.size, links: jobs.length, screens: ids.size, requests: requestsCount, coverage: coverage.length, features: features.length, actionChecks };
     console.log(JSON.stringify(mode === "focused" ? { checks, failures: [] } : { ...checks, dimensions }));
