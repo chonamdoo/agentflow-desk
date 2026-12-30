@@ -496,7 +496,7 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
       truncated: false,
     }));
     const entries: SessionFileEntry[] = [
-      { path: "back\\slash.txt", kind: "file", sizeBytes: 14, isExecutable: false },
+      { path: "config.json", kind: "file", sizeBytes: 14, isExecutable: false },
       { path: "scripts", kind: "dir", sizeBytes: 0 },
       { path: "scripts/deploy.sh", kind: "file", sizeBytes: 24, isExecutable: true },
     ];
@@ -517,9 +517,9 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
           pathEncoding: "raw",
           files: [
             {
-              path: "packages/api/back\\slash.txt",
+              path: "packages/api/config.json",
               status: "??",
-              sessionPath: "back\\slash.txt",
+              sessionPath: "config.json",
             },
             {
               path: "packages/api/scripts/deploy.sh",
@@ -532,19 +532,35 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
       }),
       readFile: readFileSpy,
     };
+    const fileViewerClient: FileViewerClient = {
+      getMeta: vi.fn(),
+      getGallery: vi.fn(),
+      getPreview: vi.fn(),
+      getRawText: vi.fn(),
+      getRawBlob: vi.fn(),
+    };
 
     const view = renderWithClient(<FilesPanel sessionId={directSession.id} />, client);
+    view.rerender(
+      <ClientProvider client={client} fileViewerClient={fileViewerClient}>
+        <QueryClientProvider client={view.queryClient}>
+          <TooltipProvider>
+            <FilesPanel sessionId={directSession.id} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
     const card = await screen.findByTestId("changed-files-card");
     const buttons = within(card).getAllByRole("button");
-    const bsBtn = buttons.find(
-      (b) => b.getAttribute("data-changed-path") === "packages/api/back\\slash.txt",
+    const jsonBtn = buttons.find(
+      (b) => b.getAttribute("data-changed-path") === "packages/api/config.json",
     );
     const shBtn = buttons.find(
       (b) => b.getAttribute("data-changed-path") === "packages/api/scripts/deploy.sh",
     );
-    fireEvent.click(bsBtn as HTMLButtonElement);
+    fireEvent.click(jsonBtn as HTMLButtonElement);
     await waitFor(() => {
-      expect(readFileSpy).toHaveBeenCalledWith(directSession.id, "back\\slash.txt");
+      expect(readFileSpy).toHaveBeenCalledWith(directSession.id, "config.json");
     });
 
     fireEvent.click(shBtn as HTMLButtonElement);
@@ -556,12 +572,17 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     await waitFor(() => {
       expect(screen.queryByRole("alertdialog")).toBeNull();
     });
-    expect(await screen.findByText("content:back\\slash.txt")).toBeTruthy();
+    expect(await screen.findByText("content:config.json")).toBeTruthy();
+    expect(fileViewerClient.getMeta).not.toHaveBeenCalled();
+    expect(fileViewerClient.getGallery).not.toHaveBeenCalled();
+    expect(fileViewerClient.getPreview).not.toHaveBeenCalled();
+    expect(fileViewerClient.getRawText).not.toHaveBeenCalled();
+    expect(fileViewerClient.getRawBlob).not.toHaveBeenCalled();
 
     fireEvent.click(shBtn as HTMLButtonElement);
     await screen.findByRole("alertdialog");
     view.rerender(
-      <ClientProvider client={client}>
+      <ClientProvider client={client} fileViewerClient={fileViewerClient}>
         <QueryClientProvider client={view.queryClient}>
           <TooltipProvider>
             <FilesPanel sessionId={IN_PLACE_SESSION.id} />

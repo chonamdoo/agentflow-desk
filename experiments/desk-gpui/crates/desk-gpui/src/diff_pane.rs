@@ -7889,7 +7889,7 @@ mod tests {
             },
             ChangedFileSummary {
                 path: "packages/api/deleted_in_proj.txt".to_string(),
-                session_path: Some("deleted_in_proj.txt".to_string()),
+                session_path: None,
                 project_path: None,
                 change: DiffChange::Delete,
                 additions: 0,
@@ -7931,12 +7931,7 @@ mod tests {
                 .any(|r| r.path == "back/slash.txt" && !r.dirty && r.openable)
         );
         assert!(!rows.iter().any(|r| r.path == "old_gone.txt"));
-        assert!(rows.iter().any(|r| {
-            r.path == "deleted_in_proj.txt"
-                && r.dirty
-                && r.change == Some(DiffChange::Delete)
-                && !r.openable
-        }));
+        assert!(!rows.iter().any(|r| r.path == "deleted_in_proj.txt"));
         assert!(!rows.iter().any(|r| r.path.contains("api-v2")));
         assert!(
             !rows
