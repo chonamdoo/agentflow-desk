@@ -308,11 +308,17 @@ object DeskMappers {
             ?: dto.meta?.timeOfDay?.takeIf { it.isNotBlank() }
         val resolvedTimezone = dto.timezone?.takeIf { it.isNotBlank() }
             ?: dto.meta?.timezone?.takeIf { it.isNotBlank() }
+        val resolvedTimezoneRule = (dto.timezoneRule ?: dto.meta?.timezoneRule)
+            ?.trim()
+            ?.lowercase()
+            ?.takeIf { it == "local" || it == "legacy" }
         val resolvedScheduleMode = dto.scheduleMode?.takeIf { it.isNotBlank() }
             ?: dto.meta?.scheduleMode?.takeIf { it.isNotBlank() }
             ?: dto.meta?.scheduleKind?.takeIf { it.isNotBlank() }
         val resolvedDays = (dto.daysOfWeek ?: dto.meta?.daysOfWeek).orEmpty().toImmutableList()
         val resolvedDayOfMonth = dto.dayOfMonth ?: dto.meta?.dayOfMonth
+        val resolvedIntervalMinutes = dto.intervalMinutes ?: dto.meta?.intervalMinutes
+        val resolvedIntervalHours = dto.intervalHours ?: dto.meta?.intervalHours
         val resolvedDeepDrill = dto.deepDrill
             ?: dto.meta?.deepDrill
             ?: dto.meta?.executionMode?.equals("rewrite_and_execute", ignoreCase = true)
@@ -329,10 +335,13 @@ object DeskMappers {
             cron = resolvedCron,
             timeOfDay = resolvedTimeOfDay,
             timezone = resolvedTimezone,
+            timezoneRule = resolvedTimezoneRule,
             scheduleMode = resolvedScheduleMode,
             scheduleSummary = dto.scheduleSummary?.takeIf { it.isNotBlank() },
             daysOfWeek = resolvedDays,
             dayOfMonth = resolvedDayOfMonth,
+            intervalMinutes = resolvedIntervalMinutes,
+            intervalHours = resolvedIntervalHours,
             deepDrill = resolvedDeepDrill,
             nextRunAtEpochMs = dto.nextRunAtMs?.let(::normalizeEpochMs),
             lastTickAtEpochMs = dto.lastTickAt?.let(::normalizeEpochMs),
@@ -368,6 +377,8 @@ object DeskMappers {
             timeOfDay = dto.timeOfDay?.takeIf { it.isNotBlank() },
             daysOfWeek = dto.daysOfWeek.orEmpty().toImmutableList(),
             dayOfMonth = dto.dayOfMonth,
+            intervalMinutes = dto.intervalMinutes,
+            intervalHours = dto.intervalHours,
             cron = dto.cron?.takeIf { it.isNotBlank() },
             timezone = dto.timezone?.takeIf { it.isNotBlank() },
             deepDrill = dto.deepDrill,

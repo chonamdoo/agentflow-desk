@@ -2425,8 +2425,10 @@ fun AgentFlowAppShell(
                     )
                 }
                 entry<AppDestination.Schedules> {
-                    LaunchedEffect(connected) {
+                    val activeHostKey = activeHost?.let { "${it.id}|${it.baseUrl}" }
+                    LaunchedEffect(connected, activeHostKey) {
                         if (connected) {
+                            schedulesViewModel.bindHost(activeHostKey)
                             schedulesViewModel.refresh()
                         }
                     }
@@ -2454,6 +2456,8 @@ fun AgentFlowAppShell(
                         onOpenBot = { botId -> push(AppDestination.BotThread(botId)) },
                         onBack = ::pop,
                         onDeleteRoutineWithDone = schedulesViewModel::deleteRoutine,
+                        onRequestPreview = { req, force -> schedulesViewModel.requestPreview(req, force) },
+                        onClearPreview = schedulesViewModel::clearPreview,
                     )
                 }
                 entry<AppDestination.HealthStudio> {
@@ -2709,6 +2713,7 @@ fun AgentFlowAppShell(
                     }
                     val onSubmitForm = rememberBotFormSubmit(botLiveViewModel, botLiveState, key.botId)
                     val answeredCards by botLiveViewModel.answeredCards.collectAsStateWithLifecycle()
+                    val botSchedulePreviewState by botLiveViewModel.schedulePreviewState.collectAsStateWithLifecycle()
                     val onCardReply = remember(botLiveViewModel, key.botId) {
                         { cardId: String, reply: String -> botLiveViewModel.sendCardReply(key.botId, cardId, reply) }
                     }
@@ -2858,6 +2863,9 @@ fun AgentFlowAppShell(
                         onDeleteRoutine = onDeleteRoutine,
                         onDeleteRoutineWithDone = onDeleteRoutineWithDone,
                         onRunRoutineNow = onRunRoutineNow,
+                        schedulePreviewState = botSchedulePreviewState,
+                        onRequestSchedulePreview = botLiveViewModel::requestSchedulePreview,
+                        onClearSchedulePreview = botLiveViewModel::clearSchedulePreview,
                         onResolveWorkflowHandoff = onResolveWorkflowHandoff,
                         qaRequests = botQaRequests,
                         isMutatingQa = qaState.isMutating,
@@ -3290,8 +3298,9 @@ fun AgentFlowAppShell(
                 },
             )
         }
-        LaunchedEffect(activeHost?.id) {
+        LaunchedEffect(activeHost?.id, activeHost?.baseUrl) {
             usageViewModel.resetForHostChange()
+            schedulesViewModel.bindHost(activeHost?.let { "${it.id}|${it.baseUrl}" })
         }
     }
 }

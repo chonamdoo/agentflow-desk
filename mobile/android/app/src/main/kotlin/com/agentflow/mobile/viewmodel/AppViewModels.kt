@@ -1110,10 +1110,29 @@ class BotLiveViewModel @Inject constructor(
         stopJobs[key] = launchedJob
     }
 
+    private val schedulePreviewCoordinator = SchedulePreviewCoordinator(
+        botOperations = botOperations,
+        scope = viewModelScope,
+    )
+    val schedulePreviewState: StateFlow<com.agentflow.mobile.core.model.SchedulePreviewState> =
+        schedulePreviewCoordinator.state
+
+    fun requestSchedulePreview(
+        request: com.agentflow.mobile.core.model.SchedulePreviewRequest?,
+        forceRetry: Boolean = false,
+    ) {
+        schedulePreviewCoordinator.request(request, forceRetry = forceRetry)
+    }
+
+    fun clearSchedulePreview() {
+        schedulePreviewCoordinator.clear()
+    }
+
     fun resetConnection() {
         isThreadVisible = false
         attachedRunId = null
         botGeneration++
+        schedulePreviewCoordinator.onHostChanged()
         connectionGeneration++
         loadHistoryGeneration++
         genUiHydrateGeneration++
@@ -1234,6 +1253,7 @@ class BotLiveViewModel @Inject constructor(
         if (!sameBot) {
             saveCurrentBotDraft()
             botGeneration++
+            schedulePreviewCoordinator.clear()
             activeFormBotId = bot.botId
             mutableForms.value = formsByBot[bot.botId]?.toImmutableMap() ?: persistentMapOf()
             loadHistoryGeneration++
@@ -2190,6 +2210,7 @@ class BotLiveViewModel @Inject constructor(
 
     fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean) {
         if (routineId in mutableState.value.busyRoutineIds) return
+        val generation = botGeneration
         mutableState.value = BotLiveReducer.reduce(
             mutableState.value,
             BotLiveUiIntent.RoutineToggleStarted(routineId),
@@ -2197,13 +2218,16 @@ class BotLiveViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.toggleRoutinePaused(botId, routineId, paused)
                 .onSuccess { updated ->
+                    if (generation != botGeneration) return@onSuccess
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
                         BotLiveUiIntent.RoutineToggled(updated),
                     ).state
                     effectChannel.trySend(if (paused) "스케줄을 일시 멈춤했습니다" else "스케줄을 다시 켰습니다")
+                    loadDetailInternal(botId)
                 }
                 .onFailure { error ->
+                    if (generation != botGeneration) return@onFailure
                     val msg = error.message ?: "스케줄 상태를 변경하지 못했습니다"
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
@@ -2216,7 +2240,12 @@ class BotLiveViewModel @Inject constructor(
 
     fun createRoutine(botId: String, spec: com.agentflow.mobile.core.model.RoutineWriteSpec, onDone: () -> Unit = {}) {
         if (mutableState.value.isSavingRoutine) return
-        val pausedSpec = spec.copy(paused = true)
+        val generation = botGeneration
+        val pausedSpec = spec.copy(
+            paused = true,
+            timezoneRule = "local",
+            includeTimezoneRule = true,
+        )
         mutableState.value = BotLiveReducer.reduce(
             mutableState.value,
             BotLiveUiIntent.RoutineSaveStarted,
@@ -2224,6 +2253,8 @@ class BotLiveViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.createRoutine(botId, pausedSpec)
                 .onSuccess {
+                    if (generation != botGeneration) return@onSuccess
+                    schedulePreviewCoordinator.clear()
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
                         BotLiveUiIntent.RoutineSaveFinished,
@@ -2233,6 +2264,7 @@ class BotLiveViewModel @Inject constructor(
                     loadDetailInternal(botId)
                 }
                 .onFailure { error ->
+                    if (generation != botGeneration) return@onFailure
                     val msg = error.message ?: "스케줄을 만들지 못했습니다"
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
@@ -2250,6 +2282,7 @@ class BotLiveViewModel @Inject constructor(
         onDone: () -> Unit = {},
     ) {
         if (mutableState.value.isSavingRoutine) return
+        val generation = botGeneration
         mutableState.value = BotLiveReducer.reduce(
             mutableState.value,
             BotLiveUiIntent.RoutineSaveStarted,
@@ -2257,6 +2290,8 @@ class BotLiveViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.updateRoutine(botId, routineId, spec)
                 .onSuccess {
+                    if (generation != botGeneration) return@onSuccess
+                    schedulePreviewCoordinator.clear()
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
                         BotLiveUiIntent.RoutineSaveFinished,
@@ -2266,18 +2301,26 @@ class BotLiveViewModel @Inject constructor(
                     loadDetailInternal(botId)
                 }
                 .onFailure { error ->
+                    if (generation != botGeneration) return@onFailure
                     val msg = error.message ?: "스케줄을 수정하지 못했습니다"
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
                         BotLiveUiIntent.RoutineSaveFailed(msg),
                     ).state
                     effectChannel.trySend(msg)
+                    if (!spec.includeMetadata) {
+                        mutableState.value = BotLiveReducer.reduce(
+                            mutableState.value,
+                            BotLiveUiIntent.RoutineToggleFailed(routineId, msg),
+                        ).state
+                    }
                 }
         }
     }
 
     fun deleteRoutine(botId: String, routineId: String, onDone: () -> Unit = {}) {
         if (routineId in mutableState.value.busyRoutineIds) return
+        val generation = botGeneration
         mutableState.value = BotLiveReducer.reduce(
             mutableState.value,
             BotLiveUiIntent.RoutineToggleStarted(routineId),
@@ -2285,6 +2328,7 @@ class BotLiveViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.deleteRoutine(botId, routineId)
                 .onSuccess {
+                    if (generation != botGeneration) return@onSuccess
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
                         BotLiveUiIntent.RoutineActionFinished(routineId),
@@ -2294,6 +2338,7 @@ class BotLiveViewModel @Inject constructor(
                     loadDetailInternal(botId)
                 }
                 .onFailure { error ->
+                    if (generation != botGeneration) return@onFailure
                     val msg = error.message ?: "스케줄을 삭제하지 못했습니다"
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
@@ -2306,6 +2351,7 @@ class BotLiveViewModel @Inject constructor(
 
     fun runRoutineNow(botId: String, routineId: String) {
         if (routineId in mutableState.value.busyRoutineIds) return
+        val generation = botGeneration
         mutableState.value = BotLiveReducer.reduce(
             mutableState.value,
             BotLiveUiIntent.RoutineToggleStarted(routineId),
@@ -2313,6 +2359,7 @@ class BotLiveViewModel @Inject constructor(
         viewModelScope.launch {
             botOperations.runRoutineNow(botId, routineId)
                 .onSuccess {
+                    if (generation != botGeneration) return@onSuccess
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
                         BotLiveUiIntent.RoutineActionFinished(routineId),
@@ -2321,6 +2368,7 @@ class BotLiveViewModel @Inject constructor(
                     loadDetailInternal(botId)
                 }
                 .onFailure { error ->
+                    if (generation != botGeneration) return@onFailure
                     val msg = error.message ?: "스케줄을 지금 실행하지 못했습니다"
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,

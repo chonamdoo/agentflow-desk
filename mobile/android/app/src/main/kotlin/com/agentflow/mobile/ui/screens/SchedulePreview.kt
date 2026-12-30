@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui.screens
 
+import com.agentflow.mobile.core.model.SchedulePreviewRequest
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.ZoneId
@@ -32,6 +33,9 @@ internal data class ParsedCronSchedule(
 internal object SchedulePreview {
     private val timeRegex = Regex("""^([01]?\d|2[0-3]):([0-5]\d)$""")
     private val nextRunFormatter = DateTimeFormatter.ofPattern("M월 d일 HH:mm", Locale.KOREAN)
+    private val zoneAbbrFormatter = DateTimeFormatter.ofPattern("z", Locale.US)
+    private val utcClockFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+    private val utcDateTimeFormatter = DateTimeFormatter.ofPattern("M월 d일 HH:mm 'UTC'", Locale.KOREAN)
     private val monthAliases = mapOf(
         "jan" to 1,
         "feb" to 2,
@@ -73,11 +77,27 @@ internal object SchedulePreview {
     val commonTimezones: List<String> = listOf(
         "Asia/Seoul",
         "UTC",
-        "Asia/Tokyo",
-        "America/Los_Angeles",
         "America/New_York",
         "Europe/London",
+        "Asia/Kolkata",
     )
+
+    private val timezoneLabelsKo: Map<String, String> = mapOf(
+        "Asia/Seoul" to "한국 시간(서울)",
+        "UTC" to "UTC",
+        "America/New_York" to "미국 동부(뉴욕)",
+        "Europe/London" to "영국(런던)",
+        "Asia/Kolkata" to "인도(콜카타)",
+    )
+
+    private val timezoneAliases: Map<String, String> = mapOf(
+        "Asia/Calcutta" to "Asia/Kolkata",
+        "Asia/Saigon" to "Asia/Ho_Chi_Minh",
+        "Asia/Katmandu" to "Asia/Kathmandu",
+        "Europe/Kiev" to "Europe/Kyiv",
+    )
+
+    private val availableZoneIds: Set<String> = ZoneId.getAvailableZoneIds()
 
     private val namedTimezoneOffsetsMinutes = mapOf(
         "asia/seoul" to 540,
@@ -107,8 +127,19 @@ internal object SchedulePreview {
 
     private val offsetRegex = Regex("""^([+-])(\d{1,2})(?::(\d{2}))?$""")
 
-    fun resolveServerOffsetMinutes(timezone: String?): Int? {
+    fun normalizeTimezone(timezone: String?): String {
         val trimmed = timezone?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        return timezoneAliases[trimmed] ?: trimmed
+    }
+
+    fun timezoneLabel(timezone: String): String {
+        val canonical = normalizeTimezone(timezone)
+        return timezoneLabelsKo[canonical] ?: canonical
+    }
+
+    fun resolveServerOffsetMinutes(timezone: String?): Int? {
+        val trimmed = normalizeTimezone(timezone)
         if (trimmed.isEmpty()) return null
         val lower = trimmed.lowercase(Locale.ROOT)
         namedTimezoneOffsetsMinutes[lower]?.let { return it }
@@ -127,7 +158,22 @@ internal object SchedulePreview {
     }
 
     fun resolveZoneId(timezone: String?): ZoneId? {
-        val offsetMinutes = resolveServerOffsetMinutes(timezone) ?: return null
+        val canonical = normalizeTimezone(timezone)
+        if (canonical.isEmpty()) return null
+        val lower = canonical.lowercase(Locale.ROOT)
+        val looksLikeOffset = lower.startsWith("utc") ||
+            lower.startsWith("gmt") ||
+            canonical.startsWith("+") ||
+            canonical.startsWith("-")
+        if (looksLikeOffset) {
+            if (lower == "utc" || lower == "gmt") return ZoneOffset.UTC
+            val offsetMinutes = resolveServerOffsetMinutes(canonical) ?: return null
+            return runCatching { ZoneOffset.ofTotalSeconds(offsetMinutes * 60) }.getOrNull()
+        }
+        if (canonical in availableZoneIds) {
+            return runCatching { ZoneId.of(canonical) }.getOrNull()
+        }
+        val offsetMinutes = namedTimezoneOffsetsMinutes[lower] ?: return null
         return runCatching { ZoneOffset.ofTotalSeconds(offsetMinutes * 60) }.getOrNull()
     }
 
@@ -142,7 +188,7 @@ internal object SchedulePreview {
         systemZone: ZoneId = ZoneId.systemDefault(),
         now: Instant = Instant.now(),
     ): String {
-        val id = systemZone.id
+        val id = normalizeTimezone(systemZone.id)
         if (isValidTimezone(id)) return id
         val offsetMinutes = systemZone.rules.getOffset(now).totalSeconds / 60
         return formatUtcOffset(offsetMinutes) ?: "UTC"
@@ -154,13 +200,101 @@ internal object SchedulePreview {
         systemZone: ZoneId = ZoneId.systemDefault(),
         now: Instant = Instant.now(),
     ): List<String> = buildList {
-        initialTimezone?.trim()?.takeIf { it.isNotEmpty() && isValidTimezone(it) }?.let(::add)
-        defaultTimezone?.trim()?.takeIf { it.isNotEmpty() && isValidTimezone(it) }?.let(::add)
-        add(deviceDefaultTimezone(systemZone, now))
         addAll(commonTimezones)
+        val deviceZone = deviceDefaultTimezone(systemZone, now)
+        if (isValidTimezone(deviceZone)) add(deviceZone)
+        normalizeTimezone(defaultTimezone).takeIf { it.isNotEmpty() && isValidTimezone(it) }?.let(::add)
+        normalizeTimezone(initialTimezone).takeIf { it.isNotEmpty() && isValidTimezone(it) }?.let(::add)
     }.distinct()
 
     fun isValidTimezone(timezone: String): Boolean = resolveZoneId(timezone) != null
+
+    fun observesDst(timezone: String?): Boolean {
+        val zone = resolveZoneId(timezone) ?: return false
+        return !zone.rules.isFixedOffset
+    }
+
+    fun dstNoteFor(timezone: String?): String? {
+        if (!observesDst(timezone)) return null
+        return "사라진 시각은 전환 직후 첫 유효 시각으로 조정합니다(예: 뉴욕 2026-03-08 02:30 → 03:00 · 07:00 UTC). 반복 시각은 첫 1회만 실행합니다(예: 뉴욕 2026-11-01 01:30 EDT · 05:30 UTC)."
+    }
+
+    fun buildPreviewRequest(
+        timezoneRule: String,
+        timezone: String,
+        scheduleMode: String,
+        timeOfDay: String?,
+        daysOfWeek: List<Int>?,
+        dayOfMonth: Int?,
+        intervalMinutes: Int?,
+        intervalHours: Int?,
+        cron: String?,
+    ): SchedulePreviewRequest? {
+        if (timezoneRule != "local") return null
+        val canonicalTz = normalizeTimezone(timezone)
+        if (canonicalTz.isEmpty() || !isValidTimezone(canonicalTz)) return null
+        return when (val mode = scheduleMode.trim()) {
+            "daily", "weekdays" -> {
+                val time = timeOfDay?.trim()?.takeIf(::isValidTimeOfDay) ?: return null
+                SchedulePreviewRequest(
+                    timezoneRule = "local",
+                    timezone = canonicalTz,
+                    scheduleMode = mode,
+                    timeOfDay = time,
+                )
+            }
+            "weekly" -> {
+                val time = timeOfDay?.trim()?.takeIf(::isValidTimeOfDay) ?: return null
+                val days = daysOfWeek
+                    ?.filter { it in 0..7 }
+                    ?.map { (if (it == 7) 0 else it).toString() }
+                    ?.distinct()
+                    ?.sorted()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: return null
+                SchedulePreviewRequest(
+                    timezoneRule = "local",
+                    timezone = canonicalTz,
+                    scheduleMode = mode,
+                    timeOfDay = time,
+                    daysOfWeek = days,
+                )
+            }
+            "monthly" -> {
+                val time = timeOfDay?.trim()?.takeIf(::isValidTimeOfDay) ?: return null
+                val dom = dayOfMonth?.takeIf { it in 1..31 } ?: return null
+                SchedulePreviewRequest(
+                    timezoneRule = "local",
+                    timezone = canonicalTz,
+                    scheduleMode = mode,
+                    timeOfDay = time,
+                    dayOfMonth = dom,
+                )
+            }
+            "interval" -> {
+                val mins = intervalMinutes?.takeIf { it in 1..1440 }
+                val hours = intervalHours?.takeIf { it in 1..24 }
+                if ((mins == null) == (hours == null)) return null
+                SchedulePreviewRequest(
+                    timezoneRule = "local",
+                    timezone = canonicalTz,
+                    scheduleMode = mode,
+                    intervalMinutes = mins,
+                    intervalHours = hours,
+                )
+            }
+            "custom" -> {
+                val expr = cron?.trim()?.takeIf { it.isNotEmpty() && parseCron(it) != null } ?: return null
+                SchedulePreviewRequest(
+                    timezoneRule = "local",
+                    timezone = canonicalTz,
+                    scheduleMode = mode,
+                    cron = expr,
+                )
+            }
+            else -> null
+        }
+    }
 
     fun parseCronFixedTime(cron: String?): String? {
         val fields = cron?.trim()?.split(Regex("\\s+"))?.filter { it.isNotEmpty() } ?: return null
@@ -341,6 +475,33 @@ internal object SchedulePreview {
         val zone = resolveZoneId(timezone) ?: ZoneId.systemDefault()
         return occurrences.joinToString(" · ") { epochMs ->
             nextRunFormatter.format(Instant.ofEpochMilli(epochMs).atZone(zone))
+        }
+    }
+
+    fun formatServerNextRuns(occurrences: List<Long>, timezone: String): String {
+        val canonical = normalizeTimezone(timezone)
+        val zone = resolveZoneId(canonical) ?: ZoneOffset.UTC
+        val isUtcZone = zone == ZoneOffset.UTC || zone.rules.isFixedOffset && zone.rules.getOffset(Instant.EPOCH) == ZoneOffset.UTC
+        val showZoneAbbr = !zone.rules.isFixedOffset
+        return occurrences.joinToString("\n") { epochMs ->
+            val instant = Instant.ofEpochMilli(epochMs)
+            val local = instant.atZone(zone)
+            val utc = instant.atZone(ZoneOffset.UTC)
+            val localText = if (showZoneAbbr) {
+                "${nextRunFormatter.format(local)} ${zoneAbbrFormatter.format(local)}"
+            } else {
+                nextRunFormatter.format(local)
+            }
+            if (isUtcZone) {
+                "$localText UTC"
+            } else {
+                val utcText = if (local.toLocalDate() == utc.toLocalDate()) {
+                    "${utcClockFormatter.format(utc)} UTC"
+                } else {
+                    utcDateTimeFormatter.format(utc)
+                }
+                "$localText · $utcText"
+            }
         }
     }
 
