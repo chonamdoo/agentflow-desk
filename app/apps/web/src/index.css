@@ -5922,6 +5922,49 @@
     }
   }
 
+  [data-e810-shell="true"][data-phone-landscape="true"]:has(.voice-toolbar) {
+    &[data-keyboard-open="true"] [data-part="host-resources-bar"] {
+      display: none;
+    }
+
+    @media (max-height: 260px) {
+      [data-part="host-resources-bar"] {
+        display: none;
+      }
+    }
+  }
+
+  [data-e810-shell="true"][data-phone-landscape="true"]
+    [data-testid="bots-content-scroll"]:has(.voice-toolbar) {
+    scroll-padding-bottom: 0;
+  }
+
+  [data-e810-shell="true"][data-phone-landscape="true"]
+    [data-testid="bot-workspace"]:has(.voice-toolbar)
+    [data-mobile-topbar-wrap="true"] {
+    max-height: min(50%, var(--s8u));
+  }
+
+  [data-e810-shell="true"][data-keyboard-open="true"][data-phone-landscape="true"]:has(
+      [data-thread-empty-scroll="true"]
+    )
+    .nara-foot-wrap:has([data-testid="dictation-toolbar"]) {
+    padding-block: 0;
+  }
+
+  @media (min-width: 540px) and (max-height: 300px) {
+    [data-e810-shell="true"][data-phone-landscape="true"]:has([data-thread-empty-scroll="true"])
+      .nara-foot-wrap:has([data-testid="dictation-toolbar"]) {
+      padding-block: 0;
+    }
+
+    [data-e810-shell="true"][data-phone-landscape="true"]
+      .voice-composer:has([data-testid="dictation-toolbar"])
+      .message-body {
+      max-height: min(72px, 2lh + 2 * var(--s1_5u));
+    }
+  }
+
   [data-e810-shell="true"][data-keyboard-open="true"] {
     position: fixed;
     inset-inline: 0;
