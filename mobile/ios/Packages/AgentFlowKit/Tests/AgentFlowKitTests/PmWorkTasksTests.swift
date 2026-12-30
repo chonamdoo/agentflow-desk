@@ -831,7 +831,7 @@ final class PmWorkTasksTests: XCTestCase {
         )
         XCTAssertEqual(model.needsReviewCount, baseList.tasks.filter { $0.status == .needsReview }.count + 1)
 
-        func refresh() async {
+        func refresh(offline: Bool = false) async {
             await model.load(
                 hostId: "h1",
                 authContextKey: "auth-a",
@@ -840,7 +840,8 @@ final class PmWorkTasksTests: XCTestCase {
                 currentSessionId: "session-mail",
                 isWorkTaskSession: true,
                 repository: fakeRepo,
-                allowLoad: true
+                allowLoad: !offline,
+                isOffline: offline
             )
         }
         await refresh()
@@ -855,7 +856,10 @@ final class PmWorkTasksTests: XCTestCase {
         XCTAssertFalse(model.matchesActiveWorkTaskSession("session-other"))
 
         var locks: [Bool] = []
-        await fakeRepo.inspectFetch { locks.append(model.isWorkSessionWriteLocked) }
+        await fakeRepo.inspectFetch {
+            locks.append(model.isWorkSessionWriteLocked)
+            XCTAssertEqual(model.activeTaskDetail?.request?.id, "wreq-mail")
+        }
         await refresh()
         XCTAssertEqual(locks, [false, false])
         await fakeRepo.setDetailResult(.failure(DomainError.networkFailure("detail timeout")))
@@ -865,6 +869,14 @@ final class PmWorkTasksTests: XCTestCase {
         locks.removeAll()
         await refresh()
         XCTAssertEqual(locks, [true, true])
+        XCTAssertFalse(model.isWorkSessionWriteLocked)
+
+        await refresh(offline: true)
+        XCTAssertTrue(model.isWorkSessionWriteLocked)
+        locks.removeAll()
+        await refresh()
+        XCTAssertEqual(locks, [true, true])
+        XCTAssertEqual(model.activeTaskDetail?.request?.id, "wreq-mail")
         XCTAssertFalse(model.isWorkSessionWriteLocked)
     }
 }

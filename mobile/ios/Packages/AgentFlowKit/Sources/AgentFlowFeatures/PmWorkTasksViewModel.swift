@@ -154,6 +154,7 @@ public final class PmWorkTasksViewModel {
     private var activeIsWorkTaskSession = false
     private var loadGeneration: UInt64 = 0
     private var detailGeneration: UInt64 = 0
+    private var needsDetailConfirmation = false
     private let seenStore: PmWorkTasksAnswerSeenStore
 
     public init(seenStore: PmWorkTasksAnswerSeenStore = .shared) {
@@ -206,7 +207,7 @@ public final class PmWorkTasksViewModel {
         if isMismatchedOwner || isScopeDenied || isUnlinkedWorkSession || isFeatureDisabled {
             return true
         }
-        if loadError != nil || detailError != nil {
+        if loadError != nil || detailError != nil || needsDetailConfirmation {
             return true
         }
         return activeTaskDetail == nil
@@ -292,6 +293,7 @@ public final class PmWorkTasksViewModel {
     public func resetContext() {
         loadGeneration &+= 1
         detailGeneration &+= 1
+        needsDetailConfirmation = false
         view = nil
         selectedDetail = nil
         filter = .all
@@ -411,6 +413,9 @@ public final class PmWorkTasksViewModel {
         guard allowLoad, let repository else {
             isLoading = false
             if isOffline && repository != nil {
+                loadGeneration &+= 1
+                detailGeneration &+= 1
+                isLoadingDetail = false
                 loadFailureKind = .offline
                 loadError = "연결이 끊겨 작업 목록을 불러오지 못했어요."
             }
@@ -451,7 +456,7 @@ public final class PmWorkTasksViewModel {
             isScopeDenied = false
             loadFailureKind = nil
             if loadError != nil && isWorkTaskSession {
-                selectedDetail = nil
+                needsDetailConfirmation = true
             }
             loadError = nil
             view = fetched
@@ -595,6 +600,9 @@ public final class PmWorkTasksViewModel {
             }
             detailError = nil
             selectedDetail = detail
+            if activeTaskDetail != nil {
+                needsDetailConfirmation = false
+            }
             if activeIsWorkTaskSession && detail.attempts.contains(where: { $0.sessionId == currentSessionId }) {
                 isPastAttempt = true
             }

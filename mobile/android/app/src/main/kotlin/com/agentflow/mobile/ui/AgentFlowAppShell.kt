@@ -2213,7 +2213,7 @@ fun AgentFlowAppShell(
                                         detail = activeDetail,
                                         isPastAttempt = isConfirmedPastAttempt,
                                         isUnverified = isUnverifiedWorkTask,
-                                        disabledReason = workTaskDisabledReason ?: if (pmWorkTasksState.detailError != null) {
+                                        disabledReason = workTaskDisabledReason ?: if (pmWorkTasksState.detailError != null || pmWorkTasksState.loadError != null) {
                                             "최신 작업 상세를 확인하지 못해 답할 수 없습니다."
                                         } else {
                                             null

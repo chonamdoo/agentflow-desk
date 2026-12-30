@@ -196,7 +196,7 @@ impl PmWorkTaskActionError {
                 .to_string(),
                 true,
             ),
-            (Some("work_tasks_not_found" | "work_task_not_found"), _) => (
+            (Some("session_not_found" | "work_tasks_not_found" | "work_task_not_found"), _) => (
                 lang.text("이 작업 세션을 찾지 못했어요.", "Work task not found.")
                     .to_string(),
                 true,
@@ -236,6 +236,7 @@ impl PmWorkTaskActionError {
                     "capability_unavailable"
                         | "owner_required"
                         | "forbidden"
+                        | "session_not_found"
                         | "work_tasks_not_found"
                         | "work_task_not_found"
                         | "work_session_archived"
@@ -2478,6 +2479,14 @@ mod tests {
             NaraDisplayLang::Ko,
         );
         assert!(hard_err.blocks_list_writes);
+        let missing = PmWorkTaskActionError::from_desk_error(
+            &DeskError::HttpStatus {
+                status: 404,
+                message: json!({ "error": { "code": "session_not_found" } }).to_string(),
+            },
+            NaraDisplayLang::Ko,
+        );
+        assert!(missing.blocks_list_writes);
         let (_, _, lseq4) =
             state.begin_list_load("session-pm".to_string(), Some("project-1".to_string()));
         assert!(state.accept_list(c, &p, lseq4, Err(hard_err), false));

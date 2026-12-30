@@ -470,7 +470,24 @@ class PmWorkTasksViewModelTest {
         advanceUntilIdle()
         assertNull(vm.state.value.detailError)
 
-        vm.answerRequest("session-mail-1", "wreq-mail", WorkTaskAnswer.Approve, offline = false, estopActive = false, hostMode = HostMode.NORMAL)
+        repo.detailHandler = { _, _ -> Result.failure(IllegalStateException("offline")) }
+        vm.loadDetail("slice-mail")
+        advanceUntilIdle()
+        val next = CompletableDeferred<Result<WorkTaskDetailSnapshot>>()
+        repo.detailHandler = { _, _ -> next.await() }
+        vm.loadDetail("slice-mail")
+        advanceUntilIdle()
+        assertEquals("wreq-mail", vm.state.value.activeDetail?.request?.id)
+        assertEquals("offline", vm.state.value.detailError)
+        vm.answerRequest("session-mail-2", "wreq-mail", WorkTaskAnswer.Approve, offline = false, estopActive = false, hostMode = HostMode.NORMAL)
+        advanceUntilIdle()
+        assertTrue(repo.answerCalls.isEmpty())
+        next.complete(Result.success(sendDetail(requestId = "wreq-new", requestSessionId = "session-mail-2")))
+        advanceUntilIdle()
+        assertNull(vm.state.value.detailError)
+        assertEquals("wreq-new", vm.state.value.activeDetail?.request?.id)
+
+        vm.answerRequest("session-mail-1", "wreq-new", WorkTaskAnswer.Approve, offline = false, estopActive = false, hostMode = HostMode.NORMAL)
         advanceUntilIdle()
         assertTrue(repo.answerCalls.isEmpty())
     }

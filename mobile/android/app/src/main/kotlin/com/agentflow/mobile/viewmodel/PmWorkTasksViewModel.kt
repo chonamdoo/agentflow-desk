@@ -434,7 +434,7 @@ class PmWorkTasksViewModel @Inject constructor(
             it.copy(
                 activeTaskId = cleanTaskId,
                 viewingAttemptSessionId = null,
-                detailError = null,
+                detailError = if (it.activeTaskId == cleanTaskId) it.detailError else null,
                 actionError = null,
                 actionNotice = null,
             )
@@ -541,7 +541,7 @@ class PmWorkTasksViewModel @Inject constructor(
         val ctxGen = contextGeneration
         val reqGen = ++detailGeneration
         detailJob?.cancel()
-        _state.update { it.copy(isLoadingDetail = true, detailError = null) }
+        _state.update { it.copy(isLoadingDetail = true) }
         detailJob = viewModelScope.launch {
             val result = repository.getWorkTask(parent, cleanTaskId)
             if (!isSameContext(host, parent, project, ctxGen) || detailGeneration != reqGen) {
@@ -664,6 +664,7 @@ class PmWorkTasksViewModel @Inject constructor(
         val parent = boundParentSessionId ?: return
         val project = boundProjectId ?: return
         val current = _state.value
+        if (current.detailError != null || current.loadError != null) return
         val activeRequest = current.activeDetail?.request
         val writable = MobileScope.isMobileOwner(host.scope)
         val matchesCurrentTaskSession = current.snapshot?.tasks?.any { it.sessionId == taskSessionId } == true
@@ -749,6 +750,7 @@ class PmWorkTasksViewModel @Inject constructor(
                 newPmAnswerCount = nextNewCount,
                 activeTaskId = currentActiveId.takeIf { stillExists },
                 activeDetail = current.activeDetail.takeIf { stillExists },
+                detailError = if (stillExists) current.detailError ?: current.loadError else null,
                 loadError = null,
                 loadErrorCode = null,
                 loadErrorHttpStatus = null,
