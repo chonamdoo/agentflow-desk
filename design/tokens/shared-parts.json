@@ -461,6 +461,96 @@
           ]
         }
       }
+    },
+    {
+      "id": "page_steps",
+      "label": "단계 표시",
+      "forbidden_suffixes": [
+        "NaraSteps",
+        "page_steps"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-steps.tsx",
+          "symbol": "NaraSteps",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/nara/nara-steps.tsx"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/ui_components/page.rs",
+          "symbol": "render_page_steps",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/ui_components/page.rs"
+          ]
+        }
+      }
+    },
+    {
+      "id": "page_item",
+      "label": "상태 표시가 있는 줄",
+      "forbidden_suffixes": [
+        "NaraItem",
+        "page_item"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-list.tsx",
+          "symbol": "NaraItem",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/nara/nara-list.tsx"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/ui_components/page.rs",
+          "symbol": "render_page_item",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/ui_components/page.rs"
+          ]
+        }
+      }
+    },
+    {
+      "id": "page_frame",
+      "label": "전체 화면 틀",
+      "forbidden_suffixes": [
+        "NaraPage",
+        "render_page"
+      ],
+      "platforms": {
+        "web": {
+          "canonical_path": "app/apps/web/src/components/nara/nara-page.tsx",
+          "symbol": "NaraPage",
+          "search_roots": [
+            "app/apps/web/src"
+          ],
+          "exclude_prefixes": [
+            "app/apps/web/src/components/nara/nara-page.tsx"
+          ]
+        },
+        "gpui": {
+          "canonical_path": "experiments/desk-gpui/crates/desk-gpui/src/ui_components/page.rs",
+          "symbol": "render_page",
+          "search_roots": [
+            "experiments/desk-gpui/crates"
+          ],
+          "exclude_prefixes": [
+            "experiments/desk-gpui/crates/desk-gpui/src/ui_components/page.rs"
+          ]
+        }
+      }
     }
   ]
 }

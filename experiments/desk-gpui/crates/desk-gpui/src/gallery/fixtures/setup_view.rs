@@ -4,7 +4,7 @@ use desk_protocol::{
     BrokenExecutable, BrokenExecutableCode, ProviderDescriptorDto, ProviderRegistry, SetupCheck,
     SetupCheckState, SetupCommand, SetupStatusResponse,
 };
-use gpui::{IntoElement, ScrollHandle};
+use gpui::{IntoElement, ScrollHandle, px, size};
 
 use super::{gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
@@ -222,9 +222,9 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
 fn view_from_state(fx: &mut FixtureCx, state: SetupViewState) -> GalleryView {
     let palette = ThemePalette::for_mode(fx.theme);
     let scroll = ScrollHandle::new();
+    let viewport = size(px(dim::legacy::D860), px(dim::legacy::D860));
     Box::new(move || {
-        render_onboarding(&state, &scroll, dim::legacy::D860, palette, |_| {}, None)
-            .into_any_element()
+        render_onboarding(&state, &scroll, viewport, palette, |_| {}, None).into_any_element()
     })
 }
 

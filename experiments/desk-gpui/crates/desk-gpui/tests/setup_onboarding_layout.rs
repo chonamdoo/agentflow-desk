@@ -465,7 +465,7 @@ fn measure_setup_scene(window: &mut Window, cx: &mut App) -> Result<usize, Strin
                     .child(render_onboarding(
                         &state,
                         &scroll,
-                        height,
+                        size(px(width), px(height)),
                         ThemePalette::for_mode(mode),
                         |_| {},
                         Some(probe.clone()),
@@ -487,20 +487,20 @@ fn measure_setup_scene(window: &mut Window, cx: &mut App) -> Result<usize, Strin
                         .ok_or_else(|| format!("{context}: missing {key}"))
                 };
                 let frame = Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(height)));
-                let footer = get("setup-footer")?;
-                let view = get("setup-scroll")?;
-                let column = get("setup-column")?;
+                let footer = get("page-footer")?;
+                let view = get("page-scroll")?;
+                let column = get("page-column")?;
                 check_within(&format!("{context} footer"), footer, frame)?;
                 if view.size.height < px(120.0) || view.bottom() > footer.top() + px(1.0) {
                     return Err(format!("{context}: content {view:?} footer {footer:?}"));
                 }
-                for key in ["setup-nav-start", "setup-nav-end", "setup-nav-primary"] {
+                for key in ["page-nav-start", "page-nav-end", "page-nav-primary"] {
                     let button = get(key)?;
                     check_within(&format!("{context} {key}"), button, footer)?;
                 }
-                let primary = get("setup-nav-primary")?;
+                let primary = get("page-nav-primary")?;
                 check_no_vertical_crush(&format!("{context} primary"), primary)?;
-                if intersects(primary, get("setup-nav-end")?) {
+                if intersects(primary, get("page-nav-end")?) {
                     return Err(format!("{context}: footer buttons overlap"));
                 }
                 if column.left() < px(0.0) || column.right() > px(width) {
@@ -515,10 +515,10 @@ fn measure_setup_scene(window: &mut Window, cx: &mut App) -> Result<usize, Strin
                     ));
                 }
                 for key in [
-                    "setup-row-name",
-                    "setup-row-action",
-                    "setup-command-text",
-                    "setup-command-actions",
+                    "page-item-name",
+                    "page-item-action",
+                    "page-command-text",
+                    "page-command-actions",
                 ] {
                     if let Some(bounds) = map.get(key).copied() {
                         check_no_vertical_crush(&format!("{context} {key}"), bounds)?;

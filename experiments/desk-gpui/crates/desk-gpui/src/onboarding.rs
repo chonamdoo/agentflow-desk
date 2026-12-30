@@ -203,7 +203,7 @@ impl DeskApp {
             .child(render_onboarding(
                 &self.setup_state,
                 &self.setup_scroll,
-                f32::from(window.viewport_size().height),
+                window.viewport_size(),
                 palette,
                 move |action| {
                     let _ = ui_tx.try_send(BackendMsg::SetupUiAction(action));

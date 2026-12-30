@@ -10,20 +10,19 @@ use desk_protocol::{
     BrokenExecutable, BrokenExecutableCode, ProviderRegistry, SetupCheck, SetupCheckState,
     SetupCommand, SetupStatusResponse,
 };
-use gpui::{
-    Div, FontWeight, Hsla, InteractiveElement, ParentElement, ScrollHandle, Styled, Transformation,
-    div, percentage, prelude::*, px, rgb, rgba,
-};
+use gpui::{Div, FontWeight, ParentElement, ScrollHandle, Styled, div, prelude::*, px, rgb, rgba};
 
 use crate::bots_pane::LayoutProbe;
-use crate::icons::{IconName, brand_logo_with_ring, icon_svg};
+use crate::icons::IconName;
 use crate::model_picker::ResolvedModelSelection;
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemePalette, border, component_size, danger_pill_colors, radius,
-    space, status_pill, type_scale, well_surface,
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, radius, space, status_pill, type_scale,
 };
-use crate::ui_components::{
-    render_block_scroll_viewport, render_primary_button, render_secondary_button,
+use crate::ui_components::nara::{NaraNote, PartState, nara_page_note};
+use crate::ui_components::page::{
+    PageButton, PageButtonKind, PageButtonSize, PageFrame, PageItem, PageMark, render_page,
+    render_page_button, render_page_command, render_page_empty, render_page_item, render_page_list,
+    render_page_steps,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,22 +275,13 @@ impl SetupToolStatus {
         }
     }
 
-    pub fn tone(self) -> StatusTone {
+    pub fn mark(self) -> PageMark {
         match self {
-            Self::Ready => StatusTone::Done,
-            Self::LoginNeeded | Self::NeedsCheck => StatusTone::Needs,
-            Self::Failed | Self::Broken => StatusTone::Failed,
-            Self::Deferred | Self::Missing | Self::Unknown | Self::Checking => StatusTone::Idle,
-        }
-    }
-
-    fn icon(self) -> Option<IconName> {
-        match self {
-            Self::Ready => Some(IconName::Check),
-            Self::LoginNeeded | Self::NeedsCheck => Some(IconName::Alert),
-            Self::Failed | Self::Broken => Some(IconName::Close),
-            Self::Checking => Some(IconName::Refresh),
-            Self::Deferred | Self::Missing | Self::Unknown => None,
+            Self::Ready => PageMark::Checked,
+            Self::LoginNeeded | Self::NeedsCheck => PageMark::Warning,
+            Self::Failed | Self::Broken => PageMark::Failed,
+            Self::Checking => PageMark::Busy,
+            Self::Deferred | Self::Missing | Self::Unknown => PageMark::Empty,
         }
     }
 
@@ -843,147 +833,13 @@ pub fn render_setup_model_preview(
     preview_box
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OnboardingButton {
-    Primary,
-    Soft,
-    Quiet,
-}
-
-fn onboarding_button(
-    id: impl Into<gpui::ElementId>,
-    label: &'static str,
-    kind: OnboardingButton,
-    enabled: bool,
-    palette: &'static ThemePalette,
-    on_click: impl Fn() + 'static,
-) -> gpui::Stateful<Div> {
-    let button = match kind {
-        OnboardingButton::Primary => render_primary_button(id, label, palette, enabled),
-        OnboardingButton::Soft => render_secondary_button(id, label, palette)
-            .bg(rgb(palette.surface_popover))
-            .border_color(gpui::transparent_black())
-            .text_color(rgb(palette.fg)),
-        OnboardingButton::Quiet => render_secondary_button(id, label, palette)
-            .bg(gpui::transparent_black())
-            .border_color(gpui::transparent_black()),
-    };
-    button
-        .text_size(px(type_scale::UI))
-        .line_height(px(type_scale::LH_UI))
-        .focus(|s| s.border_color(rgb(palette.ring)))
-        .when(!enabled, |el| {
-            el.cursor_default().text_color(rgb(palette.text_disabled))
-        })
-        .when(enabled, |el| {
-            el.tab_index(0).tab_stop(true).on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                on_click();
-            })
-        })
-}
-
-fn observed(el: Div, probe: Option<&LayoutProbe>, keys: Vec<&'static str>) -> Div {
-    let Some(probe) = probe.cloned() else {
-        return el;
-    };
-    el.on_children_prepainted(move |children, _, _| {
-        if let Ok(mut map) = probe.lock() {
-            for (key, bounds) in keys.iter().zip(children.iter()) {
-                map.insert(key, *bounds);
-            }
-        }
-    })
-}
-
-fn onboarding_text(size: f32, leading: f32, color: u32) -> Div {
-    div()
-        .text_size(px(size))
-        .line_height(px(leading))
-        .text_color(rgb(color))
-}
-
-fn onboarding_mark(status: SetupToolStatus, palette: &'static ThemePalette) -> Div {
-    let tone = palette.tone_hex(status.tone());
-    let neutral = status.tone() == StatusTone::Idle;
-    div()
-        .flex_shrink_0()
-        .size(px(space::S6U))
-        .rounded(px(radius::PILL))
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(neutral, |el| {
-            el.border(px(border::HAIRLINE))
-                .border_color(rgba(palette.border_strong))
-        })
-        .when(!neutral, |el| el.bg(palette.badge_colors(status.tone()).1))
-        .children(status.icon().map(|icon| {
-            icon_svg(
-                icon,
-                component_size::ICON_SM,
-                Hsla::from(rgb(if neutral { palette.fg3 } else { tone })),
-            )
-        }))
-}
-
-struct OnboardingRow {
-    status: SetupToolStatus,
-    title: String,
-    caption: String,
-    action: Option<gpui::Stateful<Div>>,
-}
-
-fn onboarding_row(
-    first: bool,
-    row: OnboardingRow,
-    probe: Option<&LayoutProbe>,
-    palette: &'static ThemePalette,
-) -> Div {
-    let caption_color = match row.status.tone() {
-        StatusTone::Needs | StatusTone::Failed => palette.tone_hex(row.status.tone()),
-        _ => palette.fg3,
-    };
+fn setup_text(color: u32, text: impl IntoElement) -> Div {
     div()
         .w_full()
-        .flex()
-        .flex_col()
-        .when(!first, |el| {
-            el.border_t(px(border::HAIRLINE))
-                .border_color(rgba(palette.line))
-        })
-        .child(
-            observed(
-                div(),
-                probe,
-                vec!["setup-row-mark", "setup-row-name", "setup-row-action"],
-            )
-            .w_full()
-            .min_h(px(space::legacy::PX56))
-            .px(px(space::S3_5U))
-            .py(px(space::S2U))
-            .flex()
-            .items_center()
-            .gap(px(space::S3U))
-            .child(onboarding_mark(row.status, palette))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        onboarding_text(type_scale::BODY, type_scale::LH_UI, palette.fg)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(row.title),
-                    )
-                    .child(
-                        onboarding_text(type_scale::XS2, type_scale::LH_XS2, caption_color)
-                            .child(row.caption),
-                    ),
-            )
-            .children(row.action),
-        )
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .text_color(rgb(color))
+        .child(text)
 }
 
 fn onboarding_tool_detail(
@@ -995,35 +851,19 @@ fn onboarding_tool_detail(
     on_action: impl Fn(SetupAction) + Clone + 'static,
     probe: Option<&LayoutProbe>,
 ) -> Div {
-    let mono = |text: String| {
-        onboarding_text(type_scale::XS2, type_scale::LH_XS2, palette.fg3)
-            .w_full()
-            .font_family(MONO_FONT_FAMILY)
-            .child(text)
-    };
+    let mono = |text: String| setup_text(palette.fg3, text).font_family(MONO_FONT_FAMILY);
     let (command, use_login_api) = resolve_tool_command(spec, Some(check));
     let opening = state.opening_terminal_tool.as_deref() == Some(spec.id.as_str());
-    let mut detail = div()
-        .w_full()
-        .pl(px(space::S3_5U + space::S6U + space::S3U))
-        .pr(px(space::S3_5U))
-        .pb(px(space::S3_5U))
-        .flex()
-        .flex_col()
-        .gap(px(space::S2U))
+    let detail = div()
         .child(
-            onboarding_text(type_scale::UI, type_scale::LH_UI, palette.fg2)
-                .w_full()
-                .child(setup_row_message(spec, Some(check), state.loading)),
-        );
-    if let Some(guidance) = broken_copies_guidance(check) {
-        detail = detail.child(
-            onboarding_text(type_scale::XS2, type_scale::LH_XS2, palette.fg3)
-                .w_full()
-                .child(guidance),
-        );
-    }
-    detail = detail
+            setup_text(
+                palette.fg2,
+                setup_row_message(spec, Some(check), state.loading),
+            )
+            .text_size(px(type_scale::UI))
+            .line_height(px(type_scale::LH_UI)),
+        )
+        .children(broken_copies_guidance(check).map(|text| setup_text(palette.fg3, text)))
         .children(check.broken.iter().map(|copy| mono(broken_copy_line(copy))))
         .children(
             check
@@ -1044,223 +884,69 @@ fn onboarding_tool_detail(
     let copy_command = command.clone();
     let terminal_tool = spec.id.clone();
     let terminal_command = command.clone();
-    detail.child(
-        observed(
-            well_surface(palette),
-            probe,
-            vec!["setup-command-text", "setup-command-actions"],
-        )
-        .w_full()
-        .px(px(space::S3U))
-        .py(px(space::S2_5U))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(space::S2U))
-        .child(
-            mono(command)
-                .w_auto()
-                .flex_1()
-                .min_w(px(dim::legacy::D180))
-                .text_color(rgb(palette.fg)),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .gap(px(space::S1_5U))
-                .child(onboarding_button(
-                    ("setup-copy-cmd", idx),
-                    "명령 복사",
-                    OnboardingButton::Soft,
-                    true,
-                    palette,
-                    move || {
-                        copy(SetupAction::CopyCommand {
-                            tool_id: copy_tool.clone(),
-                            command: copy_command.clone(),
-                        })
-                    },
-                ))
-                .child(onboarding_button(
-                    ("setup-open-term", idx),
+    let line = |label, enabled| {
+        PageButton::new(label, PageButtonKind::Tonal, PageButtonSize::Line, enabled)
+    };
+    detail.child(render_page_command(
+        command,
+        vec![
+            render_page_button(
+                ("setup-copy-cmd", idx),
+                line("명령 복사", true),
+                palette,
+                move || {
+                    copy(SetupAction::CopyCommand {
+                        tool_id: copy_tool.clone(),
+                        command: copy_command.clone(),
+                    })
+                },
+            ),
+            render_page_button(
+                ("setup-open-term", idx),
+                line(
                     if opening {
                         "열고 있음…"
                     } else {
                         "터미널에서 열기"
                     },
-                    OnboardingButton::Soft,
                     !opening,
-                    palette,
-                    move || {
-                        on_action(SetupAction::OpenInTerminal {
-                            tool_id: terminal_tool.clone(),
-                            fallback_command: terminal_command.clone(),
-                            use_login_api,
-                        })
-                    },
-                )),
-        ),
-    )
+                ),
+                palette,
+                move || {
+                    on_action(SetupAction::OpenInTerminal {
+                        tool_id: terminal_tool.clone(),
+                        fallback_command: terminal_command.clone(),
+                        use_login_api,
+                    })
+                },
+            ),
+        ],
+        probe,
+        palette,
+    ))
 }
 
-fn onboarding_card(palette: &'static ThemePalette) -> Div {
-    div()
-        .w_full()
-        .rounded(px(radius::LG))
-        .bg(rgb(palette.nara_lift()))
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-}
-
-fn onboarding_alert(
+fn setup_failure_note(
     title: String,
-    text: Option<String>,
+    reason: String,
     action: Option<gpui::Stateful<Div>>,
     palette: &'static ThemePalette,
 ) -> Div {
-    div()
-        .w_full()
-        .px(px(space::S3_5U))
-        .py(px(space::S2_5U))
-        .rounded(px(radius::MD))
-        .bg(danger_pill_colors(palette).1)
-        .flex()
-        .items_center()
-        .gap(px(space::S3U))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    onboarding_text(type_scale::UI, type_scale::LH_UI, palette.fg)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .children(text.map(|text| {
-                    onboarding_text(type_scale::XS2, type_scale::LH_XS2, palette.fg2).child(text)
-                })),
-        )
-        .children(action)
-}
-
-fn onboarding_steps(
-    state: &SetupViewState,
-    palette: &'static ThemePalette,
-    on_action: impl Fn(SetupAction) + Clone + 'static,
-) -> Div {
-    let mut row = div().w_full().flex().justify_center().items_center();
-    for (index, step) in SetupStep::ALL.into_iter().enumerate() {
-        let current = step == state.step;
-        let done = step < state.step;
-        let go = on_action.clone();
-        if index > 0 {
-            row = row.child(
-                div()
-                    .flex_shrink_0()
-                    .w(px(space::S5U))
-                    .h(px(border::HAIRLINE))
-                    .bg(rgba(palette.border_strong)),
-            );
-        }
-        row = row.child(
-            div()
-                .id(("setup-step", index))
-                .flex_shrink_0()
-                .min_h(px(component_size::CONTROL_SM))
-                .px(px(space::S2U))
-                .rounded(px(radius::MD))
-                .border(px(border::HAIRLINE))
-                .border_color(gpui::transparent_black())
-                .flex()
-                .items_center()
-                .gap(px(space::S1_5U))
-                .text_size(px(type_scale::UI))
-                .line_height(px(type_scale::LH_UI))
-                .text_color(rgb(if current { palette.fg } else { palette.fg3 }))
-                .when(current, |el| el.font_weight(FontWeight::SEMIBOLD))
-                .when(done && !state.completing, |el| {
-                    el.cursor_pointer()
-                        .tab_index(0)
-                        .tab_stop(true)
-                        .focus(|s| s.border_color(rgb(palette.ring)))
-                        .on_click(move |_, _, _| go(SetupAction::GoTo(step)))
-                })
-                .child(
-                    div()
-                        .size(px(space::S5U))
-                        .flex_shrink_0()
-                        .rounded(px(radius::PILL))
-                        .bg(rgb(if current {
-                            palette.action_bg
-                        } else {
-                            palette.surface_popover
-                        }))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .when(current, |el| el.text_color(rgb(palette.action_fg)))
-                        .map(|el| {
-                            if done {
-                                el.child(icon_svg(
-                                    IconName::Check,
-                                    space::S3U,
-                                    Hsla::from(rgb(palette.fg3)),
-                                ))
-                            } else {
-                                el.child((index + 1).to_string())
-                            }
-                        }),
-                )
-                .child(step.label()),
-        );
-    }
-    row
-}
-
-fn onboarding_head(state: &SetupViewState, compact: bool, palette: &'static ThemePalette) -> Div {
-    let logo = brand_logo_with_ring(if compact { space::S6U } else { space::S8U }, palette);
-    if compact {
-        return div()
-            .w_full()
-            .flex()
-            .justify_center()
-            .items_center()
-            .gap(px(space::S2U))
-            .child(logo)
-            .child(
-                onboarding_text(type_scale::H2, type_scale::LH_H2, palette.fg)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(state.step.title()),
-            );
-    }
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(space::S1_5U))
-        .child(logo.mb(px(space::S2U)))
-        .child(
-            onboarding_text(type_scale::DISPLAY, type_scale::LH_DISPLAY, palette.fg)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_center()
-                .child(state.step.title()),
-        )
-        .child(
-            onboarding_text(type_scale::MESSAGE, type_scale::LH_MESSAGE, palette.fg3)
-                .text_center()
-                .child(state.step.hint()),
-        )
+    nara_page_note(
+        NaraNote {
+            title,
+            reason,
+            action_label: String::new(),
+            state: PartState::Failed,
+        },
+        action.map(IntoElement::into_any_element),
+        palette,
+    )
 }
 
 fn onboarding_tools(
     state: &SetupViewState,
+    narrow: bool,
     palette: &'static ThemePalette,
     on_action: impl Fn(SetupAction) + Clone + 'static,
     probe: Option<&LayoutProbe>,
@@ -1278,9 +964,11 @@ fn onboarding_tools(
         ),
         ("명령을 열지 못했어요", command_error),
     ] {
-        parts.extend(error.map(|error| {
-            onboarding_alert(title.to_string(), Some(error.to_string()), None, palette)
-        }));
+        parts.extend(
+            error.map(|error| {
+                setup_failure_note(title.to_string(), error.to_string(), None, palette)
+            }),
+        );
     }
 
     let mut rows: Vec<_> = state
@@ -1294,16 +982,18 @@ fn onboarding_tools(
         .collect();
     rows.sort_by_key(|(status, _, _)| *status);
 
-    let mut card = onboarding_card(palette);
+    let mut list = render_page_list(palette);
     if rows.is_empty() {
-        card = card.child(
-            onboarding_text(type_scale::UI, type_scale::LH_UI, palette.fg3)
-                .p(px(space::S3_5U))
-                .child(if state.loading {
+        list = list.child(
+            setup_text(
+                palette.fg3,
+                if state.loading {
                     "도구 목록을 불러오고 있어요."
                 } else {
                     "등록된 도구가 없어요. 서버 연결을 확인한 뒤 다시 확인을 누르세요."
-                }),
+                },
+            )
+            .p(px(space::S3_5U)),
         );
     }
     for (idx, (status, spec, check)) in rows.into_iter().enumerate() {
@@ -1323,50 +1013,34 @@ fn onboarding_tools(
         let toggle = on_action.clone();
         let tool_id = spec.id.clone();
         let action = status.action_label(has_more).map(|label| {
-            onboarding_button(
+            render_page_button(
                 ("setup-tool-toggle", idx),
-                label,
-                OnboardingButton::Soft,
-                true,
+                PageButton {
+                    expanded: Some(expanded),
+                    ..PageButton::new(label, PageButtonKind::Tonal, PageButtonSize::Line, true)
+                },
                 palette,
                 move || toggle(SetupAction::ToggleDetails(tool_id.clone())),
             )
-            .child(
-                icon_svg(
-                    IconName::ChevronDown,
-                    component_size::ICON_SM,
-                    Hsla::from(rgb(palette.fg2)),
-                )
-                .when(expanded, |icon| {
-                    icon.with_transformation(Transformation::rotate(percentage(0.5)))
-                }),
-            )
         });
-        let mut row = onboarding_row(
+        let more = check.filter(|_| expanded).map(|check| {
+            onboarding_tool_detail(idx, &spec, check, state, palette, on_action.clone(), probe)
+        });
+        list = list.child(render_page_item(
             idx == 0,
-            OnboardingRow {
-                status,
+            PageItem {
+                mark: status.mark(),
                 title: spec.display_name.clone(),
                 caption,
                 action,
+                more,
             },
+            narrow,
             probe,
             palette,
-        );
-        if expanded && let Some(check) = check {
-            row = row.child(onboarding_tool_detail(
-                idx,
-                &spec,
-                check,
-                state,
-                palette,
-                on_action.clone(),
-                probe,
-            ));
-        }
-        card = card.child(row);
+        ));
     }
-    parts.push(card);
+    parts.push(list);
 
     let ready = state.ready_provider_count();
     let summary = if let Some(notice) = &state.notice_message {
@@ -1390,112 +1064,95 @@ fn onboarding_tools(
             .items_center()
             .gap(px(space::S3U))
             .child(
-                onboarding_text(type_scale::UI, type_scale::LH_UI, palette.fg3)
+                setup_text(palette.fg3, summary)
+                    .text_size(px(type_scale::UI))
+                    .line_height(px(type_scale::LH_UI))
                     .flex_1()
-                    .min_w_0()
-                    .child(summary),
+                    .min_w_0(),
             )
-            .child(
-                onboarding_button(
-                    "setup-refresh-btn",
+            .child(render_page_button(
+                "setup-refresh-btn",
+                PageButton::new(
                     if state.loading {
                         "확인 중…"
                     } else {
                         "다시 확인"
                     },
-                    OnboardingButton::Quiet,
+                    PageButtonKind::Text,
+                    PageButtonSize::Page,
                     !state.loading,
-                    palette,
-                    move || on_action(SetupAction::Refresh),
-                )
-                .flex_row_reverse()
-                .child(icon_svg(
-                    IconName::Refresh,
-                    component_size::ICON_SM,
-                    Hsla::from(rgb(palette.fg2)),
-                )),
-            ),
+                ),
+                palette,
+                move || on_action(SetupAction::Refresh),
+            )),
     );
     parts
 }
 
 fn onboarding_project(
     state: &SetupViewState,
+    compact: bool,
+    narrow: bool,
     palette: &'static ThemePalette,
     on_action: impl Fn(SetupAction) + Clone + 'static,
     probe: Option<&LayoutProbe>,
 ) -> Vec<Div> {
-    if let Some(project) = &state.project {
-        return vec![onboarding_card(palette).child(onboarding_row(
-            true,
-            OnboardingRow {
-                status: SetupToolStatus::Ready,
-                title: project.name.clone(),
-                caption: project.path.clone(),
-                action: None,
-            },
-            probe,
-            palette,
-        ))];
-    }
-    if state.existing_projects > 0 {
-        return vec![onboarding_card(palette).child(onboarding_row(
-            true,
-            OnboardingRow {
-                status: SetupToolStatus::Ready,
-                title: format!("프로젝트 {}개가 이미 있어요", state.existing_projects),
-                caption: "바로 시작하거나 새 프로젝트를 추가할 수 있어요.".to_string(),
-                action: Some(onboarding_button(
-                    "setup-add-project-btn",
+    let item = if let Some(project) = &state.project {
+        PageItem {
+            mark: PageMark::Checked,
+            title: project.name.clone(),
+            caption: project.path.clone(),
+            action: None,
+            more: None,
+        }
+    } else if state.existing_projects > 0 {
+        PageItem {
+            mark: PageMark::Checked,
+            title: format!("프로젝트 {}개가 이미 있어요", state.existing_projects),
+            caption: "바로 시작하거나 새 프로젝트를 추가할 수 있어요.".to_string(),
+            action: Some(render_page_button(
+                "setup-add-project-btn",
+                PageButton::new(
                     "프로젝트 추가",
-                    OnboardingButton::Soft,
+                    PageButtonKind::Tonal,
+                    PageButtonSize::Line,
                     !state.completing,
-                    palette,
-                    move || on_action(SetupAction::AddProject),
-                )),
-            },
-            probe,
+                ),
+                palette,
+                move || on_action(SetupAction::AddProject),
+            )),
+            more: None,
+        }
+    } else {
+        return vec![render_page_empty(
+            IconName::Folder,
+            "아직 프로젝트가 없어요",
+            "폴더를 고르거나, 저장소 주소를 넣거나, 이름만 정해 새로 만들 수 있어요.",
+            compact,
             palette,
-        ))];
-    }
-    vec![
-        onboarding_card(palette)
-            .px(px(space::S6U))
-            .py(px(space::S7U))
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(icon_svg(
-                IconName::Folder,
-                component_size::AVATAR_MD,
-                Hsla::from(rgb(palette.fg3)),
-            ))
-            .child(
-                onboarding_text(type_scale::BODY, type_scale::LH_BODY, palette.fg)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("아직 프로젝트가 없어요"),
-            )
-            .child(
-                onboarding_text(type_scale::UI, type_scale::LH_UI, palette.fg3)
-                    .text_center()
-                    .child(
-                        "폴더를 고르거나, 저장소 주소를 넣거나, 이름만 정해 새로 만들 수 있어요.",
-                    ),
-            ),
-    ]
+        )];
+    };
+    vec![render_page_list(palette).child(render_page_item(true, item, narrow, probe, palette))]
 }
 
-fn onboarding_footer(
+pub fn render_onboarding(
     state: &SetupViewState,
-    compact: bool,
+    scroll_handle: &ScrollHandle,
+    viewport: gpui::Size<gpui::Pixels>,
     palette: &'static ThemePalette,
     on_action: impl Fn(SetupAction) + Clone + 'static,
-    probe: Option<&LayoutProbe>,
+    probe: Option<LayoutProbe>,
 ) -> Div {
+    let compact = viewport.height <= px(dim::legacy::D560);
+    let narrow = viewport.width < px(dim::legacy::D600);
+    let probe = probe.as_ref();
     let idle = !state.completing;
     let send = |action: SetupAction| {
         let on_action = on_action.clone();
         move || on_action(action.clone())
     };
+    let text_button =
+        |label| PageButton::new(label, PageButtonKind::Text, PageButtonSize::Page, idle);
     let (next_id, next_label, next_action) = match state.step {
         SetupStep::Tools => (
             "setup-next-btn",
@@ -1511,173 +1168,94 @@ fn onboarding_footer(
             SetupAction::AddProject,
         ),
     };
-    let nav_button = |id, label, kind, action| {
-        onboarding_button(id, label, kind, idle, palette, send(action))
-            .min_h(px(component_size::CONTROL_MD))
-            .px(px(space::S3_5U))
-    };
-    let mut nav = observed(
-        div(),
-        probe,
-        vec![
-            "setup-nav-start",
-            "setup-nav-space",
-            "setup-nav-end",
-            "setup-nav-primary",
-        ],
-    )
-    .w_full()
-    .flex()
-    .items_center()
-    .gap(px(space::S2U))
-    .child(
-        div()
-            .flex_shrink_0()
-            .when(state.step != SetupStep::Tools, |el| {
-                el.child(nav_button(
-                    "setup-back-btn",
-                    "이전",
-                    OnboardingButton::Quiet,
-                    SetupAction::GoTo(SetupStep::Tools),
-                ))
-            }),
-    )
-    .child(div().flex_1().min_w_0())
-    .child(div().flex_shrink_0().when(!state.reopened, |el| {
-        el.child(nav_button(
-            "setup-skip-btn",
-            "건너뛰기",
-            OnboardingButton::Quiet,
-            SetupAction::Skip,
-        ))
-    }));
-    nav = nav.child(nav_button(
-        next_id,
-        if idle { next_label } else { "저장 중…" },
-        OnboardingButton::Primary,
-        next_action,
-    ));
-
-    let mut column = div()
-        .flex_1()
-        .min_w_0()
-        .max_w(px(dim::legacy::D580))
-        .flex()
-        .flex_col()
-        .gap(px(space::S2_5U));
-    if let Some(error) = state.save_failure() {
-        let (title, text) = if compact {
-            (error.to_string(), None)
+    let notice = state.save_failure().map(|error| {
+        let (title, reason) = if compact {
+            (error, "")
         } else {
-            (
-                "설정을 저장하지 못했어요".to_string(),
-                Some(error.to_string()),
-            )
+            ("설정을 저장하지 못했어요", error)
         };
-        column = column.child(onboarding_alert(
-            title,
-            text,
-            Some(onboarding_button(
+        setup_failure_note(
+            title.to_string(),
+            reason.to_string(),
+            Some(render_page_button(
                 "setup-retry-btn",
-                "다시 시도",
-                OnboardingButton::Soft,
-                idle,
+                PageButton::new(
+                    "다시 시도",
+                    PageButtonKind::Tonal,
+                    PageButtonSize::Line,
+                    idle,
+                ),
                 palette,
                 send(SetupAction::Retry),
             )),
             palette,
-        ));
-    }
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(if compact { space::S4U } else { space::S6U }))
-        .py(px(if compact { space::S2U } else { space::S3U }))
-        .border_t(px(border::HAIRLINE))
-        .border_color(rgba(palette.line))
-        .flex()
-        .justify_center()
-        .child(column.child(nav))
-}
-
-pub fn render_onboarding(
-    state: &SetupViewState,
-    scroll_handle: &ScrollHandle,
-    viewport_height: f32,
-    palette: &'static ThemePalette,
-    on_action: impl Fn(SetupAction) + Clone + 'static,
-    probe: Option<LayoutProbe>,
-) -> Div {
-    let compact = viewport_height <= dim::legacy::D560;
-    let probe = probe.as_ref();
-    let body = match state.step {
-        SetupStep::Tools => onboarding_tools(state, palette, on_action.clone(), probe),
-        SetupStep::Project => onboarding_project(state, palette, on_action.clone(), probe),
-    };
-    let column = div()
-        .flex_1()
-        .min_w_0()
-        .max_w(px(dim::legacy::D580))
-        .flex()
-        .flex_col()
-        .gap(px(if compact { space::S3U } else { space::S5U }))
-        .child(onboarding_head(state, compact, palette))
-        .child(onboarding_steps(state, palette, on_action.clone()))
-        .children(body);
-    let centered = observed(div(), probe, vec!["setup-column"])
-        .w_full()
-        .px(px(if compact { space::S4U } else { space::S6U }))
-        .py(px(if compact { space::S2U } else { space::S6U }))
-        .flex()
-        .justify_center()
-        .child(column);
-    let close = on_action.clone();
-    observed(
-        div(),
-        probe,
-        vec!["setup-bar", "setup-scroll", "setup-footer"],
-    )
-    .size_full()
-    .min_h_0()
-    .flex()
-    .flex_col()
-    .overflow_hidden()
-    .bg(rgb(palette.bg))
-    .text_color(rgb(palette.fg))
-    .child(
-        div()
-            .w_full()
-            .flex_shrink_0()
-            .h(px(component_size::CONTROL_LG))
-            .px(px(space::S4U))
-            .flex()
-            .items_center()
-            .justify_end()
-            .when(state.reopened, |bar| {
-                bar.child(onboarding_button(
+        )
+    });
+    let pick = on_action.clone();
+    render_page(
+        PageFrame {
+            scroll_id: "setup-onboarding-scroll",
+            title: state.step.title(),
+            hint: state.step.hint(),
+            bar_action: state.reopened.then(|| {
+                render_page_button(
                     "setup-close-btn",
-                    "닫기",
-                    OnboardingButton::Quiet,
-                    !state.completing,
+                    text_button("닫기"),
                     palette,
-                    move || close(SetupAction::Close),
-                ))
+                    send(SetupAction::Close),
+                )
             }),
-    )
-    .child(
-        div()
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .child(
-                render_block_scroll_viewport("setup-onboarding-scroll", scroll_handle, centered)
-                    .flex_initial(),
+            progress: render_page_steps(
+                "setup-step",
+                &SetupStep::ALL.map(SetupStep::label),
+                state.step as usize,
+                idle,
+                palette,
+                move |index| pick(SetupAction::GoTo(SetupStep::ALL[index])),
             ),
+            body: match state.step {
+                SetupStep::Tools => {
+                    onboarding_tools(state, narrow, palette, on_action.clone(), probe)
+                }
+                SetupStep::Project => {
+                    onboarding_project(state, compact, narrow, palette, on_action.clone(), probe)
+                }
+            },
+            notice,
+            start: (state.step != SetupStep::Tools).then(|| {
+                render_page_button(
+                    "setup-back-btn",
+                    text_button("이전"),
+                    palette,
+                    send(SetupAction::GoTo(SetupStep::Tools)),
+                )
+            }),
+            middle: (!state.reopened).then(|| {
+                render_page_button(
+                    "setup-skip-btn",
+                    text_button("건너뛰기"),
+                    palette,
+                    send(SetupAction::Skip),
+                )
+            }),
+            primary: render_page_button(
+                next_id,
+                PageButton::new(
+                    if idle { next_label } else { "저장 중…" },
+                    PageButtonKind::Primary,
+                    PageButtonSize::Page,
+                    idle,
+                ),
+                palette,
+                send(next_action),
+            ),
+        },
+        scroll_handle,
+        compact,
+        narrow,
+        probe,
+        palette,
     )
-    .child(onboarding_footer(state, compact, palette, on_action, probe))
 }
 
 #[cfg(test)]
@@ -1815,8 +1393,8 @@ mod tests {
         );
         let status = setup_tool_status(true, Some(&agy_unknown), false);
         assert_eq!(
-            (status.label(), status.tone()),
-            ("세션 시작 시 확인", StatusTone::Idle)
+            (status.label(), status.mark()),
+            ("세션 시작 시 확인", PageMark::Empty)
         );
 
         let claude_ok = make_check(
@@ -1842,8 +1420,8 @@ mod tests {
         );
         let status = setup_tool_status(false, Some(&codex_login), false);
         assert_eq!(
-            (status.label(), status.tone()),
-            ("로그인 필요", StatusTone::Needs)
+            (status.label(), status.mark()),
+            ("로그인 필요", PageMark::Warning)
         );
 
         let missing = make_check(
@@ -1855,10 +1433,7 @@ mod tests {
             "미설치",
         );
         let status = setup_tool_status(false, Some(&missing), false);
-        assert_eq!(
-            (status.label(), status.tone()),
-            ("미설치", StatusTone::Idle)
-        );
+        assert_eq!((status.label(), status.mark()), ("미설치", PageMark::Empty));
     }
 
     #[test]
@@ -2065,7 +1640,7 @@ mod tests {
             let _ = render_onboarding(
                 &state,
                 &ScrollHandle::new(),
-                dim::legacy::D860,
+                gpui::size(px(dim::legacy::D860), px(dim::legacy::D860)),
                 ThemePalette::for_mode(mode),
                 |_| {},
                 None,

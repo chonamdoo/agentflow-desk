@@ -7449,7 +7449,7 @@ fn measure_all_secondary_screens(
     let setup_el = render_onboarding(
         &setup_state,
         &setup_scroll,
-        pane_h,
+        size(px(pane_w), px(pane_h)),
         palette,
         |_| {},
         Some(Arc::clone(&setup_probe)),
