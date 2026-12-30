@@ -344,16 +344,29 @@ async fn capture_connection_frames(
                         win.observe_begin();
                         win.draw(cx).clear();
                         let nodes = win.observe_take();
-                        let visible = |id: &str| {
+                        let in_viewport = |id: &str| {
+                            nodes.iter().any(|n| {
+                                n.id.as_deref() == Some(id)
+                                    && n.bounds.size.width > px(0.)
+                                    && n.bounds.size.height > px(0.)
+                                    && f32::from(n.bounds.origin.x) >= -1.0
+                                    && f32::from(n.bounds.origin.y) >= -1.0
+                                    && f32::from(n.bounds.origin.x + n.bounds.size.width)
+                                        <= width as f32 + 1.0
+                                    && f32::from(n.bounds.origin.y + n.bounds.size.height)
+                                        <= height as f32 + 1.0
+                            })
+                        };
+                        let any_visible = |id: &str| {
                             nodes.iter().any(|n| {
                                 n.id.as_deref() == Some(id)
                                     && n.bounds.size.width > px(0.)
                                     && n.bounds.size.height > px(0.)
                             })
                         };
-                        let has_btn = visible("disconnect-banner-reconnect-btn");
-                        let has_hint = visible("composer-offline-hint");
-                        let has_dup = visible("retry-server-btn");
+                        let has_btn = in_viewport("disconnect-banner-reconnect-btn");
+                        let has_hint = in_viewport("composer-offline-hint");
+                        let has_dup = any_visible("retry-server-btn");
                         let leaked_text = nodes.iter().find_map(|n| {
                             let text = n.text.as_ref()?.text.as_str();
                             let lower = text.to_ascii_lowercase();
@@ -681,6 +694,47 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
                     && app.server_error.is_some()
             })
             .await?;
+        let manual_retry_dup_banner = screen
+            .app
+            .read_with(screen.cx, |app, _| {
+                let reason = app.surface_state.connection.disconnect_reason.as_deref();
+                let cloud = app.cloud_hosts_load_error.as_deref();
+                app.server_error.as_deref().is_some_and(|err| {
+                    crate::should_render_server_error_banner(
+                        !app.surface_state.connection.connected,
+                        err,
+                        reason,
+                        cloud,
+                    )
+                })
+            })
+            .map_err(|err| err.to_string())?;
+        same(
+            "manual reconnect failure must not show duplicate server error banner",
+            manual_retry_dup_banner,
+            false,
+        )?;
+        screen
+            .window
+            .update(screen.cx, |_, win, cx| -> Result<(), String> {
+                win.refresh();
+                win.observe_begin();
+                win.draw(cx).clear();
+                let nodes = win.observe_take();
+                let dup_btn = nodes.iter().any(|n| {
+                    n.id.as_deref() == Some("retry-server-btn")
+                        && n.bounds.size.width > px(0.)
+                        && n.bounds.size.height > px(0.)
+                });
+                if dup_btn {
+                    return Err(
+                        "duplicate retry-server-btn rendered after manual reconnect failure"
+                            .to_string(),
+                    );
+                }
+                Ok(())
+            })
+            .map_err(|err| err.to_string())??;
         println!("MANUAL_RETRY_DOWN_RETURNED_TO_BUTTON");
     }
     let disconnect_line = screen
@@ -1322,6 +1376,140 @@ async fn keyboard_single_activation_and_hover_tooltips(
         Ok(())
 }
 
+async fn state_error_and_realtime_start_failed_separation(
+    screen: &mut Screen<'_>,
+) -> Result<(), String> {
+    let gen = screen
+        .app
+        .read_with(screen.cx, |app, _| app.backend.connection_generation())
+        .map_err(|err| err.to_string())?;
+    let (connected_after_req_err, reconnecting_after_req_err, sidebar_err) = screen
+        .app
+        .update(screen.cx, |app, cx| {
+            let slot = Arc::new(Mutex::new(app.active_session_id.clone()));
+            app.handle_backend_msg(
+                crate::backend::BackendMsg::StateError(
+                    "transport error: request timed out".to_string(),
+                ),
+                &slot,
+                cx,
+            );
+            (
+                app.surface_state.connection.connected,
+                app.surface_state.connection.reconnecting,
+                app.task_pane.read(cx).error_message.clone(),
+            )
+        })
+        .map_err(|err| err.to_string())?;
+    same(
+        "connected StateError keeps connection alive",
+        connected_after_req_err,
+        true,
+    )?;
+    same(
+        "connected StateError keeps reconnecting false",
+        reconnecting_after_req_err,
+        false,
+    )?;
+    let msg = sidebar_err.ok_or("connected StateError must remain visible in sidebar")?;
+    if msg.to_ascii_lowercase().contains("transport error") {
+        return Err(format!("StateError leaked transport error: {msg:?}"));
+    }
+
+    let stale_stays_connected = screen
+        .app
+        .update(screen.cx, |app, cx| {
+            let slot = Arc::new(Mutex::new(app.active_session_id.clone()));
+            app.handle_backend_msg(
+                crate::backend::BackendMsg::RealtimeStartFailed {
+                    connection: gen.saturating_add(99),
+                    error: "transport error: error sending request for url (http://127.0.0.1:1/api/snapshot)".to_string(),
+                },
+                &slot,
+                cx,
+            );
+            app.surface_state.connection.connected
+        })
+        .map_err(|err| err.to_string())?;
+    same(
+        "stale RealtimeStartFailed ignored",
+        stale_stays_connected,
+        true,
+    )?;
+
+    let (conn_after_start_fail, qa_conn, mcp_conn, task_err_after_fail, dup_banner) = screen
+        .app
+        .update(screen.cx, |app, cx| {
+            let slot = Arc::new(Mutex::new(app.active_session_id.clone()));
+            app.handle_backend_msg(
+                crate::backend::BackendMsg::RealtimeStartFailed {
+                    connection: gen,
+                    error: "transport error: error sending request for url (http://127.0.0.1:1/api/snapshot)".to_string(),
+                },
+                &slot,
+                cx,
+            );
+            let reason = app.surface_state.connection.disconnect_reason.as_deref();
+            let cloud = app.cloud_hosts_load_error.as_deref();
+            let dup = app.server_error.as_deref().is_some_and(|err| {
+                crate::should_render_server_error_banner(
+                    !app.surface_state.connection.connected,
+                    err,
+                    reason,
+                    cloud,
+                )
+            });
+            (
+                app.surface_state.connection.connected,
+                app.qa_pane.read(cx).connected,
+                app.mcp_marketplace_pane.read(cx).connected,
+                app.task_pane.read(cx).error_message.clone(),
+                dup,
+            )
+        })
+        .map_err(|err| err.to_string())?;
+    same(
+        "RealtimeStartFailed transitions to disconnected",
+        conn_after_start_fail,
+        false,
+    )?;
+    same("RealtimeStartFailed syncs qa_pane guard", qa_conn, false)?;
+    same(
+        "RealtimeStartFailed syncs mcp_marketplace_pane guard",
+        mcp_conn,
+        false,
+    )?;
+    same(
+        "RealtimeStartFailed clears duplicate sidebar error",
+        task_err_after_fail,
+        None,
+    )?;
+    same(
+        "RealtimeStartFailed shows no duplicate server error banner",
+        dup_banner,
+        false,
+    )?;
+
+    screen
+        .app
+        .update(screen.cx, |app, cx| {
+            let slot = Arc::new(Mutex::new(app.active_session_id.clone()));
+            app.handle_backend_msg(
+                crate::backend::BackendMsg::RealtimeConnectionChanged(
+                    desk_protocol::ConnectionState::Open,
+                ),
+                &slot,
+                cx,
+            );
+            app.task_pane.update(cx, |pane, cx| {
+                pane.error_message = None;
+                cx.notify();
+            });
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
 async fn run_journey(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), String> {
     screen
         .wait_for("the first connection", |app, _| {
@@ -1369,6 +1557,10 @@ async fn run_journey(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), S
         (
             "keyboard enter/space single activation and hover tooltips",
             keyboard_single_activation_and_hover_tooltips(screen).await,
+        ),
+        (
+            "StateError stays connected while RealtimeStartFailed disconnects with guards",
+            state_error_and_realtime_start_failed_separation(screen).await,
         ),
     ];
     #[cfg(not(feature = "gallery-observe"))]

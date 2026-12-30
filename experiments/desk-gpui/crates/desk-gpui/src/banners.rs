@@ -123,6 +123,7 @@ pub fn is_plain_disconnect_error(raw: &str) -> bool {
             | "서버가 응답하지 않아 연결이 거부됐습니다. 서버가 켜져 있는지 확인한 뒤 다시 연결해 주세요."
             | "서버와의 연결이 예기치 않게 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요."
             | "서버 연결에 문제가 생겼습니다. 서버 실행 상태를 확인한 뒤 다시 연결해 주세요."
+            | "서버 주소를 찾거나 네트워크에 닿을 수 없습니다. 주소와 네트워크 상태를 확인한 뒤 다시 시도해 주세요."
             | "Nara 서버에 연결되지 않았습니다. 서버를 실행한 뒤 다시 연결해 주세요."
             | "연결이 끊겨 새 작업을 시작할 수 없습니다."
     ) {
@@ -142,7 +143,8 @@ pub fn is_plain_disconnect_error(raw: &str) -> bool {
         || lower.contains("connection aborted")
         || lower.contains("network is unreachable")
         || lower.contains("host is unreachable")
-        || lower.contains("no route to host"))
+        || lower.contains("no route to host")
+        || has_raw_tech_marker(&lower))
         && !is_local_server_startup_diagnostic(&lower)
         && !lower.contains("address already in use")
         && !lower.contains("os error 48")
@@ -1080,7 +1082,6 @@ fn is_local_server_startup_diagnostic(lower: &str) -> bool {
 
 fn has_raw_tech_marker(lower: &str) -> bool {
     lower.starts_with("io error:")
-        || lower.starts_with("transport error:")
         || lower.contains("transport error:")
         || lower.starts_with("websocket")
         || lower.starts_with("error sending request")
@@ -1653,6 +1654,8 @@ mod tests {
             "not connected to nara server",
             "실시간 연결이 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요.",
             "서버 연결에 문제가 생겼습니다. 서버 실행 상태를 확인한 뒤 다시 연결해 주세요.",
+            "서버 주소를 찾거나 네트워크에 닿을 수 없습니다. 주소와 네트워크 상태를 확인한 뒤 다시 시도해 주세요.",
+            "transport error: error sending request for url (http://127.0.0.1:4327/health)",
         ] {
             assert!(
                 !super::is_actionable_connection_error(raw),

@@ -8,8 +8,8 @@ use gpui::{
     App, Bounds, CursorStyle, DispatchPhase, Div, Element, ElementId, FocusHandle, FontWeight,
     GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement, IntoElement,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Rgba, SharedString, Stateful, Styled, StyledText, TextLayout, Window, div, fill, point,
-    prelude::*, px, rgb, rgba, size,
+    Point, Rgba, ScrollHandle, SharedString, Stateful, Styled, StyledText, TextLayout, Window, div,
+    fill, point, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::theme::{ThemeMode, ThemePalette, border, radius, space, transparent, type_scale};
@@ -441,6 +441,67 @@ pub fn matches_chat_search(query: &str, haystack: &str) -> bool {
 
 pub const CONTEXT_MENU_WIDTH_PX: f32 = dim::legacy::D248;
 
+pub fn context_menu_max_height(viewport_height: f32) -> f32 {
+    (viewport_height - space::S4U).max(component_size::CONTROL_LG)
+}
+
+pub fn wrap_menu_index(current: usize, delta: isize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let cur = (current.min(count - 1)) as isize;
+    let total = count as isize;
+    ((cur + delta).rem_euclid(total)) as usize
+}
+
+pub fn context_menu_scroll_to_active(
+    scroll: &ScrollHandle,
+    index: usize,
+    count: usize,
+    row_height: f32,
+) {
+    if count == 0 {
+        return;
+    }
+    let max_scroll = f32::from(scroll.max_offset().height).max(0.0);
+    if max_scroll <= 0.0 {
+        scroll.set_offset(point(px(0.0), px(0.0)));
+        return;
+    }
+    if index == 0 {
+        scroll.set_offset(point(px(0.0), px(0.0)));
+        return;
+    }
+    if index + 1 >= count {
+        scroll.set_offset(point(px(0.0), px(-max_scroll)));
+        return;
+    }
+    let viewport_h = f32::from(scroll.bounds().size.height).max(0.0);
+    let current_top = (-f32::from(scroll.offset().y)).max(0.0);
+    let item_top = (index as f32) * row_height;
+    let item_bottom = item_top + row_height;
+    let next_top = if item_top < current_top {
+        item_top
+    } else if viewport_h > 0.0 && item_bottom > current_top + viewport_h {
+        item_bottom - viewport_h
+    } else {
+        current_top
+    };
+    scroll.set_offset(point(px(0.0), px(-next_top.clamp(0.0, max_scroll))));
+}
+
+pub fn context_menu_scroll_container(
+    id: impl Into<ElementId>,
+    viewport_height: f32,
+    scroll_handle: &ScrollHandle,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    context_menu_container(id, palette)
+        .max_h(px(context_menu_max_height(viewport_height)))
+        .overflow_y_scroll()
+        .track_scroll(scroll_handle)
+}
+
 pub fn context_menu_container(
     id: impl Into<ElementId>,
     palette: &'static ThemePalette,
@@ -484,13 +545,17 @@ pub fn context_menu_section_label(label: &'static str, palette: &'static ThemePa
         .child(label)
 }
 
-pub fn context_menu_item(
+pub fn context_menu_item_styled(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     shortcut: Option<&'static str>,
+    active: bool,
+    danger: bool,
     palette: &'static ThemePalette,
-    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    on_activate: Rc<dyn Fn(&mut Window, &mut App)>,
 ) -> Stateful<Div> {
+    let on_click = Rc::clone(&on_activate);
+    let on_key = on_activate;
     let mut row = div()
         .id(id)
         .w_full()
@@ -502,12 +567,34 @@ pub fn context_menu_item(
         .items_center()
         .justify_between()
         .gap(px(space::S2U))
-        .text_color(rgb(palette.fg2))
-        .hover(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
-        .active(|s| s.bg(rgb(palette.s3)).text_color(rgb(palette.fg)))
+        .focusable()
+        .tab_index(0)
+        .when(danger, |el| {
+            el.text_color(rgb(palette.failed))
+                .when(active, |s| s.bg(palette.tint_bg(palette.failed)))
+                .focus(|s| s.bg(palette.tint_bg(palette.failed)))
+                .hover(|s| s.bg(palette.tint_bg(palette.failed)))
+        })
+        .when(!danger, |el| {
+            el.text_color(if active {
+                rgb(palette.fg)
+            } else {
+                rgb(palette.fg2)
+            })
+            .when(active, |s| s.bg(rgb(palette.s2)))
+            .focus(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
+            .hover(|s| s.bg(rgb(palette.s2)).text_color(rgb(palette.fg)))
+            .active(|s| s.bg(rgb(palette.s3)).text_color(rgb(palette.fg)))
+        })
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
+        })
+        .on_key_down(move |ev: &gpui::KeyDownEvent, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                on_key(window, cx);
+            }
         })
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
@@ -536,6 +623,24 @@ pub fn context_menu_item(
     }
 
     row
+}
+
+pub fn context_menu_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    palette: &'static ThemePalette,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    context_menu_item_styled(
+        id,
+        label,
+        shortcut,
+        false,
+        false,
+        palette,
+        Rc::new(on_click),
+    )
 }
 
 #[allow(dead_code)]
@@ -646,36 +751,7 @@ pub fn context_menu_danger_item(
     palette: &'static ThemePalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
-        .id(id)
-        .w_full()
-        .min_h(px(component_size::CONTROL_SM))
-        .px(px(space::S2U))
-        .py(px(space::S0_5U))
-        .rounded(px(radius::SM))
-        .flex()
-        .items_center()
-        .gap(px(space::S2U))
-        .hover(|s| s.bg(palette.tint_bg(palette.failed)))
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            on_click(window, cx);
-        })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(type_scale::BODY))
-                .line_height(px(type_scale::LH_BODY))
-                .font_weight(FontWeight::NORMAL)
-                .text_color(rgb(palette.failed))
-                .truncate()
-                .child(label.into()),
-        )
+    context_menu_item_styled(id, label, None, false, true, palette, Rc::new(on_click))
 }
 
 #[allow(dead_code)]
