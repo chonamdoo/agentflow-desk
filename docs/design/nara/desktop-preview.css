@@ -24,7 +24,7 @@
   min-height: 0;
 }
 
-.app.naraDesktopPreview .historyLog article {
+.app.naraDesktopPreview .historyWrap .historyLog article {
   width: min(640px, calc(100% - 36px));
   padding-top: var(--s5u, 20px);
   padding-bottom: var(--s5u, 20px);
@@ -1097,7 +1097,7 @@ dialog.previewLarge.naraPreviewDialog::backdrop {
     max-width: 62%;
     box-shadow: none;
   }
-  .app.naraDesktopPreview .historyLog article,
+  .app.naraDesktopPreview .historyWrap .historyLog article,
   .app.naraDesktopPreview .compose > div {
     width: calc(100% - 24px);
   }
