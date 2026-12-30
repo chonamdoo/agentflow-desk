@@ -115,7 +115,7 @@ fn session_delete_state(_: &ProbeCtx<'_>) -> State {
     }
 }
 
-pub(crate) fn pm_work_tasks_enabled(settings: Option<&serde_json::Value>) -> bool {
+pub fn pm_work_tasks_enabled(settings: Option<&serde_json::Value>) -> bool {
     settings
         .and_then(|s| s.pointer("/sessions/pmWorkTasks"))
         .and_then(serde_json::Value::as_bool)

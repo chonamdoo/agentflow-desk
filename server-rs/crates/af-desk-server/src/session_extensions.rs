@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::limit_resume::{LimitResumeReason, LimitResumeRequest, LimitResumeTarget};
-use af_desk_db::{DbError, DeskDb, read_sessions_settings, read_settings_json};
+use af_desk_db::settings::try_read_settings_json;
+use af_desk_db::{DbError, DeskDb, read_sessions_settings};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 
@@ -84,7 +85,8 @@ pub fn limit_resume_view(db: &DeskDb, data_dir: &Path, session_id: &str) -> Resu
 }
 
 pub fn is_auto_retry_on(data_dir: &Path) -> bool {
-    read_sessions_settings(&read_settings_json(data_dir)).auto_retry
+    try_read_settings_json(data_dir)
+        .is_ok_and(|settings| read_sessions_settings(&settings).auto_retry)
 }
 
 pub trait AfAttachNotifier: Send + Sync {

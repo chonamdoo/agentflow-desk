@@ -4784,7 +4784,10 @@ pub async fn run_worktree_cleanup_tick_with_github(
     realtime: Option<Arc<Batch4State>>,
     github: &GhCli,
 ) -> usize {
-    let wt_cfg = read_worktrees_settings(&read_settings_json(data_dir));
+    let Ok(settings) = af_desk_db::settings::try_read_settings_json(data_dir) else {
+        return 0;
+    };
+    let wt_cfg = read_worktrees_settings(&settings);
     if !wt_cfg.cleanup {
         return 0;
     }

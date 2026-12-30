@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use af_desk_db::limit_resume::{LimitResumeCheck, LimitResumeReason, LimitResumeReservation};
-use af_desk_db::{DbError, DeskDb, read_sessions_settings, read_settings_json};
+use af_desk_db::settings::try_read_settings_json;
+use af_desk_db::{DbError, DeskDb, read_sessions_settings};
 use af_protocol::policy::{PolicyDenyReason, StopInput};
 use chrono::Utc;
 use tokio::sync::watch;
@@ -139,13 +140,14 @@ fn gap_or(runtime: &LimitResumeRuntime, default: Duration) -> Duration {
 async fn find_work_place(
     runtime: &LimitResumeRuntime,
     session_id: &str,
+    pm_enabled: bool,
 ) -> Result<WorkPlace, DbError> {
     let lookup = session_id.to_string();
     let task = run_db(&runtime.db, move |db| db.pm_work_task_for_session(&lookup)).await?;
     let Some(task) = task else {
         return Ok(WorkPlace::Chat);
     };
-    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(&runtime.data_dir)) {
+    if !pm_enabled {
         return Ok(WorkPlace::Stopped);
     }
     Ok(
@@ -174,8 +176,8 @@ async fn resume(runtime: &LimitResumeRuntime, reservation: &LimitResumeReservati
     };
     let provenance =
         TurnProvenance::decode(&reservation.provenance).unwrap_or_else(TurnProvenance::narrowest);
-    let provider = match authorize(runtime, reservation, provenance).await {
-        Ok(Ok(provider)) => provider,
+    let (provider, pm_enabled) = match authorize(runtime, reservation, provenance).await {
+        Ok(Ok(authorized)) => authorized,
         Ok(Err(ResumeDenial::HostHeld)) | Err(_) => return Attempt::Held,
         Ok(Err(ResumeDenial::Refused(reason))) => return close(runtime, reservation, reason).await,
     };
@@ -189,7 +191,7 @@ async fn resume(runtime: &LimitResumeRuntime, reservation: &LimitResumeReservati
         reservation.session_id.clone(),
         reservation.failed_turn_id.clone(),
     );
-    let slot = match find_work_place(runtime, &reservation.session_id).await {
+    let slot = match find_work_place(runtime, &reservation.session_id, pm_enabled).await {
         Ok(WorkPlace::Chat) => None,
         Ok(WorkPlace::Admitted(slot)) => Some(slot),
         Ok(WorkPlace::Stopped) => {
@@ -309,19 +311,30 @@ async fn authorize(
     runtime: &LimitResumeRuntime,
     reservation: &LimitResumeReservation,
     provenance: TurnProvenance,
-) -> Result<Result<String, ResumeDenial>, DbError> {
+) -> Result<Result<(String, bool), ResumeDenial>, DbError> {
     let host_mode = runtime.state.current_host_mode();
     let data_dir = runtime.data_dir.clone();
     let session_id = reservation.session_id.clone();
     let reserved_epoch = reservation.estop_epoch;
     run_db(&runtime.db, move |db| {
-        let settings = read_settings_json(&data_dir);
+        let Ok(settings) = try_read_settings_json(&data_dir) else {
+            return Ok(Err(ResumeDenial::HostHeld));
+        };
         if !read_sessions_settings(&settings).auto_retry {
             return Ok(Err(ResumeDenial::Refused(LimitResumeReason::SettingOff)));
         }
         let session = db.get_session(&session_id)?;
         if session_has_headroom_selection_confirmed(session.start_meta.as_ref()) {
             return Ok(Err(ResumeDenial::Refused(LimitResumeReason::PolicyDenied)));
+        }
+        let Some(seeded) =
+            crate::policy_shadow::seed_provider_policy_logged(db, &data_dir, "usage_limit_retry")
+        else {
+            return Ok(Err(ResumeDenial::HostHeld));
+        };
+        let settings = af_desk_db::settings::project_settings_for_read(&seeded);
+        if !read_sessions_settings(&settings).auto_retry {
+            return Ok(Err(ResumeDenial::Refused(LimitResumeReason::SettingOff)));
         }
         let raw = resolve_raw_session_autonomy_on_db(db, &settings, &session);
         let autonomy = crate::policy_shadow::build_session_autonomy_input(
@@ -336,10 +349,9 @@ async fn authorize(
             crate::policy_shadow::resolve_session_write_targets_on_db(db, &session, &autonomy);
         let (is_estop, _, epoch) = db.get_estop_state()?;
         let (scope_paused, project_paused) =
-            crate::policy_shadow::resolve_unattended_automation_retry_stop_flags(
-                db, &data_dir, &session, provenance,
+            crate::policy_shadow::resolve_unattended_automation_retry_stop_flags_with_settings(
+                db, &settings, &session, provenance,
             );
-        crate::policy_shadow::seed_provider_policy_logged(db, &data_dir, "usage_limit_retry");
         let requested_account = crate::policy_shadow::precheck_account(
             db,
             &session.provider,
@@ -350,7 +362,8 @@ async fn authorize(
             &session.provider,
             requested_account,
         )?;
-        let enforced = crate::policy_shadow::enforce_provider_policy_with_stop(
+        let enforced = crate::policy_shadow::enforce_provider_policy_from_settings(
+            &settings,
             crate::policy_shadow::ProviderPolicyStopParams {
                 stop: StopInput {
                     host_mode,
@@ -377,7 +390,10 @@ async fn authorize(
             Ok(enforced) if enforced.resolved_model.provider.is_empty() => {
                 Err(ResumeDenial::Refused(LimitResumeReason::PolicyDenied))
             }
-            Ok(enforced) => Ok(enforced.resolved_model.provider),
+            Ok(enforced) => Ok((
+                enforced.resolved_model.provider,
+                crate::capability::pm_work_tasks_enabled(Some(&settings)),
+            )),
             Err(reason) => Err(reason.into()),
         })
     })
