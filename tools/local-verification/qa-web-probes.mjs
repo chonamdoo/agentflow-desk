@@ -454,7 +454,8 @@ export function designCatalogProbes({ root, scratch, scratchFor, changes = [] })
         }
         for (const [pattern, query] of [
           [/^docs\/design\/nara\/popup-menus\.(css|js)$/, 'menus'],
-          [/^docs\/design\/nara\/gallery-screens\.(css|js)$/, 'gallery']
+          [/^docs\/design\/nara\/gallery-screens\.(css|js)$/, 'gallery'],
+          [/^docs\/design\/nara\/desktop-preview\.(css|js)$/, 'desktopPreview']
         ]) {
           if (changes.some(({ path, oldPath }) => pattern.test(path) || pattern.test(oldPath))) {
             await run('focused', signal, query)
