@@ -1319,19 +1319,6 @@ pub type InterruptHandler = Arc<dyn Fn() + Send + Sync>;
 pub type StopSessionHandler = Arc<dyn Fn() + Send + Sync>;
 pub type ThreadContextActionHandler = Arc<dyn Fn() + Send + Sync>;
 
-pub fn new_task_empty_copy(project_name: Option<&str>) -> (String, &'static str) {
-    match project_name.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => (
-            format!("{name} · 새 작업"),
-            "새 작업 — 이 프로젝트 PM에게 할 일을 입력하면 바로 시작합니다.",
-        ),
-        None => (
-            "새 작업".to_string(),
-            "새 작업 — PM에게 할 일을 입력하면 바로 시작합니다.",
-        ),
-    }
-}
-
 const DRAFT_A2UI_SCOPE: &str = "__draft__";
 const MAX_THREAD_A2UI_SESSIONS: usize = 64;
 const MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS: usize = 64;
@@ -9127,7 +9114,8 @@ impl ThreadPane {
     }
 
     pub fn can_send(&self) -> bool {
-        !self.is_compact_pending()
+        self.connected
+            && !self.is_compact_pending()
             && !self.start.as_ref().is_some_and(|start| start.locks_send())
             && self.send_connection().is_some()
             && (self.controls_ready() || self.new_task_draft)
@@ -13593,6 +13581,28 @@ fn centered_reading_row(content: impl IntoElement) -> Div {
         )
 }
 
+fn centered_reading_row_shrinkable(content: impl IntoElement) -> Div {
+    div()
+        .w_full()
+        .flex_shrink()
+        .min_h(px(0.0))
+        .px(px(space::S6U))
+        .flex()
+        .justify_center()
+        .overflow_hidden()
+        .child(
+            div()
+                .w_full()
+                .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .flex_shrink()
+                .min_h(px(0.0))
+                .child(content),
+        )
+}
+
 impl ComposerToolHost for ThreadPane {
     fn prepare_tool_tray(&mut self, cx: &mut Context<Self>) -> &mut bool {
         self.close_model_picker(cx);
@@ -14180,102 +14190,7 @@ impl Render for ThreadPane {
                             .child("다른 검색어를 입력하거나 Esc로 검색을 닫아 보세요."),
                     )
             } else {
-                let lang = self.display_lang;
-                let (empty_title, empty_subtitle) = if self.new_task_draft {
-                    new_task_empty_copy(self.new_task_project_name.as_deref())
-                } else {
-                    (
-                        lang.text("무엇을 할까요?", "What should we do?")
-                            .to_string(),
-                        lang.text(
-                            "말로 적으면 돼요. 코딩이 아니어도 괜찮아요.",
-                            "Just describe it in plain words. It doesn't have to be coding.",
-                        ),
-                    )
-                };
-                let prompts = [
-                    lang.text(
-                        "저장할 때 앱이 죽는 원인 찾기",
-                        "Find why the app crashes when saving",
-                    ),
-                    lang.text(
-                        "이번 주 미납 정리하기",
-                        "Organize unpaid invoices this week",
-                    ),
-                    lang.text(
-                        "10분 영상으로 줄이기",
-                        "Trim this down to a 10-minute video",
-                    ),
-                ];
-                let mut pills = div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S2U))
-                    .pt(px(space::S6U));
-                for (ix, prompt) in prompts.iter().enumerate() {
-                    let prompt_text = (*prompt).to_string();
-                    pills = pills.child(
-                        div()
-                            .id(("thread-empty-prompt", ix))
-                            .h(px(component_size::CONTROL_SM))
-                            .px(px(space::S2_5U))
-                            .rounded(px(radius::MD))
-                            .bg(rgb(palette.s2))
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(type_scale::UI))
-                            .text_color(rgb(palette.fg2))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if !this.can_send() || this.is_turn_active() {
-                                    return;
-                                }
-                                if this.has_unsent_draft() {
-                                    this.merge_composer_prefill(&prompt_text, cx);
-                                } else {
-                                    this.write_composer_text(&prompt_text, cx);
-                                }
-                                this.focus_handle.focus(window);
-                                cx.notify();
-                            }))
-                            .child(*prompt),
-                    );
-                }
-                div()
-                    .flex_1()
-                    .w_full()
-                    .pt(px(space::S9U + space::S4U))
-                    .px(px(space::S6U))
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(THREAD_READING_MAX_WIDTH_PX))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(space::S2U))
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::H2))
-                                    .line_height(px(type_scale::LH_H2))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child(empty_title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::BODY))
-                                    .line_height(px(type_scale::LH_BODY))
-                                    .text_color(rgb(palette.fg3))
-                                    .child(empty_subtitle),
-                            )
-                            .child(pills),
-                    )
+                div().flex_1().w_full()
             }
         } else {
             let pane_entity = cx.entity().clone();
@@ -15213,15 +15128,19 @@ impl Render for ThreadPane {
                 .child(crate::model_picker::RESELECT_MODEL_KO);
             notices.push(warnings.into_any_element());
         }
-        let turn_hint = composer_turn_hint(
-            has_draft,
-            turn_active,
-            lookup,
-            running,
-            sending,
-            can_send,
-            self.queue_blocked_reason(),
-        );
+        let turn_hint = if self.connected {
+            composer_turn_hint(
+                has_draft,
+                turn_active,
+                lookup,
+                running,
+                sending,
+                can_send,
+                self.queue_blocked_reason(),
+            )
+        } else {
+            None
+        };
         root = root.when_some(turn_hint, |section, hint| {
             section.child(
                 div()
@@ -15300,10 +15219,12 @@ impl Render for ThreadPane {
                 palette,
                 is_question_dock: false,
                 text: self.composer.text().to_string(),
-                placeholder: self
-                    .display_lang
-                    .text("이어서 시키기", "Ask to follow up")
-                    .into(),
+                placeholder: if self.items.is_empty() {
+                    self.display_lang.text("메시지 보내기", "Send a message")
+                } else {
+                    self.display_lang.text("이어서 시키기", "Ask to follow up")
+                }
+                .into(),
                 selected: self.composer.selected_range(),
                 cursor_utf8: self.composer.cursor_utf8(),
                 marked: self.composer.marked_range(),
@@ -15342,89 +15263,112 @@ impl Render for ThreadPane {
                                 }
                             })
                         })
-                        .when(
-                            !self.model_picker.picker_providers.is_empty()
+                        .child({
+                            let has_model_options = !self.model_picker.picker_providers.is_empty()
                                 || self.model_picker.model_selection.is_some()
-                                || self.is_full_access_effective(),
-                            |d| {
-                                let label = format_picker_trigger_label_for_lang(
+                                || self.is_full_access_effective();
+                            let label = if has_model_options {
+                                format_picker_trigger_label_for_lang(
                                     &self.model_picker.picker_providers,
                                     self.model_picker.model_selection.as_ref(),
                                     true,
                                     self.display_lang,
-                                );
-                                let resolved_hint = self
-                                    .effective_resolved_model()
-                                    .map(|r| r.scope_and_source_tooltip_ko(&label));
-                                let full_access = self.is_full_access_effective();
-                                let pane_for_picker = cx.entity().clone();
-                                let trigger_bounds = self.model_picker_trigger_bounds.clone();
-                                d.child(
-                                    div()
-                                        .id("thread-model-picker-wrap")
-                                        .relative()
-                                        .track_focus(&self.model_picker_focus)
-                                        .tab_index(0)
-                                        .on_key_down(cx.listener(
-                                            |this, ev: &KeyDownEvent, _, cx| {
-                                                let key = ev.keystroke.key.as_str();
-                                                if matches!(key, "enter" | "space") {
-                                                    this.toggle_model_picker(cx);
-                                                    cx.stop_propagation();
-                                                } else if key == "escape"
-                                                    && this.model_picker.model_picker_open
-                                                {
-                                                    this.close_model_picker(cx);
-                                                    cx.stop_propagation();
-                                                }
-                                            },
-                                        ))
-                                        .child(render_sized_model_picker_trigger_with_options(
-                                            "thread-model-picker-btn",
-                                            (label, resolved_hint),
-                                            self.model_picker.model_picker_open,
-                                            false,
-                                            crate::model_picker::ModelPickerTriggerOptions {
-                                                full_access,
-                                                lang: self.display_lang,
-                                                layout: Some(layout),
-                                                effort_cycle_hint: self
-                                                    .effort_cycle_context(composer_focused)
-                                                    .can_show_hint()
-                                                    .then(|| {
-                                                        crate::composer_ux::ShortcutOs::current()
-                                                            .effort_cycle_label()
-                                                    }),
-                                            },
-                                            palette,
-                                            trigger_bounds,
-                                            move |_, _, cx| {
-                                                pane_for_picker.update(cx, |this, cx| {
-                                                    this.toggle_model_picker(cx);
-                                                });
-                                            },
-                                        ))
-                                        .when(
-                                            self.model_picker.model_picker_open
-                                                && (!self.model_picker.picker_providers.is_empty()
-                                                    || self.on_connect_provider.is_some())
-                                                && self
-                                                    .model_picker_trigger_bounds
-                                                    .lock()
-                                                    .ok()
-                                                    .and_then(|g| *g)
-                                                    .is_none(),
-                                            |wrap| {
-                                                wrap.child(render_model_picker_fallback_overlay(
-                                                    self.build_model_picker_popover(palette, cx),
-                                                ))
-                                            },
-                                        ),
                                 )
-                            },
-                        )
-                        .when(!lookup && self.can_dictate(), |bar| {
-                            bar.child(dictation::microphone(layout, palette, cx))
+                            } else {
+                                self.display_lang.text("자동", "Auto").to_string()
+                            };
+                            let resolved_hint = self
+                                .effective_resolved_model()
+                                .map(|r| r.scope_and_source_tooltip_ko(&label));
+                            let full_access = self.is_full_access_effective();
+                            let pane_for_picker = cx.entity().clone();
+                            let trigger_bounds = self.model_picker_trigger_bounds.clone();
+                            div()
+                                .id("thread-model-picker-wrap")
+                                .relative()
+                                .track_focus(&self.model_picker_focus)
+                                .tab_index(0)
+                                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                    let key = ev.keystroke.key.as_str();
+                                    if has_model_options && matches!(key, "enter" | "space") {
+                                        this.toggle_model_picker(cx);
+                                        cx.stop_propagation();
+                                    } else if key == "escape" && this.model_picker.model_picker_open
+                                    {
+                                        this.close_model_picker(cx);
+                                        cx.stop_propagation();
+                                    }
+                                }))
+                                .child(render_sized_model_picker_trigger_with_options(
+                                    "thread-model-picker-btn",
+                                    (label, resolved_hint),
+                                    self.model_picker.model_picker_open,
+                                    !has_model_options,
+                                    crate::model_picker::ModelPickerTriggerOptions {
+                                        full_access,
+                                        lang: self.display_lang,
+                                        layout: Some(layout),
+                                        effort_cycle_hint: self
+                                            .effort_cycle_context(composer_focused)
+                                            .can_show_hint()
+                                            .then(|| {
+                                                crate::composer_ux::ShortcutOs::current()
+                                                    .effort_cycle_label()
+                                            }),
+                                    },
+                                    palette,
+                                    trigger_bounds,
+                                    move |_, _, cx| {
+                                        if has_model_options {
+                                            pane_for_picker.update(cx, |this, cx| {
+                                                this.toggle_model_picker(cx);
+                                            });
+                                        }
+                                    },
+                                ))
+                                .when(
+                                    self.model_picker.model_picker_open
+                                        && (!self.model_picker.picker_providers.is_empty()
+                                            || self.on_connect_provider.is_some())
+                                        && self
+                                            .model_picker_trigger_bounds
+                                            .lock()
+                                            .ok()
+                                            .and_then(|g| *g)
+                                            .is_none(),
+                                    |wrap| {
+                                        wrap.child(render_model_picker_fallback_overlay(
+                                            self.build_model_picker_popover(palette, cx),
+                                        ))
+                                    },
+                                )
+                        })
+                        .when(!lookup, |bar| {
+                            if self.can_dictate() {
+                                bar.child(dictation::microphone(layout, palette, cx))
+                            } else {
+                                bar.child(
+                                    div()
+                                        .id("thread-mic-disabled-btn")
+                                        .flex_shrink_0()
+                                        .size(px(component_size::CONTROL_SM))
+                                        .rounded(px(radius::MD))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .opacity(crate::theme::opacity::DISABLED)
+                                        .tooltip(crate::ui_components::build_room_hint_tooltip(
+                                            crate::ui_components::nara::UiCopyKey::ComposerMicDisabledHint
+                                                .text(self.display_lang),
+                                            palette,
+                                        ))
+                                        .child(icon_svg(
+                                            IconName::Mic,
+                                            component_size::ICON_MD,
+                                            Hsla::from(rgb(palette.fg3)),
+                                        )),
+                                )
+                            }
                         })
                         .child(
                             if should_render_thread_composer_stop(
@@ -15479,31 +15423,54 @@ impl Render for ThreadPane {
             p
         });
         let pane_for_drag_move = cx.entity().clone();
-        let normal_composer_card = composer_chrome(
-            "thread-composer-card",
-            ComposerChrome {
-                layout,
-                notices,
-                attachments,
-                field,
-                tray: tray.filter(|_| self.dictation.is_none()),
-                toolbar,
-                on_drag_move: Some(Rc::new(move |event, _, cx| {
-                    pane_for_drag_move.update(cx, |this, cx| {
-                        this.update_composer_drag_hover(event.event.position, event.bounds, cx);
-                    });
-                })),
-                on_drop: Some(Rc::new(move |paths, window, cx| {
-                    let drop_pos = window.mouse_position();
-                    pane_for_drop.update(cx, |this, cx| {
-                        let offset = this.composer_hit_test_utf8_with_chips(drop_pos);
-                        this.add_attachment_paths_at(paths.paths(), offset, cx);
-                    });
-                })),
-            },
-            palette,
-        )
-        .into_any_element();
+        let offline_hint = (!self.connected).then(|| {
+            div()
+                .id("composer-offline-hint")
+                .w_full()
+                .pb(px(space::S1_5U))
+                .text_center()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(crate::ui_components::nara::UiCopyKey::ComposerOfflineKeepDraft.text(
+                    self.display_lang,
+                ))
+        });
+        let normal_composer_card = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .children(offline_hint)
+            .child(composer_chrome(
+                "thread-composer-card",
+                ComposerChrome {
+                    layout,
+                    notices,
+                    attachments,
+                    field,
+                    tray: tray.filter(|_| self.dictation.is_none()),
+                    toolbar,
+                    on_drag_move: Some(Rc::new(move |event, _, cx| {
+                        pane_for_drag_move.update(cx, |this, cx| {
+                            this.update_composer_drag_hover(
+                                event.event.position,
+                                event.bounds,
+                                cx,
+                            );
+                        });
+                    })),
+                    on_drop: Some(Rc::new(move |paths, window, cx| {
+                        let drop_pos = window.mouse_position();
+                        pane_for_drop.update(cx, |this, cx| {
+                            let offset = this.composer_hit_test_utf8_with_chips(drop_pos);
+                            this.add_attachment_paths_at(paths.paths(), offset, cx);
+                        });
+                    })),
+                },
+                palette,
+            ))
+            .into_any_element();
         let composer_or_dock = if let Some(payload) = active_question_payload {
             let lock = self.question_dock_edit_lock();
             let draft = self.question_dock.draft_for(&payload.key);
@@ -15572,10 +15539,21 @@ impl Render for ThreadPane {
                 .id("thread-question-and-composer-stack")
                 .w_full()
                 .min_w(px(0.0))
+                .flex_shrink()
+                .min_h(px(0.0))
                 .flex()
                 .flex_col()
                 .gap(px(space::S2U))
-                .child(div().id("qdock-slot").w_full().child(
+                .child(
+                    div()
+                        .id("qdock-slot")
+                        .w_full()
+                        .flex_shrink()
+                        .min_h(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
                     crate::ui_components::nara::render_question_dock(
                         crate::ui_components::nara::QuestionDockRenderProps {
                             payload: &payload,
@@ -16254,13 +16232,23 @@ impl Render for ThreadPane {
             .child(
                 div()
                     .w_full()
-                    .flex_shrink_0()
+                    .when(has_dock, |w| {
+                        w.flex()
+                            .flex_col()
+                            .flex_shrink()
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                    })
+                    .when(!has_dock, |w| w.flex_shrink_0())
                     .pt(px(spacing::COMPOSER_TOP_GAP_PX))
                     .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
                     .bg(rgb(palette.bg))
-                    .child(centered_reading_row(
-                        div()
+                    .child({
+                        let inner = div()
                             .w_full()
+                            .when(has_dock, |w| {
+                                w.flex().flex_col().flex_shrink().min_h(px(0.0))
+                            })
                             .when_some(self.layout_probe.clone(), |el, probe| {
                                 let id = if has_dock {
                                     Some("thread-question-dock")
@@ -16275,8 +16263,13 @@ impl Render for ThreadPane {
                                     }
                                 })
                             })
-                            .child(composer_or_dock),
-                    )),
+                            .child(composer_or_dock);
+                        if has_dock {
+                            centered_reading_row_shrinkable(inner)
+                        } else {
+                            centered_reading_row(inner)
+                        }
+                    }),
             );
 
         if let Some(popup) = self.context_popup(palette, window, cx) {
