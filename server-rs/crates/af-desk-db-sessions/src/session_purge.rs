@@ -509,12 +509,10 @@ pub fn purge_session_batch_on_conn(
     let mut del_search_stmt = conn.prepare(
         "DELETE FROM item_search
          WHERE rowid IN (SELECT rowid FROM item_search WHERE session_id = ?1 LIMIT ?2)
-         RETURNING id, item_id",
+         RETURNING item_id",
     )?;
     let deleted_search = del_search_stmt
-        .query_map(params![session_id, cap as i64], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?
+        .query_map(params![session_id, cap as i64], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     drop(del_search_stmt);
     if !deleted_search.is_empty() {
@@ -522,17 +520,12 @@ pub fn purge_session_batch_on_conn(
             let mut item_rowid_stmt = conn.prepare_cached(
                 "SELECT rowid FROM items WHERE session_id = ?1 AND id = ?2 LIMIT 1",
             )?;
-            for (search_id, item_id) in &deleted_search {
-                let item_rowid: Option<i64> = item_rowid_stmt
-                    .query_row(params![session_id, item_id], |r| r.get(0))
-                    .optional()?;
-                if let Some(rowid) = item_rowid {
+            for item_id in &deleted_search {
+                if let Some(rowid) = item_rowid_stmt
+                    .query_row(params![session_id, item_id], |r| r.get::<_, i64>(0))
+                    .optional()?
+                {
                     af_desk_db_core::delete_bigram_row_on_conn(conn, rowid)?;
-                    if rowid != *search_id {
-                        af_desk_db_core::delete_bigram_row_on_conn(conn, *search_id)?;
-                    }
-                } else {
-                    af_desk_db_core::delete_bigram_row_on_conn(conn, *search_id)?;
                 }
             }
         }

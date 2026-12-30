@@ -2126,10 +2126,12 @@ impl DeskDb {
                 Ok(false)
             };
 
+            let narrowed_scope =
+                scope.session_id.is_some() || scope.project_id.is_some() || scope.role.is_some();
+
             let run_fts = |expr: &str,
-                           min_inv_inclusive: Option<i64>,
-                           min_inv_exclusive: Option<i64>,
-                           max_inv_exclusive: Option<i64>,
+                           lower_exclusive: Option<i64>,
+                           upper_inclusive: Option<i64>,
                            visit: &mut dyn FnMut(
                 (
                     i64,
@@ -2144,21 +2146,85 @@ impl DeskDb {
                 ),
             ) -> Result<bool, DbError>|
              -> Result<bool, DbError> {
+                let min_inv_exc = upper_inclusive
+                    .map(|u| u.saturating_add(1))
+                    .and_then(af_desk_db_core::to_inverted_search_rowid);
+                let max_inv_exc =
+                    lower_exclusive.and_then(af_desk_db_core::to_inverted_search_rowid);
+                if narrowed_scope {
+                    let probe_limit = af_desk_db_core::ITEM_SEARCH_SCOPED_FTS_PROBE_LIMIT + 1;
+                    let mut p_clauses = vec!["item_search_bigram_fts MATCH ?1".to_string()];
+                    let mut p_args: Vec<SqlValue> = vec![SqlValue::Text(expr.to_owned())];
+                    if let Some(min_exc) = min_inv_exc {
+                        p_args.push(SqlValue::Integer(min_exc));
+                        p_clauses.push(format!("f.rowid > ?{}", p_args.len()));
+                    }
+                    if let Some(max_exc) = max_inv_exc {
+                        p_args.push(SqlValue::Integer(max_exc));
+                        p_clauses.push(format!("f.rowid < ?{}", p_args.len()));
+                    }
+                    p_args.push(SqlValue::Integer(probe_limit as i64));
+                    let p_sql = format!(
+                        "SELECT f.rowid FROM item_search_bigram_fts f
+                         WHERE {}
+                         ORDER BY f.rowid ASC
+                         LIMIT ?{}",
+                        p_clauses.join(" AND "),
+                        p_args.len()
+                    );
+                    let mut p_stmt = conn.prepare(&p_sql)?;
+                    let inv_ids: Vec<i64> = p_stmt
+                        .query_map(params_from_iter(p_args), |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    drop(p_stmt);
+                    if inv_ids.is_empty() {
+                        return Ok(false);
+                    }
+                    if inv_ids.len() >= probe_limit {
+                        return run_scan(lower_exclusive, upper_inclusive, visit);
+                    }
+                    let mut clauses = base_clauses.clone();
+                    let mut args = base_args.clone();
+                    let mut placeholders = Vec::with_capacity(inv_ids.len());
+                    for inv_id in inv_ids {
+                        args.push(SqlValue::Integer(
+                            af_desk_db_core::MAX_SEARCH_ROWID - inv_id,
+                        ));
+                        placeholders.push(format!("?{}", args.len()));
+                    }
+                    clauses.push(format!("i.rowid IN ({})", placeholders.join(", ")));
+                    let sql = format!(
+                        "SELECT i.rowid, i.session_id, i.id, isrc.text,
+                                CASE WHEN isrc.text IS NULL THEN i.data END,
+                                i.thread_id, i.kind, s.root_thread_id, s.project_id
+                         FROM items i
+                         JOIN sessions s ON s.id = i.session_id
+                         LEFT JOIN item_search isrc
+                           ON isrc.session_id = i.session_id AND isrc.item_id = i.id
+                         WHERE {}
+                         ORDER BY i.rowid DESC",
+                        clauses.join(" AND ")
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let rows = stmt.query_map(params_from_iter(args), read_row)?;
+                    for row in rows {
+                        if visit(row?)? {
+                            return Ok(true);
+                        }
+                    }
+                    return Ok(false);
+                }
                 let mut clauses = base_clauses.clone();
                 let mut args = base_args.clone();
                 args.push(SqlValue::Integer(af_desk_db_core::MAX_SEARCH_ROWID));
                 let inv_idx = args.len();
                 args.push(SqlValue::Text(expr.to_owned()));
                 clauses.push(format!("item_search_bigram_fts MATCH ?{}", args.len()));
-                if let Some(min_inc) = min_inv_inclusive {
-                    args.push(SqlValue::Integer(min_inc));
-                    clauses.push(format!("f.rowid >= ?{}", args.len()));
-                }
-                if let Some(min_exc) = min_inv_exclusive {
+                if let Some(min_exc) = min_inv_exc {
                     args.push(SqlValue::Integer(min_exc));
                     clauses.push(format!("f.rowid > ?{}", args.len()));
                 }
-                if let Some(max_exc) = max_inv_exclusive {
+                if let Some(max_exc) = max_inv_exc {
                     args.push(SqlValue::Integer(max_exc));
                     clauses.push(format!("f.rowid < ?{}", args.len()));
                 }
@@ -2188,38 +2254,25 @@ impl DeskDb {
             let state = af_desk_db_core::read_bigram_backfill_state_on_conn(conn)?;
             match (match_expr.as_deref(), state) {
                 (Some(expr), Some(st)) if st.done => {
-                    let min_inv_exc = cursor.and_then(af_desk_db_core::to_inverted_search_rowid);
-                    let _ = run_fts(expr, None, min_inv_exc, None, &mut visit_row)?;
+                    let upper = cursor.map(|c| c.saturating_sub(1));
+                    let _ = run_fts(expr, None, upper, &mut visit_row)?;
                 }
                 (Some(expr), Some(st)) => {
                     let mut stopped = false;
-                    let min_inv_exc = cursor.and_then(af_desk_db_core::to_inverted_search_rowid);
-                    if cursor.is_none_or(|c| c > st.target_rowid.saturating_add(1)) {
-                        let max_inv_exc =
-                            af_desk_db_core::to_inverted_search_rowid(st.target_rowid);
-                        stopped = run_fts(expr, None, min_inv_exc, max_inv_exc, &mut visit_row)?;
+                    let upper = cursor.map(|c| c.saturating_sub(1));
+                    if upper.is_none_or(|u| u > st.unindexed_upper_rowid) {
+                        let lower =
+                            (st.unindexed_upper_rowid > 0).then_some(st.unindexed_upper_rowid);
+                        stopped = run_fts(expr, lower, upper, &mut visit_row)?;
                     }
-                    if !stopped {
-                        let gap_upper = match cursor {
-                            Some(c) => st.target_rowid.min(c.saturating_sub(1)),
-                            None => st.target_rowid,
+                    if !stopped && st.unindexed_upper_rowid > 0 {
+                        let tail_upper = match upper {
+                            Some(u) => st.unindexed_upper_rowid.min(u),
+                            None => st.unindexed_upper_rowid,
                         };
-                        if gap_upper > st.indexed_through_rowid {
-                            stopped = run_scan(
-                                Some(st.indexed_through_rowid),
-                                Some(gap_upper),
-                                &mut visit_row,
-                            )?;
+                        if tail_upper > 0 {
+                            let _ = run_scan(None, Some(tail_upper), &mut visit_row)?;
                         }
-                    }
-                    if !stopped
-                        && st.indexed_through_rowid > 0
-                        && cursor.is_none_or(|c| c > 1)
-                        && let Some(min_inv_inc) =
-                            af_desk_db_core::to_inverted_search_rowid(st.indexed_through_rowid)
-                    {
-                        let _ =
-                            run_fts(expr, Some(min_inv_inc), min_inv_exc, None, &mut visit_row)?;
                     }
                 }
                 _ => {

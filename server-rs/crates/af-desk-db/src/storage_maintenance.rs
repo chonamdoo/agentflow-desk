@@ -204,7 +204,7 @@ impl DeskDb {
             let Some(state) = af_desk_db_core::read_bigram_backfill_state_on_conn(conn)? else {
                 return Ok(ItemSearchBackfillOutcome {
                     indexed_rows: 0,
-                    indexed_through_rowid: 0,
+                    unindexed_upper_rowid: 0,
                     target_rowid: 0,
                     done: true,
                 });
@@ -212,7 +212,7 @@ impl DeskDb {
             if state.done {
                 return Ok(ItemSearchBackfillOutcome {
                     indexed_rows: 0,
-                    indexed_through_rowid: state.indexed_through_rowid,
+                    unindexed_upper_rowid: state.unindexed_upper_rowid,
                     target_rowid: state.target_rowid,
                     done: true,
                 });
@@ -221,7 +221,7 @@ impl DeskDb {
                 let Some(cur) = af_desk_db_core::read_bigram_backfill_state_on_conn(tx)? else {
                     return Ok(ItemSearchBackfillOutcome {
                         indexed_rows: 0,
-                        indexed_through_rowid: 0,
+                        unindexed_upper_rowid: 0,
                         target_rowid: 0,
                         done: true,
                     });
@@ -229,7 +229,7 @@ impl DeskDb {
                 if cur.done {
                     return Ok(ItemSearchBackfillOutcome {
                         indexed_rows: 0,
-                        indexed_through_rowid: cur.indexed_through_rowid,
+                        unindexed_upper_rowid: cur.unindexed_upper_rowid,
                         target_rowid: cur.target_rowid,
                         done: true,
                     });
@@ -239,39 +239,36 @@ impl DeskDb {
                      FROM items i
                      LEFT JOIN item_search isrc
                        ON isrc.session_id = i.session_id AND isrc.item_id = i.id
-                     WHERE i.rowid > ?1 AND i.rowid <= ?2
-                     ORDER BY i.rowid ASC
-                     LIMIT ?3",
+                     WHERE i.rowid <= ?1
+                     ORDER BY i.rowid DESC
+                     LIMIT ?2",
                 )?;
                 let batch = rows_stmt
-                    .query_map(
-                        params![cur.indexed_through_rowid, cur.target_rowid, cap as i64],
-                        |r| {
-                            Ok((
-                                r.get::<_, i64>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, String>(2)?,
-                                r.get::<_, Option<String>>(3)?,
-                            ))
-                        },
-                    )?
+                    .query_map(params![cur.unindexed_upper_rowid, cap as i64], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ))
+                    })?
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(rows_stmt);
                 if batch.is_empty() {
                     tx.execute(
                         "UPDATE item_search_bigram_state
-                         SET indexed_through_rowid = ?1, done = 1
+                         SET unindexed_upper_rowid = 0, done = 1
                          WHERE id = 1",
-                        params![cur.target_rowid],
+                        [],
                     )?;
                     return Ok(ItemSearchBackfillOutcome {
                         indexed_rows: 0,
-                        indexed_through_rowid: cur.target_rowid,
+                        unindexed_upper_rowid: 0,
                         target_rowid: cur.target_rowid,
                         done: true,
                     });
                 }
-                let mut last_rowid = cur.indexed_through_rowid;
+                let mut oldest_rowid = cur.unindexed_upper_rowid;
                 let indexed_rows = batch.len();
                 for (rowid, kind, raw_data, indexed_text) in batch {
                     let text = match indexed_text {
@@ -280,23 +277,20 @@ impl DeskDb {
                     };
                     let folded = af_desk_db_core::validation::fold_text_for_search(&text);
                     af_desk_db_core::replace_bigram_row_on_conn(tx, rowid, &folded, true)?;
-                    last_rowid = rowid;
+                    oldest_rowid = rowid;
                 }
-                let finished = last_rowid >= cur.target_rowid || indexed_rows < cap;
-                let next_through = if finished {
-                    cur.target_rowid
-                } else {
-                    last_rowid
-                };
+                let next_upper = oldest_rowid.saturating_sub(1);
+                let finished = next_upper <= 0 || indexed_rows < cap;
+                let stored_upper = if finished { 0 } else { next_upper };
                 tx.execute(
                     "UPDATE item_search_bigram_state
-                     SET indexed_through_rowid = ?1, done = ?2
+                     SET unindexed_upper_rowid = ?1, done = ?2
                      WHERE id = 1",
-                    params![next_through, i64::from(finished)],
+                    params![stored_upper, i64::from(finished)],
                 )?;
                 Ok(ItemSearchBackfillOutcome {
                     indexed_rows,
-                    indexed_through_rowid: next_through,
+                    unindexed_upper_rowid: stored_upper,
                     target_rowid: cur.target_rowid,
                     done: finished,
                 })

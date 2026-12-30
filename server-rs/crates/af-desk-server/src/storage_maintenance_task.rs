@@ -183,13 +183,17 @@ pub fn spawn_storage_maintenance(
     });
 }
 
+const ITEM_SEARCH_BACKFILL_RETRY_BASE: Duration = Duration::from_secs(1);
+const ITEM_SEARCH_BACKFILL_RETRY_MAX: Duration = Duration::from_secs(60);
+
 fn spawn_item_search_backfill(
     db: Arc<DeskDb>,
     storage_gate: Arc<StorageGate>,
-    shutdown_rx: watch::Receiver<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
         let mut logged_start = false;
+        let mut retry_delay = ITEM_SEARCH_BACKFILL_RETRY_BASE;
         while !stop_requested(&shutdown_rx) {
             let outcome = when_database_free(&db, &storage_gate, &shutdown_rx, |d: &DeskDb| {
                 d.try_run_item_search_backfill_batch(ITEM_SEARCH_BACKFILL_BATCH_ROWS)
@@ -199,25 +203,36 @@ fn spawn_item_search_backfill(
                 Some(Ok(res)) if res.done => {
                     if logged_start {
                         eprintln!(
-                            "item_search bigram backfill: complete at rowid {}",
+                            "item_search bigram backfill: complete at target rowid {}",
                             res.target_rowid
                         );
                     }
                     return;
                 }
                 Some(Ok(res)) => {
+                    retry_delay = ITEM_SEARCH_BACKFILL_RETRY_BASE;
                     if !logged_start {
                         logged_start = true;
                         eprintln!(
-                            "item_search bigram backfill: indexing through rowid {} of {}",
-                            res.indexed_through_rowid, res.target_rowid
+                            "item_search bigram backfill: remaining through rowid {} of {}",
+                            res.unindexed_upper_rowid, res.target_rowid
                         );
                     }
-                    tokio::time::sleep(SESSION_PURGE_BACKOFF).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(SESSION_PURGE_BACKOFF) => {}
+                        _ = shutdown_rx.changed() => {}
+                    }
                 }
                 Some(Err(error)) => {
-                    eprintln!("item_search bigram backfill: failed, stopping loop: {error}");
-                    return;
+                    eprintln!(
+                        "item_search bigram backfill: batch failed ({error}), retrying in {}s",
+                        retry_delay.as_secs()
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(retry_delay) => {}
+                        _ = shutdown_rx.changed() => {}
+                    }
+                    retry_delay = (retry_delay * 2).min(ITEM_SEARCH_BACKFILL_RETRY_MAX);
                 }
                 None => {
                     return;

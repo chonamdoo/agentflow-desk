@@ -563,18 +563,10 @@ pub fn sync_item_search_by_id_on_conn(
         )
         .optional()?;
     let Some((kind, raw_data)) = row else {
-        let deleted_id: Option<i64> = conn
-            .query_row(
-                "DELETE FROM item_search WHERE session_id = ?1 AND item_id = ?2 RETURNING id",
-                params![session_id, item_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(id) = deleted_id
-            && af_desk_db_core::has_bigram_index_on_conn(conn)?
-        {
-            af_desk_db_core::delete_bigram_row_on_conn(conn, id)?;
-        }
+        conn.execute(
+            "DELETE FROM item_search WHERE session_id = ?1 AND item_id = ?2",
+            params![session_id, item_id],
+        )?;
         return Ok(());
     };
     let text = extract_item_search_text_from_raw(&kind, &raw_data);

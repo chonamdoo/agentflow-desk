@@ -9098,9 +9098,6 @@ fn sync_subagent_item_search_on_conn(
         }
     }
     let text = parts.join("\n");
-    if text.is_empty() {
-        return Ok(());
-    }
     af_desk_db::write_sessions::upsert_item_search_text_on_conn(conn, session_id, item_id, &text)
 }
 

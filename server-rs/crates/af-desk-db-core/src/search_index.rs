@@ -4,13 +4,14 @@ use crate::error::DbError;
 
 pub const MAX_SEARCH_ROWID: i64 = i64::MAX / 2;
 pub const ITEM_SEARCH_BACKFILL_BATCH_ROWS: usize = 250;
+pub const ITEM_SEARCH_SCOPED_FTS_PROBE_LIMIT: usize = 256;
 pub const MAX_QUERY_BIGRAMS: usize = 64;
 
 const BASE36: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ItemSearchBackfillState {
-    pub indexed_through_rowid: i64,
+    pub unindexed_upper_rowid: i64,
     pub target_rowid: i64,
     pub done: bool,
 }
@@ -18,7 +19,7 @@ pub struct ItemSearchBackfillState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ItemSearchBackfillOutcome {
     pub indexed_rows: usize,
-    pub indexed_through_rowid: i64,
+    pub unindexed_upper_rowid: i64,
     pub target_rowid: i64,
     pub done: bool,
 }
@@ -127,12 +128,12 @@ pub fn read_bigram_backfill_state_on_conn(
         return Ok(None);
     }
     let mut stmt = conn.prepare_cached(
-        "SELECT indexed_through_rowid, target_rowid, done FROM item_search_bigram_state WHERE id = 1",
+        "SELECT unindexed_upper_rowid, target_rowid, done FROM item_search_bigram_state WHERE id = 1",
     )?;
     let row = stmt
         .query_row([], |r| {
             Ok(ItemSearchBackfillState {
-                indexed_through_rowid: r.get(0)?,
+                unindexed_upper_rowid: r.get(0)?,
                 target_rowid: r.get(1)?,
                 done: r.get::<_, i64>(2)? != 0,
             })

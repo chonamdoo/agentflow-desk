@@ -990,10 +990,25 @@ fn delete_waiting_auto_turn_on_conn(
         params![chain.session_id, turn_id, COMPLETION_CHECK_TURN_KIND],
     )?;
     if deleted > 0 {
-        conn.execute(
-            "DELETE FROM items WHERE session_id = ?1 AND turn_id = ?2",
-            params![chain.session_id, turn_id],
+        let mut del_stmt = conn.prepare(
+            "DELETE FROM items WHERE session_id = ?1 AND turn_id = ?2 RETURNING rowid, id",
         )?;
+        let deleted_items = del_stmt
+            .query_map(params![chain.session_id, turn_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(del_stmt);
+        let has_bigram = af_desk_db_core::has_bigram_index_on_conn(conn)?;
+        for (item_rowid, item_id) in deleted_items {
+            conn.execute(
+                "DELETE FROM item_search WHERE session_id = ?1 AND item_id = ?2",
+                params![chain.session_id, item_id],
+            )?;
+            if has_bigram {
+                af_desk_db_core::delete_bigram_row_on_conn(conn, item_rowid)?;
+            }
+        }
     }
     conn.execute(
         "DELETE FROM desk_flags WHERE key = ?1",
@@ -2067,6 +2082,11 @@ impl DeskDb {
                         serde_json::to_string(&user_item_json)?,
                         now,
                     ],
+                )?;
+                crate::write_sessions::sync_item_search_by_id_on_conn(
+                    tx,
+                    &existing.session_id,
+                    &item_id,
                 )?;
                 set_policy_flag_on_tx(
                     tx,

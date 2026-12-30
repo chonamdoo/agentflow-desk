@@ -35,9 +35,9 @@ pub use qa::{
 };
 pub use rusqlite;
 pub use search_index::{
-    ITEM_SEARCH_BACKFILL_BATCH_ROWS, ItemSearchBackfillOutcome, ItemSearchBackfillState,
-    MAX_QUERY_BIGRAMS, MAX_SEARCH_ROWID, build_bigram_match_expr, delete_bigram_row_on_conn,
-    encode_bigram_doc, encode_bigram_key, has_bigram_index_on_conn,
+    ITEM_SEARCH_BACKFILL_BATCH_ROWS, ITEM_SEARCH_SCOPED_FTS_PROBE_LIMIT, ItemSearchBackfillOutcome,
+    ItemSearchBackfillState, MAX_QUERY_BIGRAMS, MAX_SEARCH_ROWID, build_bigram_match_expr,
+    delete_bigram_row_on_conn, encode_bigram_doc, encode_bigram_key, has_bigram_index_on_conn,
     read_bigram_backfill_state_on_conn, replace_bigram_row_on_conn, to_inverted_search_rowid,
 };
 pub use settings_rules::{
