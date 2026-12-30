@@ -34291,7 +34291,12 @@ impl Render for DeskApp {
                         let strip = this.subscription_strip(&subscriptions, palette, cx);
                         let connected = this.surface_state.connection.connected;
                         let all_stopped = this.bots_estop;
+                        let return_focus_held = this.settings_return_focus.is_some()
+                            || this.search_return_focus.is_some()
+                            || this.limit_switch_modal.previous_focus.is_some()
+                            || this.project_detail_context_menu.is_some();
                         this.task_pane.update(cx, |pane, cx| {
+                            pane.return_focus_held = return_focus_held;
                             pane.connected = connected;
                             pane.all_stopped = all_stopped;
                             pane.render_sidebar(window, cx, Some(strip))
