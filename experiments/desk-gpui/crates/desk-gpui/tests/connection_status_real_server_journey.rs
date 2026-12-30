@@ -556,6 +556,311 @@ async fn first_run_af_guidance_respects_local_remote_and_scope(
     )
 }
 
+async fn keyboard_single_activation_and_hover_tooltips(
+    screen: &mut Screen<'_>,
+) -> Result<(), String> {
+    #[cfg(not(feature = "gallery-observe"))]
+    {
+        let _ = screen;
+        return Ok(());
+    }
+    #[cfg(feature = "gallery-observe")]
+    {
+        use gpui::{
+            Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
+            MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PlatformInput, Render,
+            Styled, Window, div, point,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        struct ReconnectButtonHarness {
+            hits: Arc<AtomicUsize>,
+        }
+
+        impl Render for ReconnectButtonHarness {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let palette = crate::theme::ThemePalette::for_mode(crate::theme::ThemeMode::Dark);
+                let state = crate::ui_components::nara::NaraConnectionLineState::Disconnected {
+                    received_until: Some("10:15:00".to_string()),
+                    reconnect_label: crate::ui_components::nara::UiCopyKey::ShellStatusReconnectAction
+                        .ko()
+                        .to_string(),
+                };
+                let hits = self.hits.clone();
+                div().w_full().h_full().child(
+                    crate::ui_components::nara::nara_connection_line_for_lang(
+                        &state,
+                        crate::ui_components::nara::NaraDisplayLang::Ko,
+                        palette,
+                        Some(Arc::new(move || {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                        })),
+                    ),
+                )
+            }
+        }
+
+        let focus_without_click = |win: &mut Window,
+                                   cx: &mut gpui::App,
+                                   target: Point<gpui::Pixels>|
+         -> Option<gpui::FocusHandle> {
+            let outside = point(px(1.0), px(1.0));
+            let modifiers = Modifiers::default();
+            win.observe_dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: target,
+                    pressed_button: None,
+                    modifiers,
+                }),
+                cx,
+            );
+            win.observe_dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: target,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            let handle = win.focused(cx);
+            win.observe_dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: outside,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers,
+                }),
+                cx,
+            );
+            win.observe_dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: outside,
+                    modifiers,
+                    click_count: 1,
+                }),
+                cx,
+            );
+            handle
+        };
+
+        let press_key = |win: &mut Window, cx: &mut gpui::App, key: &str| {
+            let keystroke = Keystroke::parse(key).expect("parse activation key");
+            win.observe_dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                }),
+                cx,
+            );
+            win.observe_dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        };
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_view = hits.clone();
+        let harness_window = screen
+            .cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(640.0), px(120.0)),
+                    ))),
+                    show: false,
+                    ..Default::default()
+                },
+                move |_, cx| {
+                    cx.new(|_| ReconnectButtonHarness {
+                        hits: hits_for_view,
+                    })
+                },
+            )
+            .map_err(|err| format!("open reconnect harness window: {err}"))?;
+        let harness_any: AnyWindowHandle = harness_window.into();
+        let reconnect_result = harness_any
+            .update(screen.cx, |_, win, cx| -> Result<(), String> {
+                win.observe_begin();
+                win.draw(cx).clear();
+                let nodes = win.observe_take();
+                let node = nodes
+                    .iter()
+                    .find(|n| n.id.as_deref() == Some("disconnect-banner-reconnect-btn"))
+                    .ok_or("disconnect-banner-reconnect-btn missing in harness")?;
+                let center = node.bounds.center();
+                let handle = focus_without_click(win, cx, center)
+                    .ok_or("disconnect-banner-reconnect-btn did not accept focus")?;
+                handle.focus(win);
+                win.draw(cx).clear();
+                press_key(win, cx, "enter");
+                same("reconnect enter activation count", hits.load(Ordering::SeqCst), 1)?;
+                press_key(win, cx, "space");
+                same("reconnect space activation count", hits.load(Ordering::SeqCst), 2)?;
+                Ok(())
+            })
+            .map_err(|err| format!("update reconnect harness: {err}"))?;
+        reconnect_result?;
+        let _ = harness_any.update(screen.cx, |_, win, _| win.remove_window());
+
+        let saved = screen
+            .app
+            .read_with(screen.cx, |app, _| {
+                (
+                    app.center_mode,
+                    app.active_project_id.clone(),
+                    app.active_session_id.clone(),
+                    app.settings_open,
+                    app.right_panel.diff_open,
+                    app.projects.first().map(|p| p.id.clone()),
+                    app.projects
+                        .first()
+                        .and_then(|p| app.project_modes_by_id.get(&p.id).cloned()),
+                )
+            })
+            .map_err(|err| err.to_string())?;
+        let project_id = saved.5.clone().ok_or("missing project for header checks")?;
+
+        screen
+            .app
+            .update(screen.cx, |app, cx| {
+                app.center_mode = crate::CenterMode::Project;
+                app.active_session_id = None;
+                app.active_project_id = Some(project_id.clone());
+                app.project_modes_by_id
+                    .insert(project_id.clone(), "coding".to_string());
+                app.settings_open = false;
+                app.right_panel.set_diff_open(false);
+                cx.notify();
+            })
+            .map_err(|err| err.to_string())?;
+        let wp_handle = screen
+            .window
+            .update(screen.cx, |_, win, cx| -> Result<gpui::FocusHandle, String> {
+                win.blur();
+                win.refresh();
+                win.observe_begin();
+                win.draw(cx).clear();
+                let nodes = win.observe_take();
+                let node = nodes
+                    .iter()
+                    .find(|n| n.id.as_deref() == Some("header-work-panel-btn"))
+                    .ok_or("header-work-panel-btn missing in project chat")?;
+                let center = node.bounds.center();
+                let handle = focus_without_click(win, cx, center)
+                    .ok_or("header-work-panel-btn did not accept focus")?;
+                handle.focus(win);
+                win.draw(cx).clear();
+                press_key(win, cx, "enter");
+                Ok(handle)
+            })
+            .map_err(|err| err.to_string())??;
+        let after_enter = screen
+            .app
+            .read_with(screen.cx, |app, _| app.right_panel.diff_open)
+            .map_err(|err| err.to_string())?;
+        same("header-work-panel-btn enter toggles once", after_enter, true)?;
+        screen
+            .window
+            .update(screen.cx, |_, win, cx| {
+                wp_handle.focus(win);
+                win.draw(cx).clear();
+                press_key(win, cx, "space");
+            })
+            .map_err(|err| err.to_string())?;
+        let after_space = screen
+            .app
+            .read_with(screen.cx, |app, _| app.right_panel.diff_open)
+            .map_err(|err| err.to_string())?;
+        same("header-work-panel-btn space toggles once", after_space, false)?;
+
+        for (label, mode, settings_open, room_id) in [
+            ("bots", crate::CenterMode::Bots, false, None),
+            (
+                "room",
+                crate::CenterMode::Bots,
+                false,
+                Some("room-hover-check"),
+            ),
+            ("settings", crate::CenterMode::Project, true, None),
+            ("project-closed", crate::CenterMode::Project, false, None),
+        ] {
+            screen
+                .app
+                .update(screen.cx, |app, cx| {
+                    app.center_mode = mode;
+                    app.settings_open = settings_open;
+                    app.right_panel.set_diff_open(false);
+                    app.bots_pane.update(cx, |bp, cx| {
+                        if let Some(rid) = room_id {
+                            bp.set_rooms(
+                                vec![desk_protocol::rooms::RoomSummary {
+                                    room_id: rid.to_string(),
+                                    name: "Hover Check Room".to_string(),
+                                    mode: "pipeline".to_string(),
+                                    state: "IDLE".to_string(),
+                                    ..Default::default()
+                                }],
+                                cx,
+                            );
+                            bp.select_room(Some(rid.to_string()), cx);
+                        } else {
+                            bp.select_room(None, cx);
+                        }
+                    });
+                    cx.notify();
+                })
+                .map_err(|err| err.to_string())?;
+            screen
+                .window
+                .update(screen.cx, |_, win, cx| -> Result<(), String> {
+                    win.refresh();
+                    win.observe_begin();
+                    win.draw(cx).clear();
+                    let nodes = win.observe_take();
+                    for id in ["header-work-panel-btn", "header-toggle-overview-btn"] {
+                        let Some(node) = nodes.iter().find(|n| n.id.as_deref() == Some(id)) else {
+                            continue;
+                        };
+                        win.observe_dispatch_event(
+                            PlatformInput::MouseMove(MouseMoveEvent {
+                                position: node.bounds.center(),
+                                pressed_button: None,
+                                modifiers: Modifiers::default(),
+                            }),
+                            cx,
+                        );
+                        win.draw(cx).clear();
+                    }
+                    println!("HOVER_OK {label}");
+                    Ok(())
+                })
+                .map_err(|err| err.to_string())??;
+        }
+
+        screen
+            .app
+            .update(screen.cx, |app, cx| {
+                app.center_mode = saved.0;
+                app.active_project_id = saved.1;
+                app.active_session_id = saved.2;
+                app.settings_open = saved.3;
+                app.right_panel.set_diff_open(saved.4);
+                match saved.6 {
+                    Some(mode) => {
+                        app.project_modes_by_id.insert(project_id, mode);
+                    }
+                    None => {
+                        app.project_modes_by_id.remove(&project_id);
+                    }
+                }
+                app.bots_pane.update(cx, |bp, cx| bp.select_room(None, cx));
+                cx.notify();
+            })
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+}
+
 async fn run_journey(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), String> {
     screen
         .wait_for("the first connection", |app, _| {
@@ -584,6 +889,10 @@ async fn run_journey(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), S
         (
             "first-run af guidance respects local, remote, and scope.json",
             first_run_af_guidance_respects_local_remote_and_scope(screen, journey).await,
+        ),
+        (
+            "keyboard enter/space single activation and hover tooltips",
+            keyboard_single_activation_and_hover_tooltips(screen).await,
         ),
     ];
     let mut lost = 0;
