@@ -1037,6 +1037,129 @@ final class NaraUsageSheetTests: XCTestCase {
         )
         XCTAssertTrue(legacyBodyState.isPartial)
         XCTAssertFalse(legacyBodyState.isUnpriced)
+
+        let earlyNoAccountJSON = """
+        {
+          "timezone": "UTC",
+          "days": [],
+          "totals": {"costUsd": 0.0, "resolvedCostUsd": null, "totalTokens": 2000, "costStatus": "partial", "unpricedTurns": 1, "turns": 2},
+          "series": {},
+          "billing": {}
+        }
+        """.data(using: .utf8)!
+        let earlyNoAccountOverview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: earlyNoAccountJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: Data(#"{"windows":[]}"#.utf8)),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        let emptyAccount = NaraUsageAccountBreakdown.compute(
+            overview: earlyNoAccountOverview,
+            isTokens: false,
+            selectedProvider: nil,
+            sliceLabels: [],
+            hasAllDays: false,
+            isFullRange: true
+        )
+        let earlyNoAccountState = NaraUsageMetricsNotice.evaluateFallbackCostState(
+            overview: earlyNoAccountOverview,
+            isTokens: false,
+            accountResult: emptyAccount
+        )
+        XCTAssertTrue(earlyNoAccountState.isPartial)
+        XCTAssertFalse(earlyNoAccountState.isUnpriced)
+
+        let positiveAccountFallback = NaraUsageAccountBreakdown.Result(
+            totalLabel: "확인된 비용 $1.50",
+            rows: [.init(label: "개인", value: "$1.50 (일부)")],
+            emptyMessage: nil,
+            hasPartialUnpriced: true,
+            hasKnownCost: true,
+            knownCostTotal: 1.50,
+            knownCostProviders: ["claude"],
+            unpricedProviders: ["claude"]
+        )
+        XCTAssertEqual(
+            NaraUsageMetricsNotice.resolvedFallbackCost(overview: earlyNoAccountOverview, accountResult: positiveAccountFallback),
+            1.50
+        )
+
+        for resolvedDaily: [Double?] in [[nil], []] {
+            let fullRangePartial = UsageSeriesBreakdown(
+                id: "provider:p-full",
+                key: "p-full",
+                label: "P Full",
+                provider: "p-full",
+                costUsd: 0.0,
+                resolvedCostUsd: nil,
+                costStatus: "partial",
+                unpricedTurns: 1,
+                tokens: 1000,
+                dailyCostUsd: [0.0],
+                dailyResolvedCostUsd: resolvedDaily,
+                dailyTokens: [1000]
+            )
+            let fullEval = NaraUsageSeriesSliceSummary.evaluate(series: fullRangePartial, indices: [0], isFullRange: true)
+            XCTAssertTrue(fullEval.hasKnownCost)
+            XCTAssertTrue(fullEval.isPartial)
+            XCTAssertFalse(fullEval.isUnpriced)
+        }
+
+        let legacyPartialZeroDay = UsageSeriesBreakdown(
+            id: "provider:p-zero",
+            key: "p-zero",
+            label: "P Zero",
+            provider: "p-zero",
+            costUsd: 1.0,
+            resolvedCostUsd: nil,
+            costStatus: "partial",
+            unpricedTurns: 1,
+            tokens: 2000,
+            dailyCostUsd: [1.0, 0.0],
+            dailyResolvedCostUsd: [],
+            dailyTokens: [2000, 0]
+        )
+        let zeroDayEval = NaraUsageSeriesSliceSummary.evaluate(series: legacyPartialZeroDay, indices: [1], isFullRange: false)
+        XCTAssertFalse(zeroDayEval.hasKnownCost)
+        XCTAssertFalse(zeroDayEval.isPartial)
+        XCTAssertFalse(zeroDayEval.isUnpriced)
+
+        let allUnknownZeroTokenJSON = """
+        {
+          "timezone": "UTC",
+          "days": ["2026-12-24"],
+          "totals": {"costUsd": 0.0, "totalTokens": 0, "costStatus": "unknown", "unpricedTurns": 1, "turns": 1},
+          "series": {},
+          "billing": {},
+          "dailyByAccount": [
+            {"date":"2026-12-24","provider":"claude","accountId":"acc-u","label":"미산정","totals":{"totalTokens":0,"costStatus":"unknown","unpricedTurns":1,"turns":1}}
+          ]
+        }
+        """.data(using: .utf8)!
+        let allUnknownOverview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: allUnknownZeroTokenJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: Data(#"{"windows":[]}"#.utf8)),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        let allUnknownAccount = NaraUsageAccountBreakdown.compute(
+            overview: allUnknownOverview,
+            isTokens: false,
+            selectedProvider: nil,
+            sliceLabels: ["2026-12-24"],
+            hasAllDays: true,
+            isFullRange: true
+        )
+        let allUnknownBodyState = NaraUsageMetricsNotice.evaluateSeriesSliceCostState(
+            overview: allUnknownOverview,
+            matchingSeries: [],
+            seriesSummaries: [:],
+            indices: [0],
+            isTokens: false,
+            accountResult: allUnknownAccount
+        )
+        XCTAssertTrue(allUnknownBodyState.isUnpriced)
+        XCTAssertFalse(allUnknownBodyState.isPartial)
     }
 
     @MainActor

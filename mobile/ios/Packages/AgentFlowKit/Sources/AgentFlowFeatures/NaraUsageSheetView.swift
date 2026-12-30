@@ -52,6 +52,7 @@ public enum NaraUsageAccountBreakdown {
         public let emptyMessage: String?
         public let hasPartialUnpriced: Bool
         public let hasKnownCost: Bool
+        public let knownCostTotal: Double
         public let knownCostProviders: Set<String>
         public let unpricedProviders: Set<String>
 
@@ -61,6 +62,7 @@ public enum NaraUsageAccountBreakdown {
             emptyMessage: String?,
             hasPartialUnpriced: Bool = false,
             hasKnownCost: Bool = false,
+            knownCostTotal: Double = 0.0,
             knownCostProviders: Set<String> = [],
             unpricedProviders: Set<String> = []
         ) {
@@ -69,6 +71,7 @@ public enum NaraUsageAccountBreakdown {
             self.emptyMessage = emptyMessage
             self.hasPartialUnpriced = hasPartialUnpriced
             self.hasKnownCost = hasKnownCost
+            self.knownCostTotal = knownCostTotal
             self.knownCostProviders = knownCostProviders
             self.unpricedProviders = unpricedProviders
         }
@@ -227,6 +230,7 @@ public enum NaraUsageAccountBreakdown {
             totalLabel = "기록 없음"
         }
 
+        let knownCostTotal = entries.filter(\.hasKnownCost).reduce(0.0) { $0 + $1.knownCost }
         let knownCostProviders = Set(entries.filter(\.hasKnownCost).map { $0.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
         let unpricedProviders = Set(entries.filter(\.hasUnpriced).map { $0.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
 
@@ -236,6 +240,7 @@ public enum NaraUsageAccountBreakdown {
             emptyMessage: nil,
             hasPartialUnpriced: hasPartialUnpriced,
             hasKnownCost: anyKnown,
+            knownCostTotal: knownCostTotal,
             knownCostProviders: knownCostProviders,
             unpricedProviders: unpricedProviders
         )
@@ -277,21 +282,36 @@ public enum NaraUsageMetricsNotice {
         )
     }
 
+    public static func resolvedFallbackCost(
+        overview: UsageOverview,
+        accountResult: NaraUsageAccountBreakdown.Result
+    ) -> Double {
+        if let resolved = overview.resolvedCostUsd {
+            return resolved
+        }
+        if accountResult.hasKnownCost {
+            return accountResult.knownCostTotal
+        }
+        return overview.totalCostUsd
+    }
+
     public static func evaluateFallbackCostState(
         overview: UsageOverview,
         isTokens: Bool,
         accountResult: NaraUsageAccountBreakdown.Result
     ) -> NaraUsageSliceCostState {
-        let overviewHasUnpriced = overview.costStatus == "unknown"
-            || overview.costStatus == "partial"
+        let overviewStatus = overview.costStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let overviewHasUnpriced = overviewStatus == "unknown"
+            || overviewStatus == "partial"
             || overview.unpricedTurnCount > 0
-        let fallbackCost = overview.resolvedCostUsd ?? overview.totalCostUsd
+        let fallbackCost = resolvedFallbackCost(overview: overview, accountResult: accountResult)
         let fallbackHasKnownCost = overview.resolvedCostUsd != nil
             || fallbackCost > 0
             || accountResult.hasKnownCost
+            || overviewStatus == "partial"
         return sliceCostState(
             isTokens: isTokens,
-            hasUnpricedActivity: overviewHasUnpriced || accountResult.hasPartialUnpriced,
+            hasUnpricedActivity: overviewHasUnpriced || !accountResult.unpricedProviders.isEmpty,
             hasKnownCost: fallbackHasKnownCost
         )
     }
@@ -304,8 +324,9 @@ public enum NaraUsageMetricsNotice {
         isTokens: Bool,
         accountResult: NaraUsageAccountBreakdown.Result
     ) -> NaraUsageSliceCostState {
-        let overviewHasUnpriced = overview.costStatus == "unknown"
-            || overview.costStatus == "partial"
+        let overviewStatus = overview.costStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let overviewHasUnpriced = overviewStatus == "unknown"
+            || overviewStatus == "partial"
             || overview.unpricedTurnCount > 0
         let sliceTotal: Double = {
             if indices.isEmpty { return 0 }
@@ -321,9 +342,10 @@ public enum NaraUsageMetricsNotice {
         let sliceTokens = indices.reduce(0) { partial, index in
             partial + (index < overview.fullDailyTokens.count ? overview.fullDailyTokens[index] : 0)
         }
+        let accountHasUnpriced = !accountResult.unpricedProviders.isEmpty
         let hasUnpriced = matchingSeries.isEmpty
-            ? ((overviewHasUnpriced && (sliceTotal > 0 || sliceTokens > 0)) || accountResult.hasPartialUnpriced)
-            : (accountResult.hasPartialUnpriced || matchingSeries.contains { series in
+            ? ((overviewHasUnpriced && (sliceTotal > 0 || sliceTokens > 0)) || accountHasUnpriced)
+            : (accountHasUnpriced || matchingSeries.contains { series in
                 guard let summary = seriesSummaries[series.id] else { return false }
                 return summary.isUnpriced || summary.isPartial
             })
@@ -1071,13 +1093,14 @@ public struct NaraUsageContentView: View {
             let labels = slice.currentIndices.compactMap { index in
                 index < overview.fullDailyLabels.count ? overview.fullDailyLabels[index] : nil
             }
+            let isFullRange = labels.count == overview.fullDailyLabels.count || overview.fullDailyLabels.isEmpty
             let accountResult = NaraUsageAccountBreakdown.compute(
                 overview: overview,
                 isTokens: isTokens,
                 selectedProvider: selectedProvider,
                 sliceLabels: Set(labels),
                 hasAllDays: !overview.fullDailyLabels.isEmpty,
-                isFullRange: labels.count == overview.fullDailyLabels.count || overview.fullDailyLabels.isEmpty,
+                isFullRange: isFullRange,
                 providers: providers
             )
             let seriesSummaries = Dictionary(
@@ -1089,7 +1112,8 @@ public struct NaraUsageContentView: View {
                             series: series,
                             indices: slice.currentIndices,
                             accountHasKnownCost: accountResult.knownCostProviders.contains(providerKey),
-                            accountHasUnpriced: accountResult.unpricedProviders.contains(providerKey)
+                            accountHasUnpriced: accountResult.unpricedProviders.contains(providerKey),
+                            isFullRange: isFullRange
                         )
                     )
                 }
@@ -1098,7 +1122,7 @@ public struct NaraUsageContentView: View {
                 || overview.costStatus == "partial"
                 || overview.unpricedTurnCount > 0
             let showEarlyFallback = matchingSeries.isEmpty && selectedProvider == nil && overview.fullDailyLabels.isEmpty
-            let fallbackCost = overview.resolvedCostUsd ?? overview.totalCostUsd
+            let fallbackCost = NaraUsageMetricsNotice.resolvedFallbackCost(overview: overview, accountResult: accountResult)
             let fallbackCostState = NaraUsageMetricsNotice.evaluateFallbackCostState(
                 overview: overview,
                 isTokens: isTokens,
@@ -1300,7 +1324,11 @@ public struct NaraUsageContentView: View {
 
                 if selectedProvider == nil && !overview.modelSeries.isEmpty {
                     let modelRows = overview.modelSeries.map { model -> (label: String, value: String) in
-                        let modelSummary = NaraUsageSeriesSliceSummary.evaluate(series: model, indices: slice.currentIndices)
+                        let modelSummary = NaraUsageSeriesSliceSummary.evaluate(
+                            series: model,
+                            indices: slice.currentIndices,
+                            isFullRange: isFullRange
+                        )
                         let valueText: String
                         if isTokens {
                             valueText = NaraUsageFormatters.tokenCount(modelSummary.tokens)

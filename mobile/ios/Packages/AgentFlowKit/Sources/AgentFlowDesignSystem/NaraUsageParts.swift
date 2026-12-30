@@ -240,12 +240,15 @@ public struct NaraUsageSeriesSliceSummary: Equatable, Sendable {
         series: UsageSeriesBreakdown,
         indices: [Int],
         accountHasKnownCost: Bool = false,
-        accountHasUnpriced: Bool = false
+        accountHasUnpriced: Bool = false,
+        isFullRange: Bool = false
     ) -> NaraUsageSeriesSliceSummary {
+        let status = series.costStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let fullRangePartialKnown = isFullRange && status == "partial"
         var cost = 0.0
         var tokens = 0
-        var hasKnownCost = accountHasKnownCost
-        var hasUnpricedActivity = accountHasUnpriced
+        var hasKnownCost = accountHasKnownCost || fullRangePartialKnown
+        var hasUnpricedActivity = accountHasUnpriced || fullRangePartialKnown
         let hasDailyResolved = !series.dailyResolvedCostUsd.isEmpty
 
         if indices.isEmpty {
@@ -276,7 +279,6 @@ public struct NaraUsageSeriesSliceSummary: Equatable, Sendable {
             }
         }
 
-        let status = series.costStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         if !hasDailyResolved, (status == "reported" || status == "estimated"), tokens > 0 {
             hasKnownCost = true
         }
