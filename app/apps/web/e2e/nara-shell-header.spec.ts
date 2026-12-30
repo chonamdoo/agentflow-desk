@@ -195,7 +195,13 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("project-title-menu-list")).toHaveCount(0);
 
-  const chatTabsBox = await page.getByTestId("project-tabs").boundingBox();
+  const readProjectTabsOffset = async () => {
+    const tabsBox = await page.getByTestId("project-tabs").boundingBox();
+    const ambientBox = await page.getByTestId("ambient-bar").boundingBox();
+    if (!tabsBox || !ambientBox) return null;
+    return Math.round((tabsBox.y - ambientBox.y) * 100) / 100;
+  };
+  const chatTabsY = await readProjectTabsOffset();
 
   await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project.id}?tab=work`);
   await expect(page.getByTestId("project-tabs")).toBeVisible();
@@ -203,8 +209,8 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await expect(page.getByTestId("project-title-menu")).toHaveCount(1);
   await expect(page.getByTestId("project-more-btn")).toHaveCount(1);
   await expect(page.locator("[data-opens-stop-all]")).toHaveCount(1);
-  const workTabsBox = await page.getByTestId("project-tabs").boundingBox();
-  expect(chatTabsBox?.y).toBe(workTabsBox?.y);
+  const workTabsY = await readProjectTabsOffset();
+  expect(chatTabsY).toBe(workTabsY);
 
   await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/nonexistent-session-id`);
   await expect(page.getByText("세션을 찾을 수 없습니다.", { exact: true })).toBeVisible();
@@ -445,6 +451,10 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
     }
   }
   const shortSizes = [
+    { width: 320, height: 480, keyboard: false },
+    { width: 360, height: 360, keyboard: true },
+    { width: 500, height: 288, keyboard: false },
+    { width: 568, height: 320, keyboard: false },
     { width: 667, height: 200, keyboard: true },
     { width: 667, height: 320, keyboard: false },
     { width: 1024, height: 300, keyboard: false },
@@ -589,7 +599,10 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
     const shell = page.locator('[data-e810-shell="true"]');
     await setVv(null);
     if (size.keyboard) {
-      await page.setViewportSize({ width: size.width, height: 375 });
+      await page.setViewportSize({
+        width: size.width,
+        height: size.width < 540 ? 640 : 375,
+      });
       await setVv(size.height);
       await expect(shell).toHaveAttribute("data-keyboard-open", "true");
     } else {

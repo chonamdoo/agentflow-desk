@@ -556,6 +556,7 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
       [844, 390],
       [320, 480],
       [390, 844],
+      [1024, 288],
     ] as const) {
       await page.setViewportSize({ width, height });
       await expect(input).toHaveValue(longAnswer);
@@ -716,7 +717,10 @@ test.describe("Nara Wave 3 docked question card and 3->2->1 responsive shell", (
     await expect(submit).toHaveText("답변 보내기");
     await page.getByTestId("question-dock-input").fill("반영 전에 알려 주세요");
     await page.getByTestId("question-dock-input").blur();
-    for (const [width, height] of [[500, 400]] as const) {
+    for (const [width, height] of [
+      [500, 400],
+      [320, 480],
+    ] as const) {
       await page.setViewportSize({ width, height });
       for (const part of ["prev", "stop", "submit"]) {
         await expect(page.getByTestId(`question-dock-${part}`)).toBeInViewport({ ratio: 1 });
