@@ -103,7 +103,10 @@ final class RecoveredBehaviorTests: XCTestCase {
     }
 
     private func openShell(_ desk: ScreenActionDesk) async -> (AppRouter, AppStores, HostedScreen) {
-        let router = AppRouter()
+        let suiteName = "RecoveredBehaviorTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        let router = AppRouter(lastSessionDefaults: defaults)
         let stores = AppStores(receivesSystemNotifications: false)
         let screen = HostedScreen(RootView(router: router, stores: stores))
         await waitForScreen("컴퓨터 목록") { stores.connection.state.hasLoadedProfiles }

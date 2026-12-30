@@ -186,6 +186,7 @@ pub(crate) struct AcpTurnRequest<'a, 'g> {
     pub(crate) chat_id: Option<String>,
     pub(crate) cli_process_tracker: Option<crate::providers::drivers::CliProcessTracker>,
     pub(crate) expected_session_identity: Option<AgyAccountIdentity>,
+    pub(crate) disabled_providers: &'a [String],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -594,10 +595,10 @@ pub fn classify_acp_error_category(raw: &str) -> AgyAcpErrorCategory {
 }
 
 pub fn classify_acp_error_code(raw: &str) -> &'static str {
-    classify_acp_error_text(raw).code
+    classify_acp_error_text(raw, &[]).code
 }
 
-pub fn classify_acp_error_text(raw: &str) -> CliTurnError {
+pub fn classify_acp_error_text(raw: &str, disabled_providers: &[String]) -> CliTurnError {
     let redacted = redact_sensitive_text_untruncated(raw.trim());
     let reason = truncate_utf8_chars(&redacted, MAX_ACP_ERROR_CHARS).to_string();
     let reason = if reason.is_empty() {
@@ -609,7 +610,7 @@ pub fn classify_acp_error_text(raw: &str) -> CliTurnError {
         AgyAcpErrorCategory::QuotaExceeded => {
             let mut error = CliTurnError::new(
                 "usage_limit_reached",
-                format_usage_limit_message(ACP_PROVIDER, &reason),
+                format_usage_limit_message(ACP_PROVIDER, &reason, disabled_providers),
             );
             error.resets_at = extract_iso_reset_timestamp(raw);
             error
@@ -3200,7 +3201,11 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         error
     }
 
-    pub fn finish(self, stop_reason: &str) -> Result<ProviderCliOutput, CliTurnError> {
+    pub fn finish(
+        self,
+        stop_reason: &str,
+        disabled_providers: &[String],
+    ) -> Result<ProviderCliOutput, CliTurnError> {
         match stop_reason {
             "refusal" => Err(self.attach_usage(CliTurnError::new(
                 "refusal",
@@ -3212,7 +3217,10 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             ))),
             _ => {
                 if let Some(executor_error) = self.executor_error_frame() {
-                    return Err(self.attach_usage(classify_acp_error_text(&executor_error)));
+                    return Err(self.attach_usage(classify_acp_error_text(
+                        &executor_error,
+                        disabled_providers,
+                    )));
                 }
                 let usage = self.usage_snapshot();
                 let silent_denial = !self.text_has_content
@@ -4914,6 +4922,7 @@ async fn run_agy_acp_turn_with_identity_guard(
             chat_id: None,
             cli_process_tracker: None,
             expected_session_identity: None,
+            disabled_providers: &[],
         },
         None,
         support,
@@ -4954,6 +4963,7 @@ pub async fn run_agy_pm_turn_with_sandbox_config(
             chat_id: None,
             cli_process_tracker: None,
             expected_session_identity: None,
+            disabled_providers: &[],
         },
         Some(config),
         support,
@@ -4995,6 +5005,7 @@ pub async fn run_agy_pm_turn_with_auth_records(
             chat_id: None,
             cli_process_tracker: None,
             expected_session_identity: None,
+            disabled_providers: &[],
         },
         None,
         support,
@@ -5146,7 +5157,7 @@ pub async fn probe_sandboxed_agy_acp_session_new_with_support(
         Ok(Ok(result)) => Ok(result),
         Ok(Err(failure)) => {
             let stderr = collect_stderr(stderr_task).await;
-            Err(classify_acp_error_text(&failure.describe(&stderr)).into())
+            Err(classify_acp_error_text(&failure.describe(&stderr), &[]).into())
         }
         Err(_) => {
             let _ = collect_stderr(stderr_task).await;
@@ -5452,6 +5463,7 @@ where
     let abs_cwd = absolute_cwd(request.cwd);
     let cwd = abs_cwd.display().to_string();
     let auth_records = request.auth_records;
+    let disabled_providers = request.disabled_providers;
     let tracker = auth_records.acp_sessions();
     let mut effective_plan = request.plan.clone();
     let chat_id = request.chat_id.take();
@@ -5882,7 +5894,7 @@ where
                 .as_mut()
                 .and_then(|routing| routing.decision.take());
             let observed_identity = state.observed_identity.clone();
-            let mut output = state.finish(&stop_reason)?;
+            let mut output = state.finish(&stop_reason, disabled_providers)?;
             output.observed_account_identity = observed_identity.clone();
             if let Some(sid) = output.parsed.resume_token.as_deref() {
                 connection_binding.identity = observed_identity;
@@ -5947,7 +5959,7 @@ where
                     )
                 })
                 .unwrap_or(raw_desc);
-            let classified = classify_acp_error_text(&attributed);
+            let classified = classify_acp_error_text(&attributed, disabled_providers);
             if classified.code == "auth_required" {
                 auth_records.bump_generation(&connection_binding.account_id);
                 if let Some(sid) = state.session_id.as_deref() {
@@ -6612,30 +6624,65 @@ mod tests {
 
     #[test]
     fn error_classification_maps_auth_quota_context_timeout_and_fallback() {
-        let auth = classify_acp_error_text("Authentication required");
+        let auth = classify_acp_error_text("Authentication required", &[]);
         assert_eq!(auth.code, "auth_required");
         assert!(auth.message.contains("agy acp --login"));
         let quota = classify_acp_error_text(
             "Quota exceeded for this account; resets at 2026-12-01T09:30:00Z",
+            &[],
         );
         assert_eq!(quota.code, "usage_limit_reached");
         assert_eq!(quota.resets_at.as_deref(), Some("2026-12-01T09:30:00.000Z"));
-        let short_iso = classify_acp_error_text("rate limit exceeded until 2026-12-01T09:30Z");
+        #[cfg(not(feature = "synthetic-provider"))]
+        let expected_partial = "claude, grok";
+        #[cfg(feature = "synthetic-provider")]
+        let expected_partial = "claude, grok, synthetic, synthetic-local";
+        #[cfg(not(feature = "synthetic-provider"))]
+        let all_others = ["claude", "codex", "grok"];
+        #[cfg(feature = "synthetic-provider")]
+        let all_others = ["claude", "codex", "grok", "synthetic", "synthetic-local"];
+        let quota_disabled_codex =
+            classify_acp_error_text("Quota exceeded for this account", &["codex".to_string()]);
+        assert_eq!(quota_disabled_codex.code, "usage_limit_reached");
+        let expected_hint =
+            format!("하단 모델 선택에서 다른 프로바이더({expected_partial})나 계정으로 전환");
+        assert!(
+            quota_disabled_codex.message.contains(&expected_hint),
+            "unexpected switch hint in: {}",
+            quota_disabled_codex.message
+        );
+        assert!(
+            !quota_disabled_codex.message.contains("codex"),
+            "disabled provider leaked in: {}",
+            quota_disabled_codex.message
+        );
+        let all_disabled: Vec<String> = all_others.into_iter().map(ToString::to_string).collect();
+        let quota_all_disabled =
+            classify_acp_error_text("Quota exceeded for this account", &all_disabled);
+        assert_eq!(quota_all_disabled.code, "usage_limit_reached");
+        assert!(!quota_all_disabled.message.contains("()"));
+        assert!(!quota_all_disabled.message.contains("다른 프로바이더("));
+        assert!(
+            quota_all_disabled
+                .message
+                .contains("현재 사용 가능한 다른 프로바이더가 없습니다")
+        );
+        let short_iso = classify_acp_error_text("rate limit exceeded until 2026-12-01T09:30Z", &[]);
         assert_eq!(short_iso.code, "usage_limit_reached");
         assert_eq!(
             short_iso.resets_at.as_deref(),
             Some("2026-12-01T09:30:00.000Z")
         );
         assert_eq!(
-            classify_acp_error_text("prompt is too long for the context window").code,
+            classify_acp_error_text("prompt is too long for the context window", &[]).code,
             "context_full"
         );
         assert_eq!(
-            classify_acp_error_text("request timed out").code,
+            classify_acp_error_text("request timed out", &[]).code,
             "cli_timeout"
         );
         assert_eq!(
-            classify_acp_error_text("model backend crashed").code,
+            classify_acp_error_text("model backend crashed", &[]).code,
             "cli_failed"
         );
         assert_eq!(extract_iso_reset_timestamp("no timestamp"), None);
@@ -6822,7 +6869,7 @@ mod tests {
             .expect("unknown reply");
         assert_eq!(unknown_reply["error"]["code"], -32601);
 
-        let output = state.finish(&stop).expect("output");
+        let output = state.finish(&stop, &[]).expect("output");
         assert_eq!(output.parsed.text, "안녕하세요");
         assert_eq!(output.parsed.resume_token.as_deref(), Some("new-1"));
         assert!(!output.machine_fallback);
@@ -6855,7 +6902,7 @@ mod tests {
             |_| {},
         );
         assert_eq!(
-            refusal.finish("refusal").err().map(|err| err.code),
+            refusal.finish("refusal", &[]).err().map(|err| err.code),
             Some("refusal")
         );
         let cancelled = TurnState::new(
@@ -6865,7 +6912,7 @@ mod tests {
             |_| {},
         );
         assert_eq!(
-            cancelled.finish("cancelled").err().map(|err| err.code),
+            cancelled.finish("cancelled", &[]).err().map(|err| err.code),
             Some("cancelled")
         );
         let mut blank = TurnState::new(
@@ -6888,12 +6935,12 @@ mod tests {
             }),
         );
         assert!(blank.text_truncated);
-        let blank_output = blank.finish("end_turn").expect("completed");
+        let blank_output = blank.finish("end_turn", &[]).expect("completed");
         assert!(blank_output.machine_fallback);
         assert_eq!(blank_output.parsed.text, "");
         let mut empty = TurnState::new(ToolProfile::NoTools, sink, Duration::from_secs(1), |_| {});
         empty.session_id = Some("s-9".to_string());
-        let output = empty.finish("max_tokens").expect("completed");
+        let output = empty.finish("max_tokens", &[]).expect("completed");
         assert!(output.machine_fallback);
         assert_eq!(output.parsed.resume_token.as_deref(), Some("s-9"));
     }
@@ -6945,7 +6992,7 @@ mod tests {
                 .all(|id| id.len() <= MAX_TOOL_CALL_ID_CHARS)
         );
         assert!(state.tool_events.len() <= 32);
-        let output = state.finish("end_turn").expect("bounded output");
+        let output = state.finish("end_turn", &[]).expect("bounded output");
         assert!(output.parsed.text.len() <= MAX_CLI_STDOUT_BYTES);
         assert!(output.parsed.text.contains("[stdout truncated at"));
     }
@@ -7653,6 +7700,7 @@ done
                 auth_records: &AgyProvenanceUsageCache::default(),
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -7756,6 +7804,7 @@ done
                 chat_id: None,
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -7965,6 +8014,7 @@ done
                 chat_id: None,
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -8184,6 +8234,7 @@ done
                 chat_id: None,
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -8359,6 +8410,7 @@ done
                 chat_id: None,
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -8732,6 +8784,7 @@ done
                 chat_id: None,
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -9937,7 +9990,7 @@ done
                 "expected executor error fail-fast for {expected_snippet}, got {outcome:?}"
             );
             let finish_err = state
-                .finish("end_turn")
+                .finish("end_turn", &[])
                 .err()
                 .expect("TurnState::finish must also reject executor error frame");
             assert!(finish_err.message.contains(expected_snippet));
@@ -9979,7 +10032,7 @@ done
                 })
                 .await;
             assert_eq!(ok_outcome.ok().as_deref(), Some("end_turn"), "{safe_text}");
-            assert!(ok_state.finish("end_turn").is_ok(), "{safe_text}");
+            assert!(ok_state.finish("end_turn", &[]).is_ok(), "{safe_text}");
         }
 
         assert!(
@@ -10025,7 +10078,7 @@ done
         );
         assert!(truncated_state.text_truncated);
         let err = truncated_state
-            .finish("end_turn")
+            .finish("end_turn", &[])
             .err()
             .expect("truncated stream ending with executor error must fail");
         assert_eq!(err.code, "usage_limit_reached");
@@ -10555,6 +10608,7 @@ done
                 chat_id: None,
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -10712,6 +10766,7 @@ done
             },
             crate::providers::drivers::TurnHandles {
                 provider_label: "unseen-local-llm",
+                disabled_providers: &[],
                 heartbeat_interval: Duration::from_secs(5),
                 usage_sink: None,
                 file_sink: None,
@@ -10841,6 +10896,7 @@ done
                 chat_id: Some("chat-setup-mismatch".to_string()),
                 cli_process_tracker: None,
                 expected_session_identity: Some(expected.clone()),
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -10880,6 +10936,7 @@ done
                 chat_id: Some("chat-setup-mismatch".to_string()),
                 cli_process_tracker: None,
                 expected_session_identity: Some(expected),
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -10979,6 +11036,7 @@ done
                     chat_id: Some(chat_id.clone()),
                     cli_process_tracker: None,
                     expected_session_identity: Some(expected),
+                    disabled_providers: &[],
                 },
                 |_| {},
             )
@@ -11059,6 +11117,7 @@ done
                 chat_id: None,
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -12639,7 +12698,7 @@ done
         assert_eq!(ev.output_text_bytes, "clean reply".len() as u64);
         assert_eq!(ev.usage.input_tokens, 0);
         assert_eq!(ev.usage.output_tokens, 0);
-        let output = state.finish("end_turn").expect("output");
+        let output = state.finish("end_turn", &[]).expect("output");
         assert_eq!(output.parsed.text, "clean reply");
         assert!(output.parsed.tool_events.is_empty());
 
@@ -12796,7 +12855,7 @@ done
             }),
         );
 
-        let output = state.finish("end_turn").expect("output");
+        let output = state.finish("end_turn", &[]).expect("output");
         assert_eq!(output.parsed.text, "Tests failed with exit code 101.");
         assert_eq!(output.parsed.tool_events.len(), 1);
         assert_eq!(output.parsed.tool_events[0]["status"], "failed");
@@ -12833,7 +12892,9 @@ done
                 }
             }),
         );
-        let fb_out = fallback_state.finish("end_turn").expect("fallback output");
+        let fb_out = fallback_state
+            .finish("end_turn", &[])
+            .expect("fallback output");
         assert_eq!(fb_out.parsed.text, "Only pre-tool text.");
     }
 
@@ -13109,7 +13170,7 @@ done
         assert_eq!(ok_ev.output_text_bytes, "fresh reply".len() as u64);
         assert_eq!(ok_ev.usage.input_tokens, 0);
         assert_eq!(ok_ev.usage.output_tokens, 0);
-        let output = ok_state.finish("end_turn").expect("output");
+        let output = ok_state.finish("end_turn", &[]).expect("output");
         assert_eq!(output.parsed.text, "fresh reply");
         assert_eq!(output.parsed.tool_events.len(), 1);
     }
@@ -13552,7 +13613,7 @@ done
         assert_eq!(ev.output_text_bytes, "fresh reply".len() as u64);
         assert_eq!(ev.usage.input_tokens, 0);
         assert_eq!(ev.usage.output_tokens, 0);
-        let output = state.finish("end_turn").expect("output");
+        let output = state.finish("end_turn", &[]).expect("output");
         assert_eq!(output.parsed.text, "fresh reply");
         assert_eq!(output.parsed.tool_events.len(), 1);
     }
@@ -13604,6 +13665,7 @@ done
                     chat_id: None,
                     cli_process_tracker: None,
                     expected_session_identity: None,
+                    disabled_providers: &[],
                 },
                 None,
                 AgyPmSandboxSupport::Unsupported(reason),
@@ -14752,7 +14814,7 @@ for line in sys.stdin:
                 assert_eq!(ev.output_text_bytes, "live reply".len() as u64);
                 assert_eq!(ev.usage.input_tokens, 120);
                 assert_eq!(ev.usage.output_tokens, 30);
-                let output = state.finish("end_turn").expect("output");
+                let output = state.finish("end_turn", &[]).expect("output");
                 assert_eq!(output.parsed.text, "live reply");
                 assert_eq!(output.parsed.tool_events.len(), 1);
                 let usage = output.usage.expect("usage");
@@ -14965,7 +15027,7 @@ for line in sys.stdin:
             );
             assert_eq!(ev.usage.input_tokens, 50, "{label}");
             assert_eq!(ev.usage.output_tokens, 20, "{label}");
-            let output = state.finish("end_turn").expect("output");
+            let output = state.finish("end_turn", &[]).expect("output");
             assert_eq!(output.parsed.text, "live after split", "{label}");
             assert!(output.parsed.tool_events.is_empty(), "{label}");
             assert_eq!(

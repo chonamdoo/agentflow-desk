@@ -1,3 +1,4 @@
+import { Check } from "lucide-react";
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
@@ -9,6 +10,35 @@ export type NaraRowState =
   | "unknown"
   | "done"
   | "offline";
+
+export function NaraCheck({
+  label,
+  checked,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <span className="relative grid size-[var(--s6u)] shrink-0 place-items-center">
+      <input
+        type="checkbox"
+        aria-label={label}
+        checked={checked}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.checked)}
+        className="peer absolute inset-0 m-0 size-full cursor-pointer appearance-none rounded-[var(--r-pill)] shadow-[inset_0_0_0_var(--border-focus)_var(--fg4)] checked:bg-ember checked:shadow-none focus-visible:outline-[length:var(--border-thick)] focus-visible:outline-offset-[var(--border-thick)] focus-visible:outline-fg3 disabled:cursor-default disabled:bg-s2"
+      />
+      <Check
+        aria-hidden="true"
+        className="pointer-events-none invisible relative size-4 text-ember-ink peer-checked:visible peer-disabled:text-fg4"
+      />
+    </span>
+  );
+}
 
 export function NaraRow({
   leading,
@@ -87,6 +117,14 @@ export function NaraRow({
   );
 
   const classes = cn("nara-row", subtitle && "min-h-12", className);
+  const check = selectable && (
+    <NaraCheck
+      label={title}
+      checked={checked}
+      disabled={state === "unknown" || !onToggleCheck}
+      onChange={(next) => onToggleCheck?.(next)}
+    />
+  );
 
   if (selectable && onSelect) {
     return (
@@ -99,14 +137,7 @@ export function NaraRow({
         aria-current={selected ? "true" : undefined}
         className={classes}
       >
-        <input
-          type="checkbox"
-          checked={checked}
-          disabled={state === "unknown"}
-          onChange={(event) => onToggleCheck?.(event.target.checked)}
-          aria-label={title}
-          className="size-4 shrink-0"
-        />
+        {check}
         <button
           type="button"
           onClick={onSelect}
@@ -147,16 +178,7 @@ export function NaraRow({
       aria-current={selected ? "true" : undefined}
       className={classes}
     >
-      {selectable && (
-        <input
-          type="checkbox"
-          checked={checked}
-          disabled={state === "unknown"}
-          onChange={(event) => onToggleCheck?.(event.target.checked)}
-          aria-label={title}
-          className="size-4 shrink-0"
-        />
-      )}
+      {check}
       {content}
     </div>
   );

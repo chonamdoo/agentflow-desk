@@ -4,6 +4,7 @@ pub mod error;
 pub mod handle;
 pub mod models;
 pub mod qa;
+pub mod search_index;
 pub mod settings_rules;
 pub mod types;
 pub mod validation;
@@ -33,6 +34,15 @@ pub use qa::{
     validate_qa_attempt_number, validate_qa_platform,
 };
 pub use rusqlite;
+pub use search_index::{
+    ITEM_SEARCH_BACKFILL_BATCH_ROWS, ITEM_SEARCH_BACKFILL_MAX_CHARS,
+    ITEM_SEARCH_SCOPED_FTS_PROBE_LIMIT, ItemSearchBackfillOutcome, ItemSearchBackfillState,
+    MAX_QUERY_BIGRAMS, MAX_QUERY_TRIGRAMS, MAX_SEARCH_ROWID, SearchIndexKind,
+    build_bigram_match_expr, build_trigram_match_expr, delete_bigram_row_on_conn,
+    encode_bigram_doc, encode_bigram_key, encode_trigram_doc, has_bigram_index_on_conn,
+    has_trigram_index_on_conn, read_bigram_backfill_state_on_conn, replace_bigram_row_on_conn,
+    to_inverted_search_rowid,
+};
 pub use settings_rules::{
     IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT, IDLE_COMPACTION_MIN_USED_PERCENT_CEILING,
     IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR, direct_api_fixed_host,

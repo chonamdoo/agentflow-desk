@@ -10,13 +10,15 @@
 
 | 파일 | 내용 |
 | --- | --- |
-| [index.html](index.html) | 최신 시안 765개, 피처맵 552행, 세부 동작 471개, 후속 지시와 이슈, [동작 대조 589개](Nara-피처맵.html#동작%20대조) |
+| [index.html](index.html) | 최신 시안 795개, 피처맵 569행, 세부 동작 471개, 후속 지시와 이슈, [동작 대조 589개](Nara-피처맵.html#동작%20대조) |
 | `components.html` | 부품·시나리오 회귀 검사 전용 진입점. 아래 부품 시험과 코드 예시에서 사용한다. |
 | [PARTS.md](PARTS.md) | 공통 부품 21개의 규칙과 상태 |
 | [parts.js](parts.js), [kit.js](kit.js), [states.js](states.js) | 부품을 그리는 코드 |
 | [screens.js](screens.js)와 `screens-2.js`~`screens-4.js` | 화면 |
 | [activity.js](activity.js) | 실행 상태 캡슐(`LiveActivityPill`)과 `맨 아래로` 버튼을 묶는 `ActivityDock`, 목록과 상세를 여는 `AgentsSheet` |
 | [mirror.js](mirror.js) | 실행 화면을 앱 안에서 보고 다루기. 열린 기기 표시, 미러링 바, 기기 옵션과 기기 목록, 휴대폰의 세 화면과 전체 화면 |
+| [common-parts.js](common-parts.js), [common-parts.css](common-parts.css), [icons.js](icons.js) | 메인 시안과 `components.html`이 함께 읽는 버튼, 원형 체크박스, 단계 표시, 상태와 버튼이 있는 줄, 단계 화면, 아이콘. [쓰는 곳](PARTS.md#함께-쓰는-기본-조각) |
+| [onboarding.js](onboarding.js) | 첫 실행 온보딩 전체 화면. 도구 연결, 음성과 알림(웹), 첫 프로젝트와 저장 실패. 공통 조각만 조합한다 |
 | [question.js](question.js) | 질문 카드의 데이터와 기존 부품 시험. 하나·여러 개 고르기, 접기, 직접 답하기, 보내는 값 |
 | [secret.js](secret.js) | AI가 요청한 비밀 값을 받는 카드. 입력, 잠긴 카드, 끝난 뒤 한 줄 |
 | [rotate.js](rotate.js) | 구독 한도 시 자동 전환. 설정, 계정 목록, 대화의 전환 한 줄 |
@@ -886,18 +888,18 @@ Mac 앱의 왼쪽 목록 맨 윗줄은 높이 40이고, 창 위에서 6 아래�
 
 [대화 안의 HTML](Nara-설정-비교.html?screen=rendered&platform=mac)은 같은 예시 데이터를 읽기 전용 표와 원문으로 표시합니다. 확대 후 닫기나 Esc로 원래 대화로 돌아옵니다. 이 시안은 임의의 HTML을 실행하지 않습니다. 제품에서 지원할 구조와 접근 범위는 #4378에서 검증합니다. report.v1의 실행 금지는 유지합니다.
 
-[대화 압축 중](Nara-설정-비교.html?screen=packing&platform=phone&layout=b)에는 입력창 위에서 한 번만 알립니다. 완료, 실패와 재시도를 분리합니다. [이전 대화 읽기](Nara-설정-비교.html?screen=reading&platform=phone&layout=a)에서는 새 응답으로 자동 이동하지 않습니다. 끝에서 160px 이상 올라가거나 새 메시지가 오면 아래쪽 이동 버튼을 보입니다. 질문으로 이동한 뒤에는 원래 위치와 초안을 복원합니다.
+[대화 압축 중](Nara-설정-비교.html?screen=packing&platform=phone&layout=b)에는 입력창 위에서 한 번만 알립니다. 완료, 실패와 재시도를 분리합니다. [이전 대화 읽기](Nara-설정-비교.html?screen=reading&platform=phone&layout=a)에서는 새 응답으로 자동 이동하지 않습니다. 끝에서 160px 이상 올라가거나 새 메시지가 오면 아래쪽 이동 버튼을 보입니다. 질문으로 이동한 뒤 원래 위치와 초안을 복원하는 동작은 시안에서 제공하며, 제품은 후속 PR로 분리합니다.
 
 ## 대화 턴 바로가기 레일 (`turn_jump_rail`, 안 1 승인)
 
-데스크톱 세션 대화와 1:1 봇 대화에서 읽던 위치를 잃지 않고 이전 질문으로 이동하는 `글(msg)`의 공용 보조 부품입니다. `design/tokens/shared-parts.json`에 `turn_jump_rail`(Web 정본 `TurnJumpRail`)로 등록합니다.
+데스크톱 세션 대화, 1:1 봇 대화, 그룹방에서 읽던 위치를 잃지 않고 이전 질문으로 이동하는 `글(msg)`의 공용 보조 부품입니다. `design/tokens/shared-parts.json`에 `turn_jump_rail`(Web 정본 `TurnJumpRail`)로 등록합니다.
 
 | 조건 | 동작 |
 |---|---|
 | `W < 792px` 또는 `G < 56px` 또는 `H < 122px` | 레일·카드·클릭 영역·탭 순서를 모두 숨깁니다. |
 | `792px ≤ W < 1,224px` (`56px ≤ G < 272px`, `H ≥ 122px`) | 눈금은 680px 열 왼쪽 바깥(`x = L + 8`)에 고정합니다. 호버·키보드 탐색 중에만 미리보기 카드를 본문 왼쪽 위에 일시 부유시키고 이탈·클릭·`Esc` 시 즉시 닫습니다. |
 | `W ≥ 1,224px` (`G ≥ 272px`, `H ≥ 122px`) | 눈금과 카드(`C = min(288, G - 64)`)를 본문 침범 0px로 나란히 배치합니다. |
-| 제외 범위 | 검색 결과 전용 화면, 빈 대화, 턴 0~1개, 터치 전용·모바일(눈금 대신 `바로가기` 목록, 북마크, 원래 위치 복귀와 `맨 아래로` 제공). 그룹방은 내가 보낸 메시지 기준으로 눈금을 만들고 답한 봇 이름을 보입니다. |
+| 제외 범위 | 검색 결과 전용 화면, 빈 대화, 질문 0~1개, 터치 전용(`(hover: none) and (pointer: coarse)`)·모바일(눈금 대신 `바로가기` 목록, 북마크와 `맨 아래로` 제공. `원래 위치` 복귀는 시안 제공, 제품은 후속 PR). 그룹방은 내가 보낸 메시지 기준으로 눈금을 만들고 답한 봇 이름을 모두 보입니다. |
 
 - 여백과 치수는 `design/tokens/spacing.json` 13단계(`--s0_5u`–`--s9u`)만 참조합니다.
 - 색상은 `--popover`, `--line-2`, `--fg`, `--fg3`, `--running`, `--ring`, `--sel`만 씁니다.
@@ -922,22 +924,41 @@ Mac 앱의 왼쪽 목록 맨 윗줄은 높이 40이고, 창 위에서 6 아래�
 
 [피처맵](Nara-피처맵.html)에서 크기와 테마를 고른 뒤 화면을 연다. [메인 시안](Nara-설정-비교.html)에서도 같은 크기를 고를 수 있다. ‘화면별 기본 크기’를 쓰면 각 화면의 원래 크기로 열린다. 크기를 지정하면 해당 크기로 그린 동작 시안을 연다. 캡션의 백분율은 현재 창에 맞춘 표시 배율이다.
 
-두 HTML은 각자 열 수 있어야 한다. 크기를 추가할 때는 양쪽 크기 목록을 함께 고치고 아래 두 검사를 실행한다. 화면이 없는 서버·정책·노출 제한·제외 항목은 피처맵에서 사유를 보여 준다.
+두 HTML은 각자 열 수 있어야 한다. 크기를 추가할 때는 양쪽 크기 목록을 함께 고치고 아래 첫 두 검사를 실행한다. 화면이 없는 서버·정책·노출 제한·제외 항목은 피처맵에서 사유를 보여 준다.
 
 ```sh
 node docs/design/nara/check-feature-links.mjs sizes
 node docs/design/nara/check-feature-links.mjs
-node docs/design/nara/check-feature-links.mjs focused <화면명>
+node docs/design/nara/check-feature-links.mjs focused answerOne
+node docs/design/nara/check-feature-links.mjs onboarding
 ```
 
-첫 검사는 화면별 주소, 기기, 테마와 크기 전달을 대조하고 설정과 질문 시안에서 실제 표시 영역을 잰다. 지원 최소 크기(Mac `400×380`, 데스크톱 웹 `500×288`, 모바일 세로 `320×480`, 모바일 가로 `568×320`, 휴대폰 키보드 `390×480`·`360×360`·`667×200`)보다 작은 조합은 건너뛰고 건너뛴 규칙과 수를 출력에 표시한다. 크기 선택 목록은 31종(`260×300`·`280×280`·`320×320` 제외, `500×288`·`1920×1080`·`2560×1440` 추가)이고 두 테마를 곱한 전체 정적 조합은 `2,225 × 31 × 2 = 137,950`개다. 질문을 두 번째로 넘긴 뒤 선택지와 입력칸이 가려지는지, 크기를 바꿔도 두 초안이 남는지 확인한다. 둘째 검사는 피처맵의 행과 동작, 이전 주소를 확인한다. 셋째 검사는 지정한 화면(`screen` 값 또는 `+` ID)의 지원 경로만 다크·라이트 양 테마에서 실제 조작하고 전역 탐색·크기 측정을 생략한다. 없는 화면명이나 잘못된 인자(`""`, `sizes extra` 포함)는 실패하고, 출력은 선택 수·실행 수·소요 시간 요약과 `fullCheckPassed: false`만 남기며 전체 성공으로 표시하지 않는다. 인자 없는 `focused`와 `focused ""`(QA 호환 경로), `sizes`, `pair`, `approvals`, 기본 전체 검사의 동작은 그대로 유지한다. 전체 주소의 조합 수와 사람이 직접 확인한 화면 수는 별도로 기록한다.
+첫 검사는 화면별 주소, 기기, 테마와 크기 전달을 대조하고 설정과 질문 시안에서 실제 표시 영역을 잰다. 지원 최소 크기(Mac `400×380`, 데스크톱 웹 `500×288`, 모바일 세로 `320×480`, 모바일 가로 `568×320`, 휴대폰 키보드 `390×480`·`360×360`·`667×200`)보다 작은 조합은 건너뛰고 건너뛴 규칙과 수를 출력에 표시한다. 크기 선택 목록은 31종(`260×300`·`280×280`·`320×320` 제외, `500×288`·`1920×1080`·`2560×1440` 추가)이고 두 테마를 곱한 전체 정적 조합은 `2,272 × 31 × 2 = 140,864`개다. 질문을 두 번째로 넘긴 뒤 선택지와 입력칸이 가려지는지, 크기를 바꿔도 두 초안이 남는지 확인한다. 둘째 검사는 피처맵의 행과 동작, 이전 주소를 확인한다. 셋째 검사의 `answerOne`을 원하는 화면의 `screen` 값이나 `+` ID로 바꾼다. 지정한 화면의 지원 경로만 다크·라이트 양 테마에서 실제 조작하고 전역 탐색·크기 측정을 생략한다. 없는 화면명이나 잘못된 인자(`focused " "`, `sizes extra` 포함)는 실패하고, 출력은 선택 수·실행 수·소요 시간 요약과 `fullCheckPassed: false`만 남기며 전체 성공으로 표시하지 않는다. 인자 없는 `focused`와 `focused ""`(QA 호환 경로), `sizes`, `pair`, `approvals`, 기본 전체 검사의 동작은 그대로 유지한다. 넷째 검사는 첫 실행 온보딩을 Mac 4종, 웹 3종, 모바일 웹 3종(`390×844`·`320×480`·`568×320`) 크기와 두 테마에서 잰다. 아래 버튼 위치, 글자 잘림, 가로 넘침을 확인하고 키보드만으로 완료, 건너뛰기, 다시 시도, 닫기를 조작한다. 전체 주소의 조합 수와 사람이 직접 확인한 화면 수는 별도로 기록한다.
+
+반복 작업에서는 한 화면만 먼저 확인한다. 공용 파일이나 의존성을 바꾸면 통합본에서 전체 검사를 실행한다. `focused ""`는 기존 QA 묶음을 실행한다. 공백 한 칸을 넣은 `focused " "`는 잘못된 화면 이름이라 실패한다.
+
+2026-12-30 두 테마에서 측정했다. 개별 화면은 `bdeb563b57`에서 출력한 `elapsedMs`를 사용했다. `sizes`는 같은 시안과 검사 파일을 담은 `b8bbec22ab`에서 명령을 시작해 종료할 때까지 쟀다.
+
+| 검사 | 실행 범위 | 소요 시간 |
+|---|---|---|
+| `focused answerOne` | 단일 선택 7개 항목, 15회 | 24.988초 |
+| `focused answerMany` | 복수 선택 5개 항목, 12회 | 21.813초 |
+| `focused action783` | 전송 결과 확인 1개 항목, 2회 | 5.647초 |
+| `sizes` | 2,272개 경로와 31개 크기에서 지원 범위 91,000건 | 38.309초 |
+
+`focused`에 화면 이름을 주면 다른 화면의 동작과 전체 크기 검사를 생략한다. 이때 `selectedRuns`와 `executedRuns`를 대조하고 `failures`를 확인한다. 예를 들어 전송 결과 확인 버튼이 없는 복사본에서는 `action783` 두 번 중 한 번도 마치지 못하고 종료 코드 1을 반환했다.
 
 ## 팝업 메뉴와 첫 프로젝트 안내
+
+시안: [봇 메뉴](Nara-설정-비교.html?platform=mac&layout=b&screen=menuBot) · [대화 메뉴](Nara-설정-비교.html?platform=mac&layout=b&screen=menuThread) · [프로젝트 메뉴](Nara-설정-비교.html?platform=mac&layout=b&screen=menuProject) · [메시지 메뉴](Nara-설정-비교.html?platform=mac&layout=b&screen=menuMessage) · [첫 프로젝트 안내](Nara-설정-비교.html?platform=mac&layout=b&screen=firstProject). 확인 기준과 구현 상태는 [피처맵 §13.28](../../qa/desk-feature-map.md#1328-글자-중심-메뉴와-첫-프로젝트-안내-4642)에 있다. 첫 실행 온보딩은 [피처맵 §13.27](../../qa/desk-feature-map.md#1327-첫-실행-온보딩-first-run-onboarding)을 따른다.
 
 - 시안 모듈 [popup-menus.js](popup-menus.js)와 [popup-menus.css](popup-menus.css)는 `menuBot`, `menuThread`, `menuProject`, `menuMessage`, `firstProject` 화면을 제공한다.
 - 모든 팝업 메뉴는 글자만 사용하고 줄 앞 아이콘과 대상 이름 제목 칸을 두지 않는다. 체크(`✓`)·하위 화살표(`›`)·단축키는 오른쪽 끝에 둔다.
 - 줄 높이는 데스크톱 `28px`, 휴대폰 `44px` 이상(`Android` `48px`), 글자 `14px`를 쓴다. 되돌리기 어려운 항목은 맨 아래 빨간 글자로 두고 다음 입력이 필요한 항목은 `…`를 붙인다.
-- 봇 메뉴에는 `대화 열기`, `봇 ID 복사`, `확인 기준`(`매번 확인`·`위험할 때만 확인`·`바로 실행`)만 두고 멈추기·다시 켜기는 봇 설정에 남긴다. 멈춘 봇은 왼쪽 목록에 `멈춤` 표시로 나타낸다.
+- 봇 메뉴에는 기존 `#4642` 항목(`대화 열기`, `봇 ID 복사`, `확인 기준`: `매번 확인`·`위험할 때만 확인`·`바로 실행`)을 보존하고 `#4658` 항목(`봇 설정`, `봇 일시 정지`/`봇 재개`, 구분선, 위험색 `봇 삭제`)을 같은 공용 메뉴 형식으로 추가한다. 보기 전용(`readOnly=1`)일 때 모든 변경 항목(`확인 기준` 3종, `봇 일시 정지`/`봇 재개`, `봇 삭제`, `action822` 고유 항목)은 비활성이다. 멈춘 봇은 왼쪽 목록에 `멈춤` 표시로 나타낸다.
+- 기존 `action579`·`action822` 머리줄도 같은 `window.naraOpenBotMenu`(`popup-menus.js`)를 `⋯` 단일 버튼으로 호출한다. `action579` 설정 버튼 문구도 `봇 일시 정지`/`봇 재개`, `봇 삭제`로 통일하고 `봇 설정` 클릭 시 열린 설정을 닫지 않는다. `action822`는 URL `readOnly=1`을 초기 보기 전용 상태로 읽으며, 기존 고유 항목(`복제`, `작업 폴더 관리`)을 `extraItems`로 보존하고 중복 `보관` 항목은 `봇 삭제` 확인 창으로 합친다. 단독 `menuBot`에서 `봇 삭제`/`봇 설정`을 누르면 새 확인 창을 만들지 않고 같은 봇 이름·멈춤·확인 기준·보기 전용 상태로 `action579`의 기존 `ql("warn")` 확인/설정 경로로 이동하며, 취소·Esc 시 연 버튼으로 초점이 돌아간다. 보기 전용(`readOnly=1`)일 때 확인 창 직행도 열지 않는다. 입력창은 `composer.js`의 `createNaraComposer`와 기존 `.send` 원형 버튼을 변경 없이 그대로 쓴다.
+- `action794`는 `Nara-설정-비교.html`이 `host.js`를 불러오지 않으므로 전용 구현을 늘리지 않고 기존 `보기`·`숨김 선택` 동작을 그대로 유지한다.
+- `봇 삭제`는 서버 `DELETE /api/bots/:id`(`server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs:5867-5885` → `af-desk-db/src/write_bots.rs:169` → `af-desk-db-bots/src/write_bots.rs:3506` → `af-desk-db/src/rooms.rs:4758`)의 보관(`archived`) 처리라 대화 기록·기억을 지우지 않고 이 봇이 차례를 맡은 그룹방(`TURN_ACTIVE`·`ROUTING`)만 멈추며 대기 요청은 `denied` 처리된다. 확인 창은 사용자 언어만 보여 준다.
 - 프로젝트가 0개일 때 왼쪽 목록에는 `프로젝트` 제목과 `+` 버튼만 두고, 열린 대화가 없으면 가운데에 `첫 프로젝트를 추가하세요`, `프로젝트마다 대화와 작업이 따로 모여요.`, `프로젝트 추가`, `프로젝트 없이 시작`을 보여 준다.
 - `node docs/design/nara/check-feature-links.mjs focused menus`로 새 화면 5종과 키보드·초점 복귀·가장자리 보정을 따로 확인한다.
 
@@ -949,9 +970,9 @@ node docs/design/nara/check-feature-links.mjs focused <화면명>
 node docs/design/nara/check.mjs
 ```
 
-한 묶음만 볼 때는 이름을 붙입니다. 예: `node docs/design/nara/check.mjs host stack`. 묶음은 `v2Rubric`, `pins`, `scrollDock`, `ergonomics`, `scenarios`, `screens`, `spacing`, `geometry`, `stack`, `host`, `ux`, `mirror`, `vault`, `remote`, `composer`, `model`, `usage`, `question`, `tiers`, `lists`, `suggestions`, `load`입니다. 시안을 변경해 올리기 전에는 이름 없이 모두 실행합니다.
+한 묶음만 볼 때는 이름을 붙입니다. 예: `node docs/design/nara/check.mjs host stack`. 묶음은 `v2Rubric`, `pins`, `scrollDock`, `ergonomics`, `scenarios`, `screens`, `spacing`, `geometry`, `stack`, `host`, `ux`, `mirror`, `vault`, `remote`, `composer`, `model`, `usage`, `question`, `tiers`, `lists`, `suggestions`, `common`, `load`입니다. 시안을 변경해 올리기 전에는 이름 없이 모두 실행합니다.
 
-`load`는 [PARTS.md](PARTS.md)의 부품 제목에 적은 ID 21개와 [data.js](data.js)의 `PARTS`를 대조합니다. 새 스크립트를 `components.html`에 연결할 때는 [로컬 QA](../../../tools/local-verification/qa-execute.mjs)의 `designFiles`에도 등록합니다. 메인 시안 전용 스크립트는 `catalogFiles`에 등록합니다. 공용 스타일과 참조하는 생성 파일은 `sharedDesignStyles`에 등록해 두 시안을 함께 검사합니다. 로컬 QA의 검색·연결 검사는 시안 전체 검사와 별개입니다.
+`load`는 [PARTS.md](PARTS.md)의 부품 제목에 적은 ID 21개와 [data.js](data.js)의 `PARTS`를 대조합니다. 새 스크립트를 `components.html`에 연결할 때는 [로컬 QA](../../../tools/local-verification/qa-execute.mjs)의 `designFiles`에도 등록합니다. 메인 시안 전용 스크립트는 `catalogFiles`에 등록합니다. 두 시안이 함께 읽는 파일은 두 목록에 모두 등록해 두 시안을 함께 검사합니다. 로컬 QA의 검색·연결 검사는 시안 전체 검사와 별개입니다.
 
 시나리오를 Mac, 웹, iPhone, Android, 모바일 웹에서 끝까지 누르고, 모든 화면의 다크와 라이트에서 대비 4.5:1, 누르는 곳 크기(휴대폰 44, 컴퓨터 28), 잘린 글자, 없는 화면으로 가는 버튼, 눌러도 반응이 없는 버튼과 누른 뒤에 나온 버튼, 없는 아이콘, 걸리는 곳이 없는 휴대폰 잠금 규칙, 기능 찾기의 링크, 추천 문구의 키 동작, 지난 시간의 표기, 한도의 방향과 색, 끊겼을 때의 한 줄과 멈춘 표시를 봅니다.
 

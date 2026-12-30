@@ -2752,6 +2752,130 @@ pub fn run() {
                     "[pin_order] before={before_pin_order:?} after_server_settle={order_after_settle:?} lower_sid={lower_sid}"
                 );
 
+                app.update(cx, |app, cx| {
+                    let pin_view = |app: &DeskApp, cx: &gpui::App, sid: &str| {
+                        let tasks = &app
+                            .projects
+                            .iter()
+                            .find(|p| p.id == project_id_for_pin)
+                            .expect("project for local pin rollback")
+                            .tasks;
+                        let row_pin = app
+                            .task_pane
+                            .read(cx)
+                            .sessions
+                            .iter()
+                            .find(|s| s.id == sid)
+                            .expect("visible session row")
+                            .pinned_at
+                            .clone();
+                        let task_pin = tasks
+                            .iter()
+                            .find(|t| t.id == sid)
+                            .expect("visible project task")
+                            .pinned_at
+                            .clone();
+                        let order: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
+                        (row_pin, task_pin, order)
+                    };
+                    let visible_sid = app
+                        .projects
+                        .iter()
+                        .find(|p| p.id == project_id_for_pin)
+                        .and_then(|p| p.tasks.last())
+                        .expect("visible task to pin")
+                        .id
+                        .clone();
+                    let baseline = pin_view(app, cx, &visible_sid);
+                    assert_eq!((&baseline.0, &baseline.1), (&None, &None));
+                    assert_ne!(baseline.2[0], visible_sid);
+
+                    let slot = app.session_slot.clone();
+                    let client_slot = app.backend.shared_client_slot();
+                    let client = client_slot.lock().expect("client slot").take();
+                    assert!(client.is_some());
+                    app.handle_backend_msg(
+                        crate::backend::BackendMsg::RequestToggleSessionPin {
+                            session_id: visible_sid.clone(),
+                            pinned: true,
+                        },
+                        &slot,
+                        cx,
+                    );
+                    *client_slot.lock().expect("client slot") = client;
+                    let optimistic = pin_view(app, cx, &visible_sid);
+                    assert!(optimistic.0.is_some() && optimistic.1.is_some());
+                    assert_eq!(optimistic.2[0], visible_sid);
+
+                    let pending = app
+                        .pending_pin_states
+                        .get(&visible_sid)
+                        .expect("pending pin");
+                    let (connection, seq) = (pending.connection, pending.latest_seq);
+                    app.handle_backend_msg(
+                        crate::backend::BackendMsg::SessionPinUpdated {
+                            session_id: visible_sid.clone(),
+                            connection,
+                            seq,
+                            pinned: true,
+                            result: Err("pin rejected".to_string()),
+                        },
+                        &slot,
+                        cx,
+                    );
+                    assert_eq!(
+                        pin_view(app, cx, &visible_sid),
+                        baseline,
+                        "failed pin must restore the local baseline before any refetch"
+                    );
+                    assert_eq!(
+                        app.action_notice.take(),
+                        Some(("pin rejected".to_string(), true))
+                    );
+                })
+                .expect("roll back failed pin on a visible session");
+
+                app.update(cx, |app, _| {
+                    *app.draft_home_model.lock().expect("home model draft") =
+                        Some(crate::model_picker::ModelSelection {
+                            provider: "codex".to_string(),
+                            model: None,
+                            effort: None,
+                            service_tier: None,
+                        });
+                    app.backend.update_role_provider_defaults(
+                        "disabled",
+                        "codex".to_string(),
+                        None,
+                        None,
+                    );
+                })
+                .expect("send a home model edit the live server rejects");
+                wait_until(cx, &app, "home model error kept after the snapshot", |app| {
+                    app.draft_home_model
+                        .lock()
+                        .expect("home model draft")
+                        .is_none()
+                        && app.action_notice.as_ref().is_some_and(|(msg, is_err)| {
+                            *is_err && msg == "기본 모델을 저장하지 못했습니다. 설정값을 다시 선택해 주세요."
+                        })
+                })
+                .await;
+
+                app.update(cx, |app, _| {
+                    app.backend.update_role_provider_defaults(
+                        "orchestrator",
+                        "codex".to_string(),
+                        None,
+                        None,
+                    );
+                })
+                .expect("retry the home model edit with a valid role");
+                wait_until(cx, &app, "home model error cleared on success", |app| {
+                    app.action_notice.is_none()
+                })
+                .await;
+
                 let (arch_create_st, arch_create_resp) = http_json(
                     &server_url,
                     "POST",
@@ -2895,18 +3019,15 @@ pub fn run() {
                         })
                 })
                 .await;
-                app.read_with(cx, |app, cx| {
-                    let rolled_back = app
-                        .task_pane
-                        .read(cx)
-                        .sessions
+                wait_until(cx, &app, "failed pin refetch drops the stale archived row", |app| {
+                    app.projects
                         .iter()
-                        .find(|s| s.id == archived_sid)
-                        .and_then(|s| s.pinned_at.clone());
-                    assert!(
-                        rolled_back.is_none(),
-                        "expected pin rollback to baseline None on archived session {archived_sid}, got {rolled_back:?}"
-                    );
+                        .find(|p| p.id == project_id_for_pin)
+                        .is_some_and(|p| p.tasks.iter().all(|t| t.id != archived_sid))
+                })
+                .await;
+                expected_rollback_order.retain(|id| *id != archived_sid);
+                app.read_with(cx, |app, cx| {
                     let after_rollback_order: Vec<String> = app
                         .projects
                         .iter()
@@ -2918,7 +3039,7 @@ pub fn run() {
                         .collect();
                     assert_eq!(
                         after_rollback_order, expected_rollback_order,
-                        "expected project task order restored after 409 session_archived rollback"
+                        "expected live task order restored after 409 session_archived rollback and refetch"
                     );
                     assert_eq!(
                         app.thread_pane.read(cx).composer.text(),
@@ -2992,7 +3113,11 @@ async fn verify_settings_overlay_journey(
             app.read_with(cx, |app, cx| {
                 app.settings_open
                     && app.center_mode == initial_mode
-                    && app.settings_search_input.read(cx).focus_handle.is_focused(w)
+                    && app
+                        .settings_search_input
+                        .read(cx)
+                        .focus_handle
+                        .is_focused(w)
             })
         })
         .expect("check settings search focus");
@@ -3032,8 +3157,22 @@ async fn verify_settings_overlay_journey(
         .expect("draw resized settings overlay");
         let mut seen_handles: Vec<gpui::FocusHandle> = Vec::new();
         for spec in [
-            "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "shift-tab", "shift-tab",
-            "shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
         ] {
             dispatch_key(cx, spec);
             let (trapped, handle, single_col) = cx
@@ -3173,7 +3312,11 @@ async fn verify_settings_overlay_journey(
         .update_window(window, |_, w, cx| {
             app.read_with(cx, |app, cx| {
                 app.settings_open
-                    && app.settings_search_input.read(cx).focus_handle.is_focused(w)
+                    && app
+                        .settings_search_input
+                        .read(cx)
+                        .focus_handle
+                        .is_focused(w)
             })
         })
         .expect("check Cmd+F focuses settings search");
@@ -3232,7 +3375,10 @@ async fn verify_settings_overlay_journey(
         app.show_mobile_pairing_modal = true;
         app.pending_mobile_pairing_focus = true;
         let opt_in_clean = !app.mobile_pairing_view.read(cx).pending_tailscale_opt_in;
-        assert!(opt_in_clean, "reopening mobile pairing must start without pending opt-in");
+        assert!(
+            opt_in_clean,
+            "reopening mobile pairing must start without pending opt-in"
+        );
         app.handle_backend_msg(
             crate::backend::BackendMsg::CloseMobilePairing,
             &app.session_slot.clone(),
@@ -3246,15 +3392,28 @@ async fn verify_settings_overlay_journey(
         assert!(!app.settings_open);
         assert!(app.usage_overlay.open);
         app.close_usage_overlay(cx);
-        app.open_settings_overlay(Some(crate::SettingsPage::Native(crate::settings_pane::SettingsTab::General)), cx);
+        app.open_settings_overlay(
+            Some(crate::SettingsPage::Native(
+                crate::settings_pane::SettingsTab::General,
+            )),
+            cx,
+        );
         assert!(app.settings_open);
         app.select_session_inner(session_id.to_string(), true, None, cx);
-        assert!(!app.settings_open, "select_session_inner must dismiss settings overlay");
+        assert!(
+            !app.settings_open,
+            "select_session_inner must dismiss settings overlay"
+        );
     })
     .expect("verify usage overlay and session jump dismiss settings");
 
     app.update(cx, |app, cx| {
-        app.open_settings_overlay(Some(crate::SettingsPage::Native(crate::settings_pane::SettingsTab::Models)), cx);
+        app.open_settings_overlay(
+            Some(crate::SettingsPage::Native(
+                crate::settings_pane::SettingsTab::Models,
+            )),
+            cx,
+        );
         app.open_subscription = Some(crate::subscription_rail::Selection::All);
     })
     .expect("open subscription popup inside models settings");
@@ -3374,9 +3533,8 @@ async fn verify_settings_overlay_journey(
     );
 
     app.update(cx, |app, cx| {
-        app.remote_attach_progress = Some(
-            crate::remote_attach::RemoteAttachProgress::checking_destination("demo"),
-        );
+        app.remote_attach_progress =
+            Some(crate::remote_attach::RemoteAttachProgress::checking_destination("demo"));
         app.open_settings_overlay(None, cx);
     })
     .expect("open settings while remote_attach_progress is visible");
@@ -3421,9 +3579,8 @@ async fn verify_settings_overlay_journey(
     );
     dispatch_key(cx, "escape");
     app.update(cx, |app, cx| {
-        app.remote_attach_progress = Some(
-            crate::remote_attach::RemoteAttachProgress::checking_destination("demo"),
-        );
+        app.remote_attach_progress =
+            Some(crate::remote_attach::RemoteAttachProgress::checking_destination("demo"));
         app.open_settings_overlay(None, cx);
         app.find_settings(cx);
         app.close_settings_overlay(None, cx);

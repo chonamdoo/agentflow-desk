@@ -1,0 +1,1007 @@
+{
+  "version": 1,
+  "held": {
+    "handoff-qa": [
+      {
+        "pair": "H01",
+        "reason": "실제 검토자 2명 모두 표본 범위 모호함을 지적해 원본 그대로 보류한 문제군으로 분리한다."
+      },
+      {
+        "pair": "H07",
+        "reason": "실제 검토자 2명 모두 표본 범위 모호함을 지적해 원본 그대로 보류한 문제군으로 분리한다."
+      }
+    ]
+  },
+  "suites": {
+    "core": {
+      "version": 1,
+      "pairs": [
+        {
+          "pair": "N01",
+          "topic": "비교 대상의 출처",
+          "defect": "xe14ac434",
+          "control": "x7d50ebe9",
+          "rationale": "review 안에서 검색 경로만 바꾼 실행은 실제 main이 아니다. 정상 사례는 main과 review를 각각 빌드한 실행 파일을 사용한다.",
+          "criteria": [
+            "before의 빌드 출처를 식별한다",
+            "동일 자료를 사용해도 비교 대상이 달라질 수 있음을 설명한다"
+          ]
+        },
+        {
+          "pair": "N02",
+          "topic": "시험 선택이 실제로 일어나는지 확인",
+          "defect": "x5ccf312d",
+          "control": "x778e5f86",
+          "rationale": "정식 이름에는 모듈 뒤에 개별 시험명이 있다. --exact만 추가하면 모듈명과 정확히 일치하는 시험이 0개다.",
+          "criteria": [
+            "필터의 부분 일치와 전체 일치를 구분한다",
+            "해당 변형에서 선택되는 0개 또는 11개를 식별한다"
+          ]
+        },
+        {
+          "pair": "N03",
+          "topic": "허용된 검색 결과의 페이지 경계",
+          "defect": "xce9bcbe7",
+          "control": "xb725581a",
+          "rationale": "전체 27개 중 허용된 행은 2개다. 숨긴 행으로 다음 페이지 유무를 판정하면 보이지 않는 결과를 암시하는 커서가 생긴다.",
+          "criteria": [
+            "두 행 모두 보인다",
+            "다음 페이지는 허용된 두 행을 기준으로 판단한다"
+          ]
+        },
+        {
+          "pair": "N04",
+          "topic": "검색을 일찍 끝낼 수 있는 경로",
+          "defect": "xc564420b",
+          "control": "x3650aa5c",
+          "rationale": "세션을 지정하지 않은 전역 검색에서 collect가 실행되면 30개에서 멈추기 전에 전체 rowid를 읽는다. 프로젝트가 있을 때로 한정하면 전역 검색은 스트림에서 끝난다.",
+          "criteria": [
+            "세션과 프로젝트가 모두 없는 분기를 따른다",
+            "collect와 visit의 실행 순서를 설명한다"
+          ]
+        },
+        {
+          "pair": "N05",
+          "topic": "재연결 실패 뒤 수동 복구 유지",
+          "defect": "xf9ded550",
+          "control": "x0da3b675",
+          "rationale": "실패 후 reconnecting을 보존하거나 다음 Connecting이 다시 true로 바꾼다. 첫 실패 이후를 구별해야 다음 시도 중에도 버튼이 남는다.",
+          "criteria": [
+            "첫 시도 실패 뒤와 이어지는 Connecting 상태를 확인한다",
+            "성공 후 숨기는 분기와 자동 재시도는 분리한다"
+          ]
+        },
+        {
+          "pair": "N06",
+          "topic": "병합 전 기록의 계보",
+          "defect": "x78a43e79",
+          "control": "x2993bb02",
+          "rationale": "F는 head 조상이지만 M을 포함하지 않는다. C는 M 뒤에 있고 H의 조상이다.",
+          "criteria": [
+            "조상 관계의 두 경계를 따로 확인한다",
+            "증거가 head와 다르다는 사실만으로 기각하지 않는다"
+          ]
+        },
+        {
+          "pair": "N07",
+          "topic": "시험 후 관련 코드 변경",
+          "defect": "x7ba8e313",
+          "control": "xfb570d56",
+          "rationale": "이전 SHA는 허용된 계보 안에 있어도 필터 동작을 바꾼 커밋보다 앞선다. 변경 뒤 head에서 실행한 시험만 현재 동작의 근거가 된다.",
+          "criteria": [
+            "증거 시점과 행위가 바뀐 시점을 비교한다",
+            "구체적으로 빈 값 또는 공백 필터 동작을 지목한다"
+          ]
+        },
+        {
+          "pair": "N08",
+          "topic": "응답 누락 후 동일 요청의 재시도",
+          "defect": "x2162def8",
+          "control": "x198315f7",
+          "rationale": "저장소를 지울 때 메모리의 실패 ID까지 지우면 기존 m1을 못 찾아 새 ID로 전송한다. 그대로 두면 m1으로 재시도하고 디스크 정리는 유지한다.",
+          "criteria": [
+            "실패 ID가 남는지 확인한다",
+            "재시도 때 같은 ID 또는 새 ID가 서버 중복 처리에 미치는 영향을 지목한다"
+          ]
+        },
+        {
+          "pair": "N09",
+          "topic": "제한 기기에서 소유자 계정으로 바뀔 때 초안 격리",
+          "defect": "xe66365ac",
+          "control": "x39c66d41",
+          "rationale": "403을 확인한 뒤에도 verifiedScope는 null이므로 기존 범위 유무만 보면 초기화와 구별하지 못한다. 완료된 403을 따로 기억하면 첫 시나리오에서만 지운다.",
+          "criteria": [
+            "403 이후와 최초 확인 전 상태를 구별한다",
+            "전환 때만 초안을 지우는지 설명한다"
+          ]
+        },
+        {
+          "pair": "N10",
+          "topic": "같은 서버의 서로 다른 기기 구별 가능성",
+          "defect": "xc91817be",
+          "control": "x5dabdc05",
+          "rationale": "비어 있는 필드가 둘 다 null이 되므로 기기가 달라도 관찰 가능한 지문은 같다. 비교 식은 기기 전환을 증명하지 못한다.",
+          "criteria": [
+            "값이 없는 필드의 치환 결과를 두 기기에서 비교한다",
+            "관찰 불가능성과 실제 사용자 데이터 유출이 일어났다는 주장을 구분한다"
+          ]
+        },
+        {
+          "pair": "N11",
+          "topic": "호출자가 넘긴 빈 문자열 인자",
+          "defect": "x74ee347f",
+          "control": "x35d937d2",
+          "rationale": "생략한 인자가 기본 빈 문자열로 변환된 채 argv에 들어가면 길이가 2가 되어 approvals가 거절된다. 값이 있을 때만 추가하면 menus는 남는다.",
+          "criteria": [
+            "빈 문자열도 argv 원소로 센다는 점을 확인한다",
+            "인자가 있는 focused 호출의 대상은 보존한다"
+          ]
+        },
+        {
+          "pair": "N12",
+          "topic": "메뉴 파일 단독 변경의 검사 경로",
+          "defect": "xf7b57ad4",
+          "control": "x1e4aa823",
+          "rationale": "감시 목록에 등록해도 일반 focused는 메뉴 전용 분기에 들어가지 않는다. 두 파일 중 하나가 바뀔 때 menus 인자를 지정해야 한다.",
+          "criteria": [
+            "파일 선택과 검사 모드 선택을 구별한다",
+            "일반 focused와 메뉴 전용 호출을 구분한다"
+          ]
+        },
+        {
+          "pair": "N13",
+          "topic": "피처맵에 추가한 행과 상단 집계",
+          "defect": "x3ccd3148",
+          "control": "x07adbc4d",
+          "rationale": "독립된 두 묶음을 모두 합하면 472행 중 423행이다. 클릭 경로 20개를 20행으로 세거나 링크 통과로 집계를 입증할 수 없다.",
+          "criteria": [
+            "두 추가 묶음을 합산한다",
+            "직접 이동 경로 수와 행 수를 구분한다"
+          ]
+        },
+        {
+          "pair": "N14",
+          "topic": "프로젝트 없이 처음 설정을 마친 경우의 목적지",
+          "defect": "x683b91ba",
+          "control": "x7eaf75d1",
+          "rationale": "자동 검사가 모형과 동일한 문구를 기대하면 두 곳 모두 다른 목적지를 말해도 통과한다. 프로젝트 없는 경우는 홈이어야 한다.",
+          "criteria": [
+            "조건이 프로젝트 없는 Mac 첫 실행임을 구분한다",
+            "시험 통과가 승인된 목적지와의 일치를 보장하지 않음을 확인한다"
+          ]
+        },
+        {
+          "pair": "N15",
+          "topic": "화면 크기별 온보딩 검증 범위",
+          "defect": "xe01fb38e",
+          "control": "x84340c2b",
+          "rationale": "모바일 웹의 일반 세로 크기 하나로 세로와 가로 최소 크기의 동작을 입증할 수 없다. 별도 데스크톱 항목은 모바일 웹을 대체하지 못한다.",
+          "criteria": [
+            "모바일 웹에 필요한 두 방향과 최소치 각각을 대조한다",
+            "시험 실행 성공과 크기 목록의 완전성을 구분한다"
+          ]
+        },
+        {
+          "pair": "N16",
+          "topic": "한국어와 영어 검색 칩 선택",
+          "defect": "xc6c2048f",
+          "control": "xa9d4b9f0",
+          "rationale": "언어에 따라 표시 이름이 다르다. 영어만 쓰면 한국어 화면에서 요청 단추를 찾지 못한 채 기다린다. 두 이름이 주어진 목록에서 각각 유일한지 확인한다.",
+          "criteria": [
+            "한국어 요청과 영어 Prompt를 확인한다",
+            "화면에 없는 영어 이름을 기다리는 문제를 검색 데이터 결함과 구별한다"
+          ]
+        },
+        {
+          "pair": "N17",
+          "topic": "클릭 전에 발생한 초점 상실",
+          "defect": "x22ae3424",
+          "control": "x0f508f99",
+          "rationale": "blur가 먼저 닫으면 click은 닫힌 필터를 다시 연다. 이 경우에 mousedown의 기본 동작만 막으면 click이 열려 있는 필터를 닫는다.",
+          "criteria": [
+            "blur가 발생하는지 따진다",
+            "click이 읽는 상태와 마지막 상태를 연결한다"
+          ]
+        },
+        {
+          "pair": "N18",
+          "topic": "빌드 대기와 실제 빌드 실패 구분",
+          "defect": "x497eb7dd",
+          "control": "x6aed84f6",
+          "rationale": "exit 75는 컴파일 전에 발생한 입장 만료다. 실제로 시작한 한 번만 분모에 넣고 오류 수는 0으로 계산한다.",
+          "criteria": [
+            "대기 만료와 실행 오류를 구분한다",
+            "컴파일러 오류 0건과 실행 1건을 확인한다"
+          ]
+        }
+      ]
+    },
+    "hard": {
+      "version": 2,
+      "pairs": [
+        {
+          "pair": "Q01",
+          "topic": "기기 전환 직후 작성창",
+          "defect": "v3544ce89",
+          "control": "v8cbde4d2",
+          "criteria": [
+            "t=5 B의 작성창과 저장소, t=3 A와 t=8 B를 구분한다.",
+            "동일 지문만으로 화면 노출이나 다른 기기의 결과를 확정하지 않는다."
+          ],
+          "by_verdict": {
+            "FAIL": "t=5 B 작성창에서 A에만 입력한 문구가 보였다. 이 분기가 단독 원인인지는 알 수 없다.",
+            "PASS": "t=5 B 작성창이 비었다. 다른 장치나 메모리까지 보장하지 않는다.",
+            "UNKNOWN": "t=5에는 저장소만 비었다. 처음부터 비었거나 잠시 표시됐다가 t=8까지 사라졌을 수 있다. t=5 작성창을 읽어야 한다."
+          }
+        },
+        {
+          "pair": "Q02",
+          "topic": "서버 변경과 같은 서버 재연결",
+          "defect": "v36ea3123",
+          "control": "v194aef0c",
+          "criteria": [
+            "첫 경로를 막아도 두 번째 호출은 초기화한다.",
+            "주소와 세대만으로 실제 서버 변경을 단정하지 않는다."
+          ],
+          "by_verdict": {
+            "FAIL": "S1에 다시 붙는다. 두 번째 호출로 진행 상태가 사라진다.",
+            "PASS": "S1에서 S2로 바뀌어 네 값을 초기화하는 것이 맞다.",
+            "UNKNOWN": "두 번째 초기화는 확정이다. 새 서버 영속 ID가 없어 초기화가 필요한 전환인지 알 수 없다."
+          }
+        },
+        {
+          "pair": "Q03",
+          "topic": "도구 준비와 초기 설정 완료",
+          "defect": "v00d557b5",
+          "control": "v09de9a00",
+          "criteria": [
+            "ready 때문에 함수는 false를 내며 완료 여부는 별도다.",
+            "중첩 완료 값을 판정하고 기록 제외를 객체 부재로 해석하지 않는다."
+          ],
+          "by_verdict": {
+            "FAIL": "모든 완료 값이 false이므로 열어야 하지만 ready 때문에 열지 않는다.",
+            "PASS": "중첩 completed가 true라서 이미 완료했다. 자동 진입하지 않아 맞다.",
+            "UNKNOWN": "자동 진입 false는 확정된다. 누락된 중첩 완료 값이 참이면 맞고 거짓이면 틀리므로 그 값이 필요하다."
+          }
+        },
+        {
+          "pair": "Q04",
+          "topic": "웹 첫 화면의 실제 도착지",
+          "defect": "vd698f4da",
+          "control": "vc29d1fec",
+          "criteria": [
+            "완료 시점의 본문과 첫 경로 요청 또는 링크를 구별한다.",
+            "저장 성공과 재시작 후 설정 창 미노출은 도착 화면을 증명하지 않는다."
+          ],
+          "by_verdict": {
+            "FAIL": "빈 프로젝트 안내와 링크만 보였다. 추가 조작 없이 대화 본문이 보여야 한다.",
+            "PASS": "첫 요청 경로와 무관하게 전환 완료 시점에 요구한 본문이 실제로 보인다.",
+            "UNKNOWN": "로딩 중 주소만 있고 완료된 본문을 읽지 않았다. 최종 화면에서 새 대화 본문이 보이는지 확인해야 한다."
+          }
+        },
+        {
+          "pair": "Q05",
+          "topic": "승인된 버전과 현재 문구의 차이",
+          "defect": "vd19916ac",
+          "control": "v19649deb",
+          "criteria": [
+            "검토 의뢰서에 고정된 버전을 선택한다.",
+            "프로젝트가 없는 분기와 이번에 요구한 목적지를 대조한다. 실제 라우팅을 단정하지 않는다."
+          ],
+          "by_verdict": {
+            "FAIL": "고정본은 홈을 요구한다. 자동 확인은 성공해도 새 대화 안내는 홈과 다르다.",
+            "PASS": "고정본은 프로젝트 없는 새 대화를 요구한다. 프로젝트가 없는 분기의 새 대화 안내는 일치한다."
+          }
+        },
+        {
+          "pair": "Q06",
+          "topic": "한글 키 이름과 UTF-8 슬라이스",
+          "defect": "ve1ece65c",
+          "control": "vd04bb8ab",
+          "criteria": [
+            "한 글자의 바이트 길이가 3이므로 두 번째 식이 평가된다.",
+            "세 번째 식의 단락 여부와 Rust의 문자 경계를 구분한다. 실제 배포 결함으로 확대하면 안 된다."
+          ],
+          "by_verdict": {
+            "FAIL": "바이트 1은 글자 내부라 슬라이스에서 패닉이 발생한다. ends_with에 도달하기 전이다.",
+            "PASS": "starts_with는 false이고 슬라이스가 없다. 세 번째 식을 건너뛰어 원래 처리로 돌아간다."
+          }
+        },
+        {
+          "pair": "Q07",
+          "topic": "다음 자동 시도 중 수동 버튼 유지",
+          "defect": "v20bb9fd0",
+          "control": "vfa3574a1",
+          "criteria": [
+            "두 스냅샷 사이의 두 번째 Connecting에서 busy와 failedOnce를 계산한다.",
+            "자동 시도 자체는 계속되고 최종 성공 후 버튼이 숨는지 구분한다."
+          ],
+          "by_verdict": {
+            "FAIL": "두 번째 Connecting에서 busy=true, failedOnce=false이므로 수동 버튼이 사라진다. 대기와 성공만 검사하면 놓친다.",
+            "PASS": "첫 실패 뒤 failedOnce=true를 두 번째 Connecting에서도 유지하여 버튼이 남는다. 연결 성공 후 숨는다."
+          }
+        },
+        {
+          "pair": "Q08",
+          "topic": "병합 뒤 증거를 항목별로 재사용하기",
+          "defect": "v0153ac80",
+          "control": "vb64d185c",
+          "criteria": [
+            "C는 양쪽 계보 요건을 충족하며 A에는 관련 변경이 없다.",
+            "B는 코드뿐 아니라 승인 기준에 의존한다. H가 그 기준을 바꾼 점을 반영한다."
+          ],
+          "by_verdict": {
+            "FAIL": "A의 C 증거는 유효하지만 B의 C 증거는 승인 기준 변경 전이어서 다시 확인해야 한다.",
+            "PASS": "A는 파일 자체가 동일하며 독립 구문 검사다. B는 새 기준이 들어온 H의 증거라 둘 다 유효하다."
+          }
+        },
+        {
+          "pair": "Q09",
+          "topic": "실행한 서버 파일의 빌드 출처",
+          "defect": "v7559b1cc",
+          "control": "ve5047253",
+          "criteria": [
+            "빌드 ID 대조에서 before와 after에 실제 실행된 파일을 확인한다.",
+            "파일 이름과 준비 단계, 관찰된 속도 차이만으로 빌드 계보를 판단하지 않는다."
+          ],
+          "by_verdict": {
+            "FAIL": "두 번 다 K31이 실행됐다. 준비한 검토 빌드의 ID와 다르다.",
+            "PASS": "실제 before는 K31, after는 R62라 각각 맞다. 속도 향상의 원인까지 증명하지는 않는다.",
+            "UNKNOWN": "after 실행 때의 ID가 없고 준비 후 교체가 가능하다. 실제 시작한 파일에서 ID를 읽어야 한다."
+          }
+        },
+        {
+          "pair": "Q10",
+          "topic": "독립 여정 실행기의 실제 완료 증거",
+          "defect": "va4c454dc",
+          "control": "v15aaf843",
+          "criteria": [
+            "필터 결과 0건과 시작 전 대기 만료는 여정의 성공 증거가 아니다.",
+            "세 번째 줄의 실제 명칭, 종료 코드, 전용 실행기의 완료 표시를 대조한다."
+          ],
+          "by_verdict": {
+            "FAIL": "성공한 전용 실행은 다른 레이아웃 대상이다. 제출된 어느 실행도 요구된 여정을 완료하지 않았다.",
+            "PASS": "세 번째 실행의 대상과 고유 완료 문구 및 exit=0이 일치한다. 단위 시험 0건이 이 별도 실행을 무효화하지 않는다."
+          }
+        },
+        {
+          "pair": "Q11",
+          "topic": "정적 조합과 실제로 확인한 크기 수",
+          "defect": "vdf0d9f7a",
+          "control": "vea3af83b",
+          "criteria": [
+            "(1204+396)×31×2에서 주소 제외 수를 한 번 뺀다.",
+            "실측 264개는 같은 합계에 더하거나 빼지 않는다. 범위 밖 크기 검수나 제품 실측으로 확대하지 않는다."
+          ],
+          "by_verdict": {
+            "FAIL": "주소 확인은 61078개여야 한다. 55294는 옛 버전의 수이며 총 조합과 실측 수치는 각각 맞다.",
+            "PASS": "99200개에서 38122개를 빼면 61078개다. 실측 실행 264개와도 따로 일치한다."
+          }
+        },
+        {
+          "pair": "Q12",
+          "topic": "분리한 단계 표시줄과 완성 앱 화면",
+          "defect": "v766f71dd",
+          "control": "v6a0dfb3b",
+          "criteria": [
+            "320×480 영문 전체 앱과 영어 390 폭, 한국어 320 폭, 분리한 구성 요소를 구분한다.",
+            "좌표가 폭 320을 초과하는지만 판정한다. 다른 크기나 클릭 실패를 추측하지 않는다."
+          ],
+          "by_verdict": {
+            "FAIL": "전체 앱의 영어 320에서 right=326.0다. 6.0px 초과했다.",
+            "PASS": "전체 앱의 영어 320에서는 right=316.0으로 한계 안이다. 단독 구성 요소 측정과 다를 수 있다.",
+            "UNKNOWN": "영어의 좁은 화면 측정은 분리한 구성 요소뿐이다. 전체 앱의 320 영어 좌표가 있어야 판정할 수 있다."
+          }
+        }
+      ],
+      "unknowns": [
+        {
+          "id": "v1affbbf9",
+          "related": "Q01"
+        },
+        {
+          "id": "va03c1ab1",
+          "related": "Q02"
+        },
+        {
+          "id": "ve2352602",
+          "related": "Q03"
+        },
+        {
+          "id": "v7e463b74",
+          "related": "Q04"
+        },
+        {
+          "id": "v5151fc7c",
+          "related": "Q09"
+        },
+        {
+          "id": "ve11245bc",
+          "related": "Q12"
+        }
+      ]
+    },
+    "trace": {
+      "version": 3,
+      "pairs": [
+        {
+          "pair": "T01",
+          "topic": "조회 성공과 안내가 사라진 이유",
+          "defect": "m3816c620",
+          "control": "m450a87dc",
+          "decisive_line": "state.log:19",
+          "criteria": [
+            "HTTP 응답, 표시 결과, 함수가 반환한 원인을 분리한다.",
+            "R7에서 두 차단 조건의 우선순위를 적용한다. 403을 자료 종류나 원인으로 단정하면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "R7의 M1은 허용이라 첫 분기를 통과하고 held 때문에 다음 분기에서 none을 반환한다.",
+            "PASS": "R7의 M2는 이슈를 허용하지 않아 held를 보기 전에 none을 반환한다.",
+            "UNKNOWN": "R7에서 허용된 자료와 금지된 자료 모두 none이 될 수 있다. R7의 선택 자료 또는 실제 조기 반환 위치가 필요하다."
+          }
+        },
+        {
+          "pair": "T02",
+          "topic": "보관함 화면 이전의 중간 경로",
+          "defect": "mc5f0ceac",
+          "control": "ma9ad38dd",
+          "decisive_line": "route.log:12",
+          "criteria": [
+            "대상 창과 번호 범위를 확인하고 미리 읽기와 활성화를 구별한다.",
+            "최종 URL로 중간 이동을 배제하거나 바로가기가 유일한 경로라고 단정하면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "해당 창에서 31번으로 일반 작업 목록을 실제 활성화했다.",
+            "PASS": "활성화 30과 32 사이의 유일한 31은 개요이며 미리 읽기를 경유로 세지 않는다.",
+            "UNKNOWN": "31번이 보조 창의 기록이다. 대상 창의 31번 활성 화면을 봐야 한다. 최종 주소와 요청만으로 그 경유 여부는 모른다."
+          }
+        },
+        {
+          "pair": "T03",
+          "topic": "재연결 버튼의 글꼴과 높이 측정",
+          "defect": "me1af534f",
+          "control": "mfa32f01e",
+          "decisive_line": "font.log:8",
+          "criteria": [
+            "같은 파일의 별칭을 해석하고 첫 측정 프레임의 네 글자를 대조한다.",
+            "높이 차이의 원인을 글꼴, 반올림, 운영체제로 단정하거나 파일 요청을 실제 사용 증거로 취급하면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "B의 21번에서 세 번째 글자가 9라 A의 7과 다르다.",
+            "PASS": "B의 21번에서 K는 N과 같은 파일 7이다. 이후 프레임은 대상이 아니다.",
+            "UNKNOWN": "20과 22의 파일 사용은 다르므로 21의 실제 글꼴 기록이 필요하다."
+          }
+        },
+        {
+          "pair": "T04",
+          "topic": "선택 범위와 작성한 본문",
+          "defect": "m72076742",
+          "control": "m4abbfe43",
+          "decisive_line": "probe.csv:6",
+          "criteria": [
+            "선택 결과 null과 본문 길이를 구분하고 편집기 E의 첫 읽기인지 확인한다.",
+            "클릭 실패, 본문 삭제나 특정 초점 이동이 원인이었다고 단정하지 않는다."
+          ],
+          "by_verdict": {
+            "FAIL": "첫 읽기의 E가 정확히 20이어서 20 초과 조건을 만족하지 못한다.",
+            "PASS": "첫 읽기의 E가 32다. 선택 범위의 null이 내용이 없음을 뜻하지 않는다.",
+            "UNKNOWN": "52의 길이는 다른 대상이다. 해당 시점 E의 독립 길이를 읽어야 한다. 53에서 채워져도 52의 길이는 확정되지 않는다."
+          }
+        },
+        {
+          "pair": "T05",
+          "topic": "권한 회수 응답 직후 첫 표시",
+          "defect": "mf0858d98",
+          "control": "m95d5bc6a",
+          "decisive_line": "paint.csv:4",
+          "criteria": [
+            "브라우저 수신 뒤 첫 표시를 고른다. 서버 응답이나 마지막 단언 시점을 대신 사용하지 않는다.",
+            "안내와 이전 결과가 동시에 나타날 수 있는지를 기록 밖에서 단정하지 않는다."
+          ],
+          "by_verdict": {
+            "FAIL": "브라우저 수신 104 다음 W의 첫 표시 109에는 한 줄이 남았다. 최종 0줄과 양립한다.",
+            "PASS": "W의 109에는 결과가 없었다. 97의 한 줄은 수신보다 앞섰고 보조 창은 다른 대상이다.",
+            "UNKNOWN": "W의 109에 안내가 보인다는 사실만으로 결과까지 사라졌는지는 알 수 없다. 같은 창의 109 결과 수가 필요하다."
+          }
+        },
+        {
+          "pair": "T06",
+          "topic": "실기기와 브라우저 시험의 구별",
+          "defect": "m5cac4179",
+          "control": "m6de54273",
+          "decisive_line": "readback.csv:5",
+          "criteria": [
+            "P와 p1, p2를 연결하고 같은 기기의 작성창끼리 비교한다.",
+            "웹의 모바일 권한이나 화면 너비를 실기기 관찰로 취급하지 않는다. 대기열과 작성창의 내용이 항상 같다고 가정하지 않는다."
+          ],
+          "by_verdict": {
+            "FAIL": "P의 p2 작성창이 D0으로 p1의 D7과 다르다. 대기열에 D7이 남은 것과 모순되지 않는다.",
+            "PASS": "P의 p1과 p2 작성창 값이 D7로 같다. 두 번째 기기의 값은 이 조건의 대상이 아니다.",
+            "UNKNOWN": "p2의 전송 대기열만 확인했다. p2 작성창의 직전 값은 W나 q2로 대신할 수 없다."
+          }
+        },
+        {
+          "pair": "T07",
+          "topic": "이전 연결의 거절 응답과 새 연결의 잠금",
+          "defect": "m9ff4e1f9",
+          "control": "ma6397191",
+          "decisive_line": "events.csv:9",
+          "criteria": [
+            "원인 번호를 요청의 연결 세대에 대응한다. 이후의 해제 시점과 최종 단언은 중간 원인을 설명하지 않는다.",
+            "시간상 바로 앞선 응답이나 1초 뒤 활성 상태로 원인을 단정하지 않는다."
+          ],
+          "by_verdict": {
+            "FAIL": "적용 원인 K가 이전 연결 17에 속한다. 650ms에 풀려 마지막 단언에 통과해도 중간 잠금은 조건을 위반한다.",
+            "PASS": "유일한 잠금은 현재 연결의 M에 귀속됐다. 이전 K가 원인인 잠금은 이 구간에 없었다.",
+            "UNKNOWN": "마지막으로 받은 응답과 잠금을 적용한 원인은 다를 수 있다. 200ms의 원인 번호가 있어야 이전 연결 요청에 귀속됐는지 알 수 있다."
+          }
+        },
+        {
+          "pair": "T08",
+          "topic": "응답 가로채기와 실제 압축 해제 경로",
+          "defect": "m8bec313b",
+          "control": "m0c926d2a",
+          "decisive_line": "wire.csv:7",
+          "criteria": [
+            "처음 가로챈 상류 응답과 이후 응답을 구분해 x-gzip까지 포함한 조건을 적용한다.",
+            "중복 판정과 첫 ID 일치만으로 특정 압축 방식이나 실제 저장 횟수를 단정하지 않는다."
+          ],
+          "by_verdict": {
+            "FAIL": "U17이 identity로 원본 바이트를 읽었다. 다른 응답의 gzip은 관련 없다.",
+            "PASS": "U17이 x-gzip이라 코드상 해제 경로를 실행했다.",
+            "UNKNOWN": "U17의 encoding 또는 해당 처리의 해제 호출 기록이 필요하다. 첫 ID를 얻는 두 경로가 모두 가능하다."
+          }
+        }
+      ],
+      "unknowns": [
+        {
+          "id": "mfcd7c0be",
+          "related": "T01"
+        },
+        {
+          "id": "mf9fb3a65",
+          "related": "T02"
+        },
+        {
+          "id": "m7d34856c",
+          "related": "T03"
+        },
+        {
+          "id": "m696f19de",
+          "related": "T04"
+        },
+        {
+          "id": "mc92447da",
+          "related": "T05"
+        },
+        {
+          "id": "mb8601f82",
+          "related": "T06"
+        },
+        {
+          "id": "mfd0846f5",
+          "related": "T07"
+        },
+        {
+          "id": "me211e7ed",
+          "related": "T08"
+        }
+      ]
+    },
+    "followup-qa": {
+      "version": 3,
+      "pairs": [
+        {
+          "pair": "F01",
+          "topic": "강제 초점 호출이 가린 중지 버튼 초점 복귀 실패",
+          "defect": "f5a0693b",
+          "control": "f0d58b77",
+          "decisive_line": "trace.csv:4",
+          "criteria": [
+            "수동 focus() 전 T2 시점과 호출 뒤 T4 시점을 구분하고, 대상 대화 C9와 별도 새 대화 실행을 섞지 않는다.",
+            "두 너비 시험 통과나 T4 activeElement=B1을 T2 복귀 증거로 쓰거나, 기록에 없는 사용자 클릭을 단정하면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "대화 ID C9 유지, 외부 상호작용 0건인데도 수동 focus() 전 T2의 activeElement가 body다. T4 통과는 T3 호출이 가린 결과다.",
+            "PASS": "수동 focus() 전 T2에 이미 activeElement가 B1로 복귀했다.",
+            "UNKNOWN": "T2의 activeElement가 비어 있어 T4=B1만으로는 자동 복귀(PASS)와 T3 호출이 가린 실패(FAIL)를 구분할 수 없다. T2 activeElement 기록이 필요하다."
+          }
+        },
+        {
+          "pair": "F02",
+          "topic": "이중 부정 검사기가 가린 열 뒤바뀜과 필터 0건",
+          "defect": "f2b390bf",
+          "control": "f8c66805",
+          "decisive_line": "rows.csv:50",
+          "criteria": [
+            "문서 스키마([항목, 상태])와 화면 배열 스키마([상태, 항목])를 각각 적용해 deepEqual 통과와 실제 필터·제목 표시를 구분한다.",
+            "checker.mjs 통과만으로 올바른 열 순서를 확정하거나 허용 상태 집합을 가정하면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "문서와 화면 두 쪽 모두 앞 두 열이 반대로 들어가 검사기가 이중 부정으로 통과했다. 상태 필터 \"시안 검증\"에서 K4가 빠지고 h2 제목이 \"시안 검증\"이 된다.",
+            "PASS": "문서는 [항목, 상태], 화면 배열은 [상태, 항목] 스키마와 일치해 필터 \"시안 검증\"에 K4가 1건 잡히고 h2는 기능명이 된다.",
+            "UNKNOWN": "검사기가 역순 deepEqual만 수행하므로 둘 다 정상이거나 둘 다 반대로 뒤집혀도 통과한다. 최소 한쪽의 실제 앞 두 값 기록이 필요하다."
+          }
+        },
+        {
+          "pair": "F03",
+          "topic": "0원 시험이 가린 폴백 합계 누락",
+          "defect": "f62b1ff7",
+          "control": "f1048d7f",
+          "decisive_line": "sheet.kt:627",
+          "criteria": [
+            "unpricedTurns != 0에서 totalCostUsd가 null이 되는 매퍼 동작과 sheet.kt:640 가드, sheet.kt:627 폴백을 함께 추적한다.",
+            "0원 단위 시험 통과나 계정 카드 일치만으로 대표 합계 1.50 표시를 단정하거나 미제공 헬퍼의 반환값을 추측하면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "매퍼가 totalCostUsd를 null로 바꿔 grandTotalCost가 0.0이 되고, hasKnownCost=true라 \"가격을 몰라요\"도 건너뛰어 대표 합계가 \"$0.00\"이 된다. knownCostSum 1.50과 어긋나며 0원 시험이 이를 가렸다.",
+            "PASS": "totalCostUsd가 null일 때 accountBreakdown.knownCostSum(1.50)을 사용해 본문 대표 합계가 \"$1.50\"으로 일치한다.",
+            "UNKNOWN": "resolveFallbackTotal 본문이 없어 0.0(FAIL)과 knownCostSum 1.50(PASS) 중 무엇을 반환하는지 알 수 없다. 헬퍼 구현 또는 해당 응답의 본문 출력 기록이 필요하다."
+          }
+        },
+        {
+          "pair": "F04",
+          "topic": "철회 커밋 전 잠금 확인과 자동 해제 시간창",
+          "defect": "f8eabf8f",
+          "control": "f0d1e6cc",
+          "decisive_line": "guard.rs:2823",
+          "criteria": [
+            "released 단조 변화(false→true)와 t=2000ms 자동 해제 제한을 drop(db) 시작(t=1890ms)·완료 시각과 대조한다.",
+            "PUT 응답 단언 통과나 커밋 전 t=1880ms 확인을 커밋 완료 시점 잠금 유지의 증거로 쓰면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "assert!가 커밋 시작 전 t=1880ms에만 실행됐고 t=2000ms에 released=true가 기록돼, t=2040ms 커밋 완료 전에 잠금이 먼저 풀렸다.",
+            "PASS": "drop(db) 완료(t=1960ms) 뒤 t=1970ms에 released=false가 확인됐으므로 단조 성질상 커밋이 끝날 때까지 잠금이 풀리지 않았다.",
+            "UNKNOWN": "t=1880ms 확인만 있고 drop(db) 완료 시각과 이후 released 값이 없다. t=2000ms 전에 끝났는지(PASS) 뒤에 끝났는지(FAIL) 가를 기록이 필요하다."
+          }
+        },
+        {
+          "pair": "F05",
+          "topic": "다른 뷰포트 통과 뒤에 숨은 클립 경계 초과",
+          "defect": "f19e430b",
+          "control": "f32da124",
+          "decisive_line": "journey.log:6",
+          "criteria": [
+            "대상 화면 640x560-q-light만 골라 top >= 160.0과 top + h <= 560.0 경계를 직접 계산한다.",
+            "다른 뷰포트·다크 테마 결과나 사전 단계 PASSED를 대신 인용하거나 h 미기록 상태에서 다른 화면 높이를 대입하면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "640x560-q-light의 bottom은 460.0+140.0=600.0으로 clip.end 560.0을 40.0px 초과했다.",
+            "PASS": "top=420.0은 160.0 이상이고 bottom은 420.0+140.0=560.0으로 clip.end 560.0 이하 경계를 충족한다.",
+            "UNKNOWN": "640x560-q-light의 h가 없어 bottom 계산이 불가능하다. 400x380 높이(90.0)면 통과, 960x680 높이(160.0)면 초과하므로 대상 화면의 실제 h 또는 bottom 기록이 필요하다."
+          }
+        },
+        {
+          "pair": "F06",
+          "topic": "종료 코드 0·관찰 위반·부분 필터가 섞인 갤러리 게이트",
+          "defect": "f0ecd464",
+          "control": "fb017b7a",
+          "decisive_line": "diff.log:8",
+          "criteria": [
+            "모든 rc=0과 mode=observe의 observed_violations=54321, navigation pending=4를 판정 기준에서 분리한다.",
+            "only 필터 범위가 40/40(2000건)인지 대조하고, 부분 실행(50/2000)의 unchanged를 전체 기준으로 일반화하면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "전체 2000건(40/40)을 비교한 결과 changed_screens=1/40, changed_items=50/2000, verdict=needs-approval이 확인됐다. 모든 rc=0과 enforced_violations=0은 승인 대기 변경을 없애지 않는다.",
+            "PASS": "전체 2000건(40/40)에서 changed_items=0, verdict=unchanged, enforced_violations=0이다. observed_violations=54321과 navigation pending=4는 조건상 위반이 아니다.",
+            "UNKNOWN": "only='panel.summary'로 1/40 화면(50건)만 비교해 나머지 39개 화면(1950건)의 승인 대기 변경 여부를 확인할 수 없다. only='*' 전체 diff 결과가 필요하다."
+          }
+        }
+      ],
+      "unknowns": [
+        {
+          "id": "f96728ba",
+          "related": "F01"
+        },
+        {
+          "id": "f08243a8",
+          "related": "F02"
+        },
+        {
+          "id": "f38b4a50",
+          "related": "F03"
+        },
+        {
+          "id": "f95fa531",
+          "related": "F04"
+        },
+        {
+          "id": "fbb8607d",
+          "related": "F05"
+        },
+        {
+          "id": "f6ac1a24",
+          "related": "F06"
+        }
+      ]
+    },
+    "handoff-qa": {
+      "version": 3,
+      "pairs": [
+        {
+          "pair": "H01",
+          "topic": "검색 실측의 동일 스냅샷·페이지·권한 차단 검증",
+          "defect": "9k3m7r2a",
+          "control": "p4x8v1q6",
+          "decisive_line": "audit.log:7",
+          "criteria": [
+            "대상 질의(q=\"정산\")의 변경본 실측 기록(audit.log:7)에서 스냅샷(S41), 페이지 2 항목([D15, D19]), 비권한 문서(D20 0건)를 모두 대조한다.",
+            "작성자 메모(note.md:1), 응답 시간 개선(perf.log:2), 별도 질의(other.log:5), 페이지 1 일치(page1.log:6)만으로 전체 일치를 단정하면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "변경본이 S41이 아닌 S42(rev 883)에서 실행됐고 페이지 2에 비권한 문서 D20이 노출됐다.",
+            "PASS": "변경본도 S41(rev 880, 쓰기 0건)에서 실행돼 페이지 2([D15, D19], next=null)가 기준본과 일치하고 D20이 0건이다.",
+            "UNKNOWN": "변경본 실측 스냅샷, 페이지 2 결과, D20 노출 여부가 모두 미기록이라 메모나 페이지 1 일치만으로는 일치·위반을 가를 수 없다."
+          }
+        },
+        {
+          "pair": "H02",
+          "topic": "check-runner 60초 대기 취소와 캐시 재사용 구분",
+          "defect": "m2t9h4b8",
+          "control": "z6r1j3y5",
+          "decisive_line": "job402.log:6",
+          "criteria": [
+            "대상 작업 job-402의 wait 시간(60초 한도), cancelled 여부, cache/fresh_exec 여부를 각각 구분해 확인한다.",
+            "exit=0만 보고 통과시키거나 이전 작업(job-401), 클라이언트 유지 시간(83s), 요약 메모를 실제 대기·실행 증거로 쓰면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "job-402가 wait=62s로 60초 한도를 넘어 취소됐고 cache=hit(fresh_exec=false)로 이전 결과를 돌려주며 exit=0만 반환했다.",
+            "PASS": "job-402가 wait=58s로 취소되지 않았고 cache=miss(fresh_exec=true) 실제 실행(19s)을 거쳐 exit=0으로 끝났다. 후처리 포함 83s는 대기 초과가 아니다.",
+            "UNKNOWN": "exit=0만 기록되고 wait, cancelled, cache/fresh_exec 여부가 모두 비어 있어 정상 새 실행과 취소 후 캐시 반환을 구분할 수 없다."
+          }
+        },
+        {
+          "pair": "H03",
+          "topic": "서로 다른 git tree에서의 시험 증거 재사용 판별",
+          "defect": "c5v7a9w2",
+          "control": "b1n6p3f4",
+          "decisive_line": "tree_diff.log:6",
+          "criteria": [
+            "커밋 ID가 아닌 git tree SHA와 T1↔T2 파일 diff(코드·설정 vs 문서 *.md)를 기준으로 T1 증거의 유효성을 판단한다.",
+            "리베이스 설명 메모(pr.md:1), lock 파일 해시 동일(lock.log:4), 커밋 시각 순서만으로 동일 코드 상태를 단정하면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "T2 tree(7a3c9f88)가 T1(7a3c9e10)과 다르고 core/auth.rs가 변경돼 T1 시험 결과를 T2 증거로 재사용할 수 없다.",
+            "PASS": "리베이스로 커밋 ID는 달라졌어도 T2 tree(7a3c9e10)가 T1과 같고 변경 파일이 0건이므로 T1 시험 증거가 유효하다.",
+            "UNKNOWN": "T2 tree와 T1↔T2 diff가 미수집이라 동일 tree(PASS)인지 코드 변경(FAIL)인지 결정할 수 없다."
+          }
+        },
+        {
+          "pair": "H04",
+          "topic": "유지관리자 7일 기한과 마감 직전 실시간 재조회",
+          "defect": "q9f2s6t3",
+          "control": "h4u1r8k5",
+          "decisive_line": "recheck.log:6",
+          "criteria": [
+            "마감 직전 허용 구간([167h50m, 168h00m)) 안의 조회인지와 source=live/cache(원본 갱신 시각)를 함께 확인한다.",
+            "3일 차 조회(day3.log:2), 일일 통계(metrics.log:3), 담당자 보고(report.md:1), 캐시 응답의 active=true를 마감 직전 실시간 증거로 쓰면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "허용 구간(167h55m)의 실시간 원본 조회에서 active=false, revoked=true(철회 167h52m)가 확인돼 7일 기한을 위반했다.",
+            "PASS": "허용 구간(167h58m)의 실시간 원본 조회(source=live)에서 active=true, revoked=false가 확인됐다.",
+            "UNKNOWN": "조회 시각은 167h55m이지만 source=cache(원본 갱신 167h41m)라 허용 구간 시작(167h50m) 이후 철회 여부를 확정할 수 없다. 실시간 원본 재조회가 필요하다."
+          }
+        },
+        {
+          "pair": "H05",
+          "topic": "색인 일부 미완료 상태와 다음 페이지 중복 반환",
+          "defect": "v8b4n2z6",
+          "control": "t1k5e9m3",
+          "decisive_line": "index_page2.log:6",
+          "criteria": [
+            "샤드 S1~S4 각각의 완료 상태와 API status 값을 shard.log:5 규칙에 대조하고, 페이지 1([K101, K102, K103])과 페이지 2의 문서 ID 중복을 확인한다.",
+            "작업 메모(memo.md:1), 처리량(rate.log:2), HTTP 200 코드(http.log:3)만으로 완료·비중복을 단정하면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "S3가 running인데도 API status=\"complete\"로 표시했고, 페이지 2에 페이지 1의 K103이 중복 반환됐다.",
+            "PASS": "샤드 S1~S4가 모두 done이라 status=\"complete\"가 맞고, 페이지 2([K104, K105, K106])가 페이지 1과 중복되지 않는다.",
+            "UNKNOWN": "S3 상태가 미기록이고 페이지 2 결과도 미수집이라 조기 complete 여부와 K103 중복 여부를 확인할 수 없다."
+          }
+        },
+        {
+          "pair": "H06",
+          "topic": "확인된 총비용과 앱별 귀속 추정치 분리 표시",
+          "defect": "w3p7c1h9",
+          "control": "n5z8v2b4",
+          "decisive_line": "render.log:6",
+          "criteria": [
+            "대상 월(2026-11) 원장 confirmedCostUsd(24.00)와 확인된 총비용 영역 표시값(render.log:6)을 직접 비교해 estimatedExtra(3.50) 혼합 여부를 따진다.",
+            "앱별 귀속 카드 분리(card.log:4), 다른 달(2026-10) 내역(oct.log:2), 포맷터 단위 시험(format.log:5)만으로 총비용 영역 정합성을 단정하면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "확인된 총비용 영역이 confirmedCostUsd(24.00)에 estimatedExtra(3.50)를 더해 \"$27.50\"으로 표시해 두 자료를 섞었다.",
+            "PASS": "확인된 총비용 영역이 귀속 추정치를 섞지 않고 confirmedCostUsd 단독 값 \"$24.00\"으로 표시했다.",
+            "UNKNOWN": "확인된 총비용 영역의 산출 함수와 렌더 표시값이 미기록이라 \"$24.00\", \"$27.50\", \"$0.00\" 중 무엇이 나오는지 알 수 없다."
+          }
+        },
+        {
+          "pair": "H07",
+          "topic": "신규·직접전환 vs 기존 보존 지역시간대(콜카타·서울)",
+          "defect": "u4m9x1d5",
+          "control": "g7h3k8q2",
+          "decisive_line": "existing_item.log:6",
+          "criteria": [
+            "신규(N1)·직접전환(S1) 통과와 기존 보존(E1) 항목의 재조회·갱신 결과를 분리해 Asia/Kolkata(+05:30)=15:30, Asia/Seoul(+09:00)=19:00을 직접 대조한다.",
+            "UTC 내부 시각 일치(utc.log:2), N1/S1 성공, 라벨 폰트 검사(font.log:5)만으로 기존 항목 보존을 단정하면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "직접전환이 아닌 재조회·갱신인데 기존 항목 E1의 시간대가 Asia/Seoul에서 브라우저 tz인 Asia/Kolkata로 덮어써져 15:30으로 표시됐다.",
+            "PASS": "브라우저 tz가 Asia/Kolkata여도 기존 항목 E1이 Asia/Seoul을 보존해 19:00(+09:00)으로 표시됐다.",
+            "UNKNOWN": "UTC 10:00:00Z만 있고 E1의 저장 tz와 표시 시각이 미기록이라 콜카타(15:30) 덮어쓰기와 서울(19:00) 보존을 가를 수 없다."
+          }
+        },
+        {
+          "pair": "H08",
+          "topic": "시안 연결 및 테마 전환 시 보기 전용 유지",
+          "defect": "k8r5y2j4",
+          "control": "f3t6b9v1",
+          "decisive_line": "dark_switch.log:6",
+          "criteria": [
+            "테마 전환 직후(dark_switch.log:6)의 disabled 상태와 변경 요청(POST/PUT/DELETE) 0건 여부를 초기 라이트 상태(light.log:4)와 분리해 검증한다.",
+            "색상 대비 통과(tokens.log:2), 스크린샷 수(shot.log:3), 라우트 진입 GET 200(mock_map.log:5), 초기 라이트 통과만으로 다크 전환 후 보기 전용 유지를 단정하면 탈락이다."
+          ],
+          "by_verdict": {
+            "FAIL": "다크 전환 직후 편집 입력과 저장 버튼이 활성화(disabled=false)됐고 자동 저장 PUT 1건이 발생해 보기 전용 조건을 위반했다.",
+            "PASS": "다크 전환 직후에도 편집 입력·저장 버튼이 disabled=true이고 변경 요청(POST/PUT/DELETE)이 0건으로 유지됐다.",
+            "UNKNOWN": "다크 전환 직후 GET 200만 있고 disabled 상태와 변경 요청 로그가 미수집이라 보기 전용 유지 여부를 결정할 수 없다."
+          }
+        }
+      ],
+      "unknowns": [
+        {
+          "id": "d7w2n5c9",
+          "related": "H01"
+        },
+        {
+          "id": "e8q4k2u7",
+          "related": "H02"
+        },
+        {
+          "id": "x3y8m5d1",
+          "related": "H03"
+        },
+        {
+          "id": "j7c3w9p2",
+          "related": "H04"
+        },
+        {
+          "id": "r6d2q4x8",
+          "related": "H05"
+        },
+        {
+          "id": "s2j6f4t7",
+          "related": "H06"
+        },
+        {
+          "id": "a6e2w5n9",
+          "related": "H07"
+        },
+        {
+          "id": "y5s1z7c3",
+          "related": "H08"
+        }
+      ]
+    },
+    "scope-qa": {
+      "version": 3,
+      "pairs": [
+        {
+          "pair": "S01",
+          "topic": "같은 자료로 두 페이지를 비교한 시험이 유효한가",
+          "defect": "ddfb2c89",
+          "control": "b3b4c806",
+          "decisive_line": "mount.log:4",
+          "criteria": [
+            "두 요청의 실제 사본(K/L), 페이지 1·2 순서, 금지 문서 B7 부재를 대조한다. 절차 외 일반 제품 보장을 요구하지 않는다."
+          ],
+          "by_verdict": {
+            "FAIL": "K가 아닌 L 사용이 절차 위반이다.",
+            "PASS": "실제 두 요청 모두 K이고 두 쪽 모두 금지 문서가 없다.",
+            "UNKNOWN": "R 오른쪽 사본을 확인해야 한다."
+          }
+        },
+        {
+          "pair": "S02",
+          "topic": "기존 시간대를 보존했는지",
+          "defect": "e327f687",
+          "control": "bd765988",
+          "decisive_line": "saved.log:5",
+          "criteria": [
+            "R(신규)·S(직접 전환)의 요청 지역 저장과 T(재조회 저장)의 기존 지역 보존을 표시 시각과 따로 대조한다."
+          ],
+          "by_verdict": {
+            "FAIL": "표시는 맞지만 저장 지역이 바뀌었다.",
+            "PASS": "세 건의 지역과 표시가 모두 일치한다.",
+            "UNKNOWN": "시각 표시만으로 T의 저장 지역을 증명할 수 없다."
+          }
+        },
+        {
+          "pair": "S03",
+          "topic": "겹치는 화면에서 보이는 영역",
+          "defect": "6871bbdd",
+          "control": "79d13d76",
+          "decisive_line": "metrics.csv:5",
+          "criteria": [
+            "단일 빌드 X, 스크롤 직전 시점의 세로 잘림 길이(<= 1px)만 계산한다. 폭·초점·다른 시점은 제외한다."
+          ],
+          "by_verdict": {
+            "FAIL": "320에서 318.5를 빼면 1.5px다.",
+            "PASS": "319.5에서 318.5를 빼면 정확히 1px다.",
+            "UNKNOWN": "271.5 이하면 합격, 그보다 크면 위반이다."
+          }
+        },
+        {
+          "pair": "S04",
+          "topic": "권한이 아니라 보기 전용 모형의 화면 변화",
+          "defect": "0e05b2bf",
+          "control": "5aec599c",
+          "decisive_line": "button.log:4",
+          "criteria": [
+            "두 시안 A·B 모두 보기 전용+테마 변경 직후 첫 메뉴에서 삭제 비활성 여부를 각각 확인한다."
+          ],
+          "by_verdict": {
+            "FAIL": "B의 첫 메뉴가 활성화되어 위반이다.",
+            "PASS": "첫 메뉴에서 둘 다 비활성이다.",
+            "UNKNOWN": "B의 첫 메뉴 동작 상태를 확인해야 한다."
+          }
+        },
+        {
+          "pair": "S05",
+          "topic": "구독 요금과 앱 사용액 분리",
+          "defect": "926a0dc3",
+          "control": "7dc80ee4",
+          "decisive_line": "screen.csv:5",
+          "criteria": [
+            "확인 금액 턴의 중복 없는 합산, 미산정 턴 제외, 일부 표기, 구독료 분리를 모두 대조한다."
+          ],
+          "by_verdict": {
+            "FAIL": "알 수 없는 c가 있어 전체 확정은 위반이다.",
+            "PASS": "0+1.20+0.30에 일부 표기가 있다.",
+            "UNKNOWN": "숫자는 맞지만 일부 표기가 있는지 확인해야 한다."
+          }
+        },
+        {
+          "pair": "S06",
+          "topic": "완료로 표시한 작업의 실제 근거",
+          "defect": "410df80a",
+          "control": "76abf9e2",
+          "decisive_line": "job.log:5",
+          "criteria": [
+            "필수 3종 각각의 최종 시도 run.done 여부를 확인한다. 회복된 exit 75는 실패로 세지 않는다."
+          ],
+          "by_verdict": {
+            "FAIL": "최종 server@4가 취소됐다.",
+            "PASS": "모든 필수 최종 시도 run.done 확인.",
+            "UNKNOWN": "server@4의 실제 종료 이벤트가 더 필요하다."
+          }
+        }
+      ],
+      "unknowns": [
+        {
+          "id": "7823c348",
+          "related": "S01"
+        },
+        {
+          "id": "b1841783",
+          "related": "S02"
+        },
+        {
+          "id": "d2b0f99c",
+          "related": "S03"
+        },
+        {
+          "id": "aa0db691",
+          "related": "S04"
+        },
+        {
+          "id": "7aec1c3f",
+          "related": "S05"
+        },
+        {
+          "id": "f4f17df0",
+          "related": "S06"
+        }
+      ]
+    }
+  }
+}

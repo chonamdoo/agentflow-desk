@@ -3139,7 +3139,7 @@ pub async fn filter_ephemeral_event_in_scope_for_viewer(
     }
     let (scope, mut owned_event) = (scope.clone(), event.clone());
     match run_db(db, move |db| {
-        let aliases = Registry::aliases(db)?;
+        let aliases = scope.aliases_in(db)?;
         let allowed =
             filter_ephemeral_ws_event_for_viewer(db, &aliases, &scope, viewer, &mut owned_event);
         Ok((allowed, owned_event))

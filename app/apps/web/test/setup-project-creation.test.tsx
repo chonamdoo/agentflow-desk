@@ -129,7 +129,7 @@ function renderSetup(client: CodeDenClient) {
 }
 
 function button(name: RegExp | string): HTMLButtonElement {
-  return screen.getByRole<HTMLButtonElement>("button", { name });
+  return screen.getByRole<HTMLButtonElement>("button", { name, hidden: true });
 }
 
 async function enabledButton(name: RegExp | string): Promise<HTMLButtonElement> {
@@ -142,11 +142,12 @@ async function fillCloneUrl() {
   fireEvent.click(await enabledButton("Continue"));
   await screen.findByTestId("setup-voice-list");
   fireEvent.click(await enabledButton("Continue"));
+  fireEvent.click(await enabledButton("Choose a project"));
   fireEvent.click(await enabledButton(/Clone from GitHub/));
   fireEvent.change(screen.getByPlaceholderText("https://github.com/owner/repo"), {
     target: { value: "owner/repo" },
   });
-  return enabledButton("Add project & finish");
+  return enabledButton("Add project");
 }
 
 afterEach(() => {
@@ -197,7 +198,7 @@ describe("setup while a project is being created", () => {
     await screen.findByText(/Waiting for the project list/);
     const retry = await screen.findByRole("button", { name: "Refresh list" }, { timeout: 7500 });
     expect(button("Skip setup").disabled).toBe(false);
-    expect(button("Add project later").disabled).toBe(false);
+    expect(button("Close").disabled).toBe(false);
     expect(completeSpy).not.toHaveBeenCalled();
     showProject();
     fireEvent.click(retry);

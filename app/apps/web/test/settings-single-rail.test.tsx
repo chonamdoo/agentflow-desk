@@ -497,7 +497,7 @@ describe("notification settings patch and permission persistence", () => {
     updateSpy.mockClear();
     requestSpy.mockResolvedValueOnce("denied");
     const setupDenied = renderWithClient(<NotificationsRow />, client);
-    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    fireEvent.click(screen.getByRole("switch", { name: "Browser notifications" }));
     await waitFor(() => expect(screen.getByText("Blocked")).toBeTruthy());
     expect(updateSpy).not.toHaveBeenCalled();
     setupDenied.unmount();
@@ -505,7 +505,7 @@ describe("notification settings patch and permission persistence", () => {
     updateSpy.mockClear();
     requestSpy.mockResolvedValueOnce("granted");
     renderWithClient(<NotificationsRow />, client);
-    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    fireEvent.click(screen.getByRole("switch", { name: "Browser notifications" }));
     await waitFor(() =>
       expect(updateSpy).toHaveBeenCalledWith({ notifications: { browser: true } }),
     );
@@ -523,7 +523,12 @@ describe("notification settings patch and permission persistence", () => {
     await waitFor(() =>
       expect(updateSpy).toHaveBeenCalledWith({ notifications: { browser: true } }),
     );
-    expect(await screen.findByText("Allowed")).toBeTruthy();
+    const toggle = await screen.findByRole("switch", { name: "Browser notifications" });
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenLastCalledWith({ notifications: { browser: false } }),
+    );
   });
 });
 

@@ -1,9 +1,23 @@
 use super::{render_modal_scrim, render_primary_button, render_secondary_button};
 use crate::theme::{ThemePalette, border, modal_layout, radius, space, type_scale};
+#[cfg(any(test, feature = "test-support"))]
+use gpui::{Bounds, Pixels};
 use gpui::{
     Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent, MouseButton, ParentElement,
     Styled, Window, anchored, deferred, div, prelude::*, px, rgb, rgba,
 };
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::{Arc, Mutex};
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DecisionLayoutBounds {
+    pub card: Bounds<Pixels>,
+    pub footer: Bounds<Pixels>,
+    pub cancel: Bounds<Pixels>,
+    pub submit: Bounds<Pixels>,
+    pub clip: Bounds<Pixels>,
+}
 
 #[derive(Clone)]
 pub(crate) struct DecisionFocus {
@@ -12,6 +26,8 @@ pub(crate) struct DecisionFocus {
     submit: FocusHandle,
     close: FocusHandle,
     pub extra: Vec<FocusHandle>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub layout_probe: Option<Arc<Mutex<Option<DecisionLayoutBounds>>>>,
 }
 
 impl DecisionFocus {
@@ -22,6 +38,8 @@ impl DecisionFocus {
             submit: cx.focus_handle(),
             close: cx.focus_handle(),
             extra: (0..extra).map(|_| cx.focus_handle()).collect(),
+            #[cfg(any(test, feature = "test-support"))]
+            layout_probe: None,
         }
     }
 
@@ -53,7 +71,15 @@ impl DecisionFocus {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecisionKind {
+    Standard,
+    Confirm,
+    Destructive,
+}
+
 pub(crate) struct Decision {
+    pub kind: DecisionKind,
     pub title: &'static str,
     pub submit: &'static str,
     pub enabled: bool,
@@ -69,8 +95,63 @@ impl Decision {
         window: &Window,
         cx: &mut Context<T>,
     ) -> impl IntoElement {
+        #[cfg(any(test, feature = "test-support"))]
+        let footer_probe = focus.layout_probe.clone();
+        #[cfg(any(test, feature = "test-support"))]
+        let card_probe = focus.layout_probe.clone();
+        #[cfg(any(test, feature = "test-support"))]
+        let overlay_probe = focus.layout_probe.clone();
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .flex_shrink_0()
+            .gap(px(space::S2U))
+            .px(px(space::legacy::PX22))
+            .py(px(space::S4U))
+            .border_t_1()
+            .border_color(rgba(palette.line2))
+            .child(
+                render_secondary_button("decision-cancel", "취소", palette)
+                    .track_focus(&focus.cancel)
+                    .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| finish(this, false, window, cx)),
+                    ),
+            )
+            .child(
+                render_primary_button("decision-submit", self.submit, palette, self.enabled)
+                    .when(
+                        self.enabled && self.kind == DecisionKind::Destructive,
+                        |button| {
+                            let (fg, bg) = palette.danger_solid_colors();
+                            button.bg(bg).border_color(bg).text_color(fg)
+                        },
+                    )
+                    .track_focus(&focus.submit)
+                    .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
+                    .when(self.enabled, |button| {
+                        button.on_click(
+                            cx.listener(move |this, _, window, cx| finish(this, true, window, cx)),
+                        )
+                    }),
+            );
+        #[cfg(any(test, feature = "test-support"))]
+        let footer = footer.when_some(footer_probe, |d, probe| {
+            d.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut slot) = probe.lock() {
+                    let mut next = slot.unwrap_or_default();
+                    if let Some(cancel) = children.first().copied() {
+                        next.cancel = cancel;
+                    }
+                    if let Some(submit) = children.get(1).copied() {
+                        next.submit = submit;
+                    }
+                    *slot = Some(next);
+                }
+            })
+        });
         let card = div()
-            .id("decision-card")
             .w_full()
             .max_w(px(modal_layout::AVATAR_GRID_WIDTH_PX
                 + space::legacy::PX22 * 2.
@@ -120,50 +201,53 @@ impl Decision {
                     .text_color(rgb(palette.fg2))
                     .child(body),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .flex_shrink_0()
-                    .gap(px(space::S2U))
-                    .px(px(space::legacy::PX22))
-                    .py(px(space::S4U))
-                    .border_t_1()
-                    .border_color(rgba(palette.line2))
-                    .child(
-                        render_secondary_button("decision-cancel", "취소", palette)
-                            .track_focus(&focus.cancel)
-                            .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                finish(this, false, window, cx)
-                            })),
-                    )
-                    .child(
-                        render_primary_button(
-                            "decision-submit",
-                            self.submit,
-                            palette,
-                            self.enabled,
-                        )
-                        .track_focus(&focus.submit)
-                        .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
-                        .when(self.enabled, |button| {
-                            button.on_click(cx.listener(move |this, _, window, cx| {
-                                finish(this, true, window, cx)
-                            }))
-                        }),
-                    ),
-            );
+            .child(footer);
+        #[cfg(any(test, feature = "test-support"))]
+        let card = card.when_some(card_probe, |d, probe| {
+            d.on_children_prepainted(move |children, _, _| {
+                if let Some(footer) = children.get(2).copied()
+                    && let Ok(mut slot) = probe.lock()
+                {
+                    let mut next = slot.unwrap_or_default();
+                    next.footer = footer;
+                    *slot = Some(next);
+                }
+            })
+        });
         let handle = focus.root.clone();
         let controls = focus.clone();
-        let overlay = render_modal_scrim(palette, card)
+        let dismiss_outside = self.kind != DecisionKind::Standard;
+        let card = card.id("decision-card").when(dismiss_outside, |card| {
+            card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        });
+        let overlay = render_modal_scrim(palette, card);
+        #[cfg(any(test, feature = "test-support"))]
+        let overlay = overlay.when_some(overlay_probe, |d, probe| {
+            d.on_children_prepainted(move |children, window, _| {
+                if let Some(card) = children.first().copied()
+                    && let Ok(mut slot) = probe.lock()
+                {
+                    let mut next = slot.unwrap_or_default();
+                    next.card = card;
+                    next.clip = window.content_mask().bounds;
+                    *slot = Some(next);
+                }
+            })
+        });
+        let overlay = overlay
             .id("decision-overlay")
             .track_focus(&focus.root)
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                handle.focus(window);
-                cx.stop_propagation();
-            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    if dismiss_outside {
+                        finish(this, false, window, cx);
+                    } else {
+                        handle.focus(window);
+                    }
+                    cx.stop_propagation();
+                }),
+            )
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 cx.stop_propagation();
                 window.prevent_default();
@@ -195,6 +279,6 @@ impl Decision {
                     .child(overlay),
             ),
         )
-        .with_priority(2)
+        .with_priority(3)
     }
 }

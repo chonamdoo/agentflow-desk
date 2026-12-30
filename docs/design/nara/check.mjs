@@ -3017,6 +3017,27 @@ const conversationPins = async ([dev, width, height], light) => {
 
 const themes = devices.flatMap(d => [[d, 0], [d, 1]]);
 const sum = async list => (await Promise.all(list)).reduce((a, b) => a + b, 0);
+const commonParts = async light => {
+  const errors = [];
+  const page = await open(errors);
+  await page.evaluate(l => { reset(); S.light = l; S.tab = "gal"; draw(); }, light);
+  const box = page.getByRole("checkbox", { name: "알림 받기" });
+  await box.focus();
+  assert.notEqual(await box.evaluate(e => getComputedStyle(e.parentElement).outlineStyle), "none", "체크박스 초점 표시");
+  await page.keyboard.press("Space");
+  assert.equal(await box.isChecked(), true, "Space로 고르기");
+  await page.evaluate(() => draw());
+  assert.equal(await box.isChecked(), true, "다시 그린 뒤 고른 값");
+  assert.equal(await page.getByRole("checkbox", { name: "고를 수 없음" }).isDisabled(), true, "끈 체크박스");
+  assert.deepEqual(await page.locator("i.nck").evaluateAll(marks => marks.filter(e => e.tabIndex >= 0 || e.closest("button,label") || e.querySelector("input") || e.getAttribute("aria-hidden") !== "true").length), 0, "읽기 전용 상태 표시");
+  await page.locator(".npg").getByRole("button", { name: "다음" }).click();
+  await page.locator(".flr").getByRole("button", { name: "도구 연결" }).press("Enter");
+  assert.deepEqual(await page.locator(".flr button").evaluateAll(steps => steps.map(e => [e.getAttribute("aria-current"), e.disabled])), [["step", false], [null, true], [null, true]], "단계 되돌아가기");
+  assert.deepEqual(await page.evaluate(() => { const e = document.createElement("div"); e.innerHTML = C.flow(J.J05.flow, 3); return [e.firstChild.className.trim(), e.querySelectorAll("li>.wh").length, e.querySelectorAll("button").length]; }), ["flw", 5, 0], "맡은 이가 있는 흐름");
+  assert.deepEqual(errors, []);
+  await page.close();
+};
+
 const groups = {
   v2Rubric: async () => {
     const errors = [];
@@ -3403,6 +3424,7 @@ const groups = {
   tiers: async () => `폭에 따른 틀 ${await sum(tierViews.map(tiers))}번 확인, 세 단·두 단·한 단, 서랍, 옆 칸 접고 되돌리기, 넘침 0px, 공통 입력창에만 안쪽 선 1px`,
   lists: async () => { await Promise.all([listStates(0), listStates(1)]); return "왼쪽 목록 상태와 부품 강조 통과"; },
   suggestions: async () => { await suggestions(); return "추천 문구 통과"; },
+  common: async () => { await Promise.all([commonParts(0), commonParts(1)]); return "함께 쓰는 기본 조각 통과"; },
   load: async () => { await Promise.all([...devices.map(firstLoad), widened()]); return "막 연 화면 통과"; },
 };
 

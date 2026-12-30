@@ -171,6 +171,7 @@ pub struct Batch2State {
     pub provider_login_sessions: Arc<crate::provider_login_sessions::ProviderLoginSessionManager>,
     pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
     pub usage_cache: Arc<crate::account_auth_runtime::UsageQueryCache>,
+    pub github_connection: Arc<crate::github_gh::ConnectionDisplayCache>,
     pub active_account_turns: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     pub logging_out_accounts: Arc<Mutex<std::collections::HashSet<String>>>,
     account_op_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -517,6 +518,41 @@ impl Batch2State {
             }
         }
         cleanup.retry_after = Some(Instant::now() + Duration::from_secs(5));
+    }
+
+    pub fn defer_expired_revoked_cleanup_ids(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.defer_revoked_cleanup_ids(ids.iter().cloned());
+        let mut pending = self
+            .pending_expired_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in ids {
+            pending.remove(id);
+        }
+    }
+
+    pub fn has_pending_expired_or_revoked_cleanup(&self, respect_backoff: bool) -> bool {
+        let now = Instant::now();
+        if let Ok(mut sessions) = self.mobile_sessions.lock() {
+            self.prune_expired_sessions_locked(&mut sessions, now);
+        }
+        let has_expired = !self
+            .pending_expired_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty();
+        if has_expired {
+            return true;
+        }
+        let cleanup = self
+            .pending_revoked_cleanup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !cleanup.ids.is_empty()
+            && (!respect_backoff || cleanup.retry_after.is_none_or(|until| now >= until))
     }
 
     pub fn clear_all_revoked_cleanup(&self) {

@@ -42,7 +42,12 @@ async function expectNoHorizontalOverflow(page: Page, label: string) {
   }
 }
 
-async function expectHeaderHealthy(page: Page, label: string, checkBotTitle: boolean) {
+async function expectHeaderHealthy(
+  page: Page,
+  label: string,
+  checkBotTitle: boolean,
+  estopActive = false,
+) {
   for (const width of [768, 1024, 1280, 1440] as const) {
     await page.setViewportSize({ width, height: 900 });
     await page.waitForTimeout(80);
@@ -70,7 +75,7 @@ async function expectHeaderHealthy(page: Page, label: string, checkBotTitle: boo
       };
     }, checkBotTitle);
     expect(metrics.hasActions, `${label} actions visible @${width}`).toBe(true);
-    expect(metrics.hasStatusBar, `${label} statusBar visible @${width}`).toBe(true);
+    expect(metrics.hasStatusBar, `${label} statusBar visible @${width}`).toBe(estopActive);
     expect(metrics.overlaps, `${label} actions/statusBar overlap @${width}`).toBe(false);
     if (checkBotTitle) {
       expect(
@@ -202,7 +207,7 @@ test("Nara bots flow: list -> pick bot -> chat -> change permission -> back to l
 
   await api(page, "POST", "/bots/estop", { active: true, reason: "e2e-header-check" });
   await expect(page.getByTestId("ambient-estop-latched")).toBeVisible();
-  await expectHeaderHealthy(page, "bot detail estop", true);
+  await expectHeaderHealthy(page, "bot detail estop", true, true);
   await api(page, "POST", "/bots/estop", { active: false, reason: "e2e-header-check-done" });
 
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -213,7 +218,7 @@ test("Nara bots flow: list -> pick bot -> chat -> change permission -> back to l
 
   await api(page, "POST", "/bots/estop", { active: true, reason: "e2e-list-estop-check" });
   await expect(page.getByTestId("ambient-estop-latched")).toBeVisible();
-  await expectHeaderHealthy(page, "bots list estop", false);
+  await expectHeaderHealthy(page, "bots list estop", false, true);
   await api(page, "POST", "/bots/estop", { active: false, reason: "e2e-list-estop-check-done" });
 });
 

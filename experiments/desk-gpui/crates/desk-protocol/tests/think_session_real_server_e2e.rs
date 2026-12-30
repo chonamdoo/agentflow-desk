@@ -495,15 +495,33 @@ fn build_fake_claude_script(root: &Path) -> String {
          LOG_DIR=\"{r}/logs\"\n\
          FAIL_MARKER=\"{r}/logs/fail_acc_c1_once\"\n\
          MCP_SEEN=0\n\
+         SECRET_MCP_SEEN=0\n\
          STRICT_MCP=0\n\
          APPEND_PROMPT=\"\"\n\
          while [ \"$#\" -gt 0 ]; do\n\
            case \"$1\" in\n\
              --mcp-config)\n\
-               MCP_SEEN=1\n\
                shift\n\
                if [ \"$#\" -gt 0 ]; then\n\
+                 CFG_PATH=\"$1\"\n\
+                 CFG_MATCH=\"\"\n\
+                 CFG_LINES=\"\"\n\
+                 case \"$CFG_PATH\" in\n\
+                   */afdesk-secret-request-mcp-*.json)\n\
+                     if [ -f \"$CFG_PATH\" ]; then\n\
+                       CFG_MATCH=$(sed -n 's/^{{\"mcpServers\":{{\"afdesk_secret\":{{\"headers\":{{\"Authorization\":\"Bearer [0-9a-f][0-9a-f]*\"}},\"type\":\"http\",\"url\":\"http:\\/\\/127\\.0\\.0\\.1:[0-9][0-9]*\\/[^\",\\{{}}]*\"}}}}}}$/SECRET_ONLY/p' \"$CFG_PATH\")\n\
+                       CFG_LINES=$(sed -n '$=' \"$CFG_PATH\")\n\
+                     fi\n\
+                     ;;\n\
+                 esac\n\
+                 if [ \"$CFG_LINES\" = \"1\" ] && [ \"$CFG_MATCH\" = \"SECRET_ONLY\" ]; then\n\
+                   SECRET_MCP_SEEN=1\n\
+                 else\n\
+                   MCP_SEEN=1\n\
+                 fi\n\
                  shift\n\
+               else\n\
+                 MCP_SEEN=1\n\
                fi\n\
                ;;\n\
              --strict-mcp-config)\n\
@@ -528,7 +546,7 @@ fn build_fake_claude_script(root: &Path) -> String {
          fi\n\
          N=$((N + 1))\n\
          printf '%s' \"$N\" > \"$COUNT_FILE\"\n\
-         printf 'MCP_SEEN=%s\\nSTRICT_MCP=%s\\nCLAUDE_CONFIG_DIR=%s\\n%s\\n' \"$MCP_SEEN\" \"$STRICT_MCP\" \"${{CLAUDE_CONFIG_DIR:-}}\" \"$APPEND_PROMPT\" > \"$LOG_DIR/call-$N.log\"\n\
+         printf 'MCP_SEEN=%s\\nSECRET_MCP_SEEN=%s\\nSTRICT_MCP=%s\\nCLAUDE_CONFIG_DIR=%s\\n%s\\n' \"$MCP_SEEN\" \"$SECRET_MCP_SEEN\" \"$STRICT_MCP\" \"${{CLAUDE_CONFIG_DIR:-}}\" \"$APPEND_PROMPT\" > \"$LOG_DIR/call-$N.log\"\n\
          if [ -f \"$FAIL_MARKER\" ]; then\n\
            case \"${{CLAUDE_CONFIG_DIR:-}}\" in\n\
              *acc-c1*)\n\
@@ -623,7 +641,14 @@ async fn think_session_real_server_subprocesses_deliver_instructions_reload_and_
     );
 
     let call1 = read_call_log(&probe_root, 1);
-    assert!(call1.contains("MCP_SEEN=0"), "call1={call1}");
+    assert!(
+        call1.lines().any(|line| line == "MCP_SEEN=0"),
+        "call1={call1}"
+    );
+    assert!(
+        call1.lines().any(|line| line == "SECRET_MCP_SEEN=1"),
+        "call1={call1}"
+    );
     assert!(call1.contains("STRICT_MCP=1"), "call1={call1}");
     assert!(call1.contains("Everyday Thinking Studio"), "call1={call1}");
     assert!(call1.contains("Session mode: ideation."), "call1={call1}");
@@ -770,7 +795,11 @@ async fn think_session_real_server_subprocesses_deliver_instructions_reload_and_
     let call3 = read_call_log(&probe_root, 3);
     assert!(call3.contains("acc-c2"), "call3={call3}");
     for log in [&call2, &call3] {
-        assert!(log.contains("MCP_SEEN=0"), "log={log}");
+        assert!(log.lines().any(|line| line == "MCP_SEEN=0"), "log={log}");
+        assert!(
+            log.lines().any(|line| line == "SECRET_MCP_SEEN=1"),
+            "log={log}"
+        );
         assert!(log.contains("STRICT_MCP=1"), "log={log}");
         assert!(log.contains("Everyday Thinking Studio"), "log={log}");
         assert!(log.contains("Session mode: doc."), "log={log}");
@@ -825,7 +854,10 @@ async fn think_session_real_server_subprocesses_deliver_instructions_reload_and_
         )
     }));
     let call4 = read_call_log(&probe_root, 4);
-    assert!(call4.contains("MCP_SEEN=1"), "call4={call4}");
+    assert!(
+        call4.lines().any(|line| line == "MCP_SEEN=1"),
+        "call4={call4}"
+    );
     assert!(!call4.contains("Everyday Thinking Studio"), "call4={call4}");
 
     let (bad_srv_st, _) = send_request(
@@ -978,6 +1010,9 @@ async fn live_surface_rest_and_ws_match_real_server_contract() {
     };
 
     let (probe_root, _probe_guard) = RealServerSubprocess::prepare_root();
+    let fake_adb = probe_root.join("bin/adb");
+    fs::write(&fake_adb, "#!/bin/sh\nexit 1\n").expect("write fake adb");
+    fs::set_permissions(&fake_adb, fs::Permissions::from_mode(0o755)).expect("chmod fake adb");
     let srv = RealServerSubprocess::spawn_at(&probe_root, "live-surface").await;
     let http = make_http_client();
     let client = DeskClient::new(DeskConfig::new(srv.base_url(), TEST_TOKEN).expect("DeskConfig"))

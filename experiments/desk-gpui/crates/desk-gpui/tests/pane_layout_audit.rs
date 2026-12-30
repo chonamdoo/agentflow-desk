@@ -33,9 +33,9 @@ use desk_protocol::{
     ScheduleUpcomingItem, SessionWorkItem,
 };
 use gpui::{
-    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity, IntoElement,
-    ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point,
-    px, size,
+    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds,
+    WindowOptions, canvas, div, point, px, size,
 };
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
@@ -75,7 +75,7 @@ use crate::schedule_pane::{
     CalendarAvailability, SchedulePane, SchedulePaneCallbacks, ScheduleViewMode,
 };
 use crate::settings_pane::{SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab};
-use crate::setup_view::{SetupViewState, render_setup_body_observed};
+use crate::setup_view::{SetupViewState, render_onboarding};
 use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane, StudiosThinkTab};
 use crate::surface_state::{PinnedAbortEntry, RequestBanner};
 use crate::task_pane::{
@@ -3196,6 +3196,9 @@ fn measure_task_pane(
         is_primary: false,
         permission_hint: perm.map(str::to_string),
         avatar_seed: Some(id.to_string()),
+        approval_mode: None,
+        autonomy_level: 0,
+        archived: false,
     })
     .collect();
     let sample_rooms: Vec<RoomSidebarItem> = vec![
@@ -3404,6 +3407,8 @@ const SIDEBAR_FOOTER_REQUIRED_KEYS: [&str; 2] = ["sidebar-footer-tools", "sideba
 
 const SIDEBAR_FOOTER_OPTIONAL_KEY: &str = "sidebar-footer-usage";
 
+const SIDEBAR_SCROLL_ROOM_COUNT: usize = 14;
+
 fn sidebar_scroll_fixture(pane: &mut TaskListPane) {
     pane.projects = (0..8)
         .map(|p| ProjectSidebarItem {
@@ -3439,9 +3444,12 @@ fn sidebar_scroll_fixture(pane: &mut TaskListPane) {
             is_primary: false,
             permission_hint: None,
             avatar_seed: Some(format!("b{b}")),
+            approval_mode: None,
+            autonomy_level: 0,
+            archived: false,
         })
         .collect();
-    pane.rooms = (0..8)
+    pane.rooms = (0..SIDEBAR_SCROLL_ROOM_COUNT)
         .map(|r| RoomSidebarItem {
             room_id: format!("r{r}"),
             name: format!("그룹 대화 {r}"),
@@ -3933,7 +3941,11 @@ fn check_sidebar_mode_switch(
 
     sidebar_reset(task_pane, cx);
     sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
-    sidebar_select(task_pane, cx, SidebarSelection::Room("r7".to_string()));
+    sidebar_select(
+        task_pane,
+        cx,
+        SidebarSelection::Room(format!("r{}", SIDEBAR_SCROLL_ROOM_COUNT - 1)),
+    );
     sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
     let shrunk = sidebar_draw(task_pane, probe, short_h, 4, window, cx);
     let room = shrunk.get("sidebar-room-last");
@@ -4040,7 +4052,11 @@ fn check_sidebar_reveal(
     let case = format!("sidebar_scroll reveal {SIDEBAR_W:.0}x900 ({theme:?})");
     sidebar_reset(task_pane, cx);
     let before = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
-    sidebar_select(task_pane, cx, SidebarSelection::Room("r7".to_string()));
+    sidebar_select(
+        task_pane,
+        cx,
+        SidebarSelection::Room(format!("r{}", SIDEBAR_SCROLL_ROOM_COUNT - 1)),
+    );
     let reveal_frame = sidebar_draw(task_pane, probe, 900.0, 1, window, cx);
     let after = sidebar_draw(task_pane, probe, 900.0, 2, window, cx);
     let room_before = before.get("sidebar-room-last");
@@ -4144,11 +4160,12 @@ fn check_sidebar_reveal(
 
     sidebar_reset(task_pane, cx);
     sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
-    sidebar_select(task_pane, cx, SidebarSelection::Room("r8".to_string()));
+    let late_room_id = format!("r{SIDEBAR_SCROLL_ROOM_COUNT}");
+    sidebar_select(task_pane, cx, SidebarSelection::Room(late_room_id.clone()));
     sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
     task_pane.update(cx, |pane, _| {
         let mut room = pane.rooms[0].clone();
-        room.room_id = "r8".to_string();
+        room.room_id = late_room_id.clone();
         room.name = "새 그룹 대화".to_string();
         pane.rooms.push(room);
     });
@@ -4170,7 +4187,7 @@ fn check_sidebar_reveal(
         ));
     }
     task_pane.update(cx, |pane, _| {
-        pane.rooms.retain(|room| room.room_id != "r8");
+        pane.rooms.retain(|room| room.room_id != late_room_id);
     });
 
     sidebar_reset(task_pane, cx);
@@ -4261,6 +4278,9 @@ fn sidebar_pinned_and_bot_fixture(pane: &mut TaskListPane) {
             is_primary: false,
             permission_hint: None,
             avatar_seed: Some("b-consent".to_string()),
+            approval_mode: None,
+            autonomy_level: 0,
+            archived: false,
         },
         BotSidebarItem {
             bot_id: "b-deposit".to_string(),
@@ -4272,6 +4292,9 @@ fn sidebar_pinned_and_bot_fixture(pane: &mut TaskListPane) {
             is_primary: false,
             permission_hint: None,
             avatar_seed: Some("b-deposit".to_string()),
+            approval_mode: None,
+            autonomy_level: 0,
+            archived: false,
         },
     ];
 }
@@ -7446,9 +7469,10 @@ fn measure_all_secondary_screens(
         }),
         ..Default::default()
     };
-    let setup_el = render_setup_body_observed(
+    let setup_el = render_onboarding(
         &setup_state,
         &setup_scroll,
+        size(px(pane_w), px(pane_h)),
         palette,
         |_| {},
         Some(Arc::clone(&setup_probe)),
@@ -8075,6 +8099,689 @@ fn measure_regular_thread_floating_dock(
     }
 }
 
+struct BotControlsAuditResult {
+    b1_window: gpui::AnyWindowHandle,
+    selected_bots: Arc<Mutex<Vec<String>>>,
+    kb_menu_window: gpui::AnyWindowHandle,
+    menu_actions: Arc<Mutex<Vec<crate::task_pane::BotMenuAction>>>,
+}
+
+fn measure_bot_controls(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) -> Option<BotControlsAuditResult> {
+    let make_task_pane = |cx: &mut App,
+                          on_select_bot: Arc<dyn Fn(String) + Send + Sync>,
+                          on_menu_action: Option<
+        Arc<dyn Fn(crate::task_pane::BotMenuAction, &mut App) + Send + Sync>,
+    >| {
+        cx.new(|cx| {
+            let callbacks = SidebarCallbacks {
+                on_select_session: Arc::new(|_| {}),
+                on_new_session: Arc::new(|| {}),
+                on_select_project: Arc::new(|_| {}),
+                on_select_project_task: Arc::new(|_, _| {}),
+                on_new_task_for_project: Arc::new(|_| {}),
+                on_delete_project: Arc::new(|_| {}),
+                on_delete_project_task: Arc::new(|_, _| {}),
+                on_discard_draft: Arc::new(|_| {}),
+                on_add_project: Arc::new(|| {}),
+                on_select_bot,
+                on_delete_bot: Arc::new(|_| {}),
+                on_select_room: Arc::new(|_| {}),
+                on_create_room: Arc::new(|| {}),
+                on_add_bot: Arc::new(|| {}),
+                on_select_home: Arc::new(|| {}),
+                on_select_confirm: Arc::new(|| {}),
+                on_select_connections: Arc::new(|| {}),
+                on_open_workflows: Arc::new(|| {}),
+                on_select_schedule: Arc::new(|| {}),
+                on_select_settings: Arc::new(|| {}),
+                on_open_web: Arc::new(|| {}),
+                on_toggle_theme: Arc::new(|| {}),
+                on_open_task_qa: Arc::new(|_| {}),
+            };
+            let mut pane = TaskListPane::new(cx, callbacks);
+            if let Some(handler) = on_menu_action {
+                pane.set_on_bot_menu_action(handler);
+            }
+            pane.bots = vec![
+                BotSidebarItem {
+                    bot_id: "bot-a".into(),
+                    title: "알파 봇".into(),
+                    working: false,
+                    needs_confirm: false,
+                    paused: false,
+                    estopped: false,
+                    is_primary: true,
+                    permission_hint: None,
+                    avatar_seed: None,
+                    approval_mode: Some("ask_every_time".into()),
+                    autonomy_level: 0,
+                    archived: false,
+                },
+                BotSidebarItem {
+                    bot_id: "bot-b".into(),
+                    title: "아주 긴 한글 이름 봇".into(),
+                    working: false,
+                    needs_confirm: false,
+                    paused: false,
+                    estopped: false,
+                    is_primary: false,
+                    permission_hint: None,
+                    avatar_seed: None,
+                    approval_mode: Some("auto_review".into()),
+                    autonomy_level: 1,
+                    archived: false,
+                },
+            ];
+            pane
+        })
+    };
+
+    #[cfg(not(feature = "gallery-observe"))]
+    let press_and_release = |_: &mut Window, _: &mut App, _: gpui::Point<Pixels>| {
+        panic!("pane_layout_audit requires gallery-observe for pointer input")
+    };
+    #[cfg(feature = "gallery-observe")]
+    let press_and_release = |win: &mut Window, cx: &mut App, position: gpui::Point<Pixels>| {
+        use gpui::{
+            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+        };
+        let modifiers = Modifiers::default();
+        win.observe_dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers,
+            }),
+            cx,
+        );
+        win.observe_dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        win.observe_dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+            }),
+            cx,
+        );
+    };
+
+    let selected_bots = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sel_for_cb = selected_bots.clone();
+    let task_pane = make_task_pane(
+        cx,
+        Arc::new(move |id| {
+            sel_for_cb.lock().expect("sel").push(id);
+        }),
+        None,
+    );
+
+    struct B1Host(Entity<TaskListPane>);
+    impl Render for B1Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.clone()
+        }
+    }
+    let _ = window.resize(size(px(400.0), px(380.0)));
+    let task_pane_for_b1 = task_pane.clone();
+    let b1_handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(400.0), px(380.0)),
+                ))),
+                show: false,
+                focus: true,
+                ..Default::default()
+            },
+            |w, cx| {
+                let tp = task_pane_for_b1.clone();
+                tp.update(cx, |pane, cx| {
+                    pane.open_bot_context_menu("bot-b".into(), point(px(170.0), px(220.0)), w, cx);
+                });
+                cx.new(|_| B1Host(tp))
+            },
+        )
+        .expect("b1 window");
+    let b1_any: gpui::AnyWindowHandle = b1_handle.into();
+    let b1_enter = catch_unwind(AssertUnwindSafe(|| {
+        b1_any
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                window.dispatch_keystroke(gpui::Keystroke::parse("enter").expect("enter"), cx);
+                window.draw(cx).clear();
+            })
+            .expect("b1 enter");
+    }));
+    match b1_enter {
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic");
+            failures.push(format!("B1 panic on Enter in bot context menu: {msg}"));
+        }
+        Ok(_) => {
+            println!("[bot_controls] B1 Enter dispatched without panic");
+        }
+    }
+    let tp_for_space = task_pane.clone();
+    let b1_space = catch_unwind(AssertUnwindSafe(|| {
+        b1_any
+            .update(cx, |_, window, cx| {
+                tp_for_space.update(cx, |pane, cx| {
+                    pane.open_bot_context_menu(
+                        "bot-b".into(),
+                        point(px(170.0), px(220.0)),
+                        window,
+                        cx,
+                    );
+                });
+                window.draw(cx).clear();
+                window.dispatch_keystroke(gpui::Keystroke::parse("space").expect("space"), cx);
+                window.draw(cx).clear();
+            })
+            .expect("b1 space");
+    }));
+    match b1_space {
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic");
+            failures.push(format!("B1 panic on Space in bot context menu: {msg}"));
+        }
+        Ok(_) => {
+            println!("[bot_controls] B1 Space dispatched without panic");
+        }
+    }
+
+    let menu_actions = Arc::new(Mutex::new(Vec::<crate::task_pane::BotMenuAction>::new()));
+    let act_for_cb = menu_actions.clone();
+    let kb_menu_pane = make_task_pane(
+        cx,
+        Arc::new(|_| {}),
+        Some(Arc::new(move |action, _| {
+            act_for_cb.lock().expect("act").push(action);
+        })),
+    );
+    let kb_menu_pane_for_open = kb_menu_pane.clone();
+    let kb_menu_win = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(400.0), px(380.0)),
+                ))),
+                show: false,
+                focus: true,
+                ..Default::default()
+            },
+            |w, cx| {
+                let tp = kb_menu_pane_for_open.clone();
+                tp.update(cx, |pane, cx| {
+                    pane.open_bot_context_menu("bot-b".into(), point(px(170.0), px(220.0)), w, cx);
+                });
+                cx.new(|_| B1Host(tp))
+            },
+        )
+        .expect("kb menu window");
+    let kb_menu_any: gpui::AnyWindowHandle = kb_menu_win.into();
+    kb_menu_any
+        .update(cx, |_, window, cx| {
+            window.draw(cx).clear();
+            for _ in 0..7 {
+                window.dispatch_keystroke(gpui::Keystroke::parse("down").expect("down"), cx);
+                window.draw(cx).clear();
+            }
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").expect("enter"), cx);
+            window.draw(cx).clear();
+        })
+        .expect("kb menu pause select");
+
+    struct M1Host {
+        task_pane: Entity<TaskListPane>,
+        palette: &'static ThemePalette,
+        win_w: f32,
+        win_h: f32,
+        sidebar_w: f32,
+        drawer_w: f32,
+        drawer_hit: Arc<Mutex<bool>>,
+    }
+    impl Render for M1Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let drawer_hit = self.drawer_hit.clone();
+            let mut root = div().relative().w(px(self.win_w)).h(px(self.win_h)).child(
+                div()
+                    .w(px(self.sidebar_w))
+                    .h_full()
+                    .overflow_hidden()
+                    .child(self.task_pane.clone()),
+            );
+            if self.drawer_w > 0.0 {
+                root = root.child(crate::wrap_narrow_sidebar_drawer(
+                    self.drawer_w,
+                    div()
+                        .id("audit-m1-drawer-blocker")
+                        .size_full()
+                        .occlude()
+                        .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
+                            *drawer_hit.lock().expect("dh") = true;
+                        })
+                        .into_any_element(),
+                    self.palette,
+                ));
+            }
+            if let Some(menu_overlay) = self.task_pane.update(cx, |pane, cx| {
+                pane.render_sidebar_context_menu(self.palette, window, cx)
+            }) {
+                root = root.child(crate::wrap_sidebar_context_menu_overlay(menu_overlay));
+            }
+            root
+        }
+    }
+
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        let palette = ThemePalette::for_mode(theme);
+        for (win_w, win_h, sidebar_w, click_x) in [
+            (900.0f32, 640.0f32, 248.0f32, 170.0f32),
+            (400.0f32, 380.0f32, 216.0f32, 170.0f32),
+        ] {
+            let drawer_w = if win_w < 860.0 {
+                crate::ui_components::nara::NaraDesktopTier::from_viewport(win_w, win_h)
+                    .sidebar_drawer_width(win_w)
+            } else {
+                0.0
+            };
+            let menu_probe = Arc::new(Mutex::new(None::<(Bounds<Pixels>, Bounds<Pixels>)>));
+            let drawer_hit = Arc::new(Mutex::new(false));
+            let m1_selected = Arc::new(Mutex::new(Vec::<String>::new()));
+            let m1_sel_cb = m1_selected.clone();
+            let m1_tp = make_task_pane(
+                cx,
+                Arc::new(move |id| {
+                    m1_sel_cb.lock().expect("m1_sel").push(id);
+                }),
+                None,
+            );
+            m1_tp.update(cx, |pane, _| {
+                pane.theme_mode = theme;
+                pane.external_context_menu = true;
+                pane.bot_menu_bounds_probe = Some(menu_probe.clone());
+            });
+            let tp_clone = m1_tp.clone();
+            let dh_clone = drawer_hit.clone();
+            let m1_win = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.0), px(0.0)),
+                            size(px(win_w), px(win_h)),
+                        ))),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    |w, cx| {
+                        tp_clone.update(cx, |pane, cx| {
+                            pane.open_bot_context_menu(
+                                "bot-b".into(),
+                                point(px(click_x), px(220.0)),
+                                w,
+                                cx,
+                            );
+                        });
+                        cx.new(|_| M1Host {
+                            task_pane: tp_clone,
+                            palette,
+                            win_w,
+                            win_h,
+                            sidebar_w,
+                            drawer_w,
+                            drawer_hit: dh_clone,
+                        })
+                    },
+                )
+                .expect("m1 window");
+            let m1_any: gpui::AnyWindowHandle = m1_win.into();
+            m1_any
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                    let (mb, clip) = menu_probe.lock().expect("mp").unwrap_or_default();
+                    println!(
+                        "[bot_controls] M1 root overlay {win_w:.0}x{win_h:.0} sidebar={sidebar_w:.0} drawer={drawer_w:.0} ({theme:?}): card=({:.1}..{:.1}, {:.1}..{:.1}) w={:.1} h={:.1} clip=({:.1}..{:.1}, {:.1}..{:.1})",
+                        px_f(mb.origin.x),
+                        right_of(mb),
+                        px_f(mb.origin.y),
+                        bottom_of(mb),
+                        px_f(mb.size.width),
+                        px_f(mb.size.height),
+                        px_f(clip.origin.x),
+                        right_of(clip),
+                        px_f(clip.origin.y),
+                        bottom_of(clip),
+                    );
+                    let expected_w = crate::theme::settings_layout::MENU_WIDTH.min(win_w - 16.0);
+                    if px_f(mb.size.width) + EPS < expected_w {
+                        failures.push(format!(
+                            "M1 root overlay {win_w:.0}x{win_h:.0} ({theme:?}): menu width {:.1} < expected {:.1}",
+                            px_f(mb.size.width),
+                            expected_w
+                        ));
+                    }
+                    if px_f(mb.origin.x) < 8.0 - EPS
+                        || right_of(mb) > win_w - 8.0 + EPS
+                        || px_f(mb.origin.y) < 8.0 - EPS
+                        || bottom_of(mb) > win_h - 8.0 + EPS
+                    {
+                        failures.push(format!(
+                            "M1 root overlay {win_w:.0}x{win_h:.0} ({theme:?}): menu out of viewport bounds"
+                        ));
+                    }
+                    if px_f(clip.origin.x) > px_f(mb.origin.x) + EPS
+                        || right_of(clip) + EPS < right_of(mb)
+                        || px_f(clip.origin.y) > px_f(mb.origin.y) + EPS
+                        || bottom_of(clip) + EPS < bottom_of(mb)
+                    {
+                        failures.push(format!(
+                            "M1 root overlay {win_w:.0}x{win_h:.0} ({theme:?}): menu clipped by mask"
+                        ));
+                    }
+                    if drawer_w > 0.0 {
+                        let click_pt = point(mb.origin.x + px(24.0), mb.origin.y + px(20.0));
+                        if px_f(click_pt.x) >= drawer_w {
+                            failures.push(format!(
+                                "M1 z-order {win_w:.0}x{win_h:.0} ({theme:?}): test point {:.1} outside drawer {:.1}",
+                                px_f(click_pt.x),
+                                drawer_w
+                            ));
+                        }
+                        press_and_release(window, cx, click_pt);
+                        window.draw(cx).clear();
+                        if *drawer_hit.lock().expect("dh") {
+                            failures.push(format!(
+                                "M1 z-order {win_w:.0}x{win_h:.0} ({theme:?}): narrow drawer blocked bot menu click"
+                            ));
+                        }
+                        if m1_selected.lock().expect("m1_sel").as_slice() != ["bot-b"] {
+                            failures.push(format!(
+                                "M1 z-order {win_w:.0}x{win_h:.0} ({theme:?}): expected menu click to select bot-b, got {:?}",
+                                *m1_selected.lock().expect("m1_sel")
+                            ));
+                        }
+                    }
+                    window.remove_window();
+                })
+                .expect("m1 draw");
+        }
+    }
+
+    struct M5Host {
+        palette: &'static ThemePalette,
+        confirm: crate::PendingDeleteConfirm,
+        focus: crate::ui_components::decision::DecisionFocus,
+        drawer_w: f32,
+        drawer_hit: Arc<Mutex<bool>>,
+        finished: Arc<Mutex<Vec<bool>>>,
+    }
+    impl M5Host {
+        fn finish(&mut self, confirm: bool, _: &mut Window, cx: &mut Context<Self>) {
+            self.finished.lock().expect("m5_fin").push(confirm);
+            cx.notify();
+        }
+    }
+    impl Render for M5Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let drawer_hit = self.drawer_hit.clone();
+            let mut root = div().relative().w(px(400.0)).h(px(380.0));
+            if self.drawer_w > 0.0 {
+                root = root.child(crate::wrap_narrow_sidebar_drawer(
+                    self.drawer_w,
+                    div()
+                        .id("audit-m5-drawer-blocker")
+                        .size_full()
+                        .occlude()
+                        .on_mouse_down(gpui::MouseButton::Left, move |_, _, _| {
+                            *drawer_hit.lock().expect("m5_dh") = true;
+                        })
+                        .into_any_element(),
+                    self.palette,
+                ));
+            }
+            root.child(crate::render_delete_confirm_modal(
+                &self.confirm,
+                &self.focus,
+                self.palette,
+                Self::finish,
+                window,
+                cx,
+            ))
+        }
+    }
+
+    let drawer_w_400 = crate::ui_components::nara::NaraDesktopTier::from_viewport(400.0, 380.0)
+        .sidebar_drawer_width(400.0);
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        let palette = ThemePalette::for_mode(theme);
+        let modal_probe = Arc::new(Mutex::new(
+            None::<crate::ui_components::decision::DecisionLayoutBounds>,
+        ));
+        let drawer_hit = Arc::new(Mutex::new(false));
+        let finished = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let mp = modal_probe.clone();
+        let dh = drawer_hit.clone();
+        let fin = finished.clone();
+        let m5_win = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(400.0), px(380.0)),
+                    ))),
+                    show: false,
+                    focus: true,
+                    ..Default::default()
+                },
+                |w, cx| {
+                    cx.new(|cx| {
+                        let mut focus = crate::ui_components::decision::DecisionFocus::new(cx, 0);
+                        focus.layout_probe = Some(mp);
+                        focus.root.focus(w);
+                        M5Host {
+                            palette,
+                            confirm: crate::PendingDeleteConfirm::Bot {
+                                bot_id: "bot-long".into(),
+                                bot_name: "아주아주 긴 한글 이름을 가진 임시 테스트 봇 확인용"
+                                    .into(),
+                            },
+                            focus,
+                            drawer_w: drawer_w_400,
+                            drawer_hit: dh,
+                            finished: fin,
+                        }
+                    })
+                },
+            )
+            .expect("m5 window");
+        let m5_any: gpui::AnyWindowHandle = m5_win.into();
+        m5_any
+            .update(cx, |_, window, cx| {
+                window.draw(cx).clear();
+                let b = modal_probe.lock().expect("mp").unwrap_or_default();
+                let cb = b.card;
+                let fb = b.footer;
+                let cancel_b = b.cancel;
+                let submit_b = b.submit;
+                let clip_b = b.clip;
+                println!(
+                    "[bot_controls] M5 modal 400x380 ({theme:?}): card={:.1}x{:.1} x=({:.1}..{:.1}) y=({:.1}..{:.1}) cancel_x=({:.1}..{:.1}) submit_b={:.1} drawer_w={drawer_w_400:.1}",
+                    px_f(cb.size.width),
+                    px_f(cb.size.height),
+                    px_f(cb.origin.x),
+                    right_of(cb),
+                    px_f(cb.origin.y),
+                    bottom_of(cb),
+                    px_f(cancel_b.origin.x),
+                    right_of(cancel_b),
+                    bottom_of(submit_b),
+                );
+                if px_f(cb.size.width) <= 0.0 || px_f(cb.size.height) <= 0.0 {
+                    failures.push(format!(
+                        "M5 modal 400x380 ({theme:?}): missing layout probe bounds"
+                    ));
+                }
+                if px_f(cb.size.width) > 352.0 + EPS {
+                    failures.push(format!(
+                        "M5 modal 400x380 ({theme:?}): card width {:.1} > available 352.0",
+                        px_f(cb.size.width)
+                    ));
+                }
+                if px_f(cb.size.height) > 332.0 + EPS {
+                    failures.push(format!(
+                        "M5 modal 400x380 ({theme:?}): card height {:.1} > available 332.0",
+                        px_f(cb.size.height)
+                    ));
+                }
+                if bottom_of(fb) > bottom_of(cb) + EPS
+                    || bottom_of(submit_b) > bottom_of(cb) + EPS
+                    || right_of(submit_b) > right_of(cb) + EPS
+                    || px_f(cancel_b.origin.x) < px_f(cb.origin.x) - EPS
+                {
+                    failures.push(format!(
+                        "M5 modal 400x380 ({theme:?}): footer/buttons clipped outside card"
+                    ));
+                }
+                if px_f(clip_b.origin.x) > px_f(cb.origin.x) + EPS
+                    || right_of(clip_b) + EPS < right_of(cb)
+                    || px_f(clip_b.origin.y) > px_f(cb.origin.y) + EPS
+                    || bottom_of(clip_b) + EPS < bottom_of(cb)
+                {
+                    failures.push(format!(
+                        "M5 modal 400x380 ({theme:?}): modal clipped by mask"
+                    ));
+                }
+                let cancel_pt = point(
+                    cancel_b.origin.x + px(px_f(cancel_b.size.width) * 0.5),
+                    cancel_b.origin.y + px(px_f(cancel_b.size.height) * 0.5),
+                );
+                if px_f(cancel_pt.x) >= drawer_w_400 {
+                    failures.push(format!(
+                        "M5 z-order 400x380 ({theme:?}): cancel center {:.1} outside drawer {:.1}",
+                        px_f(cancel_pt.x),
+                        drawer_w_400
+                    ));
+                }
+                press_and_release(window, cx, cancel_pt);
+                window.draw(cx).clear();
+                if *drawer_hit.lock().expect("m5_dh") {
+                    failures.push(format!(
+                        "M5 z-order 400x380 ({theme:?}): narrow drawer blocked confirm cancel click"
+                    ));
+                }
+                if finished.lock().expect("m5_fin").as_slice() != [false] {
+                    failures.push(format!(
+                        "M5 z-order 400x380 ({theme:?}): expected cancel click -> [false], got {:?}",
+                        *finished.lock().expect("m5_fin")
+                    ));
+                }
+                press_and_release(window, cx, point(px(4.0), px(4.0)));
+                if *drawer_hit.lock().expect("m5_dh")
+                    || finished.lock().expect("m5_fin").as_slice() != [false, false]
+                {
+                    failures.push(format!(
+                        "M5 scrim 400x380 ({theme:?}): outside click must only cancel"
+                    ));
+                }
+                window.remove_window();
+            })
+            .expect("m5 draw");
+    }
+
+    let kb_finished = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let kb_fin_cb = kb_finished.clone();
+    let kb_confirm_win = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(400.0), px(380.0)),
+                ))),
+                show: false,
+                focus: true,
+                ..Default::default()
+            },
+            |w, cx| {
+                cx.new(|cx| {
+                    let focus = crate::ui_components::decision::DecisionFocus::new(cx, 0);
+                    focus.root.focus(w);
+                    M5Host {
+                        palette: ThemePalette::for_mode(ThemeMode::Dark),
+                        confirm: crate::PendingDeleteConfirm::PauseBot {
+                            bot_id: "bot-b".into(),
+                            bot_name: "아주 긴 한글 이름 봇".into(),
+                        },
+                        focus,
+                        drawer_w: 0.0,
+                        drawer_hit: Arc::new(Mutex::new(false)),
+                        finished: kb_fin_cb,
+                    }
+                })
+            },
+        )
+        .expect("kb confirm window");
+    let kb_confirm_any: gpui::AnyWindowHandle = kb_confirm_win.into();
+    kb_confirm_any
+        .update(cx, |_, window, cx| {
+            window.draw(cx).clear();
+            window.dispatch_keystroke(gpui::Keystroke::parse("tab").expect("tab1"), cx);
+            window.draw(cx).clear();
+            window.dispatch_keystroke(gpui::Keystroke::parse("tab").expect("tab2"), cx);
+            window.draw(cx).clear();
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").expect("enter"), cx);
+            window.draw(cx).clear();
+            window.dispatch_keystroke(gpui::Keystroke::parse("tab").expect("tab3"), cx);
+            window.draw(cx).clear();
+            window.dispatch_keystroke(gpui::Keystroke::parse("tab").expect("tab4"), cx);
+            window.draw(cx).clear();
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").expect("enter2"), cx);
+            window.draw(cx).clear();
+            window.dispatch_keystroke(gpui::Keystroke::parse("escape").expect("esc"), cx);
+            window.draw(cx).clear();
+            window.remove_window();
+        })
+        .expect("kb confirm keys");
+    let kb_results = kb_finished.lock().expect("kb_fin").clone();
+    println!("[bot_controls] M1(R2) Decision keyboard results={kb_results:?}");
+    if kb_results != vec![true, false, false] {
+        failures.push(format!(
+            "M1(R2) Decision keyboard expected [true (Tab+Tab+Enter), false (cancel via Tab+Tab+Enter), false (Escape)], got {kb_results:?}"
+        ));
+    }
+
+    Some(BotControlsAuditResult {
+        b1_window: b1_any,
+        selected_bots,
+        kb_menu_window: kb_menu_any,
+        menu_actions,
+    })
+}
+
 fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     let mut failures = Vec::new();
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
@@ -8113,6 +8820,10 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
         measure_sidebar_scroll_regions(window, cx, theme, &mut failures);
     }
     if std::env::args().skip(1).any(|arg| arg == "sidebar_scroll") {
+        return failures;
+    }
+    let _ = measure_bot_controls(window, cx, &mut failures);
+    if std::env::args().skip(1).any(|arg| arg == "bot_controls") {
         return failures;
     }
     check_schedule_load_states(cx, &mut failures);
@@ -8190,6 +8901,12 @@ impl Render for AuditRoot {
                     }
                     return;
                 }
+                if std::env::args()
+                    .skip(1)
+                    .any(|arg| arg == "bot_controls_only")
+                {
+                    return;
+                }
                 let outcome = catch_unwind(AssertUnwindSafe(|| run_audit(window, cx)));
                 match outcome {
                     Ok(failures) if failures.is_empty() => {
@@ -8216,6 +8933,63 @@ impl Render for AuditRoot {
 
 pub fn run() {
     Application::new().run(|cx: &mut App| {
+        if std::env::args()
+            .skip(1)
+            .any(|arg| arg == "bot_controls_only")
+        {
+            let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
+            let handle = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| AuditRoot),
+                )
+                .expect("audit window");
+            let any: gpui::AnyWindowHandle = handle.into();
+            let mut failures = Vec::new();
+            let deferred_check = any
+                .update(cx, |_, window, cx| {
+                    measure_bot_controls(window, cx, &mut failures)
+                })
+                .expect("measure");
+            cx.defer(move |cx| {
+                if let Some(res) = deferred_check {
+                    let _keep = (res.b1_window, res.kb_menu_window);
+                    let sel = res.selected_bots.lock().expect("sel").clone();
+                    println!("[bot_controls] B1 deferred selected={sel:?}");
+                    if sel != vec!["bot-b".to_string(), "bot-b".to_string()] {
+                        failures.push(format!(
+                            "B1 deferred Enter/Space expected [bot-b, bot-b], got {sel:?}"
+                        ));
+                    }
+                    let actions = res.menu_actions.lock().expect("act").clone();
+                    println!("[bot_controls] M1(R2) deferred menu_actions={actions:?}");
+                    if actions
+                        != vec![crate::task_pane::BotMenuAction::RequestPause(
+                            "bot-b".to_string(),
+                        )]
+                    {
+                        failures.push(format!(
+                            "M1(R2) menu keyboard expected [RequestPause(bot-b)], got {actions:?}"
+                        ));
+                    }
+                }
+                if failures.is_empty() {
+                    println!("pane_layout_audit bot_controls_only: all checks passed");
+                    cx.quit();
+                } else {
+                    for f in &failures {
+                        eprintln!("FAIL: {f}");
+                    }
+                    std::process::exit(1);
+                }
+            });
+            return;
+        }
         let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
         if let Err(err) = cx.open_window(
             WindowOptions {

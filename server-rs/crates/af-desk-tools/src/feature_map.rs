@@ -329,6 +329,10 @@ pub fn collect_citable_web_testids(repo_root: &Path) -> BTreeSet<String> {
     found
 }
 
+fn is_ident_start_byte(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
 fn extract_first_quoted_arg(text: &str, fn_name: &str, predicate: fn(u8) -> bool) -> Vec<String> {
     let bytes = text.as_bytes();
     let fbytes = fn_name.as_bytes();
@@ -367,35 +371,107 @@ fn extract_first_quoted_arg(text: &str, fn_name: &str, predicate: fn(u8) -> bool
     out
 }
 
+fn extract_second_quoted_arg_after_ident(
+    text: &str,
+    fn_name: &str,
+    predicate: fn(u8) -> bool,
+) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let fbytes = fn_name.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    while pos + fbytes.len() <= bytes.len() {
+        let Some(rel) = text[pos..].find(fn_name) else {
+            break;
+        };
+        let start = pos + rel;
+        if is_word_boundary_before(bytes, start) {
+            let mut cur = skip_ascii_ws(bytes, start + fbytes.len());
+            if bytes.get(cur) == Some(&b'(') {
+                cur = skip_ascii_ws(bytes, cur + 1);
+                if bytes.get(cur).is_some_and(|b| is_ident_start_byte(*b)) {
+                    cur += 1;
+                    while cur < bytes.len() && is_ident_byte(bytes[cur]) {
+                        cur += 1;
+                    }
+                    cur = skip_ascii_ws(bytes, cur);
+                    if bytes.get(cur) == Some(&b',') {
+                        cur = skip_ascii_ws(bytes, cur + 1);
+                        if bytes.get(cur) == Some(&b'"') {
+                            cur += 1;
+                            let val_start = cur;
+                            while cur < bytes.len() && predicate(bytes[cur]) {
+                                cur += 1;
+                            }
+                            if cur > val_start && bytes.get(cur) == Some(&b'"') {
+                                let val_end = cur;
+                                cur = skip_ascii_ws(bytes, cur + 1);
+                                if bytes.get(cur) == Some(&b',') {
+                                    out.push(text[val_start..val_end].to_string());
+                                    pos = cur + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = start + 1;
+    }
+    out
+}
+
 pub fn collect_gpui_ids(repo_root: &Path) -> BTreeSet<String> {
-    const GPUI_ID_WRAPPERS: [&str; 7] = [
+    const GPUI_SOURCE_CRATES: [&str; 5] = [
+        "desk-gpui",
+        "desk-ui-kit",
+        "desk-pane-bots",
+        "desk-pane-chat",
+        "desk-pane-ops",
+    ];
+    const GPUI_ID_WRAPPERS: [&str; 13] = [
         "nara_header_tab",
         "render_work_item_draft_field",
         "render_toolbar_icon_button",
         "render_primary_sidebar_row",
+        "render_primary_sidebar_row_with_shortcut",
         "composer_chrome",
+        "composer_chrome_with_height",
         "render_bots_composer_chrome",
         "room_send_mode_button",
+        "context_menu_container",
+        "context_menu_scroll_container",
+        "context_menu_item_styled",
+        "render_page_button",
     ];
-    let gpui_root = repo_root
+    const GPUI_SECOND_ARG_ID_WRAPPERS: [&str; 2] = ["secondary_btn", "small_btn"];
+    let crates_root = repo_root
         .join("experiments")
         .join("desk-gpui")
-        .join("crates")
-        .join("desk-gpui")
-        .join("src");
+        .join("crates");
     let mut found = BTreeSet::new();
-    for path in walk_files_with_extension(&gpui_root, "rs") {
-        let rel = to_rel_posix(&path, &gpui_root);
-        if is_rust_test_file(&rel) {
-            continue;
-        }
-        let text = strip_rust_cfg_test(&read_text_lossy(&path));
-        for val in extract_quoted_after(&text, ".id(", false, ")", false, is_selector_byte) {
-            found.insert(val);
-        }
-        for wrapper in GPUI_ID_WRAPPERS {
-            for val in extract_first_quoted_arg(&text, wrapper, is_selector_byte) {
+    for crate_name in GPUI_SOURCE_CRATES {
+        let gpui_root = crates_root.join(crate_name).join("src");
+        for path in walk_files_with_extension(&gpui_root, "rs") {
+            let rel = to_rel_posix(&path, &gpui_root);
+            if is_rust_test_file(&rel) {
+                continue;
+            }
+            let text = strip_rust_cfg_test(&read_text_lossy(&path));
+            for val in extract_quoted_after(&text, ".id(", false, ")", false, is_selector_byte) {
                 found.insert(val);
+            }
+            for wrapper in GPUI_ID_WRAPPERS {
+                for val in extract_first_quoted_arg(&text, wrapper, is_selector_byte) {
+                    found.insert(val);
+                }
+            }
+            for wrapper in GPUI_SECOND_ARG_ID_WRAPPERS {
+                for val in extract_second_quoted_arg_after_ident(&text, wrapper, is_selector_byte) {
+                    found.insert(val);
+                }
             }
         }
     }
@@ -1582,27 +1658,102 @@ fn render(dynamic_id: &'static str) {
         palette,
         cx,
     );
+    render_primary_sidebar_row_with_shortcut(
+        "wrapper-sidebar-shortcut-id",
+        IconName::SquarePen,
+        "ignored-shortcut-label",
+        false,
+        None,
+        Some("cmd-n"),
+        palette,
+    );
+    context_menu_container("wrapper-context-menu-id", palette);
+    secondary_btn(palette, "wrapper-secondary-btn-id", "ignored-secondary-label", false, cb);
+    secondary_btn("not-ident-first", "ignored-after-str-secondary", "ignored", false, cb);
+    secondary_btn(palette, dynamic_id, "ignored-secondary-dyn-label", false, cb);
+    secondary_btn(palette, ("ignored-secondary-tuple", 0), "ignored", false, cb);
+    other_secondary_btn(palette, "wrong-secondary-prefix", "ignored", false, cb);
+    small_btn(palette, "wrapper-small-btn-id", "ignored-small-label", cb);
+    small_btn("not-ident-first", "ignored-after-str-small", "ignored", cb);
+    small_btn(palette, dynamic_id, "ignored-small-dyn-label", cb);
+    small_btn(palette, ("ignored-small-tuple", 0), "ignored", cb);
+    cli_small_btn(palette, "wrong-small-prefix", "ignored", cb);
 }
 #[cfg(test)]
 mod tests {
     fn t() {
         nara_header_tab("test-only-tab-id", "ignored", true, palette);
+        small_btn(palette, "test-only-small-btn", "ignored", cb);
     }
 }
 "#,
         )
         .expect("write");
 
+        let ui_kit_file =
+            root.join("experiments/desk-gpui/crates/desk-ui-kit/src/nara/shell_parts.rs");
+        fs::create_dir_all(ui_kit_file.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &ui_kit_file,
+            "fn f() { div().id(\"ui-kit-direct-id\"); }\n#[cfg(test)] mod tests { fn t() { div().id(\"ui-kit-test-id\"); } }\n",
+        )
+        .expect("write");
+
+        let pane_file = root.join("experiments/desk-gpui/crates/desk-pane-chat/src/lib.rs");
+        fs::create_dir_all(pane_file.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &pane_file,
+            "fn f() { div().id(\"pane-chat-direct-id\"); }\n",
+        )
+        .expect("write");
+
+        let protocol_file = root.join("experiments/desk-gpui/crates/desk-protocol/src/lib.rs");
+        fs::create_dir_all(protocol_file.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &protocol_file,
+            "fn f() { div().id(\"protocol-ignored-id\"); }\n",
+        )
+        .expect("write");
+
         let gpui_ids = collect_gpui_ids(root);
-        assert!(gpui_ids.contains("direct-gpui-id"));
-        assert!(gpui_ids.contains("wrapper-tab-id"));
-        assert!(gpui_ids.contains("wrapper-field-id"));
-        assert!(!gpui_ids.contains("not-an-id-label"));
-        assert!(!gpui_ids.contains("ignored-tab-label"));
-        assert!(!gpui_ids.contains("wrong-fn-id"));
-        assert!(!gpui_ids.contains("ignored-placeholder"));
-        assert!(!gpui_ids.contains("ignored-dynamic-placeholder"));
-        assert!(!gpui_ids.contains("wrong-method-id"));
-        assert!(!gpui_ids.contains("test-only-tab-id"));
+        for expected in [
+            "direct-gpui-id",
+            "wrapper-tab-id",
+            "wrapper-field-id",
+            "wrapper-sidebar-shortcut-id",
+            "wrapper-context-menu-id",
+            "wrapper-secondary-btn-id",
+            "wrapper-small-btn-id",
+            "ui-kit-direct-id",
+            "pane-chat-direct-id",
+        ] {
+            assert!(gpui_ids.contains(expected), "missing {expected}");
+        }
+        for unexpected in [
+            "not-an-id-label",
+            "ignored-tab-label",
+            "wrong-fn-id",
+            "ignored-placeholder",
+            "ignored-dynamic-placeholder",
+            "wrong-method-id",
+            "ignored-shortcut-label",
+            "ignored-secondary-label",
+            "not-ident-first",
+            "ignored-after-str-secondary",
+            "ignored-secondary-dyn-label",
+            "ignored-secondary-tuple",
+            "wrong-secondary-prefix",
+            "ignored-small-label",
+            "ignored-after-str-small",
+            "ignored-small-dyn-label",
+            "ignored-small-tuple",
+            "wrong-small-prefix",
+            "test-only-tab-id",
+            "test-only-small-btn",
+            "ui-kit-test-id",
+            "protocol-ignored-id",
+        ] {
+            assert!(!gpui_ids.contains(unexpected), "unexpected {unexpected}");
+        }
     }
 }

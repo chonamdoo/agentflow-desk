@@ -352,6 +352,10 @@ pub enum BackendMsg {
     HeartbeatAck,
     HeartbeatMissed,
     RealtimeConnectionChanged(ConnectionState),
+    RealtimeStartFailed {
+        connection: u64,
+        error: String,
+    },
     HostStatusLoaded {
         connection: u64,
         resync_epoch: u64,
@@ -396,6 +400,8 @@ pub enum BackendMsg {
     StateUpdated(Box<DeskState>),
     ConnectionSnapshotUpdated(u64, Box<DeskState>),
     StateError(String),
+    RoleDefaultsSaved,
+    RoleDefaultsFailed(String),
     RealtimeConnectionBound,
     RealtimeGapResynced,
     RealtimeResynced,
@@ -1770,6 +1776,7 @@ impl BackendMsg {
         matches!(
             self,
             Self::ThreadLoaded { .. }
+                | Self::RealtimeStartFailed { .. }
                 | Self::WorkItemsUpdated { .. }
                 | Self::WorkItemHistoryLoaded { .. }
                 | Self::HostResumeResult(_)
@@ -1934,6 +1941,10 @@ impl BackendMsg {
             | Self::OpenRenameAliasModal(generation, _)
             | Self::CloseAddAccountModal(generation)
             | Self::ServerReady { generation, .. }
+            | Self::RealtimeStartFailed {
+                connection: generation,
+                ..
+            }
             | Self::HostStatusLoaded {
                 connection: generation,
                 ..
@@ -6660,6 +6671,7 @@ impl BackendController {
                 }
                 Err(err) => Err(err.to_string()),
             };
+            let failed = result.is_err();
             let _ = tx
                 .send(BackendMsg::SessionPinUpdated {
                     session_id,
@@ -6669,6 +6681,10 @@ impl BackendController {
                     result,
                 })
                 .await;
+            if failed && rt_gen.load(Ordering::Acquire) == active_connection {
+                refresh_after_failed_edit(&client, &rt_slot, &ui_tx, (&rt_gen, active_connection))
+                    .await;
+            }
         });
     }
 
@@ -7133,9 +7149,10 @@ impl BackendController {
         model: Option<String>,
         effort: Option<String>,
     ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             return;
         };
+        let rt_gen = self.realtime_gen.clone();
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
@@ -7149,10 +7166,31 @@ impl BackendController {
                 }
             });
             if let Err(err) = client.patch_settings(&patch).await {
-                let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
+                let _ = tx
+                    .send(BackendMsg::Scoped {
+                        connection,
+                        msg: Box::new(BackendMsg::RoleDefaultsFailed(err.to_string())),
+                    })
+                    .await;
+                refresh_after_failed_edit(&client, &rt_slot, &tx, (&rt_gen, connection)).await;
                 return;
             }
-            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            let _ = tx
+                .send(BackendMsg::Scoped {
+                    connection,
+                    msg: Box::new(BackendMsg::RoleDefaultsSaved),
+                })
+                .await;
+            if rt_gen.load(Ordering::Acquire) == connection {
+                let _ = fetch_and_emit_snapshot(
+                    &client,
+                    &rt_slot,
+                    &tx,
+                    Some((&rt_gen, connection)),
+                    false,
+                )
+                .await;
+            }
         });
     }
 
@@ -8394,7 +8432,8 @@ impl BackendController {
                 .await
                 .map(Box::new)
                 .map_err(|e| e.to_string());
-            if res.is_ok() {
+            let failed = res.is_err();
+            if !failed {
                 refresh_connection_snapshot(
                     &client,
                     &rt_slot,
@@ -8413,16 +8452,21 @@ impl BackendController {
                     result: res,
                 })
                 .await;
+            if failed {
+                refresh_after_failed_edit(&client, &rt_slot, &tx, (&active_connection, connection))
+                    .await;
+            }
         });
     }
 
     pub fn patch_project_settings(&self, project_id: String, patch: ProjectSettingsPatch) {
-        let Some(client) = self.current_desk_client() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::ProjectSettingsPatched(Err(
                 "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
+        let rt_gen = self.realtime_gen.clone();
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
@@ -8430,10 +8474,14 @@ impl BackendController {
                 .patch_project_settings(&project_id, &patch)
                 .await
                 .map_err(|e| e.to_string());
-            if res.is_ok() {
+            let failed = res.is_err();
+            if !failed {
                 refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
             }
             let _ = tx.send(BackendMsg::ProjectSettingsPatched(res)).await;
+            if failed {
+                refresh_after_failed_edit(&client, &rt_slot, &tx, (&rt_gen, connection)).await;
+            }
         });
     }
 
@@ -16011,6 +16059,26 @@ async fn refresh_snapshot_and_emit(
     let _ = fetch_and_emit_snapshot(client, rt_slot, tx, None, false).await;
 }
 
+async fn refresh_after_failed_edit(
+    client: &DeskClient,
+    rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
+    tx: &async_channel::Sender<BackendMsg>,
+    (current, connection): (&AtomicU64, u64),
+) {
+    if current.load(Ordering::Acquire) != connection {
+        return;
+    }
+    let offline = rt_slot
+        .lock()
+        .expect("realtime slot")
+        .as_ref()
+        .is_some_and(|handle| handle.state().borrow().connection != ConnectionState::Open);
+    if !offline {
+        let scope = Some((current, connection));
+        let _ = fetch_and_emit_snapshot(client, rt_slot, tx, scope, false).await;
+    }
+}
+
 async fn refresh_resolved_inbox_and_emit(
     client: &DeskClient,
     generation: u64,
@@ -16546,7 +16614,12 @@ async fn start_realtime_with_policy(
                     continue;
                 }
                 if rt_gen.load(Ordering::Acquire) == expected_gen && !tx.is_closed() {
-                    let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
+                    let _ = tx
+                        .send(BackendMsg::RealtimeStartFailed {
+                            connection: expected_gen,
+                            error: err.to_string(),
+                        })
+                        .await;
                 }
                 return;
             }
@@ -19495,6 +19568,184 @@ mod tests {
     }
 
     #[test]
+    fn failed_optimistic_edits_refetch_snapshot_once_after_the_pending_mask_clears() {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(runtime.clone(), tx);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let client =
+                    DeskClient::new(DeskConfig::new(url, "t".repeat(32)).unwrap()).unwrap();
+                let connection =
+                    install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+                let snapshot = r#"{"seq":7,"runner":{"state":"connected"}}"#;
+                let fail = async |route: &str| {
+                    let socket = settings_http(&listener, route).await.0;
+                    settings_reply(socket, "500 Internal Server Error", "{}").await;
+                };
+                let serve_snapshot = async || {
+                    let socket = settings_http(&listener, "GET /api/snapshot").await.0;
+                    settings_reply(socket, "200 OK", snapshot).await;
+                };
+
+                backend.patch_settings_document(connection, serde_json::json!({}));
+                fail("PATCH /api/settings").await;
+                serve_snapshot().await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::SettingsDocumentLoaded {
+                        from_patch: true,
+                        result: Err(_),
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ConnectionSnapshotUpdated(c, _) if c == connection
+                ));
+
+                backend.set_session_pinned("s1".into(), true, connection, 1);
+                fail("PATCH /api/sessions/s1").await;
+                serve_snapshot().await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::SessionPinUpdated { result: Err(_), .. }
+                ));
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ConnectionSnapshotUpdated(c, _) if c == connection
+                ));
+
+                backend.update_role_provider_defaults("orchestrator", "codex".into(), None, None);
+                fail("PATCH /api/settings").await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::Scoped {
+                        connection: c,
+                        msg,
+                    } if c == connection && matches!(*msg, BackendMsg::RoleDefaultsFailed(_))
+                ));
+                serve_snapshot().await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ConnectionSnapshotUpdated(c, _) if c == connection
+                ));
+
+                backend.update_role_provider_defaults("orchestrator", "codex".into(), None, None);
+                let ok_patch = settings_http(&listener, "PATCH /api/settings").await.0;
+                settings_reply(ok_patch, "200 OK", "{}").await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::Scoped {
+                        connection: c,
+                        msg,
+                    } if c == connection && matches!(*msg, BackendMsg::RoleDefaultsSaved)
+                ));
+                serve_snapshot().await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ConnectionSnapshotUpdated(c, _) if c == connection
+                ));
+
+                backend.patch_project_settings("p1".into(), ProjectSettingsPatch::default());
+                fail("PATCH /api/projects/p1").await;
+                serve_snapshot().await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ProjectSettingsPatched(Err(_))
+                ));
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::ConnectionSnapshotUpdated(c, _) if c == connection
+                ));
+
+                let edit_home = || {
+                    backend.update_role_provider_defaults(
+                        "orchestrator",
+                        "codex".into(),
+                        None,
+                        None,
+                    )
+                };
+                let edit_project =
+                    || backend.patch_project_settings("p1".into(), ProjectSettingsPatch::default());
+                let edits: [(&dyn Fn(), &str); 2] = [
+                    (&edit_home, "PATCH /api/settings"),
+                    (&edit_project, "PATCH /api/projects/p1"),
+                ];
+                let switch_host =
+                    || install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+                for (edit, route) in edits {
+                    edit();
+                    let patch = settings_http(&listener, route).await.0;
+                    switch_host();
+                    settings_reply(patch, "500 Internal Server Error", "{}").await;
+                    rx.recv().await.unwrap();
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                            .await
+                            .is_err(),
+                        "{route}: a replaced connection must not refetch"
+                    );
+
+                    edit();
+                    fail(route).await;
+                    rx.recv().await.unwrap();
+                    let get = settings_http(&listener, "GET /api/snapshot").await.0;
+                    switch_host();
+                    settings_reply(get, "200 OK", snapshot).await;
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                            .await
+                            .is_err(),
+                        "{route}: a snapshot from a replaced connection must be dropped"
+                    );
+                }
+
+                let connection = switch_host();
+                let realtime = RealtimeClient::with_options(
+                    client.clone(),
+                    desk_protocol::RealtimeOptions {
+                        initial_backoff: Duration::from_secs(60),
+                        max_backoff: Duration::from_secs(60),
+                        ..Default::default()
+                    },
+                );
+                let (handle, ()) = tokio::join!(realtime.start(), serve_snapshot());
+                let handle = handle.unwrap();
+                let mut state = handle.state();
+                fail("GET /ws").await;
+                state
+                    .wait_for(|s| s.connection == ConnectionState::Disconnected)
+                    .await
+                    .unwrap();
+                *backend.realtime_slot.lock().unwrap() = Some(handle);
+                backend.patch_settings_document(connection, serde_json::json!({}));
+                fail("PATCH /api/settings").await;
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::SettingsDocumentLoaded { result: Err(_), .. }
+                ));
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                        .await
+                        .is_err(),
+                    "an offline desk must not refetch"
+                );
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    #[test]
     fn factory_stop_bypasses_pending_settings_get_patch_and_snapshot() {
         use crate::ui_components::factory_stop::{FactoryCommand, FactoryRequest};
         let runtime = Arc::new(
@@ -20468,8 +20719,11 @@ Idle: 2
 
         start_realtime_with_policy(client_401, rt_slot.clone(), rt_gen.clone(), 1, tx, policy)
             .await;
-        let msg = rx.recv().await.expect("StateError on 401");
-        assert!(matches!(msg, BackendMsg::StateError(_)));
+        let msg = rx.recv().await.expect("RealtimeStartFailed on 401");
+        assert!(matches!(
+            msg,
+            BackendMsg::RealtimeStartFailed { connection: 1, .. }
+        ));
         assert_eq!(calls_401.load(Ordering::SeqCst), 1);
         task_401.abort();
 
@@ -20487,8 +20741,11 @@ Idle: 2
         let err_msg = rx2
             .recv()
             .await
-            .expect("StateError after exhausted retries");
-        assert!(matches!(err_msg, BackendMsg::StateError(_)));
+            .expect("RealtimeStartFailed after exhausted retries");
+        assert!(matches!(
+            err_msg,
+            BackendMsg::RealtimeStartFailed { connection: 1, .. }
+        ));
         assert_eq!(calls_503.load(Ordering::SeqCst), 3);
         task_503.abort();
 
