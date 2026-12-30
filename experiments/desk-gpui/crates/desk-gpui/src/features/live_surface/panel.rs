@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::live_surface::{
     LiveSurfaceFrameHeader, LiveSurfaceKey, LiveSurfaceNormalizedPoint, LiveSurfacePauseReason,
@@ -16,7 +16,8 @@ use tokio::runtime::Runtime;
 use tokio::task::AbortHandle;
 
 use super::frame::{
-    LiveSurfaceFrame, map_bounds_point_to_normalized_with_rotation, map_scroll_delta_with_rotation,
+    LiveSurfaceFrame, build_capture_filename, map_bounds_point_to_normalized_with_rotation,
+    map_scroll_delta_with_rotation,
 };
 use super::state::{
     LiveSurfacePanelMode, LiveSurfaceViewState, surface_kind_label, surface_state_label,
@@ -46,6 +47,53 @@ enum PendingMirrorAction {
     OpenTextInput,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CaptureSnapshotGuard {
+    surface_id: String,
+    session_id: Option<String>,
+    connection_generation: u64,
+    stream_gen: u64,
+    frame_generation: u64,
+}
+
+fn validate_capture_start(
+    state: &LiveSurfaceViewState,
+    current_stream_gen: u64,
+    frame_surface_id: Option<&str>,
+    frame_stream_gen: u64,
+    frame_conn_gen: u64,
+    frame_generation: Option<u64>,
+) -> Option<CaptureSnapshotGuard> {
+    let surface_id = state.active_surface_id.as_deref()?;
+    if frame_surface_id != Some(surface_id)
+        || frame_stream_gen != current_stream_gen
+        || frame_conn_gen != state.connection_generation
+        || !state.can_capture_frame(frame_generation)
+    {
+        return None;
+    }
+    Some(CaptureSnapshotGuard {
+        surface_id: surface_id.to_owned(),
+        session_id: state.session_id.clone(),
+        connection_generation: state.connection_generation,
+        stream_gen: current_stream_gen,
+        frame_generation: frame_generation?,
+    })
+}
+
+fn can_complete_capture(
+    guard: &CaptureSnapshotGuard,
+    state: &LiveSurfaceViewState,
+    current_stream_gen: u64,
+) -> bool {
+    state.active_surface_id.as_deref() == Some(guard.surface_id.as_str())
+        && state.session_id == guard.session_id
+        && state.connection_generation == guard.connection_generation
+        && current_stream_gen == guard.stream_gen
+        && state.generation == guard.frame_generation
+        && state.can_capture_frame(Some(state.generation))
+}
+
 const DEVICE_TEXT_HINT: &str = "기기에 보낼 텍스트";
 const DEVICE_TEXT_HINT_EN: &str = "Text to send to the device";
 
@@ -62,6 +110,10 @@ pub struct LiveSurfacePanel {
     pub display_lang: NaraDisplayLang,
     pub state: LiveSurfaceViewState,
     frame: Option<LiveSurfaceFrame>,
+    frame_surface_id: Option<String>,
+    frame_stream_gen: u64,
+    frame_conn_gen: u64,
+    capture_feedback: Option<(String, bool)>,
     stream: Option<LiveSurfaceStream>,
     stream_task: Option<Task<()>>,
     connect_abort: Option<AbortHandle>,
@@ -102,6 +154,10 @@ impl LiveSurfacePanel {
             display_lang: NaraDisplayLang::Ko,
             state: LiveSurfaceViewState::default(),
             frame: None,
+            frame_surface_id: None,
+            frame_stream_gen: 0,
+            frame_conn_gen: 0,
+            capture_feedback: None,
             stream: None,
             stream_task: None,
             connect_abort: None,
@@ -233,6 +289,7 @@ impl LiveSurfacePanel {
         self.switch_menu_open = false;
         self.text_field_open = false;
         self.pending_control_action = None;
+        self.capture_feedback = None;
         self.state.text_notice = None;
         self.text_field
             .update(cx, |field, cx| field.set_text("", cx));
@@ -317,6 +374,7 @@ impl LiveSurfacePanel {
         self.switch_menu_open = false;
         self.clear_device_input_and_confirm(cx);
         self.teardown_stream(cx);
+        self.capture_feedback = None;
         self.state.error_message = None;
         self.state.dismiss();
         if let Some(callback) = self.on_collapse.clone() {
@@ -366,9 +424,141 @@ impl LiveSurfacePanel {
     }
 
     fn clear_frame(&mut self, cx: &mut App) {
+        self.frame_surface_id = None;
+        self.frame_stream_gen = 0;
+        self.frame_conn_gen = 0;
         if let Some(frame) = self.frame.take() {
             drop_frame_images(frame, cx);
         }
+    }
+
+    fn can_capture_active_frame(&self) -> bool {
+        validate_capture_start(
+            &self.state,
+            self.stream_gen,
+            self.frame_surface_id.as_deref(),
+            self.frame_stream_gen,
+            self.frame_conn_gen,
+            self.frame.as_ref().map(|frame| frame.generation),
+        )
+        .is_some()
+    }
+
+    fn capture_active_frame(&mut self, cx: &mut Context<Self>) {
+        let lang = self.display_lang;
+        let Some(guard) = validate_capture_start(
+            &self.state,
+            self.stream_gen,
+            self.frame_surface_id.as_deref(),
+            self.frame_stream_gen,
+            self.frame_conn_gen,
+            self.frame.as_ref().map(|frame| frame.generation),
+        ) else {
+            self.capture_feedback = Some((
+                lang.text(
+                    "현재 화면을 캡처할 수 없어요. 새 화면을 받은 뒤 다시 시도해 주세요.",
+                    "Can't capture the current screen. Wait for a new frame and try again.",
+                )
+                .to_owned(),
+                true,
+            ));
+            cx.notify();
+            return;
+        };
+        let Some(frame) = self.frame.as_ref() else {
+            return;
+        };
+        let bytes = frame.capture_bytes();
+        let display_name = self
+            .state
+            .active_surface()
+            .map(|surface| surface.display_name.as_str())
+            .unwrap_or("surface");
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0);
+        let suggested_name =
+            build_capture_filename(display_name, frame.capture_extension(), timestamp_ms);
+        let initial_dir = std::env::var_os("HOME")
+            .map(|home| std::path::PathBuf::from(home).join("Downloads"))
+            .filter(|path| path.is_dir())
+            .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+            .unwrap_or_else(std::env::temp_dir);
+        self.capture_feedback = None;
+        let rx = cx.prompt_for_new_path(&initial_dir, Some(suggested_name.as_str()));
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update(cx, |panel, cx| {
+                let lang = panel.display_lang;
+                match result {
+                    Ok(Ok(Some(dest))) => {
+                        if !can_complete_capture(&guard, &panel.state, panel.stream_gen) {
+                            panel.capture_feedback = Some((
+                                lang.text(
+                                    "화면 상태가 바뀌어 캡처를 저장하지 않았어요.",
+                                    "The screen changed, so the capture wasn't saved.",
+                                )
+                                .to_owned(),
+                                true,
+                            ));
+                            cx.notify();
+                            return;
+                        }
+                        match std::fs::write(&dest, bytes.as_ref()) {
+                            Ok(()) => {
+                                let file_name = dest
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or(suggested_name.as_str());
+                                panel.capture_feedback = Some((
+                                    lang_format!(
+                                        lang,
+                                        "화면을 저장했어요: {file_name}",
+                                        "Saved capture: {file_name}"
+                                    ),
+                                    false,
+                                ));
+                            }
+                            Err(err) => {
+                                panel.capture_feedback = Some((
+                                    lang_format!(
+                                        lang,
+                                        "캡처를 저장하지 못했어요: {err}",
+                                        "Couldn't save the capture: {err}"
+                                    ),
+                                    true,
+                                ));
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => {
+                        panel.capture_feedback = Some((
+                            lang_format!(
+                                lang,
+                                "캡처 저장 창을 열지 못했어요: {err}",
+                                "Couldn't open the save dialog: {err}"
+                            ),
+                            true,
+                        ));
+                    }
+                    Err(_) => {
+                        panel.capture_feedback = Some((
+                            lang.text(
+                                "캡처 저장 창이 닫혀 저장하지 못했어요.",
+                                "The save dialog closed before the capture was saved.",
+                            )
+                            .to_owned(),
+                            true,
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn stop_list_polling(&mut self) {
@@ -831,6 +1021,9 @@ impl LiveSurfacePanel {
                 panel.state.promote_live_on_frame();
                 panel.clear_frame(cx);
                 panel.frame = Some(decoded);
+                panel.frame_surface_id = Some(surface_id);
+                panel.frame_stream_gen = cur_stream_gen;
+                panel.frame_conn_gen = cur_conn_gen;
                 if let Some(stream) = &panel.stream {
                     let _ = stream.send_frame_ack(
                         header.generation,
@@ -857,6 +1050,7 @@ impl LiveSurfacePanel {
         self.switch_menu_open = false;
         if self.state.select_surface(&surface_id) {
             self.reconnect_attempts = 0;
+            self.capture_feedback = None;
             self.teardown_stream(cx);
             self.clear_device_input_and_confirm(cx);
             self.ensure_stream_connected(cx);
@@ -1451,8 +1645,9 @@ impl LiveSurfacePanel {
         let show_back = can_operate && self.state.supports_back_button();
         let show_home = can_operate && self.state.supports_home_button();
         let show_text = can_operate && self.state.actions.unicode_text;
+        let show_capture = self.can_capture_active_frame();
         let has_nav_group = show_back || show_home;
-        let has_tool_group = show_text;
+        let has_tool_group = show_text || show_capture;
         let is_expanded = can_expand && self.state.expanded;
 
         let switcher = if has_multiple_surfaces {
@@ -1709,6 +1904,19 @@ impl LiveSurfacePanel {
                         })),
                 )
             })
+            .when(show_capture, |row| {
+                row.child(
+                    icon_button("live-surface-capture", IconName::Camera, palette)
+                        .tooltip(crate::ui_components::build_room_hint_tooltip(
+                            lang.text("화면 캡처", "Capture screen"),
+                            palette,
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu_open = false;
+                            this.capture_active_frame(cx);
+                        })),
+                )
+            })
             .when(has_nav_group || has_tool_group, |row| {
                 row.child(
                     div()
@@ -1937,6 +2145,26 @@ impl LiveSurfacePanel {
                 .child(msg.clone())
         });
 
+        let capture_feedback_banner = self.capture_feedback.as_ref().map(|(msg, is_error)| {
+            let (border_color, text_color) = if *is_error {
+                (rgb(palette.failed), rgb(palette.failed))
+            } else {
+                (rgb(palette.border_subtle), rgb(palette.text_primary))
+            };
+            div()
+                .id("live-surface-capture-notice")
+                .w_full()
+                .flex_shrink_0()
+                .px(px(space::S3U))
+                .py(px(space::S1_5U))
+                .bg(rgb(palette.s2))
+                .border_b_1()
+                .border_color(border_color)
+                .text_size(px(type_scale::XS2))
+                .text_color(text_color)
+                .child(msg.clone())
+        });
+
         let delete_confirm_bar = self.state.confirm_delete_matches_active().then(|| {
             let name = self
                 .state
@@ -2153,6 +2381,7 @@ impl LiveSurfacePanel {
             .border_color(rgb(palette.line))
             .child(header)
             .when_some(error_banner, |el, banner| el.child(banner))
+            .when_some(capture_feedback_banner, |el, banner| el.child(banner))
             .when_some(delete_confirm_bar, |el, bar| el.child(bar))
             .child(viewport)
             .when_some(text_bar, |el, bar| el.child(bar))
@@ -2731,5 +2960,53 @@ mod tests {
             assert!(state.holds_local_control_lease);
             assert!(reconcile_pending_control_action(&state, &mut pending, is_ctrl).is_none());
         }
+    }
+
+    #[test]
+    fn capture_guard_rejects_stale_blocked_and_reconfigured_frames() {
+        use desk_protocol::live_surface::LIVE_SURFACE_ERROR_SENSITIVE_SCREEN;
+
+        let mut state = LiveSurfaceViewState {
+            capabilities: Some(sample_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        state.reset_for_session(Some("sess-1".to_owned()), 3);
+        state.apply_surface_list(
+            "sess-1",
+            3,
+            LiveSurfaceListResponse {
+                surfaces: vec![sample_surface("s1"), sample_surface("s2")],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        state.connected = true;
+        state.generation = 5;
+
+        let guard = validate_capture_start(&state, 9, Some("s1"), 9, 3, Some(5))
+            .expect("matching live frame should be capturable");
+        assert!(can_complete_capture(&guard, &state, 9));
+
+        assert!(validate_capture_start(&state, 9, Some("s1"), 9, 3, Some(4)).is_none());
+        assert!(validate_capture_start(&state, 9, Some("s2"), 9, 3, Some(5)).is_none());
+        assert!(validate_capture_start(&state, 10, Some("s1"), 9, 3, Some(5)).is_none());
+        assert!(validate_capture_start(&state, 9, Some("s1"), 9, 2, Some(5)).is_none());
+        assert!(validate_capture_start(&state, 9, Some("s1"), 9, 3, None).is_none());
+
+        state.generation = 6;
+        assert!(!can_complete_capture(&guard, &state, 9));
+
+        state.generation = 5;
+        state.reason_code = Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN.to_owned());
+        assert!(validate_capture_start(&state, 9, Some("s1"), 9, 3, Some(5)).is_none());
+        assert!(!can_complete_capture(&guard, &state, 9));
+
+        state.reason_code = None;
+        state.can_control = false;
+        assert!(validate_capture_start(&state, 9, Some("s1"), 9, 3, Some(5)).is_none());
+        assert!(!can_complete_capture(&guard, &state, 9));
+
+        state.can_control = true;
+        state.connected = false;
+        assert!(!can_complete_capture(&guard, &state, 9));
     }
 }
