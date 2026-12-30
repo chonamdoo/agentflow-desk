@@ -212,15 +212,17 @@ async function expectLockedAttachmentControl(page: Page, trigger: Locator, fileI
   }
 }
 
-async function expectLocked(page: Page) {
+async function expectLocked(page: Page, width = 1440) {
   const cards = page.getByTestId("bot-genui-mount");
-  for (const control of [
+  const mainControls = [
     composer(page),
     page.getByTestId("bot-run-submit-btn"),
     cards.getByRole("button", { name: /OptX/ }),
     cards.locator('[data-slot="genui-choice-confirm"]'),
     cards.locator('[data-slot="genui-form"] input'),
     cards.locator('[data-slot="genui-form"] button[type="submit"]'),
+  ];
+  const settingsControls = [
     page.getByTestId("edit-bot-avatar"),
     page.getByTestId("inspector-toggle-bot-state"),
     page.getByTestId("inspector-archive-bot"),
@@ -229,7 +231,31 @@ async function expectLocked(page: Page) {
     page.locator('[data-testid^="routine-edit-btn-"]'),
     page.locator('[data-testid^="routine-toggle-"]'),
     page.locator('[data-testid^="routine-delete-btn-"]'),
-  ]) {
+  ];
+  if (width < 1024) {
+    if (await page.getByTestId("bot-inspector").isVisible()) {
+      await page.getByTestId("toggle-inspector-btn").click();
+    }
+    for (const control of mainControls) {
+      await expect(control).toBeVisible();
+      await expect(control).toBeDisabled();
+    }
+    await expectLockedAttachmentControl(
+      page,
+      page.getByTestId("bot-attach-btn"),
+      page.getByTestId("bot-attach-input"),
+    );
+    await expect(notice(page)).toHaveText(SEND_REASON);
+    await openSettings(page);
+    for (const control of settingsControls) {
+      await expect(control).toBeVisible();
+      await expect(control).toBeDisabled();
+    }
+    await expect(page.getByTestId("inspector-view-only-notice")).toHaveText(CHANGE_REASON);
+    await expect(page.locator("body")).not.toContainText(RAW_REFUSAL);
+    return;
+  }
+  for (const control of [...mainControls, ...settingsControls]) {
     await expect(control).toBeVisible();
     await expect(control).toBeDisabled();
   }
@@ -254,11 +280,16 @@ for (const width of [1440, 390]) {
       const device = await openDevice(browser, request, setupResult, "mobile:readonly", width);
       const { page, writes, sent } = device;
       await device.open("idle");
-      await openSettings(page);
+      if (width >= 1024) {
+        await openSettings(page);
+      }
       await composer(page).fill("keep this text");
       await page.getByTestId("bot-run-submit-btn").click();
       await expect(notice(page)).toBeVisible();
-      await expectLocked(page);
+      await expectLocked(page, width);
+      if (width < 1024) {
+        await page.getByTestId("toggle-inspector-btn").click();
+      }
       await expectComposerValue(composer(page), "keep this text");
       expect(writes).toEqual(["POST /api/bots/idle/messages 403"]);
       expect(sent).toEqual(["POST /api/bots/idle/messages"]);

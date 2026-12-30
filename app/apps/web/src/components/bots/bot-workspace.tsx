@@ -839,6 +839,7 @@ function ActiveComposerVoiceSlot({
   stopWork,
   stopping,
   onVoiceSend,
+  stopDictationRef,
   children,
 }: {
   enabled: boolean;
@@ -850,6 +851,7 @@ function ActiveComposerVoiceSlot({
   stopWork?: () => void;
   stopping?: boolean;
   onVoiceSend?: () => void;
+  stopDictationRef?: RefObject<(() => void) | null>;
   children: (voice: { active: boolean; toolbar: ReactNode; button: ReactNode }) => ReactNode;
 }) {
   const dictationLanguage = useOptionalSnapshotData(
@@ -865,8 +867,13 @@ function ActiveComposerVoiceSlot({
     language: dictationLanguage,
   });
   const active = dictation.phase !== "idle";
+  const isListening = dictation.phase === "listening";
+  const stopDictation = dictation.stop;
   const requested = useRef<{ draftKey: string; epoch: number; text: string } | null>(null);
   useLayoutEffect(() => {
+    if (stopDictationRef) {
+      stopDictationRef.current = isListening ? () => stopDictation() : null;
+    }
     const request = requested.current;
     if (!request) return;
     if (
@@ -889,7 +896,18 @@ function ActiveComposerVoiceSlot({
     )
       return;
     onVoiceSend();
-  }, [active, baseText, busy, draftKey, enabled, epoch, onVoiceSend]);
+  }, [
+    active,
+    baseText,
+    busy,
+    draftKey,
+    enabled,
+    epoch,
+    isListening,
+    onVoiceSend,
+    stopDictation,
+    stopDictationRef,
+  ]);
 
   const toolbar = (
     <DictationToolbar
@@ -925,6 +943,16 @@ function ComposerVoiceSlot(props: Parameters<typeof ActiveComposerVoiceSlot>[0])
 function isPausedAllowedLocalCommand(prompt: string): boolean {
   const token = prompt.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? "";
   return token === "/status" || token === "/skills";
+}
+
+function isWideDesktopViewport(): boolean {
+  if (
+    typeof globalThis.window === "undefined" ||
+    typeof globalThis.window.matchMedia !== "function"
+  ) {
+    return true;
+  }
+  return globalThis.window.matchMedia("(min-width: 1024px)").matches;
 }
 
 const BOT_BUILTIN_SKILLS: ReadonlyArray<BotSlashEntry> = [
@@ -2074,6 +2102,10 @@ export function BotWorkspace({
     controlledRoomId ?? null,
   );
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const stopDictationRef = useRef<(() => void) | null>(null);
+  const stopDictationOnCompact = () => {
+    if (!isWideDesktopViewport()) stopDictationRef.current?.();
+  };
   const [msgContextMenu, setMsgContextMenu] = useState<BotMessageMenuTarget | null>(null);
   const openMessageMenu = (
     event: MouseEvent<HTMLElement>,
@@ -2089,6 +2121,7 @@ export function BotWorkspace({
     });
   const [inspectorTab, setInspectorTab] = useState<BotInspectorTab>("overview");
   const toggleInspectorFromMenu = () => {
+    if (!inspectorOpen) stopDictationOnCompact();
     flushSync(() => setInspectorOpen(!inspectorOpen));
     const panel = inspectorRef.current;
     if (panel) panel.scrollTop = 0;
@@ -2097,6 +2130,7 @@ export function BotWorkspace({
       ?.focus({ preventScroll: true });
   };
   const openBotSettings = (fromMenu = false) => {
+    stopDictationOnCompact();
     const focusAndScroll = () => {
       scrollInspectorTarget('[data-testid="inspector-toggle-bot-state"]');
       const panel = inspectorRef.current;
@@ -4818,8 +4852,12 @@ export function BotWorkspace({
     if (live?.text !== runPrompt || live.attachments !== botFiles) return;
     const commandToken = trimmed.split(/\s+/, 1)[0]?.toLowerCase() ?? "";
     if (commandToken === "/status") {
-      setInspectorOpen(true);
-      setInspectorTab("overview");
+      if (isWideDesktopViewport()) {
+        setInspectorOpen(true);
+        setInspectorTab("overview");
+      } else {
+        setInspectorOpen(false);
+      }
       setLocalCommandView({ kind: "status", botId: activeBot.botId });
       clearRunPromptInput();
       return;
@@ -5077,6 +5115,7 @@ export function BotWorkspace({
         <DropdownMenuItem
           className="md:hidden"
           onSelect={() => {
+            if (!isWideDesktopViewport()) setInspectorOpen(false);
             onBeforeOpenOverlay?.(() => messageSearchRef.current?.focusInput());
             messageSearchRef.current?.open();
           }}
@@ -5090,6 +5129,7 @@ export function BotWorkspace({
         ) : null}
         <DropdownMenuItem
           onSelect={() => {
+            stopDictationOnCompact();
             setInspectorOpen(true);
             setInspectorTab("permissions");
           }}
@@ -5099,6 +5139,7 @@ export function BotWorkspace({
         {activeBot.routines.length > 0 ? (
           <DropdownMenuItem
             onSelect={() => {
+              stopDictationOnCompact();
               setInspectorOpen(true);
               setInspectorTab("overview");
               setRoutinesDisclosureOpen(true);
@@ -5213,7 +5254,10 @@ export function BotWorkspace({
                   size="sm"
                   data-testid="toggle-inspector-btn"
                   aria-expanded={inspectorOpen}
-                  onClick={() => setInspectorOpen((prev) => !prev)}
+                  onClick={() => {
+                    if (!inspectorOpen) stopDictationOnCompact();
+                    setInspectorOpen((prev) => !prev);
+                  }}
                   className="shrink-0 whitespace-nowrap px-[var(--s2_5u)] max-md:min-h-[var(--sz-control-lg)]"
                 >
                   {inspectorOpen ? "설정 닫기" : "설정"}
@@ -5437,6 +5481,7 @@ export function BotWorkspace({
               return;
             }
             flushSync(() => {
+              stopDictationOnCompact();
               setInspectorOpen(true);
               setInspectorTab("overview");
             });
@@ -5444,6 +5489,7 @@ export function BotWorkspace({
           };
           const openRoutinesSetup = () => {
             flushSync(() => {
+              stopDictationOnCompact();
               setInspectorOpen(true);
               setInspectorTab("overview");
               setRoutinesDisclosureOpen(true);
@@ -5560,6 +5606,7 @@ export function BotWorkspace({
                     size="sm"
                     data-testid="bot-guidance-permissions-btn"
                     onClick={() => {
+                      stopDictationOnCompact();
                       setInspectorOpen(true);
                       setInspectorTab("permissions");
                     }}
@@ -6466,6 +6513,7 @@ export function BotWorkspace({
         <ComposerVoiceSlot
           enabled={!runPromptInputDisabled && Boolean(activeHandle) && canEditRunPrompt()}
           baseText={runPrompt}
+          stopDictationRef={stopDictationRef}
           draftKey={
             activeHandle
               ? `bot:${activeHandle.scopeKey}:${activeHandle.authEpoch}:${activeHandle.editGen}:${draftEpoch}`
