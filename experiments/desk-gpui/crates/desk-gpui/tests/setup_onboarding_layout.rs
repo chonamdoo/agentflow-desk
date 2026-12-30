@@ -17,8 +17,8 @@ use crate::bots_pane::LayoutProbe;
 use crate::provider_accounts_view::{
     ProviderAccountsViewState, render_provider_accounts_settings_observed,
 };
-use crate::setup_view::{SetupViewState, render_setup_body_observed};
-use crate::theme::{ThemeMode, ThemePalette, type_scale};
+use crate::setup_view::{SetupProject, SetupStep, SetupViewState, render_onboarding};
+use crate::theme::{ThemeMode, ThemePalette, space};
 
 fn intersects(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
     a.left() < b.right() && b.left() < a.right() && a.top() < b.bottom() && b.top() < a.bottom()
@@ -278,7 +278,7 @@ fn sample_setup_states() -> Vec<(&'static str, SetupViewState)> {
         status: Some(mixed_status.clone()),
         expanded_details: expanded_set,
         notice_message: Some("터미널에서 `claude login` 명령을 열었습니다.".to_string()),
-        error_message: Some("일시적인 네트워크 오류가 발생했습니다.".to_string()),
+        status_error: Some("일시적인 네트워크 오류가 발생했습니다.".to_string()),
         ..Default::default()
     };
 
@@ -371,7 +371,7 @@ fn sample_setup_states() -> Vec<(&'static str, SetupViewState)> {
         status: Some(ok_warning_error_korean),
         expanded_details: korean_expanded_set,
         notice_message: Some("명령을 클립보드에 복사했습니다. 좁은 창에서도 안내 배너가 카드 경계를 넘지 않고 줄바꿈되는지 확인합니다.".to_string()),
-        error_message: Some("네트워크 연결이 불안정하거나 원격 서버 응답이 지연되어 상태 확인에 일부 오류가 발생했습니다.".to_string()),
+        status_error: Some("네트워크 연결이 불안정하거나 원격 서버 응답이 지연되어 상태 확인에 일부 오류가 발생했습니다.".to_string()),
         ..Default::default()
     };
 
@@ -416,259 +416,119 @@ fn sample_setup_states() -> Vec<(&'static str, SetupViewState)> {
     ]
 }
 
+const WINDOWS: [(f32, f32); 4] = [
+    (400.0, 380.0),
+    (960.0, 720.0),
+    (1440.0, 900.0),
+    (1920.0, 1080.0),
+];
+
+fn onboarding_scenes() -> Vec<(&'static str, SetupViewState)> {
+    let mut scenes = sample_setup_states();
+    let project = SetupViewState {
+        step: SetupStep::Project,
+        ..Default::default()
+    };
+    scenes.push(("first_project", project.clone()));
+    scenes.push((
+        "existing_projects",
+        SetupViewState {
+            existing_projects: 3,
+            reopened: true,
+            ..project.clone()
+        },
+    ));
+    let mut failed = SetupViewState {
+        project: Some(SetupProject {
+            id: Some("map".to_string()),
+            name: "우리 동네 지도".to_string(),
+            path: "/Users/dev/Projects/우리 동네 지도".to_string(),
+        }),
+        ..project
+    };
+    failed.fail_save("설정을 저장하지 못했습니다. 설정 저장만 다시 시도하세요.".to_string());
+    scenes.push(("save_failed", failed));
+    scenes
+}
+
 fn measure_setup_scene(window: &mut Window, cx: &mut App) -> Result<usize, String> {
     let mut checked = 0usize;
-    for (scenario, state) in sample_setup_states() {
+    for (scenario, state) in onboarding_scenes() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let palette = ThemePalette::for_mode(mode);
-            for width in [420.0_f32, 520.0, 720.0, 1080.0, 1280.0] {
+            for (width, height) in WINDOWS {
+                let context = format!("{scenario}/{mode:?}@{width}x{height}");
                 let probe: LayoutProbe = Arc::default();
                 let scroll = ScrollHandle::new();
-                let body = render_setup_body_observed(
-                    &state,
-                    &scroll,
-                    palette,
-                    |_| {},
-                    Some(probe.clone()),
-                );
                 let mut root = div()
                     .w(px(width))
-                    .h(px(860.0))
-                    .flex()
-                    .flex_col()
-                    .child(body)
+                    .h(px(height))
+                    .child(render_onboarding(
+                        &state,
+                        &scroll,
+                        size(px(width), px(height)),
+                        ThemePalette::for_mode(mode),
+                        |_| {},
+                        Some(probe.clone()),
+                    ))
                     .into_any_element();
                 root.prepaint_as_root(
                     point(px(0.0), px(0.0)),
                     size(
                         AvailableSpace::Definite(px(width)),
-                        AvailableSpace::Definite(px(860.0)),
+                        AvailableSpace::Definite(px(height)),
                     ),
                     window,
                     cx,
                 );
                 let map = probe.lock().expect("probe lock");
-                let card = *map.get("setup-card-outer").ok_or_else(|| {
-                    format!("{scenario}/{mode:?}@{width}: missing setup-card-outer")
-                })?;
-                let first = *map.get("setup-card-first-child").ok_or_else(|| {
-                    format!("{scenario}/{mode:?}@{width}: missing setup-card-first-child")
-                })?;
-                let last = *map.get("setup-card-last-child").ok_or_else(|| {
-                    format!("{scenario}/{mode:?}@{width}: missing setup-card-last-child")
-                })?;
-
-                let top_pad: f32 = (first.top() - card.top()).into();
-                let bottom_pad: f32 = (card.bottom() - last.bottom()).into();
-                if (top_pad - bottom_pad).abs() > 1.5 {
+                let get = |key: &str| {
+                    map.get(key)
+                        .copied()
+                        .ok_or_else(|| format!("{context}: missing {key}"))
+                };
+                let frame = Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(height)));
+                let footer = get("page-footer")?;
+                let view = get("page-scroll")?;
+                let column = get("page-column")?;
+                check_within(&format!("{context} footer"), footer, frame)?;
+                if view.size.height < px(120.0) || view.bottom() > footer.top() + px(1.0) {
+                    return Err(format!("{context}: content {view:?} footer {footer:?}"));
+                }
+                for key in ["page-nav-start", "page-nav-end", "page-nav-primary"] {
+                    let button = get(key)?;
+                    check_within(&format!("{context} {key}"), button, footer)?;
+                }
+                let primary = get("page-nav-primary")?;
+                check_no_vertical_crush(&format!("{context} primary"), primary)?;
+                if intersects(primary, get("page-nav-end")?) {
+                    return Err(format!("{context}: footer buttons overlap"));
+                }
+                if column.left() < px(0.0) || column.right() > px(width) {
+                    return Err(format!("{context}: column overflows {column:?}"));
+                }
+                let content_height = column.size.height;
+                if content_height + px(1.0) < view.size.height
+                    && (column.center().y - view.center().y).abs() > px(space::S6U)
+                {
                     return Err(format!(
-                        "{scenario}/{mode:?}@{width}: asymmetric card padding top={top_pad:.2} bottom={bottom_pad:.2}"
+                        "{context}: short content is not centered {column:?}"
                     ));
                 }
-
-                let header_copy = *map
-                    .get("setup-header-copy")
-                    .ok_or("missing setup-header-copy")?;
-                let header_refresh = *map
-                    .get("setup-header-refresh")
-                    .ok_or("missing setup-header-refresh")?;
-                check_no_vertical_crush("setup-header-copy", header_copy)?;
-                check_no_vertical_crush("setup-header-refresh", header_refresh)?;
-                check_within("setup-header-copy", header_copy, card)?;
-                check_within("setup-header-refresh", header_refresh, card)?;
-                if intersects(header_copy, header_refresh) {
-                    return Err(format!(
-                        "{scenario}/{mode:?}@{width}: header copy and refresh button overlap"
-                    ));
-                }
-
-                let specs = state.setup_tool_specs();
-                let mut text_boxes = vec![header_copy];
-                for (idx, spec) in specs.iter().enumerate() {
-                    let (tk, bk, mck, mk, dk, dfk, dlk, ck, ak) = match idx {
-                        0 => (
-                            "setup-row-0-title",
-                            "setup-row-0-badge",
-                            "setup-row-0-meta-chip",
-                            "setup-row-0-message",
-                            "setup-row-0-details",
-                            "setup-row-0-details-first",
-                            "setup-row-0-details-last",
-                            "setup-row-0-cmd",
-                            "setup-row-0-actions",
-                        ),
-                        1 => (
-                            "setup-row-1-title",
-                            "setup-row-1-badge",
-                            "setup-row-1-meta-chip",
-                            "setup-row-1-message",
-                            "setup-row-1-details",
-                            "setup-row-1-details-first",
-                            "setup-row-1-details-last",
-                            "setup-row-1-cmd",
-                            "setup-row-1-actions",
-                        ),
-                        2 => (
-                            "setup-row-2-title",
-                            "setup-row-2-badge",
-                            "setup-row-2-meta-chip",
-                            "setup-row-2-message",
-                            "setup-row-2-details",
-                            "setup-row-2-details-first",
-                            "setup-row-2-details-last",
-                            "setup-row-2-cmd",
-                            "setup-row-2-actions",
-                        ),
-                        _ => (
-                            "setup-row-3-title",
-                            "setup-row-3-badge",
-                            "setup-row-3-meta-chip",
-                            "setup-row-3-message",
-                            "setup-row-3-details",
-                            "setup-row-3-details-first",
-                            "setup-row-3-details-last",
-                            "setup-row-3-cmd",
-                            "setup-row-3-actions",
-                        ),
-                    };
-                    let title = *map.get(tk).ok_or_else(|| format!("missing {tk}"))?;
-                    let badge = *map.get(bk).ok_or_else(|| format!("missing {bk}"))?;
-                    let msg = *map.get(mk).ok_or_else(|| format!("missing {mk}"))?;
-                    let cmd = *map.get(ck).ok_or_else(|| format!("missing {ck}"))?;
-                    let actions = *map.get(ak).ok_or_else(|| format!("missing {ak}"))?;
-
-                    text_boxes.push(title);
-                    text_boxes.push(cmd);
-
-                    check_no_vertical_crush(tk, title)?;
-                    check_no_vertical_crush(bk, badge)?;
-                    check_no_vertical_crush(mk, msg)?;
-                    check_no_vertical_crush(ck, cmd)?;
-                    check_no_vertical_crush(ak, actions)?;
-                    check_within(tk, title, card)?;
-                    check_within(bk, badge, card)?;
-                    check_within(mk, msg, card)?;
-                    check_within(ck, cmd, card)?;
-                    check_within(ak, actions, card)?;
-                    if intersects(title, badge) {
-                        return Err(format!("{scenario}/{mode:?}@{width}: {tk} overlaps {bk}"));
-                    }
-                    if intersects(cmd, actions) {
-                        return Err(format!("{scenario}/{mode:?}@{width}: {ck} overlaps {ak}"));
-                    }
-                    if let Some(chip) = map.get(mck).copied() {
-                        check_no_vertical_crush(mck, chip)?;
-                        check_within(mck, chip, card)?;
-                        if intersects(chip, badge) {
-                            return Err(format!(
-                                "{scenario}/{mode:?}@{width}: {mck} overlaps {bk}"
-                            ));
-                        }
-                        if scenario == "ok_warning_error_korean_wrap" {
-                            let cw: f32 = chip.size.width.into();
-                            let ch: f32 = chip.size.height.into();
-                            if idx == 0 {
-                                if width >= 720.0 {
-                                    if cw < 480.0 || ch > 22.0 {
-                                        return Err(format!(
-                                            "{scenario}/{mode:?}@{width}: {mck} prematurely clamped/wrapped at wide width ({cw:.1}x{ch:.1})"
-                                        ));
-                                    }
-                                } else if cw < 280.0 || ch <= 20.0 {
-                                    return Err(format!(
-                                        "{scenario}/{mode:?}@{width}: {mck} failed to wrap cleanly at narrow width ({cw:.1}x{ch:.1})"
-                                    ));
-                                }
-                            } else if idx == 1 && width >= 720.0 && (cw <= 220.0 || ch > 22.0) {
-                                return Err(format!(
-                                    "{scenario}/{mode:?}@{width}: {mck} prematurely clamped ({cw:.1}x{ch:.1})"
-                                ));
-                            }
+                for key in [
+                    "page-item-name",
+                    "page-item-action",
+                    "page-command-text",
+                    "page-command-actions",
+                ] {
+                    if let Some(bounds) = map.get(key).copied() {
+                        check_no_vertical_crush(&format!("{context} {key}"), bounds)?;
+                        if bounds.left() < column.left() - px(1.0)
+                            || bounds.right() > column.right() + px(1.0)
+                        {
+                            return Err(format!("{context}: {key} overflows {bounds:?}"));
                         }
                     }
-                    let expects_details = state.expanded_details.contains(&spec.id)
-                        && state
-                            .status
-                            .as_ref()
-                            .and_then(|s| s.check_by_id(&spec.id))
-                            .is_some_and(|c| c.detail.is_some() || !c.broken.is_empty());
-                    if expects_details {
-                        let details = *map
-                            .get(dk)
-                            .ok_or_else(|| format!("{scenario}/{mode:?}@{width}: missing {dk}"))?;
-                        check_no_vertical_crush(dk, details)?;
-                        check_within(dk, details, card)?;
-                        let df = *map
-                            .get(dfk)
-                            .ok_or_else(|| format!("{scenario}/{mode:?}@{width}: missing {dfk}"))?;
-                        let dl = *map
-                            .get(dlk)
-                            .ok_or_else(|| format!("{scenario}/{mode:?}@{width}: missing {dlk}"))?;
-                        check_no_vertical_crush(dfk, df)?;
-                        check_no_vertical_crush(dlk, dl)?;
-                        check_within(dfk, df, details)?;
-                        check_within(dlk, dl, details)?;
-                    }
                 }
-
-                if state.error_message.is_some() {
-                    let err_b = *map.get("setup-error-banner").ok_or_else(|| {
-                        format!("{scenario}/{mode:?}@{width}: missing setup-error-banner")
-                    })?;
-                    check_no_vertical_crush("setup-error-banner", err_b)?;
-                    check_within("setup-error-banner", err_b, card)?;
-                }
-                if state.notice_message.is_some() {
-                    let notice_b = *map.get("setup-notice-banner").ok_or_else(|| {
-                        format!("{scenario}/{mode:?}@{width}: missing setup-notice-banner")
-                    })?;
-                    check_no_vertical_crush("setup-notice-banner", notice_b)?;
-                    check_within("setup-notice-banner", notice_b, card)?;
-                }
-
-                let footer_summary = *map
-                    .get("setup-footer-summary")
-                    .ok_or("missing setup-footer-summary")?;
-                let footer_actions = *map
-                    .get("setup-footer-actions")
-                    .ok_or("missing setup-footer-actions")?;
-                check_no_vertical_crush("setup-footer-summary", footer_summary)?;
-                check_no_vertical_crush("setup-footer-actions", footer_actions)?;
-                check_within("setup-footer-summary", footer_summary, card)?;
-                check_within("setup-footer-actions", footer_actions, card)?;
-                if intersects(footer_summary, footer_actions) {
-                    return Err(format!(
-                        "{scenario}/{mode:?}@{width}: footer summary overlaps actions"
-                    ));
-                }
-                text_boxes.push(footer_summary);
-
-                let card_w: f32 = card.size.width.into();
-                let card_h: f32 = card.size.height.into();
-                let card_top: f32 = card.top().into();
-                let card_bottom: f32 = card.bottom().into();
-                let last_bottom: f32 = last.bottom().into();
-                let min_text_w = text_boxes
-                    .iter()
-                    .map(|b| f32::from(b.size.width))
-                    .fold(f32::INFINITY, f32::min);
-                let meta_w: f32 = map
-                    .get("setup-row-0-meta-chip")
-                    .map(|b| f32::from(b.size.width))
-                    .unwrap_or(0.0);
-                let msg0_h: f32 = map
-                    .get("setup-row-0-message")
-                    .map(|b| f32::from(b.size.height))
-                    .unwrap_or(0.0);
-                let details_w: f32 = map
-                    .get("setup-row-1-details")
-                    .or_else(|| map.get("setup-row-0-details"))
-                    .map(|b| f32::from(b.size.width))
-                    .unwrap_or(0.0);
-                println!(
-                    "setup_onboarding_layout {scenario}/{mode:?}@{width:.0}: card=[top={card_top:.1} bottom={card_bottom:.1} {card_w:.1}x{card_h:.1}] last_bottom={last_bottom:.1} pad_top={top_pad:.1} pad_bottom={bottom_pad:.1} delta={:.2} min_text_w={min_text_w:.1} meta_w={meta_w:.1} msg0_h={msg0_h:.1} details_w={details_w:.1}",
-                    (top_pad - bottom_pad).abs()
-                );
                 checked += 1;
             }
         }
@@ -836,7 +696,7 @@ fn measure_provider_login_box(window: &mut Window, cx: &mut App) -> Result<usize
                         if key == "acct-login-env-chip-1" {
                             let cw: f32 = chip.size.width.into();
                             let ch: f32 = chip.size.height.into();
-                            let single_line_max_h = type_scale::LH_XS3 * 1.8;
+                            let single_line_max_h = desk_ui_kit::theme::type_scale::LH_XS3 * 1.8;
                             if width >= 420.0 {
                                 let fills_row = cw >= f32::from(env_row.size.width) - 1.0;
                                 if cw < 270.0
@@ -890,196 +750,6 @@ fn measure_provider_login_box(window: &mut Window, cx: &mut App) -> Result<usize
     Ok(checked)
 }
 
-fn check_short_version_chip_single_line(
-    context: &str,
-    label: &str,
-    chip: Bounds<Pixels>,
-) -> Result<(), String> {
-    let cw: f32 = chip.size.width.into();
-    let ch: f32 = chip.size.height.into();
-    let max_single_line_h = type_scale::LH_XS3 * 1.8;
-    if ch > max_single_line_h {
-        return Err(format!(
-            "{context}: {label} wrapped past single-line height ({cw:.1}x{ch:.1}, max_h={max_single_line_h:.1})"
-        ));
-    }
-    if cw < 32.0 || cw <= ch {
-        return Err(format!(
-            "{context}: {label} lacked horizontal width for short version ({cw:.1}x{ch:.1})"
-        ));
-    }
-    Ok(())
-}
-
-fn unauthenticated_version_only_state() -> SetupViewState {
-    let status = SetupStatusResponse {
-        checked_at: Some("2026-12-21T10:00:00Z".to_string()),
-        setup_completed: false,
-        setup: None,
-        ready: false,
-        checks: vec![
-            SetupCheck {
-                id: "claude".to_string(),
-                label: "Claude Code".to_string(),
-                state: SetupCheckState::Missing,
-                installed: true,
-                version: Some("2.1.100".to_string()),
-                executable_path: Some("/usr/local/bin/claude".to_string()),
-                logged_in: Some(false),
-                auth_method: None,
-                account: None,
-                login_expires_at: None,
-                login_deferred_to_session: false,
-                message: "설치됨 · 로그인이 필요합니다.".to_string(),
-                detail: None,
-                broken: Vec::new(),
-                fix: Some(SetupCommand {
-                    kind: "login".to_string(),
-                    command: "claude login".to_string(),
-                    args: vec!["login".to_string()],
-                    hint: None,
-                    url: None,
-                }),
-                duration_ms: 24,
-            },
-            SetupCheck {
-                id: "codex".to_string(),
-                label: "Codex".to_string(),
-                state: SetupCheckState::Missing,
-                installed: true,
-                version: Some("0.42.0".to_string()),
-                executable_path: Some("/opt/homebrew/bin/codex".to_string()),
-                logged_in: Some(false),
-                auth_method: None,
-                account: None,
-                login_expires_at: None,
-                login_deferred_to_session: false,
-                message: "설치됨 · 로그인이 필요합니다.".to_string(),
-                detail: None,
-                broken: Vec::new(),
-                fix: Some(SetupCommand {
-                    kind: "login".to_string(),
-                    command: "codex login".to_string(),
-                    args: vec!["login".to_string()],
-                    hint: None,
-                    url: None,
-                }),
-                duration_ms: 18,
-            },
-            SetupCheck {
-                id: "agy".to_string(),
-                label: "Antigravity (agy)".to_string(),
-                state: SetupCheckState::Unknown,
-                installed: true,
-                version: None,
-                executable_path: Some("/usr/local/bin/agy".to_string()),
-                logged_in: None,
-                auth_method: None,
-                account: None,
-                login_expires_at: None,
-                login_deferred_to_session: true,
-                message: "세션 시작 시 확인".to_string(),
-                detail: None,
-                broken: Vec::new(),
-                fix: Some(SetupCommand {
-                    kind: "login".to_string(),
-                    command: "agy acp --login".to_string(),
-                    args: vec!["acp".to_string(), "--login".to_string()],
-                    hint: None,
-                    url: None,
-                }),
-                duration_ms: 5,
-            },
-        ],
-        warnings: Vec::new(),
-    };
-
-    SetupViewState {
-        registry: sample_registry(false),
-        status: Some(status),
-        ..Default::default()
-    }
-}
-
-fn measure_unauthenticated_version_only(window: &mut Window, cx: &mut App) -> Result<usize, String> {
-    let state = unauthenticated_version_only_state();
-    let mut checked = 0usize;
-    for mode in [ThemeMode::Dark, ThemeMode::Light] {
-        let palette = ThemePalette::for_mode(mode);
-        for width in [420.0_f32, 720.0, 1280.0] {
-            let context = format!("unauthenticated_version_only/{mode:?}@{width:.0}");
-            let probe: LayoutProbe = Arc::default();
-            let scroll = ScrollHandle::new();
-            let body =
-                render_setup_body_observed(&state, &scroll, palette, |_| {}, Some(probe.clone()));
-            let mut root = div()
-                .w(px(width))
-                .h(px(860.0))
-                .flex()
-                .flex_col()
-                .child(body)
-                .into_any_element();
-            root.prepaint_as_root(
-                point(px(0.0), px(0.0)),
-                size(
-                    AvailableSpace::Definite(px(width)),
-                    AvailableSpace::Definite(px(860.0)),
-                ),
-                window,
-                cx,
-            );
-            let map = probe.lock().expect("probe lock");
-            let card = *map
-                .get("setup-card-outer")
-                .ok_or_else(|| format!("{context}: missing setup-card-outer"))?;
-
-            for (chip_key, badge_key) in [
-                ("setup-row-0-meta-chip", "setup-row-0-badge"),
-                ("setup-row-1-meta-chip", "setup-row-1-badge"),
-            ] {
-                let chip = *map
-                    .get(chip_key)
-                    .ok_or_else(|| format!("{context}: missing {chip_key}"))?;
-                let badge = *map
-                    .get(badge_key)
-                    .ok_or_else(|| format!("{context}: missing {badge_key}"))?;
-                check_no_vertical_crush(chip_key, chip)?;
-                check_within(chip_key, chip, card)?;
-                if intersects(chip, badge) {
-                    return Err(format!("{context}: {chip_key} overlaps {badge_key}"));
-                }
-                check_short_version_chip_single_line(&context, chip_key, chip)?;
-            }
-
-            let footer_summary = *map
-                .get("setup-footer-summary")
-                .ok_or_else(|| format!("{context}: missing setup-footer-summary"))?;
-            let footer_actions = *map
-                .get("setup-footer-actions")
-                .ok_or_else(|| format!("{context}: missing setup-footer-actions"))?;
-            check_no_vertical_crush("setup-footer-summary", footer_summary)?;
-            check_no_vertical_crush("setup-footer-actions", footer_actions)?;
-            check_within("setup-footer-summary", footer_summary, card)?;
-            check_within("setup-footer-actions", footer_actions, card)?;
-            if intersects(footer_summary, footer_actions) {
-                return Err(format!("{context}: footer summary overlaps actions"));
-            }
-
-            let chip0 = map["setup-row-0-meta-chip"];
-            let chip1 = map["setup-row-1-meta-chip"];
-            let chip0_w: f32 = chip0.size.width.into();
-            let chip0_h: f32 = chip0.size.height.into();
-            let chip1_w: f32 = chip1.size.width.into();
-            let chip1_h: f32 = chip1.size.height.into();
-            println!(
-                "setup_unauth_version_layout {context}: chip0={chip0_w:.1}x{chip0_h:.1} chip1={chip1_w:.1}x{chip1_h:.1}"
-            );
-            checked += 1;
-        }
-    }
-    Ok(checked)
-}
-
 struct ProbeRoot;
 
 impl Render for ProbeRoot {
@@ -1089,7 +759,6 @@ impl Render for ProbeRoot {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     let login_res = measure_provider_login_box(window, cx);
                     let setup_res = measure_setup_scene(window, cx);
-                    let version_res = measure_unauthenticated_version_only(window, cx);
                     let mut errors = Vec::new();
                     let setup_checks = match setup_res {
                         Ok(n) => n,
@@ -1105,23 +774,16 @@ impl Render for ProbeRoot {
                             0
                         }
                     };
-                    let version_checks = match version_res {
-                        Ok(n) => n,
-                        Err(err) => {
-                            errors.push(format!("unauth_version={err}"));
-                            0
-                        }
-                    };
                     if errors.is_empty() {
-                        Ok((setup_checks, login_checks, version_checks))
+                        Ok((setup_checks, login_checks))
                     } else {
                         Err(errors.join(" | "))
                     }
                 }));
                 match outcome {
-                    Ok(Ok((setup_checks, login_checks, version_checks))) => {
+                    Ok(Ok((setup_checks, login_checks))) => {
                         println!(
-                            "setup_onboarding_layout: passed ({setup_checks} setup + {login_checks} login-box + {version_checks} unauth-version CoreText/Taffy checks)"
+                            "setup_onboarding_layout: passed ({setup_checks} setup + {login_checks} login-box CoreText/Taffy checks)"
                         );
                         std::process::exit(0);
                     }

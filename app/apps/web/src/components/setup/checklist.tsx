@@ -1,31 +1,51 @@
 import type { BrokenExecutableCode, SetupCheck, SetupStatus } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  Check,
-  Copy,
-  Download,
-  Loader2,
-  LogIn,
-  RefreshCw,
-  TriangleAlert,
-  Wrench,
-  X,
-} from "lucide-react";
-import { Fragment, useRef, useState } from "react";
+import { ChevronRight } from "lucide-react";
+import { Fragment, useId, useRef, useState } from "react";
 import { toast } from "sonner";
-import { Badge, Button, Card, Chip, CommandPill, DsIcon } from "@/components/ui/design-system";
+import {
+  NaraCommand,
+  NaraItem,
+  NaraList,
+  NaraMark,
+  type NaraMarkState,
+  NaraNote,
+} from "@/components/nara";
+import { Button, Chip } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
 import { copyWithFeedback } from "@/lib/copy";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { setupKey, useSetupStatus, useSnapshotData } from "@/lib/queries";
 import { isNeutralSetupCheck } from "@/lib/setup-compat";
-import { cn } from "@/lib/utils";
 import { ClaudeSupportRow } from "./claude-support";
-import { fixLabelKey, SetupFixDialog } from "./fix-dialog";
+import { SetupFixDialog } from "./fix-dialog";
 import { ProviderCliUpdateRow } from "./provider-cli-update-row";
 
-type RowState = SetupCheck["state"] | "checking";
-type MarkResult = "ok" | "no" | "warn" | "idle" | "skip";
+type ToolStatus =
+  | "ready"
+  | "deferred"
+  | "login"
+  | "check"
+  | "failed"
+  | "broken"
+  | "missing"
+  | "unknown"
+  | "checking";
+
+const STATUS_VIEW: Record<
+  ToolStatus,
+  { label: MessageKey; mark: NaraMarkState; tone?: "warning" | "failed" }
+> = {
+  ready: { label: "setup.status.ready", mark: "checked" },
+  deferred: { label: "setup.verifyOnSessionStart", mark: "empty" },
+  login: { label: "setup.status.login", mark: "warning", tone: "warning" },
+  check: { label: "setup.status.check", mark: "warning", tone: "warning" },
+  failed: { label: "setup.status.failed", mark: "failed", tone: "failed" },
+  broken: { label: "setup.status.broken", mark: "failed", tone: "failed" },
+  missing: { label: "setup.status.missing", mark: "empty" },
+  unknown: { label: "setup.statusUnknown", mark: "empty" },
+  checking: { label: "setup.checking", mark: "busy" },
+};
 
 const PENDING_TOOLS: { id: string; label: string }[] = [
   { id: "gh", label: "GitHub CLI" },
@@ -33,33 +53,23 @@ const PENDING_TOOLS: { id: string; label: string }[] = [
   { id: "node", label: "Node.js" },
 ];
 
-function markResult(state: RowState): MarkResult {
-  if (state === "checking" || state === "unknown") return "idle";
-  if (state === "ok") return "ok";
-  if (state === "warning") return "warn";
-  return "no";
+function toolStatus(check: SetupCheck | undefined, unavailable: boolean): ToolStatus {
+  if (unavailable) return "unknown";
+  if (!check) return "checking";
+  if (isBrokenInstall(check)) return "broken";
+  if (check.state === "ok") return "ready";
+  if (!check.installed) return "missing";
+  if (isNeutralSetupCheck(check)) return "deferred";
+  if (check.fix?.kind === "login") return "login";
+  return check.state === "error" ? "failed" : "check";
 }
 
-function StateIcon({ state }: { state: RowState }) {
-  const result = markResult(state);
-  return (
-    <span
-      className="mk shrink-0 transition-all duration-[var(--dur-2)] ease-[var(--e-spring)]"
-      data-r={result}
-    >
-      {state === "checking" ? (
-        <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-      ) : state === "unknown" ? (
-        <DsIcon name="info" size={14} />
-      ) : state === "ok" ? (
-        <Check className="size-4" strokeWidth={2.75} aria-hidden="true" />
-      ) : state === "warning" ? (
-        <TriangleAlert className="size-3.5" aria-hidden="true" />
-      ) : (
-        <X className="size-3.5" strokeWidth={2.75} aria-hidden="true" />
-      )}
-    </span>
-  );
+function actionLabel(status: ToolStatus, hasMore: boolean): MessageKey | null {
+  if (!hasMore) return null;
+  if (status === "login") return "setup.fix.login";
+  if (status === "broken") return "setup.fix.reinstall";
+  if (status === "missing") return "setup.fix.install";
+  return "setup.more";
 }
 
 const BROKEN_CODE_LABEL: Record<BrokenExecutableCode, MessageKey> = {
@@ -82,31 +92,24 @@ function CheckDetails({ check }: { check: SetupCheck }) {
   const broken = brokenCopies(check);
   if (broken.length === 0 && !check.detail) return null;
   return (
-    <details className="mt-1 text-2xs text-muted-foreground" data-testid="check-details">
-      <summary className="cursor-pointer select-none">{t("setup.details")}</summary>
+    <div className="t-2xs min-w-0 text-muted-foreground" data-testid="check-details">
       {broken.length > 0 && (
         <>
-          <p className="mt-1 break-words" data-testid="check-broken-guide">
+          <p className="break-words" data-testid="check-broken-guide">
             {t(check.installed ? "setup.brokenShadowedGuide" : "setup.brokenGuide")}
           </p>
           <ul className="mt-1 space-y-1" data-testid="check-broken-list">
             {broken.map((b) => {
               const code = b.code ?? "unknown";
               return (
-                <li key={b.path} className="min-w-0" data-code={code}>
-                  <Chip className="t-3xs mr-1 py-0 px-2 font-normal">
+                <li key={b.path} className="min-w-0 break-words" data-code={code}>
+                  <Chip className="t-3xs mr-1 px-2 py-0 font-normal">
                     {t(BROKEN_CODE_LABEL[code])}
                   </Chip>
-                  <code className="inline-block max-w-full overflow-x-auto whitespace-nowrap align-bottom font-mono scroll-thin">
-                    {b.path}
-                  </code>{" "}
-                  {b.reason}
+                  <code className="font-mono break-all">{b.path}</code> {b.reason}
                   {b.target ? (
                     <>
-                      :{" "}
-                      <code className="inline-block max-w-full overflow-x-auto whitespace-nowrap align-bottom font-mono scroll-thin">
-                        {b.target}
-                      </code>
+                      : <code className="font-mono break-all">{b.target}</code>
                     </>
                   ) : null}
                 </li>
@@ -116,21 +119,25 @@ function CheckDetails({ check }: { check: SetupCheck }) {
         </>
       )}
       {check.detail && (
-        <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono">
+        <pre className="mt-1 max-h-32 overflow-auto rounded bg-muted/50 p-2 font-mono break-all whitespace-pre-wrap">
           {check.detail}
         </pre>
       )}
-    </details>
+    </div>
   );
 }
 
-function sortPrimaryRows<T extends { id: string }>(
+const STATUS_ORDER = Object.keys(STATUS_VIEW);
+
+function sortRows<T extends { id: string; check?: SetupCheck }>(
   rows: readonly T[],
   registeredIds: readonly string[],
+  unavailable: boolean,
 ): T[] {
-  const rank = ({ id }: T) => {
+  const rank = ({ id, check }: T) => {
     const index = registeredIds.indexOf(id);
-    return index < 0 ? registeredIds.length : index;
+    if (index < 0) return STATUS_ORDER.length * registeredIds.length;
+    return STATUS_ORDER.indexOf(toolStatus(check, unavailable)) * registeredIds.length + index;
   };
   return [...rows].sort((a, b) => rank(a) - rank(b));
 }
@@ -146,11 +153,10 @@ export function SetupChecklist() {
   const recheckSeqRef = useRef(0);
   const { data, isError } = useSetupStatus({ staleTime: 60_000 });
   const unavailable = isError && !data && !rechecking;
-  const providers = useSnapshotData((s) => s.runner.providers, []);
   const registered = useSnapshotData((s) => s.providers, undefined) ?? [];
   const registeredIds = registered.map((p) => p.id);
-  const providerIds = new Set([...providers.map((p) => p.id), ...registeredIds]);
-  const subscriptionIds = new Set(registered.filter((p) => p.loginCommand).map((p) => p.id));
+  const [openId, setOpenId] = useState<string | null>(null);
+  const panelId = useId();
 
   const recheck = async (focus?: SetupCheck) => {
     const seq = ++recheckSeqRef.current;
@@ -182,136 +188,117 @@ export function SetupChecklist() {
     ? data.checks.map((c) => ({ id: c.id, label: c.label, check: c }))
     : [
         ...registered.map((p) => ({ id: p.id, label: p.setupLabel || p.displayName || p.id })),
-        ...PENDING_TOOLS,
+        ...(unavailable ? [] : PENDING_TOOLS),
       ];
 
-  const primaryRows = sortPrimaryRows(rows, registeredIds);
-  const primaryFixableChecks = primaryRows
-    .map((row) => row.check)
-    .filter((check): check is SetupCheck =>
-      Boolean(check && check.state !== "ok" && !isNeutralSetupCheck(check) && check.fix),
-    );
+  const sortedRows = sortRows(rows, registeredIds, unavailable);
+  const readyCount = sortedRows.filter(
+    ({ id, check }) => registeredIds.includes(id) && check?.state === "ok",
+  ).length;
+  const deferred = sortedRows.find(
+    ({ id, check }) => registeredIds.includes(id) && isNeutralSetupCheck(check),
+  );
+  const summary = unavailable
+    ? t("setup.summary.unknown")
+    : !data
+      ? t("setup.summary.checking")
+      : readyCount > 0
+        ? t("setup.summary.ready", { count: readyCount })
+        : deferred
+          ? t("setup.summary.deferred", { label: deferred.label })
+          : t("setup.summary.none");
 
-  const renderRow = ({
-    id,
-    label,
-    check: c,
-  }: {
-    id: string;
-    label: string;
-    check?: SetupCheck;
-  }) => {
-    const state: RowState = unavailable ? "unknown" : !c ? "checking" : c.state;
-    const neutral = isNeutralSetupCheck(c);
-    const needsAttention = state !== "ok" && state !== "checking" && !neutral;
-    const neutralBadgeText = t("setup.verifyOnSessionStart");
-    const brokenInstall = isBrokenInstall(c);
-    const shadowedBroken = c?.installed === true ? brokenCopies(c).length : 0;
-    const subtitle =
-      state === "checking"
-        ? t("setup.checking")
-        : unavailable
-          ? t("setup.statusUnknown")
-          : neutral
-            ? c?.message && c.message !== neutralBadgeText
-              ? c.message
-              : t("setup.neutralHint")
-            : c?.message;
+  const renderRow = ({ id, label, check }: (typeof sortedRows)[number]) => {
+    const status = toolStatus(check, unavailable);
+    const view = STATUS_VIEW[status];
+    const isProvider = registeredIds.includes(id);
+    const shadowedBroken = check?.installed === true ? brokenCopies(check).length : 0;
+    const hasMore = Boolean(
+      check &&
+        !unavailable &&
+        (status !== "ready" || shadowedBroken > 0 || (isProvider && check.installed)),
+    );
+    const action = actionLabel(status, hasMore);
+    const rowAction = status === "ready" && shadowedBroken === 0 && hasMore;
+    const open = hasMore && openId === id;
+    const command = status === "ready" ? undefined : check?.fix?.command;
+
+    const sub = [t(view.label), status === "ready" ? check?.account : null].filter(Boolean);
 
     return (
       <Fragment key={id}>
-        <div
-          className="wrow max-sm:flex max-sm:flex-wrap max-sm:gap-y-2"
+        <NaraItem
           data-check={id}
-          data-state={state}
-        >
-          <StateIcon state={state} />
-          <div className="min-w-0 flex-1">
-            <div className="t-ui flex flex-wrap items-center gap-2 font-medium text-foreground">
-              <span>{label}</span>
-              {subscriptionIds.has(id) ? (
-                <Chip className="t-3xs py-px px-2 font-normal">
-                  {t("setup.subscriptionCliTag")}
-                </Chip>
-              ) : providerIds.has(id) ? (
-                <Chip className="t-3xs py-px px-2 font-normal">{t("setup.providerTag")}</Chip>
-              ) : null}
-              {neutral ? (
-                <Badge tone="idle" icon="info" data-testid="setup-neutral-badge">
-                  {neutralBadgeText}
-                </Badge>
-              ) : null}
-              {brokenInstall ? (
-                <Badge tone="failed" icon="warn" data-testid="setup-broken-badge">
-                  {t("setup.brokenBadge")}
-                </Badge>
-              ) : null}
-              {rechecking && c ? (
-                <span
-                  className="inline-flex items-center gap-1"
-                  data-testid="setup-rechecking-badge"
-                >
-                  <Loader2
-                    className="size-3 animate-spin text-muted-foreground"
-                    aria-hidden="true"
-                  />
-                  <Badge tone="idle">{t("setup.checking")}</Badge>
-                </span>
-              ) : null}
-            </div>
-            <div
-              className={cn(
-                "t-2xs mt-0.5",
-                needsAttention || neutral ? "break-words" : "truncate",
-                state === "missing" || state === "error" ? "text-status-failed/90" : "ink3",
-              )}
-              title={c?.message}
-            >
-              {subtitle}
-            </div>
-            {c && shadowedBroken > 0 ? (
-              <div className="t-2xs ink3 mt-0.5" data-testid="setup-broken-shadowed">
-                {t("setup.brokenShadowed", { count: shadowedBroken })}
-              </div>
-            ) : null}
-            {c && (needsAttention || shadowedBroken > 0) && <CheckDetails check={c} />}
-          </div>
-          {c?.fix && (needsAttention || neutral) ? (
-            <div className="flex min-w-0 basis-full items-center gap-2 pl-10 sm:basis-auto sm:pl-0">
+          className={rowAction ? "[&>div:first-child]:relative" : undefined}
+          data-state={check?.state ?? (unavailable ? "unknown" : "checking")}
+          data-status={status}
+          lead={<NaraMark state={view.mark} />}
+          title={label}
+          sub={sub.join(" · ")}
+          subTestId="setup-tool-status"
+          tone={view.tone}
+          action={
+            action ? (
               <Button
-                size="xs"
-                variant="ghost"
-                className="min-w-0 max-w-56 shrink font-mono text-muted-foreground"
-                title={c.fix.command}
-                onClick={() =>
-                  void copyWithFeedback(c.fix?.command ?? "", t("setup.commandCopied"))
-                }
+                size={rowAction ? "unstyled" : "line"}
+                variant={rowAction ? "unstyled" : "tonal"}
+                className={rowAction ? "nara-focus-inset absolute inset-0 cursor-pointer" : undefined}
+                title={rowAction ? t(action) : undefined}
+                data-testid="setup-tool-toggle"
+                aria-expanded={open}
+                aria-controls={open ? panelId : undefined}
+                aria-label={`${label} ${t(action)}`}
+                onClick={() => setOpenId(open ? null : id)}
               >
-                <Copy /> <span className="truncate">{c.fix.command}</span>
-              </Button>
-              <Button
-                size={neutral ? "xs" : "sm"}
-                variant={neutral ? "outline" : "default"}
-                onClick={() => setFixing(c)}
-              >
-                {c.fix.kind === "login" ? (
-                  <LogIn />
-                ) : c.fix.kind === "install" ? (
-                  <Download />
-                ) : (
-                  <Wrench />
+                {!rowAction && (
+                  <>
+                    {t(action)}
+                    <ChevronRight />
+                  </>
                 )}
-                {t(fixLabelKey[c.fix.kind])}
               </Button>
-            </div>
-          ) : (
-            <span />
-          )}
-        </div>
-        {c?.sdkRequired === true && c.installed && <ClaudeSupportRow />}
-        {registeredIds.includes(id) && c?.installed ? (
-          <ProviderCliUpdateRow providerId={id} installed={c.installed} />
-        ) : null}
+            ) : null
+          }
+          moreId={panelId}
+          moreTestId="setup-tool-panel"
+          more={
+            check && open ? (
+              <>
+                {check.message ? (
+                  <p>
+                    {status === "deferred" && check.message === t("setup.verifyOnSessionStart")
+                      ? t("setup.neutralHint")
+                      : check.message}
+                  </p>
+                ) : null}
+                {shadowedBroken > 0 ? (
+                  <p data-testid="setup-broken-shadowed">
+                    {t("setup.brokenShadowed", { count: shadowedBroken })}
+                  </p>
+                ) : null}
+                <CheckDetails check={check} />
+                {command ? (
+                  <NaraCommand value={command} testId="setup-tool-command">
+                    <Button
+                      size="line"
+                      variant="tonal"
+                      onClick={() => void copyWithFeedback(command, t("setup.commandCopied"))}
+                    >
+                      {t("setup.copyCommand")}
+                    </Button>
+                    <Button size="line" variant="tonal" onClick={() => setFixing(check)}>
+                      {t("setup.openTerminal")}
+                    </Button>
+                  </NaraCommand>
+                ) : null}
+                {isProvider && check.installed ? (
+                  <ProviderCliUpdateRow providerId={id} installed={check.installed} />
+                ) : null}
+              </>
+            ) : null
+          }
+        />
+        {check?.sdkRequired === true && check.installed && <ClaudeSupportRow />}
       </Fragment>
     );
   };
@@ -319,77 +306,21 @@ export function SetupChecklist() {
   return (
     <>
       {unavailable ? (
-        <div
-          role="alert"
-          data-testid="setup-status-error"
-          className="mb-[var(--s4u)] flex items-start gap-[var(--s2_5u)] rounded-[var(--r-lg)] border border-destructive/40 bg-destructive/5 px-[var(--s4u)] py-[var(--s3_5u)] text-[length:var(--t-body)]"
-        >
-          <TriangleAlert
-            className="mt-[var(--s0_5u)] size-4 shrink-0 text-destructive"
-            aria-hidden="true"
-          />
-          <div className="min-w-0">
-            <p className="font-medium text-foreground">{t("setup.statusError")}</p>
-            <p className="mt-[var(--s0_5u)] text-[length:var(--t-2xs)] break-words text-muted-foreground">
-              {t("setup.statusErrorHint")}
-            </p>
-          </div>
-        </div>
+        <NaraNote
+          tone="failed"
+          iconAlign="start"
+          testId="setup-status-error"
+          title={t("setup.statusError")}
+          reason={t("setup.statusErrorHint")}
+        />
       ) : null}
-      <div className="wlist ds-card-enter" data-testid="setup-checklist">
-        {primaryRows.map(renderRow)}
-      </div>
-      {data && !data.ready ? (
-        <Card
-          className="mt-4 p-4"
-          style={{
-            boxShadow:
-              "inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--failed) 32%, transparent)",
-          }}
-          data-testid="setup-no-providers-notice"
-        >
-          <div className="flex items-start gap-2.5">
-            <DsIcon name="warn" size={16} className="mt-0.5 shrink-0 text-[var(--failed)]" />
-            <p className="t-2xs ink2 leading-relaxed">
-              {t("setup.noProvidersBefore")}
-              <strong>{t("setup.skip")}</strong>
-              {t("setup.noProvidersAfter")}
-            </p>
-          </div>
-        </Card>
-      ) : data && primaryFixableChecks.length > 0 ? (
-        <div
-          className="banner mt-4 rounded-[var(--r-lg)]"
-          style={{
-            boxShadow:
-              "inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--needs) 32%, transparent)",
-          }}
-          data-testid="setup-terminal-hint"
-        >
-          {primaryFixableChecks.slice(0, 2).map((check) => (
-            <div key={check.id} className="banner-row flex-wrap sm:flex-nowrap">
-              <Chip tone="needs" icon="terminal" className="shrink-0">
-                {t("setup.terminalChip")}
-              </Chip>
-              <span className="txt">{check.label}</span>
-              <CommandPill>$ {check.fix?.command}</CommandPill>
-              <Button
-                size="xs"
-                variant="outline"
-                onClick={() =>
-                  void copyWithFeedback(check.fix?.command ?? "", t("setup.commandCopied"))
-                }
-              >
-                <Copy /> {t("setup.copy")}
-              </Button>
-            </div>
-          ))}
-        </div>
-      ) : null}
-      <div className="mt-4 flex items-start gap-4">
-        <p className="t-2xs ink3 max-w-[62ch] flex-1">{t("setup.recheckFootnote")}</p>
-        <Button size="xs" variant="outline" disabled={rechecking} onClick={() => void recheck()}>
-          <RefreshCw className={cn(rechecking && "animate-spin")} /> {t("setup.recheck")}
+      <NaraList data-testid="setup-checklist">{sortedRows.map(renderRow)}</NaraList>
+      <div className="flex items-center gap-[var(--s3u)] pl-[var(--s1u)] text-[length:var(--t-ui)] text-fg3">
+        <p className="min-w-0 flex-1" role="status" data-testid="setup-summary">
+          {summary}
+        </p>
+        <Button variant="text" disabled={rechecking} onClick={() => void recheck()}>
+          {t("setup.recheck")}
         </Button>
       </div>
       <SetupFixDialog check={fixing} onClose={closeFix} />

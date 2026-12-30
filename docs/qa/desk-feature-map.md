@@ -985,15 +985,15 @@
 
 ### 13.27 첫 실행 온보딩 (First-run Onboarding)
 
-시안: [도구 연결](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardTools) · [음성과 알림(웹)](../design/nara/Nara-설정-비교.html?platform=web&layout=b&screen=onboardExtras) · [첫 프로젝트](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardProject) · [저장 실패](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardSaveError) · [다시 열기](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardReopen) · [HTML 피처맵](../design/nara/Nara-피처맵.html?row=992) · [#4643](https://github.com/chonamdoo/agentflow-desk/issues/4643). 시안은 승인됐다(2026-12-30). 버튼, 원형 상태 표시, 단계 표시, 도구 줄, 단계 화면은 [함께 쓰는 기본 조각](../design/nara/PARTS.md#함께-쓰는-기본-조각)만 조합한다. 아래 표는 승인된 시안의 목표 동작이다. Mac과 웹 구현은 `t3/onboarding-fullscreen` 브랜치에서 진행 중이고 `main`에는 아직 없다.
+시안: [도구 연결](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardTools) · [음성과 알림(웹)](../design/nara/Nara-설정-비교.html?platform=web&layout=b&screen=onboardExtras) · [첫 프로젝트](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardProject) · [저장 실패](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardSaveError) · [다시 열기](../design/nara/Nara-설정-비교.html?platform=mac&layout=b&screen=onboardReopen) · [HTML 피처맵](../design/nara/Nara-피처맵.html?row=992) · [#4643](https://github.com/chonamdoo/agentflow-desk/issues/4643). 시안은 승인됐다(2026-12-30). 버튼, 원형 상태 표시, 단계 표시, 도구 줄, 단계 화면은 [함께 쓰는 기본 조각](../design/nara/PARTS.md#함께-쓰는-기본-조각)만 조합한다. Mac과 웹의 첫 실행 화면은 [#4656](https://github.com/chonamdoo/agentflow-desk/pull/4656)에서 `main`에 반영했다.
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
-| Mac (첫 실행 온보딩) | `gpui-id:setup-refresh-btn`, `gpui-id:setup-skip-btn`, `gpui-id:setup-start-btn` | 새 상태 폴더로 Mac 앱을 처음 연다. | 왼쪽 목록과 머리줄 메뉴 없이 도구 연결과 첫 프로젝트 두 단계만 보인다. 준비된 도구가 없어도 다음 단계로 가거나 건너뛴다. 프로젝트를 추가하면 그 프로젝트의 새 대화를 열고, 추가하지 않으면 프로젝트 없는 새 대화를 연다. 다시 실행해도 온보딩이 나오지 않는다. |
+| Mac (첫 실행 온보딩) | `gpui-id:setup-refresh-btn`, `gpui-id:setup-skip-btn`, `gpui-id:setup-start-btn`, `gpui-id:setup-next-btn`, `gpui-id:setup-back-btn`, `gpui-id:setup-add-project-btn` | 새 상태 폴더로 Mac 앱을 처음 연다. | 왼쪽 목록과 머리줄 메뉴 없이 도구 연결과 첫 프로젝트 두 단계만 보인다. 준비된 도구가 없어도 다음 단계로 가거나 건너뛴다. 프로젝트를 추가하면 그 프로젝트의 새 대화를 열고, 추가하지 않으면 프로젝트 없는 새 대화를 연다. 다시 실행해도 온보딩이 나오지 않는다. |
 | Mac (도구 상태 확인) | `gpui-id:setup-refresh-btn` | 도구 상태를 확인하는 중이거나 확인에 실패한다. | 확인 중, 준비됨, 로그인 필요, 깨진 설치, 미설치를 구분한다. 준비된 도구가 먼저 온다. 설치 명령은 해당 줄을 펼쳤을 때만 보인다. |
-| Mac (온보딩 저장 실패) | `gpui-id:setup-start-btn` | 추가한 프로젝트가 있고 초기 설정 저장이 실패한다. | 실패 안내와 다시 시도를 화면에 표시한다. 자동으로 다시 저장하지 않는다. 다시 시도하면 추가한 프로젝트의 새 대화를 연다. |
-| Mac (온보딩 다시 열기) | `gpui-id:settings-open-cli-setup` | 초기 설정을 마친 뒤 설정에서 다시 연다. | 닫기나 `Esc`를 누르면 열기 전 화면으로 돌아간다. 완료 상태는 바뀌지 않는다. |
-| Web (첫 실행 온보딩) | `testid:setup-wizard`, `testid:setup-stepper`, `testid:setup-checklist`, `testid:setup-voice-list`, `testid:setup-save-retry` | 새 상태 폴더로 `/setup`을 연다. | 도구 연결, 음성과 알림, 첫 프로젝트 세 단계를 진행한다. 아래 버튼은 언제나 보인다. 준비된 도구가 없으면 건너뛰기로 마치고 프로젝트 없는 새 대화를 연다. 저장에 실패하면 화면에 남아 다시 시도할 수 있다. |
+| Mac (온보딩 저장 실패) | `gpui-id:setup-start-btn`, `gpui-id:setup-retry-btn` | 추가한 프로젝트가 있고 초기 설정 저장이 실패한다. | 실패 안내와 다시 시도를 화면에 표시한다. 자동으로 다시 저장하지 않는다. 다시 시도하면 추가한 프로젝트의 새 대화를 연다. |
+| Mac (온보딩 다시 열기) | `gpui-id:settings-open-cli-setup`, `gpui-id:setup-close-btn` | 초기 설정을 마친 뒤 설정에서 다시 연다. | 닫기나 `Esc`를 누르면 열기 전 화면으로 돌아간다. 완료 상태는 바뀌지 않는다. |
+| Web (첫 실행 온보딩) | `testid:setup-wizard`, `testid:setup-stepper`, `testid:setup-checklist`, `testid:setup-tool-toggle`, `testid:setup-voice-list`, `testid:setup-primary`, `testid:setup-back`, `testid:setup-skip`, `testid:setup-add-project`, `testid:setup-close`, `testid:setup-save-retry` | 새 상태 폴더로 `/setup`을 연다. | 도구 연결, 음성과 알림, 첫 프로젝트 세 단계를 진행한다. 도구별 안내를 펼치거나 닫는다. 아래 버튼은 언제나 보인다. 다음과 이전으로 이동한다. 준비된 도구가 없으면 건너뛰기로 프로젝트 없는 새 대화를 연다. 기존 프로젝트가 있으면 목록에서도 프로젝트를 추가할 수 있다. 저장에 실패하면 화면에 남아 다시 시도한다. 완료 뒤 다시 열면 건너뛰기 대신 닫기를 쓴다. |
 
 ### 13.28 글자 중심 메뉴와 첫 프로젝트 안내 (`#4642`)
 

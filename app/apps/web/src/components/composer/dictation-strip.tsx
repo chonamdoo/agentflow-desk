@@ -40,6 +40,19 @@ function LevelMeter({ store }: { store: LevelStore }) {
 const control =
   "nara-focus-inset inline-flex size-11 shrink-0 items-center justify-center rounded-full bg-[var(--s2)] text-[var(--fg)] hover:bg-[var(--hov)] disabled:opacity-50";
 
+function keepToolbarVisible(toolbar: HTMLDivElement | null) {
+  const shell = toolbar?.closest('[data-e810-shell="true"]');
+  if (!toolbar || !shell) return;
+  const observer = new ResizeObserver(() => {
+    if (shell.getAttribute("data-phone-landscape") === "true") {
+      toolbar.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    }
+  });
+  observer.observe(shell);
+  observer.observe(toolbar.parentElement ?? toolbar);
+  return () => observer.disconnect();
+}
+
 export function DictationToolbar({
   dictation,
   busy,
@@ -59,6 +72,7 @@ export function DictationToolbar({
   const listening = phase === "listening";
   return (
     <div
+      ref={keepToolbarVisible}
       data-testid="dictation-toolbar"
       className="voice-toolbar flex h-[var(--composer-control)] min-w-0 items-center gap-1.5"
     >

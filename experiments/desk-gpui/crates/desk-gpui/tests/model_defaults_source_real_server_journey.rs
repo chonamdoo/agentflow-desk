@@ -42,7 +42,7 @@ const CLAUDE_LONG: &str =
     "claude-ultra-long-model-identifier-for-narrow-window-keyboard-check-v2026";
 const CODEX_MODEL: &str = "gpt-5-journey-codex";
 
-struct TempDirGuard(PathBuf);
+pub(super) struct TempDirGuard(pub(super) PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
@@ -50,10 +50,10 @@ impl Drop for TempDirGuard {
     }
 }
 
-struct ChildGuard(Option<Child>);
+pub(super) struct ChildGuard(Option<Child>);
 
 impl ChildGuard {
-    fn shutdown(&mut self) {
+    pub(super) fn shutdown(&mut self) {
         if let Some(mut child) = self.0.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -67,7 +67,7 @@ impl Drop for ChildGuard {
     }
 }
 
-fn write_synthetic_clis(
+pub(super) fn write_synthetic_clis(
     bin_dir: &Path,
     data_dir: &Path,
     repo_a: &Path,
@@ -225,12 +225,13 @@ exit 0
     af_bin
 }
 
-fn start_isolated_desk_server(
+pub(super) fn start_isolated_desk_server(
     root: &Path,
     data_dir: &Path,
     fake_host_home: &Path,
     af_bin: &Path,
     token: &str,
+    isolated_bin_dir: Option<&Path>,
 ) -> (String, ChildGuard) {
     let bin = crate::test_server_bin::af_desk_server_bin();
     let lock_dir = root.join("lock");
@@ -269,6 +270,12 @@ fn start_isolated_desk_server(
         .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent"))
         .env("HOME", fake_host_home)
         .env_remove("AGY_HOME")
+        .envs(isolated_bin_dir.into_iter().flat_map(|dir| {
+            [
+                ("AFDESK_TEST", Path::new("1")),
+                ("AFDESK_ISOLATED_BIN_DIR", dir),
+            ]
+        }))
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -350,7 +357,7 @@ fn http_json(
     (status, parsed)
 }
 
-async fn wait_for_ui<F>(cx: &mut gpui::AsyncApp, label: &str, mut predicate: F)
+pub(super) async fn wait_for_ui<F>(cx: &mut gpui::AsyncApp, label: &str, mut predicate: F)
 where
     F: FnMut(&mut gpui::AsyncApp) -> bool,
 {
@@ -495,7 +502,11 @@ fn make_setup_check(id: &str, label: &str, ready: bool) -> SetupCheck {
 }
 
 #[cfg(feature = "gallery-observe")]
-async fn capture_stage_frame(cx: &mut gpui::AsyncApp, window: AnyWindowHandle, stage: &str) {
+pub(super) async fn capture_stage_frame(
+    cx: &mut gpui::AsyncApp,
+    window: AnyWindowHandle,
+    stage: &str,
+) {
     let Some(folder) = std::env::var_os("AF_GPUI_CAPTURE_DIR").map(PathBuf::from) else {
         return;
     };
@@ -568,7 +579,12 @@ async fn capture_stage_frame(cx: &mut gpui::AsyncApp, window: AnyWindowHandle, s
 }
 
 #[cfg(not(feature = "gallery-observe"))]
-async fn capture_stage_frame(_cx: &mut gpui::AsyncApp, _window: AnyWindowHandle, _stage: &str) {}
+pub(super) async fn capture_stage_frame(
+    _cx: &mut gpui::AsyncApp,
+    _window: AnyWindowHandle,
+    _stage: &str,
+) {
+}
 
 pub fn run() {
     let nanos = SystemTime::now()
@@ -594,7 +610,7 @@ pub fn run() {
     let af_bin = write_synthetic_clis(&bin_dir, &data_dir, &repo_a, &repo_b, &start_marker);
     let token = "model-defaults-source-real-server-token-0123456789";
     let (base_url, server_guard) =
-        start_isolated_desk_server(&root, &data_dir, &fake_host_home, &af_bin, token);
+        start_isolated_desk_server(&root, &data_dir, &fake_host_home, &af_bin, token, None);
     let server_guard = Arc::new(Mutex::new(Some(server_guard)));
     let panic_server_guard = Arc::clone(&server_guard);
     let panic_tmp_guard = Arc::clone(&tmp_guard);
@@ -785,7 +801,7 @@ pub fn run() {
 
                 app_entity
                     .update(cx, |app, cx| {
-                        app.center_mode = CenterMode::Setup;
+                        app.navigate_to_settings(Some(SettingsTab::Models), cx);
                         app.setup_state.status = Some(SetupStatusResponse {
                             checked_at: None,
                             setup_completed: false,
@@ -867,7 +883,7 @@ pub fn run() {
                         cx.notify();
                     })
                     .expect("verify unseeded setup 0/1/multi providers");
-                capture_stage_frame(cx, any_win, "setup-role-preview").await;
+                capture_stage_frame(cx, any_win, "settings-role-preview").await;
 
                 let _ = ui_tx_flow.try_send(BackendMsg::SetupUiAction(
                     SetupAction::ToggleModelPreview,
@@ -875,10 +891,7 @@ pub fn run() {
                 let _ = ui_tx_flow.try_send(BackendMsg::SetupUiAction(
                     SetupAction::ToggleModelPreview,
                 ));
-                let _ = ui_tx_flow.try_send(BackendMsg::SetupUiAction(
-                    SetupAction::OpenModelSettings,
-                ));
-                wait_for_ui(cx, "setup navigates to native model settings", |cx| {
+                wait_for_ui(cx, "model settings show the role preview", |cx| {
                     app_entity
                         .read_with(cx, |app, _| {
                             app.settings_open
@@ -894,11 +907,11 @@ pub fn run() {
                     .settings;
                 assert_eq!(
                     settings_before_setup, settings_after_setup,
-                    "opening/toggling/closing setup must not write settings"
+                    "opening the model preview must not write settings"
                 );
                 assert!(
                     !marker_path.exists(),
-                    "opening/closing setup must not trigger execution"
+                    "opening the model preview must not trigger execution"
                 );
 
                 app_entity
@@ -2492,6 +2505,7 @@ pub fn run() {
                     &fake_host_home_flow,
                     &af_bin_flow,
                     token,
+                    None,
                 );
                 if let Ok(mut guard) = server_guard_exit.lock() {
                     *guard = Some(restarted_guard);

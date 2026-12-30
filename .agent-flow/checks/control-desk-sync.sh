@@ -30,9 +30,13 @@ GPUI_ID_WRAPPERS = (
     "render_primary_sidebar_row",
     "render_primary_sidebar_row_with_shortcut",
     "composer_chrome",
+    "composer_chrome_with_height",
     "render_bots_composer_chrome",
     "room_send_mode_button",
     "context_menu_container",
+    "context_menu_scroll_container",
+    "context_menu_item_styled",
+    "render_page_button",
 )
 GPUI_SECOND_ARG_ID_WRAPPERS = (
     "secondary_btn",

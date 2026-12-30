@@ -281,7 +281,7 @@ screens! {
     SetupView => {
         key: "setup.onboarding",
         entries: fixtures::setup_view::ENTRIES,
-        frame: Center,
+        frame: Window,
         required: [Typical, Empty, Busy, Blocked, LongText],
     },
     MobilePairingView => {
@@ -620,6 +620,7 @@ impl StateClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Frame {
     Center,
+    Window,
     Modal,
 }
 

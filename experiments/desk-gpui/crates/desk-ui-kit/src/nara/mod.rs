@@ -24,7 +24,7 @@ pub use bot_face::{
 pub use chat_parts::{
     NaraAskCard, NaraFlowStep, NaraInputBar, NaraMessage, NaraNote, NaraOutputTile, NaraRunLine,
     nara_ask, nara_flow, nara_input, nara_msg, nara_note, nara_note_with_actions,
-    nara_note_with_detail_and_actions, nara_out, nara_out_with_slots, nara_run,
+    nara_note_with_detail_and_actions, nara_out, nara_out_with_slots, nara_page_note, nara_run,
     should_show_queued_after_turn,
 };
 pub use copy_labels::{
@@ -43,10 +43,11 @@ pub use question_dock::{
     classify_respond_close, effective_answers_for_question, first_unanswered_index,
     format_answer_labels, format_question_side_chat_prompt, handle_numeric_shortcut,
     parse_flat_a2ui_express_question, question_dock_collapsed_summary, question_dock_header_label,
-    question_dock_max_body_height_px, question_dock_max_card_height_px, question_dock_mode_label, question_dock_other_hint,
-    question_dock_placeholder, question_dock_submit_label, question_dock_well_color,
-    remaining_unanswered_count, render_question_closed_notice, render_question_dock,
-    should_hide_inline_a2ui_block, strip_recommended_marker, toggle_option, try_advance_or_submit,
+    question_dock_max_body_height_px, question_dock_max_card_height_px, question_dock_mode_label,
+    question_dock_other_hint, question_dock_placeholder, question_dock_submit_label,
+    question_dock_well_color, remaining_unanswered_count, render_question_closed_notice,
+    render_question_dock, should_hide_inline_a2ui_block, strip_recommended_marker, toggle_option,
+    try_advance_or_submit,
 };
 pub use responsive_fold::{NaraDesktopFoldState, NaraDesktopTier, NaraFoldTransition};
 pub use shell_parts::{
