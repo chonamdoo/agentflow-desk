@@ -3210,6 +3210,52 @@ export function BotWorkspace({
     stopConversationId,
   ]);
 
+  const botStopBtnRef = useRef<HTMLButtonElement | null>(null);
+  const botStopRestoreFocusRef = useRef<{ botId: string; conversationId: string } | null>(null);
+  const prevBotStopPendingRef = useRef(botStopPending);
+
+  useLayoutEffect(() => {
+    const wasPending = prevBotStopPendingRef.current;
+    prevBotStopPendingRef.current = botStopPending;
+    const target = botStopRestoreFocusRef.current;
+    if (botStopPending) {
+      if (!target) return;
+      if (
+        target.botId !== activeBotIdForStop ||
+        target.conversationId !== (stopConversationId ?? "")
+      ) {
+        botStopRestoreFocusRef.current = null;
+        return;
+      }
+      const clearIntent = (event: Event) => {
+        const btn = botStopBtnRef.current;
+        if (!btn || !(event.target instanceof Node) || !btn.contains(event.target)) {
+          botStopRestoreFocusRef.current = null;
+        }
+      };
+      document.addEventListener("focusin", clearIntent, true);
+      document.addEventListener("pointerdown", clearIntent, true);
+      return () => {
+        document.removeEventListener("focusin", clearIntent, true);
+        document.removeEventListener("pointerdown", clearIntent, true);
+      };
+    }
+    if (wasPending && target) {
+      botStopRestoreFocusRef.current = null;
+      const btn = botStopBtnRef.current;
+      if (
+        !viewOnly &&
+        btn &&
+        !btn.disabled &&
+        target.botId === activeBotIdForStop &&
+        target.conversationId === (stopConversationId ?? "") &&
+        document.activeElement === document.body
+      ) {
+        btn.focus({ preventScroll: true });
+      }
+    }
+  }, [activeBotIdForStop, botStopPending, stopConversationId, viewOnly]);
+
   const handleStopActiveBotAnswer = useMemo<(() => void) | undefined>(() => {
     if (!activeBotIdForStop) return undefined;
     if (onStopBotConversation && (stopConversationId || runBusy)) {
@@ -6876,11 +6922,24 @@ export function BotWorkspace({
             >
               {canShowBotStop ? (
                 <button
+                  ref={botStopBtnRef}
                   type="button"
                   data-testid="bot-run-stop-btn"
                   disabled={viewOnly || botStopPending}
                   aria-label="답변 멈추기"
-                  onClick={handleStopActiveBotAnswer}
+                  onKeyDown={(event) => {
+                    if (event.repeat && (event.key === "Enter" || event.key === " ")) {
+                      event.preventDefault();
+                    }
+                  }}
+                  onClick={(event) => {
+                    if (viewOnly || botStopPending) return;
+                    botStopRestoreFocusRef.current =
+                      document.activeElement === event.currentTarget && activeBotIdForStop
+                        ? { botId: activeBotIdForStop, conversationId: stopConversationId ?? "" }
+                        : null;
+                    handleStopActiveBotAnswer?.();
+                  }}
                   data-composer-stop=""
                   className="ds-press"
                 >

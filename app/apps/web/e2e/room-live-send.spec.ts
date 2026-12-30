@@ -434,6 +434,8 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-STOP
 
         const alert = page.getByTestId("bots-dispatch-error");
         await expect(alert).toBeInViewport({ ratio: 1 });
+        await expect(stop).toBeEnabled();
+        await expect(stop).toBeFocused();
         const showAll = page.getByTestId("bots-dispatch-error-more");
         if (longError) {
           await expect(alert).toContainText(longError.trim());
@@ -483,7 +485,9 @@ send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-STOP
           (res) => new URL(res.url()).pathname === stopPath && res.request().method() === "POST",
           { timeout: 10_000 },
         );
-        await stop.focus();
+        if (longError) {
+          await stop.focus();
+        }
         await expect(stop).toBeFocused();
         await page.keyboard.press("Enter");
         const retryResponse = await retryResponsePromise;
@@ -649,7 +653,9 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           if (!box || !action) throw new Error("Missing reconnect or banner");
           expect(action.x + action.width).toBeLessThanOrEqual(box.x + box.width + 1);
           if (width < 768) {
-            expect(action.height).toBeGreaterThanOrEqual(44);
+            await expect
+              .poll(() => reconnect.boundingBox().then((rect) => rect?.height ?? 0))
+              .toBeGreaterThanOrEqual(44);
           }
           for (const [screenWidth, height] of [
             ...(width === 390 ? layoutSizes(320) : []),
