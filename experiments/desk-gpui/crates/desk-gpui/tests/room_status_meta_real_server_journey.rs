@@ -45,7 +45,7 @@ fn write_fake_provider(path: &Path) {
         "#!/bin/sh\n\
          if [ \"$1\" = \"--version\" ]; then echo '2.1.300 (Claude Code)'; exit 0; fi\n\
          if [ \"$1\" = \"auth\" ]; then echo '{\"loggedIn\":true}'; exit 0; fi\n\
-         input=$(cat 2>/dev/null || true)\n\
+         input=$(/bin/cat) || { echo '{\"type\":\"error\",\"error\":{\"code\":\"internal_error\",\"message\":\"stdin read failed\"}}'; exit 1; }\n\
          case \"$* $input\" in\n\
            *ROOM_META_FAIL*)\n\
              echo '{\"type\":\"error\",\"error\":{\"code\":\"internal_error\",\"message\":\"provider failed\"}}'\n\

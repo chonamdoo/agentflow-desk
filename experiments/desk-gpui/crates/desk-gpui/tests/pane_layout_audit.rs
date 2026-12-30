@@ -3407,6 +3407,8 @@ const SIDEBAR_FOOTER_REQUIRED_KEYS: [&str; 2] = ["sidebar-footer-tools", "sideba
 
 const SIDEBAR_FOOTER_OPTIONAL_KEY: &str = "sidebar-footer-usage";
 
+const SIDEBAR_SCROLL_ROOM_COUNT: usize = 14;
+
 fn sidebar_scroll_fixture(pane: &mut TaskListPane) {
     pane.projects = (0..8)
         .map(|p| ProjectSidebarItem {
@@ -3447,7 +3449,7 @@ fn sidebar_scroll_fixture(pane: &mut TaskListPane) {
             archived: false,
         })
         .collect();
-    pane.rooms = (0..8)
+    pane.rooms = (0..SIDEBAR_SCROLL_ROOM_COUNT)
         .map(|r| RoomSidebarItem {
             room_id: format!("r{r}"),
             name: format!("그룹 대화 {r}"),
@@ -3939,7 +3941,11 @@ fn check_sidebar_mode_switch(
 
     sidebar_reset(task_pane, cx);
     sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
-    sidebar_select(task_pane, cx, SidebarSelection::Room("r7".to_string()));
+    sidebar_select(
+        task_pane,
+        cx,
+        SidebarSelection::Room(format!("r{}", SIDEBAR_SCROLL_ROOM_COUNT - 1)),
+    );
     sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
     let shrunk = sidebar_draw(task_pane, probe, short_h, 4, window, cx);
     let room = shrunk.get("sidebar-room-last");
@@ -4046,7 +4052,11 @@ fn check_sidebar_reveal(
     let case = format!("sidebar_scroll reveal {SIDEBAR_W:.0}x900 ({theme:?})");
     sidebar_reset(task_pane, cx);
     let before = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
-    sidebar_select(task_pane, cx, SidebarSelection::Room("r7".to_string()));
+    sidebar_select(
+        task_pane,
+        cx,
+        SidebarSelection::Room(format!("r{}", SIDEBAR_SCROLL_ROOM_COUNT - 1)),
+    );
     let reveal_frame = sidebar_draw(task_pane, probe, 900.0, 1, window, cx);
     let after = sidebar_draw(task_pane, probe, 900.0, 2, window, cx);
     let room_before = before.get("sidebar-room-last");
@@ -4150,11 +4160,12 @@ fn check_sidebar_reveal(
 
     sidebar_reset(task_pane, cx);
     sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
-    sidebar_select(task_pane, cx, SidebarSelection::Room("r8".to_string()));
+    let late_room_id = format!("r{SIDEBAR_SCROLL_ROOM_COUNT}");
+    sidebar_select(task_pane, cx, SidebarSelection::Room(late_room_id.clone()));
     sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
     task_pane.update(cx, |pane, _| {
         let mut room = pane.rooms[0].clone();
-        room.room_id = "r8".to_string();
+        room.room_id = late_room_id.clone();
         room.name = "새 그룹 대화".to_string();
         pane.rooms.push(room);
     });
@@ -4176,7 +4187,7 @@ fn check_sidebar_reveal(
         ));
     }
     task_pane.update(cx, |pane, _| {
-        pane.rooms.retain(|room| room.room_id != "r8");
+        pane.rooms.retain(|room| room.room_id != late_room_id);
     });
 
     sidebar_reset(task_pane, cx);

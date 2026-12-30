@@ -13182,6 +13182,13 @@ impl DeskApp {
                                             pane.reload_ops(cx);
                                         });
                                     }
+                                    CenterMode::FactoryIncidents => {
+                                        if let Some(pid) = self.active_project_id.as_deref() {
+                                            self.factory_incidents_pane.update(cx, |pane, cx| {
+                                                pane.reload_for_change(pid, cx);
+                                            });
+                                        }
+                                    }
                                     CenterMode::Settings => {
                                         self.backend.refresh_settings_document();
                                         if self.is_connections_surface_active() {
