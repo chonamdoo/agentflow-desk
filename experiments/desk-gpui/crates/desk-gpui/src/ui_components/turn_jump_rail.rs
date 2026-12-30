@@ -619,6 +619,91 @@ fn should_close_list_for_entries(entry_count: usize) -> bool {
     entry_count <= 1
 }
 
+pub fn compute_list_popover_max_height(remaining_list_height: f32) -> f32 {
+    if !remaining_list_height.is_finite() || remaining_list_height <= 0.0 {
+        return 0.0;
+    }
+    (remaining_list_height - space::S3U).max(0.0)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RailReturnState {
+    pub scope_key: String,
+    pub following_latest: bool,
+    pub anchor_item_id: Option<String>,
+    pub offset_in_item_px: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RailReturnTarget {
+    Bottom,
+    Item {
+        row_ix: usize,
+        offset_in_item_px: f32,
+    },
+}
+
+pub fn record_return_state(
+    slot: &mut Option<RailReturnState>,
+    scope_key: String,
+    following_latest: bool,
+    anchor_item_id: Option<String>,
+    offset_in_item_px: f32,
+) {
+    if slot
+        .as_ref()
+        .is_some_and(|saved| saved.scope_key == scope_key)
+    {
+        return;
+    }
+    *slot = Some(RailReturnState {
+        scope_key,
+        following_latest,
+        anchor_item_id,
+        offset_in_item_px,
+    });
+}
+
+pub fn clear_return_state_if_scope_mismatch(
+    slot: &mut Option<RailReturnState>,
+    active_scope_key: Option<&str>,
+) {
+    let matches = match (slot.as_ref(), active_scope_key) {
+        (Some(saved), Some(scope)) => saved.scope_key == scope,
+        _ => false,
+    };
+    if !matches {
+        *slot = None;
+    }
+}
+
+pub fn resolve_return_target<F>(
+    slot: &mut Option<RailReturnState>,
+    active_scope_key: &str,
+    find_row_ix: F,
+) -> Option<RailReturnTarget>
+where
+    F: FnOnce(&str) -> Option<usize>,
+{
+    let matches = slot
+        .as_ref()
+        .is_some_and(|saved| saved.scope_key == active_scope_key);
+    if !matches {
+        *slot = None;
+        return None;
+    }
+    let saved = slot.take()?;
+    if saved.following_latest {
+        return Some(RailReturnTarget::Bottom);
+    }
+    let anchor_id = saved.anchor_item_id?;
+    let row_ix = find_row_ix(&anchor_id)?;
+    Some(RailReturnTarget::Item {
+        row_ix,
+        offset_in_item_px: saved.offset_in_item_px,
+    })
+}
+
 fn perform_bookmark_toggle(rail: &Entity<TurnJumpRail>, entry: TurnRailEntry, cx: &mut gpui::App) {
     let toggle_cb = rail.read(cx).on_toggle_bookmark.clone();
     let entry_id = entry.id.clone();
@@ -1024,7 +1109,7 @@ impl TurnJumpRail {
         false
     }
 
-    pub fn close_immediately(&mut self, cx: &mut Context<Self>) {
+    pub fn close_quiet(&mut self) -> bool {
         let had = reset_list_on_close(&mut self.list_open)
             || self.explored_slot.is_some()
             || self.explored_id.is_some()
@@ -1035,7 +1120,11 @@ impl TurnJumpRail {
             || self.keyboard_exploring
             || self.status_feedback.is_some();
         self.reset_exploration_fields();
-        if had {
+        had
+    }
+
+    pub fn close_immediately(&mut self, cx: &mut Context<Self>) {
+        if self.close_quiet() {
             cx.notify();
         }
     }
@@ -1560,19 +1649,14 @@ pub fn render_turn_jump_rail_header_bar(
         .child(trigger_btn)
         .when_some(back_btn, |row, btn| row.child(btn));
 
-    if list_open {
+    if list_open && vh > 0.0 {
         let rail_for_filter = rail.clone();
         let rail_for_close = rail.clone();
         let rail_for_outside = rail.clone();
         let trigger_bounds_out = trigger_bounds_cell;
         let popover_width = (turn_rail::CARD_MAX_WIDTH + turn_rail::CARD_MIN_WIDTH)
             .min((vw - space::S6U).max(turn_rail::CARD_MIN_WIDTH));
-        let available_h = if vh > 0.0 {
-            vh
-        } else {
-            turn_rail::TWO_LINE_CARD_HEIGHT
-        };
-        let popover_max_h = (available_h - space::S3U).max(space::S9U);
+        let popover_max_h = compute_list_popover_max_height(vh);
         let anchor_x = origin_x + space::S3U;
         let anchor_y = origin_y + space::S1U;
         let filtered_count = list_items.len();
@@ -2684,14 +2768,60 @@ mod tests {
     }
 
     #[test]
-    fn close_immediately_and_single_entry_close_open_list() {
-        let mut list_open = true;
-        assert!(reset_list_on_close(&mut list_open));
-        assert!(!list_open);
-        assert!(!reset_list_on_close(&mut list_open));
-        assert!(should_close_list_for_entries(0));
-        assert!(should_close_list_for_entries(1));
-        assert!(!should_close_list_for_entries(2));
+    fn return_state_handles_scope_switch_prepend_and_bottom_follow() {
+        let mut slot: Option<RailReturnState> = None;
+
+        record_return_state(&mut slot, "s-a".into(), false, Some("m1".into()), 10.0);
+        record_return_state(&mut slot, "s-a".into(), false, Some("m2".into()), 0.0);
+        assert_eq!(
+            slot.as_ref().and_then(|s| s.anchor_item_id.as_deref()),
+            Some("m1")
+        );
+
+        record_return_state(&mut slot, "s-b".into(), false, Some("b1".into()), 6.0);
+        let b_target = resolve_return_target(&mut slot, "s-b", |id| (id == "b1").then_some(3));
+        assert_eq!(
+            b_target,
+            Some(RailReturnTarget::Item {
+                row_ix: 3,
+                offset_in_item_px: 6.0,
+            })
+        );
+
+        record_return_state(&mut slot, "s-a".into(), false, Some("m1".into()), 10.0);
+        clear_return_state_if_scope_mismatch(&mut slot, Some("s-b"));
+        assert!(slot.is_none());
+        assert_eq!(resolve_return_target(&mut slot, "s-a", |_| Some(1)), None);
+
+        record_return_state(&mut slot, "s-a".into(), false, Some("m2".into()), 12.0);
+        let prepended = ["old-0", "old-1", "old-2", "m1", "m2", "m3"];
+        assert_eq!(
+            resolve_return_target(&mut slot, "s-a", |id| {
+                prepended.iter().position(|item| *item == id)
+            }),
+            Some(RailReturnTarget::Item {
+                row_ix: 4,
+                offset_in_item_px: 12.0,
+            })
+        );
+
+        record_return_state(&mut slot, "s-a".into(), true, None, 0.0);
+        assert_eq!(
+            resolve_return_target(&mut slot, "s-a", |_| Some(0)),
+            Some(RailReturnTarget::Bottom)
+        );
+    }
+
+    #[test]
+    fn list_popover_max_height_clamps_to_remaining_height_at_400x380() {
+        assert_eq!(compute_list_popover_max_height(0.0), 0.0);
+        assert_eq!(compute_list_popover_max_height(-24.0), 0.0);
+        assert_eq!(compute_list_popover_max_height(space::S2U), 0.0);
+        assert_eq!(compute_list_popover_max_height(f32::NAN), 0.0);
+        let remaining_400x380 = 50.0;
+        let max_h = compute_list_popover_max_height(remaining_400x380);
+        assert!(max_h < remaining_400x380);
+        assert_eq!(max_h, remaining_400x380 - space::S3U);
     }
 
     #[test]

@@ -988,29 +988,26 @@ impl ProviderAccountsViewState {
 
     pub fn provider_supports_cli_lookup(&self, provider_id: &str) -> bool {
         let canonical = self.registry.normalize_or_raw(provider_id);
-        self.account_capabilities_by_provider
-            .get(&canonical)
-            .map(|caps| caps.latest_version_check)
+        self.registry
+            .resolve(&canonical)
+            .and_then(|desc| desc.capabilities.latest_version_check)
             .or_else(|| {
-                self.registry
-                    .resolve(&canonical)
-                    .and_then(|desc| desc.capabilities.latest_version_check)
+                self.account_capabilities_by_provider
+                    .get(&canonical)
+                    .map(|caps| caps.latest_version_check)
             })
             .unwrap_or(true)
     }
 
     pub fn provider_supports_cli_auto_update(&self, provider_id: &str) -> bool {
         let canonical = self.registry.normalize_or_raw(provider_id);
-        if let Some(desc_val) = self
-            .registry
-            .resolve(&canonical)
-            .and_then(|desc| desc.capabilities.opt_in_auto_update)
-        {
-            return desc_val;
-        }
-        self.account_capabilities_by_provider
-            .get(&canonical)
-            .is_some_and(|caps| caps.opt_in_auto_update)
+        self.provider_opt_in_auto_update(&canonical)
+            .or_else(|| {
+                self.account_capabilities_by_provider
+                    .get(&canonical)
+                    .map(|caps| caps.opt_in_auto_update)
+            })
+            .unwrap_or(false)
     }
 
     pub fn provider_per_account_usage_source(&self, provider_id: &str) -> Option<bool> {
@@ -6492,5 +6489,31 @@ exit 1
             vec!["계정별 사용량", "확인 간격 최소 60초", "수동 업데이트"]
         );
         assert!(populated.provider_catalog_meta_parts("zero").is_empty());
+
+        let mut priority = ProviderAccountsViewState {
+            registry: desk_protocol::ProviderRegistry::new(vec![
+                desk_protocol::ProviderDescriptorDto {
+                    id: "codex".into(),
+                    display_name: "Codex".into(),
+                    capabilities: desk_protocol::ProviderCapabilitiesDto {
+                        latest_version_check: Some(false),
+                        opt_in_auto_update: Some(true),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        priority.account_capabilities_by_provider.insert(
+            "codex".into(),
+            desk_protocol::ProviderAccountCapabilities {
+                latest_version_check: true,
+                opt_in_auto_update: false,
+                ..desk_protocol::ProviderAccountCapabilities::DEFAULT_DISABLED
+            },
+        );
+        assert!(!priority.provider_supports_cli_lookup("codex"));
+        assert!(priority.provider_supports_cli_auto_update("codex"));
     }
 }
