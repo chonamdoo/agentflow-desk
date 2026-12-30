@@ -149,11 +149,46 @@ final class FirstRunPairingTests: XCTestCase {
         let (resetDefaults, resetSuite) = makeDefaults()
         defer { resetDefaults.removePersistentDomain(forName: resetSuite) }
         let resetRouter = AppRouter(lastSessionDefaults: resetDefaults)
-        XCTAssertTrue(resetRouter.sheetCoordinator.presentSheet(id: "usage-sheet"))
+        resetRouter.isUsagePresented = true
+        XCTAssertTrue(resetRouter.isUsagePresented)
+        let beforeEpoch = resetRouter.linkNavigationEpoch
         let pairURL = try XCTUnwrap(URL(string: "agentflow://pair?host=https://desk.tail.ts.net&code=afp_1"))
         resetRouter.handleDeepLink(pairURL)
+        XCTAssertFalse(resetRouter.isUsagePresented)
+        XCTAssertEqual(resetRouter.sheetCoordinator.activeSheetId, "pairing")
+        XCTAssertEqual(resetRouter.linkNavigationEpoch, beforeEpoch + 1)
         XCTAssertTrue(resetRouter.isPairingPresented)
         XCTAssertEqual(resetRouter.pendingDeepLinkURI, pairURL.absoluteString)
+
+        for stage in [PairingStage.hostCheck, .permissions, .connecting] {
+            let (inFlightDefaults, inFlightSuite) = makeDefaults()
+            defer { inFlightDefaults.removePersistentDomain(forName: inFlightSuite) }
+            let inFlightRouter = AppRouter(lastSessionDefaults: inFlightDefaults)
+            var inFlight = ConnectionState(stage: stage)
+            inFlight.hasLoadedProfiles = true
+            XCTAssertTrue(inFlightRouter.evaluateFirstRunPairing(connection: inFlight))
+            inFlightRouter.handleDeepLink(try XCTUnwrap(URL(string: "agentflow://bot?botId=x")), currentPairingStage: stage)
+            inFlightRouter.openPendingAppLink(connection: inFlight, bots: [], projects: [])
+            XCTAssertTrue(inFlightRouter.isPairingPresented)
+            XCTAssertTrue(inFlightRouter.isFirstRunPairingActive)
+            XCTAssertFalse(inFlightRouter.hasSkippedFirstRunPairing)
+            XCTAssertNotNil(inFlightRouter.pendingAppLink)
+            XCTAssertNil(inFlightRouter.linkNotice)
+
+            let profile = RemoteHostProfile(
+                id: "mac-1",
+                label: "Studio Mac",
+                baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net"))
+            )
+            let registered = ConnectionState(profiles: [profile], activeProfileId: profile.id, stage: .connected)
+            inFlightRouter.openPendingAppLink(connection: registered, bots: [], projects: [])
+            XCTAssertTrue(inFlightRouter.isPairingPresented)
+            XCTAssertNotNil(inFlightRouter.pendingAppLink)
+            inFlightRouter.isPairingPresented = false
+            inFlightRouter.openPendingAppLink(connection: registered, bots: [], projects: [])
+            XCTAssertNil(inFlightRouter.pendingAppLink)
+            XCTAssertEqual(inFlightRouter.homePath.last, .botThread(botId: "x", botName: "봇 대화", runId: nil))
+        }
 
         let (unregDefaults, unregSuite) = makeDefaults()
         defer { unregDefaults.removePersistentDomain(forName: unregSuite) }

@@ -485,7 +485,9 @@ public final class AppRouter {
         hasEvaluatedFirstRunPairing = true
         if AppLink.isPairing(url) {
             if !isPairingPresented {
+                isUsagePresented = false
                 sheetCoordinator.reset()
+                linkNavigationEpoch &+= 1
                 isPairingPresented = true
             }
             if isPairingPresented {
@@ -521,6 +523,7 @@ public final class AppRouter {
 
     func openPendingAppLink(connection: ConnectionState, bots: [BotSummary], projects: [ProjectSummary]) {
         guard let link = pendingAppLink else { return }
+        guard !isPairingPresented || !connection.stage.isActive else { return }
         guard let profile = connection.activeProfile else {
             if connection.hasLoadedProfiles {
                 if isFirstRunPairingActive {

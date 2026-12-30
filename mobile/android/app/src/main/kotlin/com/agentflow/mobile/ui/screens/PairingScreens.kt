@@ -959,5 +959,9 @@ private fun hostLabel(host: HostProfile): String = UiFormat.hostLabel(host.baseU
 @Composable
 private fun PairingFailureCard(failure: PairingFailure) {
     val copy = PairingFailureCopy.of(failure)
-    NaraNote(title = copy.title, reason = copy.body, isError = true)
+    if (failure.reason == PairingFailureReason.OTHER) {
+        NaraNote(title = copy.body, isError = true)
+    } else {
+        NaraNote(title = copy.title, reason = copy.body, isError = true)
+    }
 }
