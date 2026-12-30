@@ -121,6 +121,8 @@ const catalogFiles = [
   'docs/design/nara/onboarding.js',
   'docs/design/nara/popup-menus.css',
   'docs/design/nara/popup-menus.js',
+  'docs/design/nara/gallery-screens.css',
+  'docs/design/nara/gallery-screens.js',
   'docs/design/nara/check-feature-links.mjs',
   'docs/design/nara/index.html',
   'docs/design/nara/Nara-피처맵.html',
