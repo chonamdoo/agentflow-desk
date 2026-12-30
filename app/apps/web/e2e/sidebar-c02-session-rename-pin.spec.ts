@@ -315,12 +315,12 @@ test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, 
 
         const modKey = await platformModKey(page);
         if (!surface.isTouch) {
-          await activateControl(page.getByTestId("sidebar-filter-toggle"), false);
-        } else {
-          await page.keyboard.press(`${modKey}+1`);
+          await page.getByTestId("sidebar-add-project-btn").hover();
         }
+        await activateControl(page.getByTestId("sidebar-project-filter-btn"), surface.isTouch);
         const filterInput = page.getByTestId("sidebar-filter-input");
         await expect(filterInput).toBeVisible({ timeout: 10_000 });
+        await expect(filterInput).toBeFocused({ timeout: 10_000 });
         await filterInput.fill(projectName);
         await expect(taskLink).toBeVisible();
         await filterInput.fill("");

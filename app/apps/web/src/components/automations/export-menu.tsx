@@ -1,5 +1,5 @@
 import { useMutation } from "@tanstack/react-query";
-import { ChevronDown, ClipboardCopy, Download, FileArchive, Share2 } from "lucide-react";
+import { ChevronDown, FileArchive, Share2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -11,6 +11,7 @@ import {
 import { useClient } from "@/lib/api";
 import { notifyCopyFailed } from "@/lib/copy";
 import { saveBlob, saveMarkdown } from "@/lib/download";
+import { useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 
 /** Bytes of a base64 string. */
@@ -26,6 +27,7 @@ export function base64Bytes(b64: string): Uint8Array<ArrayBuffer> {
  * works dropped into `.codeden/automations/`.
  */
 export function ExportMenu({ automationId }: { automationId: string }) {
+  const { t } = useI18n();
   const client = useClient();
   const exp = useMutation({
     mutationFn: async (how: "download" | "copy") => {
@@ -50,15 +52,15 @@ export function ExportMenu({ automationId }: { automationId: string }) {
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <Button size="sm" variant="outline" className="btn sm">
-          <Share2 /> Export <ChevronDown className="opacity-60" />
+          <Share2 /> {t("automationMenu.export")} <ChevronDown className="opacity-60" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-56" data-testid="export-menu">
+      <DropdownMenuContent align="end" className="w-48" data-testid="export-menu">
         <DropdownMenuItem onSelect={() => exp.mutate("download")}>
-          <Download /> Download .md
+          {t("automationMenu.downloadMd")}
         </DropdownMenuItem>
         <DropdownMenuItem onSelect={() => exp.mutate("copy")}>
-          <ClipboardCopy /> Copy as Markdown
+          {t("automationMenu.copyMarkdown")}
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>

@@ -644,7 +644,7 @@
 |---|---|---|---|
 | 명령 팔레트 열기 | `testid:ambient-palette-trigger` | 상단 바는 md 이상 너비에서만 나오고, 휴대폰 화면과 설정 화면에는 없다. | 상단 바에서 명령 팔레트를 연다. 왼쪽 메뉴의 검색 아이콘(`sidebar-search-btn`)은 검색 화면(`/search`)을 연다. |
 | 상단 바 확인 필요 알약 | `testid:ambient-needs-you` | 상단 바 표시 중, 열린 받은편지함 항목 1개 이상. | "확인 필요 · N"을 누른다. 받은편지함으로 이동한다. |
-| 사이드바 봇 추가 | `testid:sidebar-add-bot-btn` | 사이드바 봇 구역 머리의 "+"(툴팁 "봇 추가"). | 누른다. 봇 화면으로 이동하고 봇 만들기 창이 열린다. |
+| 사이드바 봇 추가 | `testid:sidebar-add-bot-btn` | 사이드바 봇 구역 머리의 "+ 새 봇". | 누른다. 봇 화면으로 이동하고 봇 만들기 창이 열린다. |
 | 전체 봇 멈춤 해제, 첫 확인 | `testid:ambient-estop-step1` | 범위는 봇, 예약, 팩토리, 직접 시작한 대화다. 멈춤이 켜져 있으면 상단 바에 "전체 봇 멈춤됨"이 보인다. 상단 바 "..." 메뉴의 "전체 봇 다시 켜기"나 설정의 "열기"로 창을 연다. 봇 화면의 단추는 창 없이 바로 멈추고 바로 다시 켠다. 멈춤이 꺼져 있으면 창에 "취소"와 "전체 봇 멈춤"만 있고 초점은 "취소"에 있다. | "전체 봇 다시 켜기"를 누른다. "다시 켜면 기다리던 작업이 바로 시작될 수 있어요."가 보이고 버튼이 "다시 켜기"로 바뀐다. 초점은 "취소"로 간다. |
 | 전체 봇 멈춤 해제, 마지막 확인 | `testid:ambient-estop-step2` | 첫 확인을 누른 뒤에만 나온다. 요청 처리 중에는 비활성이다. | "다시 켜기"를 누른다. 성공하면 창이 닫히고 "전체 봇을 다시 켰어요" 알림이 뜬다. 실패하면 창이 남고 창 안에 오류 문구가 보인다. |
 | 상태 바 한도 표시 전환 | `testid:statusbar-quota-mode` | 하단 상태 바는 md 이상 너비에서 나오고 설정·PM 화면에는 없다. 세션 화면이거나 알릴 상태가 있을 때만 보인다. 제공자 한도 정보가 있어야 한다. | "잔여"나 "사용됨"을 누른다. 문구와 한도 막대 퍼센트가 잔여와 사용 사이에서 바뀐다. |
@@ -793,7 +793,8 @@
 | --- | --- | --- | --- |
 | 상단 호스트 자원 알림 띠 (`host-resources.tsx`, `app-shell.tsx`) | `testid:host-resource-bar-view` | 연결이 유지되고 `hostResources`에 CPU·메모리·디스크 압박이 있으며 우측 개요 카드가 보이지 않을 때(오른쪽 옆 칸 열림, 창 폭 1180px 이하, 또는 모바일 폭 768px 미만) 상단 한 줄 알림(`host-resource-alert`) 안에 보인다. | `"보기"` 버튼을 누르면 1181px 이상에서 인라인 옆 칸이 열려 있으면 옆 칸을 닫아 우측 스택 개요를 보여 주고, 1180px 이하·모바일에서는 `host-resources-sheet`를 연다. |
 | 모바일 프로젝트 서버 시트 버튼 (`host-resources.tsx`, `app-shell.tsx`) | `testid:host-resources-sheet-trigger` | 모바일 폭(768px 미만)이고 연결이 유지되며 과부하 알림은 없지만 `source === "project"` 서버가 1개 이상 로드됐을 때 보인다. | 누르면 `host-resources-sheet`가 열리고 허용된 프로젝트 서버 목록만 표시한다(복사 버튼 없음). |
-| 호스트 위치 줄 (`host-location-row.tsx`, `right-panel.tsx`, `new-session.tsx`, `host-resources.tsx`) | `testid:host-location-row` | 오른쪽 스택 개요, 새 대화 화면 우측 패널, 모바일 호스트 자원 시트(`host-resources-sheet`) 맨 위에 표시된다. 자원 알림이나 실행 중인 서버가 없어도 보인다. | 버튼으로 동작하며 누르면 호스트·연결 화면(`/channels`)으로 이동한다. 이 컴퓨터의 서버이면 `"로컬 · 이 Mac"`(Mac이 아니면 `"로컬 · 이 컴퓨터"`), 다른 컴퓨터의 서버이면 `"원격 · 호스트 이름"`을 표시한다. |
+| 호스트 위치 줄 (`host-location-row.tsx`, `right-panel.tsx`, `new-session.tsx`, `host-resources.tsx`) | `testid:host-location-row` | 오른쪽 스택 개요, 새 대화 화면 우측 패널, 모바일 호스트 자원 시트(`host-resources-sheet`) 맨 위에 표시된다. 자원 알림이나 실행 중인 서버가 없어도 보인다. | 버튼으로 동작하며 누르면 호스트·연결 화면(`/channels`)으로 이동한다. 이 컴퓨터의 서버이면 `"로컬 · 이 Mac"`(Mac이 아니면 `"로컬 · 이 컴퓨터"`), 다른 컴퓨터의 서버이면 `"원격 · 호스트 이름"`을 표시한다. 새 대화 우측 열(`hideKind`)에서는 종류 접두어 없이 `"이 Mac"`/`"이 컴퓨터"`/호스트 이름만 표시한다. |
+| 새 대화 머리줄 우측 버튼 (`new-session.tsx`) | `testid:new-chat-panel-btn`, `testid:new-chat-thread-toggle` | 프로젝트 없는 새 대화(`/new`)에서 대화가 시작되기 전에 머리줄 오른쪽에 보인다. | `testid:new-chat-panel-btn`은 대화 시작 전까지 비활성(`aria-disabled="true"`)이며 툴팁으로 이유를 표시한다. `testid:new-chat-thread-toggle`은 `aria-pressed` 상태를 표시하며 1180px 이상에서 우측 `스레드` 열을, 좁은 폭에서는 겹쳐 여는 패널을 토글한다. |
 | 실행 중인 서버 머리줄 (`host-resources.tsx`, `right-panel.tsx`) | `testid:host-servers-toggle` | 우측 스택 개요나 `host-resources-sheet` 안에서 표시할 서버가 1개 이상일 때 보인다(0개일 때는 `"없음"`만 표시하고 비활성). | 누르면 서버 목록을 펼치거나 접는다. 현재 프로젝트 서버가 있으면 기본 펼침 상태다. |
 | 실행 중인 서버 줄 (`host-resources.tsx`) | `testid:host-server-row`, `testid:host-server-copy`, `testid:host-servers-more` | `host-servers-toggle`이 펼쳐져 있을 때 보인다. `host-server-copy`는 데스크톱 폭(768px 이상)에서만 보이고, `host-servers-more`는 4개 이상일 때만 보인다. | `host-server-row`는 현재 대화 프로젝트만 앱 안 패널, 타 프로젝트는 PC 새 창·모바일 비클릭으로 동작한다. `host-server-copy`는 `server.url`을 클립보드에 복사한다. `host-servers-more`는 앞의 3개 이후 목록을 펼치거나 접는다. |
 | 호스트 압박 알림 숨기기 (`host-resources.tsx`) | `testid:host-alert-more`, `testid:host-alert-mute-clear`, `testid:host-alert-mute-hour` | 호스트 자원 압박 알림이 표시 중이고 `HostAlertMuteActions`가 노출된다. | `testid:host-alert-more`로 숨김 선택지를 펼친 뒤 `testid:host-alert-mute-clear`(해제될 때까지) 또는 `testid:host-alert-mute-hour`(1시간)를 눌러 현재 기기에서 알림을 숨긴다. |
@@ -807,7 +808,7 @@
 
 | 화면 | 셀렉터 | 사전 조건 | 조작과 확인할 결과 |
 | --- | --- | --- | --- |
-| 사이드바 상태 필터 (제거됨 · `#4275`/`#4363`) | `testid:sidebar-filter-toggle` | 사이드바가 열려 있다. 상태 필터 컴포넌트(`status-filter.tsx`)는 `#4275`/`#4363`으로 제거됨. | `#4275`/`#4363`에서 `sidebar-status-filter`, `sidebar-filter-reset` 및 `sidebar-filter-{all,running,waiting,unread,empty}`를 제거했다(완료가 아닌 의도적 제거; 테스트가 미존재를 검증). 텍스트 검색 열기·닫기(`testid:sidebar-filter-toggle`, `testid:sidebar-filter-input`)만 남는다. |
+| 사이드바 목록 필터 (`sidebar.tsx`, `workspace-links.tsx`) | `testid:sidebar-project-filter-btn`, `testid:sidebar-filter-input` | 사이드바가 열려 있다. | `프로젝트` 제목 줄의 `+` 왼쪽 `testid:sidebar-project-filter-btn`은 마우스 기기에서 해당 줄에 올리거나 초점이 갔을 때, 터치 기기에서는 항상 보인다. 버튼 클릭 또는 단축키(`mod+1`)로 `testid:sidebar-filter-input`을 연다. |
 | 입력창 대기 말 3버튼 (`queued-messages.tsx`) | `testid:queued-waiting-toggle`, `testid:queued-send-now-btn`, `testid:queued-after-turn-btn`, `testid:queued-cancel-btn` | 세션에 대기 중인 말이 1건 이상 있다. `queued-waiting-toggle`은 2건 이상일 때만 보인다. | `queued-send-now-btn`은 도는 턴을 멈추고 즉시 보낸다(`POST /api/sessions/:id/queue/:messageId/send-now`). `queued-after-turn-btn`은 기본 활성 토글이다. `queued-cancel-btn`은 대기열에서 지우고(`DELETE`) 입력창 초안을 복원한다. `queued-waiting-toggle`은 이전 대기 말을 접고 펼친다. |
 | 턴 요약 줄과 파일 묶음 (`timeline-row.tsx`) | `testid:turn-summary-row`, `testid:turn-bundle-file` | 도구 호출이나 파일 변경이 있는 완료된 턴이 대화에 표시된다. | `turn-summary-row`를 누르면 단계별 걸린 시간을 펼치고 접는다. `turn-bundle-file`은 일반 파일이면 파일 패널을 열고, 서버 `isExecutable` 또는 확장자 가드에 걸리는 실행 파일이면 안전 안내 알럿을 띄운다. |
 | 공유 아티팩트 실행 가드 (`shared-artifact-card.tsx`) | `testid:shared-artifact` | `shared_artifact` 알림이 대화에 있고 `isExecutable` 또는 실행 확장자로 판별된다. | 바로 내려받거나 실행하지 않고 안전 안내 알럿을 열어 `내용 보기`로 열기를 안내한다. |
@@ -943,8 +944,8 @@
 | 대화 검색 | `testid:mobile-search-back`, `testid:mobile-search-filter-btn`, `testid:search-filter-provider`, `testid:search-filter-status` | 검색 결과 | 프로바이더와 상태로 거른다. 좁은 창에서 필터를 열고 이전 화면으로 돌아간다. |
 | 작업 패널 | `testid:nara-dock-back` | 좁은 창 | 뒤로 가면 이전 화면으로 돌아간다. |
 | 코드 범위 | `testid:project-code-scope-input`, `testid:project-code-scope-save` | 프로젝트 설정 | 작업할 경로를 수정하고 저장한다. |
-| 프로젝트 추가 | `testid:projects-list-add-btn`, `testid:projects-list-empty-add`, `testid:sidebar-add-first-project` | 빈 상태 또는 목록 | 첫 프로젝트와 추가 프로젝트의 진입점을 확인한다. |
-| 사이드바 | `testid:sidebar-filter-toggle`, `testid:sidebar-notifications-btn`, `testid:sidebar-tools-btn` | 왼쪽 메뉴 | 필터를 여닫고 알림과 도구를 각각 연다. |
+| 프로젝트 추가 | `testid:projects-list-add-btn`, `testid:projects-list-empty-add`, `testid:sidebar-add-project-btn` | 빈 상태 또는 목록 | 첫 프로젝트와 추가 프로젝트의 진입점을 확인한다. |
+| 사이드바 | `testid:sidebar-collapse-btn`, `testid:sidebar-tools-btn` | 왼쪽 메뉴 | 사이드바를 접고 도구를 연다. 알림은 `확인`, 목록 필터는 단축키(`mod+1`)와 `검색`으로 연다. |
 | 대화 고정 | `testid:thread-pin-session` | 스레드 정보 | 대화를 고정하거나 고정을 해제한다. |
 | 대화 턴 바로가기 | `testid:turn-rail-back-btn`, `testid:turn-rail-bookmark-btn`, `testid:turn-rail-filter-bookmarked`, `testid:turn-rail-preview-card`, `testid:turn-rail-slider` | 긴 대화 | 슬라이더로 턴을 미리 보고 표시한 턴만 거른다. 원래 위치로 돌아온다. 원래 위치와 초안, 독립된 미러와 스레드의 표시 여부를 유지한다. |
 | 좁은 창 턴 탐색 | `testid:turn-rail-mobile-backdrop`, `testid:turn-rail-mobile-close`, `testid:turn-rail-mobile-trigger` | 좁은 창의 긴 대화 | 탐색을 열고 닫기 또는 배경으로 복귀한다. 목록에서 질문과 답변을 확인하고 북마크를 선택한 뒤 원래 읽던 위치로 돌아간다. 바로가기는 본문 위에 두고 입력창 위 기기·작업과 ↓ 버튼, 대화 글자를 가리지 않는다. |

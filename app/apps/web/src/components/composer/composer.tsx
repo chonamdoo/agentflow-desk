@@ -1175,7 +1175,7 @@ export function SessionComposer({
           session.role !== "pm" &&
           allowSideChat !== false &&
           sideChatEntry.available ? (
-            <SideChatMenuItem entry={sideChatEntry} label="sideChat.ask" />
+            <SideChatMenuItem entry={sideChatEntry} label="sideChat.ask" showIcon />
           ) : undefined
         }
         pinnedBanner={

@@ -1,5 +1,5 @@
 import { isSideChatSession, type Session } from "@codeden/contracts";
-import { Braces, Copy, Ellipsis, FileText, Hash, ListPlus, TextQuote } from "lucide-react";
+import { Ellipsis } from "lucide-react";
 import { useRef } from "react";
 import { PastSideChats, SideChatMenuItem } from "@/components/composer/side-chat-item";
 import {
@@ -133,11 +133,12 @@ function AnswerMenuItems({
         <>
           <DropdownMenuLabel>{t("answer.continue")}</DropdownMenuLabel>
           <DropdownMenuItem disabled={quoteBlock !== null} onSelect={quote}>
-            <TextQuote aria-hidden="true" />
-            <span className="flex min-w-0 flex-col">
+            <span className="flex min-w-0 flex-col py-[var(--s0_5u)]">
               {t("answer.quote")}
               {quoteBlock ? (
-                <span className="text-2xs text-muted-foreground">{quoteBlock}</span>
+                <span className="text-[length:var(--t-2xs)] leading-tight text-[var(--fg4)]">
+                  {quoteBlock}
+                </span>
               ) : null}
             </span>
           </DropdownMenuItem>
@@ -150,7 +151,6 @@ function AnswerMenuItems({
               disabled={pm.pending}
               onSelect={() => pm.tell({ kind: "task", about: session, answer: text })}
             >
-              <ListPlus aria-hidden="true" />
               {t("tellPm.task")}
             </DropdownMenuItem>
           )}
@@ -159,19 +159,13 @@ function AnswerMenuItems({
       )}
       <DropdownMenuLabel>{t("answer.copy")}</DropdownMenuLabel>
       <DropdownMenuItem onSelect={() => void copyWithFeedback(text, t("answer.copied"))}>
-        <Copy aria-hidden="true" />
         {t("answer.copyThis")}
       </DropdownMenuItem>
       <DropdownMenuItem onSelect={actions.copyMarkdown}>
-        <FileText aria-hidden="true" />
         {t("answer.copyMarkdown")}
       </DropdownMenuItem>
-      <DropdownMenuItem onSelect={actions.copyJson}>
-        <Braces aria-hidden="true" />
-        {t("answer.copyJson")}
-      </DropdownMenuItem>
+      <DropdownMenuItem onSelect={actions.copyJson}>{t("answer.copyJson")}</DropdownMenuItem>
       <DropdownMenuItem onSelect={() => void copyWithFeedback(session.id, t("answer.idCopied"))}>
-        <Hash aria-hidden="true" />
         {t("answer.copyId")}
       </DropdownMenuItem>
     </>
