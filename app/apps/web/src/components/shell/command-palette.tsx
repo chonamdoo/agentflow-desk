@@ -52,12 +52,7 @@ import { toggleSidebarRespectingMirror } from "@/stores/live-surface";
 import { useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
 import { PaletteTranscripts, paletteFilter } from "./palette-transcripts";
-import {
-  measurePaletteRow,
-  usePaletteWindow,
-  useRankedRows,
-  windowGroupProps,
-} from "./palette-window";
+import { usePaletteWindow, useRankedRows, windowGroupProps } from "./palette-window";
 import { ProjectTile } from "./sidebar/project-group";
 
 const SETTINGS = [
@@ -366,18 +361,22 @@ function CommandPaletteContent({
         ),
       })),
   ];
-  const goTo = useRankedRows(goToRows, search, GO_TO_CHUNK);
-  const sessions = useRankedRows(workSessions, search, SESSION_CHUNK);
-  const { onScroll, onKeyDown } = usePaletteWindow({ goTo: goTo.grow, sessions: sessions.grow });
+  const list = useRef<HTMLElement>(null);
+  const goTo = useRankedRows(goToRows, search, GO_TO_CHUNK, list);
+  const sessions = useRankedRows(workSessions, search, SESSION_CHUNK, list);
+  const { listRef, fillView, onKeyDown } = usePaletteWindow(list, { goTo, sessions });
 
   return (
     <Command filter={paletteFilter} onKeyDown={onKeyDown}>
       <CommandInput
         placeholder={t("palette.placeholder")}
         value={search}
-        onValueChange={onSearchChange}
+        onValueChange={(next) => {
+          onSearchChange(next);
+          queueMicrotask(fillView);
+        }}
       />
-      <CommandList ref={measurePaletteRow} onScroll={onScroll} className="max-h-[min(440px,60dvh)]">
+      <CommandList ref={listRef} onScroll={fillView} className="max-h-[min(440px,60dvh)]">
         <CommandEmpty>{t("palette.empty")}</CommandEmpty>
         {oldestWaiting && (
           <CommandGroup heading={t("palette.groupNeedsYou")}>

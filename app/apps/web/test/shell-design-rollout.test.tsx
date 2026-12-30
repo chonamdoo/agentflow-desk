@@ -1,4 +1,4 @@
-import type { InboxItem, RateLimitsResponse } from "@codeden/contracts";
+import type { InboxItem, RateLimitsResponse, Snapshot } from "@codeden/contracts";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
@@ -49,7 +49,7 @@ async function openPaletteWithSessions(count: number) {
   act(() => {
     useUiStore.setState({ paletteOpen: true });
   });
-  renderWithClient(<CommandPalette />, client, { withRouter: true });
+  const { queryClient } = renderWithClient(<CommandPalette />, client, { withRouter: true });
   await screen.findByText(titles[0] ?? "");
   const selected = () => {
     const value = document
@@ -57,7 +57,7 @@ async function openPaletteWithSessions(count: number) {
       ?.getAttribute("data-value");
     return titles.find((title) => value?.startsWith(`${title} `));
   };
-  return { titles, input: screen.getByRole("combobox"), selected };
+  return { titles, input: screen.getByRole("combobox"), selected, queryClient };
 }
 
 describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () => {
@@ -271,6 +271,25 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     expect(selected()).toBeUndefined();
     for (let i = 0; i < 60 && !selected(); i++) fireEvent.keyDown(input, { key: "ArrowUp" });
     expect(selected()).toBe(last);
+  });
+
+  it("keeps the selected session when a refetch inserts sessions above it", async () => {
+    const { titles, input, selected, queryClient } = await openPaletteWithSessions(60);
+    for (let i = 0; i < 80 && selected() !== titles[48]; i++) {
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+    }
+    act(() => {
+      queryClient.setQueryData<Snapshot>(snapshotKey, (old) => {
+        const base = old?.sessions[0];
+        if (!old || !base) return old;
+        const arrived = [1, 2].map((n) => ({ ...base, id: `s-new-${n}`, title: `Arrived ${n}` }));
+        return { ...old, sessions: [...arrived, ...old.sessions] };
+      });
+    });
+    await screen.findByText("Arrived 1");
+    expect(selected()).toBe(titles[48]);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(useUiStore.getState().paletteOpen).toBe(false);
   });
 
   it("opens StopAllDialog from CommandPalette, keeps failures unlatched, and reflects already-stopped state", async () => {
