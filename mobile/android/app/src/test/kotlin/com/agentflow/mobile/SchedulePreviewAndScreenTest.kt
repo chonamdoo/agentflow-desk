@@ -121,16 +121,22 @@ class SchedulePreviewAndScreenTest {
         assertEquals("Asia/Kolkata", SchedulePreview.normalizeTimezone("Asia/Calcutta"))
         assertEquals(ZoneId.of("Asia/Kolkata"), SchedulePreview.resolveZoneId("Asia/Kolkata"))
         assertEquals(ZoneId.of("Asia/Kolkata"), SchedulePreview.resolveZoneId("Asia/Calcutta"))
-        assertEquals(false, SchedulePreview.observesDst("Asia/Seoul"))
-        assertEquals(false, SchedulePreview.observesDst("UTC"))
-        assertEquals(false, SchedulePreview.observesDst("Asia/Kolkata"))
-        assertEquals(true, SchedulePreview.observesDst("America/New_York"))
-        assertEquals(true, SchedulePreview.observesDst("Europe/London"))
-        assertNull(SchedulePreview.dstNoteFor("Asia/Seoul"))
-        assertNull(SchedulePreview.dstNoteFor("Asia/Kolkata"))
-        assertTrue(SchedulePreview.dstNoteFor("America/New_York")?.contains("2026-03-08 02:30 → 03:00") == true)
-
+        assertEquals(false, SchedulePreview.isValidIanaTimezone("CET"))
+        assertEquals(false, SchedulePreview.isValidIanaTimezone("UTC+05:30"))
+        assertEquals(false, SchedulePreview.isValidIanaTimezone("+01:00"))
+        assertEquals(true, SchedulePreview.isValidIanaTimezone("UTC"))
+        assertEquals(true, SchedulePreview.isValidIanaTimezone("Asia/Seoul"))
+        assertEquals(true, SchedulePreview.isValidIanaTimezone("Asia/Kolkata"))
         val fixedInstant = Instant.ofEpochMilli(fixedNowMs)
+        assertEquals(false, SchedulePreview.observesDst("Asia/Seoul", fixedInstant))
+        assertEquals(false, SchedulePreview.observesDst("UTC", fixedInstant))
+        assertEquals(false, SchedulePreview.observesDst("Asia/Kolkata", fixedInstant))
+        assertEquals(false, SchedulePreview.observesDst("CET", fixedInstant))
+        assertEquals(true, SchedulePreview.observesDst("America/New_York", fixedInstant))
+        assertEquals(true, SchedulePreview.observesDst("Europe/London", fixedInstant))
+        assertNull(SchedulePreview.dstNoteFor("Asia/Seoul", fixedInstant))
+        assertNull(SchedulePreview.dstNoteFor("Asia/Kolkata", fixedInstant))
+        assertTrue(SchedulePreview.dstNoteFor("America/New_York", fixedInstant)?.contains("2026-03-08 02:30 → 03:00") == true)
         assertEquals("Asia/Seoul", SchedulePreview.deviceDefaultTimezone(ZoneId.of("Asia/Seoul"), fixedInstant))
         assertEquals("Asia/Kolkata", SchedulePreview.deviceDefaultTimezone(ZoneId.of("Asia/Kolkata"), fixedInstant))
         assertEquals("Asia/Bangkok", SchedulePreview.deviceDefaultTimezone(ZoneId.of("Asia/Bangkok"), fixedInstant))
@@ -155,6 +161,15 @@ class SchedulePreviewAndScreenTest {
         assertNull(
             SchedulePreview.buildPreviewRequest("local", "Asia/Seoul", "first_chat", null, null, null, null, null, null),
         )
+        assertNull(
+            SchedulePreview.buildPreviewRequest("local", "CET", "daily", "09:00", null, null, null, null, null),
+        )
+        assertNull(
+            SchedulePreview.buildPreviewRequest("local", "UTC+05:30", "daily", "09:00", null, null, null, null, null),
+        )
+        assertNull(
+            SchedulePreview.buildPreviewRequest("local", "+01:00", "daily", "09:00", null, null, null, null, null),
+        )
         val weeklyReq = SchedulePreview.buildPreviewRequest(
             "local",
             "Asia/Calcutta",
@@ -172,9 +187,11 @@ class SchedulePreviewAndScreenTest {
         val kolkataRun = Instant.parse("2026-07-15T03:30:00Z").toEpochMilli()
         val kolkataText = SchedulePreview.formatServerNextRuns(listOf(kolkataRun), "Asia/Kolkata")
         assertTrue(kolkataText.contains("09:00") && kolkataText.contains("03:30 UTC"))
+        assertTrue(!kolkataText.contains("IST"))
         val seoulRun = Instant.parse("2026-07-15T00:00:00Z").toEpochMilli()
         val seoulText = SchedulePreview.formatServerNextRuns(listOf(seoulRun), "Asia/Seoul")
         assertTrue(seoulText.contains("09:00") && seoulText.contains("00:00 UTC"))
+        assertTrue(!seoulText.contains("KST"))
 
         assertEquals(
             "0 14 * * *",
@@ -834,6 +851,7 @@ class SchedulePreviewAndScreenTest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("routine-editor-save").performScrollTo().assertIsNotEnabled()
+        composeRule.onNodeWithTag("routine-title-input").performScrollTo()
         composeRule.onNodeWithText("운영 점검 수정").assertIsDisplayed()
 
         composeRule.runOnIdle { estop = false }

@@ -99,6 +99,16 @@ internal object SchedulePreview {
 
     private val availableZoneIds: Set<String> = ZoneId.getAvailableZoneIds()
 
+    private val legacyFixedAliases: Set<String> = setOf(
+        "kst",
+        "jst",
+        "pst",
+        "mst",
+        "cst",
+        "est",
+        "cet",
+    )
+
     private val namedTimezoneOffsetsMinutes = mapOf(
         "asia/seoul" to 540,
         "asia/tokyo" to 540,
@@ -157,17 +167,26 @@ internal object SchedulePreview {
         return totalMinutes.takeIf { it in -720..840 }
     }
 
+    private fun looksLikeFixedOffsetOrUtc(canonical: String): Boolean {
+        val lower = canonical.lowercase(Locale.ROOT)
+        return lower.startsWith("utc") ||
+            lower.startsWith("gmt") ||
+            lower.startsWith("etc/gmt") ||
+            canonical.startsWith("+") ||
+            canonical.startsWith("-")
+    }
+
     fun resolveZoneId(timezone: String?): ZoneId? {
         val canonical = normalizeTimezone(timezone)
         if (canonical.isEmpty()) return null
         val lower = canonical.lowercase(Locale.ROOT)
-        val looksLikeOffset = lower.startsWith("utc") ||
-            lower.startsWith("gmt") ||
-            canonical.startsWith("+") ||
-            canonical.startsWith("-")
-        if (looksLikeOffset) {
+        if (looksLikeFixedOffsetOrUtc(canonical)) {
             if (lower == "utc" || lower == "gmt") return ZoneOffset.UTC
             val offsetMinutes = resolveServerOffsetMinutes(canonical) ?: return null
+            return runCatching { ZoneOffset.ofTotalSeconds(offsetMinutes * 60) }.getOrNull()
+        }
+        if (lower in legacyFixedAliases) {
+            val offsetMinutes = namedTimezoneOffsetsMinutes[lower] ?: return null
             return runCatching { ZoneOffset.ofTotalSeconds(offsetMinutes * 60) }.getOrNull()
         }
         if (canonical in availableZoneIds) {
@@ -175,6 +194,16 @@ internal object SchedulePreview {
         }
         val offsetMinutes = namedTimezoneOffsetsMinutes[lower] ?: return null
         return runCatching { ZoneOffset.ofTotalSeconds(offsetMinutes * 60) }.getOrNull()
+    }
+
+    fun isValidIanaTimezone(timezone: String): Boolean {
+        val canonical = normalizeTimezone(timezone)
+        if (canonical.isEmpty()) return false
+        if (canonical == "UTC" || canonical == "Etc/UTC") return true
+        val lower = canonical.lowercase(Locale.ROOT)
+        if (lower in legacyFixedAliases || looksLikeFixedOffsetOrUtc(canonical)) return false
+        if (canonical !in availableZoneIds) return false
+        return runCatching { ZoneId.of(canonical) }.isSuccess
     }
 
     fun formatUtcOffset(totalMinutes: Int): String? {
@@ -194,6 +223,13 @@ internal object SchedulePreview {
         return formatUtcOffset(offsetMinutes) ?: "UTC"
     }
 
+    fun deviceDefaultIanaTimezone(
+        systemZone: ZoneId = ZoneId.systemDefault(),
+    ): String? {
+        val id = normalizeTimezone(systemZone.id)
+        return id.takeIf(::isValidIanaTimezone)
+    }
+
     fun availableTimezones(
         initialTimezone: String?,
         defaultTimezone: String?,
@@ -201,21 +237,26 @@ internal object SchedulePreview {
         now: Instant = Instant.now(),
     ): List<String> = buildList {
         addAll(commonTimezones)
-        val deviceZone = deviceDefaultTimezone(systemZone, now)
-        if (isValidTimezone(deviceZone)) add(deviceZone)
-        normalizeTimezone(defaultTimezone).takeIf { it.isNotEmpty() && isValidTimezone(it) }?.let(::add)
-        normalizeTimezone(initialTimezone).takeIf { it.isNotEmpty() && isValidTimezone(it) }?.let(::add)
+        val deviceZone = deviceDefaultIanaTimezone(systemZone)
+        if (deviceZone != null) add(deviceZone)
+        normalizeTimezone(defaultTimezone).takeIf { it.isNotEmpty() && isValidIanaTimezone(it) }?.let(::add)
+        normalizeTimezone(initialTimezone).takeIf { it.isNotEmpty() && isValidIanaTimezone(it) }?.let(::add)
     }.distinct()
 
     fun isValidTimezone(timezone: String): Boolean = resolveZoneId(timezone) != null
 
-    fun observesDst(timezone: String?): Boolean {
+    fun observesDst(timezone: String?, at: Instant = Instant.now()): Boolean {
+        if (!isValidIanaTimezone(timezone.orEmpty())) return false
         val zone = resolveZoneId(timezone) ?: return false
-        return !zone.rules.isFixedOffset
+        val rules = zone.rules
+        val next = rules.nextTransition(at) ?: return false
+        val limit = at.plusSeconds(366L * 86_400L)
+        if (next.instant.isAfter(limit)) return false
+        return rules.isDaylightSavings(next.instant) != rules.isDaylightSavings(next.instant.minusSeconds(1))
     }
 
-    fun dstNoteFor(timezone: String?): String? {
-        if (!observesDst(timezone)) return null
+    fun dstNoteFor(timezone: String?, at: Instant = Instant.now()): String? {
+        if (!observesDst(timezone, at)) return null
         return "사라진 시각은 전환 직후 첫 유효 시각으로 조정합니다(예: 뉴욕 2026-03-08 02:30 → 03:00 · 07:00 UTC). 반복 시각은 첫 1회만 실행합니다(예: 뉴욕 2026-11-01 01:30 EDT · 05:30 UTC)."
     }
 
@@ -232,7 +273,7 @@ internal object SchedulePreview {
     ): SchedulePreviewRequest? {
         if (timezoneRule != "local") return null
         val canonicalTz = normalizeTimezone(timezone)
-        if (canonicalTz.isEmpty() || !isValidTimezone(canonicalTz)) return null
+        if (canonicalTz.isEmpty() || !isValidIanaTimezone(canonicalTz)) return null
         return when (val mode = scheduleMode.trim()) {
             "daily", "weekdays" -> {
                 val time = timeOfDay?.trim()?.takeIf(::isValidTimeOfDay) ?: return null
@@ -482,11 +523,11 @@ internal object SchedulePreview {
         val canonical = normalizeTimezone(timezone)
         val zone = resolveZoneId(canonical) ?: ZoneOffset.UTC
         val isUtcZone = zone == ZoneOffset.UTC || zone.rules.isFixedOffset && zone.rules.getOffset(Instant.EPOCH) == ZoneOffset.UTC
-        val showZoneAbbr = !zone.rules.isFixedOffset
         return occurrences.joinToString("\n") { epochMs ->
             val instant = Instant.ofEpochMilli(epochMs)
             val local = instant.atZone(zone)
             val utc = instant.atZone(ZoneOffset.UTC)
+            val showZoneAbbr = observesDst(canonical, instant)
             val localText = if (showZoneAbbr) {
                 "${nextRunFormatter.format(local)} ${zoneAbbrFormatter.format(local)}"
             } else {

@@ -390,7 +390,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
                 "지역 시간대 규칙에서만 다음 3회 미리보기를 조회합니다.",
             )
         }
-        if (cleanTimezone.isEmpty()) {
+        if (cleanTimezone.isEmpty() || !isValidPreviewIanaTimezone(cleanTimezone)) {
             throw SchedulePreviewException(
                 SchedulePreviewFailureKind.INVALID,
                 "알 수 없는 시간대입니다. 목록에서 지역을 선택해 주세요.",
@@ -534,6 +534,23 @@ class BotOperationsRepositoryImpl @Inject constructor(
             SchedulePreviewFailureKind.INVALID,
             "지원하지 않는 반복 방식입니다.",
         )
+    }
+
+    private fun isValidPreviewIanaTimezone(raw: String): Boolean {
+        if (raw == "UTC" || raw == "Etc/UTC") return true
+        val lower = raw.lowercase(java.util.Locale.ROOT)
+        if (lower in PREVIEW_FORBIDDEN_LEGACY_ALIASES) return false
+        if (
+            raw.startsWith("+") ||
+            raw.startsWith("-") ||
+            lower.startsWith("utc") ||
+            lower.startsWith("gmt") ||
+            lower.startsWith("etc/gmt")
+        ) {
+            return false
+        }
+        return raw in java.time.ZoneId.getAvailableZoneIds() &&
+            runCatching { java.time.ZoneId.of(raw) }.isSuccess
     }
 
     override suspend fun createRoutine(
@@ -705,5 +722,17 @@ class BotOperationsRepositoryImpl @Inject constructor(
             "재개 대기 중에는 다시 켤 수 없습니다 ($code)"
         else -> serverMessage?.takeIf { it.isNotBlank() }
             ?: if (code != null) "$fallback (HTTP $httpCode · $code)" else "$fallback (HTTP $httpCode)"
+    }
+
+    private companion object {
+        val PREVIEW_FORBIDDEN_LEGACY_ALIASES = setOf(
+            "kst",
+            "jst",
+            "pst",
+            "mst",
+            "cst",
+            "est",
+            "cet",
+        )
     }
 }

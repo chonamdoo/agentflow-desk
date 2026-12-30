@@ -140,7 +140,7 @@ fun SchedulesScreen(
     var showCreateSheet by remember { mutableStateOf(false) }
     var createSessionSeq by remember { mutableIntStateOf(0) }
     var createBotSnapshot by remember { mutableStateOf("") }
-    var createTimezoneSnapshot by remember { mutableStateOf(SchedulePreview.deviceDefaultTimezone()) }
+    var createTimezoneSnapshot by remember { mutableStateOf(SchedulePreview.deviceDefaultIanaTimezone().orEmpty()) }
     var selectedRoutineKey by remember { mutableStateOf<Pair<String, String>?>(null) }
     var editingRoutineSnapshot by remember { mutableStateOf<BotRoutineSummary?>(null) }
     var editSessionSeq by remember { mutableIntStateOf(0) }
@@ -211,7 +211,7 @@ fun SchedulesScreen(
                                     editorErrorBaseline = state.editorErrorSeq
                                     createSessionSeq += 1
                                     createBotSnapshot = defaultBotId
-                                    createTimezoneSnapshot = SchedulePreview.deviceDefaultTimezone()
+                                    createTimezoneSnapshot = SchedulePreview.deviceDefaultIanaTimezone().orEmpty()
                                     showCreateSheet = true
                                 },
                                 modifier = Modifier.testTag("schedules-add-button"),
@@ -342,7 +342,7 @@ fun SchedulesScreen(
                             editorErrorBaseline = state.editorErrorSeq
                             createSessionSeq += 1
                             createBotSnapshot = defaultBotId
-                            createTimezoneSnapshot = SchedulePreview.deviceDefaultTimezone()
+                            createTimezoneSnapshot = SchedulePreview.deviceDefaultIanaTimezone().orEmpty()
                             showCreateSheet = true
                         } else {
                             onRefresh()
@@ -630,10 +630,12 @@ internal fun RoutineDetailSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val explicitTimezone = routine.timezone?.trim()?.takeIf { it.isNotEmpty() }
     val canonicalTimezone = explicitTimezone?.let(SchedulePreview::normalizeTimezone).orEmpty()
-    val resolvedPreviewZone = canonicalTimezone.takeIf { it.isNotEmpty() && SchedulePreview.isValidTimezone(it) }
     val modeKey = routine.scheduleMode?.trim().orEmpty()
     val isNonTimed = modeKey == "off" || modeKey == "first_chat"
     val isLocalRule = routine.isLocalTimezoneRule
+    val resolvedPreviewZone = canonicalTimezone.takeIf {
+        it.isNotEmpty() && if (isLocalRule) SchedulePreview.isValidIanaTimezone(it) else SchedulePreview.isValidTimezone(it)
+    }
     val effectiveCron = SchedulePreview.resolveEffectiveCron(
         mode = modeKey,
         timeOfDay = routine.timeOfDay,
@@ -679,9 +681,9 @@ internal fun RoutineDetailSheet(
             onClearPreview()
         }
     }
-    val dstNote = remember(isNonTimed, isLocalRule, resolvedPreviewZone) {
+    val dstNote = remember(isNonTimed, isLocalRule, resolvedPreviewZone, nowMs) {
         if (!isNonTimed && isLocalRule && resolvedPreviewZone != null) {
-            SchedulePreview.dstNoteFor(resolvedPreviewZone)
+            SchedulePreview.dstNoteFor(resolvedPreviewZone, java.time.Instant.ofEpochMilli(nowMs))
         } else {
             null
         }
@@ -814,8 +816,8 @@ internal fun RoutineDetailSheet(
                 }
             }
             if (!isNonTimed) {
+                val hasPreviewFailure = matchesPreview && !previewState.isLoading && previewState.errorMessage != null
                 Box(modifier = Modifier.testTag("routine-detail-next-runs")) {
-                    val hasPreviewFailure = matchesPreview && !previewState.isLoading && previewState.errorMessage != null
                     NoticeBox(
                         title = when {
                             !isLocalRule -> "기존 규칙 · 자동 미리보기 미사용"
@@ -859,12 +861,9 @@ internal fun RoutineDetailSheet(
                     )
                 }
                 if (
-                    matchesPreview &&
-                    !previewState.isLoading &&
-                    previewState.errorMessage != null &&
+                    hasPreviewFailure &&
                     !previewState.isForbidden &&
-                    !previewState.isUnsupported &&
-                    previewRequest != null
+                    !previewState.isUnsupported
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1169,7 +1168,7 @@ fun RoutineEditorSheet(
     isSaving: Boolean,
     onDismiss: () -> Unit,
     onSubmit: (String, RoutineWriteSpec) -> Unit,
-    defaultTimezone: String = SchedulePreview.deviceDefaultTimezone(),
+    defaultTimezone: String = SchedulePreview.deviceDefaultIanaTimezone().orEmpty(),
     nowMs: Long = System.currentTimeMillis(),
     canManage: Boolean = true,
     canPreview: Boolean = canManage,
@@ -1219,7 +1218,7 @@ fun RoutineEditorSheet(
         }
     }
     val deviceDefaultTz = remember(sessionKey) {
-        SchedulePreview.deviceDefaultTimezone()
+        SchedulePreview.deviceDefaultIanaTimezone().orEmpty()
     }
     val initialTzRaw = remember(sessionKey) { initialRoutine?.timezone?.trim().orEmpty() }
     val initialTz = remember(sessionKey) {
@@ -1227,7 +1226,7 @@ fun RoutineEditorSheet(
             initialRoutine != null && initialTzRaw.isNotEmpty() -> initialTzRaw
             initialRoutine != null && initialTzRaw.isEmpty() -> ""
             else -> SchedulePreview.normalizeTimezone(defaultTimezone)
-                .takeIf { it.isNotEmpty() && SchedulePreview.isValidTimezone(it) }
+                .takeIf { it.isNotEmpty() && SchedulePreview.isValidIanaTimezone(it) }
                 ?: deviceDefaultTz
         }
     }
@@ -1305,7 +1304,7 @@ fun RoutineEditorSheet(
             parsedDraft.cron?.takeIf { it.isNotBlank() }?.let { cron = it }
             parsedDraft.timezone
                 ?.let(SchedulePreview::normalizeTimezone)
-                ?.takeIf { it.isNotBlank() && SchedulePreview.isValidTimezone(it) }
+                ?.takeIf { it.isNotBlank() && SchedulePreview.isValidIanaTimezone(it) }
                 ?.let {
                     timezone = it
                     timezoneModified = true
@@ -1353,7 +1352,9 @@ fun RoutineEditorSheet(
         SchedulePreview.buildCronFromPreset(scheduleMode, timeOfDay, effectiveDays, effectiveDom)
     }
     val canonicalTimezone = SchedulePreview.normalizeTimezone(timezone)
-    val previewZone = canonicalTimezone.takeIf { it.isNotEmpty() && SchedulePreview.isValidTimezone(it) }
+    val previewZone = canonicalTimezone.takeIf {
+        it.isNotEmpty() && if (isLocalRule) SchedulePreview.isValidIanaTimezone(it) else SchedulePreview.isValidTimezone(it)
+    }
     val scheduleValidationError = when {
         preserveExistingSchedule -> {
             if (isLocalRule && timezoneRuleModified && !isNonTimedMode && canonicalTimezone.isNotEmpty() && previewZone == null) {
@@ -1434,15 +1435,15 @@ fun RoutineEditorSheet(
     } else {
         emptyList()
     }
-    val dstNote = remember(preserveExistingSchedule, isNonTimedMode, isLocalRule, previewZone) {
+    val dstNote = remember(preserveExistingSchedule, isNonTimedMode, isLocalRule, previewZone, nowMs) {
         if (!preserveExistingSchedule && !isNonTimedMode && isLocalRule && previewZone != null) {
-            SchedulePreview.dstNoteFor(previewZone)
+            SchedulePreview.dstNoteFor(previewZone, java.time.Instant.ofEpochMilli(nowMs))
         } else {
             null
         }
     }
     val allTimezones = remember(timezoneChoices, canonicalTimezone) {
-        if (canonicalTimezone in timezoneChoices || !SchedulePreview.isValidTimezone(canonicalTimezone)) {
+        if (canonicalTimezone in timezoneChoices || !SchedulePreview.isValidIanaTimezone(canonicalTimezone)) {
             timezoneChoices
         } else {
             listOf(canonicalTimezone) + timezoneChoices
@@ -1765,9 +1766,13 @@ fun RoutineEditorSheet(
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.fg3,
                     )
-                } else if (initialRoutine != null && !timezoneModified && !SchedulePreview.isValidTimezone(timezone)) {
+                } else if (initialRoutine != null && !timezoneModified && !SchedulePreview.isValidIanaTimezone(timezone)) {
                     Text(
-                        text = "기존 시간대($timezone)는 서버 지원 목록 밖입니다. 직접 선택하지 않으면 원문을 유지합니다.",
+                        text = if (SchedulePreview.isValidTimezone(timezone)) {
+                            "기존 시간대($timezone)는 고정 시차·구형 형식입니다. 직접 선택하지 않으면 원문을 유지합니다."
+                        } else {
+                            "기존 시간대($timezone)는 서버 지원 목록 밖입니다. 직접 선택하지 않으면 원문을 유지합니다."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.fg3,
                     )
@@ -1816,8 +1821,8 @@ fun RoutineEditorSheet(
                 }
             }
             if (!isNonTimedMode) {
+                val hasPreviewFailure = matchesPreview && !previewState.isLoading && previewState.errorMessage != null
                 Box(modifier = Modifier.testTag("routine-next-runs-preview")) {
-                    val hasPreviewFailure = matchesPreview && !previewState.isLoading && previewState.errorMessage != null
                     NoticeBox(
                         title = if (effectiveCron != null && scheduleMode != "interval") "다음 3회 미리보기 · $effectiveCron" else "다음 3회 미리보기",
                         body = when {
@@ -1843,12 +1848,9 @@ fun RoutineEditorSheet(
                     )
                 }
                 if (
-                    matchesPreview &&
-                    !previewState.isLoading &&
-                    previewState.errorMessage != null &&
+                    hasPreviewFailure &&
                     !previewState.isForbidden &&
-                    !previewState.isUnsupported &&
-                    previewRequest != null
+                    !previewState.isUnsupported
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),

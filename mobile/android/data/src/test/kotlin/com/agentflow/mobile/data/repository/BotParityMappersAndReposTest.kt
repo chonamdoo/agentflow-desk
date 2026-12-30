@@ -711,6 +711,14 @@ class BotParityMappersAndReposTest {
         ).exceptionOrNull() as SchedulePreviewException
         assertEquals(SchedulePreviewFailureKind.FORBIDDEN, forbidden.kind)
         assertEquals(beforeCalls, capturedPreview.size)
+
+        listOf("UTC+05:30", "+01:00", "CET", "KST", "Etc/GMT-9").forEach { fixedTz ->
+            val rejected = previewOps.previewSchedule(
+                SchedulePreviewRequest(timezone = fixedTz, scheduleMode = "daily", timeOfDay = "09:00"),
+            ).exceptionOrNull() as SchedulePreviewException
+            assertEquals(SchedulePreviewFailureKind.INVALID, rejected.kind)
+        }
+        assertEquals(beforeCalls, capturedPreview.size)
     }
 
     @Test
