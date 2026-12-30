@@ -373,7 +373,7 @@
   border-bottom: 1px solid var(--line);
 }
 
-.phoneheader.naraBotHeaderHost .naraBotOffline {
+.phoneheader.naraBotHeaderHost .naraBotHeaderSlot .naraBotOffline {
   width: auto;
   height: auto;
   min-width: 0;
@@ -382,9 +382,23 @@
   border-radius: var(--r1);
   background: transparent;
   box-shadow: none;
+  color: var(--fg4);
 }
 
-.phoneheader.naraBotHeaderHost .naraBotOffline:hover {
+.phoneheader.naraBotHeaderHost .naraBotHeaderSlot .naraBotOffline::before {
+  content: "" !important;
+  position: static !important;
+  inset: auto !important;
+  width: 6px !important;
+  height: 6px !important;
+  border-radius: 50% !important;
+  background: var(--red) !important;
+  transform: none !important;
+  flex: none;
+  display: inline-block !important;
+}
+
+.phoneheader.naraBotHeaderHost .naraBotHeaderSlot .naraBotOffline:hover {
   background: var(--s2);
   color: var(--fg);
 }
@@ -398,9 +412,20 @@
 .phoneMain.naraBotPhoneMain > .phonebody {
   flex: 1 1 0 !important;
   min-height: 0 !important;
+  margin-top: 0 !important;
+  padding-top: 0 !important;
   overflow: hidden !important;
   position: relative;
   z-index: 1;
+}
+
+.phoneMain.naraBotPhoneMain > .phonebody .historyWrap {
+  display: flex !important;
+  flex-direction: column !important;
+  grid-template-rows: none !important;
+  grid-template-columns: none !important;
+  flex: 1 1 0 !important;
+  min-height: 0 !important;
 }
 
 .phoneMain.naraBotPhoneMain > .phoneheader,
@@ -439,7 +464,12 @@
 .naraBotActive .historyHead,
 .naraBotActive .activityRow,
 .naraBotActive .turnRail,
-.naraBotActive [data-testid^="turn-rail"] {
+.naraBotActive [data-testid^="turn-rail"],
+.naraBotActive .netline {
+  display: none !important;
+}
+
+.naraBotActive:not(.naraBotShowDemo) .mirDock {
   display: none !important;
 }
 
@@ -450,10 +480,10 @@
 .naraBotHeaderHost .naraBotHeaderSlot .naraBotAction,
 .naraBotHeaderHost .naraBotHeaderSlot .naraBotBack {
   flex: none;
-  width: 34px;
-  height: 34px;
-  min-width: 34px;
-  min-height: 34px;
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
   padding: 0;
   display: grid;
   place-items: center;
@@ -462,6 +492,12 @@
   background: transparent !important;
   box-shadow: none !important;
   color: var(--fg3);
+}
+
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotAction::before,
+.naraBotHeaderHost .naraBotHeaderSlot .naraBotBack::before {
+  content: none !important;
+  display: none !important;
 }
 
 .naraBotHeaderHost .naraBotHeaderSlot .naraBotAction:hover:not(:disabled),
@@ -645,7 +681,7 @@
   color: var(--fg4);
 }
 
-.naraBotPending {
+.naraBotEvents button.naraBotPending {
   color: var(--blue);
   margin-left: auto;
 }
@@ -659,6 +695,11 @@
 .historyLog mark[data-bot-hit].on {
   background: var(--amb);
   color: var(--ink);
+}
+
+.light .historyLog mark[data-bot-hit].on {
+  background: color-mix(in srgb, var(--term-bright-yellow) 45%, var(--ambs));
+  color: var(--fg);
 }
 
 .naraBotConfirmHost {
@@ -726,6 +767,14 @@
 }
 
 @media (max-width: 653px) {
+  .naraBotHeaderHost .naraBotHeaderSlot .naraBotAction,
+  .naraBotHeaderHost .naraBotHeaderSlot .naraBotBack {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
   .naraBotEvents {
     padding: 4px 12px;
   }

@@ -146,16 +146,31 @@
     ];
   };
 
-  const clampPosition = (menu, anchorX, anchorY) => {
+  const clampPosition = (menu, anchorX, anchorY, keepBelowY = null) => {
+    menu.style.maxHeight = "";
     const rect = menu.getBoundingClientRect();
     const maxW = Math.max(120, window.innerWidth - VIEWPORT_PAD * 2);
-    const maxH = Math.max(80, window.innerHeight - VIEWPORT_PAD * 2);
     const w = Math.min(rect.width, maxW);
-    const h = Math.min(rect.height, maxH);
     const left = Math.max(VIEWPORT_PAD, Math.min(anchorX, window.innerWidth - w - VIEWPORT_PAD));
-    const top = Math.max(VIEWPORT_PAD, Math.min(anchorY, window.innerHeight - h - VIEWPORT_PAD));
+    let top;
+    let maxH;
+    if (Number.isFinite(keepBelowY)) {
+      top = Math.max(VIEWPORT_PAD, keepBelowY);
+      const avail = window.innerHeight - top - VIEWPORT_PAD;
+      if (avail >= 120) {
+        maxH = avail;
+      } else {
+        maxH = Math.max(80, window.innerHeight - VIEWPORT_PAD * 2);
+        top = Math.max(VIEWPORT_PAD, Math.min(anchorY, window.innerHeight - Math.min(rect.height, maxH) - VIEWPORT_PAD));
+      }
+    } else {
+      maxH = Math.max(80, window.innerHeight - VIEWPORT_PAD * 2);
+      const h = Math.min(rect.height, maxH);
+      top = Math.max(VIEWPORT_PAD, Math.min(anchorY, window.innerHeight - h - VIEWPORT_PAD));
+    }
     menu.style.left = `${Math.round(left)}px`;
     menu.style.top = `${Math.round(top)}px`;
+    menu.style.maxHeight = `${Math.round(maxH)}px`;
   };
 
   const enabledItems = () => {
@@ -227,8 +242,15 @@
           if (entry.disabled) return;
           if (entry.type === "radio" && entry.value) {
             if (isReadOnly) return;
-            if (opts?.onApproval) opts.onApproval(entry.value);
-            else botApproval = entry.value;
+            if (opts?.onApproval) {
+              opts.onApproval(entry.value);
+              if (opts?.headerMode) {
+                closeMenu(true);
+                return;
+              }
+            } else {
+              botApproval = entry.value;
+            }
           }
           if (typeof entry.onClick === "function") {
             closeMenu(true);
@@ -316,7 +338,7 @@
     const anchorRect = trigger ? trigger.getBoundingClientRect() : null;
     const x = point ? point.x : anchorRect ? anchorRect.right + 4 : 24;
     const y = point ? point.y : anchorRect ? anchorRect.top : 24;
-    clampPosition(menu, x, y);
+    clampPosition(menu, x, y, opts?.keepBelowY ?? null);
 
     const first = enabledItems()[0];
     if (first) first.focus({ preventScroll: true });
@@ -762,6 +784,7 @@
           state.savedScrollTop = log ? log.scrollTop : 0;
           state.searching = true;
           state.activeHit = 0;
+          searchInput.value = "";
           syncChrome();
           renderMatches(0, true);
           searchInput.focus({ preventScroll: true });
@@ -778,16 +801,23 @@
       const openHeaderMenu = point => {
         if (state.confirm) closeConfirm(false);
         const r = menuBtn.getBoundingClientRect();
-        const pt = point || { x: r.right - 224, y: r.bottom + 4 };
+        const headBottom = state.boundHead ? state.boundHead.getBoundingClientRect().bottom : r.bottom;
+        const anchorY = Math.max(r.bottom + 4, headBottom + 2);
+        const pt = point || { x: r.right - 224, y: anchorY };
+        const keepBelowY = point ? null : anchorY;
         openMenu("bot", menuBtn, pt, {
           headerMode: true,
+          keepBelowY,
           name: botName,
           paused: state.paused,
           approval: state.approval,
           readOnly: state.readOnly,
           archived: state.archived,
           boardCount: state.boardCount,
-          onSettings: () => showToast(`${botName} 설정을 열었어요.`),
+          onSettings: () => {
+            closeMenu(false);
+            routeStandaloneBot(botName, { botOpen: "settings" }, { readOnly: state.readOnly, paused: state.paused, approval: state.approval });
+          },
           onApproval: next => {
             if (state.readOnly || state.archived) return;
             state.approval = next;
@@ -809,15 +839,27 @@
             openConfirm("archive");
           },
           extraItems: [
-            { id: "bot-clone", label: "복제", disabled: state.readOnly || state.archived, onClick: () => showToast(`${botName} 복제 준비 (시안)`) },
-            { id: "bot-workdirs", label: "작업 폴더 관리", disabled: state.readOnly || state.archived, onClick: () => showToast("작업 폴더 관리 (시안)") },
+            { id: "bot-clone", label: "복제", disabled: state.readOnly || state.archived, onClick: () => showToast(`${botName} 복제 (시안 · 제품 연결 대상)`) },
+            { id: "bot-workdirs", label: "작업 폴더 관리", disabled: state.readOnly || state.archived, onClick: () => showToast("작업 폴더 관리 (시안 · 제품 연결 대상)") },
           ],
         });
         if (openMenuEl) {
           const boardItem = openMenuEl.querySelector("[data-item-id=bot-board]");
-          if (boardItem) boardItem.addEventListener("click", () => showToast(state.boardCount ? `작업 보드 ${state.boardCount}건 (시안)` : "작업 보드 0건 · 메뉴에만 표시"));
+          if (boardItem) {
+            boardItem.addEventListener("click", ev => {
+              ev.stopImmediatePropagation();
+              closeMenu(true);
+              showToast(state.boardCount ? `작업 보드 ${state.boardCount}건 (시안 · 제품 연결 대상)` : "작업 보드 0건 · 메뉴에만 표시");
+            }, true);
+          }
           const copyItem = openMenuEl.querySelector("[data-item-id=bot-copy-id]");
-          if (copyItem) copyItem.addEventListener("click", () => showToast("봇 ID 복사 (시안)"));
+          if (copyItem) {
+            copyItem.addEventListener("click", ev => {
+              ev.stopImmediatePropagation();
+              closeMenu(true);
+              showToast("봇 ID 복사 (시안 · 제품 연결 대상)");
+            }, true);
+          }
         }
       };
 
@@ -899,8 +941,41 @@
             event.stopPropagation();
             setSearch(false);
           }
+          return;
+        }
+        if (
+          event.key === "Enter" &&
+          !event.shiftKey &&
+          !event.isComposing &&
+          event.keyCode !== 229 &&
+          event.target?.matches?.("[data-part=input] textarea") &&
+          (state.offline || state.readOnly || state.archived)
+        ) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          showToast(
+            state.archived
+              ? "보관된 봇에는 보낼 수 없어요."
+              : state.readOnly
+                ? "보기 전용 연결에서는 보낼 수 없어요."
+                : "오프라인 상태라 보내지 않고 초안을 유지해요."
+          );
         }
       }, true);
+
+      document.addEventListener("click", event => {
+        const sendTarget = event.target?.closest?.("[data-part=input] .send, [data-part=input] button[aria-label='보내기']");
+        if (sendTarget && (state.offline || state.readOnly || state.archived)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+      }, true);
+
+      window.addEventListener("nara-drop", () => {
+        state.offline = true;
+        syncChrome();
+        showToast("연결이 끊겼어요. 초안은 그대로 유지돼요.");
+      });
 
       const attach = () => {
         const head = document.querySelector(".stage > .titlebar, .phoneMain > .phoneheader");
@@ -916,6 +991,7 @@
           state.boundHead = head;
           head.classList.add("naraBotHeaderHost");
           document.body.classList.add("naraBotActive");
+          if (scrollDemo) document.body.classList.add("naraBotShowDemo");
           if (head.classList.contains("phoneheader")) head.parentElement?.classList.add("naraBotPhoneMain");
           head.append(slot);
           head.after(events);
@@ -995,7 +1071,9 @@
         attach();
         if (openMenuEl && lastTriggerEl === menuBtn) {
           const r = menuBtn.getBoundingClientRect();
-          clampPosition(openMenuEl, r.right - 224, r.bottom + 4);
+          const headBottom = state.boundHead ? state.boundHead.getBoundingClientRect().bottom : r.bottom;
+          const anchorY = Math.max(r.bottom + 4, headBottom + 2);
+          clampPosition(openMenuEl, r.right - 224, anchorY, anchorY);
         }
       });
     };

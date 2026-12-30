@@ -24,19 +24,19 @@ const key = q.has("example") ? "=" + q.get("example") : q.get("sheet") || q.get(
 const route = aliases.get(key)
 if (mobile) screens.set("chat", "paired")
 const compatible = mobile && screens.has(key)
-const restricted = mobile && !route?.screen?.startsWith("answer") && route?.platform !== "phone" && !compatible && route
+const restricted = mobile && route?.screen !== "botHeader" && !route?.screen?.startsWith("answer") && route?.platform !== "phone" && !compatible && route
 const screen = restricted ? null : compatible ? screens.get(key) : route?.screen || screens.get(key)
 if (screen || !aliases.has(key) && q.has("screen")) {
   target.pathname = new URL("Nara-설정-비교.html", location.href).pathname
   if (screen && route && !compatible) {
     for (const name of ["layout","platform","size","device"]) q.delete(name)
     for (const [k,v] of Object.entries(route)) q.set(k,v)
-    if (dev === "Mac" && screen.startsWith("answer")) {
+    if (dev === "Mac" && (screen.startsWith("answer") || screen === "botHeader")) {
       q.set("platform","mac")
       q.delete("size")
     }
     if (dev === "웹" && route.platform !== "phone") q.set("platform","web")
-    if (mobile && (route.platform === "phone" || screen.startsWith("answer"))) {
+    if (mobile && (route.platform === "phone" || screen.startsWith("answer") || screen === "botHeader")) {
       q.set("platform","phone")
       q.delete("size")
       q.set("layout", dev === "Android" ? "a" : "b")
