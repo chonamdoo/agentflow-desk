@@ -54,7 +54,8 @@ use crate::session_runner::{CliInvocation, CliTurnInvocationInput};
 use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, InvocationTrace,
     ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsagePersistenceTarget,
-    UsageSnapshotSink, classify_cli_turn_error, compute_static_prefix_sha256, emit_turn_progress,
+    UsageSnapshotSink, classify_cli_turn_error_with_disabled, compute_static_prefix_sha256,
+    emit_turn_progress,
     format_conversation_handoff, format_utc_date_instruction, merge_activity_events,
     persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
 };
@@ -422,6 +423,7 @@ where
     F: FnMut(CliProgressSignal),
 {
     let provider_label = handles.provider_label;
+    let disabled_providers = handles.disabled_providers;
     let tracker =
         StreamingUsageTracker::with_ingestor(Box::new(LegacySubagentIngestor::new(harness)), None);
     let out = execute_managed_one_shot(
@@ -469,11 +471,12 @@ where
         Some(record) if out.stdout_truncated => record,
         _ => out.stdout.as_str(),
     };
-    let mut err = classify_cli_turn_error(
+    let mut err = classify_cli_turn_error_with_disabled(
         provider_label,
         error_output,
         &String::from_utf8_lossy(&out.stderr_bytes),
         out.status.code(),
+        disabled_providers,
     );
     err.usage = usage.map(Box::new);
     Err(err)
@@ -4396,8 +4399,11 @@ impl BotCliTurn {
                     pending::<()>().await;
                 }
             };
+            let disabled_providers =
+                af_desk_db::settings::disabled_providers_from_settings(&bot_settings);
             let handles = TurnHandles {
                 provider_label: &self.provider,
+                disabled_providers: &disabled_providers,
                 heartbeat_interval: pass.heartbeat_interval,
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: self.file_sink.clone(),
@@ -13175,6 +13181,7 @@ done
             LegacySubagentHarness::Cursor,
             TurnHandles {
                 provider_label: "cursor",
+                disabled_providers: &[],
                 heartbeat_interval: Duration::from_millis(200),
                 usage_sink: None,
                 file_sink: None,

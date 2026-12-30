@@ -827,14 +827,22 @@ fn provider_display_label(provider: &str) -> &str {
     if trimmed.is_empty() { "CLI" } else { trimmed }
 }
 
-fn provider_switch_alternatives(provider: &str) -> String {
+fn provider_switch_alternatives(provider: &str, disabled: &[String]) -> String {
     let current = SupportedProvider::from_id(provider).ok();
-    SupportedProvider::ALL
-        .into_iter()
-        .filter(|p| Some(*p) != current)
-        .map(SupportedProvider::id)
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut alternatives = Vec::new();
+    for candidate in SupportedProvider::ALL {
+        if Some(candidate) == current {
+            continue;
+        }
+        let id = candidate.id();
+        if af_desk_db::is_provider_disabled(id, disabled) {
+            continue;
+        }
+        if !alternatives.contains(&id) {
+            alternatives.push(id);
+        }
+    }
+    alternatives.join(", ")
 }
 
 fn provider_login_hint(provider: &str) -> Option<&'static str> {
@@ -843,9 +851,18 @@ fn provider_login_hint(provider: &str) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn format_usage_limit_message(provider: &str, human_reason: &str) -> String {
+pub(crate) fn format_usage_limit_message(
+    provider: &str,
+    human_reason: &str,
+    disabled: &[String],
+) -> String {
     let label = provider_display_label(provider);
-    let alts = provider_switch_alternatives(provider);
+    let alts = provider_switch_alternatives(provider, disabled);
+    if alts.is_empty() {
+        return format!(
+            "{label} 사용 한도에 도달했습니다: {human_reason}\n현재 사용 가능한 다른 프로바이더가 없습니다. 다른 계정으로 전환하거나 한도가 초기화된 뒤 다시 시도해주세요."
+        );
+    }
     format!(
         "{label} 사용 한도에 도달했습니다: {human_reason}\n하단 모델 선택에서 다른 프로바이더({alts})나 계정으로 전환해 이어서 진행할 수 있습니다."
     )
@@ -902,6 +919,7 @@ fn classify_error_from_parts(
     tags: &[String],
     fallback_code: &'static str,
     allow_unsupported_model_text: bool,
+    disabled_providers: &[String],
 ) -> CliTurnError {
     let classified_failure = crate::account_auth_runtime::classify_cli_failure(
         status_code.and_then(|v| u16::try_from(v).ok()),
@@ -945,7 +963,7 @@ fn classify_error_from_parts(
     if is_rate_limit {
         let reason =
             human_reason.unwrap_or_else(|| "요청 또는 사용량 한도를 초과했습니다".to_string());
-        let msg = format_usage_limit_message(provider, &reason);
+        let msg = format_usage_limit_message(provider, &reason, disabled_providers);
         return CliTurnError {
             code: "usage_limit_reached",
             message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
@@ -1047,6 +1065,16 @@ pub fn classify_cli_turn_error(
     stderr: &str,
     exit_code: Option<i32>,
 ) -> CliTurnError {
+    classify_cli_turn_error_with_disabled(provider, stdout, stderr, exit_code, &[])
+}
+
+pub fn classify_cli_turn_error_with_disabled(
+    provider: &str,
+    stdout: &str,
+    stderr: &str,
+    exit_code: Option<i32>,
+    disabled_providers: &[String],
+) -> CliTurnError {
     let structured = find_structured_error_object(stdout)
         .map(|obj| (obj, stderr.trim()))
         .or_else(|| find_structured_error_object(stderr).map(|obj| (obj, stdout.trim())));
@@ -1085,6 +1113,7 @@ pub fn classify_cli_turn_error(
             &tags,
             "cli_error",
             true,
+            disabled_providers,
         )
         .with_reset_hint(resets_at);
     }
@@ -1113,6 +1142,7 @@ pub fn classify_cli_turn_error(
             &tags,
             "cli_exit_nonzero",
             true,
+            disabled_providers,
         )
         .with_reset_hint(structured_reset_hint(&nested));
     }
@@ -1125,6 +1155,7 @@ pub fn classify_cli_turn_error(
         &[],
         "cli_exit_nonzero",
         from_stderr,
+        disabled_providers,
     )
 }
 
@@ -1280,5 +1311,38 @@ mod tests {
             Some(1),
         );
         assert_eq!(plain_stderr.code, "unsupported_model");
+    }
+
+    #[test]
+    fn usage_limit_message_excludes_disabled_providers_and_avoids_empty_parens() {
+        let all_others: Vec<String> = crate::providers::SupportedProvider::ALL
+            .into_iter()
+            .map(crate::providers::SupportedProvider::id)
+            .filter(|id| *id != "claude")
+            .map(ToString::to_string)
+            .collect();
+        let disabled_one = vec!["codex".to_string(), "codex".to_string()];
+        let expected_partial: Vec<&str> = all_others
+            .iter()
+            .map(String::as_str)
+            .filter(|id| *id != "codex")
+            .collect();
+        let partial = super::format_usage_limit_message("claude-code", "limit", &disabled_one);
+        let expected_hint = format!(
+            "하단 모델 선택에서 다른 프로바이더({})나 계정으로 전환",
+            expected_partial.join(", ")
+        );
+        assert!(partial.contains(&expected_hint), "unexpected: {partial}");
+
+        let empty = super::format_usage_limit_message("claude", "limit", &all_others);
+        assert!(!empty.contains("()"), "empty parens in: {empty}");
+        assert!(
+            !empty.contains("다른 프로바이더("),
+            "impossible switch hint in: {empty}"
+        );
+        assert!(
+            empty.contains("현재 사용 가능한 다른 프로바이더가 없습니다"),
+            "missing fallback hint in: {empty}"
+        );
     }
 }

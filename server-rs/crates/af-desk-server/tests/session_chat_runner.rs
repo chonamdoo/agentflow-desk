@@ -4763,6 +4763,7 @@ async fn record_spawned_conflict_reaps_child_group_and_fails_closed() {
     };
     let handles = TurnHandles {
         provider_label: "claude",
+        disabled_providers: &[],
         heartbeat_interval: Duration::from_secs(5),
         usage_sink: None,
         file_sink: None,

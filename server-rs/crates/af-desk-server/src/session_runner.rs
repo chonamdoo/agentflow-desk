@@ -88,7 +88,9 @@ pub use crate::cli_output::{
     CODEX_CLIENT_STARTUP_TIMEOUT, CODEX_SERVER_STARTUP_TIMEOUT, InvocationTrace,
     MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, tool_profile_for_session_role,
 };
-pub(crate) use crate::cli_output::{classify_cli_turn_error, push_activity_event};
+pub(crate) use crate::cli_output::{
+    classify_cli_turn_error, classify_cli_turn_error_with_disabled, push_activity_event,
+};
 #[cfg(test)]
 pub(crate) use crate::cli_output::{
     collect_rate_limits_from_value, validate_codex_startup_timeouts,
@@ -7376,6 +7378,7 @@ mod file_stream_tests {
                 crate::providers::StartupTimeout::Standard,
                 crate::providers::drivers::TurnHandles {
                     provider_label: "claude",
+                    disabled_providers: &[],
                     heartbeat_interval: std::time::Duration::from_secs(1),
                     usage_sink: None,
                     file_sink: None,
@@ -8672,6 +8675,8 @@ async fn run_gated_session_turn_attempt(
             "session_turn_attempt",
         )
         .unwrap_or_else(|| read_settings_json(&gate_data_dir));
+        let disabled_providers =
+            af_desk_db::settings::disabled_providers_from_settings(&fresh_settings);
         let fresh_raw = resolve_raw_session_autonomy_on_db(d, &fresh_settings, &fresh_session);
         let fresh_autonomy = crate::policy_shadow::build_session_autonomy_input(
             d,
@@ -8707,40 +8712,43 @@ async fn run_gated_session_turn_attempt(
             &gate_provider,
             gate_account.as_deref(),
         )?;
-        Ok(crate::policy_shadow::enforce_provider_policy_with_stop(
-            crate::policy_shadow::ProviderPolicyStopParams {
-                stop: af_protocol::policy::StopInput {
-                    host_mode,
-                    estop: estop_fenced,
-                    scope_paused,
-                    project_paused,
+        Ok((
+            crate::policy_shadow::enforce_provider_policy_with_stop(
+                crate::policy_shadow::ProviderPolicyStopParams {
+                    stop: af_protocol::policy::StopInput {
+                        host_mode,
+                        estop: estop_fenced,
+                        scope_paused,
+                        project_paused,
+                    },
+                    data_dir: &gate_data_dir,
+                    provider_contract: crate::policy_shadow::provider_contract_input_on_db(
+                        d,
+                        &gate_provider,
+                        gate_account.as_deref(),
+                    ),
+                    requested_provider: &gate_provider,
+                    requested_model: gate_model.as_deref(),
+                    requested_account: gate_account.as_deref(),
+                    account_ready,
+                    backup_accounts: Vec::new(),
+                    write_targets,
+                    autonomy: fresh_autonomy,
                 },
-                data_dir: &gate_data_dir,
-                provider_contract: crate::policy_shadow::provider_contract_input_on_db(
-                    d,
-                    &gate_provider,
-                    gate_account.as_deref(),
-                ),
-                requested_provider: &gate_provider,
-                requested_model: gate_model.as_deref(),
-                requested_account: gate_account.as_deref(),
-                account_ready,
-                backup_accounts: Vec::new(),
-                write_targets,
-                autonomy: fresh_autonomy,
-            },
+            ),
+            disabled_providers,
         ))
     })
     .await;
-    let enforced = match policy_check {
-        Ok(Ok(enforced)) => enforced,
-        Ok(Err(reason)) if !reason.is_stop_reason() => {
+    let (enforced, disabled_providers) = match policy_check {
+        Ok((Ok(enforced), disabled_providers)) => (enforced, disabled_providers),
+        Ok((Err(reason), _)) if !reason.is_stop_reason() => {
             return GatedSessionAttemptOutcome::Finished(Box::new(Err(CliTurnError::new(
                 reason.as_str(),
                 crate::policy_shadow::stop_deny_message(reason),
             ))));
         }
-        Ok(Err(reason)) => {
+        Ok((Err(reason), _)) => {
             return GatedSessionAttemptOutcome::PolicyDenied(
                 crate::policy_shadow::StopEnforceError::Denied(reason),
             );
@@ -8787,6 +8795,7 @@ async fn run_gated_session_turn_attempt(
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let handles = TurnHandles {
         provider_label: ctx.provider_label,
+        disabled_providers: &disabled_providers,
         heartbeat_interval: ctx.heartbeat_interval,
         usage_sink: Some(Arc::clone(ctx.usage_sink)),
         file_sink: Some(Arc::clone(ctx.file_sink)),
@@ -16461,6 +16470,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
             &transport,
             crate::providers::drivers::TurnHandles {
                 provider_label: "codex",
+                disabled_providers: &[],
                 heartbeat_interval: std::time::Duration::from_millis(30),
                 usage_sink: None,
                 file_sink: None,
@@ -16563,6 +16573,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 &transport,
                 crate::providers::drivers::TurnHandles {
                     provider_label: "codex",
+                    disabled_providers: &[],
                     heartbeat_interval: std::time::Duration::from_millis(25),
                     usage_sink: None,
                     file_sink: None,
@@ -16712,6 +16723,7 @@ done
             &transport,
             crate::providers::drivers::TurnHandles {
                 provider_label: "agy",
+                disabled_providers: &[],
                 heartbeat_interval: std::time::Duration::from_millis(20),
                 usage_sink: Some(Arc::clone(&usage_sink)),
                 file_sink: None,
@@ -16855,6 +16867,7 @@ done
             &transport,
             crate::providers::drivers::TurnHandles {
                 provider_label: "agy",
+                disabled_providers: &[],
                 heartbeat_interval: std::time::Duration::from_millis(50),
                 usage_sink: None,
                 file_sink: None,
@@ -18286,6 +18299,7 @@ exit 0\n",
                 &transport,
                 crate::providers::drivers::TurnHandles {
                     provider_label: "claude",
+                    disabled_providers: &[],
                     heartbeat_interval: std::time::Duration::from_millis(50),
                     usage_sink: None,
                     file_sink: None,

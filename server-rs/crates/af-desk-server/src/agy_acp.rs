@@ -186,6 +186,7 @@ pub(crate) struct AcpTurnRequest<'a, 'g> {
     pub(crate) chat_id: Option<String>,
     pub(crate) cli_process_tracker: Option<crate::providers::drivers::CliProcessTracker>,
     pub(crate) expected_session_identity: Option<AgyAccountIdentity>,
+    pub(crate) disabled_providers: &'a [String],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -598,6 +599,13 @@ pub fn classify_acp_error_code(raw: &str) -> &'static str {
 }
 
 pub fn classify_acp_error_text(raw: &str) -> CliTurnError {
+    classify_acp_error_text_with_disabled(raw, &[])
+}
+
+pub fn classify_acp_error_text_with_disabled(
+    raw: &str,
+    disabled_providers: &[String],
+) -> CliTurnError {
     let redacted = redact_sensitive_text_untruncated(raw.trim());
     let reason = truncate_utf8_chars(&redacted, MAX_ACP_ERROR_CHARS).to_string();
     let reason = if reason.is_empty() {
@@ -609,7 +617,7 @@ pub fn classify_acp_error_text(raw: &str) -> CliTurnError {
         AgyAcpErrorCategory::QuotaExceeded => {
             let mut error = CliTurnError::new(
                 "usage_limit_reached",
-                format_usage_limit_message(ACP_PROVIDER, &reason),
+                format_usage_limit_message(ACP_PROVIDER, &reason, disabled_providers),
             );
             error.resets_at = extract_iso_reset_timestamp(raw);
             error
@@ -3201,6 +3209,14 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     pub fn finish(self, stop_reason: &str) -> Result<ProviderCliOutput, CliTurnError> {
+        self.finish_with_disabled(stop_reason, &[])
+    }
+
+    pub fn finish_with_disabled(
+        self,
+        stop_reason: &str,
+        disabled_providers: &[String],
+    ) -> Result<ProviderCliOutput, CliTurnError> {
         match stop_reason {
             "refusal" => Err(self.attach_usage(CliTurnError::new(
                 "refusal",
@@ -3212,7 +3228,10 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             ))),
             _ => {
                 if let Some(executor_error) = self.executor_error_frame() {
-                    return Err(self.attach_usage(classify_acp_error_text(&executor_error)));
+                    return Err(self.attach_usage(classify_acp_error_text_with_disabled(
+                        &executor_error,
+                        disabled_providers,
+                    )));
                 }
                 let usage = self.usage_snapshot();
                 let silent_denial = !self.text_has_content
@@ -4914,6 +4933,7 @@ async fn run_agy_acp_turn_with_identity_guard(
             chat_id: None,
             cli_process_tracker: None,
             expected_session_identity: None,
+            disabled_providers: &[],
         },
         None,
         support,
@@ -4954,6 +4974,7 @@ pub async fn run_agy_pm_turn_with_sandbox_config(
             chat_id: None,
             cli_process_tracker: None,
             expected_session_identity: None,
+            disabled_providers: &[],
         },
         Some(config),
         support,
@@ -4995,6 +5016,7 @@ pub async fn run_agy_pm_turn_with_auth_records(
             chat_id: None,
             cli_process_tracker: None,
             expected_session_identity: None,
+            disabled_providers: &[],
         },
         None,
         support,
@@ -5452,6 +5474,7 @@ where
     let abs_cwd = absolute_cwd(request.cwd);
     let cwd = abs_cwd.display().to_string();
     let auth_records = request.auth_records;
+    let disabled_providers = request.disabled_providers;
     let tracker = auth_records.acp_sessions();
     let mut effective_plan = request.plan.clone();
     let chat_id = request.chat_id.take();
@@ -5882,7 +5905,7 @@ where
                 .as_mut()
                 .and_then(|routing| routing.decision.take());
             let observed_identity = state.observed_identity.clone();
-            let mut output = state.finish(&stop_reason)?;
+            let mut output = state.finish_with_disabled(&stop_reason, disabled_providers)?;
             output.observed_account_identity = observed_identity.clone();
             if let Some(sid) = output.parsed.resume_token.as_deref() {
                 connection_binding.identity = observed_identity;
@@ -5947,7 +5970,7 @@ where
                     )
                 })
                 .unwrap_or(raw_desc);
-            let classified = classify_acp_error_text(&attributed);
+            let classified = classify_acp_error_text_with_disabled(&attributed, disabled_providers);
             if classified.code == "auth_required" {
                 auth_records.bump_generation(&connection_binding.account_id);
                 if let Some(sid) = state.session_id.as_deref() {
@@ -6620,6 +6643,27 @@ mod tests {
         );
         assert_eq!(quota.code, "usage_limit_reached");
         assert_eq!(quota.resets_at.as_deref(), Some("2026-12-01T09:30:00.000Z"));
+        let all_others: Vec<String> = SupportedProvider::ALL
+            .into_iter()
+            .map(SupportedProvider::id)
+            .filter(|id| *id != ACP_PROVIDER)
+            .map(ToString::to_string)
+            .collect();
+        let quota_disabled_codex = classify_acp_error_text_with_disabled(
+            "Quota exceeded for this account",
+            &["codex".to_string()],
+        );
+        assert_eq!(quota_disabled_codex.code, "usage_limit_reached");
+        assert!(
+            !quota_disabled_codex.message.contains("codex"),
+            "disabled provider leaked in: {}",
+            quota_disabled_codex.message
+        );
+        let quota_all_disabled =
+            classify_acp_error_text_with_disabled("Quota exceeded for this account", &all_others);
+        assert_eq!(quota_all_disabled.code, "usage_limit_reached");
+        assert!(!quota_all_disabled.message.contains("()"));
+        assert!(!quota_all_disabled.message.contains("다른 프로바이더("));
         let short_iso = classify_acp_error_text("rate limit exceeded until 2026-12-01T09:30Z");
         assert_eq!(short_iso.code, "usage_limit_reached");
         assert_eq!(
@@ -7653,6 +7697,7 @@ done
                 auth_records: &AgyProvenanceUsageCache::default(),
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -7756,6 +7801,7 @@ done
                 chat_id: None,
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -7965,6 +8011,7 @@ done
                 chat_id: None,
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -8184,6 +8231,7 @@ done
                 chat_id: None,
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -8359,6 +8407,7 @@ done
                 chat_id: None,
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -8732,6 +8781,7 @@ done
                 chat_id: None,
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -10555,6 +10605,7 @@ done
                 chat_id: None,
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -10712,6 +10763,7 @@ done
             },
             crate::providers::drivers::TurnHandles {
                 provider_label: "unseen-local-llm",
+                disabled_providers: &[],
                 heartbeat_interval: Duration::from_secs(5),
                 usage_sink: None,
                 file_sink: None,
@@ -10841,6 +10893,7 @@ done
                 chat_id: Some("chat-setup-mismatch".to_string()),
                 cli_process_tracker: None,
                 expected_session_identity: Some(expected.clone()),
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -10880,6 +10933,7 @@ done
                 chat_id: Some("chat-setup-mismatch".to_string()),
                 cli_process_tracker: None,
                 expected_session_identity: Some(expected),
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -10979,6 +11033,7 @@ done
                     chat_id: Some(chat_id.clone()),
                     cli_process_tracker: None,
                     expected_session_identity: Some(expected),
+                    disabled_providers: &[],
                 },
                 |_| {},
             )
@@ -11059,6 +11114,7 @@ done
                 chat_id: None,
                 cli_process_tracker: None,
                 expected_session_identity: None,
+                disabled_providers: &[],
             },
             |_| {},
         )
@@ -13604,6 +13660,7 @@ done
                     chat_id: None,
                     cli_process_tracker: None,
                     expected_session_identity: None,
+                    disabled_providers: &[],
                 },
                 None,
                 AgyPmSandboxSupport::Unsupported(reason),
