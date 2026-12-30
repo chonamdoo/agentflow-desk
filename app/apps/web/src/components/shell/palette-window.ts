@@ -69,6 +69,20 @@ function selectedId(ranked: Ranked, list: HTMLElement | null): string | undefine
   return ranked.order.find((id) => ids.has(id));
 }
 
+function measureRow(list: HTMLElement | null): number {
+  const known = Number.parseFloat(list?.style.getPropertyValue("--palette-row") ?? "");
+  if (known > 0) return known;
+  const height = list?.querySelector<HTMLElement>("[cmdk-item]")?.offsetHeight ?? 0;
+  if (height > 0) list?.style.setProperty("--palette-row", `${height}px`);
+  return height;
+}
+
+function rowsToViewEnd(list: HTMLElement | null): number {
+  const rowHeight = measureRow(list);
+  if (!list || !rowHeight) return 0;
+  return Math.ceil((list.scrollTop + 2 * list.clientHeight) / rowHeight);
+}
+
 export function useRankedRows<T extends RankedRow>(
   rows: readonly T[],
   search: string,
@@ -89,11 +103,12 @@ export function useRankedRows<T extends RankedRow>(
     const spare = mountedIds(state)
       .filter((id) => !visible.has(id))
       .slice(0, Math.max(0, size - order.length));
-    const selected = state.search === search ? selectedId(state, list.current) : undefined;
+    const covered = rowsToViewEnd(list.current);
+    const selected = order.indexOf(selectedId(state, list.current) ?? "") + 1;
     const limit =
-      state.search === search || list.current?.scrollTop
-        ? Math.max(state.limit, selected ? order.indexOf(selected) + 1 : 0)
-        : size;
+      state.search === search
+        ? Math.max(state.limit, selected, covered)
+        : Math.max(size, Math.min(state.limit, covered));
     current = { rows, search, order, spare, limit };
     setState(current);
   }
@@ -116,14 +131,6 @@ export function windowGroupProps(name: string, rest: number) {
         style: { "--palette-rest": rest } as CSSProperties,
       }
     : {};
-}
-
-function measureRow(list: HTMLElement | null): number {
-  const known = Number.parseFloat(list?.style.getPropertyValue("--palette-row") ?? "");
-  if (known > 0) return known;
-  const height = list?.querySelector<HTMLElement>("[cmdk-item]")?.offsetHeight ?? 0;
-  if (height > 0) list?.style.setProperty("--palette-row", `${height}px`);
-  return height;
 }
 
 export function usePaletteWindow(
