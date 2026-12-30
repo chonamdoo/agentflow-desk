@@ -776,7 +776,7 @@ impl DeskApp {
             sidebar_usage_warning_badge(groups, &self.usage_overlay, warn_threshold, lang);
         let usage = crate::task_pane::render_primary_sidebar_row(
             "sidebar-footer-usage",
-            crate::icons::IconName::History,
+            crate::icons::IconName::BarChart,
             crate::ui_components::nara::UiCopyKey::SidebarUsage.text(lang),
             self.usage_overlay.open || self.center_mode == CenterMode::Reports,
             remaining_badge,

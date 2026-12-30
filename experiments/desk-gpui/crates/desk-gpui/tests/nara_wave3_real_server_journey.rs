@@ -2143,6 +2143,7 @@ pub fn run() {
                 {
                     let live_w = DeskApp::resolve_host_notice_center_width(
                         1180.0 - 240.0,
+                        1180.0,
                         NaraDesktopTier::Wide,
                         false,
                         false,
@@ -2155,6 +2156,7 @@ pub fn run() {
                     );
                     let diff_w = DeskApp::resolve_host_notice_center_width(
                         1180.0 - 260.0,
+                        1180.0,
                         NaraDesktopTier::Wide,
                         false,
                         true,
@@ -2167,6 +2169,7 @@ pub fn run() {
                     );
                     let wf_w = DeskApp::resolve_host_notice_center_width(
                         1180.0 - 240.0,
+                        1180.0,
                         NaraDesktopTier::Wide,
                         true,
                         false,
@@ -2179,6 +2182,7 @@ pub fn run() {
                     );
                     let wide_ov_w = DeskApp::resolve_host_notice_center_width(
                         1440.0 - 240.0,
+                        1440.0,
                         NaraDesktopTier::Wide,
                         false,
                         false,
@@ -2191,6 +2195,7 @@ pub fn run() {
                     );
                     let medium_w = DeskApp::resolve_host_notice_center_width(
                         960.0 - 240.0,
+                        960.0,
                         NaraDesktopTier::Medium,
                         false,
                         true,

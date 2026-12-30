@@ -43,19 +43,21 @@ pub use question_dock::{
     classify_respond_close, effective_answers_for_question, first_unanswered_index,
     format_answer_labels, format_question_side_chat_prompt, handle_numeric_shortcut,
     parse_flat_a2ui_express_question, question_dock_collapsed_summary, question_dock_header_label,
-    question_dock_max_body_height_px, question_dock_mode_label, question_dock_other_hint,
+    question_dock_max_body_height_px, question_dock_max_card_height_px, question_dock_mode_label, question_dock_other_hint,
     question_dock_placeholder, question_dock_submit_label, question_dock_well_color,
     remaining_unanswered_count, render_question_closed_notice, render_question_dock,
     should_hide_inline_a2ui_block, strip_recommended_marker, toggle_option, try_advance_or_submit,
 };
 pub use responsive_fold::{NaraDesktopFoldState, NaraDesktopTier, NaraFoldTransition};
 pub use shell_parts::{
-    NaraDockPanel, NaraHead, NaraPipSpec, NaraSheet, NaraShellFrame, RunningServerActions,
-    nara_dock, nara_dock_with_header, nara_filter_capsule_grid, nara_head, nara_host_notice_bar,
-    nara_host_notice_bar_with_actions, nara_host_notice_box, nara_host_notice_box_with_snooze,
-    nara_pip_frame, nara_rstack, nara_rstack_with_pip, nara_running_servers_section,
-    nara_running_servers_section_interactive, nara_sheet, nara_shell, running_server_open_url,
-    visible_running_server_count,
+    NaraConnectionLineState, NaraDockPanel, NaraHead, NaraPipSpec, NaraSheet, NaraShellFrame,
+    RunningServerActions, format_connection_line_label, format_connection_line_label_for_lang,
+    format_received_until_label, format_received_until_label_for_lang, nara_connection_line,
+    nara_connection_line_for_lang, nara_dock, nara_dock_with_header, nara_filter_capsule_grid,
+    nara_head, nara_host_notice_bar, nara_host_notice_bar_with_actions, nara_host_notice_box,
+    nara_host_notice_box_with_snooze, nara_pip_frame, nara_rstack, nara_rstack_with_pip,
+    nara_running_servers_section, nara_running_servers_section_interactive, nara_sheet, nara_shell,
+    nara_thread_dock, nara_toggle_switch, running_server_open_url, visible_running_server_count,
 };
 pub use ui_copy::{UiCopyKey, has_hangul, ui_copy};
 pub use usage_overlay::{
