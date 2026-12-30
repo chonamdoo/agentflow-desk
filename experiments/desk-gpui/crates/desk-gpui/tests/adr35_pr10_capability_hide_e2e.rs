@@ -69,6 +69,7 @@ fn spawn_real_server(label: &str) -> TempServer {
         .env("PATH", "/usr/bin:/bin")
         .env("AFDESK_HOME", &home)
         .env("AFDESK_TOKEN", &server.token)
+        .env("AFDESK_TEST", "1")
         .env("AFDESK_ISOLATED_BIN_DIR", &empty_bin)
         .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .args(["--host", "127.0.0.1", "--port", "0", "--attach-port", "0"])
