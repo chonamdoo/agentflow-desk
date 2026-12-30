@@ -2314,7 +2314,6 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     let port = srv.port();
 
     {
-        let t_base = std::time::Instant::now();
         let (base_st, base_body) = send_http_with_headers(
             port,
             "GET",
@@ -2325,7 +2324,6 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
             None,
         )
         .await;
-        let base_ms = t_base.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(base_st, StatusCode::UNAUTHORIZED);
         assert_eq!(base_body["error"]["code"], "unauthorized");
 
@@ -2334,7 +2332,6 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
             Duration::from_secs(2),
         )
         .await;
-        let t_locked = std::time::Instant::now();
         let (st, body) = tokio::time::timeout(
             Duration::from_secs(1),
             send_http_with_headers(
@@ -2349,15 +2346,11 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
         )
         .await
         .expect("401 must not wait on remote_access_lock when cleanup queues are empty");
-        let locked_ms = t_locked.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
         assert_eq!(body["error"]["code"], "unauthorized");
         assert!(
             !lock.is_released(),
             "401 returned only after remote_access_lock was released"
-        );
-        eprintln!(
-            "401_empty_cleanup: baseline_ms={base_ms:.2} locked_ms={locked_ms:.2} status={st} body={body}"
         );
         lock.release().await;
     }

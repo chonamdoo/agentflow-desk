@@ -935,6 +935,10 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ex_2["scope"], "mobile:readonly");
+    let session_id_2 = ex_2["sessionId"]
+        .as_str()
+        .expect("session_id_2")
+        .to_string();
     let token_2 = ex_2["sessionToken"].as_str().expect("token_2").to_string();
 
     let (st, ro_snap) = send_http(port, "GET", "/api/snapshot", None, Some(&token_2), None).await;
@@ -1072,7 +1076,75 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(good_after_mismatch["sessionToken"].as_str().is_some());
+    let matched_id = good_after_mismatch["sessionId"]
+        .as_str()
+        .expect("matched_id")
+        .to_string();
+    let matched_token = good_after_mismatch["sessionToken"]
+        .as_str()
+        .expect("matched_token")
+        .to_string();
+    assert_ne!(matched_id, session_id_2);
+
+    let (st, revoke_matched) = send_http(
+        port,
+        "DELETE",
+        &format!("/api/network/devices/{matched_id}"),
+        None,
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(revoke_matched["ok"], true);
+    assert_eq!(revoke_matched["revoked"], true);
+
+    let (st, put_after_revoke) = send_http(
+        port,
+        "PUT",
+        "/api/network",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let put_ids: Vec<&str> = put_after_revoke["devices"]
+        .as_array()
+        .expect("put_after_revoke devices")
+        .iter()
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    assert!(!put_ids.contains(&matched_id.as_str()));
+    assert!(put_ids.contains(&session_id_2.as_str()));
+
+    for list_path in ["/api/network", "/api/mobile/devices"] {
+        let (st, listed) = send_http(port, "GET", list_path, None, Some(TEST_TOKEN), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let ids: Vec<&str> = listed["devices"]
+            .as_array()
+            .expect("devices array")
+            .iter()
+            .filter_map(|d| d["id"].as_str())
+            .collect();
+        assert!(!ids.contains(&matched_id.as_str()));
+        assert!(ids.contains(&session_id_2.as_str()));
+    }
+
+    let (st, revoked_snap) = send_http(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&matched_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(revoked_snap["error"]["code"], "unauthorized");
+    let (st, kept_snap) = send_http(port, "GET", "/api/snapshot", None, Some(&token_2), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(kept_snap.get("seq").is_some());
 
     let (st, wrong_port_host) = send_http(
         port,
