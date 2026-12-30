@@ -39,6 +39,7 @@ import { syncRemoteBotMemory } from "@/components/bots/bot-memory-panel";
 import type { FindBotMessage } from "@/components/bots/bot-original-message";
 import { resolveBotDisplayName, resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
 import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
+import { useBotStateConfirmations } from "@/components/bots/bot-pause-dialog";
 import {
   acceptFirstChatOnboarding,
   type BotTemplatesResponse,
@@ -168,6 +169,7 @@ export interface BotsPageProps {
   readonly routeBotId?: string;
   readonly routeRoomId?: string;
   readonly initialOpenCreate?: boolean;
+  readonly initialOpenSettings?: boolean;
   readonly initialBots?: BotRosterItem[];
   readonly initialRooms?: BotRoomSummary[];
   readonly initialNeedsYouCards?: BotCardItem[];
@@ -256,6 +258,7 @@ function ScopedBotsPage({
   routeBotId,
   routeRoomId,
   initialOpenCreate = false,
+  initialOpenSettings = false,
   initialBots = [],
   initialRooms = [],
   initialNeedsYouCards = [],
@@ -1704,11 +1707,21 @@ function ScopedBotsPage({
           setSelectedBotId("");
           void routerRef.current?.navigate({ to: "/bots", replace: true });
         }
+        void queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
         triggerRefresh();
       });
     },
-    [setDispatchError, triggerRefresh],
+    [queryClient, setDispatchError, triggerRefresh],
   );
+
+  const {
+    requestPause: requestListPause,
+    requestArchive: requestListArchive,
+    confirmDialog: listConfirmDialog,
+  } = useBotStateConfirmations((id) => bots.find((item) => item.botId === id)?.name, {
+    pause: (id) => handleToggleBotState(id, "paused"),
+    archive: (id) => handleDeleteBot(id),
+  });
 
   const genUiSubmitsRef = useRef(new Set<string>());
   const handleSubmitGenUiForm = useCallback(
@@ -1976,16 +1989,12 @@ function ScopedBotsPage({
   const estopBusyRef = useRef(false);
   const handleToggleEstop = useCallback(
     (button: HTMLButtonElement) => {
-      if (estopBusyRef.current) return;
+      if (estopBusyRef.current || !status?.estop) return;
       estopBusyRef.current = true;
-      const nextActive = !(status?.estop ?? false);
       button.focus({ preventScroll: true });
       setEstopBusy(true);
       setDispatchError(null);
-      void postToggleEstop(
-        nextActive,
-        nextActive ? "owner_ui_estop_engage" : "owner_ui_estop_release",
-      ).then((result) => {
+      void postToggleEstop(false, "owner_ui_estop_release").then((result) => {
         estopBusyRef.current = false;
         setEstopBusy(false);
         if (!result.ok) {
@@ -2195,7 +2204,7 @@ function ScopedBotsPage({
     triggerRefresh,
   ]);
 
-  const estopButton = (
+  const estopButton = status?.estop ? (
     <Button
       type="button"
       size="sm"
@@ -2211,9 +2220,9 @@ function ScopedBotsPage({
       }}
       onClick={(event) => handleToggleEstop(event.currentTarget)}
     >
-      {status?.estop ? "전체 봇 다시 켜기" : "전체 봇 멈춤"}
+      전체 봇 다시 켜기
     </Button>
-  );
+  ) : null;
 
   const activeView: "list" | "bot" | "room" = selectedRoomId
     ? "room"
@@ -2358,6 +2367,7 @@ function ScopedBotsPage({
     onStopBotConversation: handleStopBotConversation,
     onDeleteBot: handleDeleteBot,
     focusBotTrigger: botFocusNonce,
+    initialOpenSettings,
     botRuns: effectiveSelectedBotId ? (botRunsByBotId[effectiveSelectedBotId] ?? []) : [],
     botMessages: effectiveSelectedBotId ? (botMessagesByBotId[effectiveSelectedBotId] ?? []) : [],
     hasOlderMessages: effectiveSelectedBotId
@@ -2592,11 +2602,28 @@ function ScopedBotsPage({
                   retrying={retryingHydration}
                   estopActive={status?.estop === true}
                   viewOnly={viewOnly}
+                  selectedBotId={effectiveSelectedBotId}
                   onRetry={handleRetryHydration}
                   onSelectBot={openBotDetail}
                   onSelectRoom={(roomId) => handleSelectRoom(roomId)}
                   onOpenCreateBot={openCreateBotModal}
+                  onOpenBotSettings={(id) => {
+                    if (routerRef.current) {
+                      void routerRef.current.navigate({
+                        to: "/bots/$botId",
+                        params: { botId: id },
+                        search: { settings: true },
+                      });
+                    } else {
+                      openBotDetail(id);
+                    }
+                  }}
+                  onAutonomyChange={handleAutonomyChange}
+                  onToggleBotState={handleToggleBotState}
+                  onRequestPauseBot={requestListPause}
+                  onRequestArchiveBot={requestListArchive}
                 />
+                {listConfirmDialog}
                 <BotsOverviewFooter
                   boardSnapshot={workBoard.snapshot}
                   libraryCount={libraryEntries.length}

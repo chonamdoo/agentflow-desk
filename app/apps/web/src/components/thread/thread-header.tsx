@@ -654,17 +654,21 @@ export function ThreadHeader({
                 </span>
               </DropdownMenuItem>
             )}
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              data-testid={hideProjectMenu ? undefined : "ambient-estop-btn"}
-              variant="destructive"
-              onSelect={() => {
-                openingDialogRef.current = true;
-                openStopAll(true);
-              }}
-            >
-              {estopActive ? t("ambient.releaseEstop") : t("ambient.estop")}
-            </DropdownMenuItem>
+            {estopActive ? (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  data-testid={hideProjectMenu ? undefined : "ambient-estop-btn"}
+                  variant="destructive"
+                  onSelect={() => {
+                    openingDialogRef.current = true;
+                    openStopAll(true);
+                  }}
+                >
+                  {t("ambient.releaseEstop")}
+                </DropdownMenuItem>
+              </>
+            ) : null}
           </DropdownMenuContent>
         </DropdownMenu>
         {deleteOpen ? (

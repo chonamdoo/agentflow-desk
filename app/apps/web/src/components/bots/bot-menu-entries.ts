@@ -1,0 +1,113 @@
+import type { DsContextMenuEntry } from "@/components/ui/context-menu";
+import type { useI18n } from "@/lib/i18n";
+
+export interface BotContextMenuTarget {
+  readonly botId: string;
+  readonly name: string;
+  readonly autonomyLevel: number;
+  readonly paused: boolean;
+  readonly archived?: boolean;
+}
+
+export interface BuildBotContextMenuEntriesArgs {
+  readonly target: BotContextMenuTarget;
+  readonly t: ReturnType<typeof useI18n>["t"];
+  readonly viewOnly: boolean;
+  readonly offline?: boolean;
+  readonly onOpenChat: () => void;
+  readonly onCopyId: () => void;
+  readonly onSetAutonomy: (level: 0 | 1 | 2) => void;
+  readonly onOpenSettings: () => void;
+  readonly onTogglePause: () => void;
+  readonly onDelete: () => void;
+}
+
+export function buildBotContextMenuEntries({
+  target,
+  t,
+  viewOnly,
+  offline = false,
+  onOpenChat,
+  onCopyId,
+  onSetAutonomy,
+  onOpenSettings,
+  onTogglePause,
+  onDelete,
+}: BuildBotContextMenuEntriesArgs): DsContextMenuEntry[] {
+  const locked = viewOnly || offline || Boolean(target.archived);
+  const disabledReason = viewOnly
+    ? t("connection.viewOnlyReadonly")
+    : offline
+      ? t("botMenu.offline")
+      : undefined;
+  const level = target.autonomyLevel;
+
+  return [
+    {
+      kind: "item",
+      id: "open-chat",
+      label: t("botMenu.openChat"),
+      onSelect: onOpenChat,
+    },
+    {
+      kind: "item",
+      id: "copy-id",
+      label: t("botMenu.copyId"),
+      onSelect: onCopyId,
+    },
+    { kind: "separator" },
+    { kind: "group", label: t("botMenu.confirmRule") },
+    {
+      kind: "item",
+      id: "tier-0",
+      label: t("botMenu.confirmAlways"),
+      checked: level === 0,
+      disabled: locked,
+      disabledReason,
+      onSelect: () => onSetAutonomy(0),
+    },
+    {
+      kind: "item",
+      id: "tier-1",
+      label: t("botMenu.confirmRisky"),
+      checked: level === 1,
+      disabled: locked,
+      disabledReason,
+      onSelect: () => onSetAutonomy(1),
+    },
+    {
+      kind: "item",
+      id: "tier-2",
+      label: t("botMenu.confirmAuto"),
+      checked: level >= 2,
+      disabled: locked,
+      disabledReason,
+      onSelect: () => onSetAutonomy(2),
+    },
+    { kind: "separator" },
+    {
+      kind: "item",
+      id: "bot-settings",
+      label: t("botMenu.settings"),
+      onSelect: onOpenSettings,
+    },
+    {
+      kind: "item",
+      id: "bot-toggle-pause",
+      label: target.paused ? t("botMenu.resume") : t("botMenu.pause"),
+      disabled: locked,
+      disabledReason,
+      onSelect: onTogglePause,
+    },
+    { kind: "separator" },
+    {
+      kind: "item",
+      id: "bot-delete",
+      label: t("botMenu.delete"),
+      danger: true,
+      disabled: locked,
+      disabledReason,
+      onSelect: onDelete,
+    },
+  ];
+}

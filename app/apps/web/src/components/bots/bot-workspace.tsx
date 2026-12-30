@@ -4,8 +4,8 @@ import {
   type BotRealtimeEvent,
   type BotResultChecklistResponse,
   isBotEnvelope,
-  type MaterialRef,
   MAX_ATTACHMENTS_PER_MESSAGE,
+  type MaterialRef,
   type PatchBotResultChecklistItemRequest,
   type RoomReplyProgress,
   type StopReason,
@@ -217,7 +217,7 @@ import { BotMessageSearch, type BotMessageSearchHandle } from "./bot-message-sea
 import { BotModelPicker } from "./bot-model-picker";
 import { BotDecisionCards, type FindBotMessage } from "./bot-original-message";
 import { resolveBotDisplayName, resolveLocalizedPackCopy } from "./bot-pack-copy";
-import { useBotPauseConfirmation } from "./bot-pause-dialog";
+import { useBotStateConfirmations } from "./bot-pause-dialog";
 import { BotPermissionQuickEnable } from "./bot-permission-quick-enable";
 import { BotPinnedSkillsSection } from "./bot-pinned-skills-section";
 import { BotRoutingPanel } from "./bot-routing-panel";
@@ -257,11 +257,11 @@ import {
   patchBotResultChecklistItem,
   postBotRoomMessage,
   postResolveBotBrowserWall,
-  refuteImprovementCandidate,
-  selectImprovementCandidate,
   type RoomActionKind,
   type RoomActionProposalOption,
   type RoomReplyTarget,
+  refuteImprovementCandidate,
+  selectImprovementCandidate,
 } from "./bots-api";
 import { DiagnosticsDrawer } from "./diagnostics-drawer";
 import { ReviewAlphaCard } from "./review-alpha-card";
@@ -571,6 +571,7 @@ export interface BotWorkspaceProps {
   readonly onStopBotConversation?: (botId: string, conversationId: string) => Promise<boolean>;
   onDeleteBot?: (botId: string) => void;
   readonly focusBotTrigger?: number;
+  readonly initialOpenSettings?: boolean;
   readonly botRuns?: readonly BotRunSummaryRow[];
   readonly botMessages?: readonly BotChatMessageRow[];
   readonly hasOlderMessages?: boolean;
@@ -1726,10 +1727,7 @@ export function BotImprovementReportPanel({
         ) : null}
       </summary>
       {open ? (
-        <div
-          data-testid="bot-improvement-report"
-          className="mt-2 flex flex-col gap-2 text-xs"
-        >
+        <div data-testid="bot-improvement-report" className="mt-2 flex flex-col gap-2 text-xs">
           <div className="flex flex-col gap-1.5">
             <input
               type="text"
@@ -1955,6 +1953,7 @@ export function BotWorkspace({
   onStopBotConversation,
   onDeleteBot,
   focusBotTrigger,
+  initialOpenSettings = false,
   botRuns = [],
   botMessages = [],
   hasOlderMessages = false,
@@ -2101,7 +2100,16 @@ export function BotWorkspace({
   const [internalSelectedRoomId, setInternalSelectedRoomId] = useState<string | null>(
     controlledRoomId ?? null,
   );
-  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(initialOpenSettings);
+  const prevInitialOpenSettingsRef = useRef(initialOpenSettings);
+  useLayoutEffect(() => {
+    const changed = initialOpenSettings && !prevInitialOpenSettingsRef.current;
+    prevInitialOpenSettingsRef.current = initialOpenSettings;
+    if (changed) {
+      setInspectorOpen(true);
+      setInspectorTab("overview");
+    }
+  }, [initialOpenSettings]);
   const stopDictationRef = useRef<(() => void) | null>(null);
   const stopDictationOnCompact = () => {
     if (!isWideDesktopViewport()) stopDictationRef.current?.();
@@ -2508,15 +2516,16 @@ export function BotWorkspace({
   );
 
   const selectedView: "bot" | "room" | "empty" = activeRoom ? "room" : activeBot ? "bot" : "empty";
-  const { requestPause, pauseDialog } = useBotPauseConfirmation(
-    (id) =>
-      selectedView === "bot" &&
-      onToggleBotState &&
-      activeBot?.botId === id &&
-      activeBot.status !== "paused"
-        ? activeBot.name
-        : undefined,
-    (id) => onToggleBotState?.(id, "paused"),
+  const {
+    requestPause,
+    requestArchive,
+    confirmDialog: pauseDialog,
+  } = useBotStateConfirmations(
+    (id) => (selectedView === "bot" && activeBot?.botId === id ? activeBot.name : undefined),
+    {
+      pause: onToggleBotState ? (id) => onToggleBotState(id, "paused") : undefined,
+      archive: onDeleteBot ? (id) => onDeleteBot(id) : undefined,
+    },
   );
   useLayoutEffect(() => {
     void activeBotId;
@@ -4614,7 +4623,12 @@ export function BotWorkspace({
   const handlePickSlashSuggestion = (suggestion: Suggestion) => {
     if (!slashTrigger) return;
     if (runPromptSegments !== undefined) {
-      const doc = resolveDocument(runPrompt, botFiles ?? [], runPromptSegments, botSelectionRef.current);
+      const doc = resolveDocument(
+        runPrompt,
+        botFiles ?? [],
+        runPromptSegments,
+        botSelectionRef.current,
+      );
       const suffix = botTriggerSlice.text.slice(botTriggerSlice.caret);
       const separator = /^\s/.test(suffix) ? "" : " ";
       const nextDoc = replaceRangeAtomic(
@@ -4647,7 +4661,12 @@ export function BotWorkspace({
   const handlePickMentionCandidate = (candidate: BotMentionCandidate) => {
     if (!mentionTrigger) return;
     if (runPromptSegments !== undefined) {
-      const doc = resolveDocument(runPrompt, botFiles ?? [], runPromptSegments, botSelectionRef.current);
+      const doc = resolveDocument(
+        runPrompt,
+        botFiles ?? [],
+        runPromptSegments,
+        botSelectionRef.current,
+      );
       const replacement = `@${candidate.displayName} `;
       const nextDoc = replaceRangeAtomic(
         doc,
@@ -4818,7 +4837,13 @@ export function BotWorkspace({
       botHasNewResponseRef.current = false;
       setBotHasNewResponse(false);
     };
-  }, [activeBot?.botId, activeBotConversationId, activeRoom?.roomId, selectedView, setActiveBotTurnId]);
+  }, [
+    activeBot?.botId,
+    activeBotConversationId,
+    activeRoom?.roomId,
+    selectedView,
+    setActiveBotTurnId,
+  ]);
 
   const lastBotMessage = chronologicalMessages.at(-1);
   const messageCount = chronologicalMessages.length;
@@ -4838,7 +4863,8 @@ export function BotWorkspace({
       botHasNewResponseRef.current = false;
       setBotHasNewResponse(false);
     } else {
-      const tailChanged = tailId !== undefined && prev.tailId !== undefined && tailId !== prev.tailId;
+      const tailChanged =
+        tailId !== undefined && prev.tailId !== undefined && tailId !== prev.tailId;
       if (tailId !== undefined) {
         lastBotSeenRef.current = { key: scopeKey, tailId };
       }
@@ -5210,17 +5236,35 @@ export function BotWorkspace({
             openBotSettings(true);
           }}
         >
-          봇 설정
+          {t("botMenu.settings")}
         </DropdownMenuItem>
+        {onToggleBotState ? (
+          <DropdownMenuItem
+            disabled={viewOnly || disconnected}
+            onSelect={() => {
+              if (activeBot.status === "paused") {
+                onToggleBotState(activeBot.botId, "active");
+              } else {
+                onBeforeOpenOverlay?.();
+                requestPause(activeBot.botId);
+              }
+            }}
+          >
+            {activeBot.status === "paused" ? t("botMenu.resume") : t("botMenu.pause")}
+          </DropdownMenuItem>
+        ) : null}
         {onDeleteBot ? (
           <>
             <DropdownMenuSeparator />
             <DropdownMenuItem
               variant="destructive"
-              disabled={viewOnly}
-              onSelect={() => onDeleteBot(activeBot.botId)}
+              disabled={viewOnly || disconnected}
+              onSelect={() => {
+                onBeforeOpenOverlay?.();
+                requestArchive(activeBot.botId);
+              }}
             >
-              이 봇 보관하기
+              {t("botMenu.delete")}
             </DropdownMenuItem>
           </>
         ) : null}
@@ -6751,8 +6795,12 @@ export function BotWorkspace({
                         editorRef={runPromptRef}
                         doc={botDoc}
                         onDocChange={applyBotDoc}
-                        onDropFiles={(files, boundary) => void handleAttachBotFiles(files, boundary)}
-                        onPasteFiles={(files, boundary) => void handleAttachBotFiles(files, boundary)}
+                        onDropFiles={(files, boundary) =>
+                          void handleAttachBotFiles(files, boundary)
+                        }
+                        onPasteFiles={(files, boundary) =>
+                          void handleAttachBotFiles(files, boundary)
+                        }
                         onUndo={() => {
                           const hist = botHistoryByKeyRef.current[botKey];
                           if (!hist) return false;
@@ -8430,8 +8478,7 @@ export function BotWorkspace({
                   <div className="truncate text-[length:var(--t-body)] font-semibold text-foreground">
                     {activeBotDisplayName}
                   </div>
-                  {activeBotPackCopy?.packId &&
-                  activeBotPackCopy.title !== activeBotDisplayName ? (
+                  {activeBotPackCopy?.packId && activeBotPackCopy.title !== activeBotDisplayName ? (
                     <div
                       data-testid="inspector-bot-localized-title"
                       className="truncate text-[length:var(--t-2xs)] font-medium text-muted-foreground"
@@ -8909,7 +8956,7 @@ export function BotWorkspace({
                     <button
                       type="button"
                       data-testid="inspector-toggle-bot-state"
-                      disabled={viewOnly}
+                      disabled={viewOnly || disconnected}
                       onClick={() =>
                         activeBot.status === "paused"
                           ? onToggleBotState(activeBot.botId, "active")
@@ -8917,18 +8964,18 @@ export function BotWorkspace({
                       }
                       className={AF_BTN_SECONDARY}
                     >
-                      {activeBot.status === "paused" ? "다시 켜기" : "이 봇 멈추기"}
+                      {activeBot.status === "paused" ? t("botMenu.resume") : t("botMenu.pause")}
                     </button>
                   ) : null}
                   {onDeleteBot ? (
                     <button
                       type="button"
                       data-testid="inspector-archive-bot"
-                      disabled={viewOnly}
-                      onClick={() => onDeleteBot(activeBot.botId)}
+                      disabled={viewOnly || disconnected}
+                      onClick={() => requestArchive(activeBot.botId)}
                       className={AF_BTN_DANGER}
                     >
-                      이 봇 보관하기
+                      {t("botMenu.delete")}
                     </button>
                   ) : null}
                 </div>

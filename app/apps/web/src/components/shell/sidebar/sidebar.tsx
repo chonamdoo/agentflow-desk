@@ -6,6 +6,7 @@ import {
   BarChart2,
   ChevronDown,
   ChevronRight,
+  Ellipsis,
   LayoutGrid,
   ListFilter,
   PanelLeft,
@@ -18,17 +19,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
 import { useAnsweringBotIds } from "@/components/bots/bot-chat-progress";
-import type { BotApiSummaryRow } from "@/components/bots/bots-api";
+import { buildBotContextMenuEntries } from "@/components/bots/bot-menu-entries";
+import { useBotStateConfirmations } from "@/components/bots/bot-pause-dialog";
+import { type BotApiSummaryRow, deleteBot } from "@/components/bots/bots-api";
 import { SectionLabel } from "@/components/common/bits";
 import { computeSidebarUsageAlert } from "@/components/nara/usage-overlay-model";
 import { Button } from "@/components/ui/button";
-import { DsContextMenu, type DsContextMenuEntry } from "@/components/ui/context-menu";
+import { DsContextMenu } from "@/components/ui/context-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useRateLimits } from "@/components/usage/api";
 import { serverOrigin, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { useClientDisconnected } from "@/lib/offline-guard";
 import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
 import { isActiveConversation, isSessionPinned } from "@/lib/session-filter";
@@ -37,6 +41,7 @@ import { formatComboParts, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useLayoutStore } from "@/stores/layout";
+import { useTurnBookmarksStore } from "@/stores/turn-bookmarks";
 import { useUiStore } from "@/stores/ui";
 import { NavRow, rowBase } from "./nav-row";
 import {
@@ -155,7 +160,15 @@ export function Sidebar({
   const openAddProject = useUiStore((s) => s.setAddProjectOpen);
   const setUsageOverlayOpen = useUiStore((s) => s.setUsageOverlayOpen);
   const attemptedPmEnsureRef = useRef<Set<string>>(new Set());
-  const { projectId, sessionId } = useParams({ strict: false });
+  const {
+    projectId,
+    sessionId,
+    botId: routeBotId,
+  } = useParams({ strict: false }) as {
+    projectId?: string;
+    sessionId?: string;
+    botId?: string;
+  };
   const [filter, setFilter] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
   const filterFocusRef = useRef(false);
@@ -251,6 +264,7 @@ export function Sidebar({
   }, [client, data]);
 
   const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const disconnected = useClientDisconnected();
 
   const patchSidebarBot = async (botId: string, body: Record<string, unknown>) => {
     try {
@@ -270,12 +284,37 @@ export function Sidebar({
     }
   };
 
+  const archiveSidebarBot = async (botId: string) => {
+    const result = await deleteBot(botId);
+    if (!result.ok) {
+      toast.error(result.error || t("botMenu.updateFailed"));
+      return;
+    }
+    useTurnBookmarksStore.getState().deleteBot(botId);
+    await queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
+    if (routeBotId === botId) {
+      void navigate({ to: "/bots", replace: true });
+    }
+  };
+
   const botsQuery = useSidebarBots(enableLiveBots);
   const totalConfirmCount = useConfirmCount(enableLiveBots);
   const rateLimits = useRateLimits(enableLiveBots);
   const usageAlert = useMemo(
     () => computeSidebarUsageAlert(rateLimits.data, Date.now()),
     [rateLimits.data],
+  );
+  const sidebarBotsForMenu = botsQuery.data?.bots ?? [];
+  const { requestPause, requestArchive, confirmDialog } = useBotStateConfirmations(
+    (id) => sidebarBotsForMenu.find((item) => item.botId === id)?.displayName,
+    {
+      pause: (id) => {
+        void patchSidebarBot(id, { state: "paused" });
+      },
+      archive: (id) => {
+        void archiveSidebarBot(id);
+      },
+    },
   );
 
   const fixedOrder = Boolean(data?.af?.projects.length);
@@ -636,7 +675,14 @@ export function Sidebar({
               </div>
 
               {!botsCollapsed && bots.length > 0 && (
-                <div className="grid grid-cols-3 gap-1 px-1 pt-2 pb-3">
+                <div
+                  className={cn(
+                    "gap-1 px-1 pt-2 pb-3",
+                    isDrawer
+                      ? "flex flex-col"
+                      : "grid grid-cols-3 pointer-coarse:flex pointer-coarse:flex-col",
+                  )}
+                >
                   {bots.map((bot) => {
                     const status = sidebarBotStatus(bot, rooms, waitingBotIds, answering);
                     const hasUnread = status === "needs" || status === "working";
@@ -648,60 +694,173 @@ export function Sidebar({
                       ? `${bot.displayName} · ${t("nav.botStatusPaused")}`
                       : bot.displayName;
                     const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
-                    return (
-                      <Link
-                        key={bot.botId}
-                        to="/bots/$botId"
-                        params={{ botId: bot.botId }}
-                        aria-label={botAccessibleName}
-                        title={botAccessibleName}
-                        data-ctx-open={isCtxOpen ? "" : undefined}
-                        onContextMenu={(event) => {
-                          event.preventDefault();
-                          setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
-                        }}
-                        className="nara-focus-inset relative flex min-w-0 flex-col items-center gap-1 rounded-[var(--r-md)] px-1 py-1.5 text-center transition-colors hover:bg-[var(--hov)]"
-                      >
-                        <span className="relative inline-flex size-9 items-center justify-center">
-                          <BotCharacter
-                            seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
-                            state={BOT_CHARACTER[status]}
-                            size={36}
-                            ground="var(--bg)"
-                            showPip={false}
-                          />
-                          {hasUnread && (
-                            <span
-                              aria-hidden="true"
-                              className={cn(
-                                "absolute -top-0.5 -right-0.5 size-2 rounded-full",
-                                status === "needs" ? "bg-[var(--needs)]" : "bg-[var(--fg3)]",
-                              )}
-                            />
-                          )}
-                        </span>
-                        <span
+                    const isSelectedBot = routeBotId === bot.botId;
+                    const openMenuFromElement = (anchor: HTMLElement) => {
+                      const rect = anchor.getBoundingClientRect();
+                      setBotCtxMenu({ bot, x: rect.left, y: rect.bottom + 4 });
+                    };
+                    const handleRowKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+                      if ((event.shiftKey && event.key === "F10") || event.key === "ContextMenu") {
+                        event.preventDefault();
+                        openMenuFromElement(event.currentTarget);
+                      }
+                    };
+                    if (isDrawer) {
+                      return (
+                        <div
+                          key={bot.botId}
+                          data-ctx-open={isCtxOpen ? "" : undefined}
                           className={cn(
-                            "w-full text-[length:var(--t-2xs)] leading-tight font-medium text-[var(--fg2)]",
-                            isDrawer
-                              ? "min-w-0 line-clamp-2 break-words [overflow-wrap:anywhere]"
-                              : "truncate",
+                            "flex min-w-0 items-center gap-1 rounded-[var(--r-md)] transition-colors hover:bg-[var(--hov)]",
+                            isSelectedBot && "bg-[var(--sel)]",
                           )}
                         >
-                          {bot.displayName}
-                        </span>
-                        {stoppedPill && (
+                          <Link
+                            to="/bots/$botId"
+                            params={{ botId: bot.botId }}
+                            aria-label={botAccessibleName}
+                            aria-current={isSelectedBot ? "page" : undefined}
+                            title={botAccessibleName}
+                            onContextMenu={(event) => {
+                              event.preventDefault();
+                              setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
+                            }}
+                            onKeyDown={handleRowKeyDown}
+                            className="nara-focus-inset flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-[var(--r-md)] px-2 py-1 text-left"
+                          >
+                            <span className="relative inline-flex size-8 shrink-0 items-center justify-center">
+                              <BotCharacter
+                                seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
+                                state={BOT_CHARACTER[status]}
+                                size={32}
+                                ground="var(--bg)"
+                                showPip={false}
+                              />
+                              {hasUnread && (
+                                <span
+                                  aria-hidden="true"
+                                  className={cn(
+                                    "absolute -top-0.5 -right-0.5 size-2 rounded-full",
+                                    status === "needs" ? "bg-[var(--needs)]" : "bg-[var(--fg3)]",
+                                  )}
+                                />
+                              )}
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-[length:var(--t-2xs)] leading-tight font-medium text-[var(--fg2)]">
+                                {bot.displayName}
+                              </span>
+                              {stoppedPill && (
+                                <span
+                                  data-testid="sidebar-bot-status-pill"
+                                  className={cn(
+                                    "mt-0.5 inline-flex shrink-0 items-center rounded-full px-[var(--s1_5u)] py-0 text-[length:var(--t-3xs)] leading-tight font-medium whitespace-nowrap",
+                                    stoppedPill.className,
+                                  )}
+                                >
+                                  {stoppedPill.text}
+                                </span>
+                              )}
+                            </span>
+                          </Link>
+                          <button
+                            type="button"
+                            data-testid={`sidebar-bot-menu-btn-${bot.botId}`}
+                            aria-label={t("botMenu.menuLabel", { name: bot.displayName })}
+                            aria-haspopup="menu"
+                            aria-expanded={isCtxOpen}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              openMenuFromElement(event.currentTarget);
+                            }}
+                            className="nara-focus-inset grid size-11 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)]"
+                          >
+                            <Ellipsis className="size-4" aria-hidden="true" />
+                          </button>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div
+                        key={bot.botId}
+                        data-ctx-open={isCtxOpen ? "" : undefined}
+                        className="group/bot-tile relative min-w-0 pointer-coarse:flex pointer-coarse:items-center pointer-coarse:gap-1"
+                      >
+                        <Link
+                          to="/bots/$botId"
+                          params={{ botId: bot.botId }}
+                          aria-label={botAccessibleName}
+                          aria-current={isSelectedBot ? "page" : undefined}
+                          title={botAccessibleName}
+                          data-ctx-open={isCtxOpen ? "" : undefined}
+                          onContextMenu={(event) => {
+                            event.preventDefault();
+                            setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
+                          }}
+                          onKeyDown={handleRowKeyDown}
+                          className={cn(
+                            "nara-focus-inset relative flex min-w-0 flex-col items-center gap-1 rounded-[var(--r-md)] px-1 py-1.5 text-center transition-colors hover:bg-[var(--hov)] pointer-coarse:min-h-11 pointer-coarse:flex-1 pointer-coarse:flex-row pointer-coarse:gap-2 pointer-coarse:px-2 pointer-coarse:text-left",
+                            isSelectedBot && "bg-[var(--sel)]",
+                          )}
+                        >
+                          <span className="relative inline-flex size-9 shrink-0 items-center justify-center">
+                            <BotCharacter
+                              seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
+                              state={BOT_CHARACTER[status]}
+                              size={36}
+                              ground="var(--bg)"
+                              showPip={false}
+                            />
+                            {hasUnread && (
+                              <span
+                                aria-hidden="true"
+                                className={cn(
+                                  "absolute -top-0.5 -right-0.5 size-2 rounded-full",
+                                  status === "needs" ? "bg-[var(--needs)]" : "bg-[var(--fg3)]",
+                                )}
+                              />
+                            )}
+                          </span>
                           <span
-                            data-testid="sidebar-bot-status-pill"
                             className={cn(
-                              "inline-flex shrink-0 items-center rounded-full px-[var(--s1_5u)] py-0 text-[length:var(--t-3xs)] leading-tight font-medium whitespace-nowrap",
-                              stoppedPill.className,
+                              "w-full text-[length:var(--t-2xs)] leading-tight font-medium text-[var(--fg2)] pointer-coarse:min-w-0 pointer-coarse:flex-1",
+                              "truncate",
                             )}
                           >
-                            {stoppedPill.text}
+                            {bot.displayName}
                           </span>
-                        )}
-                      </Link>
+                          {stoppedPill && (
+                            <span
+                              data-testid="sidebar-bot-status-pill"
+                              className={cn(
+                                "inline-flex shrink-0 items-center rounded-full px-[var(--s1_5u)] py-0 text-[length:var(--t-3xs)] leading-tight font-medium whitespace-nowrap",
+                                stoppedPill.className,
+                              )}
+                            >
+                              {stoppedPill.text}
+                            </span>
+                          )}
+                        </Link>
+                        <button
+                          type="button"
+                          data-testid={`sidebar-bot-menu-btn-${bot.botId}`}
+                          aria-label={t("botMenu.menuLabel", { name: bot.displayName })}
+                          aria-haspopup="menu"
+                          aria-expanded={isCtxOpen}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            openMenuFromElement(event.currentTarget);
+                          }}
+                          className={cn(
+                            "nara-focus-inset absolute top-0.5 right-0.5 grid size-6 place-items-center rounded-[var(--r-sm)] text-[var(--fg3)] transition-opacity hover:bg-[var(--s2)] hover:text-[var(--fg)] focus-visible:opacity-100 pointer-coarse:static pointer-coarse:size-11 pointer-coarse:shrink-0 pointer-coarse:opacity-100",
+                            isCtxOpen
+                              ? "opacity-100"
+                              : "opacity-0 group-hover/bot-tile:opacity-100 group-focus-within/bot-tile:opacity-100",
+                          )}
+                        >
+                          <Ellipsis className="size-3.5 pointer-coarse:size-4" aria-hidden="true" />
+                        </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -1004,67 +1163,48 @@ export function Sidebar({
           open
           x={botCtxMenu.x}
           y={botCtxMenu.y}
-          entries={((): DsContextMenuEntry[] => {
-            const target = botCtxMenu.bot;
-            const level = target.autonomyLevel ?? 0;
-            const viewOnlyReason = viewOnly ? t("connection.viewOnlyReadonly") : undefined;
-            return [
-              {
-                kind: "item",
-                id: "open-chat",
-                label: t("botMenu.openChat"),
-                onSelect: () => {
-                  void navigate({ to: "/bots/$botId", params: { botId: target.botId } });
-                },
-              },
-              {
-                kind: "item",
-                id: "copy-id",
-                label: t("botMenu.copyId"),
-                onSelect: () => {
-                  void navigator.clipboard?.writeText(target.botId);
-                },
-              },
-              { kind: "separator" },
-              { kind: "group", label: t("botMenu.confirmRule") },
-              {
-                kind: "item",
-                id: "tier-0",
-                label: t("botMenu.confirmAlways"),
-                checked: level === 0,
-                disabled: viewOnly,
-                disabledReason: viewOnlyReason,
-                onSelect: () => {
-                  void patchSidebarBot(target.botId, { autonomyLevel: 0 });
-                },
-              },
-              {
-                kind: "item",
-                id: "tier-1",
-                label: t("botMenu.confirmRisky"),
-                checked: level === 1,
-                disabled: viewOnly,
-                disabledReason: viewOnlyReason,
-                onSelect: () => {
-                  void patchSidebarBot(target.botId, { autonomyLevel: 1 });
-                },
-              },
-              {
-                kind: "item",
-                id: "tier-2",
-                label: t("botMenu.confirmAuto"),
-                checked: level >= 2,
-                disabled: viewOnly,
-                disabledReason: viewOnlyReason,
-                onSelect: () => {
-                  void patchSidebarBot(target.botId, { autonomyLevel: 2 });
-                },
-              },
-            ];
-          })()}
+          entries={buildBotContextMenuEntries({
+            target: {
+              botId: botCtxMenu.bot.botId,
+              name: botCtxMenu.bot.displayName,
+              autonomyLevel: botCtxMenu.bot.autonomyLevel ?? 0,
+              paused: botCtxMenu.bot.state === "paused",
+              archived: botCtxMenu.bot.state === "archived",
+            },
+            t,
+            viewOnly,
+            offline: disconnected,
+            onOpenChat: () => {
+              void navigate({ to: "/bots/$botId", params: { botId: botCtxMenu.bot.botId } });
+            },
+            onCopyId: () => {
+              void navigator.clipboard?.writeText(botCtxMenu.bot.botId);
+            },
+            onSetAutonomy: (level) => {
+              void patchSidebarBot(botCtxMenu.bot.botId, { autonomyLevel: level });
+            },
+            onOpenSettings: () => {
+              void navigate({
+                to: "/bots/$botId",
+                params: { botId: botCtxMenu.bot.botId },
+                search: { settings: true },
+              });
+            },
+            onTogglePause: () => {
+              if (botCtxMenu.bot.state === "paused") {
+                void patchSidebarBot(botCtxMenu.bot.botId, { state: "active" });
+              } else {
+                requestPause(botCtxMenu.bot.botId);
+              }
+            },
+            onDelete: () => {
+              requestArchive(botCtxMenu.bot.botId);
+            },
+          })}
           onClose={() => setBotCtxMenu(null)}
         />
       )}
+      {confirmDialog}
     </aside>
   );
 }

@@ -4,13 +4,19 @@ import {
   AlertTriangle,
   ChevronRight,
   ClipboardList,
+  Ellipsis,
   FolderOpen,
   MessagesSquare,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { type KeyboardEvent, type ReactNode, useState } from "react";
+import { DsContextMenu } from "@/components/ui/context-menu";
 import { Button, EmptyView, RowSkeleton } from "@/components/ui/design-system";
+import { useI18n } from "@/lib/i18n";
+import { useClientDisconnected } from "@/lib/offline-guard";
+import { cn } from "@/lib/utils";
 import { type BotCardItem, formatActionDescriptorSummary } from "./bot-cards";
 import { BotAvatar, deriveBotCharacterState } from "./bot-character";
+import { buildBotContextMenuEntries } from "./bot-menu-entries";
 import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import type { BotRoomSummary, BotRosterItem } from "./bot-workspace";
 
@@ -24,10 +30,16 @@ export interface BotListOverviewProps {
   readonly retrying?: boolean;
   readonly estopActive: boolean;
   readonly viewOnly: boolean;
+  readonly selectedBotId?: string;
   readonly onRetry: () => void;
   readonly onSelectBot: (botId: string) => void;
   readonly onSelectRoom: (roomId: string) => void;
   readonly onOpenCreateBot: () => void;
+  readonly onOpenBotSettings?: (botId: string) => void;
+  readonly onAutonomyChange?: (botId: string, level: 0 | 1 | 2) => void;
+  readonly onToggleBotState?: (botId: string, nextState: "active" | "paused") => void;
+  readonly onRequestPauseBot?: (botId: string) => void;
+  readonly onRequestArchiveBot?: (botId: string) => void;
 }
 
 export interface BotsOverviewFooterProps {
@@ -84,13 +96,26 @@ export function BotListOverview({
   retrying = false,
   estopActive,
   viewOnly,
+  selectedBotId,
   onRetry,
   onSelectBot,
   onSelectRoom,
   onOpenCreateBot,
+  onOpenBotSettings,
+  onAutonomyChange,
+  onToggleBotState,
+  onRequestPauseBot,
+  onRequestArchiveBot,
 }: BotListOverviewProps) {
+  const { t } = useI18n();
+  const disconnected = useClientDisconnected();
   const router = useRouter({ warn: false });
   const hasRouter = Boolean(router);
+  const [botCtxMenu, setBotCtxMenu] = useState<{
+    bot: BotRosterItem;
+    x: number;
+    y: number;
+  } | null>(null);
   const botsById = new Map(bots.map((bot) => [bot.botId, bot]));
   const waitingByBot = buildWaitingCountByBot(bots, needsYouCards);
   const pausedBots = bots.filter((bot) => bot.status === "paused");
@@ -278,9 +303,21 @@ export function BotListOverview({
               const waitingCount = waitingByBot.get(bot.botId) ?? 0;
               const activityLine = deriveBotActivityLine(bot, waitingCount);
               const characterState = deriveBotCharacterState(bot.status, bot.computerState);
+              const isSelectedBot = selectedBotId === bot.botId;
+              const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
               const rowTestId = isPhone
                 ? `mobile-bot-row-${bot.botId}`
                 : `bot-list-row-${bot.botId}`;
+              const openMenuAtElement = (el: HTMLElement) => {
+                const rect = el.getBoundingClientRect();
+                setBotCtxMenu({ bot, x: rect.left, y: rect.bottom + 4 });
+              };
+              const handleRowKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+                if ((event.shiftKey && event.key === "F10") || event.key === "ContextMenu") {
+                  event.preventDefault();
+                  openMenuAtElement(event.currentTarget);
+                }
+              };
               const rowBody = (
                 <>
                   <BotAvatar bot={bot} size={28} state={characterState} ground="var(--bg)" />
@@ -304,13 +341,26 @@ export function BotListOverview({
                 </>
               );
               return (
-                <li key={bot.botId}>
+                <li
+                  key={bot.botId}
+                  data-ctx-open={isCtxOpen ? "" : undefined}
+                  className={cn(
+                    "flex min-w-0 items-center gap-[var(--s1u)]",
+                    isSelectedBot && "bg-[var(--sel)]",
+                  )}
+                >
                   {hasRouter ? (
                     <Link
                       to="/bots/$botId"
                       params={{ botId: bot.botId }}
                       data-testid={rowTestId}
-                      className={ROW_BASE_CLASS}
+                      aria-current={isSelectedBot ? "page" : undefined}
+                      onContextMenu={(event) => {
+                        event.preventDefault();
+                        setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
+                      }}
+                      onKeyDown={handleRowKeyDown}
+                      className={cn(ROW_BASE_CLASS, "min-w-0 flex-1")}
                     >
                       {rowBody}
                     </Link>
@@ -318,12 +368,34 @@ export function BotListOverview({
                     <button
                       type="button"
                       data-testid={rowTestId}
+                      aria-current={isSelectedBot ? "page" : undefined}
                       onClick={() => onSelectBot(bot.botId)}
-                      className={ROW_BASE_CLASS}
+                      onContextMenu={(event) => {
+                        event.preventDefault();
+                        setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
+                      }}
+                      onKeyDown={handleRowKeyDown}
+                      className={cn(ROW_BASE_CLASS, "min-w-0 flex-1")}
                     >
                       {rowBody}
                     </button>
                   )}
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    data-testid={`bot-row-menu-btn-${bot.botId}`}
+                    aria-label={t("botMenu.menuLabel", { name: bot.name })}
+                    aria-haspopup="menu"
+                    aria-expanded={isCtxOpen}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      openMenuAtElement(event.currentTarget);
+                    }}
+                    className="shrink-0 text-fg3 max-md:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]"
+                  >
+                    <Ellipsis aria-hidden="true" className="size-4" />
+                  </Button>
                 </li>
               );
             })}
@@ -381,6 +453,48 @@ export function BotListOverview({
             })}
           </ul>
         </div>
+      ) : null}
+      {botCtxMenu ? (
+        <DsContextMenu
+          open
+          x={botCtxMenu.x}
+          y={botCtxMenu.y}
+          entries={buildBotContextMenuEntries({
+            target: {
+              botId: botCtxMenu.bot.botId,
+              name: botCtxMenu.bot.name,
+              autonomyLevel: botCtxMenu.bot.autonomyLevel,
+              paused: botCtxMenu.bot.status === "paused",
+            },
+            t,
+            viewOnly,
+            offline: disconnected,
+            onOpenChat: () => onSelectBot(botCtxMenu.bot.botId),
+            onCopyId: () => {
+              void navigator.clipboard?.writeText(botCtxMenu.bot.botId);
+            },
+            onSetAutonomy: (level) => {
+              onAutonomyChange?.(botCtxMenu.bot.botId, level);
+            },
+            onOpenSettings: () => {
+              if (onOpenBotSettings) onOpenBotSettings(botCtxMenu.bot.botId);
+              else onSelectBot(botCtxMenu.bot.botId);
+            },
+            onTogglePause: () => {
+              if (botCtxMenu.bot.status === "paused") {
+                onToggleBotState?.(botCtxMenu.bot.botId, "active");
+              } else if (onRequestPauseBot) {
+                onRequestPauseBot(botCtxMenu.bot.botId);
+              } else {
+                onToggleBotState?.(botCtxMenu.bot.botId, "paused");
+              }
+            },
+            onDelete: () => {
+              onRequestArchiveBot?.(botCtxMenu.bot.botId);
+            },
+          })}
+          onClose={() => setBotCtxMenu(null)}
+        />
       ) : null}
     </section>
   );

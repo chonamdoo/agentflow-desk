@@ -51,6 +51,7 @@ import { useLayoutStore } from "@/stores/layout";
 import { toggleSidebarRespectingMirror } from "@/stores/live-surface";
 import { useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
+import { useBotsStatus } from "./bots-status";
 import { PaletteTranscripts, paletteFilter } from "./palette-transcripts";
 import { ProjectTile } from "./sidebar/project-group";
 
@@ -250,6 +251,7 @@ function CommandPaletteContent({
   onSearchChange: (search: string) => void;
 }) {
   const { data } = useSnapshot();
+  const estopActive = useBotsStatus().data?.estop === true;
   const utilityModelAvailable = isCapabilityAvailable(data?.capabilities, "settings.utility_model");
   const visibleSettings = utilityModelAvailable
     ? SETTINGS
@@ -421,14 +423,16 @@ function CommandPaletteContent({
                 }),
             )}
           />
-          <Row
-            testId="palette-global-estop"
-            icon={<Square className="fill-current text-[var(--failed,var(--status-failed))]" />}
-            label={t("palette.globalEstop")}
-            hint={t("palette.globalEstopHint")}
-            value="global estop emergency stop halt all bots"
-            onSelect={run(() => useUiStore.getState().setStopAllOpen(true))}
-          />
+          {estopActive ? (
+            <Row
+              testId="palette-global-estop"
+              icon={<Square className="fill-current text-[var(--failed,var(--status-failed))]" />}
+              label={t("ambient.releaseEstop")}
+              hint={t("stopAll.activeTitle")}
+              value="global estop emergency stop release halt all bots"
+              onSelect={run(() => useUiStore.getState().setStopAllOpen(true))}
+            />
+          ) : null}
           <Row
             icon={<FolderPlus />}
             label={t("palette.addProject")}

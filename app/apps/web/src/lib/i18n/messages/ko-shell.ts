@@ -174,6 +174,9 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "stopAll.title": "전체 봇 멈춤",
   "stopAll.body": "모든 자동 실행을 한 번에 멈춰요. 서버를 다시 켜도 멈춘 채로 있어요.",
   "stopAll.activeTitle": "전체 봇 멈춤이 켜져 있어요",
+  "stopAll.inactiveTitle": "전체 봇 멈춤이 꺼져 있어요",
+  "stopAll.inactiveBody":
+    "새 전체 정지는 더 이상 지원하지 않아요. 특정 봇만 일시 정지하려면 해당 봇 메뉴나 설정을 여세요.",
   "stopAll.since": "{time}에 멈췄어요.",
   "stopAll.activeBody":
     "다시 켜기 전에는 봇, 예약, 팩토리가 시작하지 않고, 대화에 새로 보낸 말에도 답하지 않아요. 기다리던 승인, 채널 티켓, 브로커 토큰은 무효가 됐어요.",
