@@ -1,5 +1,6 @@
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { expectComposerValue } from "./support/composer";
+import { LOST_CONNECTION, startProxiedServer } from "./support/proxied-server";
 
 type Box = { x: number; y: number; width: number; height: number };
 
@@ -314,4 +315,87 @@ test("settings overlay centers on desktop, switches list/detail on narrow screen
   await expect(usageOverlay).toBeVisible();
   await expect(usageOverlay.getByRole("button", { name: "한도와 경고" })).toHaveCount(0);
   await expect(usageOverlay.getByRole("button", { name: "어디에 썼나요" })).toBeVisible();
+});
+
+test("settings overlay restores the saved language offline and persists a retry across restart", async ({
+  browser,
+  page,
+}) => {
+  const server = await startProxiedServer({ legacyFixture: true });
+  const headers = () => ({ authorization: `Bearer ${server.token}` });
+  const checkServer = async (language: string) => {
+    const res = await page.request.get(`${server.directUrl}/api/snapshot`, { headers: headers() });
+    expect(res.ok()).toBe(true);
+    expect((await res.json()).settings).toMatchObject({
+      locale: language,
+      appearance: { language },
+    });
+  };
+  const checkDisplay = async (target: Page, lang: "ko" | "en") => {
+    const label = lang === "ko" ? "한국어" : "English";
+    await expect(
+      target.getByTestId("language-selector").getByRole("button", { name: label }),
+    ).toHaveAttribute("aria-pressed", "true");
+    await expect(target.locator("html")).toHaveAttribute("lang", lang);
+    await expect(
+      target.getByText(lang === "ko" ? "언어" : "Language", { exact: true }),
+    ).toBeVisible();
+    expect(
+      await target.evaluate(
+        () => JSON.parse(localStorage.getItem("agentflow.locale") ?? "{}").state?.language,
+      ),
+    ).toBe(lang);
+  };
+  try {
+    const request = page.request;
+    const setup = await request.post(`${server.directUrl}/api/setup/complete`, {
+      headers: headers(),
+      data: {},
+    });
+    expect(setup.ok()).toBe(true);
+    const saved = await request.patch(`${server.directUrl}/api/settings`, {
+      headers: headers(),
+      data: { appearance: { language: "ko" } },
+    });
+    expect(saved.ok()).toBe(true);
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/general`);
+    await checkDisplay(page, "ko");
+    const en = page.getByTestId("language-selector").getByRole("button", { name: "English" });
+    const connect = server.onPageRequest("/api/settings", (ctx) =>
+      ctx.method === "PATCH" ? LOST_CONNECTION : undefined,
+    );
+    await en.click();
+    await expect(page.getByText("설정을 저장하지 못했습니다")).toBeVisible();
+    await checkDisplay(page, "ko");
+    await checkServer("ko");
+    connect();
+    const committed = page.waitForResponse(
+      (r) => r.request().method() === "PATCH" && new URL(r.url()).pathname === "/api/settings",
+    );
+    await en.click();
+    expect((await committed).ok()).toBe(true);
+    await checkDisplay(page, "en");
+    await checkServer("en");
+    for (const restart of [false, true]) {
+      if (restart) await server.restart();
+      const other = await browser.newPage();
+      try {
+        await other.goto(server.launchUrl);
+        await other.evaluate(() =>
+          localStorage.setItem(
+            "agentflow.locale",
+            JSON.stringify({ state: { language: "ko" }, version: 0 }),
+          ),
+        );
+        await other.goto(`${server.url}/settings/general`);
+        await checkDisplay(other, "en");
+        await checkServer("en");
+      } finally {
+        await other.close();
+      }
+    }
+  } finally {
+    await server.stop();
+  }
 });

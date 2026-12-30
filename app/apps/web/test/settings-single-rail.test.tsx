@@ -9,13 +9,17 @@ import {
   useRouter,
 } from "@tanstack/react-router";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { GeneralSettings } from "@/components/settings/sections-core";
 import { NotificationSettings } from "@/components/settings/sections-media";
 import { useSettings } from "@/components/settings/settings-ui";
 import { NotificationsRow } from "@/components/setup/notifications-row";
 import { AppShell } from "@/components/shell/app-shell";
+import { LiveEffects } from "@/components/shell/live-effects";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ClientProvider } from "@/lib/api";
+import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { t } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
@@ -676,5 +680,98 @@ describe("useSettings mutation sequence", () => {
     } finally {
       useConnectionStore.setState({ disconnected: false, socket: "open" });
     }
+  });
+
+  it("keeps the newest confirmed language after late failures or a failed refetch", async () => {
+    const client = createMockClient();
+    const baseSnap = await client.getSnapshot();
+    const koSettings: Settings = {
+      ...baseSnap.settings,
+      appearance: { ...baseSnap.settings.appearance, language: "ko" },
+    };
+    const enSettings: Settings = {
+      ...baseSnap.settings,
+      appearance: { ...baseSnap.settings.appearance, language: "en" },
+    };
+    let serverSettings: Settings = koSettings;
+    let failSnapshot = false;
+    const toastErrorSpy = vi.spyOn(toast, "error").mockImplementation(() => "");
+    vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+      if (failSnapshot) throw new Error("network down");
+      return { ...baseSnap, settings: serverSettings };
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const root = createRootRoute({
+      component: () => (
+        <>
+          <LiveEffects />
+          <GeneralSettings />
+        </>
+      ),
+    });
+    const router = createRouter({
+      routeTree: root,
+      history: createMemoryHistory({ initialEntries: ["/"], initialIndex: 0 }),
+    });
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+
+    const selector = await screen.findByTestId("language-selector");
+    const enButton = within(selector).getByRole("button", { name: "English" });
+    const koButton = within(selector).getByRole("button", { name: "한국어" });
+    await waitFor(() => expect(koButton.getAttribute("aria-pressed")).toBe("true"));
+
+    let rejectLanguage!: (err: Error) => void;
+    const pending = () =>
+      new Promise<Settings>((_, reject) => {
+        rejectLanguage = reject;
+      });
+    const update = vi
+      .spyOn(client, "updateSettings")
+      .mockImplementationOnce(pending)
+      .mockResolvedValueOnce(koSettings)
+      .mockImplementationOnce(pending)
+      .mockRejectedValueOnce(new Error("network down"));
+
+    fireEvent.click(enButton);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    fireEvent.click(koButton);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      rejectLanguage(new ApiRequestError(409, "conflict", "late save"));
+    });
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+    expect(toastErrorSpy).not.toHaveBeenCalled();
+    expect(document.documentElement.lang).toBe("ko");
+
+    fireEvent.click(enButton);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(3));
+    await act(async () => {
+      serverSettings = enSettings;
+      queryClient.setQueryData<Snapshot>(snapshotKey, { ...baseSnap, settings: enSettings });
+      rejectLanguage(new ApiRequestError(409, "conflict", "saved in another window"));
+    });
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+    expect(document.documentElement.lang).toBe("en");
+
+    failSnapshot = true;
+    fireEvent.click(koButton);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+    expect(enButton.getAttribute("aria-pressed")).toBe("true");
+    expect(document.documentElement.lang).toBe("en");
+    expect(toastErrorSpy).toHaveBeenLastCalledWith(t("settings.saveError"), expect.anything());
+    expect(useLocaleStore.getState().language).toBe("en");
+    expect(JSON.parse(localStorage.getItem("agentflow.locale") ?? "{}").state.language).toBe("en");
   });
 });

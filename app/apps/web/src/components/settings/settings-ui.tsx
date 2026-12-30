@@ -17,12 +17,14 @@ import { t } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { clearSnapshotCoalesce } from "@/lib/snapshot-coalesce";
 import { cn } from "@/lib/utils";
+import { useLocaleStore } from "@/stores/locale";
 import { getThemeRuntimeMeta, hydrateThemeFromServer } from "@/stores/theme";
 
 const fallback = defaultSettings();
 
 const featureStatusKey = ["settings", "feature-status"] as const;
 const settingsMutationSeqByClient = new WeakMap<QueryClient, number>();
+const languageMutationByClient = new WeakMap<QueryClient, number>();
 
 function nextSettingsMutationSeq(queryClient: QueryClient): number {
   const next = (settingsMutationSeqByClient.get(queryClient) ?? 0) + 1;
@@ -69,16 +71,13 @@ export function useSettings(): {
   const client = useClient();
   const queryClient = useQueryClient();
   const settings = useSnapshotData((s) => s.settings, fallback);
+  function prepare(patch: SettingsPatch) {
+    const seq = nextSettingsMutationSeq(queryClient);
+    if (patch.appearance?.language !== undefined) languageMutationByClient.set(queryClient, seq);
+    return { patch, seq, themeGeneration: getThemeRuntimeMeta().choiceGeneration };
+  }
   const m = useMutation({
-    mutationFn: async ({
-      patch,
-      themeGeneration,
-      seq,
-    }: {
-      patch: SettingsPatch;
-      themeGeneration: number;
-      seq: number;
-    }) => {
+    mutationFn: async ({ patch, themeGeneration, seq }: ReturnType<typeof prepare>) => {
       const hasThemePatch = patch.appearance?.theme !== undefined;
       const next = await client.updateSettings(patch);
       return { next, hasThemePatch, themeGeneration, seq };
@@ -118,7 +117,12 @@ export function useSettings(): {
         queryClient.invalidateQueries({ queryKey: usageKeys.sessions }),
       ]);
     },
-    onError: async (e) => {
+    onError: async (e, { patch, seq }) => {
+      if (patch.appearance?.language !== undefined) {
+        if (languageMutationByClient.get(queryClient) !== seq) return;
+        const confirmed = queryClient.getQueryData<Snapshot>(snapshotKey)?.settings ?? settings;
+        useLocaleStore.getState().setLanguage(confirmed.appearance.language);
+      }
       toast.error(t("settings.saveError"), { description: formatSettingsSaveError(e) });
       await Promise.allSettled([
         queryClient.cancelQueries({ queryKey: snapshotKey }),
@@ -133,22 +137,8 @@ export function useSettings(): {
   });
   return {
     settings,
-    update: (patch) => {
-      m.mutate({
-        patch,
-        themeGeneration: getThemeRuntimeMeta().choiceGeneration,
-        seq: nextSettingsMutationSeq(queryClient),
-      });
-    },
-    updateAsync: async (patch) => {
-      return (
-        await m.mutateAsync({
-          patch,
-          themeGeneration: getThemeRuntimeMeta().choiceGeneration,
-          seq: nextSettingsMutationSeq(queryClient),
-        })
-      ).next;
-    },
+    update: (patch) => m.mutate(prepare(patch)),
+    updateAsync: async (patch) => (await m.mutateAsync(prepare(patch))).next,
     isPending: m.isPending,
   };
 }
