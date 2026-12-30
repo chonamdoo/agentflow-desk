@@ -20,6 +20,7 @@ import {
   type DraftStorageWarning,
   getComposerDraftAuthEpoch,
   readScopedComposerDrafts,
+  removeScopedComposerDraftStorage,
   sameDraftScope,
   useComposerDraftAuthEpoch,
   writeScopedComposerDrafts,
@@ -341,6 +342,12 @@ function replaceDrafts({ drafts, newSessions }: DraftBundle, prior?: SuspendedDr
   } finally {
     restoring = false;
   }
+}
+
+export function discardPersistedComposerDrafts(): void {
+  suspended = null;
+  failedDraftSends.clear();
+  removeScopedComposerDraftStorage();
 }
 
 export function purgePersistedComposerDrafts(): void {

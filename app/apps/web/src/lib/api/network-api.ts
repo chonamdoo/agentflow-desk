@@ -108,7 +108,7 @@ export function httpDraftIdentity(origin: string): NonNullable<CodeDenClient["dr
         }),
         readOptionalNetwork(),
       ]);
-      if (!network) return null;
+      if (!network) return { unknown: true, instanceId: environment.instanceId };
       const remote = session.remote ?? session.mode !== "loopback";
       if (
         remote !== network.remote ||

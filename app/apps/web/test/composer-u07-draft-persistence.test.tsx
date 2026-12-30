@@ -1382,4 +1382,114 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
       expect(tailscaleCalls).toBeGreaterThan(tailscaleBefore);
     });
   });
+
+  it("keeps auth epoch and in-session draft when /api/network returns 403 from the start, without re-verifying on initial hostInstanceId", async () => {
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    const key = "s-restricted";
+    const staleRaw = sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY);
+    expect(staleRaw).toBeNull();
+    sessionStorage.setItem(
+      COMPOSER_SCOPED_DRAFT_STORAGE_KEY,
+      JSON.stringify({
+        v: 2,
+        ...scope,
+        drafts: { [key]: { text: "stale owner draft", attachments: [] } },
+        newSessions: {},
+      }),
+    );
+    let onConnChange: ((state: "connecting" | "open" | "closed") => void) | undefined;
+    const read = vi.fn(async () => ({ unknown: true as const, instanceId: "boot-a" }));
+    const queryClient = new QueryClient();
+    useConnectionStore.setState({ auth: "unknown", draftScope: null, hostInstanceId: null });
+    const epochBefore = getComposerDraftAuthEpoch();
+    const stop = startRealtime(
+      {
+        ...client,
+        draftIdentity: { origin: scope.origin, read },
+        getSnapshot: async () => snapshot,
+        onConnectionChange: (listener) => {
+          onConnChange = listener;
+          listener("open");
+          return () => {
+            onConnChange = undefined;
+          };
+        },
+      },
+      queryClient,
+    );
+    try {
+      await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(getComposerDraftAuthEpoch()).toBe(epochBefore);
+      expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+      expect(getDraft(useComposerStore.getState(), key).text).toBe("");
+      expect(useConnectionStore.getState().draftScope).toBeNull();
+
+      useComposerStore.getState().setText(key, "in-session restricted draft");
+      onConnChange?.("closed");
+      onConnChange?.("open");
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
+      expect(getComposerDraftAuthEpoch()).toBe(epochBefore);
+      expect(getDraft(useComposerStore.getState(), key).text).toBe("in-session restricted draft");
+    } finally {
+      stop();
+      queryClient.clear();
+    }
+  });
+
+  it("purges drafts and bumps auth epoch when a known device transitions to 403 or when a 403 device sees a different host instance", async () => {
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    const key = "s-restricted-purge";
+    let readResult:
+      | { scope: DraftScope; instanceId: string }
+      | { unknown: true; instanceId: string } = { scope, instanceId: "boot-a" };
+    let onConnChange: ((state: "connecting" | "open" | "closed") => void) | undefined;
+    const read = vi.fn(async () => readResult);
+    const queryClient = new QueryClient();
+    useConnectionStore.setState({ auth: "unknown", draftScope: null, hostInstanceId: null });
+    const stop = startRealtime(
+      {
+        ...client,
+        draftIdentity: { origin: scope.origin, read },
+        getSnapshot: async () => snapshot,
+        onConnectionChange: (listener) => {
+          onConnChange = listener;
+          listener("open");
+          return () => {
+            onConnChange = undefined;
+          };
+        },
+      },
+      queryClient,
+    );
+    try {
+      await waitFor(() => expect(useConnectionStore.getState().draftScope).toEqual(scope));
+      useComposerStore.getState().setText(key, "known device secret");
+      const epochKnown = getComposerDraftAuthEpoch();
+
+      readResult = { unknown: true, instanceId: "boot-a" };
+      onConnChange?.("closed");
+      onConnChange?.("open");
+      await waitFor(() => expect(getComposerDraftAuthEpoch()).toBeGreaterThan(epochKnown));
+      await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
+      expect(useConnectionStore.getState().draftScope).toBeNull();
+      expect(getDraft(useComposerStore.getState(), key).text).toBe("");
+      expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+
+      useComposerStore.getState().setText(key, "boot-a draft");
+      const epochBootA = getComposerDraftAuthEpoch();
+      readResult = { unknown: true, instanceId: "boot-b" };
+      useConnectionStore.getState().markHealthy(Date.now(), { instanceId: "boot-b" });
+      await waitFor(() => expect(getComposerDraftAuthEpoch()).toBeGreaterThan(epochBootA));
+      await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
+      expect(getDraft(useComposerStore.getState(), key).text).toBe("");
+      expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+    } finally {
+      stop();
+      queryClient.clear();
+    }
+  });
 });

@@ -133,11 +133,15 @@ function removeEnvelope() {
   }
 }
 
-export function clearScopedComposerDraftStorage(): void {
-  useComposerDraftAuthEpoch.setState((epoch) => epoch + 1);
+export function removeScopedComposerDraftStorage(): void {
   clearLegacyComposerLocalStorage();
   removeEnvelope();
   forgetAllComposerFocus();
+}
+
+export function clearScopedComposerDraftStorage(): void {
+  useComposerDraftAuthEpoch.setState((epoch) => epoch + 1);
+  removeScopedComposerDraftStorage();
 }
 
 function attachmentBytes(data: string | undefined): number {

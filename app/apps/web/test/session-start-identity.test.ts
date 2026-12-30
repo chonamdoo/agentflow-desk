@@ -121,7 +121,7 @@ it("rejects a blank current device even when the host is local", async () => {
   ).resolves.toBeNull();
 });
 
-it("returns null without leaving drafts locked when /api/network returns 403 for paired bearer scopes", async () => {
+it("reports unknown device identity without revoking auth when /api/network returns 403", async () => {
   const onUnauthorized = vi.fn();
   vi.spyOn(globalThis, "fetch")
     .mockResolvedValueOnce(
@@ -131,6 +131,6 @@ it("returns null without leaving drafts locked when /api/network returns 403 for
     .mockResolvedValueOnce(new Response(null, { status: 403, statusText: "Forbidden" }));
   await expect(
     httpDraftIdentity(origin).read(new AbortController().signal, onUnauthorized),
-  ).resolves.toBeNull();
+  ).resolves.toEqual({ unknown: true, instanceId: "boot" });
   expect(onUnauthorized).not.toHaveBeenCalled();
 });
