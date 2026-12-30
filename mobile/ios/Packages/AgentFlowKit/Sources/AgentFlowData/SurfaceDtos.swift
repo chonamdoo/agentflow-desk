@@ -104,12 +104,48 @@ public struct UsageReportDTO: Decodable, Sendable {
         public let dailyTokens: [Int]?
     }
 
+    public struct AccountTotals: Decodable, Sendable {
+        public let inputTokens: Int?
+        public let outputTokens: Int?
+        public let cacheReadTokens: Int?
+        public let cacheWriteTokens: Int?
+        public let reasoningTokens: Int?
+        public let totalTokens: Int?
+        public let costUsd: Double?
+        public let resolvedCostUsd: Double?
+        public let costStatus: String?
+        public let unpricedTurns: Int?
+        public let turns: Int?
+    }
+
+    public struct AccountBucket: Decodable, Sendable {
+        public let key: String?
+        public let hostId: String?
+        public let provider: String
+        public let accountId: String
+        public let label: String?
+        public let accountSource: String?
+        public let totals: AccountTotals
+    }
+
+    public struct DailyAccountRow: Decodable, Sendable {
+        public let date: String
+        public let hostId: String?
+        public let provider: String
+        public let accountId: String
+        public let label: String?
+        public let accountSource: String?
+        public let totals: AccountTotals
+    }
+
     public let timezone: String?
     public let days: [String]
     public let totals: Totals
     public let previousTotals: Totals?
     public let series: [String: [Series]]?
     public let billing: [String: String]?
+    public let byAccount: [AccountBucket]?
+    public let dailyByAccount: [DailyAccountRow]?
 }
 
 public struct UsageLimitsDTO: Decodable, Sendable {
@@ -1328,6 +1364,43 @@ enum SurfaceMapper {
                 limitUsd: status.budget.limitUsd
             )
         }
+        func mapAccountTotals(_ totals: UsageReportDTO.AccountTotals) -> UsageTokenTotalsSummary {
+            UsageTokenTotalsSummary(
+                inputTokens: totals.inputTokens ?? 0,
+                outputTokens: totals.outputTokens ?? 0,
+                cacheReadTokens: totals.cacheReadTokens ?? 0,
+                cacheWriteTokens: totals.cacheWriteTokens ?? 0,
+                reasoningTokens: totals.reasoningTokens ?? 0,
+                totalTokens: totals.totalTokens ?? 0,
+                costUsd: totals.costUsd.flatMap { $0.isFinite ? $0 : nil },
+                resolvedCostUsd: totals.resolvedCostUsd.flatMap { $0.isFinite ? $0 : nil },
+                costStatus: totals.costStatus ?? "",
+                unpricedTurns: totals.unpricedTurns ?? 0,
+                turns: totals.turns ?? 0
+            )
+        }
+        let byAccount = report.byAccount?.map { bucket in
+            UsageAccountBucket(
+                key: bucket.key ?? "\(bucket.provider):\(bucket.accountId)",
+                hostId: bucket.hostId,
+                provider: bucket.provider,
+                accountId: bucket.accountId,
+                label: bucket.label ?? bucket.accountId,
+                accountSource: bucket.accountSource,
+                totals: mapAccountTotals(bucket.totals)
+            )
+        }
+        let dailyByAccount = report.dailyByAccount?.map { row in
+            UsageDailyAccountRow(
+                date: row.date,
+                hostId: row.hostId,
+                provider: row.provider,
+                accountId: row.accountId,
+                label: row.label ?? row.accountId,
+                accountSource: row.accountSource,
+                totals: mapAccountTotals(row.totals)
+            )
+        }
         var overview = UsageOverview(
             rangeFrom: report.days.first ?? "",
             rangeTo: report.days.last ?? "",
@@ -1354,7 +1427,9 @@ enum SurfaceMapper {
             modelSeries: modelSeries,
             providerSummaries: summaries,
             billingByProvider: mergedBilling,
-            hasStaleWindows: hasStaleWindows
+            hasStaleWindows: hasStaleWindows,
+            byAccount: byAccount,
+            dailyByAccount: dailyByAccount
         )
         overview.unpricedTurns = report.totals.unpricedTurns ?? 0
         return overview

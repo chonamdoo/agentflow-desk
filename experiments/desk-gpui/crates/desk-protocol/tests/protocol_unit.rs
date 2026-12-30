@@ -386,6 +386,8 @@ index 1111111..2222222 100644
         files.push(DiffFile {
             path: format!("file_{f}.rs"),
             previous_path: None,
+            session_path: None,
+            project_path: None,
             change: DiffChange::Modify,
             additions: 250,
             deletions: 250,
@@ -396,6 +398,8 @@ index 1111111..2222222 100644
     files.push(DiffFile {
         path: "logo.png".to_string(),
         previous_path: None,
+        session_path: None,
+        project_path: None,
         change: DiffChange::Add,
         additions: 0,
         deletions: 0,

@@ -314,8 +314,18 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
         ahead: 2,
         behind: 0,
         files: [
-          { path: "src/checkout/useCart.ts", status: "M" },
-          { path: "tests/e2e/checkout.spec.ts", status: "M" },
+          {
+            path: "src/checkout/useCart.ts",
+            status: "M",
+            sessionPath: "src/checkout/useCart.ts",
+            projectPath: "src/checkout/useCart.ts",
+          },
+          {
+            path: "tests/e2e/checkout.spec.ts",
+            status: "M",
+            sessionPath: "tests/e2e/checkout.spec.ts",
+            projectPath: "tests/e2e/checkout.spec.ts",
+          },
         ],
       }),
     gitCommit: () => delay({ sha: "4f2a91c" }, 400),

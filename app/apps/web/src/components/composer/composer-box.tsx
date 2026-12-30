@@ -19,7 +19,7 @@ import { useSnapshotData } from "@/lib/queries";
 import { matchesCombo } from "@/lib/shortcuts";
 import { useComposerBounds } from "@/lib/toast-placement";
 import { cn } from "@/lib/utils";
-import { useResponsiveSnapshot, useWindowWidth } from "@/lib/viewport";
+import { useResponsiveSnapshot } from "@/lib/viewport";
 import type { SpeechToText } from "@/lib/voice/engines";
 import { type ComposerAttachment, type Draft, getDraft, useComposerStore } from "@/stores/composer";
 import {
@@ -414,8 +414,7 @@ function DraftComposerBox({
   const fileInput = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLFieldSetElement>(null);
   const responsive = useResponsiveSnapshot();
-  const windowWidth = useWindowWidth();
-  const phoneLandscape = responsive.isShortHeight && windowWidth < 1024;
+  const phoneLandscape = responsive.isShortHeight;
   const [expandedDraft, setExpandedDraft] = useState<string | null>(null);
   const [narrow, setNarrow] = useState(false);
   const compactTools = narrow || phoneLandscape;

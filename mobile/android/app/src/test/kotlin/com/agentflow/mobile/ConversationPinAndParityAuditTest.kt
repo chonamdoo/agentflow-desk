@@ -211,7 +211,7 @@ class ConversationPinAndParityAuditTest {
     @Test
     fun usageTabOrderAndModelLabelLocalizationMatchParityAudit() {
         assertEquals(
-            listOf(NaraUsageTab.LIMITS, NaraUsageTab.COST, NaraUsageTab.TOKENS),
+            listOf(NaraUsageTab.LIMITS, NaraUsageTab.TOKENS, NaraUsageTab.COST),
             NaraUsageTab.entries,
         )
         assertEquals("기본 (권장)", localizedModelLabel("Default (recommended)"))
