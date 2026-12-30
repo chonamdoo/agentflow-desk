@@ -2326,7 +2326,9 @@ fn verify_adr35_pr10_reconnect_capability_lifecycle(
             && !msg.contains("http error")
             && !msg.contains("unauthorized")
     }) {
-        return Err(format!("unexpected 401 role defaults notice: {auth_notice:?}"));
+        return Err(format!(
+            "unexpected 401 role defaults notice: {auth_notice:?}"
+        ));
     }
 
     let other_notice = Some(("다른 알림".to_string(), true));
@@ -2342,7 +2344,9 @@ fn verify_adr35_pr10_reconnect_capability_lifecycle(
     if !role_notice.as_ref().is_some_and(|(msg, is_err)| {
         *is_err && msg == "기본 모델을 저장하지 못했습니다. 설정값을 다시 선택해 주세요."
     }) {
-        return Err(format!("unexpected 400 role defaults notice: {role_notice:?}"));
+        return Err(format!(
+            "unexpected 400 role defaults notice: {role_notice:?}"
+        ));
     }
 
     let after_save = app.update(cx, |a, cx| {
@@ -2350,7 +2354,9 @@ fn verify_adr35_pr10_reconnect_capability_lifecycle(
         a.action_notice.clone()
     });
     if after_save.is_some() {
-        return Err(format!("RoleDefaultsSaved must clear its error: {after_save:?}"));
+        return Err(format!(
+            "RoleDefaultsSaved must clear its error: {after_save:?}"
+        ));
     }
 
     let kept_after_save = app.update(cx, |a, cx| {
@@ -2359,7 +2365,9 @@ fn verify_adr35_pr10_reconnect_capability_lifecycle(
         a.action_notice.clone()
     });
     if kept_after_save != other_notice {
-        return Err(format!("RoleDefaultsSaved must preserve other notice: {kept_after_save:?}"));
+        return Err(format!(
+            "RoleDefaultsSaved must preserve other notice: {kept_after_save:?}"
+        ));
     }
 
     backend.realtime_gen.fetch_add(1, Ordering::AcqRel);
@@ -2368,7 +2376,9 @@ fn verify_adr35_pr10_reconnect_capability_lifecycle(
         a.action_notice.clone()
     });
     if kept_after_switch != other_notice {
-        return Err(format!("server switch must preserve other notice: {kept_after_switch:?}"));
+        return Err(format!(
+            "server switch must preserve other notice: {kept_after_switch:?}"
+        ));
     }
 
     let cleared_after_switch = app.update(cx, |a, cx| {
@@ -2382,11 +2392,13 @@ fn verify_adr35_pr10_reconnect_capability_lifecycle(
         a.action_notice.clone()
     });
     if cleared_after_switch.is_some() {
-        return Err(format!("server switch must clear role defaults error: {cleared_after_switch:?}"));
+        return Err(format!(
+            "server switch must clear role defaults error: {cleared_after_switch:?}"
+        ));
     }
 
-    let (kept_after_stale_save, kept_after_stale_fail, kept_profile_after_stale_401) = app
-        .update(cx, |a, cx| {
+    let (kept_after_stale_save, kept_after_stale_fail, kept_profile_after_stale_401) =
+        app.update(cx, |a, cx| {
             a.handle_backend_msg(
                 BackendMsg::RoleDefaultsFailed(invalid_raw.to_string()),
                 &session_slot,

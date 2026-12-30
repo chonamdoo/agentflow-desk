@@ -28575,8 +28575,8 @@ impl DeskApp {
                         &self.project_tasks_scroll,
                         body_col,
                     );
-                    let project_ctx_menu =
-                        self.project_detail_context_menu.clone().map(|(menu_sid, menu_pinned, pos)| {
+                    let project_ctx_menu = self.project_detail_context_menu.clone().map(
+                        |(menu_sid, menu_pinned, pos)| {
                             let lang = self.display_lang;
                             let next_pinned = !menu_pinned;
                             let label = if menu_pinned {
@@ -28614,18 +28614,20 @@ impl DeskApp {
                                 action,
                             )
                             .track_focus(&self.project_detail_context_menu_focus)
-                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                                if ev.keystroke.key.as_str() == "escape" {
-                                    cx.stop_propagation();
-                                    this.project_detail_context_menu = None;
-                                    if let Some(ret) =
-                                        this.project_detail_context_menu_return_focus.take()
-                                    {
-                                        ret.focus(window);
+                            .on_key_down(cx.listener(
+                                |this, ev: &KeyDownEvent, window, cx| {
+                                    if ev.keystroke.key.as_str() == "escape" {
+                                        cx.stop_propagation();
+                                        this.project_detail_context_menu = None;
+                                        if let Some(ret) =
+                                            this.project_detail_context_menu_return_focus.take()
+                                        {
+                                            ret.focus(window);
+                                        }
+                                        cx.notify();
                                     }
-                                    cx.notify();
-                                }
-                            }));
+                                },
+                            ));
                             let popover = crate::selectable_text::context_menu_scroll_container(
                                 "project-detail-context-menu",
                                 viewport_height,
@@ -28658,7 +28660,8 @@ impl DeskApp {
                                     .child(popover),
                             )
                             .with_priority(1)
-                        });
+                        },
+                    );
 
                     render_fill_column_clip()
                         .relative()
