@@ -1185,6 +1185,15 @@ try {
               await a822RwFrame.getByTestId("action822-pause-cancel").click();
               await a822PauseBox.waitFor({ state: "detached" });
               assert.equal(await a822RwFrame.getByTestId("action822-more-btn").evaluate(el => document.activeElement === el), true, `${tag} action822 pause cancel restores focus`);
+              await a822RwFrame.getByTestId("action822-more-btn").click();
+              await a822RwFrame.locator("[data-item-id=bot-toggle-pause]").click();
+              await a822PauseBox.waitFor();
+              await a822RwFrame.getByTestId("action822-more-btn").click();
+              await a822RwFrame.locator("[data-item-id=bot-delete]").click();
+              await a822RwFrame.getByTestId("action822-archive-confirm").waitFor();
+              assert.equal(await a822PauseBox.count(), 0, tag);
+              await a822RwFrame.getByTestId("action822-archive-submit").click();
+              await a822RwFrame.getByTestId("action822-bot-state").filter({ hasText: "보관됨" }).waitFor();
               const a822Ro = new URL(target);
               a822Ro.search = new URLSearchParams({ platform, layout, screen: "action822", size, theme, readOnly: "1" }).toString();
               await index.goto(a822Ro.href);
@@ -1759,6 +1768,13 @@ try {
       });
     const byTitle = (a, b) => a[1].localeCompare(b[1], "ko");
     assert.deepEqual((await index.evaluate(() => requests)).sort(byTitle), instructions.sort(byTitle));
+    await index.getByRole("button", { name: "지시 목록", exact: true }).click();
+    await index.locator("#filter").selectOption("시안 검증");
+    for (const [issue, title] of [["4658", "봇 우클릭 메뉴와 개별 일시 정지·삭제"], ["4660", "미등록 휴대폰 첫 실행 Mac 연결 안내"]]) {
+      const card = index.locator("article").filter({ has: index.getByRole("link", { name: "#" + issue, exact: true }) });
+      assert.equal(await card.locator("h2").textContent(), title);
+    }
+    await index.getByRole("button", { name: "최신 시안", exact: true }).click();
     const sizes = await index.locator("#size option").evaluateAll(options => options.slice(1).map(o => o.value));
     assert.equal(sizes.length, 31);
     assert.equal(new Set(sizes).size, sizes.length);
