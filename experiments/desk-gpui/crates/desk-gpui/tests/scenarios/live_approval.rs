@@ -90,7 +90,7 @@ fn accepted(current: &Screen, expected: &[String], direct: bool) -> bool {
         && PROBE.with_borrow(|p| p.open && (!direct || p.delivered))
 }
 
-fn decision_events(root: &Path, id: &str, expected: &str) -> Result<(), String> {
+fn decision_events(root: &Path, id: &str, expected: &[&str]) -> Result<(), String> {
     if id.is_empty()
         || !id
             .bytes()
@@ -99,7 +99,7 @@ fn decision_events(root: &Path, id: &str, expected: &str) -> Result<(), String> 
         return Err("invalid fixture approval ID".into());
     }
     let query = format!(
-        "SELECT type FROM events WHERE type IN ('bot.approval.consumed','bot.approval.denied','bot.approval.approved','bot_ticket.dispatched') AND json_extract(payload,'$.approvalId')='{id}' ORDER BY seq"
+        "SELECT CASE WHEN type='bot_ticket.dispatched' THEN type || ':' || coalesce(json_extract(payload,'$.status'),'missing') ELSE type END FROM events WHERE type IN ('bot.approval.consumed','bot.approval.denied','bot.approval.approved','bot_ticket.dispatched') AND json_extract(payload,'$.approvalId')='{id}' ORDER BY seq"
     );
     let output = Command::new("sqlite3")
         .arg("-readonly")
@@ -111,10 +111,12 @@ fn decision_events(root: &Path, id: &str, expected: &str) -> Result<(), String> 
         return Err("environment: could not read isolated events".into());
     }
     let actual = String::from_utf8_lossy(&output.stdout);
-    if actual.lines().collect::<Vec<_>>() != [expected] {
-        return Err(format!("expected exactly one {expected}, got {actual}"));
+    if actual.lines().ne(expected.iter().copied()) {
+        return Err(format!(
+            "expected decision sequence {expected:?}, got {actual}"
+        ));
     }
-    println!("LIVE X decision events=1 type={expected}");
+    println!("LIVE X decision events={expected:?}");
     Ok(())
 }
 
@@ -307,9 +309,9 @@ async fn exercise(
             &h.root_path()?,
             &x,
             if approve {
-                "bot.approval.consumed"
+                &["bot.approval.consumed"]
             } else {
-                "bot_ticket.dispatched"
+                &["bot.approval.denied", "bot_ticket.dispatched:denied"]
             },
         )?;
         if fetch_approval_status(&url, &token, APPROVAL_BOT_ID, &x)?.as_deref() != Some(status) {

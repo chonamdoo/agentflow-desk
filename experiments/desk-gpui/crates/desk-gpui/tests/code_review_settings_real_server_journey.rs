@@ -54,8 +54,10 @@ impl Drop for ChildGuard {
 
 fn write_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    fs::write(&path, body).expect("write executable");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+    let next = dir.join(format!("{name}.next"));
+    fs::write(&next, body).expect("write executable");
+    fs::set_permissions(&next, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+    fs::rename(next, &path).expect("install executable");
     path
 }
 
@@ -151,7 +153,21 @@ fn build_stateful_af_script(
     state_root: &Path,
     show_path: &Path,
     rev_path: &Path,
+    advertise_parallel_review_help: bool,
 ) -> String {
+    let help_branch = if advertise_parallel_review_help {
+        r#"if [ "$cmd" = "--help" ]; then
+  echo 'usage: af review set --project <id> --policy-stdin'
+  exit 0
+fi
+if [ "$cmd" = "review" ] && [ "$2" = "set" ] && [ "$3" = "--help" ]; then
+  echo 'usage: af review set --project <id> --policy-stdin'
+  exit 0
+fi
+"#
+    } else {
+        ""
+    };
     format!(
         r#"#!/bin/sh
 printf '%s\n' "$*" >> '{log}'
@@ -160,7 +176,7 @@ if [ "$cmd" = "--version" ]; then
   echo 'af 2.9.0'
   exit 0
 fi
-if [ "$cmd" = "state-root" ]; then
+{help_branch}if [ "$cmd" = "state-root" ]; then
   echo '{{"resolved":"{state_root}"}}'
   exit 0
 fi
@@ -800,7 +816,13 @@ fn verify_code_review_settings_real_server_journey(
     let af_bin = write_executable(
         &bin_dir,
         "af",
-        &build_stateful_af_script(&af_log_path, &state_root, &af_show_path, &af_rev_path),
+        &build_stateful_af_script(
+            &af_log_path,
+            &state_root,
+            &af_show_path,
+            &af_rev_path,
+            false,
+        ),
     );
     fs::write(
         data_dir.join("tools.lock.json"),
@@ -963,6 +985,12 @@ fn verify_code_review_settings_real_server_journey(
                 .to_string(),
         );
     }
+
+    write_executable(
+        &bin_dir,
+        "af",
+        &build_stateful_af_script(&af_log_path, &state_root, &af_show_path, &af_rev_path, true),
+    );
 
     let enabled_caps = Capabilities {
         schema: CAPABILITIES_SCHEMA,

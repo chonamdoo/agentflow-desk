@@ -103,16 +103,18 @@ test.describe("setup with a broken provider install (§31)", () => {
     await expect(checklist.getByText("확인 중…")).toHaveCount(0, { timeout: 60_000 });
     const row = checklist.locator("[data-check=claude]");
     await expect(row).toHaveAttribute("data-state", "error");
-    await expect(row.getByTestId("setup-broken-badge")).toHaveText("설치되어 있지만 깨짐");
-    await expect(row).toContainText(`Claude Code가 설치되어 있지만 깨졌습니다: \`${shim}\``);
-    await expect(row).toContainText(reason);
-    await expect(row).toContainText("다시 설치하거나 남은 shim을 지우세요");
-    await expect(row).not.toContainText(/login state|로그인 상태/i);
-    await expect(row.getByRole("button", { name: "설치", exact: true })).toBeVisible();
-    await expect(row.getByRole("button", { name: "로그인", exact: true })).toHaveCount(0);
+    await expect(row.getByTestId("setup-tool-status")).toHaveText("깨진 설치");
+    await expect(row.getByRole("button")).toHaveCount(1);
+    await row.getByRole("button", { name: "Claude Code 다시 설치", exact: true }).click();
+    const panel = checklist.getByTestId("setup-tool-panel");
+    await expect(panel).toContainText(`Claude Code가 설치되어 있지만 깨졌습니다: \`${shim}\``);
+    await expect(panel).toContainText(reason);
+    await expect(panel).toContainText("다시 설치하거나 남은 shim을 지우세요");
+    await expect(panel).not.toContainText(/login state|로그인 상태/i);
+    await expect(panel.getByRole("button", { name: "명령 복사" })).toBeVisible();
+    await expect(panel.getByRole("button", { name: "터미널에서 열기" })).toBeVisible();
 
-    await row.getByText("문제 해결 정보").click();
-    const details = row.getByTestId("check-details");
+    const details = panel.getByTestId("check-details");
     await expect(details.getByTestId("check-broken-guide")).toContainText(
       "남은 shim을 직접 지우세요",
     );
@@ -125,7 +127,7 @@ test.describe("setup with a broken provider install (§31)", () => {
 
     const agyRow = checklist.locator("[data-check=agy]");
     await expect(agyRow).toHaveAttribute("data-state", "missing");
-    await expect(agyRow.getByTestId("setup-broken-badge")).toHaveCount(0);
+    await expect(agyRow.getByTestId("setup-tool-status")).toHaveText("미설치");
 
     if (win) return;
     const copy = join(fakeBin, "codex");
@@ -137,12 +139,13 @@ test.describe("setup with a broken provider install (§31)", () => {
     });
     expect(checks.find((c) => c.id === "codex")?.broken?.[0]).not.toHaveProperty("target");
     const codexRow = checklist.locator("[data-check=codex]");
-    await expect(codexRow.getByTestId("setup-broken-badge")).toBeVisible();
-    await expect(codexRow).toContainText(
+    await expect(codexRow.getByTestId("setup-tool-status")).toHaveText("깨진 설치");
+    await codexRow.getByTestId("setup-tool-toggle").click();
+    await expect(panel).toHaveCount(1);
+    await expect(panel).toContainText(
       `Codex가 설치되어 있지만 깨졌습니다: \`${copy}\` 실행 권한이 없습니다`,
     );
-    await codexRow.getByText("문제 해결 정보").click();
-    const item = codexRow.getByTestId("check-broken-list").locator("li").first();
+    const item = panel.getByTestId("check-broken-list").locator("li").first();
     await expect(item).toHaveAttribute("data-code", "not_executable");
     await expect(item).toContainText("실행 권한 없음");
     await expect(item).toContainText(copy);

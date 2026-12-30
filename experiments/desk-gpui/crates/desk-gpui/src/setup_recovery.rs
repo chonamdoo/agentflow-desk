@@ -674,7 +674,7 @@ mod tests {
         CenterMode, apply_setup_completed, begin_setup_refresh, open_setup_view,
         reconcile_setup_entry, setup_view::SetupViewState,
     };
-    use desk_protocol::{ProviderRegistry, SetupStatusResponse};
+    use desk_protocol::SetupStatusResponse;
     use serde_json::json;
 
     impl Store {
@@ -744,13 +744,13 @@ mod tests {
             ..Default::default()
         };
         let enter = |state: &mut SetupViewState, store, away| {
-            reconcile_setup_entry(state, &status, &ProviderRegistry::default(), store, away)
+            reconcile_setup_entry(state, &status, store, away)
         };
         let mut state = SetupViewState::default();
-        assert!(!enter(&mut state, Some(fixture.open("b")), false));
+        assert!(enter(&mut state, Some(fixture.open("b")), false));
         assert!(state.error_message.is_none());
         state.reset_for_new_connection();
-        assert!(!enter(&mut state, None, false));
+        assert!(enter(&mut state, None, false));
         state.reset_for_new_connection();
         assert!(!enter(&mut state, Some(fixture.open("a")), true));
         state.reset_for_new_connection();
@@ -765,7 +765,6 @@ mod tests {
         assert!(!reconcile_setup_entry(
             &mut state,
             &done,
-            &ProviderRegistry::default(),
             Some(fixture.open("a")),
             false
         ));
@@ -925,15 +924,9 @@ mod tests {
         };
         let mut state = SetupViewState::default();
         let refresh = |state: &mut SetupViewState| {
-            reconcile_setup_entry(
-                state,
-                &status,
-                &ProviderRegistry::default(),
-                Some(store.clone()),
-                false,
-            )
+            reconcile_setup_entry(state, &status, Some(store.clone()), false)
         };
-        assert!(!refresh(&mut state));
+        assert!(refresh(&mut state));
         let dispatch = tracked(store.begin(true).unwrap());
         state.error_message = settle(&dispatch, Some(&store), Err(refused(store.scope())))
             .unwrap()
@@ -958,7 +951,7 @@ mod tests {
             ..Default::default()
         };
         let enter = |state: &mut SetupViewState, resp: &SetupStatusResponse, target, away| {
-            reconcile_setup_entry(state, resp, &ProviderRegistry::default(), target, away)
+            reconcile_setup_entry(state, resp, target, away)
         };
 
         let before = store.reconcile_outcome(false);
@@ -971,7 +964,7 @@ mod tests {
         let lock = store.lock().unwrap();
         let locked = store.reconcile_outcome(false);
         assert_eq!(locked, ReconcileOutcome::LockContention);
-        assert!(!enter(&mut state, &status, Some(store.clone()), false));
+        assert!(enter(&mut state, &status, Some(store.clone()), false));
         assert!(state.error_message.is_none());
         assert!(state.auto_entry_evaluated);
 
@@ -1033,7 +1026,7 @@ mod tests {
             ..Default::default()
         };
         let enter = |state: &mut SetupViewState, target, away| {
-            reconcile_setup_entry(state, &status, &ProviderRegistry::default(), target, away)
+            reconcile_setup_entry(state, &status, target, away)
         };
 
         for banner in [REJECTED, RECOVERED] {
@@ -1096,7 +1089,7 @@ mod tests {
         };
         reset_state.reset_for_new_connection();
         let lock = first.lock().unwrap();
-        assert!(!enter(&mut reset_state, Some(first.clone()), false));
+        assert!(enter(&mut reset_state, Some(first.clone()), false));
         assert!(reset_state.error_message.is_none());
         assert!(reset_state.auto_entry_evaluated);
         drop(lock);
@@ -1118,7 +1111,7 @@ mod tests {
             ..Default::default()
         };
         let enter = |state: &mut SetupViewState, target, away| {
-            reconcile_setup_entry(state, &status, &ProviderRegistry::default(), target, away)
+            reconcile_setup_entry(state, &status, target, away)
         };
 
         let mut away_state = SetupViewState::default();
@@ -1132,7 +1125,7 @@ mod tests {
         assert_eq!(away_state.error_message.as_deref(), Some(RECOVERED));
 
         let mut delayed_state = SetupViewState::default();
-        assert!(!enter(&mut delayed_state, None, false));
+        assert!(enter(&mut delayed_state, None, false));
         assert!(delayed_state.auto_entry_evaluated);
         assert!(delayed_state.error_message.is_none());
         assert!(!enter(&mut delayed_state, Some(store.clone()), false));
@@ -1181,7 +1174,7 @@ mod tests {
         };
         let unready = SetupStatusResponse::default();
         let enter = |state: &mut SetupViewState, resp: &SetupStatusResponse, target, away| {
-            reconcile_setup_entry(state, resp, &ProviderRegistry::default(), target, away)
+            reconcile_setup_entry(state, resp, target, away)
         };
 
         let mut state = SetupViewState::default();
@@ -1217,12 +1210,12 @@ mod tests {
         };
         let unready = SetupStatusResponse::default();
         let enter = |state: &mut SetupViewState, resp: &SetupStatusResponse, target, away| {
-            reconcile_setup_entry(state, resp, &ProviderRegistry::default(), target, away)
+            reconcile_setup_entry(state, resp, target, away)
         };
 
         let mut ready_state = SetupViewState::default();
         let lock = store.lock().unwrap();
-        assert!(!enter(&mut ready_state, &ready, Some(store.clone()), false));
+        assert!(enter(&mut ready_state, &ready, Some(store.clone()), false));
         assert!(ready_state.auto_entry_evaluated);
         assert!(ready_state.error_message.is_none());
         drop(lock);
@@ -1254,11 +1247,11 @@ mod tests {
         };
         let unready = SetupStatusResponse::default();
         let enter = |state: &mut SetupViewState, resp: &SetupStatusResponse, target, away| {
-            reconcile_setup_entry(state, resp, &ProviderRegistry::default(), target, away)
+            reconcile_setup_entry(state, resp, target, away)
         };
 
         let mut state = SetupViewState::default();
-        assert!(!enter(&mut state, &ready, None, false));
+        assert!(enter(&mut state, &ready, None, false));
         assert!(state.auto_entry_evaluated);
         assert!(state.error_message.is_none());
         assert!(state.recovery.is_none());
@@ -1293,13 +1286,13 @@ mod tests {
             ..ready.clone()
         };
         let enter = |state: &mut SetupViewState, resp: &SetupStatusResponse, target, away| {
-            reconcile_setup_entry(state, resp, &ProviderRegistry::default(), target, away)
+            reconcile_setup_entry(state, resp, target, away)
         };
 
         let mut state = SetupViewState::default();
         let mut center_mode = CenterMode::Home;
         let lock = store.lock().unwrap();
-        assert!(!enter(&mut state, &ready, Some(store.clone()), false));
+        assert!(enter(&mut state, &ready, Some(store.clone()), false));
         assert!(state.auto_entry_evaluated);
         assert!(state.error_message.is_none());
         assert_eq!(center_mode, CenterMode::Home);
@@ -1350,12 +1343,12 @@ mod tests {
             ..ready.clone()
         };
         let enter = |state: &mut SetupViewState, resp: &SetupStatusResponse, target, away| {
-            reconcile_setup_entry(state, resp, &ProviderRegistry::default(), target, away)
+            reconcile_setup_entry(state, resp, target, away)
         };
 
         let mut state = SetupViewState::default();
         let lock = store.lock().unwrap();
-        assert!(!enter(&mut state, &ready, Some(store.clone()), false));
+        assert!(enter(&mut state, &ready, Some(store.clone()), false));
         assert!(state.auto_entry_evaluated);
         assert!(state.error_message.is_none());
         drop(lock);
@@ -1367,7 +1360,7 @@ mod tests {
         assert!(state.recovery.is_none());
         assert!(state.error_message.is_none());
         let lock = store.lock().unwrap();
-        assert!(!enter(&mut state, &ready, Some(store.clone()), false));
+        assert!(enter(&mut state, &ready, Some(store.clone()), false));
         assert!(state.auto_entry_evaluated);
         assert!(state.error_message.is_none());
         drop(lock);
@@ -1383,7 +1376,7 @@ mod tests {
         assert!(!enter(&mut state, &done, Some(store.clone()), true));
         assert!(state.error_message.is_none());
         state.reset_for_new_connection();
-        assert!(!enter(&mut state, &ready, Some(store), false));
+        assert!(enter(&mut state, &ready, Some(store), false));
         assert!(state.error_message.is_none());
     }
 
@@ -2197,9 +2190,8 @@ mod tests {
             ready: true,
             ..Default::default()
         };
-        let enter = |state: &mut SetupViewState, store| {
-            reconcile_setup_entry(state, &status, &ProviderRegistry::default(), store, false)
-        };
+        let enter =
+            |state: &mut SetupViewState, store| reconcile_setup_entry(state, &status, store, false);
         for seq in [1u64, MAX_LEGACY_SEQUENCE - 1, MAX_LEGACY_SEQUENCE] {
             let legacy_rejected = json!({
                 "scope": a.scope(),
@@ -2419,10 +2411,9 @@ mod tests {
                 ..Default::default()
             };
             let mut state = SetupViewState::default();
-            assert!(!reconcile_setup_entry(
+            assert!(reconcile_setup_entry(
                 &mut state,
                 &status,
-                &ProviderRegistry::default(),
                 Some(store_a.clone()),
                 false,
             ));
@@ -2437,7 +2428,6 @@ mod tests {
             assert!(!reconcile_setup_entry(
                 &mut state,
                 &status,
-                &ProviderRegistry::default(),
                 Some(store_b.clone()),
                 false,
             ));
@@ -2473,10 +2463,9 @@ mod tests {
                 ..Default::default()
             };
             let mut state = SetupViewState::default();
-            assert!(!reconcile_setup_entry(
+            assert!(reconcile_setup_entry(
                 &mut state,
                 &status,
-                &ProviderRegistry::default(),
                 Some(store_a.clone()),
                 false,
             ));
@@ -2491,7 +2480,6 @@ mod tests {
             assert!(!reconcile_setup_entry(
                 &mut state,
                 &status,
-                &ProviderRegistry::default(),
                 Some(store_b.clone()),
                 false,
             ));

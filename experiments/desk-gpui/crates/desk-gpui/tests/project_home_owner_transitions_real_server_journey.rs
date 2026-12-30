@@ -2681,42 +2681,35 @@ pub fn run() {
                         "NARROW_900X640_HOME_STARTERS_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1} footer={fh:.1}",
                         theme_label.to_ascii_uppercase()
                     );
-                }
-
-                for (theme_label, mode) in [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)] {
+                    let idle_bounds = [t, b, sb];
                     narrow_app
                         .update(cx, |app, cx| {
                             app.refreshing_usage = true;
                             app.set_theme_mode(mode, cx);
                         })
-                        .expect("set narrow theme with active status bar");
+                        .expect("refresh usage in narrow window");
                     settle_and_draw(cx, narrow_any_win).await;
                     let (t, b, sb, fh) = assert_composer_pinned_900x640(
-                        &format!("900x640-home-starters-status-bar-{theme_label}"),
+                        &format!("900x640-home-starters-refresh-{theme_label}"),
                         &narrow_app,
                         &narrow_probe,
                         cx,
                     );
-                    assert_eq!(
-                        fh,
-                        crate::STATUS_BAR_HEIGHT_PX,
-                        "active status bar on 900x640 must reserve STATUS_BAR_HEIGHT_PX"
-                    );
-                    assert!(
-                        b <= 640.0 - crate::STATUS_BAR_HEIGHT_PX,
-                        "900x640 active status bar must keep composer above 610.0: bottom={b:.1}"
-                    );
-                    println!(
-                        "NARROW_900X640_HOME_STARTERS_STATUS_BAR_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1} footer={fh:.1}",
-                        theme_label.to_ascii_uppercase()
-                    );
+                    assert_eq!(fh, 0.0, "usage refresh must not restore the status bar");
+                    for (idle, active) in idle_bounds.into_iter().zip([t, b, sb]) {
+                        assert!(
+                            (active - idle).abs() <= 1.0,
+                            "usage refresh moved the composer at 900x640 {theme_label}: {idle} -> {active}"
+                        );
+                    }
+                    narrow_app
+                        .update(cx, |app, cx| {
+                            app.refreshing_usage = false;
+                            cx.notify();
+                        })
+                        .expect("finish usage refresh");
                 }
-                narrow_app
-                    .update(cx, |app, cx| {
-                        app.refreshing_usage = false;
-                        cx.notify();
-                    })
-                    .expect("clear refreshing_usage after status bar check");
+
 
                 let orch_sid_900 = narrow_app
                     .read_with(cx, |app, _| app.active_session_id.clone())

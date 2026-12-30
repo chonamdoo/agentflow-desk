@@ -404,6 +404,12 @@ interface AgentFlowApiService {
         @Path("id") sessionId: String,
     ): Response<SessionDetailResponseDto>
 
+    @GET("/api/sessions/{id}")
+    suspend fun getSessionDetailIfNoneMatch(
+        @Path("id") sessionId: String,
+        @retrofit2.http.Header("If-None-Match") ifNoneMatch: String,
+    ): Response<SessionDetailResponseDto>
+
     @POST("/api/sessions/{id}/messages")
     suspend fun sendSessionMessage(
         @Path("id") sessionId: String,

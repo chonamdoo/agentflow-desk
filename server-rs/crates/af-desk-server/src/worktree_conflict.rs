@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -301,6 +302,24 @@ fn sanitize_conflict_path(raw: &str) -> String {
         .filter(|c| !c.is_control())
         .take(MAX_PATH_CHARS)
         .collect()
+}
+
+fn get_or_sanitize_conflict_path(cache: &mut HashMap<String, String>, raw: &str) -> String {
+    if let Some(existing) = cache.get(raw) {
+        return existing.clone();
+    }
+    let sanitized = sanitize_conflict_path(raw);
+    cache.insert(raw.to_string(), sanitized.clone());
+    sanitized
+}
+
+fn take_overlap_page(overlap: BTreeSet<String>) -> (usize, Vec<String>) {
+    let count = overlap.len();
+    let page = overlap
+        .into_iter()
+        .take(MAX_OVERLAPPING_PATHS_PER_PAIR)
+        .collect();
+    (count, page)
 }
 
 fn is_os_metadata_file(path: &str) -> bool {
@@ -1030,6 +1049,9 @@ fn compute_project_worktree_conflicts_uncached(
     };
 
     let mut cache: BTreeMap<PathBuf, Result<WorktreeMeasurement, &'static str>> = BTreeMap::new();
+    let mut identities: HashMap<OsString, Result<(PathBuf, PathBuf), &'static str>> =
+        HashMap::new();
+    let mut sanitized_paths: HashMap<String, String> = HashMap::new();
     let mut resolved: Vec<(&SessionRecord, PathBuf)> = Vec::new();
     let mut paths_by_session = BTreeMap::new();
 
@@ -1043,7 +1065,11 @@ fn compute_project_worktree_conflicts_uncached(
             record_unmeasured_once(&mut unmeasured_map, &session.id, "no_worktree_path");
             continue;
         };
-        let (canon_top, common_dir) = match resolve_worktree_identity(&candidate, deadline) {
+        let identity = identities
+            .entry(candidate.as_os_str().to_os_string())
+            .or_insert_with(|| resolve_worktree_identity(&candidate, deadline))
+            .clone();
+        let (canon_top, common_dir) = match identity {
             Ok(pair) => pair,
             Err(reason) => {
                 record_unmeasured_once(&mut unmeasured_map, &session.id, reason);
@@ -1067,7 +1093,7 @@ fn compute_project_worktree_conflicts_uncached(
         }
         paths_by_session.insert(
             session.id.clone(),
-            sanitize_conflict_path(&canon_top.to_string_lossy()),
+            get_or_sanitize_conflict_path(&mut sanitized_paths, &canon_top.to_string_lossy()),
         );
         resolved.push((session, canon_top));
     }
@@ -1105,6 +1131,7 @@ fn compute_project_worktree_conflicts_uncached(
     let mut mb_cache: BTreeMap<(String, String), Result<Option<String>, &'static str>> =
         BTreeMap::new();
     let mut diff_cache: BTreeMap<(String, String), DiffCacheEntry> = BTreeMap::new();
+    let mut same_overlaps: BTreeMap<PathBuf, (usize, Vec<String>)> = BTreeMap::new();
     let mut separate_conflicts = Vec::new();
     let mut same_conflicts = Vec::new();
 
@@ -1143,15 +1170,19 @@ fn compute_project_worktree_conflicts_uncached(
                 continue;
             }
             let same_worktree = root_a == root_b;
-            let mut overlap = BTreeSet::new();
-            let (mod_count_a, mod_count_b) = if same_worktree {
+            let (mod_count_a, mod_count_b, overlap_page) = if same_worktree {
                 if uncomm_a.is_empty() {
                     continue;
                 }
-                for path in &uncomm_a {
-                    overlap.insert(sanitize_conflict_path(path));
-                }
-                (uncomm_a.len(), uncomm_a.len())
+                let shared = same_overlaps.entry(root_a.clone()).or_insert_with(|| {
+                    take_overlap_page(
+                        uncomm_a
+                            .iter()
+                            .map(|path| get_or_sanitize_conflict_path(&mut sanitized_paths, path))
+                            .collect(),
+                    )
+                });
+                (uncomm_a.len(), uncomm_a.len(), shared.clone())
             } else {
                 let (head_b, uncomm_b, trunc_ub) = match cache.get(root_b) {
                     Some(Ok(m)) => (m.head_oid.clone(), m.uncommitted.clone(), m.truncated),
@@ -1291,6 +1322,7 @@ fn compute_project_worktree_conflicts_uncached(
                     }
                 }
 
+                let mut overlap = BTreeSet::new();
                 for path in raw_overlap {
                     if Instant::now() >= deadline {
                         truncated = true;
@@ -1323,24 +1355,24 @@ fn compute_project_worktree_conflicts_uncached(
                     {
                         continue;
                     }
-                    overlap.insert(sanitize_conflict_path(&path));
+                    overlap.insert(get_or_sanitize_conflict_path(&mut sanitized_paths, &path));
                 }
 
-                (combined_a.len(), combined_b.len())
+                (
+                    combined_a.len(),
+                    combined_b.len(),
+                    take_overlap_page(overlap),
+                )
             };
 
-            if overlap.is_empty() {
+            let (overlapping_count, overlapping_paths) = overlap_page;
+            if overlapping_count == 0 {
                 continue;
             }
-            let overlapping_count = overlap.len();
             let pair_truncated = overlapping_count > MAX_OVERLAPPING_PATHS_PER_PAIR;
             if pair_truncated {
                 truncated = true;
             }
-            let overlapping_paths: Vec<String> = overlap
-                .into_iter()
-                .take(MAX_OVERLAPPING_PATHS_PER_PAIR)
-                .collect();
             let info_a = SessionWorktreeInfo {
                 session: sess_a,
                 modified_count: mod_count_a,
@@ -2285,6 +2317,89 @@ mod tests {
         assert_eq!(report.conflicts.len(), 1);
         assert!(report.conflicts[0].same_worktree);
         assert_eq!(report.conflicts[0].overlapping_paths, vec![SHARED]);
+    }
+
+    #[test]
+    fn shared_folder_identity_is_resolved_once_per_scan_and_again_next_scan() {
+        let fx = RepoFixture::new();
+        let repo = fx.repo();
+        fx.edit(&repo, ".gitattributes", "probe.txt filter=probe\n");
+        fx.edit(&repo, "probe.txt", "one\n");
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "probe"]);
+        let probe = "if [ -d nested ]; then rmdir nested; fi; cat";
+        git(&repo, &["config", "filter.probe.clean", probe]);
+        let nested = repo.join("nested");
+        fs::create_dir(&nested).expect("mkdir nested");
+        fx.edit(&repo, "probe.txt", "two\n");
+        let sessions = vec![
+            make_session("s-1", "One", "codex", &nested, "running", None),
+            make_session("s-2", "Two", "claude", &nested, "running", None),
+            make_session("s-3", "Three", "agy", &nested, "running", None),
+        ];
+        let scan =
+            || detect_project_worktree_conflicts("proj-1", &repo, Some("main"), &sessions, true);
+
+        let first = scan();
+        assert!(!nested.exists());
+        assert!(first.unmeasured.is_empty(), "{:?}", first.unmeasured);
+        assert_eq!(first.conflicts.len(), 3);
+        for pair in &first.conflicts {
+            assert_eq!(pair.overlapping_paths, vec!["probe.txt"]);
+            assert_eq!(pair.overlapping_count, 1);
+        }
+
+        let second = scan();
+        let reasons: Vec<&str> = second
+            .unmeasured
+            .iter()
+            .map(|entry| entry.reason.as_str())
+            .collect();
+        assert_eq!(reasons, vec!["worktree_missing"; 3]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mixed_shared_and_separate_worktrees_keep_pairs_and_raw_symlink_check() {
+        let fx = RepoFixture::new();
+        let wt_a = fx.add_worktree("a");
+        let wt_b = fx.add_worktree("b");
+        fx.edit(&wt_a, SHARED, "a\n");
+        fx.edit(&wt_a, "src/a.rs", "a\n");
+        fx.edit(&wt_b, SHARED, "b\n");
+        let link = fx.base.join("link");
+        std::os::unix::fs::symlink(&wt_a, &link).expect("symlink");
+        let sessions = vec![
+            make_session("s-1", "One", "codex", &wt_a, "running", None),
+            make_session("s-2", "Two", "claude", &wt_b, "running", None),
+            make_session("s-3", "Three", "codex", &link.join(""), "running", None),
+            make_session("s-4", "Four", "codex", &link, "running", None),
+        ];
+        let report =
+            detect_project_worktree_conflicts("proj-1", &fx.repo(), Some("main"), &sessions, true);
+        let pairs: Vec<(&str, &str, bool, usize)> = report
+            .conflicts
+            .iter()
+            .map(|pair| {
+                (
+                    pair.session_a.id.as_str(),
+                    pair.session_b.id.as_str(),
+                    pair.same_worktree,
+                    pair.overlapping_count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("s-1", "s-2", false, 1),
+                ("s-2", "s-3", false, 1),
+                ("s-1", "s-3", true, 2),
+            ]
+        );
+        assert_eq!(report.unmeasured.len(), 1);
+        assert_eq!(report.unmeasured[0].session_id, "s-4");
+        assert_eq!(report.unmeasured[0].reason, "worktree_unsafe");
     }
 
     #[test]

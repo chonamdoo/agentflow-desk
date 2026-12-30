@@ -55,7 +55,7 @@ function renderSetup(client: CodeDenClient) {
   const rootRoute = createRootRoute({ component: () => <Outlet /> });
   const homeRoute = createRoute({
     getParentRoute: () => rootRoute,
-    path: "/",
+    path: "/new",
     component: () => <div data-testid="home-sentinel" />,
   });
   const setupRoute = createRoute({
@@ -140,7 +140,7 @@ describe("setup save failure", () => {
     rejectSave = false;
     fireEvent.click(await enabledButton("Save again"));
 
-    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/new"));
     expect(requests).toEqual(["POST /api/setup/complete"]);
     expect(screen.queryByTestId("setup-save-error")).toBeNull();
     expect(queryClient.getQueryData<SetupStatus>(setupKey)?.setupCompleted).toBe(true);
@@ -169,7 +169,7 @@ describe("setup save failure", () => {
     expect(completeSpy).toHaveBeenCalledTimes(1);
 
     release();
-    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/new"));
     expect(completeSpy).toHaveBeenCalledTimes(1);
   });
 });

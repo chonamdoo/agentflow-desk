@@ -19,6 +19,8 @@ const buttonVariants = cva("", {
       ghost: `${STYLED_BUTTON_BASE} bg-transparent text-fg3 shadow-none disabled:bg-transparent dark:disabled:bg-transparent hover:bg-s2 hover:text-fg aria-expanded:bg-s2 aria-expanded:text-fg`,
       destructive: NEUTRAL_BUTTON,
       danger: NEUTRAL_BUTTON,
+      tonal: `${STYLED_BUTTON_BASE} bg-clip-border bg-s2 text-fg shadow-none in-data-[surface=lift]:bg-bg hover:bg-s3 dark:bg-s3 dark:in-data-[surface=lift]:bg-s3 dark:hover:bg-[color-mix(in_oklch,var(--s3)_88%,var(--fg))] disabled:in-data-[surface=lift]:bg-s2 [&_svg]:text-fg3 [&_svg]:transition-[rotate] [&_svg]:duration-[var(--dur-1)] aria-expanded:[&_svg]:rotate-90`,
+      text: `${STYLED_BUTTON_BASE} bg-transparent font-medium text-fg2 shadow-none hover:text-fg disabled:bg-transparent dark:disabled:bg-transparent`,
       link: `${STYLED_BUTTON_BASE} text-fg disabled:bg-transparent dark:disabled:bg-transparent underline-offset-4 hover:underline`,
       unstyled: "",
     },
@@ -27,6 +29,7 @@ const buttonVariants = cva("", {
         "h-[var(--sz-control-md)] gap-[var(--s1_5u)] px-[var(--s3_5u)] has-data-[icon=inline-end]:pr-[var(--s2_5u)] has-data-[icon=inline-start]:pl-[var(--s2_5u)]",
       xs: "h-6 gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2u)] text-2xs in-data-[slot=button-group]:rounded-[var(--r-md)] has-data-[icon=inline-end]:pr-[var(--s1_5u)] has-data-[icon=inline-start]:pl-[var(--s1_5u)] [&_svg:not([class*='size-'])]:size-[var(--sz-icon-sm)]",
       sm: "h-[var(--sz-control-sm)] gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2_5u)] text-2xs in-data-[slot=button-group]:rounded-[var(--r-md)] has-data-[icon=inline-end]:pr-[var(--s2u)] has-data-[icon=inline-start]:pl-[var(--s2u)] [&_svg:not([class*='size-'])]:size-[var(--sz-icon-sm)]",
+      line: "h-[calc(var(--sz-control-sm)_+_var(--s1_5u))] gap-[var(--s0_5u)] px-[calc(var(--s2_5u)-var(--border-hairline))]",
       lg: "h-[var(--sz-control-lg)] gap-[var(--s2u)] px-[var(--s5u)] text-[length:var(--t-body)] has-data-[icon=inline-end]:pr-[var(--s3_5u)] has-data-[icon=inline-start]:pl-[var(--s3_5u)]",
       icon: "size-8",
       "icon-xs":
@@ -37,6 +40,13 @@ const buttonVariants = cva("", {
       unstyled: "",
     },
   },
+  compoundVariants: [
+    {
+      variant: "text",
+      size: ["default", "line"],
+      class: "px-[calc(var(--s3u)-var(--border-hairline))]",
+    },
+  ],
   defaultVariants: {
     variant: "default",
     size: "default",
