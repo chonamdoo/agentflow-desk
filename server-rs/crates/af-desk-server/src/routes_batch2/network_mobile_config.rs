@@ -119,6 +119,10 @@ pub async fn handle(
                         ctx.skip_csp,
                     ));
                 }
+                let revoked = match run_db(ctx.db, |db| db.list_revoked_mobile_device_ids()).await {
+                    Ok(ids) => ids,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
                 let update_res = ctx
                     .state
                     .with_remote_access_lock(|| -> Result<Value, String> {
@@ -145,10 +149,6 @@ pub async fn handle(
                     }
                 };
                 let mut safe_net = sanitize_network_response(net);
-                let revoked = match run_db(ctx.db, |db| db.list_revoked_mobile_device_ids()).await {
-                    Ok(ids) => ids,
-                    Err(err) => return Some(db_error_response(err, &b1)),
-                };
                 filter_revoked_network_devices(&mut safe_net, &revoked);
                 enrich_network_response(&mut safe_net, ctx);
                 Some(json_response_opts(
@@ -4283,19 +4283,19 @@ fn flush_expired_mobile_devices_with_report(
     port: u16,
     respect_backoff: bool,
 ) -> (bool, Option<FlushExpiredError>) {
-    let expired_ids = state.sweep_expired_mobile_device_ids();
-    let cleanup_ids = state.take_revoked_cleanup_ids(respect_backoff);
-    if expired_ids.is_empty() && cleanup_ids.is_empty() {
-        return (false, None);
-    }
     state.with_remote_access_lock(|| {
+        let expired_ids = state.sweep_expired_mobile_device_ids();
+        let cleanup_ids = state.take_revoked_cleanup_ids(respect_backoff);
+        if expired_ids.is_empty() && cleanup_ids.is_empty() {
+            return (false, None);
+        }
         let changed = if expired_ids.is_empty() {
             false
         } else {
             match db.disconnect_mobile_devices_and_hold(&expired_ids) {
                 Ok(changed) => changed,
                 Err(err) => {
-                    state.record_expired_mobile_device_ids(expired_ids.clone());
+                    state.record_expired_mobile_device_ids(expired_ids);
                     if !cleanup_ids.is_empty() {
                         state.record_revoked_cleanup_ids(cleanup_ids);
                     }
@@ -4382,6 +4382,9 @@ async fn revoke_devices_and_hold_atomic(
                 .map_err(|err| format!("Failed to revoke mobile devices: {err}"))?;
             if let Err(err) = remove_devices_from_network_json(&dir, port, &ids) {
                 persist_err = Some(err);
+                state_cl.defer_revoked_cleanup_ids(ids.clone());
+            } else {
+                state_cl.clear_pending_expired_mobile_device_ids(&ids);
             }
             Ok(())
         });
@@ -4392,26 +4395,22 @@ async fn revoke_devices_and_hold_atomic(
     if changed && let Some(server_state) = ctx.server_state.as_ref() {
         crate::event_hub::sync_db_events_and_notify(ctx.db, &server_state.batch4_state).await;
     }
-    if persist_err.is_some() {
-        ctx.state.defer_revoked_cleanup_ids(device_ids.to_vec());
-    } else {
-        ctx.state
-            .clear_pending_expired_mobile_device_ids(device_ids);
-    }
     Ok((removed, persist_err))
 }
 
-async fn revoke_all_devices_and_hold_atomic(
-    ctx: &Batch2Context<'_>,
+async fn revoke_all_devices_and_hold_with_state(
+    db: &Arc<DeskDb>,
+    state: &Arc<Batch2State>,
+    server_state: Option<&Arc<crate::server::ServerState>>,
+    data_dir: &Path,
+    port: u16,
 ) -> Result<Option<String>, String> {
-    let db_cl = Arc::clone(ctx.db);
-    let state_cl = Arc::clone(ctx.state);
-    let dir = ctx.data_dir.to_path_buf();
-    let port = ctx.port;
-    let (removed_ids, known_ids, changed, persist_err) = tokio::task::spawn_blocking(move || {
+    let db_cl = Arc::clone(db);
+    let state_cl = Arc::clone(state);
+    let dir = data_dir.to_path_buf();
+    let (changed, persist_err) = tokio::task::spawn_blocking(move || {
         let mut held_changed = false;
         let mut persist_err: Option<String> = None;
-        let mut known_ids: Vec<String> = Vec::new();
         let res = state_cl.revoke_all_devices_with_persist_and_ids(|| -> Result<(), String> {
             let mut id_set = std::collections::BTreeSet::new();
             let net_res = read_network_json_for_update(&dir, port);
@@ -4437,26 +4436,14 @@ async fn revoke_all_devices_and_hold_atomic(
                     id_set.insert(id.clone());
                 }
             }
-            known_ids = id_set.into_iter().collect();
-            let held_known = if known_ids.is_empty() {
-                false
-            } else {
-                match db_cl.disconnect_mobile_devices_and_hold(&known_ids) {
-                    Ok(changed) => changed,
-                    Err(err) => {
-                        state_cl.record_expired_mobile_device_ids(pending_ids);
-                        return Err(format!("Failed to revoke known mobile devices: {err}"));
-                    }
-                }
-            };
-            let held_all = match db_cl.disconnect_all_mobile_devices_and_hold() {
+            let known_ids: Vec<String> = id_set.into_iter().collect();
+            held_changed = match db_cl.disconnect_all_mobile_devices_and_hold(&known_ids) {
                 Ok(changed) => changed,
                 Err(err) => {
                     state_cl.record_expired_mobile_device_ids(pending_ids);
                     return Err(format!("Failed to revoke all mobile devices: {err}"));
                 }
             };
-            held_changed = held_known || held_all;
             let update_res = net_res.and_then(|mut net| {
                 if let Some(obj) = net.as_object_mut() {
                     obj.insert("devices".to_string(), json!([]));
@@ -4465,23 +4452,33 @@ async fn revoke_all_devices_and_hold_atomic(
             });
             if let Err(err) = update_res {
                 persist_err = Some(err);
-                state_cl.record_expired_mobile_device_ids(pending_ids);
+                state_cl.defer_revoked_cleanup_ids(known_ids);
+            } else {
+                state_cl.clear_all_revoked_cleanup();
             }
             Ok(())
         });
-        res.map(|removed| (removed, known_ids, held_changed, persist_err))
+        res.map(|_| (held_changed, persist_err))
     })
     .await
     .map_err(|err| format!("Revoke all devices task failed: {err}"))??;
-    if changed && let Some(server_state) = ctx.server_state.as_ref() {
-        crate::event_hub::sync_db_events_and_notify(ctx.db, &server_state.batch4_state).await;
-    }
-    if persist_err.is_some() {
-        let mut pending = removed_ids;
-        pending.extend(known_ids);
-        ctx.state.defer_revoked_cleanup_ids(pending);
+    if changed && let Some(server_state) = server_state {
+        crate::event_hub::sync_db_events_and_notify(db, &server_state.batch4_state).await;
     }
     Ok(persist_err)
+}
+
+async fn revoke_all_devices_and_hold_atomic(
+    ctx: &Batch2Context<'_>,
+) -> Result<Option<String>, String> {
+    revoke_all_devices_and_hold_with_state(
+        ctx.db,
+        ctx.state,
+        ctx.server_state.as_ref(),
+        ctx.data_dir,
+        ctx.port,
+    )
+    .await
 }
 
 async fn revoke_conflicting_sessions(
@@ -4493,7 +4490,7 @@ async fn revoke_conflicting_sessions(
         publish_network_devices_updated(ctx, "revoked", Some(sid));
     }
     if let Some(err) = persist_err {
-        return Err(err);
+        eprintln!("network_mobile_config: deferred cleanup after key-change revoke: {err}");
     }
     Ok(session_ids.to_vec())
 }
@@ -6087,9 +6084,30 @@ mod tests {
         assert!(state.take_expired_mobile_device_ids().is_empty());
         assert!(state.take_revoked_cleanup_ids(false).contains(&expired_id));
 
+        let legacy_id = "legacy-revoke-all-ro".to_string();
+        state.record_expired_mobile_device_ids(vec![legacy_id.clone()]);
+        let revoke_ro =
+            super::revoke_all_devices_and_hold_with_state(&db, &state, None, &base, 4000).await;
+        assert!(matches!(revoke_ro, Ok(Some(_))));
+        assert!(state.take_expired_mobile_device_ids().is_empty());
+        assert!(
+            db.list_revoked_mobile_device_ids()
+                .expect("list revoked after ro revoke-all")
+                .contains(&legacy_id)
+        );
+        let backoff_after_all =
+            super::flush_expired_mobile_devices_detailed(&db, &state, &base, 4000, None, true)
+                .await;
+        assert!(matches!(backoff_after_all, Ok(false)));
+
         let mut rw = std::fs::metadata(&base).expect("stat").permissions();
         rw.set_mode(0o755);
         std::fs::set_permissions(&base, rw).expect("chmod writable");
+
+        let revoke_rw =
+            super::revoke_all_devices_and_hold_with_state(&db, &state, None, &base, 4000).await;
+        assert!(matches!(revoke_rw, Ok(None)));
+        assert!(state.take_revoked_cleanup_ids(false).is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

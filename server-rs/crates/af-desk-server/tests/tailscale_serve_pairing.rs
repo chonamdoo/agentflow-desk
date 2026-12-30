@@ -2482,6 +2482,61 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     readonly_dir.set_mode(0o555);
     fs::set_permissions(&data_dir, readonly_dir).expect("chmod readonly 2");
 
+    let (st, pair_conflict_code) = send_http_with_headers(
+        port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "scope": "mobile:standard", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let conflict_code = pair_conflict_code["code"]
+        .as_str()
+        .expect("conflict code")
+        .to_string();
+    let (st, conflict_resp) = send_http_with_headers(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        &[],
+        Some(&json!({
+            "code": conflict_code,
+            "deviceId": "virt-phone-0",
+            "deviceName": "Phone 0",
+            "platform": "ios",
+            "biometricPublicKey": "test-pub-key-conflict-ro",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "conflict_resp: {conflict_resp}");
+    assert_eq!(conflict_resp["error"]["code"], "pairing_key_changed");
+    let (st, _) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&reregistered.1),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert!(
+        !listed_device_ids(port, "/api/network")
+            .await
+            .contains(&reregistered.0)
+    );
+    assert!(
+        !listed_device_ids(port, "/api/mobile/devices")
+            .await
+            .contains(&reregistered.0)
+    );
+
     let (st, revoke_all_err) = send_http_with_headers(
         port,
         "DELETE",
@@ -2640,6 +2695,177 @@ async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write
     );
 
     srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn server_boot_defers_remote_access_cleanup_when_file_is_immutable() {
+    struct ImmutableGuard(PathBuf);
+    impl Drop for ImmutableGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("chflags")
+                .args(["nouchg"])
+                .arg(&self.0)
+                .status();
+        }
+    }
+
+    let root = temp_dir("boot-defer-immutable");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+
+    let pair_phone = |port: u16, device_id: &str| {
+        let device_id = device_id.to_string();
+        async move {
+            let (st, pair_resp) = send_http_with_headers(
+                port,
+                "POST",
+                "/api/network/mobile-pair",
+                None,
+                Some(TEST_TOKEN),
+                &[],
+                Some(&json!({ "scope": "mobile:standard", "allowLoopback": true })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let code = pair_resp["code"].as_str().expect("code").to_string();
+            let (st, ex_resp) = send_http_with_headers(
+                port,
+                "POST",
+                "/api/auth/pair/exchange",
+                None,
+                None,
+                &[],
+                Some(&json!({
+                    "code": code,
+                    "deviceId": device_id,
+                    "deviceName": device_id,
+                    "platform": "ios",
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "exchange failed: {ex_resp}");
+            (
+                ex_resp["sessionId"]
+                    .as_str()
+                    .expect("sessionId")
+                    .to_string(),
+                ex_resp["sessionToken"]
+                    .as_str()
+                    .expect("sessionToken")
+                    .to_string(),
+            )
+        }
+    };
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server 1");
+    let port = srv.port();
+    let revoked_phone = pair_phone(port, "imm-revoked").await;
+    let active_phone = pair_phone(port, "imm-active").await;
+
+    let remote_access_path = data_dir.join("remote-access.json");
+    let uchg_status = std::process::Command::new("chflags")
+        .args(["uchg"])
+        .arg(&remote_access_path)
+        .status()
+        .expect("run chflags uchg");
+    assert!(uchg_status.success(), "chflags uchg failed: {uchg_status}");
+    let _guard = ImmutableGuard(remote_access_path.clone());
+
+    let (st, revoke_err) = send_http_with_headers(
+        port,
+        "DELETE",
+        &format!("/api/network/devices/{}", revoked_phone.0),
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(revoke_err["error"]["code"], "storage_write_failed");
+
+    srv.shutdown().await;
+
+    let mut srv_opt = None;
+    for attempt in 0..20 {
+        let mut restart_cfg = test_config(&data_dir, &lock_dir);
+        restart_cfg.port = port;
+        match spawn_server(restart_cfg, None).await {
+            Ok(s) => {
+                srv_opt = Some(s);
+                break;
+            }
+            Err(err)
+                if attempt < 19
+                    && err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => {
+                panic!("boot must succeed when only remote-access.json is immutable: {err}")
+            }
+        }
+    }
+    let srv: RunningServer = srv_opt.expect("restarted server");
+    let port = srv.port();
+
+    let server_json: Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join("server.json")).expect("read server.json"),
+    )
+    .expect("parse server.json");
+    assert_eq!(server_json["port"].as_u64(), Some(u64::from(port)));
+
+    let (st, _) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&revoked_phone.1),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&active_phone.1),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for path in ["/api/network", "/api/mobile/devices"] {
+        let (st, body) =
+            send_http_with_headers(port, "GET", path, None, Some(TEST_TOKEN), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        let ids: Vec<&str> = body["devices"]
+            .as_array()
+            .expect("devices array")
+            .iter()
+            .filter_map(|d| d["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec![active_phone.0.as_str()]);
+    }
+
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(&remote_access_path).expect("read remote-access"))
+            .expect("parse remote-access");
+    assert_eq!(persisted["devices"].as_array().map(Vec::len), Some(2));
+
+    srv.shutdown().await;
+    drop(_guard);
     let _ = fs::remove_dir_all(&root);
 }
 
