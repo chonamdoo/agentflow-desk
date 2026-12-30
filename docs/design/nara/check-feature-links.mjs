@@ -843,6 +843,45 @@ try {
     await Promise.all(Array.from({ length: workers }, worker));
     if (failure) throw failure;
   };
+  const verifyFeatureMapLinks = async (entries, checkFilter = false) => {
+    const target = new URL("Nara-설정-비교.html", catalog);
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.on("pageerror", error => errors.push(error.message));
+    try {
+      for (const [screen, platform, expectedRow, expectedTitle, returnScreen] of entries) {
+        const url = new URL(target);
+        url.search = new URLSearchParams({ screen, platform, layout: "b", theme: "dark" }).toString();
+        await page.goto(url.href);
+        const link = page.locator("#featureMap");
+        await link.waitFor();
+        const href = new URL(await link.getAttribute("href"), url);
+        assert.equal(href.searchParams.get("row"), String(expectedRow), `${screen}@${platform} #featureMap row`);
+        await link.click();
+        await page.waitForURL(u => u.pathname === catalog.pathname && u.searchParams.get("row") === String(expectedRow));
+        const articles = page.locator("article");
+        assert.equal(await articles.count(), 1, `${screen}@${platform} ?row=${expectedRow} must show exactly 1 card`);
+        const text = await articles.first().innerText();
+        assert.ok(text.includes(`${expectedRow}행`) && text.includes(expectedTitle), `${screen}@${platform} row=${expectedRow} title mismatch: ${text.slice(0, 80)}`);
+        const back = articles.first().getByRole("link", { name: "동작 열기 ↗" });
+        await back.click();
+        await page.waitForURL(u => u.pathname === target.pathname && u.searchParams.get("screen") === returnScreen);
+        assert.equal(await page.locator("#screen").inputValue(), returnScreen, `${screen}@${platform} return screen`);
+      }
+      if (checkFilter) {
+        await page.goto(catalog.href);
+        await page.locator("#tabs").getByText("피처맵", { exact: true }).click();
+        const desc = await page.locator("#desc").innerText();
+        assert.ok(desc.startsWith("563행 중 524행에 시안을 연결했습니다("), `desc count: ${desc}`);
+        assert.ok(desc.includes("세부 동작 469행[462/6/1] 외 55행[46/8/1]"), `desc breakdown: ${desc}`);
+        assert.ok(desc.includes("시안 연결 2행"), `desc linked state: ${desc}`);
+        await page.locator("#q").fill("봇 메뉴");
+        assert.ok(await page.locator("article").count() >= 1, "normal text filter works");
+        assert.ok((await page.locator("article").first().innerText()).includes("봇 메뉴"));
+      }
+    } finally {
+      await page.close();
+    }
+  };
   const verifyMenus = async () => {
     const target = new URL("Nara-설정-비교.html", catalog);
     const menuSpecs = [
@@ -971,6 +1010,13 @@ try {
         }
       }
     }
+    await verifyFeatureMapLinks([
+      ["menuBot", "mac", 1006, "봇 메뉴", "menuBot"],
+      ["menuThread", "mac", 1007, "대화 메뉴", "menuThread"],
+      ["menuProject", "mac", 1008, "프로젝트 메뉴", "menuProject"],
+      ["menuMessage", "mac", 1009, "메시지 메뉴", "menuMessage"],
+      ["firstProject", "mac", 1010, "첫 프로젝트 안내", "firstProject"],
+    ], true);
     return checks;
   };
   await index.goto(new URL("index.html", import.meta.url).href);
@@ -1497,6 +1543,19 @@ try {
       await frame.getByText("새 대화를 열었어요.", { exact: true }).waitFor({ state: "attached" });
       await page.close();
     };
+    await verifyFeatureMapLinks([
+      ["onboardTools", "mac", 992, "Mac (첫 실행 온보딩)", "onboardTools"],
+      ["onboardNone", "mac", 992, "Mac (첫 실행 온보딩)", "onboardTools"],
+      ["onboardProject", "mac", 992, "Mac (첫 실행 온보딩)", "onboardTools"],
+      ["onboardChecking", "mac", 993, "Mac (도구 상태 확인)", "onboardStatusError"],
+      ["onboardStatusError", "mac", 993, "Mac (도구 상태 확인)", "onboardStatusError"],
+      ["onboardAdded", "mac", 994, "Mac (온보딩 저장 실패)", "onboardSaveError"],
+      ["onboardSaveError", "mac", 994, "Mac (온보딩 저장 실패)", "onboardSaveError"],
+      ["onboardReopen", "mac", 995, "Mac (온보딩 다시 열기)", "onboardReopen"],
+      ["onboardExtras", "web", 996, "Web (첫 실행 온보딩)", "onboardExtras"],
+      ["onboardTools", "web", 996, "Web (첫 실행 온보딩)", "onboardExtras"],
+      ["onboardTools", "mobileWeb", 996, "Web (첫 실행 온보딩)", "onboardExtras"],
+    ], true);
     await Promise.all([...Array.from({ length: 6 }, inspect), ...themes.map(journey)]);
     assert.deepEqual(errors, []);
     if (mode === "onboarding") console.log(JSON.stringify({ onboardingCases: total, journeys: 6 * themes.length, failures: [] }));

@@ -106,7 +106,7 @@ desktop['입력과 확인'].threadApprovals='대화칸 승인 목록 (45%)'
 handheld['입력과 확인'].threadApprovals='대화칸 승인 목록 (45%)'
 const onboarding={onboardTools:'도구 연결',onboardChecking:'도구 연결 · 확인 중',onboardNone:'도구 연결 · 준비된 도구 없음',onboardStatusError:'도구 연결 · 상태 확인 실패',onboardExtras:'음성과 알림 · 웹',onboardProject:'첫 프로젝트',onboardAdded:'첫 프로젝트 · 추가됨',onboardSaveError:'설정 저장 실패',onboardReopen:'설정에서 다시 열기'}
 desktop['첫 실행']=onboarding
-const featureRows={"onboardTools":991,"onboardNone":991,"onboardProject":991,"onboardChecking":992,"onboardStatusError":992,"onboardAdded":993,"onboardSaveError":993,"onboardReopen":994,"onboardExtras":995,"menuBot":1005,"menuThread":1006,"menuProject":1007,"menuMessage":1008,"firstProject":1009}
+const featureRows={"onboardTools":992,"onboardNone":992,"onboardProject":992,"onboardChecking":993,"onboardStatusError":993,"onboardAdded":994,"onboardSaveError":994,"onboardReopen":995,"onboardExtras":996,"menuBot":1006,"menuThread":1007,"menuProject":1008,"menuMessage":1009,"firstProject":1010}
 desktop['메뉴와 빈 상태']={menuBot:'봇 메뉴',menuThread:'대화 메뉴',menuProject:'프로젝트 메뉴',menuMessage:'메시지 메뉴',firstProject:'첫 프로젝트 안내'}
 handheld['메뉴와 빈 상태']={menuBot:'봇 메뉴',menuThread:'대화 메뉴',menuProject:'프로젝트 메뉴',menuMessage:'메시지 메뉴',firstProject:'첫 프로젝트 안내'}
 if(['action58','action916'].includes(params.get('screen')))params.set('screen','answerOne')
@@ -155,7 +155,7 @@ function draw(){
  const current=screenPick.value,comparable=isPhone?!mobileWeb:!!desktop['설정'][current]
  const offline=!!desktop['연결 상태'][current]
  const featureUrl=new URL('Nara-피처맵.html',location.href)
- if(featureRows[current])featureUrl.searchParams.set('row',platform.value!=='mac'&&current.startsWith('onboard')?995:featureRows[current])
+ if(featureRows[current])featureUrl.searchParams.set('row',platform.value!=='mac'&&current.startsWith('onboard')?996:featureRows[current])
  featureUrl.searchParams.set('theme',theme.value)
  $('featureMap').href=featureUrl
  $('drop').hidden=isPhone&&['offline','confirm','project','pair','check','manual','lost'].includes(current)
