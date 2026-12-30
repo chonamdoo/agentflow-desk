@@ -1,3 +1,6 @@
+#[path = "session_failover_model/voice_stt.rs"]
+mod voice_stt;
+
 use std::collections::BTreeSet;
 use std::process::ExitCode;
 
@@ -1662,6 +1665,7 @@ fn main() -> ExitCode {
     for (cfg, name, must) in session_failover_mutations() {
         ok &= check_case(name, &cfg, must, show);
     }
+    ok &= voice_stt::run_all(show);
     if ok {
         println!("결과: 기대대로");
         ExitCode::SUCCESS
@@ -1944,5 +1948,10 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn voice_stt_submodel_passes_all_invariants_and_mutations() {
+        voice_stt::assert_all_clean();
     }
 }

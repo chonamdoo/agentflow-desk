@@ -1,46 +1,72 @@
 == 모델: 세션 복수 계정 페일오버 및 새 작업 추천 격리 상태 기계 (F1~F9, s26-7 PR 2b + #2408) ==
-설계(모든 불변식 활성)                                상태    46198  전이    108149  반례 0
+설계(모든 불변식 활성)                                상태    82489  전이    221747  반례 0
 -- 변이: 지정한 성질의 반례가 나와야 한다
-mut_f2_legacy_opt_in_auto_switch 구형 autoSwitchOnLimit=true로 세션 자동 전환 허용 (#1982 위반) 상태    43237  전이     99735  반례: F2, F4
+mut_f2_legacy_opt_in_auto_switch 구형 autoSwitchOnLimit=true로 세션 자동 전환 허용 (#1982 위반) 상태    79619  전이    212684  반례: F2, F4
     기대 성질 F2: 나옴
-mut_f2_allow_untargeted_switch accountId 없는 자동 후보 선택 switch-account 허용 상태    46198  전이    113650  반례: F2
+mut_f2_allow_untargeted_switch accountId 없는 자동 후보 선택 switch-account 허용 상태    82489  전이    230871  반례: F2
     기대 성질 F2: 나옴
-mut_f2_allow_switch_enable_opt_in switch-account autoSwitchOnLimit=true 승격 허용 상태    46198  전이    111887  반례: F2
+mut_f2_allow_switch_enable_opt_in switch-account autoSwitchOnLimit=true 승격 허용 상태    82489  전이    227755  반례: F2
     기대 성질 F2: 나옴
-mut_f4_allow_switch_retry_transfer switch-account retryPrompt 원문 자동 이전 허용 상태    46198  전이    111887  반례: F4
+mut_f4_allow_switch_retry_transfer switch-account retryPrompt 원문 자동 이전 허용 상태    82489  전이    227755  반례: F4
     기대 성질 F4: 나옴
-mut_f2_failover_on_auth_error 인증 오류에서 페일오버 허용 상태    61266  전이    146026  반례: F2, F4
+mut_f2_failover_on_auth_error 인증 오류에서 페일오버 허용 상태   115472  전이    306786  반례: F2, F4
     기대 성질 F2: 나옴
-mut_f3_auto_ignore_allowlist 자동 페일오버 backupAccountIds 허용 목록 생략 상태    41989  전이     95819  반례: F2, F3, F4
+mut_f3_auto_ignore_allowlist 자동 페일오버 backupAccountIds 허용 목록 생략 상태    76445  전이    202271  반례: F2, F3, F4
     기대 성질 F2,F3: 나옴
-mut_f4_db_error_emits_false_all_limited DB 오류 시 거짓 allBackupsLimited=true 발행 상태    46198  전이    110082  반례: F4
+mut_f4_db_error_emits_false_all_limited DB 오류 시 거짓 allBackupsLimited=true 발행 상태    82489  전이    225184  반례: F4
     기대 성질 F4: 나옴
-mut_f7_omit_clear_resume_on_switch 계정 전환 시 --resume 미초기화 상태    49903  전이    115591  반례: F7
+mut_f7_omit_clear_resume_on_switch 계정 전환 시 --resume 미초기화 상태    88294  전이    232195  반례: F7
     기대 성질 F7: 나옴
-mut_f7_omit_clear_reseed_on_commit 커밋 후 session_account_reseed 미소비 상태    32087  전이     74959  반례: F7
+mut_f7_omit_clear_reseed_on_commit 커밋 후 session_account_reseed 미소비 상태    55318  전이    145744  반례: F7
     기대 성질 F7: 나옴
-mut_f7_unconditional_reseed_clear 동시 전환 시 identity 미확인 재시드 표지 삭제 상태    44271  전이    104153  반례: F7, F9
+mut_f7_unconditional_reseed_clear 동시 전환 시 identity 미확인 재시드 표지 삭제 상태    78242  전이    210943  반례: F7, F9
     기대 성질 F7: 나옴
-mut_f7_persist_failure_consumes_reseed 커밋 실패 턴이 session_account_reseed 표지를 소비 상태    54362  전이    122421  반례: F7, F9
+mut_f7_persist_failure_consumes_reseed 커밋 실패 턴이 session_account_reseed 표지를 소비 상태    96959  전이    251491  반례: F7, F9
     기대 성질 F7: 나옴
-mut_f8_retry_ignores_estop 자동 재시도가 estop·estop_epoch 변화를 무시 상태    46198  전이    108149  반례: F8
+mut_f8_retry_ignores_estop 자동 재시도가 estop·estop_epoch 변화를 무시 상태    82489  전이    221747  반례: F8
     기대 성질 F8: 나옴
-mut_f8_retry_ignores_policy_stop 자동 재시도가 scope·project 정지를 무시 상태    46198  전이    108149  반례: F8
+mut_f8_retry_ignores_policy_stop 자동 재시도가 scope·project 정지를 무시 상태    82489  전이    221747  반례: F8
     기대 성질 F8: 나옴
-mut_f9_headroom_query_has_side_effect 읽기 전용 추천 조회가 세션 생성·CLI 실행 수행 상태    46193  전이    108145  반례: F9
+mut_f9_headroom_query_has_side_effect 읽기 전용 추천 조회가 세션 생성·CLI 실행 수행 상태    82484  전이    221743  반례: F9
     기대 성질 F9: 나옴
-mut_f2_headroom_same_provider_dup 같은 제공자 복수 계정 중복 후보 등록·선택 오류 우회 상태    45422  전이    106277  반례: F2
+mut_f2_headroom_same_provider_dup 같은 제공자 복수 계정 중복 후보 등록·선택 오류 우회 상태    81713  전이    219609  반례: F2
     기대 성질 F2: 나옴
-mut_f9_headroom_includes_ineligible_provider 신원 미검증·NotTracked·만료 제공자 추천 포함 상태    45258  전이    106737  반례: F9
+mut_f9_headroom_includes_ineligible_provider 신원 미검증·NotTracked·만료 제공자 추천 포함 상태    81549  전이    220101  반례: F9
     기대 성질 F9: 나옴
-mut_f9_unapplied_headroom_overrides_request 미적용 추천이 실행 요청 변경 상태    45775  전이    107321  반례: F9
+mut_f9_unapplied_headroom_overrides_request 미적용 추천이 실행 요청 변경 상태    82066  전이    220783  반례: F9
     기대 성질 F9: 나옴
-mut_f9_headroom_mutates_committed_session 확정된 세션이 제공자 추천의 영향 받음 상태    45152  전이    106543  반례: F7, F9
+mut_f9_headroom_mutates_committed_session 확정된 세션이 제공자 추천의 영향 받음 상태    80609  전이    216257  반례: F7, F9
     기대 성질 F9: 나옴
-mut_f9_accepts_stale_headroom_selection 변경된 추천 근거를 409 없이 수락 상태    45253  전이    106723  반례: F9
+mut_f9_accepts_stale_headroom_selection 변경된 추천 근거를 409 없이 수락 상태    81544  전이    220087  반례: F9
     기대 성질 F9: 나옴
-mut_f9_headroom_session_auto_retry 추천 적용 세션 한도 오류 뒤 자동 재시도 예약 상태    48974  전이    117921  반례: F9
+mut_f9_headroom_session_auto_retry 추천 적용 세션 한도 오류 뒤 자동 재시도 예약 상태    85265  전이    232215  반례: F9
     기대 성질 F9: 나옴
-mut_f9_headroom_session_auth_retransmit 추천 적용 세션 인증 오류 뒤 대체 재전송 상태    53134  전이    127407  반례: F7, F9
+mut_f2_owner_optin_ignores_class_b_off AFDESK_B_OFF=1 상태에서 ownerAutoRotate 허용 상태    80340  전이    214757  반례: F2, F4
+    기대 성질 F2: 나옴
+mut_f2_owner_optin_allows_non_owner 비소유자 세션에서 ownerAutoRotate 허용 상태    80340  전이    214757  반례: F2, F4
+    기대 성질 F2: 나옴
+mut_f3_owner_optin_allows_billing_inactive billing_inactive 대상 계정 자동 순환 허용 상태    80547  전이    215853  반례: F3
+    기대 성질 F3: 나옴
+mut_f2_client_blocked_cascade 클라이언트 전역 차단 오류에서 세션 형제 계정 연쇄 전환 허용 상태   119741  전이    319732  반례: F2
+    기대 성질 F2: 나옴
+mut_f2_post_side_effect_in_turn_retry 부작용 발생 뒤 세션 턴 내 자동 재시도 허용 상태   119741  전이    319732  반례: F2
+    기대 성질 F2: 나옴
+mut_f9_headroom_session_auth_retransmit 추천 적용 세션 인증 오류 뒤 대체 재전송 상태    89425  전이    243549  반례: F7, F9
     기대 성질 F9: 나옴
+
+== 모델 #4732: 음성 STT 목적지 명시 및 생략 호환(V1~V8, 로컬 실패 외부 폴백 0) ==
+변경 전 기준선(voice.rs) 조합 1680  목적지 위반 108  오류 불일치 108  기대 V1·V8: 나옴
+설계(#4732 Option A, 모든 불변식 활성)       조합     1680  반례 0
+-- 변이(#4732): 지정한 성질의 반례가 나와야 한다
+mut_v1_fallback_on_unconfirmed 생략+browser·미기재·비정상 값 저장 시 외부 폴백 조합     1680  위반       108  기대 V1: 나옴
+mut_v1_fallback_on_read_error 생략+설정 읽기 오류 시 외부 폴백 조합     1680  위반        36  기대 V1: 나옴
+mut_v1_fallback_on_saved_cloud 생략+외부 저장값으로 자동 외부 전송 조합     1680  위반        72  기대 V1: 나옴
+mut_v2_fallback_on_local_fail 로컬 실패 시 외부 폴백 조합     1680  위반        96  기대 V2: 나옴
+mut_v3_skip_key_check 외부 명시 요청에서 키 부재 검사 생략 조합     1680  위반       252  기대 V3: 나옴
+mut_v5_allow_readonly mobile:readonly POST /api/stt 허용 조합     1680  위반       420  기대 V5: 나옴
+mut_v3_use_other_key 다른 제공자의 키로 폴백 조합     1680  위반       126  기대 V3: 나옴
+mut_v4_wrong_provider 명시한 곳과 다른 제공자에게 전송 조합     1680  위반       126  기대 V4: 나옴
+mut_v6_ignore_local 준비된 로컬 인식 거절 조합     1680  위반        96  기대 V6: 나옴
+mut_v7_accept_invalid 미지원 요청 수락 조합     1680  위반       252  기대 V7: 나옴
+mut_v8_swallow_read_error 조회 실패를 미지정으로 처리 조합     1680  위반        36  기대 V8: 나옴
 결과: 기대대로
