@@ -767,7 +767,14 @@ async fn noop_event_frame_advances_resume_seq_without_waking_state_watchers() {
             "payload": { "settings": { "language": "en" } },
             "ts": "2026-12-30T00:00:02.000Z"
         }]),
-        json!((16..=1015).map(tool_event).collect::<Vec<_>>()),
+        json!([{
+            "seq": 16,
+            "sessionId": null,
+            "type": "inbox.retried",
+            "payload": {},
+            "ts": "2026-12-30T00:00:03.000Z"
+        }]),
+        json!((17..=1016).map(tool_event).collect::<Vec<_>>()),
     ];
 
     let server = tokio::spawn(async move {
@@ -843,7 +850,13 @@ async fn noop_event_frame_advances_resume_seq_without_waking_state_watchers() {
     .unwrap()
     .unwrap();
 
-    for (expected_seq, wakes) in [(12, false), (14, true), (15, true), (1015, false)] {
+    for (expected_seq, wakes) in [
+        (12, false),
+        (14, true),
+        (15, true),
+        (16, true),
+        (1016, false),
+    ] {
         send_next.notify_one();
         let applied_seq = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -874,7 +887,7 @@ async fn noop_event_frame_advances_resume_seq_without_waking_state_watchers() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(subscribe["fromSeq"], 1015);
+    assert_eq!(subscribe["fromSeq"], 1016);
     handle.shutdown().await;
 }
 
