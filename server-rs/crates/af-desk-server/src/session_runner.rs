@@ -12855,7 +12855,9 @@ pub fn spawn_session_turn_with_provenance(
             }
         }
         let auto_retry_delays = resolve_session_auto_retry_delays(&state);
-        if !selection_pinned && crate::session_extensions::is_auto_retry_on(&data_dir) {
+        if !selection_pinned
+            && crate::session_extensions::auto_retry_setting(&data_dir).unwrap_or(false)
+        {
             for delay in auto_retry_delays {
                 let Some(Err(ref err)) = maybe_outcome else {
                     break;
@@ -12876,7 +12878,7 @@ pub fn spawn_session_turn_with_provenance(
                     maybe_outcome = None;
                     break;
                 }
-                if !crate::session_extensions::is_auto_retry_on(&data_dir) {
+                if !crate::session_extensions::auto_retry_setting(&data_dir).unwrap_or(false) {
                     break;
                 }
                 if has_one_shot_quotes {

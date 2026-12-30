@@ -4784,14 +4784,16 @@ pub async fn run_worktree_cleanup_tick_with_github(
     realtime: Option<Arc<Batch4State>>,
     github: &GhCli,
 ) -> usize {
-    let Ok(settings) = af_desk_db::settings::try_read_settings_json(data_dir) else {
+    let _sweep_guard = worktree_sweep_lock().lock().await;
+    let active_policy = || {
+        af_desk_db::settings::try_read_settings_json(data_dir)
+            .ok()
+            .map(|settings| read_worktrees_settings(&settings))
+            .filter(|policy| policy.cleanup)
+    };
+    let Some(wt_cfg) = active_policy() else {
         return 0;
     };
-    let wt_cfg = read_worktrees_settings(&settings);
-    if !wt_cfg.cleanup {
-        return 0;
-    }
-    let _sweep_guard = worktree_sweep_lock().lock().await;
     let cutoff_ms = now_ms.saturating_sub((wt_cfg.after_days as i64).saturating_mul(86_400_000));
     let cutoff_iso = DateTime::<Utc>::from_timestamp_millis(cutoff_ms)
         .unwrap_or_else(Utc::now)
@@ -4855,6 +4857,9 @@ pub async fn run_worktree_cleanup_tick_with_github(
                 }
                 continue;
             };
+            if active_policy() != Some(wt_cfg) {
+                return removed;
+            }
             let sid_done = sid.clone();
             let pid_done = pid.clone();
             let wt_done = wt_path.clone();

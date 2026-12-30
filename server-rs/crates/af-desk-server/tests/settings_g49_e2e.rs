@@ -688,11 +688,8 @@ async fn g49_worktrees_cleanup_and_after_days_removes_stale_clean_worktree_only(
         0
     );
     assert!(wt_stale.exists());
-    db.patch_settings_json(
-        &data_dir,
-        &json!({ "worktrees": { "cleanup": true, "afterDays": 3 } }),
-    )
-    .expect("enable cleanup");
+    fs::write(&settings, r#"{"worktrees":{"afterDays":3}}"#)
+        .expect("shorter retention, cleanup key missing");
     assert_eq!(
         run_worktree_cleanup_tick(&db, &data_dir, now_millis(), None, None).await,
         1
@@ -729,7 +726,8 @@ async fn g49_sessions_auto_retry_retries_transient_error_only_when_enabled() {
             "#!/bin/sh\necho 1 >> '{}'\nif [ ! -f '{}' ]; then\n  touch '{}'\n  if [ -f \"$0.break\" ]; then printf '{{' > '{}'; fi\n  echo '503 Service Unavailable: overloaded' >&2\n  exit 1\nfi\necho '{{\"result\":\"recovered-ok\"}}'\n",
             count_file.display(),
             state_file.display(),
-            state_file.display(),data_dir.join("settings.json").display()
+            state_file.display(),
+            data_dir.join("settings.json").display()
         ),
     )
     .expect("write fake cli");
@@ -765,7 +763,7 @@ async fn g49_sessions_auto_retry_retries_transient_error_only_when_enabled() {
                 assert_eq!(st, StatusCode::CREATED, "{created}");
                 let sid = created["session"]["id"].as_str().expect("sid");
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                loop {
+                let error = loop {
                     let (_, detail) =
                         http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
                     let turn_status = detail["turns"]
@@ -775,14 +773,14 @@ async fn g49_sessions_auto_retry_retries_transient_error_only_when_enabled() {
                         .unwrap_or("");
                     if turn_status == "failed" || turn_status == "completed" {
                         assert_eq!(turn_status, expected_status, "{text}: {detail}");
-                        break;
+                        break detail["turns"][0]["error"]["code"].clone();
                     }
                     assert!(
                         tokio::time::Instant::now() < deadline,
                         "timed out waiting for {text}: {detail}"
                     );
                     tokio::time::sleep(Duration::from_millis(25)).await;
-                }
+                };
                 assert_eq!(
                     fs::read_to_string(&count_file)
                         .expect("calls")
@@ -791,6 +789,7 @@ async fn g49_sessions_auto_retry_retries_transient_error_only_when_enabled() {
                     expected_calls,
                     "{text}"
                 );
+                error
             }
         };
 
@@ -805,15 +804,33 @@ async fn g49_sessions_auto_retry_retries_transient_error_only_when_enabled() {
         assert_eq!(status, StatusCode::OK, "{body}");
     };
     set_retry(false).await;
-    run_turn_and_wait("off", "failed", 1).await;
+    let transient = run_turn_and_wait("off", "failed", 1).await;
+    assert!(transient.is_string(), "{transient}");
     let disabled = fs::read(&settings_path).expect("disabled retry");
     let marker = root.join("fake-claude.break");
     fs::write(&marker, "").expect("break settings from provider");
-    run_turn_and_wait("broken during provider call", "failed", 1).await;
+    let broken = run_turn_and_wait("broken during provider call", "failed", 1).await;
     assert_eq!(fs::read_to_string(&settings_path).unwrap(), "{");
     fs::remove_file(&marker).unwrap();
     fs::write(&settings_path, disabled).expect("restore disabled retry");
-    run_turn_and_wait("still off", "failed", 1).await;
+    set_retry(true).await;
+    fs::remove_file(&state_file).expect("start another attempt");
+    srv.set_test_session_auto_retry_delays(Some(vec![Duration::from_millis(900)]));
+    let (cancelled, ()) = tokio::join!(
+        run_turn_and_wait("disable before retry", "failed", 1),
+        async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while !state_file.exists() {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            set_retry(false).await;
+        }
+    );
+    assert_eq!(cancelled, transient);
+    assert_eq!(broken, transient);
+    srv.set_test_session_auto_retry_delays(Some(vec![Duration::from_millis(10)]));
     set_retry(true).await;
     run_turn_and_wait("on", "completed", 2).await;
     fs::write(&settings_path, "{}").expect("missing key");

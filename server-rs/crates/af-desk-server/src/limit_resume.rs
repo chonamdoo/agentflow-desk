@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use af_desk_db::limit_resume::{LimitResumeCheck, LimitResumeReason, LimitResumeReservation};
-use af_desk_db::settings::try_read_settings_json;
 use af_desk_db::{DbError, DeskDb, read_sessions_settings};
 use af_protocol::policy::{PolicyDenyReason, StopInput};
 use chrono::Utc;
@@ -317,22 +316,18 @@ async fn authorize(
     let session_id = reservation.session_id.clone();
     let reserved_epoch = reservation.estop_epoch;
     run_db(&runtime.db, move |db| {
-        let Ok(settings) = try_read_settings_json(&data_dir) else {
-            return Ok(Err(ResumeDenial::HostHeld));
-        };
-        if !read_sessions_settings(&settings).auto_retry {
+        if !crate::session_extensions::auto_retry_setting(&data_dir)? {
             return Ok(Err(ResumeDenial::Refused(LimitResumeReason::SettingOff)));
         }
         let session = db.get_session(&session_id)?;
         if session_has_headroom_selection_confirmed(session.start_meta.as_ref()) {
             return Ok(Err(ResumeDenial::Refused(LimitResumeReason::PolicyDenied)));
         }
-        let Some(seeded) =
+        let Some(settings) =
             crate::policy_shadow::seed_provider_policy_logged(db, &data_dir, "usage_limit_retry")
         else {
             return Ok(Err(ResumeDenial::HostHeld));
         };
-        let settings = af_desk_db::settings::project_settings_for_read(&seeded);
         if !read_sessions_settings(&settings).auto_retry {
             return Ok(Err(ResumeDenial::Refused(LimitResumeReason::SettingOff)));
         }

@@ -1098,7 +1098,7 @@ async fn settings_read_error_holds_limit_resume_and_recovers_with_rechecks() {
         "{detail}"
     );
     assert_eq!(
-        detail["session"]["limitResume"]["reason"], "setting_off",
+        detail["session"]["limitResume"]["reason"], "policy_denied",
         "{detail}"
     );
     assert_eq!(
@@ -1114,11 +1114,7 @@ async fn settings_read_error_holds_limit_resume_and_recovers_with_rechecks() {
     tokio::time::sleep(QUIET).await;
     for sid in [&sid_ok, &sid_off] {
         assert_eq!(turn_statuses(&desk.detail(sid).await), ["failed"], "{sid}");
-        assert_eq!(
-            desk.limit_resume(sid).await["state"],
-            "not_scheduled",
-            "{sid}"
-        );
+        assert_eq!(desk.limit_resume(sid).await["state"], "scheduled", "{sid}");
     }
     assert_eq!(desk.turns_run(), ran);
     assert_eq!(
@@ -1153,7 +1149,7 @@ async fn settings_read_error_holds_limit_resume_and_recovers_with_rechecks() {
     desk.assert_none_resume(&[
         (
             sid_new_while_broken.as_str(),
-            "setting_off",
+            "policy_denied",
             "intake-broken",
         ),
         (sid_off.as_str(), "setting_off", "recover-off-stays-off"),
@@ -1174,6 +1170,7 @@ async fn settings_read_error_holds_limit_resume_and_recovers_with_rechecks() {
     }
     desk.limit_until(Some(in_one_hour()));
     let sid_fresh = desk.scheduled_chat(id).await;
+    fs::remove_file(&settings_path).expect("missing settings at resume");
     desk.lift_limit();
     desk.make_due(&sid_fresh, TimeDelta::minutes(1));
     desk.assert_resumes(&sid_fresh, "fresh-default-on").await;

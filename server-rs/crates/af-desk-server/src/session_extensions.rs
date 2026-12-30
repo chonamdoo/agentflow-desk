@@ -45,7 +45,7 @@ impl PendingLimitResume {
     }
 
     fn resume_at(&self, now: DateTime<Utc>) -> Result<DateTime<Utc>, LimitResumeReason> {
-        if !is_auto_retry_on(&self.data_dir) {
+        if !auto_retry_setting(&self.data_dir).map_err(|_| LimitResumeReason::PolicyDenied)? {
             return Err(LimitResumeReason::SettingOff);
         }
         if self.is_excluded {
@@ -79,14 +79,13 @@ pub fn known_reset(resets_at: Option<&str>, message: &str) -> Option<String> {
 pub fn limit_resume_view(db: &DeskDb, data_dir: &Path, session_id: &str) -> Result<Value, DbError> {
     db.limit_resume_view(
         session_id,
-        is_auto_retry_on(data_dir),
+        auto_retry_setting(data_dir).unwrap_or(true),
         crate::session_runner::next_turn_account,
     )
 }
 
-pub fn is_auto_retry_on(data_dir: &Path) -> bool {
-    try_read_settings_json(data_dir)
-        .is_ok_and(|settings| read_sessions_settings(&settings).auto_retry)
+pub fn auto_retry_setting(data_dir: &Path) -> Result<bool, DbError> {
+    try_read_settings_json(data_dir).map(|settings| read_sessions_settings(&settings).auto_retry)
 }
 
 pub trait AfAttachNotifier: Send + Sync {
