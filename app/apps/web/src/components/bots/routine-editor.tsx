@@ -1,15 +1,6 @@
 import type { RoutineSafeDryRunResult } from "@codeden/contracts";
 import { QueryClientContext } from "@tanstack/react-query";
 import { type ReactNode, useContext, useMemo, useRef, useState } from "react";
-import { isCapabilityAvailable } from "@/lib/capabilities";
-import {
-  canonicalizeTimezoneAlias,
-  cronError,
-  localTimezone,
-  nextRuns,
-  timezoneOffsetMinutes,
-  zoneObservesDst,
-} from "@/lib/cron";
 import {
   Select,
   SelectContent,
@@ -17,6 +8,16 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import {
+  canonicalizeTimezoneAlias,
+  cronError,
+  localTimezone,
+  nextRuns,
+  timezoneOffsetMinutes,
+  toIntlTimeZone,
+  zoneObservesDst,
+} from "@/lib/cron";
 import { offlineActionErrorMessage, useClientDisconnected } from "@/lib/offline-guard";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { scheduleCalendarKey } from "@/lib/schedule-calendar";
@@ -143,34 +144,8 @@ function timezoneDisplayLabel(tz: string, lang: "ko" | "en"): string {
 
 const STRICT_TIME_RE = /^([01]?\d|2[0-3]):([0-5]\d)$/;
 const UTC_OFFSET_RE = /^UTC([+-])(\d{2}):(\d{2})$/i;
-
 const MAX_INTERVAL_MINUTES = 365 * 24 * 60;
 const MAX_INTERVAL_HOURS = 365 * 24;
-
-function toIntlTimeZone(tz: string): string | null {
-  const trimmed = tz.trim();
-  if (!trimmed) return null;
-  const offsetMatch = UTC_OFFSET_RE.exec(trimmed);
-  if (offsetMatch) {
-    const hours = Number.parseInt(offsetMatch[2] ?? "0", 10);
-    const mins = Number.parseInt(offsetMatch[3] ?? "0", 10);
-    const total = hours * 60 + mins;
-    if (mins > 59 || total > 14 * 60) return null;
-    const candidate = `${offsetMatch[1]}${offsetMatch[2]}:${offsetMatch[3]}`;
-    try {
-      new Intl.DateTimeFormat("en-US", { timeZone: candidate });
-      return candidate;
-    } catch {
-      return null;
-    }
-  }
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
-    return trimmed;
-  } catch {
-    return null;
-  }
-}
 
 function isValidTimezone(tz: string): boolean {
   return toIntlTimeZone(tz) !== null;
@@ -335,8 +310,9 @@ export function RoutineDraftForm({
       mode: resolvedMode,
       timezone: normalizeRoutineTimezone(initialRoutine?.timezone, defaultTz),
       rawTimezone: initialRoutine?.timezone?.trim() ?? "",
-      timezoneRule: (initialRoutine?.timezoneRule ??
-        (mode === "create" ? "local" : "legacy")) as "legacy" | "local",
+      timezoneRule: (initialRoutine?.timezoneRule ?? (mode === "create" ? "local" : "legacy")) as
+        | "legacy"
+        | "local",
       timeOfDay: initialRoutine?.timeOfDay ?? parseCronFixedTime(initialRoutine?.cron) ?? "09:00",
       daysOfWeek:
         initialRoutine?.daysOfWeek && initialRoutine.daysOfWeek.length > 0
@@ -464,10 +440,7 @@ export function RoutineDraftForm({
 
   const tzChoices = useMemo(() => {
     const canonicalDefault = canonicalizeTimezoneAlias(defaultTz);
-    const set = new Set<string>([
-      canonicalDefault,
-      ...COMMON_TIMEZONES,
-    ]);
+    const set = new Set<string>([canonicalDefault, ...COMMON_TIMEZONES]);
     if (timezoneDraft) set.add(timezoneDraft);
     return [...set];
   }, [defaultTz, timezoneDraft]);

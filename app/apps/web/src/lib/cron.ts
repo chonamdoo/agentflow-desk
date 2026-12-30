@@ -104,7 +104,9 @@ export function describeCron(
 /** The parse error of a cron expression, or null when croner accepts it. */
 export function cronError(expression: string, timezone?: string): string | null {
   try {
-    new Cron(expression, timezone ? { timezone } : {});
+    const intlTz = timezone?.trim() ? toIntlTimeZone(timezone) : null;
+    if (timezone?.trim() && !intlTz) return `Invalid timezone: ${timezone}`;
+    new Cron(expression, intlTz ? { timezone: intlTz } : {});
     return null;
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
@@ -118,17 +120,36 @@ export function nextRuns(
   count: number,
   after?: Date,
 ): Date[] {
+  if (count <= 0) return [];
   try {
-    return new Cron(expression, timezone ? { timezone } : {}).nextRuns(count, after);
+    const intlTz = timezone?.trim() ? toIntlTimeZone(timezone) : null;
+    if (timezone?.trim() && !intlTz) return [];
+    const cron = new Cron(expression, intlTz ? { timezone: intlTz } : {});
+    if (!intlTz || isFixedIntlTimeZone(intlTz)) {
+      return cron.nextRuns(count, after);
+    }
+    const out: Date[] = [];
+    const maxChecks = Math.max(count * 8, 256);
+    let checks = 0;
+    for (const candidate of cron.enumerate(after)) {
+      checks += 1;
+      if (!isRepeatedDstSecondOccurrence(candidate, intlTz)) {
+        out.push(candidate);
+        if (out.length >= count) break;
+      }
+      if (checks >= maxChecks) break;
+    }
+    return out;
   } catch {
     return [];
   }
 }
 
 export function timezoneOffsetMinutes(timezone: string, at: Date = new Date()): number {
+  const intlTz = toIntlTimeZone(timezone) ?? timezone;
   try {
     const name = new Intl.DateTimeFormat("en-US", {
-      timeZone: timezone,
+      timeZone: intlTz,
       timeZoneName: "longOffset",
     })
       .formatToParts(at)
@@ -149,15 +170,78 @@ const TIMEZONE_ALIASES: Readonly<Record<string, string>> = {
   "Europe/Kiev": "Europe/Kyiv",
 };
 
+const OFFSET_TIMEZONE_RE = /^(?:(?:UTC|GMT)\s*)?([+-])(\d{1,2})(?::(\d{2}))?$/i;
+
+function isFixedIntlTimeZone(intlTz: string): boolean {
+  return (
+    /^[+-]\d{2}:\d{2}$/.test(intlTz) || intlTz === "UTC" || intlTz === "Etc/UTC" || intlTz === "GMT"
+  );
+}
+
+function wallClockKey(date: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const part = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}`;
+}
+
+function isRepeatedDstSecondOccurrence(date: Date, timeZone: string): boolean {
+  const curOffset = timezoneOffsetMinutes(timeZone, date);
+  const prevOffset = timezoneOffsetMinutes(timeZone, new Date(date.getTime() - 3 * 3_600_000));
+  if (curOffset >= prevOffset) return false;
+  const earlier = new Date(date.getTime() - (prevOffset - curOffset) * 60_000);
+  return wallClockKey(earlier, timeZone) === wallClockKey(date, timeZone);
+}
+
 export function canonicalizeTimezoneAlias(timezone: string): string {
   const trimmed = timezone.trim();
   return TIMEZONE_ALIASES[trimmed] ?? trimmed;
 }
 
-export function zoneObservesDst(timezone: string): boolean {
-  const jan = timezoneOffsetMinutes(timezone, new Date(Date.UTC(2026, 0, 15, 12, 0, 0)));
-  const jul = timezoneOffsetMinutes(timezone, new Date(Date.UTC(2026, 6, 15, 12, 0, 0)));
-  return jan !== jul;
+export function toIntlTimeZone(timezone: string): string | null {
+  const canonical = canonicalizeTimezoneAlias(timezone);
+  if (!canonical) return null;
+  const offsetMatch = OFFSET_TIMEZONE_RE.exec(canonical);
+  if (offsetMatch) {
+    const sign = offsetMatch[1] === "-" ? -1 : 1;
+    const hours = Number.parseInt(offsetMatch[2] ?? "0", 10);
+    const mins = Number.parseInt(offsetMatch[3] ?? "0", 10);
+    const total = sign * (hours * 60 + mins);
+    if (hours > 14 || mins > 59 || total < -720 || total > 840) return null;
+    const candidate = `${offsetMatch[1]}${pad(hours)}:${pad(mins)}`;
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: candidate });
+      return candidate;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: canonical });
+    return canonical;
+  } catch {
+    return null;
+  }
+}
+
+export function zoneObservesDst(timezone: string, at: Date = new Date()): boolean {
+  const intlTz = toIntlTimeZone(timezone);
+  if (!intlTz || isFixedIntlTimeZone(intlTz)) return false;
+  const year = at.getUTCFullYear();
+  const jan = timezoneOffsetMinutes(intlTz, new Date(Date.UTC(year, 0, 15, 12, 0, 0)));
+  for (let month = 1; month < 12; month += 1) {
+    if (timezoneOffsetMinutes(intlTz, new Date(Date.UTC(year, month, 15, 12, 0, 0))) !== jan) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** The machine's IANA timezone. */
@@ -174,12 +258,13 @@ export function timezones(): string[] {
 
 /** "Mon, Nov 10, 03:00 AM" in the given language and timezone. */
 export function formatAt(date: Date | string, lang: UiLanguage, timezone?: string): string {
+  const intlTz = timezone?.trim() ? (toIntlTimeZone(timezone) ?? undefined) : undefined;
   return new Date(date).toLocaleString(lang, {
     weekday: "short",
     day: "numeric",
     month: "short",
     hour: "2-digit",
     minute: "2-digit",
-    ...(timezone ? { timeZone: timezone } : {}),
+    ...(intlTz ? { timeZone: intlTz } : {}),
   });
 }

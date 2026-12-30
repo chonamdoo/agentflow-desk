@@ -1,8 +1,17 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SchedulePicker } from "@/components/automations/schedule-picker";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
+import {
+  cronError,
+  formatAt,
+  nextRuns,
+  timezoneOffsetMinutes,
+  toIntlTimeZone,
+  zoneObservesDst,
+} from "@/lib/cron";
 import { t } from "@/lib/i18n";
 import { fromCron, type ScheduleChoice, schedulePreview, toCron } from "@/lib/schedule";
 import { fetchScheduleCalendar } from "@/lib/schedule-calendar";
@@ -33,6 +42,115 @@ describe("human schedule choices", () => {
       expect(fromCron(cron)).toEqual(choice);
       expect(schedulePreview(cron, "UTC").summary).toBe(summary);
     }
+  });
+
+  it("normalizes UTC offsets and aliases across cron preview and SchedulePicker", () => {
+    expect(toIntlTimeZone("UTC+05:30")).toBe("+05:30");
+    expect(toIntlTimeZone("GMT-4")).toBe("-04:00");
+    expect(toIntlTimeZone("Asia/Calcutta")).toBe("Asia/Kolkata");
+    expect(toIntlTimeZone("UTC+14:01")).toBeNull();
+    expect(toIntlTimeZone("Invalid/Zone")).toBeNull();
+    expect(timezoneOffsetMinutes("UTC+05:30", new Date("2026-07-15T00:00:00Z"))).toBe(330);
+    expect(cronError("0 9 * * *", "UTC+05:30")).toBeNull();
+    expect(cronError("0 9 * * *", "UTC+14:01")).toMatch(/Invalid timezone/);
+    expect(cronError("0 9 * * *", "Invalid/Zone")).toMatch(/Invalid timezone/);
+
+    const after = new Date("2026-07-15T00:00:00Z");
+    const utcOffsetRuns = nextRuns("0 9 * * *", "UTC+05:30", 2, after).map((d) => d.toISOString());
+    const kolkataRuns = nextRuns("0 9 * * *", "Asia/Kolkata", 2, after).map((d) => d.toISOString());
+    const calcuttaRuns = nextRuns("0 9 * * *", "Asia/Calcutta", 2, after).map((d) =>
+      d.toISOString(),
+    );
+    expect(utcOffsetRuns).toEqual(["2026-07-15T03:30:00.000Z", "2026-07-16T03:30:00.000Z"]);
+    expect(kolkataRuns).toEqual(utcOffsetRuns);
+    expect(calcuttaRuns).toEqual(utcOffsetRuns);
+    expect(nextRuns("0 9 * * *", "Asia/Seoul", 2, after).map((d) => d.toISOString())).toEqual([
+      "2026-07-16T00:00:00.000Z",
+      "2026-07-17T00:00:00.000Z",
+    ]);
+    expect(formatAt(new Date("2026-07-15T03:30:00.000Z"), "ko", "UTC+05:30")).toContain("09:00");
+
+    const client = createMockClient();
+    renderWithClient(
+      createElement(SchedulePicker, {
+        trigger: {
+          type: "cron",
+          expression: "0 9 * * *",
+          timezone: "UTC+05:30",
+          timezoneRule: "local",
+        },
+        onChange: () => {},
+        projectTimezone: "Asia/Seoul",
+        showTimezoneRule: true,
+      }),
+      client,
+    );
+    const preview = screen.getByTestId("cron-preview");
+    expect(preview.textContent).not.toMatch(/Invalid time zone/i);
+    expect(preview.textContent).toContain("UTC+05:30");
+  });
+
+  it("aligns fall-back repeated occurrences and detects DST across the full year", () => {
+    expect(
+      nextRuns("30 2 * * *", "America/New_York", 2, new Date("2026-03-08T06:00:00Z")).map((d) =>
+        d.toISOString(),
+      ),
+    ).toEqual(["2026-03-08T07:00:00.000Z", "2026-03-09T06:30:00.000Z"]);
+
+    expect(
+      nextRuns("30 1 * * *", "America/New_York", 2, new Date("2026-11-01T04:30:00Z")).map((d) =>
+        d.toISOString(),
+      ),
+    ).toEqual(["2026-11-01T05:30:00.000Z", "2026-11-02T06:30:00.000Z"]);
+
+    expect(
+      nextRuns("0 * * * *", "America/New_York", 4, new Date("2026-11-01T04:30:00Z")).map((d) =>
+        d.toISOString(),
+      ),
+    ).toEqual([
+      "2026-11-01T05:00:00.000Z",
+      "2026-11-01T07:00:00.000Z",
+      "2026-11-01T08:00:00.000Z",
+      "2026-11-01T09:00:00.000Z",
+    ]);
+
+    expect(
+      nextRuns("*/15 1 * * *", "America/New_York", 5, new Date("2026-11-01T04:30:00Z")).map((d) =>
+        d.toISOString(),
+      ),
+    ).toEqual([
+      "2026-11-01T05:00:00.000Z",
+      "2026-11-01T05:15:00.000Z",
+      "2026-11-01T05:30:00.000Z",
+      "2026-11-01T05:45:00.000Z",
+      "2026-11-02T06:00:00.000Z",
+    ]);
+
+    expect(
+      nextRuns("*/15 1 * * *", "America/New_York", 2, new Date("2026-11-01T06:10:00Z")).map((d) =>
+        d.toISOString(),
+      ),
+    ).toEqual(["2026-11-02T06:00:00.000Z", "2026-11-02T06:15:00.000Z"]);
+
+    expect(
+      nextRuns("*/15 1 * * *", "Australia/Lord_Howe", 4, new Date("2026-04-04T14:25:00Z")).map(
+        (d) => d.toISOString(),
+      ),
+    ).toEqual([
+      "2026-04-04T14:30:00.000Z",
+      "2026-04-04T14:45:00.000Z",
+      "2026-04-05T14:30:00.000Z",
+      "2026-04-05T14:45:00.000Z",
+    ]);
+
+    expect(zoneObservesDst("America/New_York", new Date("2026-01-01T00:00:00Z"))).toBe(true);
+    expect(zoneObservesDst("Africa/Casablanca", new Date("2026-01-01T00:00:00Z"))).toBe(true);
+    expect(zoneObservesDst("Africa/Casablanca", new Date("2027-01-01T00:00:00Z"))).toBe(true);
+    expect(zoneObservesDst("Australia/Lord_Howe", new Date("2026-01-01T00:00:00Z"))).toBe(true);
+    expect(zoneObservesDst("Asia/Seoul", new Date("2026-01-01T00:00:00Z"))).toBe(false);
+    expect(zoneObservesDst("Asia/Kolkata", new Date("2026-01-01T00:00:00Z"))).toBe(false);
+    expect(zoneObservesDst("UTC+05:30", new Date("2026-01-01T00:00:00Z"))).toBe(false);
+    expect(zoneObservesDst("Invalid/Zone", new Date("2026-01-01T00:00:00Z"))).toBe(false);
   });
 });
 
