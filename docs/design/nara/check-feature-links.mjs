@@ -839,6 +839,136 @@ try {
     await Promise.all(Array.from({ length: workers }, worker));
     if (failure) throw failure;
   };
+  const verifyMenus = async () => {
+    const target = new URL("Nara-설정-비교.html", catalog);
+    const menuSpecs = [
+      ["menuBot", "bot", "trigger-bot", false],
+      ["menuThread", "thread", "trigger-thread", true],
+      ["menuProject", "project", "trigger-project", true],
+      ["menuMessage", "message", "trigger-message", false],
+    ];
+    const sizeMatrix = [
+      ["mac", null, "b", "400x380"],
+      ["mac", null, "b", "1440x900"],
+      ["mac", null, "b", "1920x1080"],
+      ["web", null, "b", "500x288"],
+      ["web", null, "b", "1440x900"],
+      ["web", null, "b", "1920x1080"],
+      ["phone", "web", "b", "320x480"],
+      ["phone", "web", "b", "568x320"],
+      ["phone", null, "a", "320x480"],
+    ];
+    let checks = 0;
+    for (const [platform, device, layout, size] of sizeMatrix) {
+      for (const theme of themes) {
+        const fpUrl = new URL(target);
+        const fpQ = { platform, layout, screen: "firstProject", size, theme };
+        if (device) fpQ.device = device;
+        fpUrl.search = new URLSearchParams(fpQ).toString();
+        await index.goto(fpUrl.href);
+        const fpFrame = index.frameLocator("iframe");
+        await fpFrame.locator("[data-testid=first-project-empty]").waitFor();
+        const fpCheck = await fpFrame.locator("body").evaluate(() => {
+          const side = document.querySelector(".naraMenuDemoSide");
+          const center = document.querySelector("[data-testid=first-project-empty]");
+          const sideBtns = [...side.querySelectorAll("button")].map(b => b.textContent.trim());
+          const centerText = center.innerText;
+          return {
+            sideBtns,
+            hasTitle: centerText.includes("첫 프로젝트를 추가하세요"),
+            hasBody: centerText.includes("프로젝트마다 대화와 작업이 따로 모여요."),
+            hasAdd: centerText.includes("프로젝트 추가"),
+            hasSkip: centerText.includes("프로젝트 없이 시작"),
+            overflowX: document.documentElement.scrollWidth > innerWidth + 1,
+          };
+        });
+        assert.deepEqual(fpCheck, {
+          sideBtns: ["+"],
+          hasTitle: true,
+          hasBody: true,
+          hasAdd: true,
+          hasSkip: true,
+          overflowX: false,
+        }, `firstProject ${platform}/${device || "-"}/${layout} ${size} ${theme}`);
+        checks++;
+      }
+    }
+    for (const [screen, kind, triggerId, hasDestructive] of menuSpecs) {
+      for (const [platform, device, layout, size] of sizeMatrix) {
+        for (const theme of themes) {
+          const url = new URL(target);
+          const q = { platform, layout, screen, size, theme };
+          if (device) q.device = device;
+          url.search = new URLSearchParams(q).toString();
+          await index.goto(url.href);
+          const frame = index.frameLocator("iframe");
+          const menuLoc = frame.locator(`[data-testid=popup-menu-${kind}]`);
+          await menuLoc.waitFor();
+          const m = await frame.locator("body").evaluate((_, [k, isPhone, isAndroid]) => {
+            const menu = document.querySelector(`[data-testid=popup-menu-${k}]`);
+            const mr = menu.getBoundingClientRect();
+            const items = [...menu.querySelectorAll(".naraPopupItem")];
+            const firstLeft = items[0]?.getBoundingClientRect().left ?? 0;
+            const aligned = items.every(el => Math.abs(el.getBoundingClientRect().left - firstLeft) <= 1);
+            const noIcons = menu.querySelectorAll("svg, img").length === 0;
+            const minH = isAndroid ? 48 : isPhone ? 44 : 28;
+            const rowHeightsOk = items.every(el => el.getBoundingClientRect().height >= minH - 0.5);
+            const fontOk = items.every(el => parseFloat(getComputedStyle(el).fontSize) === 14);
+            const labels = items.map(el => el.textContent.trim());
+            const lastItem = items.at(-1);
+            const lastDestructive = lastItem?.dataset?.destructive === "true";
+            const sideBadge = document.querySelector(".naraMenuDemoBadge")?.textContent?.trim() || "";
+            return {
+              inBounds: mr.left >= 0 && mr.top >= 0 && mr.right <= innerWidth + 1 && mr.bottom <= innerHeight + 1,
+              aligned,
+              noIcons,
+              rowHeightsOk,
+              fontOk,
+              labels,
+              lastDestructive,
+              hasHeader: Boolean(menu.querySelector("h1, h2, h3, header")),
+              sideBadge,
+              overflowX: document.documentElement.scrollWidth > innerWidth + 1,
+            };
+          }, [kind, platform === "phone", platform === "phone" && layout === "a"]);
+          const tag = `${screen} ${platform}/${device || "-"}/${layout} ${size} ${theme}`;
+          assert.equal(m.inBounds, true, `${tag} inBounds`);
+          assert.equal(m.aligned, true, `${tag} aligned`);
+          assert.equal(m.noIcons, true, `${tag} noIcons`);
+          assert.equal(m.rowHeightsOk, true, `${tag} rowHeights`);
+          assert.equal(m.fontOk, true, `${tag} font14`);
+          assert.equal(m.hasHeader, false, `${tag} noHeader`);
+          assert.equal(m.overflowX, false, `${tag} overflowX`);
+          assert.equal(m.sideBadge, "멈춤", `${tag} stopped badge`);
+          if (hasDestructive) assert.equal(m.lastDestructive, true, `${tag} destructive bottom`);
+          if (kind === "bot") {
+            assert.equal(m.labels.some(t => t.includes("멈추기") || t.includes("다시 켜기")), false, `${tag} no pause in bot menu`);
+          }
+          await index.keyboard.press("ArrowDown");
+          await index.keyboard.press("ArrowUp");
+          await index.keyboard.press("Escape");
+          await menuLoc.waitFor({ state: "detached" });
+          const returnedFocus = await frame.locator(`[data-testid=${triggerId}]`).evaluate(el => document.activeElement === el);
+          assert.equal(returnedFocus, true, `${tag} esc focus return`);
+          if (size === "1440x900" && theme === "dark" && platform === "mac") {
+            await frame.locator(`[data-testid=${triggerId}]`).click();
+            await menuLoc.waitFor();
+            await frame.locator(".naraPopupBackdrop").click({ position: { x: 10, y: 10 } });
+            await menuLoc.waitFor({ state: "detached" });
+            assert.equal(await frame.locator(`[data-testid=${triggerId}]`).evaluate(el => document.activeElement === el), true, `${tag} outside focus return`);
+            await frame.locator(`[data-testid=${triggerId}]`).click();
+            await menuLoc.waitFor();
+            await index.keyboard.press("ArrowDown");
+            await index.keyboard.press("Enter");
+            await menuLoc.waitFor({ state: "detached" });
+            assert.match(await frame.locator(".naraPopupStatus").innerText(), /선택함:/, `${tag} enter selects`);
+          }
+          checks++;
+        }
+      }
+    }
+    return checks;
+  };
   await index.goto(new URL("index.html", import.meta.url).href);
   await index.waitForURL(catalog.href);
   let dimensions;
@@ -1261,7 +1391,7 @@ try {
       ...[...shots, ...steps, ...details].map(row => row[4]),
       ...map.map(row => row[7]).filter(Boolean),
     ]);
-    assert.equal(routes.length, 1712 + 513);
+    assert.equal(routes.length, 1717 + 513);
     const target = new URL("Nara-설정-비교.html", catalog);
     const previews = new Map();
     for (const href of routes) {
@@ -1542,6 +1672,30 @@ try {
       targetVisible: await entries.filter({ hasText: "894행" }).isVisible(),
       errors: errors.length,
     }));
+  } else if (hasFocusedTarget && query === "menus") {
+    try {
+      const checks = await verifyMenus();
+      assert.deepEqual(errors, []);
+      console.log(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: "menus",
+        themes,
+        executedRuns: checks,
+        skipped: ["sizes", "routes", "unrelated-screens"],
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [],
+      }));
+    } catch (error) {
+      console.error(JSON.stringify({
+        scope: "focused-screen",
+        fullCheckPassed: false,
+        target: "menus",
+        elapsedMs: Math.round(performance.now() - startedAt),
+        failures: [summarizeError(error)],
+      }));
+      process.exitCode = 1;
+    }
   } else if (hasFocusedTarget) {
     let selectedEntries = 0;
     let selectedRuns = 0;
@@ -1712,7 +1866,7 @@ try {
     }
     const ids = new Set(screens.map(([id]) => id));
     assert.equal(ids.size, screens.length);
-    assert.equal(screens.length, 1712);
+    assert.equal(screens.length, 1717);
     for (const [id, address] of screens) {
       const route = new URL(address, catalog);
       assert.equal(route.pathname, new URL("Nara-설정-비교.html", catalog).pathname, id);
@@ -2739,6 +2893,7 @@ try {
     for (const [key, count] of Object.entries(actionChecks)) {
       assert.ok(count >= 2, `${key} 검증이 두 테마에서 실행되지 않았습니다: ${count}`);
     }
+    if (!mode) await verifyMenus();
     assert.deepEqual(errors, []);
     const checks = { rows: seen.size, links: jobs.length, screens: ids.size, requests: requestsCount, coverage: coverage.length, features: features.length, actionChecks };
     console.log(JSON.stringify(mode === "focused" ? { checks, failures: [] } : { ...checks, dimensions }));
