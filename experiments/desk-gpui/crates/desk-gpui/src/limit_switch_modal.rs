@@ -315,7 +315,7 @@ pub struct LimitSwitchModal {
     connection: u64,
     inbox: LimitSwitchInbox,
     focus: FocusHandle,
-    previous_focus: Option<FocusHandle>,
+    pub(crate) previous_focus: Option<FocusHandle>,
     pending_focus: bool,
     scroll: ScrollHandle,
 }

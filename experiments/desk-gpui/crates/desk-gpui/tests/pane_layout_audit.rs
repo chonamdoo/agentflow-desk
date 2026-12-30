@@ -82,7 +82,7 @@ use crate::task_pane::{
     BotSidebarItem, ProjectSidebarItem, ProjectTaskSidebarItem, RoomSidebarItem, SidebarCallbacks,
     SidebarSelection, TaskListPane, TaskSessionItem,
 };
-use crate::theme::{ThemeMode, ThemePalette, sidebar_scroll};
+use crate::theme::{ThemeMode, ThemePalette, sidebar_scroll, space};
 use crate::thread_pane::{
     ThreadItemView, ThreadPane, ThreadRoleKind, WORK_ITEMS_LIST_MAX_H_PX,
     thread_list_has_top_overflow,
@@ -4393,11 +4393,106 @@ fn sidebar_offscreen_fixture(pane: &mut TaskListPane) {
     pane.general_sessions_section_collapsed = true;
 }
 
+#[cfg(not(feature = "gallery-observe"))]
+fn press_and_release(_: &mut Window, _: &mut App, _: gpui::Point<Pixels>) {
+    panic!("pane_layout_audit requires gallery-observe for pointer input")
+}
+
+#[cfg(feature = "gallery-observe")]
+fn press_and_release(win: &mut Window, cx: &mut App, position: gpui::Point<Pixels>) {
+    use gpui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+    };
+    let modifiers = Modifiers::default();
+    win.observe_dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers,
+        }),
+        cx,
+    );
+    win.observe_dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    win.observe_dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        }),
+        cx,
+    );
+}
+
+struct SidebarHost {
+    pane: Entity<TaskListPane>,
+    outside: gpui::FocusHandle,
+}
+
+impl Render for SidebarHost {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let menu = self.pane.update(cx, |pane, cx| {
+            let palette = ThemePalette::for_mode(pane.theme_mode);
+            pane.render_sidebar_context_menu(palette, window, cx)
+        });
+        div()
+            .size_full()
+            .child(self.pane.clone())
+            .child(div().track_focus(&self.outside))
+            .children(menu)
+    }
+}
+
 struct SidebarBuilt {
     blocks: Vec<(usize, Bounds<Pixels>)>,
     offset: Pixels,
     max_offset: Pixels,
     view: Bounds<Pixels>,
+}
+
+impl SidebarBuilt {
+    fn header(&self, pane: &Entity<TaskListPane>, project_id: &str, cx: &App) -> Bounds<Pixels> {
+        let projects = &pane.read(cx).projects;
+        let ix = projects.iter().position(|p| p.id == project_id).unwrap();
+        let empty = projects.iter().position(|p| p.tasks.is_empty()).unwrap();
+        Bounds::new(
+            self.blocks[ix].1.origin,
+            size(self.view.size.width, self.blocks[empty].1.size.height),
+        )
+    }
+
+    fn task_row(
+        &self,
+        pane: &Entity<TaskListPane>,
+        project_id: &str,
+        row: usize,
+        cx: &App,
+    ) -> Bounds<Pixels> {
+        let project = &pane.read(cx).projects;
+        let ix = project.iter().position(|p| p.id == project_id).unwrap();
+        let header = self.header(pane, project_id, cx);
+        let rows = project[ix].tasks.len() as f32;
+        let gap = px(space::S0_5U);
+        let top = header.bottom() + gap * 2.0;
+        let bottom = self.blocks[ix].1.bottom() - px(space::S1U);
+        let height = (bottom + gap - top) / rows - gap;
+        Bounds::new(
+            point(
+                header.left() + px(space::S6U),
+                top + (height + gap) * row as f32,
+            ),
+            size(header.size.width / 2.0, height),
+        )
+    }
 }
 
 fn sidebar_built(pane: &Entity<TaskListPane>, cx: &App) -> SidebarBuilt {
@@ -4461,8 +4556,30 @@ fn check_sidebar_offscreen_projects(
     failures: &mut Vec<String>,
 ) {
     let probe = new_probe();
-    let pane = new_sidebar_scroll_pane(cx, theme, &probe, sidebar_offscreen_fixture);
-    let root = pane.clone();
+    let clicked = Arc::new(Mutex::new(String::new()));
+    let record = || -> Arc<dyn Fn(String) + Send + Sync> {
+        let clicked = Arc::clone(&clicked);
+        Arc::new(move |id| *clicked.lock().expect("clicked") = id)
+    };
+    let mut callbacks = sidebar_scroll_callbacks();
+    callbacks.on_select_project = record();
+    callbacks.on_select_room = record();
+    callbacks.on_select_bot = record();
+    let on_task = record();
+    callbacks.on_select_project_task = Arc::new(move |_, id| on_task(id.unwrap_or_default()));
+    let pane = cx.new(|cx| {
+        let mut pane = TaskListPane::new(cx, callbacks);
+        pane.theme_mode = theme;
+        pane.layout_probe = Some(Arc::clone(&probe));
+        pane.external_context_menu = true;
+        sidebar_offscreen_fixture(&mut pane);
+        pane
+    });
+    let outside = cx.focus_handle();
+    let root = cx.new(|_| SidebarHost {
+        pane: pane.clone(),
+        outside: outside.clone(),
+    });
     let host: gpui::AnyWindowHandle = cx
         .open_window(
             WindowOptions {
@@ -4487,6 +4604,7 @@ fn check_sidebar_offscreen_projects(
         };
         draws(4, cx);
         let max_offset = px_f(pane.read(cx).sidebar_scroll.max_offset().height);
+        let mut target_failures = Vec::new();
         let mut check = |case: &str,
                          offset: f32,
                          expect_partial: bool,
@@ -4502,6 +4620,18 @@ fn check_sidebar_offscreen_projects(
             let full = sidebar_built(&pane, cx);
             let case = format!("{size} {case}");
             compare_sidebar_with_full_build(&case, expect_partial, &shown, &full, failures);
+            full
+        };
+        let mut in_view = |case: &str, row: Bounds<Pixels>, view: Bounds<Pixels>| {
+            println!("[sidebar_offscreen] {size} {case}: row {row:?} in {view:?}");
+            if row.size.height < px(10.0)
+                || row.top() < view.top() - px(1.0)
+                || row.bottom() > view.bottom() + px(1.0)
+            {
+                target_failures.push(format!(
+                    "sidebar_offscreen {size} {case}: row {row:?} is outside {view:?}"
+                ));
+            }
         };
         let scroll_to = |offset: f32| {
             move |pane: &mut TaskListPane, _: &mut Context<TaskListPane>| {
@@ -4619,7 +4749,7 @@ fn check_sidebar_offscreen_projects(
             cx,
         );
         check("past the start", 0.0, true, &scroll_to(1600.0), cx);
-        check(
+        let full = check(
             "after a reveal",
             -6000.0,
             true,
@@ -4629,27 +4759,107 @@ fn check_sidebar_offscreen_projects(
             },
             cx,
         );
-        check(
+        in_view(
+            "revealed task",
+            full.task_row(&pane, "p17", 0, cx),
+            full.view,
+        );
+        let full = check(
             "after a restored session",
             -6000.0,
             true,
             &|pane, cx| assert!(pane.show_session("s-17-1", cx)),
             cx,
         );
-        check(
+        in_view(
+            "restored task",
+            full.task_row(&pane, "p17", 1, cx),
+            full.view,
+        );
+        let full = check(
             "after choosing a session not listed yet",
             -6000.0,
             true,
             &|pane, _| pane.active_session_id = Some("late".to_string()),
             cx,
         );
-        check(
+        in_view(
+            "project of a late task",
+            full.header(&pane, "p17", cx),
+            full.view,
+        );
+        let full = check(
             "after the session arrived",
             -6000.0,
             false,
             &|pane, _| {
                 let project = pane.projects.iter_mut().find(|p| p.id == "p17").unwrap();
                 project.tasks[2].session_id = Some("late".to_string());
+            },
+            cx,
+        );
+        in_view("late task", full.task_row(&pane, "p17", 2, cx), full.view);
+        let pin = |pane: &mut TaskListPane, pinned: bool| {
+            let session = pane.sessions.iter_mut().find(|s| s.id == "s-17-3").unwrap();
+            session.pinned_at = pinned.then(|| "2026-12-28T12:00:00Z".to_string());
+        };
+        pane.update(cx, |pane, _| {
+            pane.pending_archiving_session_ids.clear();
+            pin(pane, true);
+        });
+        check(
+            "after showing a pinned session",
+            -6000.0,
+            true,
+            &|pane, cx| assert!(pane.show_session("s-17-3", cx)),
+            cx,
+        );
+        let full = check(
+            "after the shown session was unpinned",
+            -6000.0,
+            false,
+            &|pane, _| pin(pane, false),
+            cx,
+        );
+        in_view(
+            "unpinned task",
+            full.task_row(&pane, "p17", 3, cx),
+            full.view,
+        );
+        check(
+            "after choosing a room in a closed section",
+            -6000.0,
+            true,
+            &|pane, _| pane.active_selection = SidebarSelection::Room("r0".to_string()),
+            cx,
+        );
+        let full = check(
+            "after the room section opened",
+            -6000.0,
+            false,
+            &|pane, _| pane.rooms_section_collapsed = false,
+            cx,
+        );
+        let room = probe.lock().expect("probe")["sidebar-room-0"];
+        in_view("revealed room", room, full.view);
+        pane.update(cx, |pane, _| pane.rooms_overflow_expanded = false);
+        check(
+            "active room past the limit",
+            -2400.0,
+            height > 820.0,
+            &|pane, _| pane.rooms.rotate_left(1),
+            cx,
+        );
+        check(
+            "projects under pinned names",
+            -2400.0,
+            false,
+            &|pane, _| {
+                for session in &mut pane.sessions {
+                    if session.pinned_at.is_some() {
+                        session.project_id = Some("p1".to_string());
+                    }
+                }
             },
             cx,
         );
@@ -4675,41 +4885,153 @@ fn check_sidebar_offscreen_projects(
             let shown = pane.project_window.built_probe.borrow()[1].0;
             pane.project_window.stretch_saved(shown, px(80.0));
         });
-        recovers("taller pinned rows", &|pane| {
-            for session in &mut pane.sessions {
-                if session.pinned_at.is_some() {
-                    session.project_id = Some("p1".to_string());
-                }
-            }
+        recovers("taller room rows", &|pane| {
+            pane.rooms[0].name = "첫 줄\n둘째 줄\n셋째 줄".to_string();
         });
         recovers("jump during layout", &|pane| {
             pane.sidebar_scroll.scroll_to_bottom();
         });
+        recovers("jump up during layout", &|pane| {
+            pane.sidebar_scroll.scroll_to_item(0);
+        });
+        failures.append(&mut target_failures);
     })
     .expect("sidebar checks");
     host.update(cx, |_, window, cx| {
         let built = |cx: &App| pane.read(cx).project_window.built_probe.borrow().len();
-        let before = built(cx);
-        window.focus_next();
-        window.draw(cx).clear();
-        let inside = built(cx);
-        let first = window.focused(cx);
-        let mut stops = 0;
-        while stops < 1000 {
-            window.focus_next();
-            stops += 1;
-            if window.focused(cx) == first {
-                break;
+        let draw = |count: usize, window: &mut Window, cx: &mut App| {
+            for _ in 0..count {
+                window.draw(cx).clear();
+            }
+            built(cx)
+        };
+        let in_sidebar = |window: &Window, cx: &App| {
+            let pane = &pane.read(cx).focus_handle;
+            !pane.is_focused(window) && pane.contains_focused(window, cx)
+        };
+        let size = format!("{width:.0}x{height:.0} {theme:?}");
+        for (target, id) in [("task", "s-17-0"), ("project", "p17"), ("room", "r1"), ("bot", "b0")] {
+            window.blur();
+            pane.update(cx, |pane, _| {
+                pane.sidebar_scroll.set_offset(point(px(0.0), px(0.0)));
+                pane.pinned_section_collapsed = true;
+            });
+            draw(3, window, cx);
+            pane.read(cx).project_window.forget();
+            draw(1, window, cx);
+            let full = sidebar_built(&pane, cx);
+            let row = match target {
+                "task" => full.task_row(&pane, "p17", 0, cx),
+                "project" => full.header(&pane, "p17", cx),
+                "room" => probe.lock().expect("probe")["sidebar-room-0"],
+                _ => probe.lock().expect("probe")["sidebar-bot-0"],
+            };
+            let scroll = (full.view.center().y - row.center().y).min(px(0.0));
+            pane.read(cx).sidebar_scroll.set_offset(point(px(0.0), scroll));
+            draw(2, window, cx);
+            let before = built(cx);
+            let scrolled = pane.read(cx).sidebar_scroll.offset().y;
+            press_and_release(window, cx, row.center() + point(px(0.0), scrolled));
+            let chosen = std::mem::take(&mut *clicked.lock().expect("clicked"));
+            let after = draw(3, window, cx);
+            let kept = in_sidebar(window, cx);
+            let on_pane = pane.read(cx).focus_handle.is_focused(window);
+            println!(
+                "[sidebar_offscreen] {size} click {target}: built {before} -> {after}, row keeps focus {kept}, pane has focus {on_pane}, chose {chosen}"
+            );
+            if chosen != id
+                || kept
+                || before >= OFFSCREEN_PROJECT_COUNT || after >= OFFSCREEN_PROJECT_COUNT {
+                failures.push(format!(
+                    "sidebar_offscreen {size} click {target}: built {before} -> {after}, row keeps focus {kept}, chose {chosen}"
+                ));
             }
         }
+
+        window.blur();
+        pane.read(cx)
+            .sidebar_scroll
+            .set_offset(point(px(0.0), px(0.0)));
+        let before = draw(3, window, cx);
+        window.focus_next();
+        let inside = draw(1, window, cx);
+        let stops = |window: &mut Window, cx: &mut App| {
+            let first = window.focused(cx);
+            let mut stops = Vec::new();
+            while stops.len() < 1000 {
+                stops.push(window.focused(cx));
+                window.focus_next();
+                if window.focused(cx) == first {
+                    break;
+                }
+            }
+            stops
+        };
+        let order = stops(window, cx);
+        pane.read(cx).project_window.forget();
+        draw(1, window, cx);
+        let full_order = stops(window, cx);
         let rows: usize = pane.read(cx).projects.iter().map(|p| p.tasks.len()).sum();
         println!(
-            "[sidebar_offscreen] focus: built {before} -> {inside}, stops {stops}, rows {rows}"
+            "[sidebar_offscreen] {size} focus: built {before} -> {inside}, stops {}, rows {rows}",
+            order.len()
         );
-        if before >= OFFSCREEN_PROJECT_COUNT || inside != OFFSCREEN_PROJECT_COUNT || stops < rows {
+        if before >= OFFSCREEN_PROJECT_COUNT
+            || inside != OFFSCREEN_PROJECT_COUNT
+            || order.len() < rows
+            || order != full_order
+        {
             failures.push(format!(
-                "sidebar_offscreen focus: built {before} -> {inside}, stops {stops}, rows {rows}"
+                "sidebar_offscreen {size} focus: built {before} -> {inside}, stops {} and {} in a full build, rows {rows}",
+                order.len(),
+                full_order.len()
             ));
+        }
+
+        for case in ["bot menu", "settings stand-in"] {
+            window.blur();
+            draw(2, window, cx);
+            window.focus_next();
+            draw(1, window, cx);
+            let order = stops(window, cx);
+            let far = order.len() * 3 / 4;
+            let row = order[far].clone().expect("far row");
+            row.focus(window);
+            draw(2, window, cx);
+            let held = if case == "bot menu" {
+                pane.update(cx, |pane, cx| {
+                    pane.open_bot_context_menu(
+                        "b0".to_string(),
+                        point(px(40.0), px(40.0)),
+                        window,
+                        cx,
+                    );
+                });
+                let held = draw(3, window, cx);
+                window.dispatch_keystroke(gpui::Keystroke::parse("escape").expect("escape"), cx);
+                held
+            } else {
+                pane.update(cx, |pane, _| pane.return_focus_held = true);
+                outside.focus(window);
+                let held = draw(3, window, cx);
+                pane.update(cx, |pane, _| pane.return_focus_held = false);
+                row.focus(window);
+                held
+            };
+            draw(2, window, cx);
+            let back = window.focused(cx).as_ref() == Some(&row) && in_sidebar(window, cx);
+            window.focus_next();
+            let next = window.focused(cx) == order[(far + 1) % order.len()];
+            outside.focus(window);
+            let left = draw(2, window, cx);
+            println!(
+                "[sidebar_offscreen] {size} {case}: built {held} while open, {left} after leaving, focus back {back}, next stop {next}"
+            );
+            if !back || !next || left >= OFFSCREEN_PROJECT_COUNT {
+                failures.push(format!(
+                    "sidebar_offscreen {size} {case}: built {held} while open, {left} after leaving, focus back {back}, next stop {next}"
+                ));
+            }
         }
         window.remove_window();
     })
@@ -8571,45 +8893,6 @@ fn measure_bot_controls(
             ];
             pane
         })
-    };
-
-    #[cfg(not(feature = "gallery-observe"))]
-    let press_and_release = |_: &mut Window, _: &mut App, _: gpui::Point<Pixels>| {
-        panic!("pane_layout_audit requires gallery-observe for pointer input")
-    };
-    #[cfg(feature = "gallery-observe")]
-    let press_and_release = |win: &mut Window, cx: &mut App, position: gpui::Point<Pixels>| {
-        use gpui::{
-            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
-        };
-        let modifiers = Modifiers::default();
-        win.observe_dispatch_event(
-            PlatformInput::MouseMove(MouseMoveEvent {
-                position,
-                pressed_button: None,
-                modifiers,
-            }),
-            cx,
-        );
-        win.observe_dispatch_event(
-            PlatformInput::MouseDown(MouseDownEvent {
-                button: MouseButton::Left,
-                position,
-                modifiers,
-                click_count: 1,
-                first_mouse: false,
-            }),
-            cx,
-        );
-        win.observe_dispatch_event(
-            PlatformInput::MouseUp(MouseUpEvent {
-                button: MouseButton::Left,
-                position,
-                modifiers,
-                click_count: 1,
-            }),
-            cx,
-        );
     };
 
     let selected_bots = Arc::new(Mutex::new(Vec::<String>::new()));

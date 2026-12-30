@@ -36,7 +36,7 @@ mod project_window;
 
 actions!(desk_tasks, [TaskFilterPaste]);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SidebarSelection {
     None,
     Home,
@@ -868,6 +868,8 @@ pub struct TaskListPane {
     known_pinned_session_ids: BTreeSet<String>,
     sidebar_context_menu: Option<SidebarContextMenu>,
     pub external_context_menu: bool,
+    pub(crate) return_focus_held: bool,
+    row_focus_kept: bool,
     sidebar_context_menu_focus: FocusHandle,
     sidebar_context_menu_return_focus: Option<FocusHandle>,
     sidebar_context_menu_scroll: ScrollHandle,
@@ -951,6 +953,8 @@ impl TaskListPane {
             known_pinned_session_ids: BTreeSet::new(),
             sidebar_context_menu: None,
             external_context_menu: false,
+            return_focus_held: false,
+            row_focus_kept: false,
             sidebar_context_menu_focus: cx.focus_handle(),
             sidebar_context_menu_return_focus: None,
             sidebar_context_menu_scroll: ScrollHandle::new(),
@@ -1510,8 +1514,24 @@ impl TaskListPane {
                 .is_some_and(|session| self.is_session_item_pin_eligible(session))
     }
 
+    fn pinned_project_name(&self, session: &TaskSessionItem) -> Option<&str> {
+        let project_id = session.project_id.as_deref()?;
+        let project = self.projects.iter().find(|p| p.id == project_id)?;
+        Some(&project.name)
+    }
+
+    fn active_room_past_limit(&self, room_preview_limit: usize) -> Option<bool> {
+        let SidebarSelection::Room(id) = &self.active_selection else {
+            return None;
+        };
+        let place = self.rooms.iter().position(|r| &r.room_id == id)?;
+        Some(place >= room_preview_limit)
+    }
+
     fn project_geometry_key(
         &self,
+        waiting_targets: impl Hash,
+        pinned_sessions: &[TaskSessionItem],
         pinned_session_ids: &HashSet<String>,
         session_by_id: &HashMap<&str, &TaskSessionItem>,
         projectless_count: usize,
@@ -1519,10 +1539,10 @@ impl TaskListPane {
     ) -> u64 {
         let mut key = DefaultHasher::new();
         let density = sidebar_density_for_viewport(window.viewport_size().height.into());
-        let selected_room = match &self.active_selection {
-            SidebarSelection::Room(id) => Some(id),
-            _ => None,
-        };
+        let pinned_project_names = pinned_sessions
+            .iter()
+            .filter(|s| self.pinned_project_name(s).is_some())
+            .count();
         (
             window.scale_factor().to_bits(),
             f32::from(window.rem_size()).to_bits(),
@@ -1533,10 +1553,13 @@ impl TaskListPane {
         )
             .hash(&mut key);
         (
-            (pinned_session_ids.len(), self.pinned_section_collapsed),
+            waiting_targets,
+            (pinned_sessions.len(), self.pinned_section_collapsed),
+            pinned_project_names,
             self.bots.len(),
             (self.rooms.len(), self.rooms_section_collapsed),
-            (self.rooms_overflow_expanded, selected_room),
+            self.rooms_overflow_expanded,
+            self.active_room_past_limit(density.room_preview_limit),
             (projectless_count, self.general_sessions_section_collapsed),
         )
             .hash(&mut key);
@@ -2466,6 +2489,9 @@ impl TaskListPane {
         subscription: Option<crate::subscription_rail::SubscriptionFooter>,
     ) -> impl IntoElement + use<> {
         let is_focused = self.focus_handle.is_focused(window);
+        let return_focus_held = self.return_focus_held || self.sidebar_context_menu.is_some();
+        self.row_focus_kept = (self.row_focus_kept && return_focus_held)
+            || (!is_focused && self.focus_handle.contains_focused(window, cx));
         let palette = ThemePalette::for_mode(self.theme_mode);
         let query = self.filter_composer.text().trim().to_ascii_lowercase();
         let has_query = !query.is_empty();
@@ -3038,12 +3064,7 @@ impl TaskListPane {
                 for (ix, session) in pinned_sessions.iter().enumerate() {
                     let is_active = active_sid == Some(session.id.as_str());
                     let is_unread = self.unread_session_ids.contains(&session.id) && !is_active;
-                    let project_subtitle = session.project_id.as_deref().and_then(|pid| {
-                        self.projects
-                            .iter()
-                            .find(|p| p.id == pid)
-                            .map(|p| p.name.clone())
-                    });
+                    let project_subtitle = self.pinned_project_name(session).map(str::to_string);
                     let sid = session.id.clone();
                     let sid_pin = session.id.clone();
                     let sid_pin_key = session.id.clone();
@@ -3498,16 +3519,8 @@ impl TaskListPane {
                             .child("열린 그룹 대화가 없습니다"),
                     );
                 } else {
-                    let active_room_past_limit = matches!(
-                        &self.active_selection,
-                        SidebarSelection::Room(id)
-                            if self
-                                .rooms
-                                .iter()
-                                .position(|r| &r.room_id == id)
-                                .is_some_and(|idx| idx >= density.room_preview_limit)
-                    );
-                    let rooms_expanded = self.rooms_overflow_expanded || active_room_past_limit;
+                    let rooms_expanded = self.rooms_overflow_expanded
+                        || self.active_room_past_limit(density.room_preview_limit) == Some(true);
                     let (visible_rooms, hidden_rooms) = visible_sidebar_section_items(
                         &self.rooms,
                         density.room_preview_limit,
@@ -3665,25 +3678,33 @@ impl TaskListPane {
         if !self.projects_section_collapsed && !self.projects.is_empty() {
             let active_sid = self.active_session_id.clone();
             let active_draft_pid = self.active_draft_project_id.clone();
-            let shown_pending = self.shown_session.as_ref().is_some_and(|s| !s.scrolled);
+            let waiting_session = self
+                .shown_session
+                .as_ref()
+                .filter(|shown| !shown.scrolled)
+                .map(|shown| shown.id.clone());
+            let waiting_selection = (reveal.needed && reveal.fallback_needed)
+                .then(|| self.sidebar_reveal_key())
+                .flatten();
             let geometry_key = (self.projects.len() > project_window::MIN_PROJECTS).then(|| {
                 self.project_geometry_key(
+                    (&waiting_session, &waiting_selection),
+                    &pinned_sessions,
                     &pinned_session_ids,
                     &session_by_id,
                     projectless_sessions.len(),
                     window,
                 )
             });
-            let build_all = shown_pending
-                || (reveal.needed && reveal.fallback_needed)
-                || (!is_focused && self.focus_handle.contains_focused(window, cx));
-            let near_view = geometry_key.filter(|_| !build_all).and_then(|key| {
-                self.project_window.near_view(
-                    key,
-                    &self.sidebar_scroll,
-                    window.viewport_size().height,
-                )
-            });
+            let near_view = geometry_key
+                .filter(|_| !self.row_focus_kept)
+                .and_then(|key| {
+                    self.project_window.near_view(
+                        key,
+                        &self.sidebar_scroll,
+                        window.viewport_size().height,
+                    )
+                });
             let indexes = near_view
                 .as_ref()
                 .map_or(0..self.projects.len(), |near| near.indexes.clone());
@@ -3862,7 +3883,10 @@ impl TaskListPane {
                 }
                 blocks.push(block);
             }
-            let revealing = shown_pending || reveal.emitted.get() || reveal.fallback_emitted.get();
+            let session_revealed = waiting_session.is_some()
+                && self.shown_session.as_ref().is_some_and(|s| s.scrolled);
+            let revealing =
+                session_revealed || reveal.emitted.get() || reveal.fallback_emitted.get();
             flat_nav = if geometry_key.is_some() {
                 flat_nav.child(self.project_window.list(
                     near_view,
