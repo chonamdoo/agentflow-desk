@@ -1,4 +1,4 @@
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
@@ -15,7 +15,7 @@ async function openAddProjectDialog(
 ): Promise<import("@playwright/test").Locator> {
   await page.goto(server.launchUrl);
   await expect(page).toHaveURL(/\/setup$/);
-  await page.getByRole("button", { name: /Skip setup|설정 건너뛰기/ }).click();
+  await page.getByRole("button", { name: /Skip setup|건너뛰기/ }).click();
   await page
     .getByRole("button", { name: /Add project|프로젝트 추가/ })
     .first()
@@ -122,6 +122,67 @@ test.describe("project-add tools.lock.json remediation", () => {
       expect(projectsAfter.ok()).toBe(true);
       const list = (await projectsAfter.json()) as Array<{ id: string; path: string }>;
       expect(list.some((p) => p.id === "proj-demo-repo" && p.path === server.repo)).toBe(true);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("keeps the project added during setup when saving fails and opens it after a retry", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const server = await startE2eServer({
+      builtin: true,
+      useAfStub: true,
+      env: (base, env) => {
+        const bin = join(base, "setup-bin");
+        mkdirSync(bin, { recursive: true });
+        writeFileSync(
+          join(bin, "codex"),
+          '#!/bin/sh\nif [ "$1" = login ]; then echo "Logged in using ChatGPT"; else echo codex-cli 0.160.0; fi\n',
+          { mode: 0o755 },
+        );
+        return {
+          ...buildSanitizedEnv(base, env),
+          AFDESK_TEST: "1",
+          AFDESK_ISOLATED_BIN_DIR: bin,
+          AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
+        };
+      },
+    });
+    try {
+      installProjectionWritingAfStub(server);
+      let saves = 0;
+      await page.route("**/api/setup/complete", (route) => {
+        saves += 1;
+        return saves === 1 ? route.abort() : route.continue();
+      });
+      await page.goto(server.launchUrl);
+      const primary = page.getByTestId("setup-primary");
+      await expect(primary).toBeEnabled({ timeout: 60_000 });
+      await primary.click();
+      await expect(page.getByTestId("setup-voice-list")).toBeVisible();
+      await primary.click();
+      await expect(page.getByTestId("setup-project")).toBeVisible();
+      await primary.click();
+      const dialog = page.getByRole("dialog");
+      const folderInput = dialog.getByLabel(/^(Folder path|폴더 경로)$/);
+      await folderInput.fill(server.repo);
+      await folderInput.press("Enter");
+      await dialog.getByTestId("add-project-submit").click();
+
+      await expect(page.getByTestId("setup-save-error")).toBeVisible({ timeout: 30_000 });
+      await expect(page).toHaveURL(/\/setup$/);
+      await expect(page.getByTestId("setup-project")).toContainText(server.repo);
+      expect(saves).toBe(1);
+
+      await page.getByTestId("setup-save-retry").click();
+      await expect(page).toHaveURL(/\/projects\/proj-demo-repo\/new$/);
+      await expect(page.getByTestId("new-session")).toHaveAttribute(
+        "data-project-id",
+        "proj-demo-repo",
+      );
+      expect(saves).toBe(2);
     } finally {
       await server.stop();
     }

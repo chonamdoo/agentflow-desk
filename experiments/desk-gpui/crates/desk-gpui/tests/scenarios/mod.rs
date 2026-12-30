@@ -135,6 +135,9 @@ pub mod search_reports_layout;
 pub mod session_question_answer_real_server_journey;
 #[path = "../settings_pane_layout.rs"]
 pub mod settings_pane_layout;
+#[cfg(all(unix, feature = "gallery-observe"))]
+#[path = "../setup_first_run_real_server_journey.rs"]
+pub mod setup_first_run_real_server_journey;
 #[path = "../setup_onboarding_layout.rs"]
 pub mod setup_onboarding_layout;
 #[path = "../starter_focus_layout.rs"]
