@@ -1314,11 +1314,11 @@ mod tests {
         #[cfg(not(feature = "synthetic-provider"))]
         let expected_partial = "agy, grok";
         #[cfg(feature = "synthetic-provider")]
-        let expected_partial = "agy, grok, synthetic";
+        let expected_partial = "agy, grok, synthetic, synthetic-local";
         #[cfg(not(feature = "synthetic-provider"))]
         let all_others = ["codex", "agy", "grok"];
         #[cfg(feature = "synthetic-provider")]
-        let all_others = ["codex", "agy", "grok", "synthetic"];
+        let all_others = ["codex", "agy", "grok", "synthetic", "synthetic-local"];
 
         let disabled_one = vec!["codex".to_string(), "codex".to_string()];
         let partial = super::format_usage_limit_message("claude-code", "limit", &disabled_one);

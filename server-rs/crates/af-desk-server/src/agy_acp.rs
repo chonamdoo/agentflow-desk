@@ -6636,11 +6636,11 @@ mod tests {
         #[cfg(not(feature = "synthetic-provider"))]
         let expected_partial = "claude, grok";
         #[cfg(feature = "synthetic-provider")]
-        let expected_partial = "claude, grok, synthetic";
+        let expected_partial = "claude, grok, synthetic, synthetic-local";
         #[cfg(not(feature = "synthetic-provider"))]
         let all_others = ["claude", "codex", "grok"];
         #[cfg(feature = "synthetic-provider")]
-        let all_others = ["claude", "codex", "grok", "synthetic"];
+        let all_others = ["claude", "codex", "grok", "synthetic", "synthetic-local"];
         let quota_disabled_codex =
             classify_acp_error_text("Quota exceeded for this account", &["codex".to_string()]);
         assert_eq!(quota_disabled_codex.code, "usage_limit_reached");

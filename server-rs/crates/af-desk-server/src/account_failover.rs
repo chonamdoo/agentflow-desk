@@ -2023,7 +2023,7 @@ mod tests {
         #[cfg(not(feature = "synthetic-provider"))]
         let all_others = ["codex", "agy", "grok"];
         #[cfg(feature = "synthetic-provider")]
-        let all_others = ["codex", "agy", "grok", "synthetic"];
+        let all_others = ["codex", "agy", "grok", "synthetic", "synthetic-local"];
         let all_disabled: Vec<String> = all_others.into_iter().map(ToString::to_string).collect();
         let exhausted_none_payload = build_failover_event_payload(&FailoverEventInput {
             scope: "session",

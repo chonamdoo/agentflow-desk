@@ -1627,6 +1627,11 @@ async fn concurrent_messages_and_interrupt_never_drop_turns_or_leave_running() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(not(feature = "synthetic-provider"))]
+const ALTERNATIVES_TO_CLAUDE: &[&str] = &["codex", "agy", "grok"];
+#[cfg(feature = "synthetic-provider")]
+const ALTERNATIVES_TO_CLAUDE: &[&str] = &["codex", "agy", "grok", "synthetic", "synthetic-local"];
+
 fn assert_switch_alternatives(msg: &str, current: &str, expected: &[&str]) {
     let prefix = "하단 모델 선택에서 다른 프로바이더(";
     let suffix = ")나 계정으로 전환";
@@ -1656,7 +1661,7 @@ fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
     let (code, msg) = extract_cli_error("claude", claude_429, "", Some(1));
     assert_eq!(code, "usage_limit_reached");
     assert!(msg.contains("You've hit your weekly limit"));
-    assert_switch_alternatives(&msg, "claude", &["codex", "agy", "grok"]);
+    assert_switch_alternatives(&msg, "claude", ALTERNATIVES_TO_CLAUDE);
     assert!(!msg.contains("credential_expires_at"));
     assert!(!msg.contains("duration_api_ms"));
     assert!(!msg.contains("session_id"));
@@ -1681,7 +1686,11 @@ fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
     let (codex_rl_code, codex_rl_msg) = extract_cli_error("codex", codex_rate_limit, "", Some(1));
     assert_eq!(codex_rl_code, "usage_limit_reached");
     assert!(codex_rl_msg.contains("Rate limit reached for requests"));
-    assert_switch_alternatives(&codex_rl_msg, "codex", &["claude", "agy", "grok"]);
+    #[cfg(not(feature = "synthetic-provider"))]
+    let alternatives = &["claude", "agy", "grok"];
+    #[cfg(feature = "synthetic-provider")]
+    let alternatives = &["claude", "agy", "grok", "synthetic", "synthetic-local"];
+    assert_switch_alternatives(&codex_rl_msg, "codex", alternatives);
 
     let agy_auth = r#"{"error":{"message":"Unauthorized: token expired","status":401},"session_id":"agy-s-1"}"#;
     let (agy_code, agy_msg) = extract_cli_error("agy", agy_auth, "", Some(1));
@@ -1723,18 +1732,14 @@ fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
 async fn claude_429_json_on_exit_one_and_exit_zero_fails_cleanly_without_raw_json_leak() {
     let payload = r#"{"type":"result","subtype":"success","is_error":true,"duration_ms":25,"duration_api_ms":19,"num_turns":1,"result":"You've hit your weekly limit · resets Dec 1 at 1pm (Asia/Seoul)","session_id":"sess-429-leak","usage":{"input_tokens":0},"api_error_status":429,"api_error_type":"rate_limit_error","api_error":"usage_limit_reached","credential_expires_at":"2026-12-01T00:00:00Z"}"#;
     #[cfg(not(feature = "synthetic-provider"))]
-    const ALL_OTHER_IDS: &[&str] = &["codex", "agy", "grok"];
-    #[cfg(feature = "synthetic-provider")]
-    const ALL_OTHER_IDS: &[&str] = &["codex", "agy", "grok", "synthetic"];
-    #[cfg(not(feature = "synthetic-provider"))]
     const CODEX_DISABLED_IDS: &[&str] = &["agy", "grok"];
     #[cfg(feature = "synthetic-provider")]
-    const CODEX_DISABLED_IDS: &[&str] = &["agy", "grok", "synthetic"];
+    const CODEX_DISABLED_IDS: &[&str] = &["agy", "grok", "synthetic", "synthetic-local"];
     let cases: [(&str, i32, &[&str], &[&str]); 4] = [
-        ("exit1", 1, &[], ALL_OTHER_IDS),
-        ("exit0", 0, &[], ALL_OTHER_IDS),
+        ("exit1", 1, &[], ALTERNATIVES_TO_CLAUDE),
+        ("exit0", 0, &[], ALTERNATIVES_TO_CLAUDE),
         ("exit1-disabled-codex", 1, &["codex"], CODEX_DISABLED_IDS),
-        ("exit1-all-others-disabled", 1, ALL_OTHER_IDS, &[]),
+        ("exit1-all-others-disabled", 1, ALTERNATIVES_TO_CLAUDE, &[]),
     ];
 
     for (label, exit_code, disabled, expected_alternatives) in cases {
@@ -1838,7 +1843,7 @@ async fn claude_429_json_on_exit_one_and_exit_zero_fails_cleanly_without_raw_jso
                 !err_msg.contains("다른 프로바이더("),
                 "impossible switch hint in: {err_msg}"
             );
-            for id in ALL_OTHER_IDS {
+            for id in ALTERNATIVES_TO_CLAUDE {
                 assert!(
                     !err_msg.contains(*id),
                     "disabled provider {id} must not be suggested in: {err_msg}"
@@ -1849,7 +1854,7 @@ async fn claude_429_json_on_exit_one_and_exit_zero_fails_cleanly_without_raw_jso
                 "missing empty-alternatives hint in: {err_msg}"
             );
         } else {
-            assert_switch_alternatives(err_msg, "claude", &expected_alternatives);
+            assert_switch_alternatives(err_msg, "claude", expected_alternatives);
         }
         assert!(!err_msg.contains("credential_expires_at"));
         assert!(!err_msg.contains("duration_api_ms"));
