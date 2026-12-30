@@ -459,13 +459,60 @@ private final class CachedISO8601Parser: @unchecked Sendable {
     }
 
     func parse(_ raw: String?) -> Date? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty else {
-            return nil
+        guard let raw else { return nil }
+        if let date = raw.utf8.withContiguousStorageIfAvailable(Self.parseCanonicalUTC) ?? nil {
+            return date
         }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
         lock.lock()
         defer { lock.unlock() }
         return fractional.date(from: trimmed) ?? standard.date(from: trimmed)
+    }
+
+    private static func parseCanonicalUTC(_ bytes: UnsafeBufferPointer<UInt8>) -> Date? {
+        func matches(_ literal: StaticString, at offset: Int) -> Bool {
+            offset + literal.utf8CodeUnitCount <= bytes.count
+                && (0..<literal.utf8CodeUnitCount).allSatisfy { bytes[offset + $0] == literal.utf8Start[$0] }
+        }
+        func number(_ range: Range<Int>) -> Int? {
+            var value = 0
+            for index in range {
+                guard (48...57).contains(bytes[index]) else { return nil }
+                value = value * 10 + Int(bytes[index]) - 48
+            }
+            return value
+        }
+
+        guard bytes.count >= 20,
+              matches("-", at: 4), matches("-", at: 7), matches("T", at: 10),
+              matches(":", at: 13), matches(":", at: 16) else { return nil }
+        let zoneStart = bytes[bytes.count - 1] == UInt8(ascii: "Z") ? bytes.count - 1 : bytes.count - 6
+        guard zoneStart == bytes.count - 1 || matches("+00:00", at: zoneStart) else { return nil }
+
+        var millisecond = 0
+        if zoneStart != 19 {
+            guard matches(".", at: 19), (23...29).contains(zoneStart),
+                  number(23..<zoneStart) != nil, let value = number(20..<23) else { return nil }
+            millisecond = value
+        }
+
+        guard let year = number(0..<4), year >= 1583,
+              let month = number(5..<7), (1...12).contains(month),
+              let day = number(8..<10), day >= 1,
+              let hour = number(11..<13), hour < 24,
+              let minute = number(14..<16), minute < 60,
+              let second = number(17..<19), second < 60 else { return nil }
+        let isLeap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        let monthLength = month == 2 ? (isLeap ? 29 : 28) : ([4, 6, 9, 11].contains(month) ? 30 : 31)
+        guard day <= monthLength else { return nil }
+
+        let marchYear = month <= 2 ? year - 1 : year
+        let marchMonth = month <= 2 ? month + 9 : month - 3
+        let days = marchYear * 365 + marchYear / 4 - marchYear / 100 + marchYear / 400
+            + (153 * marchMonth + 2) / 5 + day - 719_469
+        let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second
+        return Date(timeIntervalSince1970: Double(seconds * 1_000 + millisecond) / 1_000)
     }
 }
 
