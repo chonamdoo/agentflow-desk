@@ -351,11 +351,11 @@
   flex: none;
 }
 
-.naraPopupBackdrop[data-phone="1"] {
+.naraPopupBackdrop[data-menu-kind="answer"][data-phone="1"] {
   background: var(--scrim);
 }
 
-.naraPopupMenu[data-menu-kind="message"][data-phone="1"] {
+.naraPopupMenu[data-menu-kind="answer"][data-phone="1"] {
   top: auto;
   left: 0;
   right: 0;
@@ -371,7 +371,7 @@
   padding: 0 0 var(--s3u);
 }
 
-.naraPopupMenu[data-menu-kind="message"][data-phone="1"] .naraPopupItem {
+.naraPopupMenu[data-menu-kind="answer"][data-phone="1"] .naraPopupItem {
   width: calc(100% - 16px);
   margin: 0 8px;
   padding: 10px 12px;
@@ -379,12 +379,12 @@
   height: auto;
 }
 
-.naraPopupMenu[data-menu-kind="message"][data-android="1"] .naraPopupItem {
+.naraPopupMenu[data-menu-kind="answer"][data-android="1"] .naraPopupItem {
   min-height: 48px;
   padding: 12px;
 }
 
-.naraPopupMenu[data-menu-kind="message"][data-phone="1"] .naraPopupLabel {
+.naraPopupMenu[data-menu-kind="answer"][data-phone="1"] .naraPopupLabel {
   white-space: normal;
   overflow-wrap: anywhere;
   word-break: break-word;

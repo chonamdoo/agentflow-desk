@@ -575,10 +575,10 @@
       );
     }
     const phoneMode = isPhone();
-    const bg = el("div", "naraPopupBackdrop");
+    const bg = el("div", "naraPopupBackdrop", { "data-menu-kind": "answer" });
     tagPlatform(bg);
     bg.addEventListener("pointerdown", e => { e.preventDefault(); closeMenu(true); });
-    const menu = el("div", "naraPopupMenu", { role: "menu", "aria-label": "답변 메뉴", "data-menu-kind": "message", "data-testid": "answer-context-menu" });
+    const menu = el("div", "naraPopupMenu", { role: "menu", "aria-label": "답변 메뉴", "data-menu-kind": "answer", "data-testid": "answer-context-menu" });
     tagPlatform(menu);
     if (phoneMode) menu.append(el("div", "naraSheetHandle", { "aria-hidden": "true" }));
     for (const item of entries) {
