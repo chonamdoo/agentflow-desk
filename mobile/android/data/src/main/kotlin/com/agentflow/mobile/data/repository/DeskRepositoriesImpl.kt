@@ -39,6 +39,7 @@ import com.agentflow.mobile.data.mapper.LiveSurfaceCapabilityMapper
 import com.agentflow.mobile.data.mapper.OutboundSendMapper
 import com.agentflow.mobile.data.mapper.approvalsWithStoppedRuns
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
+import com.agentflow.mobile.data.mapper.PmWorkTasksMapper
 import com.agentflow.mobile.data.mapper.SessionDerivedActionMapper
 import com.agentflow.mobile.data.mapper.SideChatCapabilityMapper
 import com.agentflow.mobile.data.mapper.mapProviderDirectory
@@ -642,6 +643,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     sessionsPromoteAvailable = derivedCaps.supportsPromote,
                     everydaySessions = SessionDerivedActionMapper.mapEverydaySessions(snapBody.sessions, snapBody.af),
                     projectlessSessions = DeskMappers.mapProjectlessSessions(snapBody.sessions, snapBody.af),
+                    pmWorkTasksAvailable = PmWorkTasksMapper.isAvailable(snapBody.capabilities),
                 ),
             )
         } catch (ce: CancellationException) {

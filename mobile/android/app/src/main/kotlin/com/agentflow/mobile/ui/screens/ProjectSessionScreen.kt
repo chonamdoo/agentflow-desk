@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,6 +28,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.ui.text.font.FontWeight
 import com.agentflow.mobile.core.designsystem.components.nara.NaraRow
 import androidx.compose.material3.MaterialTheme
@@ -306,6 +309,14 @@ fun ProjectSessionScreen(
     htmlPreviewsByArtifactId: Map<String, SessionHtmlPreviewState> = emptyMap(),
     htmlPreviewScopeKey: String = "",
     htmlPreviewEnabled: Boolean = false,
+    pmWorkTasksTopBarSlot: (@Composable () -> Unit)? = null,
+    pmWorkTasksHeaderCardSlot: (@Composable () -> Unit)? = null,
+    pmWorkTasksRightRailSlot: (@Composable () -> Unit)? = null,
+    pmWorkTasksAboveComposerSlot: (@Composable () -> Unit)? = null,
+    composerPlaceholderOverride: String? = null,
+    isPastAttemptReadOnly: Boolean = false,
+    initialScrollPosition: Pair<Int, Int>? = null,
+    onScrollPositionChanged: ((Int, Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -354,7 +365,7 @@ fun ProjectSessionScreen(
         isOffline = effectiveOffline,
         isInaccessible = isInaccessible,
         sessionSynced = sessionSynced,
-        isArchived = session?.isArchived == true,
+        isArchived = session?.isArchived == true || isPastAttemptReadOnly,
         sessionLoaded = session != null,
     )
     val canSendRole = lockReason == null && !state.isDeleted
@@ -566,8 +577,12 @@ fun ProjectSessionScreen(
     } else {
         maxWidth > maxHeight && maxHeight <= NaraQuestionDockMetrics.compactLandscapeMaxHeight
     }
+    val isWideWorkTasksRail = pmWorkTasksRightRailSlot != null && maxWidth >= NaraResponsiveMetrics.wideMinWidth
+    Row(modifier = Modifier.fillMaxSize()) {
     Column(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxHeight(),
     ) {
         NaraHead(
             title = session?.displayTitle ?: "프로젝트 대화",
@@ -580,6 +595,7 @@ fun ProjectSessionScreen(
                 null
             },
         )
+        pmWorkTasksTopBarSlot?.invoke()
         if (lockReason == ProjectSessionComposerLockReason.OFFLINE) {
             val connectionNotice = remember(hostName, state.isReconnecting, lastReceivedAt) {
                 HomeBriefingHelpers.resolveConnectionNotice(
@@ -683,6 +699,8 @@ fun ProjectSessionScreen(
             onHasNewResponseChanged = { hasNew ->
                 hasNewResponse = hasNew
             },
+            initialScrollPosition = initialScrollPosition,
+            onScrollPositionChanged = onScrollPositionChanged,
             modifier = Modifier.fillMaxSize(),
             focus = searchHitFocus(
                 state = state,
@@ -752,6 +770,11 @@ fun ProjectSessionScreen(
                 if (swarmPlanSlot != null) {
                     item(key = "session-swarm-plans") {
                         swarmPlanSlot()
+                    }
+                }
+                if (pmWorkTasksHeaderCardSlot != null) {
+                    item(key = "session-pm-work-task-detail") {
+                        pmWorkTasksHeaderCardSlot()
                     }
                 }
             }
@@ -1388,7 +1411,11 @@ fun ProjectSessionScreen(
                     )
                 } else if (lockReason != ProjectSessionComposerLockReason.OFFLINE) {
                     Text(
-                        text = projectSessionLockNoticeText(lockReason),
+                        text = if (isPastAttemptReadOnly) {
+                            "지난 시도는 읽기 전용입니다. 새 말·답·멈춤·이어 가기는 할 수 없습니다."
+                        } else {
+                            projectSessionLockNoticeText(lockReason)
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.fg3,
                         modifier = Modifier
@@ -1496,9 +1523,12 @@ fun ProjectSessionScreen(
                         .testTag("composer-offline-draft-hint"),
                 )
             }
+            if (!isWideWorkTasksRail && pmWorkTasksAboveComposerSlot != null) {
+                pmWorkTasksAboveComposerSlot()
+            }
             UnifiedChatComposer(
                 value = state.inputText,
-                placeholder = if (state.messages.isEmpty()) {
+                placeholder = composerPlaceholderOverride ?: if (state.messages.isEmpty()) {
                     "무엇을 할까요?"
                 } else {
                     "이어서 시키기"
@@ -1621,6 +1651,17 @@ fun ProjectSessionScreen(
         }
         }
         }
+    if (isWideWorkTasksRail && pmWorkTasksRightRailSlot != null) {
+        VerticalDivider(thickness = AgentFlowBorder.hairline, color = tokens.line)
+        Box(
+            modifier = Modifier
+                .width(300.dp)
+                .fillMaxHeight(),
+        ) {
+            pmWorkTasksRightRailSlot()
+        }
+    }
+    }
         if (state.sideChat.isOpen) {
             SideChatSheet(
                 draft = state.sideChat.draft,

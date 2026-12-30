@@ -250,6 +250,7 @@ public final class AppStores {
     let composerModelRepository: any ComposerModelRepository & ComposerUsageRepository & SessionCompactionPolicyRepository
     let botRepo: any BotRepository
     let projectRepo: any ProjectRepository
+    let inboxRepo: any InboxRepository
     private let evidenceRepo: any EvidenceRepository
     private let pushSync: PushRegistrationCoordinator
     private let qaRepo: any QaRepository
@@ -484,6 +485,7 @@ public final class AppStores {
         self.composerModelRepository = container.liveRepository()
         self.botRepo = botRepo
         self.projectRepo = projectRepo
+        self.inboxRepo = inboxRepo
         self.evidenceRepo = evidenceRepo
         let pushSync = PushRegistrationCoordinator(pushRepo: pushRepo)
         self.pushSync = pushSync

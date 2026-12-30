@@ -9,21 +9,38 @@ import {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PmWorkTasksPanel } from "@/components/orchestration/pm-work-tasks-panel";
+import {
+  useWorkTaskSessionState,
+  WorkTaskSessionBar,
+  WorkTaskSessionDock,
+} from "@/components/orchestration/pm-work-task-session";
+import {
+  PmWorkTasksMobileTrigger,
+  PmWorkTasksNarrowToggle,
+  PmWorkTasksPanel,
+} from "@/components/orchestration/pm-work-tasks-panel";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import {
+  clearPmWorkTasksClientState,
+  fetchPmWorkTasks,
+  formatWorkTaskElapsedKo,
   isWorkTaskSession,
   readPmAnswerCountSeen,
+  readPmConversationScroll,
   recordPmAnswerCountSeen,
+  resolveWorkTaskSessionAccess,
   summarizeWorkTasks,
   WorkTaskDetailResponseSchema,
   type WorkTaskItem,
+  type WorkTaskListResponse,
   WorkTaskListResponseSchema,
   workTaskStatusMeta,
+  writePmConversationScroll,
 } from "@/lib/pm-work-tasks";
 import { activeSessions } from "@/lib/session-filter";
 import { useConnectionStore } from "@/stores/connection";
+import { useTranscriptsStore } from "@/stores/transcripts";
 
 vi.mock("@tanstack/react-router", () => ({
   Link: ({
@@ -107,7 +124,18 @@ function renderPanel(
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-  useConnectionStore.setState({ viewOnly: false, hostMode: "normal" });
+  clearPmWorkTasksClientState();
+  useTranscriptsStore.getState().clearAll();
+  useConnectionStore.setState({
+    viewOnly: false,
+    hostMode: "normal",
+    disconnected: false,
+    hostInstanceId: null,
+    accountScope: null,
+    auth: "unknown",
+    hostOriginExpired: false,
+    checkingDrafts: false,
+  });
 });
 
 describe("PM work tasks contracts and panel", () => {
@@ -485,5 +513,337 @@ describe("PM work tasks contracts and panel", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
     expect(screen.queryByTestId("pm-work-tasks-panel")).toBeNull();
     expect(screen.queryByTestId("pm-work-tasks-error")).toBeNull();
+  });
+
+  it("filters tasks by status, highlights active task, and formats real elapsedMs only when present", async () => {
+    const listBody = structuredClone(FIXTURE.list);
+    (listBody.tasks[0] as Record<string, unknown>).elapsedMs = 120_000;
+    (listBody.tasks[0] as Record<string, unknown>).todo = { done: 1, total: 3 };
+    (listBody.tasks[1] as Record<string, unknown>).status = "running";
+    (listBody.tasks[1] as Record<string, unknown>).reason = null;
+    (listBody.tasks[1] as Record<string, unknown>).elapsedMs = null;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(listBody), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      ),
+    );
+
+    const qc = makeQueryClient(true);
+    render(
+      <QueryClientProvider client={qc}>
+        <ClientProvider client={createMockClient()}>
+          <PmWorkTasksPanel sessionId="session-pm" activeTaskSessionId="session-poster" variant="rail" />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    const activeRow = await screen.findByTestId("pm-work-task-row-slice-poster");
+    expect(activeRow.getAttribute("data-active")).toBe("true");
+    expect(activeRow.textContent).toContain("할 일 1/3");
+    expect(activeRow.textContent).toContain("2분");
+    expect(formatWorkTaskElapsedKo(null)).toBeNull();
+
+    fireEvent.click(screen.getByTestId("pm-work-tasks-filter-running"));
+    expect(screen.queryByTestId("pm-work-task-row-slice-poster")).toBeNull();
+    expect(screen.getByTestId("pm-work-task-row-slice-copy")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("pm-work-tasks-filter-all"));
+    expect(screen.getByTestId("pm-work-task-row-slice-poster")).toBeTruthy();
+  });
+
+  it("blocks sends and mutations on prior attempt, mismatched project/PM, loading, error, offline, viewOnly, and disabled capability", () => {
+    const parsedList: WorkTaskListResponse = WorkTaskListResponseSchema.parse(FIXTURE.list);
+    const parentPm = { id: "session-pm", role: "pm", projectId: "project-1" } as Session;
+    const activeSession = {
+      id: "session-poster",
+      projectId: "project-1",
+      purpose: "work_task",
+      parentSessionId: "session-pm",
+      archivedAt: null,
+    } as Session;
+    const priorAttemptSession = {
+      id: "session-poster-old",
+      projectId: "project-1",
+      purpose: "work_task",
+      parentSessionId: "session-pm",
+      archivedAt: null,
+    } as Session;
+
+    const base = {
+      session: activeSession,
+      parentSession: parentPm,
+      capabilityAvailable: true,
+      listStatus: "success" as const,
+      listData: parsedList,
+      viewOnly: false,
+      offline: false,
+      hostMode: "normal" as const,
+      draftsLocked: false,
+      projectArchived: false,
+    };
+
+    expect(resolveWorkTaskSessionAccess(base)).toMatchObject({
+      canSend: true,
+      canMutate: true,
+      isPriorAttempt: false,
+      blockReason: null,
+    });
+    expect(
+      resolveWorkTaskSessionAccess({ ...base, session: priorAttemptSession }),
+    ).toMatchObject({
+      canSend: false,
+      canMutate: false,
+      isPriorAttempt: true,
+      blockReason: "prior_attempt",
+    });
+    expect(
+      resolveWorkTaskSessionAccess({
+        ...base,
+        listData: { ...parsedList, projectId: "project-other" },
+      }),
+    ).toMatchObject({ canSend: false, blockReason: "project_mismatch" });
+    expect(
+      resolveWorkTaskSessionAccess({
+        ...base,
+        listData: { ...parsedList, sessionId: "session-pm-other" },
+      }),
+    ).toMatchObject({ canSend: false, blockReason: "pm_mismatch" });
+    expect(
+      resolveWorkTaskSessionAccess({ ...base, listStatus: "loading", listData: undefined }),
+    ).toMatchObject({ canSend: false, blockReason: "loading", readOnlyNotice: null });
+    expect(
+      resolveWorkTaskSessionAccess({ ...base, listStatus: "error", listData: undefined }),
+    ).toMatchObject({ canSend: false, blockReason: "lookup_error" });
+    expect(resolveWorkTaskSessionAccess({ ...base, offline: true })).toMatchObject({
+      canSend: false,
+      canMutate: false,
+      blockReason: "offline",
+    });
+    expect(resolveWorkTaskSessionAccess({ ...base, viewOnly: true })).toMatchObject({
+      canSend: false,
+      canMutate: false,
+      blockReason: "view_only",
+    });
+    expect(resolveWorkTaskSessionAccess({ ...base, capabilityAvailable: false })).toMatchObject({
+      canSend: false,
+      canMutate: false,
+      blockReason: "capability_disabled",
+    });
+  });
+
+  it("renders work task back bar with unread count, live todos, and per-send external approval via respond", async () => {
+    const listBody = structuredClone(FIXTURE.list);
+    (listBody.pm as Record<string, unknown>).answerCount = 5;
+    recordPmAnswerCountSeen("session-pm", 3);
+
+    const sendDetail = structuredClone(FIXTURE.details.sendOpen);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/work-tasks/slice-mail")) {
+          return new Response(JSON.stringify(sendDetail), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify(listBody), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+
+    const mailSession = {
+      id: "session-mail",
+      projectId: "project-1",
+      role: "agent",
+      purpose: "work_task",
+      parentSessionId: "session-pm",
+      provider: "claude",
+      archivedAt: null,
+    } as Session;
+    const pmSession = {
+      id: "session-pm",
+      projectId: "project-1",
+      role: "pm",
+      purpose: "pm",
+      provider: "claude",
+      archivedAt: null,
+    } as Session;
+
+    useTranscriptsStore.setState({
+      byId: {
+        "session-mail": {
+          sessionId: "session-mail",
+          rootThreadId: "thread-mail",
+          threads: {
+            "thread-mail": {
+              id: "thread-mail",
+              parentThreadId: null,
+              itemIds: ["todo-1"],
+              activeTurnId: null,
+            },
+          },
+          items: {
+            "todo-1": {
+              threadId: "thread-mail",
+              turnId: "turn-1",
+              createdAt: "2026-12-23T05:00:00Z",
+              item: {
+                id: "todo-1",
+                kind: "todo_list",
+                status: "completed",
+                todos: [
+                  { text: "수신처 확인", status: "completed" },
+                  { text: "발송 승인 대기", status: "in_progress" },
+                ],
+              },
+            },
+          },
+        } as never,
+      },
+    });
+
+    const mockClient = createMockClient();
+    const respondSpy = vi.spyOn(mockClient, "respond").mockResolvedValue(undefined);
+    const qc = makeQueryClient(true, { sessions: [pmSession, mailSession] });
+
+    function Harness() {
+      const state = useWorkTaskSessionState(mailSession);
+      return (
+        <>
+          <WorkTaskSessionBar session={mailSession} state={state} />
+          <WorkTaskSessionDock session={mailSession} state={state} />
+        </>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={qc}>
+        <ClientProvider client={mockClient}>
+          <Harness />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    expect((await screen.findByTestId("work-task-back-to-pm-count")).textContent).toBe("+2");
+    expect((await screen.findByTestId("pm-work-task-todos-slice-mail")).textContent).toContain(
+      "수신처 확인",
+    );
+    const decision = await screen.findByTestId("pm-task-decision-slice-mail");
+    expect(decision.textContent).toContain("홍보 메일");
+    expect(decision.textContent).toContain("press@example.com, partner@example.com");
+    expect(decision.textContent).toContain("신청 안내");
+    expect(screen.getByTestId("pm-send-body-slice-mail").textContent).toBe(
+      "내일 10시에 신청을 엽니다.",
+    );
+
+    fireEvent.click(screen.getByTestId("pm-send-approve-slice-mail"));
+    await waitFor(() => {
+      expect(respondSpy).toHaveBeenCalledWith("session-mail", "wreq-mail", {
+        kind: "approval",
+        decision: "allow_once",
+      });
+    });
+  });
+
+  it("reads the PM list again when the initial host identity arrives during page load", async () => {
+    useConnectionStore.setState({ hostInstanceId: null, accountScope: null });
+    const get = vi.fn()
+      .mockImplementationOnce(async () => {
+        useConnectionStore.setState({ hostInstanceId: "host-a" });
+        return Response.json({ ...FIXTURE.list, tasks: [] });
+      })
+      .mockImplementationOnce(async () => Response.json(FIXTURE.list));
+    vi.stubGlobal("fetch", get);
+    const list = await fetchPmWorkTasks("session-pm");
+    expect(list.tasks).toHaveLength(FIXTURE.list.tasks.length);
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it("aborts stale work-task fetches on connection switch and isolates per-conversation scroll positions", async () => {
+    useConnectionStore.setState({ hostInstanceId: "host-a", accountScope: "acct-1" });
+    writePmConversationScroll("session-pm", "thread-pm", { scrollTop: 320, atEnd: false });
+    writePmConversationScroll("session-poster", "thread-poster", { scrollTop: 95, atEnd: false });
+    expect(readPmConversationScroll("session-pm", "thread-pm")).toEqual({
+      scrollTop: 320,
+      atEnd: false,
+    });
+    expect(readPmConversationScroll("session-poster", "thread-poster")).toEqual({
+      scrollTop: 95,
+      atEnd: false,
+    });
+
+    const deferred: { resolve: ((res: Response) => void) | null } = { resolve: null };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            deferred.resolve = resolve;
+          }),
+      ),
+    );
+    const pending = fetchPmWorkTasks("session-pm");
+    useConnectionStore.setState({ hostInstanceId: "host-b" });
+    expect(readPmConversationScroll("session-pm", "thread-pm")).toBeNull();
+    deferred.resolve?.(
+      new Response(JSON.stringify(FIXTURE.list), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("renders narrow desktop toggle and mobile above-composer trigger with shared task list sheet", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(FIXTURE.list), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      ),
+    );
+
+    Object.defineProperty(window, "innerWidth", { value: 900, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+    const narrowQc = makeQueryClient(true);
+    const narrowView = render(
+      <QueryClientProvider client={narrowQc}>
+        <ClientProvider client={createMockClient()}>
+          <PmWorkTasksNarrowToggle sessionId="session-pm" />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+    const narrowBtn = await screen.findByTestId("pm-work-tasks-toggle");
+    expect(narrowBtn.textContent).toContain("작업");
+    fireEvent.click(narrowBtn);
+    expect(await screen.findByTestId("pm-work-tasks-panel")).toBeTruthy();
+    narrowView.unmount();
+
+    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 844, configurable: true });
+    const mobileQc = makeQueryClient(true);
+    render(
+      <QueryClientProvider client={mobileQc}>
+        <ClientProvider client={createMockClient()}>
+          <PmWorkTasksMobileTrigger sessionId="session-pm" />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+    const mobileBtn = await screen.findByTestId("pm-work-tasks-mobile-trigger");
+    expect(mobileBtn.textContent).toContain("작업");
+    fireEvent.click(mobileBtn);
+    expect(await screen.findByTestId("pm-work-tasks-panel")).toBeTruthy();
   });
 });

@@ -1782,6 +1782,8 @@ public struct RootView: View {
                 workItemsIsExpired: stores.connection.state.requiresRepair,
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
                 swarmBatchRepository: stores.connection.state.workspace?.swarmBatchRepository(),
+                pmWorkTasksRepository: stores.connection.state.workspace?.pmWorkTasksRepository(),
+                inboxRepository: stores.inboxRepo,
                 projectsStore: stores.projects,
                 connectionStore: stores.connection,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
@@ -1791,6 +1793,29 @@ public struct RootView: View {
                         created.projectId.isEmpty ? projectId : created.projectId,
                         projectName,
                         created.id
+                    )
+                },
+                onOpenWorkTaskSession: { targetProjectId, targetSessionId, targetTitle, parentPmId in
+                    router.openWorkTaskSession(
+                        projectId: targetProjectId.isEmpty ? projectId : targetProjectId,
+                        projectName: projectName,
+                        sessionId: targetSessionId,
+                        title: targetTitle,
+                        parentSessionId: parentPmId
+                    )
+                },
+                onReturnToParentPm: { targetProjectId, parentPmId, resolvedProjectName in
+                    let resolvedProject = targetProjectId.isEmpty ? projectId : targetProjectId
+                    let parentTitle = stores.projects.state.projects
+                        .filter { resolvedProject.isEmpty || $0.id == resolvedProject }
+                        .flatMap(\.sessions)
+                        .first { $0.id == parentPmId }?.title
+                        ?? "\(resolvedProjectName) PM"
+                    router.returnToParentPm(
+                        projectId: resolvedProject,
+                        projectName: resolvedProjectName,
+                        parentSessionId: parentPmId,
+                        parentTitle: parentTitle
                     )
                 },
                 onInsertIntoParentMainChat: { parentId, reply in

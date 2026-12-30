@@ -1,116 +1,235 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { expect, test } from "@playwright/test";
+import { type APIRequestContext, expect, test } from "@playwright/test";
+import { withClaudeDiscovery } from "./support/claude-discovery";
+import { COMPOSER_EDITOR_SELECTOR, expectComposerValue } from "./support/composer";
 import { startE2eServer } from "./support/server";
 
-function seedWorkTasks(
-  dbPath: string,
-  projectId: string,
-  pmSessionId: string,
-  taskSessionId: string,
-) {
-  const now = "2026-12-23T05:00:00.000Z";
-  const planId = "plan-e2e-1";
-  const planSha = "a".repeat(64);
-  const db = new DatabaseSync(dbPath);
-  try {
-    db.exec("PRAGMA busy_timeout = 5000;");
-    const pmRow = db
-      .prepare("SELECT cwd, provider, model, started_by, scope FROM sessions WHERE id = ?")
-      .get(pmSessionId) as {
-      cwd: string;
-      provider: string;
-      model: string | null;
-      started_by: string;
-      scope: string;
+interface WorkTaskRowJson {
+  id: string;
+  ref: string;
+  title: string;
+  status: string;
+  reason: string | null;
+  sessionId: string | null;
+  canPause: boolean;
+  canResume: boolean;
+  todo: { done: number; total: number } | null;
+}
+
+interface WorkTaskListJson {
+  sessionId: string;
+  projectId: string;
+  tasks: WorkTaskRowJson[];
+}
+
+interface SwarmBatchListJson {
+  batches: Array<{
+    batchId: string;
+    planSha: string;
+    state: string;
+  }>;
+}
+
+function pmWorkTasksProvider() {
+  return (base: string, env: NodeJS.ProcessEnv) => {
+    const directory = join(base, "providers");
+    mkdirSync(directory, { recursive: true });
+    const binPath = join(directory, "claude");
+    const script = [
+      `#!${process.execPath}`,
+      "(async () => {",
+      'const { readFileSync } = await import("node:fs");',
+      "const args = process.argv.slice(2);",
+      'if (args[0] === "--version") {',
+      '  console.log("2.1.353 (Claude Code)");',
+      "  return;",
+      "}",
+      'if (args[0] === "auth" && args[1] === "status") {',
+      '  console.log(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", apiKeySource: "none", subscriptionType: "max" }));',
+      "  return;",
+      "}",
+      'const pIdx = args.indexOf("-p");',
+      "if (pIdx < 0) return;",
+      'const nextArg = args[pIdx + 1] ?? "";',
+      'const piped = nextArg === "" || (nextArg.startsWith("--") && !args.includes("--input-format"));',
+      'const prompt = piped ? readFileSync(0, "utf8") : nextArg;',
+      'const said = prompt.split("\\n[User Message]\\n").at(-1) ?? prompt;',
+      "const servers = {};",
+      "for (let i = 0; i < args.length; i += 1) {",
+      '  if (args[i] !== "--mcp-config" || i + 1 >= args.length) continue;',
+      '  const parsed = JSON.parse(readFileSync(args[i + 1], "utf8"));',
+      "  Object.assign(servers, parsed.mcpServers ?? {});",
+      "}",
+      "const callTool = async (server, name, toolArgs) => {",
+      '  const response = await fetch(server.url, {',
+      '    method: "POST",',
+      '    headers: { ...(server.headers ?? {}), "Content-Type": "application/json" },',
+      '    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: toolArgs } }),',
+      "  });",
+      "  const body = await response.json();",
+      "  if (!response.ok || body.error || body.result?.isError || body.result?.structuredContent?.ok === false) {",
+      '    throw new Error(`${name} failed: ${JSON.stringify(body)}`);',
+      "  }",
+      "  return body;",
+      "};",
+      'const sid = `claude-e2e-${process.pid}`;',
+      'console.log(JSON.stringify({ type: "system", subtype: "init", session_id: sid }));',
+      'let reply = "PM이 확인했어요.";',
+      'if (servers.afdesk_pm && said.includes("나눠서 해 줘")) {',
+      '  await callTool(servers.afdesk_pm, "plan_slices", {',
+      "    slices: [",
+      "      {",
+      '        ref: "poster",',
+      '        kind: "design",',
+      '        title: "포스터 시안",',
+      '        task: "포스터 시안 두 가지를 만들어 줘",',
+      '        completion: "human_choice",',
+      '        provider: "claude",',
+      '        model: "claude-sonnet-4-5",',
+      "      },",
+      "      {",
+      '        ref: "copy",',
+      '        kind: "ad",',
+      '        title: "광고 문구",',
+      '        task: "광고 문구 초안을 써 줘",',
+      '        completion: "human_approval",',
+      '        provider: "claude",',
+      '        model: "claude-sonnet-4-5",',
+      '        dependsOn: ["poster"],',
+      "      },",
+      "    ],",
+      "  });",
+      '  reply = "포스터 시안과 광고 문구 작업을 계획했어요.";',
+      '} else if (servers.afdesk_pm && said.includes("담당자와 정한 일정을 확인해 주세요")) {',
+      '    const update = "owner_said_in_task=" + JSON.stringify("일정을 금요일로 바꿔 주세요");',
+      '    const shared = prompt.split("\\n").some((line) => line.includes("[poster]") && line.includes(update));',
+      '    reply = shared ? "포스터 담당에게 요청하신 금요일 일정을 확인했어요." : "담당자 변경이 전달되지 않았어요.";',
+      "} else if (servers.afdesk_work_items) {",
+      '  if (said.includes("일정을 금요일로 바꿔 주세요")) {',
+      '    reply = "금요일 일정으로 반영했어요.";',
+      "  } else {",
+      '    console.log(JSON.stringify({ type: "assistant", message: { id: `todo-${sid}`, content: [{ type: "tool_use", id: `tu-${sid}`, name: "TodoWrite", input: { todos: [{ content: "배경 색 구성", status: "completed", activeForm: "배경 색 구성" }, { content: "최종 시안 확인", status: "in_progress", activeForm: "최종 시안 확인" }] } }] } }));',
+      '    console.log(JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: `tu-${sid}`, is_error: false, content: "Todos updated" }] } }));',
+      '    await callTool(servers.afdesk_work_items, "desk.session.work.submit_result", {',
+      '      title: "시안을 골라 주세요",',
+      '      summary: "두 가지 색으로 그렸어요",',
+      "      options: [",
+      '        { title: "따뜻한 색", format: "markdown", content: "따뜻한 안" },',
+      '        { title: "차가운 색", format: "markdown", content: "차가운 안" },',
+      "      ],",
+      "    });",
+      '    reply = "두 가지 포스터 시안을 올렸어요.";',
+      "  }",
+      "}",
+      'console.log(JSON.stringify({ type: "assistant", message: { id: `m-${sid}`, content: [{ type: "text", text: reply }] } }));',
+      'console.log(JSON.stringify({ type: "result", subtype: "success", session_id: sid, result: reply }));',
+      "})().catch((error) => { console.error(error); process.exitCode = 1; });",
+    ].join("\n");
+    writeFileSync(binPath, `${script}\n`, { mode: 0o755 });
+    return {
+      ...withClaudeDiscovery(base, env),
+      PATH: `${directory}:${env.PATH}`,
+      AFDESK_TEST_PROVIDER_BIN: binPath,
     };
-    db.prepare(
-      `INSERT INTO sessions (
-        id, project_id, role, parent_session_id, started_by, purpose, work_key, scope,
-        title, provider, model, autonomy, status, cwd, created_at, updated_at
-      ) VALUES (?, ?, 'agent', ?, ?, 'work_task', 'task:pm-work-e2e', ?,
-        '포스터 시안 작업', ?, ?, 'supervised', 'idle', ?, ?, ?)`,
-    ).run(
-      taskSessionId,
-      projectId,
-      pmSessionId,
-      pmRow.started_by,
-      pmRow.scope,
-      pmRow.provider === "codex" ? "codex" : "claude",
-      pmRow.model ?? "claude-sonnet-4-5",
-      pmRow.cwd,
-      now,
-      now,
-    );
-    db.prepare(
-      `INSERT INTO pm_swarm_notes (
-        note_id, project_id, kind, body_json, plan_id, plan_sha,
-        approved_at, approved_estop_epoch, consumed_at, created_at, updated_at
-      ) VALUES ('note-e2e-1', ?, 'plan', '{}', ?, ?, ?, 0, ?, ?, ?)`,
-    ).run(projectId, planId, planSha, now, now, now, now);
-    db.prepare(
-      `INSERT INTO pm_swarm_slices (
-        slice_id, project_id, mode, state, provenance, declared_owned_paths_json,
-        plan_id, plan_sha, authorized_estop_epoch, start_attempted, request_id,
-        pinned_provider, pinned_model, created_at, updated_at,
-        executor, completion_kind, task_kind, title, depends_on_json,
-        parent_session_id, session_id, started_at, request_json
-      ) VALUES (
-        'slice-poster', ?, 'plan', 'submitted', 'user', '[]',
-        ?, ?, 0, 1, ?,
-        'claude', 'claude-sonnet-4-5', ?, ?,
-        'desk_session', 'human_choice', 'design', '포스터 시안', '[]',
-        ?, ?, ?, ?
-      )`,
-    ).run(
-      projectId,
-      planId,
-      planSha,
-      `${planId}:attempt-1:poster`,
-      now,
-      now,
-      pmSessionId,
-      taskSessionId,
-      now,
-      JSON.stringify({
-        id: "wreq-poster-e2e",
-        type: "result",
-        phase: "open",
-        title: "시안을 골라 주세요",
-        options: [
-          { id: "option-1", title: "따뜻한 색" },
-          { id: "option-2", title: "차가운 색" },
-        ],
-        content: {
-          summary: "두 가지 색으로 그렸어요",
-          options: [
-            { id: "option-1", title: "따뜻한 색", format: "markdown", content: "따뜻한 안" },
-            { id: "option-2", title: "차가운 색", format: "markdown", content: "차가운 안" },
-          ],
-        },
-        createdAt: now,
-        approvedEpoch: null,
-      }),
-    );
-    db.prepare(
-      `INSERT INTO pm_swarm_slices (
-        slice_id, project_id, mode, state, provenance, declared_owned_paths_json,
-        plan_id, plan_sha, authorized_estop_epoch, start_attempted, request_id,
-        pinned_provider, pinned_model, created_at, updated_at,
-        executor, completion_kind, task_kind, title, depends_on_json,
-        parent_session_id, session_id, started_at, request_json
-      ) VALUES (
-        'slice-copy', ?, 'plan', 'submitted', 'user', '[]',
-        ?, ?, 0, 1, ?,
-        'claude', 'claude-sonnet-4-5', ?, ?,
-        'desk_session', 'human_approval', 'ad', '광고 문구', '[]',
-        ?, NULL, NULL, NULL
-      )`,
-    ).run(projectId, planId, planSha, `${planId}:attempt-1:copy`, now, now, pmSessionId);
-  } finally {
-    db.close();
-  }
+  };
+}
+
+async function planAndApproveWorkTasks({
+  request,
+  url,
+  headers,
+  projectId,
+  pmSessionId,
+}: {
+  request: APIRequestContext;
+  url: string;
+  headers: Record<string, string>;
+  projectId: string;
+  pmSessionId: string;
+}): Promise<{ poster: WorkTaskRowJson; copy: WorkTaskRowJson }> {
+  const sendRes = await request.post(
+    `${url}/api/sessions/${encodeURIComponent(pmSessionId)}/messages`,
+    {
+      headers,
+      data: { text: "나눠서 해 줘" },
+    },
+  );
+  expect(sendRes.ok(), await sendRes.text()).toBe(true);
+
+  let batch: { batchId: string; planSha: string; state: string } | undefined;
+  await expect
+    .poll(
+      async () => {
+        const res = await request.get(
+          `${url}/api/projects/${encodeURIComponent(projectId)}/swarm/batches?state=all`,
+          { headers },
+        );
+        if (!res.ok()) return false;
+        const body = (await res.json()) as SwarmBatchListJson;
+        batch = body.batches.find((entry) => entry.state === "proposed");
+        return Boolean(batch);
+      },
+      { timeout: 25_000 },
+    )
+    .toBe(true);
+
+  const beforeRes = await request.get(
+    `${url}/api/sessions/${encodeURIComponent(pmSessionId)}/work-tasks`,
+    { headers },
+  );
+  expect(beforeRes.ok(), await beforeRes.text()).toBe(true);
+  const before = (await beforeRes.json()) as WorkTaskListJson;
+  expect(before.tasks).toHaveLength(2);
+  expect(
+    before.tasks.every(
+      (task) =>
+        task.status === "not_started" &&
+        task.reason === "plan_not_approved" &&
+        task.sessionId === null,
+    ),
+  ).toBe(true);
+
+  const approveRes = await request.post(
+    `${url}/api/projects/${encodeURIComponent(projectId)}/swarm/batches/${encodeURIComponent(batch!.batchId)}/approve`,
+    {
+      headers,
+      data: { planSha: batch!.planSha },
+    },
+  );
+  expect(approveRes.ok(), await approveRes.text()).toBe(true);
+
+  let ready: { poster: WorkTaskRowJson; copy: WorkTaskRowJson } | null = null;
+  await expect
+    .poll(
+      async () => {
+        const res = await request.get(
+          `${url}/api/sessions/${encodeURIComponent(pmSessionId)}/work-tasks`,
+          { headers },
+        );
+        if (!res.ok()) return false;
+        const body = (await res.json()) as WorkTaskListJson;
+        const poster = body.tasks.find((task) => task.ref === "poster");
+        const copy = body.tasks.find((task) => task.ref === "copy");
+        if (
+          poster &&
+          copy &&
+          poster.status === "needs_review" &&
+          poster.reason === "result" &&
+          poster.sessionId &&
+          copy.status === "waiting" &&
+          copy.canPause
+        ) {
+          ready = { poster, copy };
+          return true;
+        }
+        return false;
+      },
+      { timeout: 25_000 },
+    )
+    .toBe(true);
+
+  return ready!;
 }
 
 test("hides PM work tasks panel and makes zero requests when explicitly disabled", async ({
@@ -158,16 +277,21 @@ test("hides PM work tasks panel and makes zero requests when explicitly disabled
     await page.waitForURL((url) => !url.searchParams.has("token"));
     await page.goto(`${server.url}/sessions/${session.id}`);
     await expect(page.getByTestId("pm-work-tasks-panel")).toHaveCount(0);
+    await expect(page.getByTestId("pm-work-tasks-toggle")).toHaveCount(0);
+    await expect(page.getByTestId("pm-work-tasks-mobile-trigger")).toHaveCount(0);
     expect(workTaskRequests).toEqual([]);
   } finally {
     await server.stop();
   }
 });
 
-test("enables PM work tasks by default, hides child session from sidebar, pauses/resumes, and round-trips", async ({
+test("enables PM work tasks by default, switches center session with separate drafts, and supports wide/narrow/mobile layouts", async ({
   page,
 }) => {
-  const server = await startE2eServer();
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: pmWorkTasksProvider(),
+  });
   try {
     const headers = { authorization: `Bearer ${server.token}` };
     const post = async (path: string, data: object) => {
@@ -189,18 +313,10 @@ test("enables PM work tasks by default, hides child session from sidebar, pauses
     })) as { project: { id: string } };
     const pmRes = (await post(
       `/orchestration/projects/${encodeURIComponent(project.id)}/pm`,
-      {},
+      { provider: "claude" },
     )) as { session: { id: string } };
     const pmSessionId = pmRes.session.id;
 
-    const taskSessionId = "session-work-task-e2e";
-    seedWorkTasks(join(server.home, "agentflow.db"), project.id, pmSessionId, taskSessionId);
-
-    const wtCheck = await page.request.get(`${server.url}/api/sessions/${pmSessionId}/work-tasks`, {
-      headers,
-    });
-    const wtBody = await wtCheck.text();
-    expect(wtCheck.ok(), `work-tasks ${wtCheck.status()}: ${wtBody}`).toBe(true);
     const snapCheck = await page.request.get(`${server.url}/api/snapshot`, { headers });
     const snapJson = (await snapCheck.json()) as {
       capabilities?: { items?: Record<string, unknown> };
@@ -209,6 +325,15 @@ test("enables PM work tasks by default, hides child session from sidebar, pauses
       state: "available",
     });
 
+    const { poster, copy } = await planAndApproveWorkTasks({
+      request: page.request,
+      url: server.url,
+      headers,
+      projectId: project.id,
+      pmSessionId,
+    });
+    const taskSessionId = poster.sessionId!;
+
     await page.goto(server.launchUrl);
     await page.waitForURL((url) => !url.searchParams.has("token"));
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -216,11 +341,18 @@ test("enables PM work tasks by default, hides child session from sidebar, pauses
 
     const panel = page.getByTestId("pm-work-tasks-panel");
     await expect(panel).toBeVisible();
-    await expect(panel.getByTestId("pm-work-task-row-slice-poster")).toContainText("포스터 시안");
+    await expect(panel.getByTestId(`pm-work-task-row-${poster.id}`)).toContainText("포스터 시안");
+    await expect(panel.getByTestId(`pm-work-task-row-${poster.id}`)).toContainText("할 일 1/2");
     await expect(page.getByTestId(`sidebar-project-task-${taskSessionId}`)).toHaveCount(0);
 
-    await panel.getByTestId("pm-work-task-detail-toggle-slice-poster").click();
-    await expect(panel.getByTestId("pm-work-task-detail-slice-poster")).toContainText(
+    await panel.getByTestId("pm-work-tasks-filter-needs_review").click();
+    await expect(panel.getByTestId(`pm-work-task-row-${poster.id}`)).toBeVisible();
+    await expect(panel.getByTestId(`pm-work-task-row-${copy.id}`)).toHaveCount(0);
+    await panel.getByTestId("pm-work-tasks-filter-all").click();
+    await expect(panel.getByTestId(`pm-work-task-row-${copy.id}`)).toBeVisible();
+
+    await panel.getByTestId(`pm-work-task-detail-toggle-${poster.id}`).click();
+    await expect(panel.getByTestId(`pm-work-task-detail-${poster.id}`)).toContainText(
       "두 가지 색으로 그렸어요",
     );
 
@@ -234,7 +366,18 @@ test("enables PM work tasks by default, hides child session from sidebar, pauses
     );
     expect(overflowLight1440).toBeLessThanOrEqual(0);
 
+    await page.setViewportSize({ width: 900, height: 800 });
+    const narrowToggle = page.getByTestId("pm-work-tasks-toggle");
+    await expect(narrowToggle).toBeVisible();
+    await narrowToggle.click();
+    await expect(page.getByTestId("pm-work-tasks-drawer")).toBeVisible();
+    await expect(page.getByTestId("pm-work-tasks-panel")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("pm-work-tasks-drawer")).toHaveCount(0);
+
     await page.setViewportSize({ width: 320, height: 844 });
+    const mobileTrigger = page.getByTestId("pm-work-tasks-mobile-trigger");
+    await expect(mobileTrigger).toBeVisible();
     const overflowLight320 = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
@@ -242,6 +385,19 @@ test("enables PM work tasks by default, hides child session from sidebar, pauses
     if (evidenceDir) {
       await page.screenshot({ path: join(evidenceDir, "pm-work-tasks-light-320.png") });
     }
+    await mobileTrigger.click();
+    const mobileSheet = page.getByRole("dialog", { name: "작업 목록" });
+    await expect(mobileSheet).toBeVisible();
+    await mobileSheet.getByTestId(`pm-work-task-open-${poster.id}`).click();
+    await expect(page).toHaveURL(new RegExp(`/sessions/${taskSessionId}$`));
+    await expect(page.getByTestId("work-task-back-to-pm")).toBeVisible();
+    await expect(page.getByTestId("pm-work-tasks-mobile-trigger")).toBeVisible();
+    const overflowMobileTask = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflowMobileTask).toBeLessThanOrEqual(0);
+    await page.getByTestId("work-task-back-to-pm").click();
+    await expect(page).toHaveURL(new RegExp(`/sessions/${pmSessionId}$`));
 
     await patch("/settings", { appearance: { language: "ko", theme: "dark" } });
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -253,6 +409,7 @@ test("enables PM work tasks by default, hides child session from sidebar, pauses
       await page.screenshot({ path: join(evidenceDir, "pm-work-tasks-dark-1440.png") });
     }
     await page.setViewportSize({ width: 320, height: 844 });
+    await expect(page.getByTestId("pm-work-tasks-mobile-trigger")).toBeVisible();
     const overflowDark320 = await page.evaluate(
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
@@ -262,24 +419,67 @@ test("enables PM work tasks by default, hides child session from sidebar, pauses
     }
 
     await page.setViewportSize({ width: 1440, height: 900 });
-    await darkPanel.getByTestId("pm-work-task-pause-slice-copy").click();
-    await expect(darkPanel.getByTestId("pm-work-task-status-slice-copy")).toHaveText("멈춤");
-    await darkPanel.getByTestId("pm-work-task-resume-slice-copy").click();
-    await expect(darkPanel.getByTestId("pm-work-task-pause-slice-copy")).toBeVisible();
+    await darkPanel.getByTestId(`pm-work-task-pause-${copy.id}`).click();
+    await expect(darkPanel.getByTestId(`pm-work-task-status-${copy.id}`)).toHaveText("멈춤");
+    await darkPanel.getByTestId(`pm-work-task-resume-${copy.id}`).click();
+    await expect(darkPanel.getByTestId(`pm-work-task-pause-${copy.id}`)).toBeVisible();
 
-    await darkPanel.getByTestId("pm-work-task-open-slice-poster").click();
+    const composer = page.locator(COMPOSER_EDITOR_SELECTOR).first();
+    await composer.click();
+    await composer.fill("PM 초안 보존 확인");
+    await expectComposerValue(composer, "PM 초안 보존 확인");
+
+    await darkPanel.getByTestId(`pm-work-task-open-${poster.id}`).click();
     await expect(page).toHaveURL(new RegExp(`/sessions/${taskSessionId}$`));
     await expect(page.getByTestId("work-task-back-to-pm")).toBeVisible();
+    await expect(page.getByTestId(`pm-work-task-todos-${poster.id}`)).toContainText("배경 색 구성");
+    await expect(page.getByTestId(`pm-task-decision-${poster.id}`)).toContainText(
+      "시안을 골라 주세요",
+    );
+    await expect(darkPanel.getByTestId(`pm-work-task-row-${poster.id}`)).toHaveAttribute(
+      "data-active",
+      "true",
+    );
+
+    const taskComposer = page.locator(COMPOSER_EDITOR_SELECTOR).first();
+    await expectComposerValue(taskComposer, "");
+    await taskComposer.click();
+    await taskComposer.fill("담당 초안 보존 확인");
+    await expectComposerValue(taskComposer, "담당 초안 보존 확인");
+
+    await page.getByTestId("work-task-back-to-pm").click();
+    await expect(page).toHaveURL(new RegExp(`/sessions/${pmSessionId}$`));
+    await expectComposerValue(page.locator(COMPOSER_EDITOR_SELECTOR).first(), "PM 초안 보존 확인");
+
+    await darkPanel.getByTestId(`pm-work-task-open-${poster.id}`).click();
+    await expect(page).toHaveURL(new RegExp(`/sessions/${taskSessionId}$`));
+    const reopenedTaskComposer = page.locator(COMPOSER_EDITOR_SELECTOR).first();
+    await expectComposerValue(reopenedTaskComposer, "담당 초안 보존 확인");
+
+    await reopenedTaskComposer.click();
+    await reopenedTaskComposer.fill("일정을 금요일로 바꿔 주세요");
+    await reopenedTaskComposer.press("Enter");
+    await expect(page.getByText("금요일 일정으로 반영했어요.")).toBeVisible({ timeout: 25_000 });
+
     await page.getByTestId("work-task-back-to-pm").click();
     await expect(page).toHaveURL(new RegExp(`/sessions/${pmSessionId}$`));
     await expect(page.getByTestId("pm-work-tasks-panel")).toBeVisible();
+    await expectComposerValue(composer, "PM 초안 보존 확인");
+    await composer.fill("담당자와 정한 일정을 확인해 주세요");
+    await composer.press("Enter");
+    await expect(page.getByText("포스터 담당에게 요청하신 금요일 일정을 확인했어요.")).toBeVisible({
+      timeout: 25_000,
+    });
   } finally {
     await server.stop();
   }
 });
 
 test("shows non-coding PM work tasks inside a general project by default", async ({ page }) => {
-  const server = await startE2eServer();
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: pmWorkTasksProvider(),
+  });
   try {
     const headers = { authorization: `Bearer ${server.token}` };
     const post = async (path: string, data: object) => {
@@ -295,23 +495,24 @@ test("shows non-coding PM work tasks inside a general project by default", async
     })) as { project: { id: string } };
     const pmRes = (await post(
       `/orchestration/projects/${encodeURIComponent(project.id)}/pm`,
-      {},
+      { provider: "claude" },
     )) as { session: { id: string } };
     const pmSessionId = pmRes.session.id;
 
-    seedWorkTasks(
-      join(server.home, "agentflow.db"),
-      project.id,
+    const { poster } = await planAndApproveWorkTasks({
+      request: page.request,
+      url: server.url,
+      headers,
+      projectId: project.id,
       pmSessionId,
-      "session-work-task-general-e2e",
-    );
+    });
 
     await page.goto(server.launchUrl);
     await page.waitForURL((url) => !url.searchParams.has("token"));
     await page.goto(`${server.url}/sessions/${pmSessionId}`);
     const panel = page.getByTestId("pm-work-tasks-panel");
     await expect(panel).toBeVisible();
-    await expect(panel.getByTestId("pm-work-task-row-slice-poster")).toContainText("포스터 시안");
+    await expect(panel.getByTestId(`pm-work-task-row-${poster.id}`)).toContainText("포스터 시안");
     await expect(panel.locator("a[href*='/pr']")).toHaveCount(0);
   } finally {
     await server.stop();

@@ -173,7 +173,8 @@ extension WorkspaceClient {
             activeTurnStartedAt: detail.activeTurnStartedAt,
             activeTurnId: detail.activeTurnId,
             supplements: detail.supplements,
-            activityCards: detail.activityCards
+            activityCards: detail.activityCards,
+            workTasks: detail.workTasks
         )
     }
 }

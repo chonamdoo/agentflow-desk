@@ -543,6 +543,45 @@ pub enum BackendMsg {
         result: Result<(), SwarmDecisionAnswerError>,
     },
     SwarmBatchRealtime(desk_protocol::SwarmBatchRealtimeEvent),
+    WorkTasksRealtime(desk_protocol::WorkTasksRealtimeEvent),
+    PmWorkTasksLoaded {
+        connection: u64,
+        parent_session_id: String,
+        request_seq: u64,
+        result: Result<
+            desk_protocol::WorkTaskListResponse,
+            crate::pm_work_tasks::PmWorkTaskActionError,
+        >,
+    },
+    PmWorkTaskDetailLoaded {
+        connection: u64,
+        parent_session_id: String,
+        task_id: String,
+        request_seq: u64,
+        result: Result<
+            desk_protocol::WorkTaskDetailResponse,
+            crate::pm_work_tasks::PmWorkTaskActionError,
+        >,
+    },
+    PmWorkTaskMutated {
+        connection: u64,
+        parent_session_id: String,
+        task_id: String,
+        mutation_seq: u64,
+        action: crate::pm_work_tasks::PmWorkTaskMutationAction,
+        result: Result<
+            desk_protocol::WorkTaskMutationResponse,
+            crate::pm_work_tasks::PmWorkTaskActionError,
+        >,
+    },
+    PmWorkTaskDecisionResult {
+        connection: u64,
+        parent_session_id: String,
+        task_id: String,
+        task_session_id: String,
+        request_id: String,
+        result: Result<(), crate::pm_work_tasks::PmWorkTaskActionError>,
+    },
     SelectSession(String),
     JumpToSearchHit {
         session_id: String,
@@ -6233,6 +6272,205 @@ impl BackendController {
                     project_id,
                     generation,
                     read_epoch,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_pm_work_tasks(
+        self: &Arc<Self>,
+        connection: u64,
+        parent_session_id: String,
+        request_seq: u64,
+        lang: crate::ui_components::nara::NaraDisplayLang,
+    ) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let client = {
+                let slot = backend.client_slot.lock().expect("client");
+                slot.as_ref()
+                    .filter(|client| !client.gate().is_revoked())
+                    .cloned()
+            };
+            let result = match client {
+                Some(client) => client
+                    .get_pm_work_tasks(&parent_session_id)
+                    .await
+                    .map_err(|err| {
+                        crate::pm_work_tasks::PmWorkTaskActionError::from_desk_error(&err, lang)
+                    }),
+                None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
+                    lang.text(
+                        "서버에 연결되지 않았어요.",
+                        "Not connected to the server.",
+                    ),
+                )),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::PmWorkTasksLoaded {
+                    connection,
+                    parent_session_id,
+                    request_seq,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_pm_work_task_detail(
+        self: &Arc<Self>,
+        connection: u64,
+        parent_session_id: String,
+        task_id: String,
+        request_seq: u64,
+        lang: crate::ui_components::nara::NaraDisplayLang,
+    ) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let client = {
+                let slot = backend.client_slot.lock().expect("client");
+                slot.as_ref()
+                    .filter(|client| !client.gate().is_revoked())
+                    .cloned()
+            };
+            let result = match client {
+                Some(client) => client
+                    .get_pm_work_task_detail(&parent_session_id, &task_id)
+                    .await
+                    .map_err(|err| {
+                        crate::pm_work_tasks::PmWorkTaskActionError::from_desk_error(&err, lang)
+                    }),
+                None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
+                    lang.text(
+                        "서버에 연결되지 않았어요.",
+                        "Not connected to the server.",
+                    ),
+                )),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::PmWorkTaskDetailLoaded {
+                    connection,
+                    parent_session_id,
+                    task_id,
+                    request_seq,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn mutate_pm_work_task(
+        self: &Arc<Self>,
+        connection: u64,
+        parent_session_id: String,
+        task_id: String,
+        mutation_seq: u64,
+        action: crate::pm_work_tasks::PmWorkTaskMutationAction,
+        lang: crate::ui_components::nara::NaraDisplayLang,
+    ) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let client = {
+                let slot = backend.client_slot.lock().expect("client");
+                slot.as_ref()
+                    .filter(|client| !client.gate().is_revoked())
+                    .cloned()
+            };
+            let result = match client {
+                Some(client) => {
+                    let call = match action {
+                        crate::pm_work_tasks::PmWorkTaskMutationAction::Pause => {
+                            client.pause_pm_work_task(&parent_session_id, &task_id).await
+                        }
+                        crate::pm_work_tasks::PmWorkTaskMutationAction::Resume => {
+                            client
+                                .resume_pm_work_task(&parent_session_id, &task_id)
+                                .await
+                        }
+                    };
+                    call.map_err(|err| {
+                        crate::pm_work_tasks::PmWorkTaskActionError::from_desk_error(&err, lang)
+                    })
+                }
+                None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
+                    lang.text(
+                        "서버에 연결되지 않았어요.",
+                        "Not connected to the server.",
+                    ),
+                )),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::PmWorkTaskMutated {
+                    connection,
+                    parent_session_id,
+                    task_id,
+                    mutation_seq,
+                    action,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn respond_pm_work_task_decision(
+        self: &Arc<Self>,
+        connection: u64,
+        parent_session_id: String,
+        task_id: String,
+        task_session_id: String,
+        request_id: String,
+        response: desk_protocol::RuntimeResponse,
+        lang: crate::ui_components::nara::NaraDisplayLang,
+    ) {
+        let backend = Arc::clone(self);
+        self.runtime.spawn(async move {
+            let client = {
+                let slot = backend.client_slot.lock().expect("client");
+                slot.as_ref()
+                    .filter(|client| !client.gate().is_revoked())
+                    .cloned()
+            };
+            let result = match client {
+                Some(client) => {
+                    let call = client
+                        .respond_session_request_receipt(&task_session_id, &request_id, response)
+                        .await;
+                    match call {
+                        Ok(_) => {
+                            refresh_snapshot_and_emit(
+                                &client,
+                                &backend.realtime_slot,
+                                &backend.ui_tx,
+                            )
+                            .await;
+                            Ok(())
+                        }
+                        Err(err) => Err(
+                            crate::pm_work_tasks::PmWorkTaskActionError::from_desk_error(
+                                &err, lang,
+                            ),
+                        ),
+                    }
+                }
+                None => Err(crate::pm_work_tasks::PmWorkTaskActionError::plain(
+                    lang.text(
+                        "서버에 연결되지 않았어요.",
+                        "Not connected to the server.",
+                    ),
+                )),
+            };
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::PmWorkTaskDecisionResult {
+                    connection,
+                    parent_session_id,
+                    task_id,
+                    task_session_id,
+                    request_id,
                     result,
                 })
                 .await;
@@ -16434,6 +16672,7 @@ pub fn map_realtime_notice_to_backend_msg(
             device_id,
         }),
         RealtimeNotice::SwarmBatchUpdated(ev) => Some(BackendMsg::SwarmBatchRealtime(ev)),
+        RealtimeNotice::WorkTasksUpdated(ev) => Some(BackendMsg::WorkTasksRealtime(ev)),
         RealtimeNotice::ConnectionChanged(conn_state) => {
             Some(BackendMsg::RealtimeConnectionChanged(conn_state))
         }

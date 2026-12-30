@@ -5,6 +5,7 @@ import { type ResponsiveSnapshot, stepResponsiveShellFold } from "@/lib/responsi
 import { shellMetrics } from "@/lib/shell-metrics";
 
 export type RightTab =
+  | "work-tasks"
   | "diff"
   | "files"
   | "work-items"
@@ -16,6 +17,7 @@ export type RightTab =
   | "side-chat";
 
 const PERSISTABLE_RIGHT_TABS: ReadonlySet<RightTab> = new Set([
+  "work-tasks",
   "diff",
   "files",
   "work-items",

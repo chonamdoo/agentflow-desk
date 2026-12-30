@@ -1702,6 +1702,15 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                         message: "Resolved on Desk; awaiting next authoritative snapshot."
                     )
                 }
+                if PmWorkTasksContract.isWorkRequestId(approval.id) {
+                    return ApprovalOutcome(
+                        approvalId: approval.id,
+                        decision: decision,
+                        acceptedByServer: false,
+                        refusalCode: "invalid_request",
+                        message: "작업 요청의 대화 정보가 없어 답할 수 없어요."
+                    )
+                }
                 let encodedId = try encodedSegment(approval.id, field: "approvalId")
                 let response: ResolveInboxResponseDTO = try await apiClient.post(
                     baseURL: profile.baseURL,
