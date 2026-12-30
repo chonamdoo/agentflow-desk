@@ -33,7 +33,8 @@ pub use crate::git_checkpoint::{TempIndexDir, run_isolated_git_env, snapshot_tre
 use crate::http_primitives::run_db;
 use crate::providers::SupportedProvider;
 use crate::routes_batch3::studios_workbench_factory::{
-    is_safe_git_ref, is_safe_repo_rel_path, run_with_workspace_write_lease,
+    WorkspaceLease, is_safe_git_ref, is_safe_repo_rel_path, run_with_optional_workspace_lease,
+    run_with_workspace_write_lease,
 };
 use crate::routes_batch3::{Batch3Context, validate_and_normalize_session_create_effort};
 use crate::routes_wave0::json_response_opts;
@@ -2175,6 +2176,24 @@ fn map_derived_db_err(err: DbError, ctx: &Batch3Context<'_>) -> RouteErr {
     RouteErr::db(err, ctx)
 }
 
+async fn busy_source_tip(repo_top: &Path, source_branch: &str) -> Option<String> {
+    let config_dir = repo_top.to_path_buf();
+    let needs_no_files = tokio::task::spawn_blocking(move || {
+        let found = af_desk_db::project_config::diagnose_project_config(&config_dir);
+        found.valid
+            && found
+                .config
+                .is_none_or(|config| config.setup_files.is_empty())
+    })
+    .await
+    .unwrap_or(false);
+    if !needs_no_files {
+        return None;
+    }
+    let (branch, commit) = run_fork_git_branch_head(repo_top).await?;
+    (branch == source_branch).then_some(commit)
+}
+
 async fn run_handoff_or_review(
     ctx: &Batch3Context<'_>,
     sid: &str,
@@ -2549,15 +2568,32 @@ async fn run_handoff_or_review(
     } else {
         source_branch.clone()
     };
-    let ref_task = start_ref.clone();
+    let may_skip_lease =
+        latest_cp.is_some() && !has_pinned_worktree && source.worktree_removed_at.is_none();
+    let free_lease = may_skip_lease
+        .then(|| crate::workspace_isolation::try_acquire_workspace_write_lease(&repo_top))
+        .flatten();
+    let busy_tip = if may_skip_lease && free_lease.is_none() {
+        busy_source_tip(&repo_top, &source_branch).await
+    } else {
+        None
+    };
+    let copy_setup_files = busy_tip.is_none();
+    let lease = match free_lease {
+        Some(lease) => WorkspaceLease::Held(lease),
+        None if busy_tip.is_some() => WorkspaceLease::Skip,
+        None => WorkspaceLease::Wait,
+    };
+    let ref_task = busy_tip.unwrap_or_else(|| start_ref.clone());
     let cp_commit = latest_cp.as_ref().map(|c| c.commit.clone());
     let lease_sid = source.id.clone();
 
     let (created_wt, created_identity, created_fingerprint, had_live_changes) =
-        run_with_workspace_write_lease(
+        run_with_optional_workspace_lease(
             ctx,
             &repo_top,
             "worktree_setup_failed",
+            lease,
             move |leased_top| async move {
                 match fs::symlink_metadata(&wt_task) {
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -2633,8 +2669,11 @@ async fn run_handoff_or_review(
                 let setup_repo = leased_top.clone();
                 let setup_wt = wt_task.clone();
                 match tokio::task::spawn_blocking(move || {
-                    let diag = af_desk_db::project_config::diagnose_project_config(&setup_repo);
-                    diag.config
+                    copy_setup_files
+                        .then(|| {
+                            af_desk_db::project_config::diagnose_project_config(&setup_repo).config
+                        })
+                        .flatten()
                         .filter(|cfg| !cfg.setup_files.is_empty())
                         .map(|cfg| {
                             crate::worktree_conflict::copy_non_secret_setup_files(
