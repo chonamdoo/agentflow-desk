@@ -778,4 +778,65 @@ describe("SchedulesSettings (#4288)", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("요일을 하나 이상");
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it("defaults new routines to local timezoneRule and only switches legacy routines explicitly", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      json({
+        routine: {
+          routineId: "rt-new",
+          title: "새 예약",
+          paused: true,
+          cron: "0 9 * * *",
+          timezone: "Asia/Seoul",
+          timezoneRule: "local",
+        },
+      }),
+    );
+
+    const { rerender } = renderWithClient(<RoutineEditor botId="bot-alpha" routines={[]} />);
+    fireEvent.click(screen.getByTestId("routine-create-btn"));
+    fireEvent.change(screen.getByTestId("routine-title-input"), { target: { value: "새 예약" } });
+    fireEvent.click(screen.getByTestId("routine-save-btn"));
+    await waitFor(() => {
+      const postCall = fetchSpy.mock.calls.find(([, init]) => init?.method === "POST");
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(String(postCall?.[1]?.body))).toMatchObject({
+        title: "새 예약",
+        timezoneRule: "local",
+      });
+    });
+
+    fetchSpy.mockClear();
+    rerender(
+      <RoutineEditor
+        botId="bot-alpha"
+        routines={[
+          {
+            routineId: "rt-legacy",
+            name: "기존 예약",
+            triggerKind: "cron",
+            paused: true,
+            scheduleMode: "daily",
+            timeOfDay: "09:00",
+            timezone: "Asia/Kolkata",
+          },
+        ]}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("routine-edit-btn-rt-legacy"));
+    expect(
+      (screen.getByTestId("routine-timezone-rule-select") as HTMLSelectElement).value,
+    ).toBe("legacy");
+    fireEvent.change(screen.getByTestId("routine-timezone-rule-select"), {
+      target: { value: "local" },
+    });
+    fireEvent.click(screen.getByTestId("routine-save-btn"));
+    await waitFor(() => {
+      const patchCall = fetchSpy.mock.calls.find(
+        ([input, init]) => init?.method === "PATCH" && String(input).includes("/routines/rt-legacy"),
+      );
+      expect(patchCall).toBeTruthy();
+      expect(JSON.parse(String(patchCall?.[1]?.body))).toEqual({ timezoneRule: "local" });
+    });
+  });
 });

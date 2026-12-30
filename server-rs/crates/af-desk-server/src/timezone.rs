@@ -34,6 +34,53 @@ impl CronTimezone {
         Self::Local
     }
 
+    pub fn resolve_local(tz_name: Option<&str>) -> Option<Self> {
+        let trimmed = tz_name.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(name) = trimmed {
+            if let Ok(tz) = name.parse::<chrono_tz::Tz>() {
+                return Some(Self::Iana(tz));
+            }
+            if let Some(mins) = parse_utc_offset_minutes(name)
+                && let Some(off) = FixedOffset::east_opt(mins * 60)
+            {
+                return Some(Self::Fixed(off));
+            }
+            if let Some(mins) = named_timezone_offset_minutes(name)
+                && let Some(off) = FixedOffset::east_opt(mins * 60)
+            {
+                return Some(Self::Fixed(off));
+            }
+            return None;
+        }
+        if let Ok(env_tz) = std::env::var("TZ")
+            && let Ok(tz) = env_tz.trim().parse::<chrono_tz::Tz>()
+        {
+            return Some(Self::Iana(tz));
+        }
+        Some(Self::Local)
+    }
+
+    pub fn offset_seconds(self, dt_utc: DateTime<Utc>) -> i32 {
+        use chrono::Offset;
+        match self {
+            Self::Iana(tz) => dt_utc.with_timezone(&tz).offset().fix().local_minus_utc(),
+            Self::Local => dt_utc
+                .with_timezone(&chrono::Local)
+                .offset()
+                .fix()
+                .local_minus_utc(),
+            Self::Fixed(offset) => offset.local_minus_utc(),
+        }
+    }
+
+    pub fn format_local(self, dt_utc: DateTime<Utc>, fmt: &str) -> String {
+        match self {
+            Self::Iana(tz) => dt_utc.with_timezone(&tz).format(fmt).to_string(),
+            Self::Local => dt_utc.with_timezone(&chrono::Local).format(fmt).to_string(),
+            Self::Fixed(offset) => dt_utc.with_timezone(&offset).format(fmt).to_string(),
+        }
+    }
+
     pub fn components(self, dt_utc: DateTime<Utc>) -> (usize, u32, u32, usize, usize) {
         match self {
             Self::Iana(tz) => {

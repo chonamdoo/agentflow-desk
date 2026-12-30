@@ -34,6 +34,7 @@ export interface RoutineEditorItem {
   readonly promptMd?: string;
   readonly scheduleMode?: RoutineScheduleMode;
   readonly timezone?: string;
+  readonly timezoneRule?: "legacy" | "local";
   readonly timeOfDay?: string;
   readonly daysOfWeek?: readonly string[];
   readonly dayOfMonth?: number;
@@ -286,6 +287,8 @@ export function RoutineDraftForm({
       promptMd: initialRoutine?.promptMd ?? "",
       mode: resolvedMode,
       timezone: normalizeRoutineTimezone(initialRoutine?.timezone, defaultTz),
+      timezoneRule: (initialRoutine?.timezoneRule ??
+        (mode === "create" ? "local" : "legacy")) as "legacy" | "local",
       timeOfDay: initialRoutine?.timeOfDay ?? parseCronFixedTime(initialRoutine?.cron) ?? "09:00",
       daysOfWeek:
         initialRoutine?.daysOfWeek && initialRoutine.daysOfWeek.length > 0
@@ -310,6 +313,9 @@ export function RoutineDraftForm({
   const [promptDraft, setPromptDraft] = useState(baseline.promptMd);
   const [scheduleMode, setScheduleMode] = useState<RoutineScheduleMode>(baseline.mode);
   const [timezoneDraft, setTimezoneDraft] = useState(baseline.timezone);
+  const [timezoneRuleDraft, setTimezoneRuleDraft] = useState<"legacy" | "local">(
+    baseline.timezoneRule,
+  );
   const [timeDraft, setTimeDraft] = useState(baseline.timeOfDay);
   const [daysOfWeek, setDaysOfWeek] = useState<string[]>(baseline.daysOfWeek);
   const [dayOfMonth, setDayOfMonth] = useState(baseline.dayOfMonth);
@@ -357,6 +363,7 @@ export function RoutineDraftForm({
       ? Boolean(promptDraft.trim())
       : promptDraft.trim() !== baseline.promptMd.trim();
   const missedPolicyChanged = mode === "create" || effectiveMissedPolicy !== baseline.missedPolicy;
+  const timezoneRuleChanged = mode === "create" || timezoneRuleDraft !== baseline.timezoneRule;
   const overlapPolicyChanged = mode === "create" || overlapPolicy !== baseline.overlapPolicy;
   const workflowChanged =
     mode === "create" || (workflowId.trim() || null) !== (baseline.workflowId.trim() || null);
@@ -490,6 +497,7 @@ export function RoutineDraftForm({
           }
         : {}),
       ...(missedPolicyChanged ? { missedPolicy: effectiveMissedPolicy } : {}),
+      ...(timezoneRuleChanged ? { timezoneRule: timezoneRuleDraft } : {}),
       ...(overlapPolicyChanged ? { overlapPolicy } : {}),
       ...(quietChanged
         ? {
@@ -589,6 +597,24 @@ export function RoutineDraftForm({
             </select>
           </label>
         </div>
+
+        {mode === "edit" ? (
+          <label className="flex flex-col gap-1">
+            <span className="font-semibold text-muted-foreground">시간대 계산 규칙</span>
+            <select
+              data-testid="routine-timezone-rule-select"
+              value={timezoneRuleDraft}
+              onChange={(e) => setTimezoneRuleDraft(e.target.value as "legacy" | "local")}
+              className={AF_INPUT_CLASS}
+            >
+              <option value="legacy">기존 규칙 유지</option>
+              <option value="local">지역 시간대로 통일</option>
+            </select>
+            <span className="text-[length:var(--t-2xs)] text-muted-foreground">
+              바꾸면 실행 기준 시각이 새로 잡혀 놓친 실행은 다시 돌지 않습니다.
+            </span>
+          </label>
+        ) : null}
 
         {scheduleMode === "interval" ? (
           <div className="grid grid-cols-2 gap-2">

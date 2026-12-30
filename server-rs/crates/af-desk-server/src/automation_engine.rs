@@ -240,6 +240,10 @@ pub fn validate_guards_spec(guards: &Value) -> Result<(), String> {
     parse_and_validate_guards(guards).map(|_| ())
 }
 
+fn is_local_automation_timezone_rule(trigger: &Value) -> bool {
+    jstr(trigger, "timezoneRule").is_some_and(|s| s.eq_ignore_ascii_case("local"))
+}
+
 fn schedule_version_for_automation(auto: &AutomationRecord, tz_name: Option<&str>) -> String {
     let expr = jstr(&auto.trigger, "cron")
         .or_else(|| jstr(&auto.trigger, "expression"))
@@ -249,12 +253,17 @@ fn schedule_version_for_automation(auto: &AutomationRecord, tz_name: Option<&str
         .get("catchUpMissed")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    format!(
+    let base = format!(
         "v1|{}|{}|{}",
         expr.trim(),
         tz_name.unwrap_or("").trim(),
         u8::from(catch_up)
-    )
+    );
+    if is_local_automation_timezone_rule(&auto.trigger) {
+        format!("{base}|local")
+    } else {
+        base
+    }
 }
 
 const LIVE_TICK_MAX_WINDOW_MS: i64 = 120_000;
@@ -688,10 +697,13 @@ fn compute_next_run_iso(
         jstr(&auto.trigger, "timezone").or_else(|| project_tz.get(pid).and_then(|t| t.as_deref()));
     let start_ms = now_ms.saturating_add(1);
     let end_ms = now_ms.saturating_add(LIST_UPCOMING_HORIZON_MS);
-    let ts = parsed
-        .expand_in_range_tz(start_ms, end_ms, tz_name, 1)
-        .into_iter()
-        .next()?;
+    let ts = if is_local_automation_timezone_rule(&auto.trigger) {
+        parsed.expand_in_range_tz_local(start_ms, end_ms, tz_name, 1)
+    } else {
+        parsed.expand_in_range_tz(start_ms, end_ms, tz_name, 1)
+    }
+    .into_iter()
+    .next()?;
     chrono::DateTime::from_timestamp_millis(ts)
         .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
@@ -1675,18 +1687,34 @@ fn render_template_placeholders(template: &str, ctx: &Value) -> String {
     out
 }
 
-pub(crate) fn build_default_template_context(
+pub(crate) fn build_default_template_context_with_rule(
     project_name: Option<&str>,
     tz_name: Option<&str>,
     now_ms: i64,
+    is_local: bool,
 ) -> Value {
-    let offset = crate::schedule::resolve_timezone_offset(tz_name, 0);
-    let dt = chrono::DateTime::from_timestamp_millis(now_ms)
-        .unwrap_or_else(chrono::Utc::now)
-        .with_timezone(&offset);
+    let dt_utc = chrono::DateTime::from_timestamp_millis(now_ms).unwrap_or_else(chrono::Utc::now);
+    let (date_str, time_str) = if is_local {
+        let tz = crate::timezone::CronTimezone::resolve_local(tz_name).unwrap_or(
+            crate::timezone::CronTimezone::Fixed(
+                chrono::FixedOffset::east_opt(0).expect("UTC offset"),
+            ),
+        );
+        (
+            tz.format_local(dt_utc, "%Y-%m-%d"),
+            tz.format_local(dt_utc, "%H:%M"),
+        )
+    } else {
+        let offset = crate::schedule::resolve_timezone_offset(tz_name, 0);
+        let dt = dt_utc.with_timezone(&offset);
+        (
+            dt.format("%Y-%m-%d").to_string(),
+            dt.format("%H:%M").to_string(),
+        )
+    };
     let mut map = Map::new();
-    map.insert("date".to_string(), json!(dt.format("%Y-%m-%d").to_string()));
-    map.insert("time".to_string(), json!(dt.format("%H:%M").to_string()));
+    map.insert("date".to_string(), json!(date_str));
+    map.insert("time".to_string(), json!(time_str));
     if let Some(name) = project_name.map(str::trim).filter(|s| !s.is_empty()) {
         map.insert("project".to_string(), json!({ "name": name }));
     }
@@ -1837,7 +1865,7 @@ fn build_automation_prompt_with_defaults(
 
 #[cfg(test)]
 fn build_automation_prompt(auto: &AutomationRecord, trigger_context: Option<&Value>) -> String {
-    let defaults = build_default_template_context(None, None, now_millis());
+    let defaults = build_default_template_context_with_rule(None, None, now_millis(), false);
     build_automation_prompt_with_defaults(auto, trigger_context, &defaults, None)
 }
 
@@ -3326,8 +3354,12 @@ async fn execute_automation_run_inner(
         }
         drop(admission);
         let default_tz = jstr(&auto.trigger, "timezone").or(quiet_default_tz.as_deref());
-        let default_ctx =
-            build_default_template_context(project_name.as_deref(), default_tz, now_ms);
+        let default_ctx = build_default_template_context_with_rule(
+            project_name.as_deref(),
+            default_tz,
+            now_ms,
+            is_local_automation_timezone_rule(&auto.trigger),
+        );
         let prompt = build_automation_prompt_with_defaults(
             &auto,
             ctx_clone.as_ref(),
@@ -4084,15 +4116,24 @@ pub async fn run_automation_scheduler_tick(
                 Some((ver, eval_ms, _, _)) if ver == &sched_ver => *eval_ms,
                 _ => window_start,
             };
+            let is_local_tz = is_local_automation_timezone_rule(&auto.trigger);
             let is_live_window = now_ms.saturating_sub(window_start) <= LIVE_TICK_MAX_WINDOW_MS;
             let (live_due_opt, _) = if is_live_window {
-                parsed.latest_due_in_range_tz(window_start, now_ms, tz_name)
+                if is_local_tz {
+                    parsed.latest_due_in_range_tz_local(window_start, now_ms, tz_name)
+                } else {
+                    parsed.latest_due_in_range_tz(window_start, now_ms, tz_name)
+                }
             } else {
                 (None, 0)
             };
             let downtime_end = if is_live_window { window_start } else { now_ms };
             let (downtime_due_opt, downtime_count) = if lookback_start < downtime_end {
-                parsed.latest_due_in_range_tz(lookback_start, downtime_end, tz_name)
+                if is_local_tz {
+                    parsed.latest_due_in_range_tz_local(lookback_start, downtime_end, tz_name)
+                } else {
+                    parsed.latest_due_in_range_tz(lookback_start, downtime_end, tz_name)
+                }
             } else {
                 (None, 0)
             };
@@ -11084,6 +11125,85 @@ mod tests {
         );
         assert_eq!(recovery.last_event_seq, Some(seq_racing));
         assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn automation_timezone_rule_defaults_local_and_preserves_legacy_version() {
+        let (root, runtime, _pid) = test_db_runtime("auto-tz-rule");
+        let db = &runtime.db;
+        let created = db
+            .create_automation(&json!({
+                "name": "콜카타 아침 점검",
+                "enabled": false,
+                "trigger": {
+                    "type": "cron",
+                    "expression": "0 9 * * *",
+                    "timezone": "Asia/Kolkata"
+                },
+                "action": { "type": "message-pm", "prompt": "hi" },
+                "target": { "mode": "global" },
+                "guards": {}
+            }))
+            .expect("create cron automation");
+        assert_eq!(created.trigger["timezoneRule"], "local");
+        assert_eq!(
+            schedule_version_for_automation(&created, Some("Asia/Kolkata")),
+            "v1|0 9 * * *|Asia/Kolkata|0|local"
+        );
+
+        let updated = db
+            .update_automation(
+                &created.id,
+                &json!({
+                    "trigger": {
+                        "type": "cron",
+                        "expression": "30 9 * * *",
+                        "timezone": "Asia/Kolkata"
+                    }
+                }),
+            )
+            .expect("preserve rule on trigger edit");
+        assert_eq!(updated.trigger["timezoneRule"], "local");
+
+        let legacy_auto = db
+            .create_automation(&json!({
+                "name": "기존 규칙 점검",
+                "enabled": false,
+                "trigger": {
+                    "type": "cron",
+                    "expression": "0 9 * * *",
+                    "timezone": "America/New_York",
+                    "timezoneRule": "legacy"
+                },
+                "action": { "type": "message-pm", "prompt": "hi" },
+                "target": { "mode": "global" },
+                "guards": {}
+            }))
+            .expect("create legacy cron automation");
+        assert_eq!(
+            schedule_version_for_automation(&legacy_auto, Some("America/New_York")),
+            "v1|0 9 * * *|America/New_York|0"
+        );
+
+        let summer_ms = chrono::DateTime::parse_from_rfc3339("2026-07-15T13:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let local_ctx = build_default_template_context_with_rule(
+            Some("proj"),
+            Some("America/New_York"),
+            summer_ms,
+            true,
+        );
+        let legacy_ctx = build_default_template_context_with_rule(
+            Some("proj"),
+            Some("America/New_York"),
+            summer_ms,
+            false,
+        );
+        assert_eq!(local_ctx["time"], "09:00");
+        assert_eq!(legacy_ctx["time"], "08:00");
 
         let _ = std::fs::remove_dir_all(&root);
     }

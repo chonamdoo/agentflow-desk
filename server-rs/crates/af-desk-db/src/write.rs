@@ -23,6 +23,59 @@ use crate::write_bots::{
     ensure_open_channel_bindings_for_account_change_on_conn,
 };
 
+fn normalize_automation_trigger_timezone_rule(
+    trigger: &mut Value,
+    existing_trigger: Option<&Value>,
+    default_local: bool,
+) -> Result<(), DbError> {
+    let Some(obj) = trigger.as_object_mut() else {
+        return Ok(());
+    };
+    let is_cron = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("cron"));
+    if !is_cron {
+        return Ok(());
+    }
+    match obj.get("timezoneRule") {
+        None | Some(Value::Null) => {
+            if default_local {
+                obj.insert(
+                    "timezoneRule".to_string(),
+                    Value::String(crate::workflow_routine_webhook::TIMEZONE_RULE_LOCAL.to_string()),
+                );
+            } else if let Some(prev) = existing_trigger
+                .and_then(|t| t.get("timezoneRule"))
+                .and_then(Value::as_str)
+                .and_then(crate::workflow_routine_webhook::parse_timezone_rule)
+            {
+                obj.insert("timezoneRule".to_string(), Value::String(prev.to_string()));
+            } else {
+                obj.remove("timezoneRule");
+            }
+            Ok(())
+        }
+        Some(Value::String(raw)) => {
+            let Some(normalized) = crate::workflow_routine_webhook::parse_timezone_rule(raw) else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_timezone_rule",
+                    message: "timezoneRule must be 'legacy' or 'local'".to_string(),
+                });
+            };
+            obj.insert(
+                "timezoneRule".to_string(),
+                Value::String(normalized.to_string()),
+            );
+            Ok(())
+        }
+        Some(_) => Err(DbError::InvalidInput {
+            code: "invalid_timezone_rule",
+            message: "timezoneRule must be 'legacy' or 'local'".to_string(),
+        }),
+    }
+}
+
 pub enum GlobalFactoryCommand {
     Stop,
     Resume { expected_revision: u64 },
@@ -2586,7 +2639,8 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or("user")
             .to_string();
-        let trigger_val = input.get("trigger").unwrap_or(&json!({})).clone();
+        let mut trigger_val = input.get("trigger").unwrap_or(&json!({})).clone();
+        normalize_automation_trigger_timezone_rule(&mut trigger_val, None, true)?;
         crate::validation::validate_schedule_payload_dates(&trigger_val)?;
         crate::validation::validate_schedule_payload_dates(input)?;
         let trigger = serde_json::to_string(&trigger_val)?;
@@ -2650,15 +2704,20 @@ impl DeskDb {
         actor: &str,
         is_owner: bool,
     ) -> Result<AutomationRecord, DbError> {
-        let _ = self.get_automation(id)?;
-        if let Some(trig) = patch.get("trigger") {
+        let existing_auto = self.get_automation(id)?;
+        let mut normalized_trigger_patch = patch.get("trigger").cloned();
+        if let Some(ref mut trig) = normalized_trigger_patch {
+            normalize_automation_trigger_timezone_rule(trig, Some(&existing_auto.trigger), false)?;
             crate::validation::validate_schedule_payload_dates(trig)?;
         }
         crate::validation::validate_schedule_payload_dates(patch)?;
         let now = now_iso();
         let now_ms = chrono::Utc::now().timestamp_millis();
         let aid = id.to_string();
-        let patch_clone = patch.clone();
+        let mut patch_clone = patch.clone();
+        if let (Some(obj), Some(trig)) = (patch_clone.as_object_mut(), normalized_trigger_patch) {
+            obj.insert("trigger".to_string(), trig);
+        }
         let actor_owned = actor.trim().to_string();
         let touches_exec_scope = patch_clone.get("approvedAutonomy").is_some()
             || patch_clone.get("action").is_some()

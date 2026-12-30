@@ -336,6 +336,29 @@ impl ParsedCron {
         tz_name: Option<&str>,
         limit: usize,
     ) -> Vec<i64> {
+        self.expand_in_range_with_tz(start_ms, end_ms, CronTimezone::resolve(tz_name), limit)
+    }
+
+    pub(crate) fn expand_in_range_tz_local(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        tz_name: Option<&str>,
+        limit: usize,
+    ) -> Vec<i64> {
+        let Some(tz) = CronTimezone::resolve_local(tz_name) else {
+            return Vec::new();
+        };
+        self.expand_in_range_with_tz(start_ms, end_ms, tz, limit)
+    }
+
+    fn expand_in_range_with_tz(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        tz: CronTimezone,
+        limit: usize,
+    ) -> Vec<i64> {
         if end_ms < start_ms || limit == 0 {
             return Vec::new();
         }
@@ -347,7 +370,6 @@ impl ParsedCron {
         if cur_ms > end_min {
             return Vec::new();
         }
-        let tz = CronTimezone::resolve(tz_name);
         let mut out = Vec::new();
         let mut steps = 0usize;
         let max_steps = 527_040_usize;
@@ -385,6 +407,31 @@ impl ParsedCron {
         end_ms_inclusive: i64,
         tz_name: Option<&str>,
     ) -> (Option<i64>, usize) {
+        self.latest_due_in_range_with_tz(
+            start_ms_exclusive,
+            end_ms_inclusive,
+            CronTimezone::resolve(tz_name),
+        )
+    }
+
+    pub(crate) fn latest_due_in_range_tz_local(
+        &self,
+        start_ms_exclusive: i64,
+        end_ms_inclusive: i64,
+        tz_name: Option<&str>,
+    ) -> (Option<i64>, usize) {
+        let Some(tz) = CronTimezone::resolve_local(tz_name) else {
+            return (None, 0);
+        };
+        self.latest_due_in_range_with_tz(start_ms_exclusive, end_ms_inclusive, tz)
+    }
+
+    fn latest_due_in_range_with_tz(
+        &self,
+        start_ms_exclusive: i64,
+        end_ms_inclusive: i64,
+        tz: CronTimezone,
+    ) -> (Option<i64>, usize) {
         if end_ms_inclusive <= start_ms_exclusive {
             return (None, 0);
         }
@@ -393,7 +440,6 @@ impl ParsedCron {
         if end_min < start_min {
             return (None, 0);
         }
-        let tz = CronTimezone::resolve(tz_name);
 
         let mut latest: Option<i64> = None;
         let mut count = 0usize;
@@ -834,19 +880,26 @@ pub fn expand_routine_occurrences(
     }
     let capped_limit = limit.min(MAX_OCCURRENCES_PER_ROUTINE);
     let mode = resolve_schedule_mode(meta);
-    let offset = resolve_timezone_offset(
-        meta.get("timezone").and_then(Value::as_str),
-        fallback_tz_offset_minutes,
-    );
+    let tz_name = meta.get("timezone").and_then(Value::as_str);
+    let is_local = is_local_routine_timezone_rule(meta);
 
     if mode == "off" || mode == "first_chat" {
         return Vec::new();
     }
 
     if mode == "interval" {
+        let offset_ms = if is_local {
+            let Some(tz) = CronTimezone::resolve_local(tz_name) else {
+                return Vec::new();
+            };
+            let anchor = DateTime::from_timestamp_millis(start_ms).unwrap_or_else(Utc::now);
+            i64::from(tz.offset_seconds(anchor)) * 1000
+        } else {
+            let offset = resolve_timezone_offset(tz_name, fallback_tz_offset_minutes);
+            i64::from(offset.local_minus_utc()) * 1000
+        };
         let interval_mins = parse_interval_minutes(meta).unwrap_or(60).max(1);
         let step_ms = i64::from(interval_mins) * 60_000;
-        let offset_ms = i64::from(offset.local_minus_utc()) * 1000;
         let shifted_start = start_ms.saturating_add(offset_ms);
         let rem = shifted_start.rem_euclid(step_ms);
         let first_shifted = if rem == 0 {
@@ -874,7 +927,12 @@ pub fn expand_routine_occurrences(
     let Ok(parsed) = ParsedCron::parse(&cron_expr) else {
         return Vec::new();
     };
-    parsed.expand_in_range(start_ms, end_ms, offset, capped_limit)
+    if is_local {
+        parsed.expand_in_range_tz_local(start_ms, end_ms, tz_name, capped_limit)
+    } else {
+        let offset = resolve_timezone_offset(tz_name, fallback_tz_offset_minutes);
+        parsed.expand_in_range(start_ms, end_ms, offset, capped_limit)
+    }
 }
 
 pub fn latest_routine_occurrence_in_window(
@@ -887,17 +945,22 @@ pub fn latest_routine_occurrence_in_window(
         return None;
     }
     let mode = resolve_schedule_mode(meta);
-    let offset = resolve_timezone_offset(
-        meta.get("timezone").and_then(Value::as_str),
-        fallback_tz_offset_minutes,
-    );
+    let tz_name = meta.get("timezone").and_then(Value::as_str);
+    let is_local = is_local_routine_timezone_rule(meta);
     if mode == "off" || mode == "first_chat" {
         return None;
     }
     if mode == "interval" {
+        let offset_ms = if is_local {
+            let tz = CronTimezone::resolve_local(tz_name)?;
+            let anchor = DateTime::from_timestamp_millis(end_ms).unwrap_or_else(Utc::now);
+            i64::from(tz.offset_seconds(anchor)) * 1000
+        } else {
+            let offset = resolve_timezone_offset(tz_name, fallback_tz_offset_minutes);
+            i64::from(offset.local_minus_utc()) * 1000
+        };
         let interval_mins = parse_interval_minutes(meta).unwrap_or(60).max(1);
         let step_ms = i64::from(interval_mins) * 60_000;
-        let offset_ms = i64::from(offset.local_minus_utc()) * 1000;
         let shifted_end = end_ms.saturating_add(offset_ms);
         let rem = shifted_end.rem_euclid(step_ms);
         let slot = shifted_end.saturating_sub(rem).saturating_sub(offset_ms);
@@ -905,7 +968,22 @@ pub fn latest_routine_occurrence_in_window(
     }
     let cron_expr = effective_cron_for_preset(&mode, meta)?;
     let parsed = ParsedCron::parse(&cron_expr).ok()?;
-    parsed.latest_in_range(start_ms, end_ms, offset)
+    if is_local {
+        parsed
+            .latest_due_in_range_tz_local(start_ms.saturating_sub(1), end_ms, tz_name)
+            .0
+    } else {
+        let offset = resolve_timezone_offset(tz_name, fallback_tz_offset_minutes);
+        parsed.latest_in_range(start_ms, end_ms, offset)
+    }
+}
+
+fn routine_timezone_rule(meta: &Value) -> &'static str {
+    af_desk_db::workflow_routine_webhook::resolve_routine_timezone_rule(meta)
+}
+
+fn is_local_routine_timezone_rule(meta: &Value) -> bool {
+    routine_timezone_rule(meta) == af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL
 }
 
 fn routine_schedule_version(meta: &Value) -> i64 {
@@ -1143,6 +1221,7 @@ pub(crate) fn build_schedule_calendar(
             .map(|s| Value::String(s.to_string()))
             .unwrap_or(Value::Null);
         let schedule_summary = format_schedule_summary(&meta);
+        let routine_tz_rule = routine_timezone_rule(&meta);
         let routine_tz = meta
             .get("timezone")
             .and_then(Value::as_str)
@@ -1214,6 +1293,7 @@ pub(crate) fn build_schedule_calendar(
             "cron": cron_val,
             "scheduleSummary": schedule_summary,
             "timezone": routine_tz,
+            "timezoneRule": routine_tz_rule,
             "paused": paused,
             "state": state,
             "deepDrill": deep_drill,
@@ -3197,7 +3277,20 @@ pub fn evaluate_bot_routine_dry_run_at(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let Some(tz) = explicit_tz
+    let tz_rule = routine_timezone_rule(&meta);
+    let is_local_rule = tz_rule == af_desk_db::workflow_routine_webhook::TIMEZONE_RULE_LOCAL;
+    let local_tz = if is_local_rule {
+        CronTimezone::resolve_local(explicit_tz)
+    } else {
+        None
+    };
+    if is_local_rule {
+        if let Some(tz) = explicit_tz
+            && CronTimezone::resolve_local(Some(tz)).is_none()
+        {
+            push_unique_code(&mut warnings, "unrecognized_timezone");
+        }
+    } else if let Some(tz) = explicit_tz
         && named_timezone_offset_minutes(tz).is_none()
         && parse_utc_offset_minutes(tz).is_none()
     {
@@ -3324,11 +3417,14 @@ pub fn evaluate_bot_routine_dry_run_at(
     };
     let next_run_label = next_scheduled_slot_ms.and_then(|ts| {
         DateTime::from_timestamp_millis(ts).map(|dt| {
-            format!(
-                "{} {}",
-                dt.with_timezone(&offset).format("%Y-%m-%d %H:%M"),
-                timezone_label
-            )
+            let formatted = if let Some(tz) = local_tz {
+                tz.format_local(dt, "%Y-%m-%d %H:%M")
+            } else {
+                dt.with_timezone(&offset)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            };
+            format!("{formatted} {timezone_label}")
         })
     });
 
@@ -3401,6 +3497,7 @@ pub fn evaluate_bot_routine_dry_run_at(
             "scheduleSummary": schedule_summary,
             "cron": effective_cron,
             "timezone": timezone_label,
+            "timezoneRule": tz_rule,
             "nextRunAtMs": next_run_at_ms,
             "nextScheduledSlotMs": next_scheduled_slot_ms,
             "nextRunLabel": next_run_label,
@@ -8160,6 +8257,317 @@ mod tests {
             fall,
             Some([ts_ms("2026-11-01T05:30:00Z"), fall[0], fall[1]]),
         );
+    }
+
+    #[test]
+    fn local_timezone_rule_unifies_calendar_bot_and_automation_candidates() {
+        use super::latest_routine_occurrence_in_window;
+
+        fn compare_local(
+            after: &str,
+            preset: serde_json::Value,
+            cron: &str,
+            expected: Option<[i64; 3]>,
+        ) {
+            let after = ts_ms(after);
+            let end = after + super::UPCOMING_LOOKAHEAD_MS;
+            let timezone = preset["timezone"].as_str();
+            let mut custom = json!({"cron": cron, "timezoneRule": "local"});
+            if let Some(tz) = timezone {
+                custom["timezone"] = json!(tz);
+            }
+            for meta in [&preset, &custom] {
+                let cal = expand_routine_occurrences(meta, after + 1, end, 540, 3);
+                let bot = expand_routine_occurrences(meta, after + 1, end, 0, 3);
+                assert_eq!(cal, bot, "cal == bot for {meta}");
+                match expected {
+                    Some(exp) => {
+                        assert_eq!(cal, exp, "local expected for {meta}");
+                        let mut start = after + 1;
+                        for slot in exp {
+                            assert_eq!(
+                                latest_routine_occurrence_in_window(meta, start, slot - 1, 0),
+                                None,
+                                "before {slot} {meta}"
+                            );
+                            assert_eq!(
+                                latest_routine_occurrence_in_window(meta, start, slot, 0),
+                                Some(slot),
+                                "at {slot} {meta}"
+                            );
+                            start = slot + 1;
+                        }
+                    }
+                    None if timezone.is_none() => {
+                        assert_eq!(cal.len(), 3, "unset local len for {meta}");
+                        for &slot in &cal {
+                            let (h, m, _) = super::local_hour_minute_for_tz(slot, None).unwrap();
+                            assert_eq!((h, m), (9, 0), "unset local clock {slot}");
+                        }
+                    }
+                    None => {
+                        assert!(cal.is_empty(), "unknown zone fail-closed {meta}");
+                        assert_eq!(
+                            latest_routine_occurrence_in_window(meta, after + 1, end, 0),
+                            None,
+                            "unknown zone latest fail-closed {meta}"
+                        );
+                    }
+                }
+            }
+
+            let parsed = ParsedCron::parse(cron).expect("valid cron");
+            let aut = parsed.expand_in_range_tz_local(after + 1, end, timezone, 3);
+            match expected {
+                Some(exp) => {
+                    assert_eq!(aut, exp, "aut == local for {custom}");
+                    for (index, slot) in aut.into_iter().enumerate() {
+                        assert_eq!(
+                            parsed.latest_due_in_range_tz_local(after, slot, timezone),
+                            (Some(slot), index + 1),
+                            "aut due {custom}"
+                        );
+                    }
+                }
+                None if timezone.is_none() => {
+                    let cal = expand_routine_occurrences(&custom, after + 1, end, 540, 3);
+                    assert_eq!(aut, cal, "aut == cal for unset local");
+                }
+                None => {
+                    assert!(aut.is_empty(), "aut fail-closed unknown zone");
+                    assert_eq!(
+                        parsed.latest_due_in_range_tz_local(after, end, timezone),
+                        (None, 0)
+                    );
+                }
+            }
+        }
+
+        let slots =
+            |days: [&str; 3], time: &str| days.map(|day| ts_ms(&format!("2026-{day}T{time}:00Z")));
+        let july = ["07-15", "07-16", "07-17"];
+        let seoul = slots(july, "00:00");
+        let india = slots(july, "03:30");
+        for (zone, expected) in [
+            (Some("Asia/Seoul"), Some(seoul)),
+            (Some("Asia/Kolkata"), Some(india)),
+            (Some("UTC+05:30"), Some(india)),
+            (None, None),
+            (Some("Missing/Zone"), None),
+        ] {
+            let mut preset = json!({"timeOfDay": "09:00", "timezoneRule": "local"});
+            if let Some(z) = zone {
+                preset["timezone"] = json!(z);
+            }
+            compare_local("2026-07-14T23:59:00Z", preset, "0 9 * * *", expected);
+        }
+
+        let ny = "America/New_York";
+        let weekdays = ["07-17", "07-20", "07-21"];
+        compare_local(
+            "2026-07-16T23:59:00Z",
+            json!({"scheduleMode": "weekdays", "timeOfDay": "09:00", "timezone": ny, "timezoneRule": "local"}),
+            "0 9 * * 1-5",
+            Some(slots(weekdays, "13:00")),
+        );
+        compare_local(
+            "2026-03-07T23:59:00Z",
+            json!({"timeOfDay": "02:30", "timezone": ny, "timezoneRule": "local"}),
+            "30 2 * * *",
+            Some(slots(["03-09", "03-10", "03-11"], "06:30")),
+        );
+        let fall = [
+            ts_ms("2026-11-01T05:30:00Z"),
+            ts_ms("2026-11-01T06:30:00Z"),
+            ts_ms("2026-11-02T06:30:00Z"),
+        ];
+        compare_local(
+            "2026-10-31T23:59:00Z",
+            json!({"timeOfDay": "01:30", "timezone": ny, "timezoneRule": "local"}),
+            "30 1 * * *",
+            Some(fall),
+        );
+    }
+
+    #[test]
+    fn timezone_rule_opt_in_defaults_switches_and_reverts_without_replay() {
+        use af_desk_db::RoutineWakeCursorStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-tz-rule-opt-in-{}-{}",
+            std::process::id(),
+            af_desk_db::write::now_millis()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = DeskDb::open(&dir.join("desk.db"), None).expect("open db");
+        let bot = db
+            .create_bot(&json!({ "displayName": "시간대 봇", "role": "ops" }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+        let created = db
+            .create_bot_routine(
+                &bot_id,
+                &json!({
+                    "routineId": "new-kolkata",
+                    "title": "새 콜카타 루틴",
+                    "scheduleMode": "daily",
+                    "timeOfDay": "09:00",
+                    "timezone": "Asia/Kolkata",
+                    "missedPolicy": "run_once_on_wake",
+                    "paused": false
+                }),
+            )
+            .expect("create routine");
+        assert_eq!(created["timezoneRule"], "local");
+
+        let err = db
+            .create_bot_routine(
+                &bot_id,
+                &json!({
+                    "routineId": "bad-rule",
+                    "title": "잘못된 규칙",
+                    "scheduleMode": "daily",
+                    "timeOfDay": "09:00",
+                    "timezone": "Asia/Seoul",
+                    "timezoneRule": "invalid",
+                    "paused": true
+                }),
+            )
+            .expect_err("reject invalid rule");
+        assert!(err.to_string().contains("timezoneRule"));
+
+        let legacy_meta = json!({
+            "title": "기존 콜카타 루틴",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "Asia/Kolkata",
+            "missedPolicy": "run_once_on_wake",
+            "quietHours": { "start": "22:00", "end": "07:00", "timezone": "Asia/Seoul" }
+        });
+        let legacy_ver = super::routine_schedule_version(&legacy_meta);
+        let legacy_wm = serde_json::to_string(&json!({ "routineMeta": legacy_meta })).unwrap();
+        let t_seed = ts_ms("2026-07-14T23:59:00Z");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_watch_cursors \
+                 (watch_id, bot_id, routine_id, baseline_recorded, change_seq, last_digest_sha256, \
+                  watermark_json, consecutive_errors, needs_you_card_id, watch_disabled, updated_at) \
+                 VALUES ('rt_legacy_kolkata', ?1, 'legacy-kolkata', 0, 0, NULL, ?2, 0, NULL, 0, ?3)",
+                af_desk_db::rusqlite::params![bot_id, legacy_wm, t_seed],
+            )?;
+            conn.execute(
+                "INSERT INTO trigger_routine_state (routine_id, bot_id, state) VALUES ('legacy-kolkata', ?1, 'enabled')",
+                af_desk_db::rusqlite::params![bot_id],
+            )?;
+            Ok(())
+        })
+        .expect("seed legacy routine");
+        db.load_or_init_routine_wake_cursor(&bot_id, "legacy-kolkata", legacy_ver, true, t_seed)
+            .expect("seed cursor");
+
+        let renamed = db
+            .patch_bot_routine(&bot_id, "legacy-kolkata", &json!({ "title": "제목 수정" }))
+            .expect("patch title");
+        assert!(renamed["meta"].get("timezoneRule").is_none());
+        assert_eq!(
+            super::routine_schedule_version(&renamed["meta"]),
+            legacy_ver
+        );
+        assert_eq!(renamed["meta"]["timezone"], "Asia/Kolkata");
+        assert_eq!(renamed["meta"]["quietHours"]["timezone"], "Asia/Seoul");
+
+        let switched = db
+            .patch_bot_routine(
+                &bot_id,
+                "legacy-kolkata",
+                &json!({ "timezoneRule": "local" }),
+            )
+            .expect("switch to local");
+        let local_ver = super::routine_schedule_version(&switched["meta"]);
+        assert_eq!(switched["timezoneRule"], "local");
+        assert_ne!(local_ver, legacy_ver);
+        assert_eq!(switched["meta"]["timezone"], "Asia/Kolkata");
+        assert_eq!(switched["meta"]["quietHours"]["timezone"], "Asia/Seoul");
+
+        let t_switch = ts_ms("2026-07-15T04:00:00Z");
+        let cursor_after_switch = db
+            .load_or_init_routine_wake_cursor(&bot_id, "legacy-kolkata", local_ver, true, t_switch)
+            .expect("cursor reset");
+        assert_eq!(cursor_after_switch.evaluated_through_ms, t_switch);
+        assert!(cursor_after_switch.pending_slot_ms.is_none());
+
+        let reverted = db
+            .patch_bot_routine(
+                &bot_id,
+                "legacy-kolkata",
+                &json!({ "timezoneRule": "legacy" }),
+            )
+            .expect("revert to legacy");
+        assert_eq!(reverted["timezoneRule"], "legacy");
+        assert_eq!(
+            super::routine_schedule_version(&reverted["meta"]),
+            legacy_ver
+        );
+
+        let now_ms = ts_ms("2026-07-14T23:59:00Z");
+        let local_dry =
+            super::evaluate_bot_routine_dry_run_at(&db, &bot_id, "new-kolkata", None, 540, now_ms)
+                .expect("kolkata local dry run");
+        assert_eq!(local_dry["dryRun"]["valid"], true);
+        assert_eq!(local_dry["dryRun"]["timezoneRule"], "local");
+        assert_eq!(
+            local_dry["dryRun"]["nextRunAtMs"],
+            ts_ms("2026-07-15T03:30:00Z")
+        );
+        assert!(
+            !local_dry["dryRun"]["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w == "unrecognized_timezone")
+        );
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "unknown-local",
+                "title": "알 수 없는 지역",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "Missing/Zone",
+                "paused": false
+            }),
+        )
+        .expect("create unknown zone routine");
+        let unknown_dry = super::evaluate_bot_routine_dry_run_at(
+            &db,
+            &bot_id,
+            "unknown-local",
+            None,
+            540,
+            now_ms,
+        )
+        .expect("unknown local dry run");
+        assert_eq!(unknown_dry["dryRun"]["valid"], false);
+        assert_eq!(unknown_dry["dryRun"]["timezoneRule"], "local");
+        assert!(unknown_dry["dryRun"]["nextRunAtMs"].is_null());
+        assert!(
+            unknown_dry["dryRun"]["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w == "unrecognized_timezone")
+        );
+        assert!(
+            unknown_dry["dryRun"]["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e == "no_upcoming_occurrence")
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

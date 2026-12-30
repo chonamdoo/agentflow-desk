@@ -3285,6 +3285,7 @@ fn list_bot_routines_on_conn(conn: &Connection, bot_id: &str) -> Result<Vec<Valu
                     "intervalMinutes",
                     "intervalHours",
                     "timezone",
+                    "timezoneRule",
                     "missedPolicy",
                     "maxCatchUp",
                     "overlapPolicy",
