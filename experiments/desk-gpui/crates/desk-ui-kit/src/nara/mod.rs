@@ -51,9 +51,10 @@ pub use question_dock::{
 pub use responsive_fold::{NaraDesktopFoldState, NaraDesktopTier, NaraFoldTransition};
 pub use shell_parts::{
     NaraConnectionLineState, NaraDockPanel, NaraHead, NaraPipSpec, NaraSheet, NaraShellFrame,
-    RunningServerActions, format_connection_line_label, format_received_until_label,
-    nara_connection_line, nara_dock, nara_dock_with_header, nara_filter_capsule_grid, nara_head,
-    nara_host_notice_bar, nara_host_notice_bar_with_actions, nara_host_notice_box,
+    RunningServerActions, format_connection_line_label, format_connection_line_label_for_lang,
+    format_received_until_label, format_received_until_label_for_lang, nara_connection_line,
+    nara_connection_line_for_lang, nara_dock, nara_dock_with_header, nara_filter_capsule_grid,
+    nara_head, nara_host_notice_bar, nara_host_notice_bar_with_actions, nara_host_notice_box,
     nara_host_notice_box_with_snooze, nara_pip_frame, nara_rstack, nara_rstack_with_pip,
     nara_running_servers_section, nara_running_servers_section_interactive, nara_sheet, nara_shell,
     nara_thread_dock, nara_toggle_switch, running_server_open_url, visible_running_server_count,

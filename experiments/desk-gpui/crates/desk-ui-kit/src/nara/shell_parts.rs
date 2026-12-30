@@ -3,9 +3,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
-    rgb, rgba,
+    AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px, rgb, rgba,
 };
 
 use crate::icons::{IconName, icon_svg};
@@ -1243,20 +1243,41 @@ pub enum NaraConnectionLineState {
 }
 
 pub fn format_connection_line_label(state: &NaraConnectionLineState) -> String {
+    format_connection_line_label_for_lang(state, NaraDisplayLang::Ko)
+}
+
+pub fn format_connection_line_label_for_lang(
+    state: &NaraConnectionLineState,
+    lang: NaraDisplayLang,
+) -> String {
     match state {
         NaraConnectionLineState::Reconnecting { host_name, .. } => {
             let host = host_name
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("컴퓨터");
-            format!("{host}에 다시 연결하는 중")
+                .unwrap_or_else(|| lang.text("컴퓨터", "host"));
+            match lang {
+                NaraDisplayLang::Ko => format!("{host}에 다시 연결하는 중"),
+                NaraDisplayLang::En => format!("Reconnecting to {host}"),
+            }
         }
-        NaraConnectionLineState::Disconnected { .. } => "연결이 끊겼어요".to_string(),
+        NaraConnectionLineState::Disconnected { .. } => {
+            super::UiCopyKey::ShellStatusDisconnected
+                .text(lang)
+                .to_string()
+        }
     }
 }
 
 pub fn format_received_until_label(received_until: Option<&str>) -> Option<String> {
+    format_received_until_label_for_lang(received_until, NaraDisplayLang::Ko)
+}
+
+pub fn format_received_until_label_for_lang(
+    received_until: Option<&str>,
+    lang: NaraDisplayLang,
+) -> Option<String> {
     let raw = received_until?.trim();
     if raw.is_empty() || raw == "--:--:--" {
         return None;
@@ -1266,7 +1287,10 @@ pub fn format_received_until_label(received_until: Option<&str>) -> Option<Strin
     } else {
         raw
     };
-    Some(format!("{hhmm}까지 받음"))
+    Some(match lang {
+        NaraDisplayLang::Ko => format!("{hhmm}까지 받음"),
+        NaraDisplayLang::En => format!("Last received {hhmm}"),
+    })
 }
 
 pub fn nara_connection_line(
@@ -1274,11 +1298,20 @@ pub fn nara_connection_line(
     palette: &ThemePalette,
     on_reconnect: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Div {
-    let label = format_connection_line_label(state);
+    nara_connection_line_for_lang(state, NaraDisplayLang::Ko, palette, on_reconnect)
+}
+
+pub fn nara_connection_line_for_lang(
+    state: &NaraConnectionLineState,
+    lang: NaraDisplayLang,
+    palette: &ThemePalette,
+    on_reconnect: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Div {
+    let label = format_connection_line_label_for_lang(state, lang);
     let received = match state {
         NaraConnectionLineState::Reconnecting { received_until, .. }
         | NaraConnectionLineState::Disconnected { received_until, .. } => {
-            format_received_until_label(received_until.as_deref())
+            format_received_until_label_for_lang(received_until.as_deref(), lang)
         }
     };
     let icon = match state {
@@ -1331,22 +1364,33 @@ pub fn nara_connection_line(
         reconnect_label, ..
     } = state
     {
-        let on_click = on_reconnect;
+        let on_click = on_reconnect.clone();
+        let on_key = on_reconnect;
         row = row.child(
             div()
                 .id("disconnect-banner-reconnect-btn")
+                .tab_index(0)
                 .flex_shrink_0()
                 .px(px(space::S2_5U))
                 .py(px(space::S1U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))
+                .focus(|s| s.bg(rgb(palette.s3)))
                 .text_size(px(type_scale::UI))
                 .line_height(px(type_scale::LH_UI))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg))
                 .whitespace_nowrap()
                 .cursor_pointer()
+                .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                        && let Some(handler) = on_key.as_ref()
+                    {
+                        handler();
+                        cx.stop_propagation();
+                    }
+                })
                 .on_click(move |_, _, _| {
                     if let Some(handler) = on_click.as_ref() {
                         handler();
@@ -1388,7 +1432,11 @@ pub fn nara_toggle_switch(
         .items_center()
         .when(checked, |d| d.justify_end())
         .when(!checked, |d| d.justify_start())
-        .when(enabled, |d| d.cursor_pointer())
+        .when(enabled, |d| {
+            d.tab_index(0)
+                .cursor_pointer()
+                .focus(|s| s.shadow(palette.settings_outline(rgb(palette.fg3).into())))
+        })
         .child(
             div()
                 .flex_shrink_0()
@@ -1412,9 +1460,17 @@ pub fn nara_thread_dock(body: AnyElement, width_px: f32, palette: &ThemePalette)
         .bg(rgb(palette.nara_lift()))
         .border_l(px(border::HAIRLINE))
         .border_color(rgba(palette.line))
-        .px(px(space::S4U))
-        .py(px(space::S4U))
-        .child(body)
+        .child(
+            div()
+                .id("nara-thread-dock-scroll")
+                .flex_1()
+                .min_h(px(nara_layout::ZERO_PX))
+                .w_full()
+                .overflow_y_scroll()
+                .px(px(space::S4U))
+                .py(px(space::S4U))
+                .child(body),
+        )
 }
 
 #[cfg(test)]

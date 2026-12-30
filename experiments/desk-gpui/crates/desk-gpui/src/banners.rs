@@ -57,6 +57,24 @@ pub fn render_connection_status_line(
     palette: &'static ThemePalette,
     on_reconnect: impl Fn() + Send + Sync + 'static,
 ) -> Option<Div> {
+    render_connection_status_line_for_lang(
+        connection,
+        host_name,
+        reconnecting,
+        NaraDisplayLang::Ko,
+        palette,
+        on_reconnect,
+    )
+}
+
+pub fn render_connection_status_line_for_lang(
+    connection: &ConnectionHealth,
+    host_name: Option<&str>,
+    reconnecting: bool,
+    lang: NaraDisplayLang,
+    palette: &'static ThemePalette,
+    on_reconnect: impl Fn() + Send + Sync + 'static,
+) -> Option<Div> {
     if connection.connected {
         return None;
     }
@@ -70,97 +88,44 @@ pub fn render_connection_status_line(
         crate::ui_components::nara::NaraConnectionLineState::Disconnected {
             received_until,
             reconnect_label: crate::ui_components::nara::UiCopyKey::ShellStatusReconnectAction
-                .ko()
+                .text(lang)
                 .to_string(),
         }
     };
-    Some(crate::ui_components::nara::nara_connection_line(
+    Some(crate::ui_components::nara::nara_connection_line_for_lang(
         &state,
+        lang,
         palette,
         Some(std::sync::Arc::new(on_reconnect)),
     ))
 }
 
-pub fn render_disconnect_banner(
-    connection: &ConnectionHealth,
-    palette: &'static ThemePalette,
-    on_reconnect: impl Fn() + 'static,
-) -> Option<Div> {
-    if connection.connected {
-        return None;
+pub fn is_actionable_connection_error(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
     }
-    let state = crate::ui_components::nara::NaraConnectionLineState::Disconnected {
-        received_until: Some(connection.last_connected_at_hms.clone()),
-        reconnect_label: crate::ui_components::nara::UiCopyKey::ShellStatusReconnectAction
-            .ko()
-            .to_string(),
-    };
-    let on_reconnect_rc = std::rc::Rc::new(on_reconnect);
-    let label = crate::ui_components::nara::format_connection_line_label(&state);
-    let received = crate::ui_components::nara::format_received_until_label(Some(
-        &connection.last_connected_at_hms,
-    ));
-    let mut row = div()
-        .relative()
-        .w_full()
-        .h(px(crate::theme::nara_layout::CONNECTION_LINE_HEIGHT_PX))
-        .flex_shrink_0()
-        .px(px(space::S6U))
-        .bg(rgb(palette.s1))
-        .border_t_1()
-        .border_b_1()
-        .border_color(rgba(palette.line))
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_nowrap()
-        .gap(px(space::S2U))
-        .overflow_hidden()
-        .child(div().flex_shrink_0().child(icon_svg(
-            IconName::WifiOff,
-            crate::theme::component_size::ICON_SM,
-            Hsla::from(rgb(palette.fg3)),
-        )))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .whitespace_nowrap()
-                .text_size(px(type_scale::UI))
-                .line_height(px(type_scale::LH_UI))
-                .text_color(rgb(palette.fg3))
-                .child(label),
-        );
-    if let Some(until) = received {
-        row = row.child(
-            div()
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .text_color(rgb(palette.fg4))
-                .child(until),
-        );
-    }
-    row = row.child(
-        div()
-            .id("disconnect-banner-reconnect-btn")
-            .flex_shrink_0()
-            .px(px(space::S2_5U))
-            .py(px(space::S1U))
-            .rounded(px(radius::MD))
-            .bg(rgb(palette.s2))
-            .hover(|s| s.bg(rgb(palette.s3)))
-            .text_size(px(type_scale::UI))
-            .line_height(px(type_scale::LH_UI))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(palette.fg))
-            .whitespace_nowrap()
-            .cursor_pointer()
-            .on_click(move |_, _, _| on_reconnect_rc())
-            .child(crate::ui_components::nara::UiCopyKey::ShellStatusReconnectAction.ko()),
-    );
-    Some(row)
+    is_local_server_startup_diagnostic(&lower)
+        || has_http_status_token(&lower, "401")
+        || has_http_status_token(&lower, "403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("revoked")
+        || lower.contains("sign_in_required")
+        || lower.contains("instance mismatch")
+        || lower.contains("version mismatch")
+        || lower.contains("host key verification failed")
+        || lower.contains("permission denied")
+        || lower.contains("publickey")
+        || lower.contains("migration")
+        || lower.contains("schema")
+        || lower.contains("database")
+        || lower.contains("인증")
+        || lower.contains("권한")
+        || lower.contains("신원")
+        || lower.contains("버전")
+        || lower.contains("로그")
+        || lower.contains("다시 설치")
 }
 
 pub(crate) const ADOPT_RETIRED_HOST_COMMAND: &str =
@@ -1601,5 +1566,39 @@ mod tests {
 
         conn.disconnect_reason = None;
         assert_eq!(disconnect_banner_detail(&conn), "연결을 확인해 주세요.");
+    }
+
+    #[test]
+    fn actionable_connection_error_classifies_auth_identity_and_startup_failures() {
+        for raw in [
+            "HTTP error 401 unauthorized",
+            "HTTP error 403 forbidden",
+            "instance mismatch with remote host",
+            "version mismatch",
+            "Host key verification failed.",
+            "Permission denied (publickey).",
+            "local nara server failed to start (log: /tmp/nara.log)",
+            "af-desk-server binary not found",
+            "인증이 만료됐습니다",
+            "서버 접근 권한이 없습니다",
+            "로그 경로를 확인해 주세요",
+            "앱을 다시 설치해 주세요",
+        ] {
+            assert!(
+                super::is_actionable_connection_error(raw),
+                "expected actionable: {raw}"
+            );
+        }
+        for raw in [
+            "",
+            "realtime disconnected",
+            "heartbeat timeout",
+            "IO error: Connection refused (os error 61)",
+        ] {
+            assert!(
+                !super::is_actionable_connection_error(raw),
+                "expected plain disconnect: {raw}"
+            );
+        }
     }
 }

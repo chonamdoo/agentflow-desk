@@ -175,7 +175,7 @@ use crate::backend::{
 };
 use crate::banners::{
     REMOTE_LOCAL_ONLY_BADGE, collect_unavailable_capabilities, render_abort_request_banner,
-    render_connection_status_line, render_host_mode_banner,
+    render_connection_status_line_for_lang, render_host_mode_banner,
     render_remote_attach_card_with_local_switch, render_remote_local_only_badge,
     render_surface_capability_banner, render_vm_runtime_notice,
 };
@@ -4493,7 +4493,6 @@ impl DeskApp {
         let task_schedule_tx = backend.ui_tx.clone();
         let task_health_studio_tx = backend.ui_tx.clone();
         let task_open_search_tx = backend.ui_tx.clone();
-        let task_open_notifications_tx = backend.ui_tx.clone();
         let task_open_projects_tx = backend.ui_tx.clone();
         let task_open_update_tx = backend.ui_tx.clone();
         let task_stop_tx = backend.ui_tx.clone();
@@ -4504,6 +4503,7 @@ impl DeskApp {
         let task_room_tx = backend.ui_tx.clone();
         let task_create_room_tx = backend.ui_tx.clone();
         let task_toggle_pin_tx = backend.ui_tx.clone();
+        let task_fresh_app = cx.weak_entity();
         let task_pane = cx.new(|cx| {
             let mut pane = TaskListPane::new(
                 cx,
@@ -4606,8 +4606,10 @@ impl DeskApp {
             pane.set_on_open_search(Arc::new(move || {
                 let _ = task_open_search_tx.try_send(BackendMsg::OpenGlobalSearch);
             }));
-            pane.set_on_open_notifications(Arc::new(move || {
-                let _ = task_open_notifications_tx.try_send(BackendMsg::NavigateConfirm);
+            pane.set_on_start_fresh_home(Arc::new(move |_, cx| {
+                let _ = task_fresh_app.update(cx, |this, cx| {
+                    this.start_fresh_home_conversation(cx);
+                });
             }));
             pane.set_on_toggle_sidebar(Arc::new(|window, cx| {
                 window.dispatch_action(Box::new(ToggleSidebar), cx);
@@ -13071,7 +13073,9 @@ impl DeskApp {
                         self.thread_pane
                             .update(cx, |pane, cx| pane.clear_login_again_opening(cx));
                     }
-                    ConnectionState::Connecting => {}
+                    ConnectionState::Connecting => {
+                        self.surface_state.connection.reconnecting = true;
+                    }
                 }
                 let is_connected = self.surface_state.connection.connected;
                 self.qa_pane.update(cx, |pane, cx| {
@@ -24377,6 +24381,9 @@ impl DeskApp {
     }
 
     fn toggle_diff_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !overview_rail::holds_conversation(self.center_mode) {
+            return;
+        }
         if !self.right_panel.diff_open && self.is_active_context_general() {
             return;
         }
@@ -25123,7 +25130,7 @@ impl DeskApp {
             viewport_height,
         ) == overview_rail::OverviewPlacement::Side
         {
-            theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+            theme::nara_layout::thread_dock_width_px(viewport_width)
         } else {
             theme::nara_layout::ZERO_PX
         };
@@ -25156,7 +25163,7 @@ impl DeskApp {
                     viewport_height,
                 ) == overview_rail::OverviewPlacement::Side
                 {
-                    theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+                    theme::nara_layout::thread_dock_width_px(viewport_width)
                 } else {
                     theme::nara_layout::ZERO_PX
                 };
@@ -25372,8 +25379,9 @@ impl DeskApp {
                                     .cloud_hosts_load_error
                                     .as_deref()
                                     .is_some_and(|reg_err| reg_err == err)
+                                    || crate::banners::is_actionable_connection_error(err)
                                 {
-                                    err.to_string()
+                                    crate::banners::format_connection_error_ko(err)
                                 } else {
                                     format!(
                                         "연결이 끊겼어요 · {}",
@@ -30784,7 +30792,7 @@ impl DeskApp {
             };
         }
         if overview_side {
-            return (workspace_width - theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX)
+            return (workspace_width - theme::nara_layout::thread_dock_width_px(workspace_width))
                 .max(theme::nara_layout::ZERO_PX);
         }
         workspace_width
@@ -31030,7 +31038,7 @@ impl DeskApp {
             viewport_width,
             self.workspace_rail_width(viewport_width)
                 + if overview == overview_rail::OverviewPlacement::Side {
-                    theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+                    theme::nara_layout::thread_dock_width_px(viewport_width)
                 } else {
                     theme::nara_layout::ZERO_PX
                 },
@@ -31349,7 +31357,7 @@ impl DeskApp {
                 .update(cx, |p, cx| p.render_right_panel(palette, can_expand, cx))
                 .into_any_element();
             let overview_w = if overview == overview_rail::OverviewPlacement::Side {
-                theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+                theme::nara_layout::thread_dock_width_px(viewport_width)
             } else {
                 theme::nara_layout::ZERO_PX
             };
@@ -31579,24 +31587,29 @@ impl DeskApp {
                     )
                 }
             };
-            let stack_height =
-                (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
-                    .max(theme::nara_layout::ZERO_PX);
-            let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
-            let overview_card = self.render_overview(
-                confirm_count,
-                viewport_height,
-                None,
-                pip_collapsed,
-                palette,
-                cx,
-            );
             let mirror_overview_placement =
                 if fold_tier == ui_components::nara::NaraDesktopTier::Wide && !mirror_expanded {
                     overview
                 } else {
                     overview_rail::OverviewPlacement::Hidden
                 };
+            let overview_card = if mirror_overview_placement != overview_rail::OverviewPlacement::Hidden
+            {
+                let stack_height =
+                    (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
+                        .max(theme::nara_layout::ZERO_PX);
+                let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
+                self.render_overview(
+                    confirm_count,
+                    viewport_height,
+                    None,
+                    pip_collapsed,
+                    palette,
+                    cx,
+                )
+            } else {
+                div()
+            };
             return render_fill_row_clip()
                 .relative()
                 .child(Self::place_overview(
@@ -31608,24 +31621,28 @@ impl DeskApp {
                 ));
         }
 
-        let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
-            .max(theme::nara_layout::ZERO_PX);
-        let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
-        let pip = if show_overview_pip {
-            self.live_surface_panel
-                .update(cx, |p, cx| p.render_pip(pip_collapsed, palette, cx))
-                .map(IntoElement::into_any_element)
+        let overview_card = if overview != overview_rail::OverviewPlacement::Hidden {
+            let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
+                .max(theme::nara_layout::ZERO_PX);
+            let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
+            let pip = if show_overview_pip {
+                self.live_surface_panel
+                    .update(cx, |p, cx| p.render_pip(pip_collapsed, palette, cx))
+                    .map(IntoElement::into_any_element)
+            } else {
+                None
+            };
+            self.render_overview(
+                confirm_count,
+                viewport_height,
+                pip,
+                pip_collapsed,
+                palette,
+                cx,
+            )
         } else {
-            None
+            div()
         };
-        let overview_card = self.render_overview(
-            confirm_count,
-            viewport_height,
-            pip,
-            pip_collapsed,
-            palette,
-            cx,
-        );
         render_fill_row_clip()
             .relative()
             .child(Self::place_overview(
@@ -32256,25 +32273,15 @@ fn should_render_server_error_banner(
     if cloud_hosts_load_error.is_some_and(|reg_err| reg_err == server_error) {
         return true;
     }
+    if crate::banners::is_actionable_connection_error(server_error) {
+        return true;
+    }
     if disconnect_reason.is_some_and(|reason| reason == server_error) {
         return false;
     }
     server_error != DISCONNECTED_NEW_TASK_ERROR
         && server_error
             != crate::banners::format_connection_error_ko("Not connected to Nara server")
-}
-
-fn status_bar_height(
-    has_notice: bool,
-    confirm_count: usize,
-    working_count: usize,
-    has_meters: bool,
-) -> f32 {
-    if has_notice || confirm_count > 0 || working_count > 0 || has_meters {
-        STATUS_BAR_HEIGHT_PX
-    } else {
-        0.
-    }
 }
 
 fn resolve_thread_new_task_project_id(
@@ -33040,10 +33047,11 @@ impl Render for DeskApp {
             .active_host_profile()
             .map(|p| p.label.clone())
             .or_else(|| self.active_host_destination().map(str::to_string));
-        let disconnect_banner_shown = if let Some(banner) = render_connection_status_line(
+        let disconnect_banner_shown = if let Some(banner) = render_connection_status_line_for_lang(
             &self.surface_state.connection,
             host_label.as_deref(),
-            self.reconnecting() && self.surface_state.connection.disconnect_reason.is_none(),
+            self.surface_state.connection.reconnecting,
+            self.display_lang,
             palette,
             {
                 let ui_tx = self.backend.ui_tx.clone();
@@ -33797,7 +33805,7 @@ impl Render for DeskApp {
                             this.last_viewport_height,
                         ) == overview_rail::OverviewPlacement::Side
                         {
-                            theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+                            theme::nara_layout::thread_dock_width_px(viewport_width)
                         } else {
                             theme::nara_layout::ZERO_PX
                         };
@@ -36322,18 +36330,18 @@ mod tests {
             Some("registry-err"),
             Some("registry-err")
         ));
-        assert_eq!(status_bar_height(false, 0, 0, false), 0.);
-        for (notice, inbox, working, meters) in [
-            (true, 0, 0, false),
-            (false, 1, 0, false),
-            (false, 0, 1, false),
-            (false, 0, 0, true),
-        ] {
-            assert_eq!(
-                status_bar_height(notice, inbox, working, meters),
-                STATUS_BAR_HEIGHT_PX
-            );
-        }
+        assert!(should_render_server_error_banner(
+            true,
+            "local nara server failed to start (log: /tmp/nara.log)",
+            Some("local nara server failed to start (log: /tmp/nara.log)"),
+            None
+        ));
+        assert!(should_render_server_error_banner(
+            true,
+            "HTTP error 401 unauthorized",
+            Some("HTTP error 401 unauthorized"),
+            None
+        ));
     }
 
     #[test]

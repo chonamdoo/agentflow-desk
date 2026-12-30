@@ -878,7 +878,7 @@ pub struct TaskListPane {
     callbacks: SidebarCallbacks,
     on_select_health_studio: Option<NavClickHandler>,
     on_open_search: Option<NavClickHandler>,
-    on_open_notifications: Option<NavClickHandler>,
+    on_start_fresh_home: Option<Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
     on_toggle_sidebar: Option<Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
     on_open_projects: Option<NavClickHandler>,
     search_nav_active: bool,
@@ -949,7 +949,7 @@ impl TaskListPane {
             callbacks,
             on_select_health_studio: None,
             on_open_search: None,
-            on_open_notifications: None,
+            on_start_fresh_home: None,
             on_toggle_sidebar: None,
             on_open_projects: None,
             search_nav_active: false,
@@ -981,8 +981,11 @@ impl TaskListPane {
         self.on_open_search = Some(handler);
     }
 
-    pub fn set_on_open_notifications(&mut self, handler: NavClickHandler) {
-        self.on_open_notifications = Some(handler);
+    pub fn set_on_start_fresh_home(
+        &mut self,
+        handler: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>,
+    ) {
+        self.on_start_fresh_home = Some(handler);
     }
 
     pub fn set_on_toggle_sidebar(
@@ -2057,6 +2060,8 @@ impl TaskListPane {
             space::S2U
         };
         let on_toggle_sidebar = self.on_toggle_sidebar.clone();
+        let on_toggle_sidebar_key = self.on_toggle_sidebar.clone();
+        let collapse_label = UiCopyKey::ShellSidebarCollapse.text(self.display_lang);
         let collapse_btn = div()
             .id("sidebar-collapse-btn")
             .tab_index(0)
@@ -2069,6 +2074,18 @@ impl TaskListPane {
             .cursor_pointer()
             .hover(|s| s.bg(rgba(palette.hov)))
             .focus(|s| s.bg(rgba(palette.sel)))
+            .tooltip(crate::ui_components::build_room_hint_tooltip(
+                collapse_label,
+                palette,
+            ))
+            .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                if matches!(ev.keystroke.key.as_str(), "enter" | "space")
+                    && let Some(handler) = on_toggle_sidebar_key.as_ref()
+                {
+                    handler(window, cx);
+                    cx.stop_propagation();
+                }
+            })
             .on_click(move |_, window, cx| {
                 if let Some(handler) = on_toggle_sidebar.as_ref() {
                     handler(window, cx);
@@ -2279,6 +2296,12 @@ impl TaskListPane {
                 self.callbacks.on_select_schedule.clone(),
             ),
         ];
+        if let Some(on_fresh) = self.on_start_fresh_home.clone() {
+            tool_items.push(crate::ui_components::choice_menu::Entry {
+                label: UiCopyKey::ShellStartFreshHome.text(lang).into(),
+                action: Rc::new(move |window, cx| on_fresh(window, cx)),
+            });
+        }
         if let Some(on_health) = self.on_select_health_studio.clone() {
             tool_items.push(entry(UiCopyKey::ShellHealthStudio.text(lang), on_health));
         }
@@ -2425,7 +2448,9 @@ impl TaskListPane {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down));
 
-        if let Some(err) = &self.error_message {
+        if let Some(err) = &self.error_message
+            && (self.connected || crate::banners::is_actionable_connection_error(err))
+        {
             root = root.child(
                 div()
                     .flex_shrink_0()
@@ -2874,9 +2899,11 @@ impl TaskListPane {
                         .text_color(rgb(palette.fg3))
                         .child(bots_lang.text("봇", "Bots")),
                 )
-                .child(
+                .child({
+                    let on_add_bot_key = on_add_bot_header.clone();
                     div()
                         .id("sidebar-add-bot-btn")
+                        .tab_index(0)
                         .flex_shrink_0()
                         .px(px(space::S1_5U))
                         .py(px(space::S1U))
@@ -2886,17 +2913,24 @@ impl TaskListPane {
                         .gap(px(space::S1U))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(palette.hov)).text_color(rgb(palette.fg)))
+                        .focus(|s| s.bg(rgba(palette.sel)).text_color(rgb(palette.fg)))
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_XS2))
                         .text_color(rgb(palette.fg3))
+                        .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                on_add_bot_key();
+                                cx.stop_propagation();
+                            }
+                        })
                         .on_click(move |_, _, _| on_add_bot_header())
                         .child(icon_svg(
                             IconName::Plus,
                             component_size::ICON_SM,
                             Hsla::from(rgb(palette.fg3)),
                         ))
-                        .child(UiCopyKey::ShellNewBot.text(bots_lang)),
-                ),
+                        .child(UiCopyKey::ShellNewBot.text(bots_lang))
+                }),
         ));
 
         {

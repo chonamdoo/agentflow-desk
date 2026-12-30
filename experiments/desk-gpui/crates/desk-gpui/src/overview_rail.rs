@@ -1,4 +1,4 @@
-use super::{CenterMode, DeskApp, ProjectTab, home_start_fresh_button_label};
+use super::{CenterMode, DeskApp, ProjectTab};
 use crate::diff_pane::{ChangedFileSummary, InspectorTab};
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::ActiveRightPanel;
@@ -8,7 +8,6 @@ use crate::theme::{
     StatusTone, ThemePalette, component_size, nara_layout, radius, space, target_switcher,
     type_scale,
 };
-use crate::ui_components::choice_menu::Entry;
 use crate::ui_components::nara::{
     NaraDisplayLang, NaraFlowStep, PartState, RunningServerActions, RunningServerItem, UiCopyKey,
     nara_flow, nara_rstack, nara_running_servers_section_interactive, nara_thread_dock,
@@ -148,6 +147,17 @@ pub(crate) fn summarize_work_items_progress(items: &[SessionWorkItem]) -> Option
         .filter(|item| item.status == "verified_done")
         .count();
     Some((done, active.len()))
+}
+
+pub(super) fn overview_conversation_session_id<'a>(
+    center_mode: CenterMode,
+    active_session_id: Option<&'a str>,
+) -> Option<&'a str> {
+    if holds_conversation(center_mode) {
+        active_session_id
+    } else {
+        None
+    }
 }
 
 pub(super) fn format_work_items_progress_badge(done: usize, total: usize) -> String {
@@ -563,7 +573,7 @@ pub(super) fn overview_placement(
     }
 }
 
-fn holds_conversation(mode: CenterMode) -> bool {
+pub(super) fn holds_conversation(mode: CenterMode) -> bool {
     matches!(
         mode,
         CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
@@ -747,118 +757,82 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let lang = self.display_lang;
-        let app = cx.entity();
-        let entry = |label: String, run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
-            let app = app.clone();
-            Entry {
-                label,
-                action: Rc::new(move |window: &mut Window, cx: &mut App| {
-                    app.update(cx, |this, cx| run(this, window, cx));
-                }),
-            }
-        };
-        let counted = |label: &str, count: usize| {
-            if count > 0 {
-                format!("{label} · {count}")
-            } else {
-                label.to_string()
-            }
-        };
-        let mut items = vec![
-            entry(
-                counted(UiCopyKey::ShellConfirm.text(lang), confirm_count),
-                |this, window, cx| this.switch_session_submode(CenterMode::Confirm, window, cx),
-            ),
-            entry(
-                format!(
-                    "{} {}",
-                    UiCopyKey::SidebarSearch.text(lang),
-                    crate::theme::SHORTCUT_SEARCH_HINT
-                ),
-                |this, _, _| {
-                    let _ = this
-                        .backend
-                        .ui_tx
-                        .try_send(crate::backend::BackendMsg::OpenGlobalSearch);
-                },
-            ),
-        ];
-        if holds_conversation(self.center_mode) {
-            items.push(entry(
-                counted(UiCopyKey::ShellDiffPr.text(lang), self.diff_file_count),
-                |this, window, cx| this.toggle_diff_pane(window, cx),
-            ));
-            if let Some(active_sid) = self.active_session_id.clone()
-                && self.is_session_pin_eligible(&active_sid, cx)
-                && let Some(session_entry) = self
-                    .task_pane
-                    .read(cx)
-                    .sessions
-                    .iter()
-                    .find(|s| s.id == active_sid)
-            {
-                let is_pinned =
-                    crate::task_pane::is_session_pinned(session_entry.pinned_at.as_deref());
-                let next_pinned = !is_pinned;
-                let label = if is_pinned {
-                    lang.text("고정 해제", "Unpin")
-                } else {
-                    lang.text("고정하기", "Pin")
-                }
-                .to_string();
-                let app = app.clone();
-                items.push(Entry {
-                    label,
-                    action: Rc::new(move |_: &mut Window, cx: &mut App| {
-                        app.update(cx, |this, cx| {
-                            let _ = this.backend.ui_tx.try_send(
-                                crate::backend::BackendMsg::RequestToggleSessionPin {
-                                    session_id: active_sid.clone(),
-                                    pinned: next_pinned,
-                                },
-                            );
-                            cx.notify();
-                        });
-                    }),
-                });
-            }
-        }
-        if self.center_mode == CenterMode::Bots {
-            let label = if self.bots_qa_open() {
-                UiCopyKey::ShellQaDeviceClose
-            } else {
-                UiCopyKey::ShellQaDevice
-            };
-            items.push(entry(label.text(lang).to_string(), |this, _, cx| {
-                this.toggle_qa_device(cx)
-            }));
-        }
-        if self.center_mode == CenterMode::Home {
-            items.push(entry(
-                home_start_fresh_button_label(self.starting_fresh_home).to_string(),
-                |this, _, cx| this.start_fresh_home_conversation(cx),
-            ));
-            if super::studios_think_entry_visible() {
-                items.push(entry(
-                    UiCopyKey::ShellStudiosThink.text(lang).to_string(),
-                    |this, window, cx| {
-                        this.switch_session_submode(CenterMode::StudiosThink, window, cx)
-                    },
-                ));
-            }
-        }
         let overview_open = self.overview_open(viewport_width, self.last_viewport_height);
         let overview_toggle_blocked = self.overview_toggle_blocked_by_narrow_mirror(
             viewport_width,
             self.last_viewport_height,
             cx,
         );
-        let _ = (confirm_count, unread, items);
+        let work_panel_unavailable_hint = if !holds_conversation(self.center_mode) {
+            Some(UiCopyKey::ShellWorkPanelUnavailable.text(lang))
+        } else if !self.right_panel.diff_open && self.is_active_context_general() {
+            Some(UiCopyKey::ShellWorkPanelGeneralUnavailable.text(lang))
+        } else {
+            None
+        };
+        let working_count = self.total_working_count();
+        let show_sidebar_confirm = !sidebar_open && (confirm_count > 0 || unread);
+        let mut work_panel_btn = render_toolbar_icon_button(
+            "header-work-panel-btn",
+            IconName::PanelRight,
+            UiCopyKey::ShellWorkPanel.text(lang),
+            palette,
+        );
+        if let Some(hint) = work_panel_unavailable_hint {
+            work_panel_btn = work_panel_btn
+                .opacity(crate::theme::opacity::DISABLED)
+                .cursor_default()
+                .tooltip(crate::ui_components::build_room_hint_tooltip(hint, palette));
+        } else {
+            work_panel_btn = work_panel_btn.on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_diff_pane(window, cx);
+            }));
+        }
         div()
             .flex()
             .flex_shrink_0()
             .items_center()
             .gap(px(space::S1_5U))
+            .when(show_sidebar_confirm, |row| {
+                row.child(
+                    render_toolbar_icon_button(
+                        "header-confirm-btn",
+                        IconName::Inbox,
+                        UiCopyKey::ShellConfirm.text(lang),
+                        palette,
+                    )
+                    .relative()
+                    .when(unread, |button| {
+                        button.child(crate::header_notification_dot(
+                            "header-notification-dot",
+                            palette.needs,
+                        ))
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.switch_session_submode(CenterMode::Confirm, window, cx);
+                    })),
+                )
+            })
+            .when(!sidebar_open && working_count > 0, |row| {
+                row.child(
+                    div()
+                        .id("header-working-count")
+                        .flex_shrink_0()
+                        .px(px(space::S2U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::PILL))
+                        .bg(rgba(palette.sel))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg2))
+                        .whitespace_nowrap()
+                        .child(format!(
+                            "{} {working_count}",
+                            UiCopyKey::ShellWorkingCount.text(lang)
+                        )),
+                )
+            })
             .when(!sidebar_open, |row| {
                 row.child(
                     render_toolbar_icon_button(
@@ -875,17 +849,7 @@ impl DeskApp {
                     })),
                 )
             })
-            .child(
-                render_toolbar_icon_button(
-                    "header-work-panel-btn",
-                    IconName::PanelRight,
-                    UiCopyKey::ShellWorkPanel.text(lang),
-                    palette,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_diff_pane(window, cx);
-                })),
-            )
+            .child(work_panel_btn)
             .child(
                 div()
                     .id("header-toggle-overview-btn")
@@ -906,8 +870,19 @@ impl DeskApp {
                     })
                     .when(!overview_toggle_blocked, |button| {
                         button
+                            .tab_index(0)
                             .cursor_pointer()
                             .hover(|s| s.bg(rgba(palette.hov)).text_color(rgb(palette.fg)))
+                            .focus(|s| s.bg(rgba(palette.sel)))
+                            .on_key_down(cx.listener(
+                                move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                        let vh = f32::from(window.viewport_size().height);
+                                        this.toggle_overview(viewport_width, vh, cx);
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let vh = f32::from(window.viewport_size().height);
                                 this.toggle_overview(viewport_width, vh, cx);
@@ -1178,7 +1153,10 @@ impl DeskApp {
         } else {
             None
         };
-        let active_sid = self.active_session_id.as_deref();
+        let active_sid = overview_conversation_session_id(
+            self.center_mode,
+            self.active_session_id.as_deref(),
+        );
         let active_session_entry = active_sid.and_then(|sid| {
             self.task_pane
                 .read(cx)
@@ -1435,18 +1413,10 @@ impl DeskApp {
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::S1U))
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg4))
-                            .child(lang.text("없음", "None"))
-                            .child(icon_svg(
-                                IconName::ChevronRight,
-                                component_size::ICON_SM,
-                                Hsla::from(rgb(palette.fg4)),
-                            )),
+                            .child(lang.text("없음", "None")),
                     ),
             );
         }
@@ -1556,11 +1526,31 @@ impl DeskApp {
             None => (false, false, None),
         };
         let pin_switch =
-            nara_toggle_switch("overview-pin-switch", pin_checked, pin_enabled, palette).when_some(
-                pin_target_sid,
-                |sw, sid| {
+            nara_toggle_switch("overview-pin-switch", pin_checked, pin_enabled, palette)
+                .when(!pin_enabled, |sw| {
+                    sw.tooltip(crate::ui_components::build_room_hint_tooltip(
+                        UiCopyKey::ShellPinDisabledHint.text(lang),
+                        palette,
+                    ))
+                })
+                .when_some(pin_target_sid, |sw, sid| {
                     let next_pinned = !pin_checked;
-                    sw.on_click(cx.listener(move |this, _, _, cx| {
+                    let sid_key = sid.clone();
+                    sw.on_key_down(cx.listener(
+                        move |this, ev: &gpui::KeyDownEvent, _, cx| {
+                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                let _ = this.backend.ui_tx.try_send(
+                                    crate::backend::BackendMsg::RequestToggleSessionPin {
+                                        session_id: sid_key.clone(),
+                                        pinned: next_pinned,
+                                    },
+                                );
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         let _ = this.backend.ui_tx.try_send(
                             crate::backend::BackendMsg::RequestToggleSessionPin {
                                 session_id: sid.clone(),
@@ -1569,8 +1559,7 @@ impl DeskApp {
                         );
                         cx.notify();
                     }))
-                },
-            );
+                });
         content = content.child(
             div()
                 .id("overview-pin-row")
@@ -1645,13 +1634,23 @@ impl DeskApp {
                         rail.absolute()
                             .top(px(nara_layout::ZERO_PX))
                             .right(px(space::S3U))
+                            .max_h_full()
                             .max_w(px(nara_layout::NARA_OVERLAY_DRAWER_MAX_WIDTH_PX))
                             .rounded(px(radius::LG))
                             .bg(rgb(palette.nara_lift()))
                             .shadow(palette.lift_2())
-                            .p(px(space::S2U))
+                            .overflow_hidden()
                             .occlude()
-                            .child(overview.h_auto()),
+                            .child(
+                                div()
+                                    .id("overview-overlay-scroll")
+                                    .flex_1()
+                                    .min_h(px(nara_layout::ZERO_PX))
+                                    .w_full()
+                                    .overflow_y_scroll()
+                                    .p(px(space::S2U))
+                                    .child(overview.h_auto()),
+                            ),
                     )
                     .with_priority(1),
                 ),
@@ -2142,6 +2141,27 @@ mod tests {
                 wide_w,
                 wide_h,
             ));
+        }
+    }
+
+    #[test]
+    fn overview_session_target_ignores_active_session_outside_conversations() {
+        assert_eq!(
+            overview_conversation_session_id(CenterMode::Home, Some("s1")),
+            Some("s1")
+        );
+        assert_eq!(
+            overview_conversation_session_id(CenterMode::Project, Some("s1")),
+            Some("s1")
+        );
+        for mode in [
+            CenterMode::Bots,
+            CenterMode::Confirm,
+            CenterMode::Schedule,
+            CenterMode::Settings,
+            CenterMode::Connections,
+        ] {
+            assert_eq!(overview_conversation_session_id(mode, Some("s1")), None);
         }
     }
 

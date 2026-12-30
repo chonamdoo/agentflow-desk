@@ -758,8 +758,10 @@ pub fn question_dock_max_card_height_px(window_height: f32) -> f32 {
         return nara_layout::QUESTION_DOCK_MAX_HEIGHT_PX;
     }
     if window_height <= nara_layout::LANDSCAPE_COMPACT_MAX_HEIGHT_PX {
-        let reserved =
-            nara_layout::HEADER_HEIGHT_PX + component_size::COMPOSER_MIN_HEIGHT + space::S4U;
+        let reserved = nara_layout::HEADER_HEIGHT_PX
+            + nara_layout::CONNECTION_LINE_HEIGHT_PX
+            + component_size::COMPOSER_MIN_HEIGHT
+            + space::S8U;
         return (window_height - reserved)
             .min(nara_layout::QUESTION_DOCK_SHORT_MAX_HEIGHT_PX)
             .max(nara_layout::QUESTION_DOCK_COLLAPSED_HEIGHT_PX);
@@ -1217,15 +1219,31 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                 options_col = options_col.child(option_row);
             }
 
-            let mut body_col = div()
-                .id(ElementId::Name(format!("qdock-body-{slug}").into()))
-                .w_full()
-                .max_h(px(max_body_h))
-                .overflow_y_scroll()
-                .track_scroll(props.scroll_handle)
-                .flex()
-                .flex_col()
-                .gap(px(space::S2U))
+            let max_card_height = question_dock_max_card_height_px(props.window_height);
+            let card_scroll = props.window_height.is_finite()
+                && props.window_height > 0.0
+                && props.window_height <= nara_layout::LANDSCAPE_COMPACT_MAX_HEIGHT_PX;
+            let body_col = if card_scroll {
+                div()
+                    .id(ElementId::Name(format!("qdock-body-{slug}").into()))
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2U))
+            } else {
+                div()
+                    .id(ElementId::Name(format!("qdock-body-{slug}").into()))
+                    .w_full()
+                    .min_h(px(nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX))
+                    .max_h(px(max_body_h))
+                    .overflow_y_scroll()
+                    .track_scroll(props.scroll_handle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2U))
+            };
+            let mut body_col = body_col
                 .when(current_index == 0, |col| {
                     col.when_some(payload.title.as_ref(), |c, title| {
                         c.child(
@@ -1329,10 +1347,6 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                 .children(stop_btn)
                 .child(submit_btn);
 
-            let max_card_height = question_dock_max_card_height_px(props.window_height);
-            let card_scroll = props.window_height.is_finite()
-                && props.window_height > 0.0
-                && props.window_height <= nara_layout::LANDSCAPE_COMPACT_MAX_HEIGHT_PX;
             let fh_card_hit = card_focus_for_card.clone();
             div()
                 .id(ElementId::Name(format!("qdock-card-{slug}").into()))
@@ -1344,8 +1358,12 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                     }
                 })
                 .w_full()
+                .flex_shrink()
+                .min_h(px(nara_layout::ZERO_PX))
                 .when(card_scroll, |el| {
-                    el.max_h(px(max_card_height)).overflow_y_scroll()
+                    el.max_h(px(max_card_height))
+                        .overflow_y_scroll()
+                        .track_scroll(props.scroll_handle)
                 })
                 .rounded(px(radius::XL))
                 .bg(rgb(palette.nara_lift()))
@@ -1389,7 +1407,8 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
 
     div()
         .w_full()
-        .flex_shrink_0()
+        .flex_shrink()
+        .min_h(px(nara_layout::ZERO_PX))
         .flex()
         .flex_col()
         .child(card_section)
@@ -1711,11 +1730,16 @@ mod tests {
         assert!(short <= nara_layout::QUESTION_DOCK_SHORT_MAX_HEIGHT_PX);
         assert!(short >= nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX);
         assert!(
-            short_card + component_size::COMPOSER_MIN_HEIGHT + nara_layout::HEADER_HEIGHT_PX
+            short_card
+                + component_size::COMPOSER_MIN_HEIGHT
+                + nara_layout::HEADER_HEIGHT_PX
+                + nara_layout::CONNECTION_LINE_HEIGHT_PX
+                + space::S8U
                 <= 380.0,
-            "card {short_card} + composer + header must fit inside 380px viewport"
+            "card {short_card} + chrome + composer must fit inside 380px viewport"
         );
         assert!(normal > short);
+        assert!(normal >= nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX * 2.0);
     }
 
     #[test]

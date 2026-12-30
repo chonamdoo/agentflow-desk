@@ -234,6 +234,41 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
     if line.contains('\n') {
         return Err(format!("disconnect header must be single line: {line:?}"));
     }
+    let (ui_conn_label, ui_reconnecting_label, thread_connected, offline_hint_copy) = screen
+        .app
+        .read_with(screen.cx, |app, cx| {
+            let conn = &app.surface_state.connection;
+            let dis = crate::ui_components::nara::NaraConnectionLineState::Disconnected {
+                received_until: Some(conn.last_connected_at_hms.clone()),
+                reconnect_label:
+                    crate::ui_components::nara::UiCopyKey::ShellStatusReconnectAction
+                        .ko()
+                        .to_string(),
+            };
+            let rec = crate::ui_components::nara::NaraConnectionLineState::Reconnecting {
+                host_name: Some("이 Mac".to_string()),
+                received_until: Some(conn.last_connected_at_hms.clone()),
+            };
+            (
+                crate::ui_components::nara::format_connection_line_label(&dis),
+                crate::ui_components::nara::format_connection_line_label(&rec),
+                app.thread_pane.read(cx).connected,
+                crate::ui_components::nara::UiCopyKey::ComposerOfflineKeepDraft.ko(),
+            )
+        })
+        .map_err(|err| err.to_string())?;
+    if !ui_conn_label.contains("연결이 끊겼어요") {
+        return Err(format!("unexpected disconnected line label: {ui_conn_label:?}"));
+    }
+    if !ui_reconnecting_label.contains("다시 연결하는 중") {
+        return Err(format!("unexpected reconnecting line label: {ui_reconnecting_label:?}"));
+    }
+    same("thread pane connected flag synced on disconnect", thread_connected, false)?;
+    same(
+        "composer offline hint copy",
+        offline_hint_copy,
+        "글은 남겨 두고, 이어지면 보낼 수 있어요",
+    )?;
     let sidebar_connected = screen
         .app
         .read_with(screen.cx, |app, cx| app.task_pane.read(cx).connected)

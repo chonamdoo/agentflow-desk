@@ -1319,19 +1319,6 @@ pub type InterruptHandler = Arc<dyn Fn() + Send + Sync>;
 pub type StopSessionHandler = Arc<dyn Fn() + Send + Sync>;
 pub type ThreadContextActionHandler = Arc<dyn Fn() + Send + Sync>;
 
-pub fn new_task_empty_copy(project_name: Option<&str>) -> (String, &'static str) {
-    match project_name.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => (
-            format!("{name} · 새 작업"),
-            "새 작업 — 이 프로젝트 PM에게 할 일을 입력하면 바로 시작합니다.",
-        ),
-        None => (
-            "새 작업".to_string(),
-            "새 작업 — PM에게 할 일을 입력하면 바로 시작합니다.",
-        ),
-    }
-}
-
 const DRAFT_A2UI_SCOPE: &str = "__draft__";
 const MAX_THREAD_A2UI_SESSIONS: usize = 64;
 const MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS: usize = 64;
@@ -9127,7 +9114,8 @@ impl ThreadPane {
     }
 
     pub fn can_send(&self) -> bool {
-        !self.is_compact_pending()
+        self.connected
+            && !self.is_compact_pending()
             && !self.start.as_ref().is_some_and(|start| start.locks_send())
             && self.send_connection().is_some()
             && (self.controls_ready() || self.new_task_draft)
@@ -15095,15 +15083,19 @@ impl Render for ThreadPane {
                 .child(crate::model_picker::RESELECT_MODEL_KO);
             notices.push(warnings.into_any_element());
         }
-        let turn_hint = composer_turn_hint(
-            has_draft,
-            turn_active,
-            lookup,
-            running,
-            sending,
-            can_send,
-            self.queue_blocked_reason(),
-        );
+        let turn_hint = if self.connected {
+            composer_turn_hint(
+                has_draft,
+                turn_active,
+                lookup,
+                running,
+                sending,
+                can_send,
+                self.queue_blocked_reason(),
+            )
+        } else {
+            None
+        };
         root = root.when_some(turn_hint, |section, hint| {
             section.child(
                 div()
@@ -15249,9 +15241,9 @@ impl Render for ThreadPane {
                                 .relative()
                                 .track_focus(&self.model_picker_focus)
                                 .tab_index(0)
-                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
                                     let key = ev.keystroke.key.as_str();
-                                    if matches!(key, "enter" | "space") {
+                                    if has_model_options && matches!(key, "enter" | "space") {
                                         this.toggle_model_picker(cx);
                                         cx.stop_propagation();
                                     } else if key == "escape" && this.model_picker.model_picker_open
@@ -15318,6 +15310,11 @@ impl Render for ThreadPane {
                                         .items_center()
                                         .justify_center()
                                         .opacity(crate::theme::opacity::DISABLED)
+                                        .tooltip(crate::ui_components::build_room_hint_tooltip(
+                                            crate::ui_components::nara::UiCopyKey::ComposerMicDisabledHint
+                                                .text(self.display_lang),
+                                            palette,
+                                        ))
                                         .child(icon_svg(
                                             IconName::Mic,
                                             component_size::ICON_MD,
@@ -15394,6 +15391,7 @@ impl Render for ThreadPane {
         });
         let normal_composer_card = div()
             .w_full()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .children(offline_hint)
@@ -15494,10 +15492,21 @@ impl Render for ThreadPane {
                 .id("thread-question-and-composer-stack")
                 .w_full()
                 .min_w(px(0.0))
+                .flex_shrink()
+                .min_h(px(0.0))
                 .flex()
                 .flex_col()
                 .gap(px(space::S2U))
-                .child(div().id("qdock-slot").w_full().child(
+                .child(
+                    div()
+                        .id("qdock-slot")
+                        .w_full()
+                        .flex_shrink()
+                        .min_h(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(
                     crate::ui_components::nara::render_question_dock(
                         crate::ui_components::nara::QuestionDockRenderProps {
                             payload: &payload,
@@ -16176,13 +16185,17 @@ impl Render for ThreadPane {
             .child(
                 div()
                     .w_full()
-                    .flex_shrink_0()
+                    .when(has_dock, |w| {
+                        w.flex_shrink().min_h(px(0.0)).overflow_hidden()
+                    })
+                    .when(!has_dock, |w| w.flex_shrink_0())
                     .pt(px(spacing::COMPOSER_TOP_GAP_PX))
                     .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
                     .bg(rgb(palette.bg))
                     .child(centered_reading_row(
                         div()
                             .w_full()
+                            .when(has_dock, |w| w.flex_shrink().min_h(px(0.0)))
                             .when_some(self.layout_probe.clone(), |el, probe| {
                                 let id = if has_dock {
                                     Some("thread-question-dock")

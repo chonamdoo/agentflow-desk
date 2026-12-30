@@ -106,6 +106,7 @@ pub struct PinnedAbortEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionHealth {
     pub connected: bool,
+    pub reconnecting: bool,
     pub consecutive_missed_heartbeats: u32,
     pub last_connected_at_hms: String,
     pub disconnect_reason: Option<String>,
@@ -115,6 +116,7 @@ impl Default for ConnectionHealth {
     fn default() -> Self {
         Self {
             connected: true,
+            reconnecting: false,
             consecutive_missed_heartbeats: 0,
             last_connected_at_hms: "--:--:--".to_string(),
             disconnect_reason: None,
@@ -632,6 +634,7 @@ impl SurfaceState {
     /// Records a successful heartbeat ack and restores connected state.
     pub fn on_heartbeat_ok(&mut self, hms: impl Into<String>) {
         self.connection.connected = true;
+        self.connection.reconnecting = false;
         self.connection.consecutive_missed_heartbeats = 0;
         self.connection.last_connected_at_hms = hms.into();
         self.connection.disconnect_reason = None;
@@ -645,6 +648,7 @@ impl SurfaceState {
             .saturating_add(1);
         if self.connection.consecutive_missed_heartbeats >= DISCONNECT_MISSED_HEARTBEATS_THRESHOLD {
             self.connection.connected = false;
+            self.connection.reconnecting = false;
             self.connection.disconnect_reason = Some("heartbeat timeout".to_string());
             self.host_resources = None;
             self.running_servers = None;
@@ -657,6 +661,7 @@ impl SurfaceState {
     /// Immediately marks disconnected on SSH tunnel exit or WS close and demotes pending durability banners.
     pub fn on_transport_closed(&mut self, reason: impl Into<String>) {
         self.connection.connected = false;
+        self.connection.reconnecting = false;
         self.connection.disconnect_reason = Some(reason.into());
         self.host_mode.resume_in_flight = false;
         self.host_resources = None;
