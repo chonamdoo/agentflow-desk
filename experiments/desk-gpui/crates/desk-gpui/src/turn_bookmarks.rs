@@ -68,11 +68,21 @@ impl Default for TurnBookmarkFile {
     }
 }
 
-type FileStamp = (SystemTime, u64);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileStamp {
+    Absent,
+    Present { modified: SystemTime, len: u64 },
+}
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
+    match std::fs::metadata(path) {
+        Ok(meta) => Some(FileStamp::Present {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(FileStamp::Absent),
+        Err(_) => None,
+    }
 }
 
 struct LoadedBookmarkFile {
@@ -315,7 +325,7 @@ pub struct TurnBookmarkStore {
     in_flight_keys: HashSet<String>,
     read_only_unknown_version: bool,
     load_error: bool,
-    seen_on_disk: Option<Option<FileStamp>>,
+    seen_on_disk: Option<FileStamp>,
 }
 
 impl TurnBookmarkStore {
@@ -372,6 +382,7 @@ impl TurnBookmarkStore {
             &mut HashSet<String>,
         ) -> (bool, T),
     ) -> std::io::Result<T> {
+        self.seen_on_disk = None;
         let Some(path) = self.path.clone() else {
             if self.read_only_unknown_version {
                 return Ok(on_unknown_version);
@@ -380,6 +391,7 @@ impl TurnBookmarkStore {
             return Ok(outcome);
         };
         with_file_lock(&path, || {
+            let on_disk = file_stamp(&path);
             let mut loaded = match load_file_from_disk(&path) {
                 Ok(loaded) => loaded,
                 Err(err) => {
@@ -391,11 +403,14 @@ impl TurnBookmarkStore {
                 self.records_by_key.clear();
                 self.read_only_unknown_version = true;
                 self.load_error = false;
+                self.seen_on_disk = on_disk;
                 return Ok(on_unknown_version);
             }
             let (dirty, outcome) = mutator(&mut loaded.records_by_key, &mut self.in_flight_keys);
             if dirty {
                 persist_records(&path, &loaded.records_by_key)?;
+            } else {
+                self.seen_on_disk = on_disk;
             }
             self.records_by_key = loaded.records_by_key;
             self.read_only_unknown_version = false;
@@ -464,7 +479,10 @@ impl TurnBookmarkStore {
         };
         let old_key = bookmark_key(&profile_id, scope, &old_target);
         let on_disk = self.path.as_deref().and_then(file_stamp);
-        if self.seen_on_disk == Some(on_disk) && !self.records_by_key.contains_key(&old_key) {
+        if on_disk.is_some()
+            && on_disk == self.seen_on_disk
+            && !self.records_by_key.contains_key(&old_key)
+        {
             return Ok(false);
         }
         let new_target = BookmarkTarget::Turn {
@@ -472,7 +490,7 @@ impl TurnBookmarkStore {
         };
         let new_key = bookmark_key(&profile_id, scope, &new_target);
         let scope_owned = scope.clone();
-        let upgraded = self.mutate_with_lock(false, |records, _| {
+        self.mutate_with_lock(false, |records, _| {
             let Some(old_record) = records.remove(&old_key) else {
                 return (false, false);
             };
@@ -487,9 +505,7 @@ impl TurnBookmarkStore {
                 },
             );
             (true, true)
-        })?;
-        self.seen_on_disk = Some(on_disk);
-        Ok(upgraded)
+        })
     }
 
     pub fn remove_session(&mut self, session_id: &str) -> std::io::Result<usize> {
@@ -1095,6 +1111,14 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         check(&mut store, [false, false]);
         check(&mut opened_before_removal, [false, false]);
+
+        store.toggle(scope.clone(), turn_target("t1")).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        check(&mut store, [false, false]);
+
+        assert_eq!(file_stamp(&path), Some(FileStamp::Absent));
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(file_stamp(&path.join("inside-a-file")), None);
     }
 
     #[test]
@@ -1122,6 +1146,12 @@ mod tests {
         assert!(!store.upgrade_message_to_turn(&scope, "m0", "t0").unwrap());
         assert!(!store.load_error);
         assert!(store.saved_at_ms(&scope, &target).is_some());
+
+        std::fs::write(&path, "{").unwrap();
+        assert!(store.upgrade_message_to_turn(&scope, "m0", "t0").is_err());
+        write_at_same_time(&good);
+        assert!(!store.upgrade_message_to_turn(&scope, "m0", "t0").unwrap());
+        assert!(!store.load_error);
 
         let newer = r#"{"version": 99, "records": []}"#;
         std::fs::write(&path, newer).unwrap();
