@@ -171,6 +171,7 @@ pub struct Batch2State {
     pub provider_login_sessions: Arc<crate::provider_login_sessions::ProviderLoginSessionManager>,
     pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
     pub usage_cache: Arc<crate::account_auth_runtime::UsageQueryCache>,
+    pub github_connection: Arc<crate::github_gh::ConnectionDisplayCache>,
     pub active_account_turns: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     pub logging_out_accounts: Arc<Mutex<std::collections::HashSet<String>>>,
     account_op_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,

@@ -5,9 +5,11 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::{DeskDb, InboxItemRecord};
+use af_desk_server::batch2_state::Batch2State;
 use af_desk_server::factory::github_gh::GhCli;
 use af_desk_server::factory::ports::RepoRef;
 use af_desk_server::features::af_cli::pr_observer::PrObserver;
@@ -1066,6 +1068,246 @@ esac
     let (st, signed_out) = http_req(port, token, Method::GET, &path, None).await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{signed_out}");
     assert_eq!(signed_out["error"]["code"], "gh_unauthenticated");
+}
+
+struct ConnectionFixture {
+    root: PathBuf,
+    gh_bin: PathBuf,
+    port: u16,
+    views: [String; 3],
+    server: ChildGuard,
+}
+
+impl ConnectionFixture {
+    const TOKEN: &str = "test-gh-token-connection-0123456789abcdef";
+
+    fn new(label: &str, mode: &str) -> Self {
+        let root = unique_temp_dir(label);
+        fs::write(root.join("mode"), mode).expect("gh mode");
+        let gh_bin = write_fake_gh(
+            &root,
+            "fake-gh",
+            &format!(
+                r#"#!/bin/sh
+mode=$(cat "{root}/mode")
+echo "$@" >> "{root}/gh-calls.log"
+case "$mode" in
+  *-held)
+    tries=0
+    while [ ! -e "{root}/release" ] && [ "$tries" -lt 200 ]; do
+      tries=$((tries + 1))
+      sleep 0.05
+    done
+    ;;
+esac
+case "$mode" in
+  logout*)
+    echo 'not logged into any GitHub hosts. Run gh auth login' >&2
+    exit 4
+    ;;
+esac
+printf '{{"login":"octocat"}}\n'
+"#,
+                root = root.display()
+            ),
+        );
+        let (port, data_dir, guard) = spawn_test_server(&root, &gh_bin, Self::TOKEN);
+        let db = DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+        let project_dir = root.join("repo");
+        fs::create_dir_all(project_dir.join(".git")).expect("project dir");
+        fs::write(
+            project_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/acme/connection.git\n",
+        )
+        .expect("git config");
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "Connection",
+                "path": project_dir.to_str().expect("utf8")
+            }))
+            .expect("create project");
+        let (session, _) = db
+            .create_session(
+                &json!({ "projectId": project.id, "title": "Connection", "provider": "claude" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let views = [
+            format!("/api/sessions/{}/github", session.id),
+            format!("/api/projects/{}/github/issues?state=open", project.id),
+            format!("/api/projects/{}/github/prs?state=open", project.id),
+        ];
+        Self {
+            root,
+            gh_bin,
+            port,
+            views,
+            server: guard,
+        }
+    }
+
+    fn set_mode(&self, mode: &str) {
+        fs::write(self.root.join("mode"), mode).expect("gh mode");
+    }
+
+    fn release(&self) {
+        fs::write(self.root.join("release"), "").expect("release gh");
+    }
+
+    fn hold(&self) {
+        fs::remove_file(self.root.join("release")).expect("hold gh");
+    }
+
+    fn starts(&self) -> usize {
+        count_lines_with(&self.root.join("gh-calls.log"), "api user")
+    }
+
+    fn view(&self, index: usize) -> tokio::task::JoinHandle<bool> {
+        let (port, path) = (self.port, self.views[index].clone());
+        tokio::spawn(async move {
+            let (st, body) = http_req(port, Self::TOKEN, Method::GET, &path, None).await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            body["connection"]["connected"]
+                .as_bool()
+                .expect("connected flag")
+        })
+    }
+
+    async fn shows_connected(&self) -> bool {
+        self.view(0).await.expect("view")
+    }
+
+    async fn recheck(&self) -> bool {
+        let path = "/api/github/connection";
+        let (st, body) = http_req(self.port, Self::TOKEN, Method::GET, path, None).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        body["connected"].as_bool().expect("connected flag")
+    }
+
+    async fn sync(&self) -> StatusCode {
+        let path = self.views[1].replace("/issues?state=open", "/sync");
+        http_req(self.port, Self::TOKEN, Method::POST, &path, None)
+            .await
+            .0
+    }
+}
+
+impl Drop for ConnectionFixture {
+    fn drop(&mut self) {
+        drop(ChildGuard(self.server.0.take()));
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn open_views_share_one_github_check_that_outlives_its_first_caller() {
+    let fx = ConnectionFixture::new("connection-share", "ok-held");
+    let first = fx.view(1);
+    wait_until("the first check", || fx.starts() == 1).await;
+    let second = fx.view(0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    first.abort();
+    assert!(first.await.is_err());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fx.release();
+    assert!(second.await.expect("second view"));
+    assert!(fx.view(2).await.expect("later view"));
+    assert_eq!(fx.starts(), 1);
+
+    let cache = Batch2State::default().github_connection;
+    let gh = GhCli::with_bin(fx.gh_bin.clone());
+    for (seconds, starts) in [(0, 2), (45, 2), (20, 3)] {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+        assert_eq!(cache.recent(&gh).await["connected"], true);
+        assert_eq!(fx.starts(), starts, "{seconds}s later");
+    }
+}
+
+#[tokio::test]
+async fn views_share_a_failed_github_check_and_the_next_view_checks_again() {
+    let fx = ConnectionFixture::new("connection-failure", "logout-held");
+    let views = [fx.view(0), fx.view(1), fx.view(2)];
+    wait_until("the shared check", || fx.starts() >= 1).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    fx.set_mode("ok");
+    fx.release();
+    for view in views {
+        assert!(!view.await.expect("parallel view"));
+    }
+    assert_eq!(fx.starts(), 1);
+    assert!(fx.shows_connected().await);
+    assert_eq!(fx.starts(), 2);
+
+    fx.hold();
+    fx.set_mode("ok-held");
+    let cache = Batch2State::default().github_connection;
+    let recent = || {
+        let (cache, gh) = (Arc::clone(&cache), GhCli::with_bin(fx.gh_bin.clone()));
+        async move { cache.recent(&gh).await }
+    };
+    let stopped = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    stopped.spawn(recent());
+    wait_until("the check to stop", || fx.starts() == 3).await;
+    let waiter = tokio::spawn(recent());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stopped.shutdown_background();
+    let released = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiter is released")
+        .expect("waiter");
+    assert_eq!(released["connected"], false);
+    fx.release();
+    assert_eq!(recent().await["connected"], true);
+    assert_eq!(fx.starts(), 4);
+}
+
+#[tokio::test]
+async fn a_github_recheck_replaces_the_shown_state_and_an_older_check_cannot_restore_it() {
+    let fx = ConnectionFixture::new("connection-recheck", "ok");
+    assert!(fx.shows_connected().await);
+    fx.set_mode("logout");
+    assert!(fx.shows_connected().await);
+    assert_eq!(fx.starts(), 1);
+    assert!(!fx.recheck().await);
+    assert!(!fx.shows_connected().await);
+    assert_eq!(fx.starts(), 3);
+
+    fx.set_mode("ok-held");
+    let older = fx.view(0);
+    wait_until("the older check", || fx.starts() == 4).await;
+    fx.set_mode("logout");
+    assert!(!fx.recheck().await);
+    assert!(!fx.shows_connected().await);
+    assert_eq!(fx.starts(), 6);
+    fx.release();
+    assert!(older.await.expect("older view"));
+    assert!(!fx.shows_connected().await);
+    assert_eq!(fx.starts(), 7);
+
+    fx.set_mode("ok");
+    assert!(fx.recheck().await);
+    fx.set_mode("logout");
+    assert!(fx.shows_connected().await);
+    assert_eq!(fx.starts(), 8);
+
+    fx.hold();
+    fx.set_mode("ok-held");
+    let (older, ()) = tokio::join!(fx.recheck(), async {
+        wait_until("the older recheck", || fx.starts() == 9).await;
+        fx.set_mode("logout");
+        assert!(fx.shows_connected().await);
+        assert_eq!(fx.sync().await, StatusCode::UNAUTHORIZED);
+        fx.release();
+    });
+    assert!(older);
+    assert!(!fx.shows_connected().await);
+    assert_eq!(fx.starts(), 10);
 }
 
 fn git_in(repo: &Path, args: &[&str]) -> String {
