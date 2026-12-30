@@ -921,7 +921,19 @@ try {
       try {
         while (pending.length && !failure) {
           const item = pending.shift();
-          await verifyPendingItem(page, actionChecks, item);
+          if (item.target === "action582") {
+            const calendar = await browser.newPage({ offline: true, viewport: page.viewportSize() });
+            try {
+              calendar.setDefaultTimeout(9000);
+              calendar.on("pageerror", error => errors.push(error.message));
+              await calendar.clock.setFixedTime(new Date("2026-12-29T06:00:00Z"));
+              await verifyPendingItem(calendar, actionChecks, item);
+            } finally {
+              await calendar.close();
+            }
+          } else {
+            await verifyPendingItem(page, actionChecks, item);
+          }
           if (onItemDone) onItemDone(item);
         }
       } catch (error) {
