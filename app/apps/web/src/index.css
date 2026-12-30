@@ -6004,6 +6004,29 @@
     }
   }
 
+  [data-e810-shell="true"][data-phone-landscape="true"]:has(.voice-toolbar) {
+    &[data-keyboard-open="true"] [data-part="host-resources-bar"] {
+      display: none;
+    }
+
+    @media (max-height: 260px) {
+      [data-part="host-resources-bar"] {
+        display: none;
+      }
+    }
+  }
+
+  [data-e810-shell="true"][data-phone-landscape="true"]
+    [data-testid="bots-content-scroll"]:has(.voice-toolbar) {
+    scroll-padding-bottom: 0;
+  }
+
+  [data-e810-shell="true"][data-phone-landscape="true"]
+    [data-testid="bot-workspace"]:has(.voice-toolbar)
+    [data-mobile-topbar-wrap="true"] {
+    max-height: min(50%, var(--s8u));
+  }
+
   [data-e810-shell="true"][data-keyboard-open="true"][data-phone-landscape="true"]:has(
       [data-thread-empty-scroll="true"]
     )
