@@ -2055,6 +2055,7 @@ fun AgentFlowAppShell(
                         )
                         val isPastAttemptView = workTaskSessionLock != WorkTaskSessionLock.NONE
                         val isConfirmedPastAttempt = workTaskSessionLock == WorkTaskSessionLock.PAST_ATTEMPT
+                        val isUnverifiedWorkTask = workTaskSessionLock == WorkTaskSessionLock.UNVERIFIED
                         val currentTaskForView = if (workTasksParentSessionId != null && !workTasksOnPm) {
                             pmWorkTasksState.activeTask
                                 ?: pmWorkTasksState.tasks.firstOrNull { it.sessionId == key.sessionId }
@@ -2151,7 +2152,8 @@ fun AgentFlowAppShell(
                                     val inFlight = task != null && task.id in pmWorkTasksState.inFlightTaskIds
                                     PmWorkTasksBackBar(
                                         task = task,
-                                        isPastAttempt = isConfirmedPastAttempt || isPastAttemptView,
+                                        isPastAttempt = isConfirmedPastAttempt,
+                                        isUnverified = isUnverifiedWorkTask,
                                         newPmAnswerCount = pmWorkTasksState.newPmAnswerCount,
                                         canPause = task != null && canMutateWorkTask(
                                             writable = allowEdit && sessionSynced,
@@ -2209,8 +2211,13 @@ fun AgentFlowAppShell(
                                     PmWorkTaskDetailHeaderCard(
                                         task = currentTaskForView,
                                         detail = activeDetail,
-                                        isPastAttempt = isPastAttemptView,
-                                        disabledReason = workTaskDisabledReason,
+                                        isPastAttempt = isConfirmedPastAttempt,
+                                        isUnverified = isUnverifiedWorkTask,
+                                        disabledReason = workTaskDisabledReason ?: if (pmWorkTasksState.detailError != null) {
+                                            "최신 작업 상세를 확인하지 못해 답할 수 없습니다."
+                                        } else {
+                                            null
+                                        },
                                         isBusy = isBusy,
                                         actionError = pmWorkTasksState.actionError,
                                         actionNotice = pmWorkTasksState.actionNotice,

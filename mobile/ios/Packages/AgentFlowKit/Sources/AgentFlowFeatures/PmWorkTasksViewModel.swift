@@ -206,13 +206,10 @@ public final class PmWorkTasksViewModel {
         if isMismatchedOwner || isScopeDenied || isUnlinkedWorkSession || isFeatureDisabled {
             return true
         }
-        if isLoading || isLoadingDetail || loadError != nil || detailError != nil {
+        if loadError != nil || detailError != nil {
             return true
         }
-        guard let activeTask, let detail = activeTaskDetail, detail.task.id == activeTask.id else {
-            return true
-        }
-        return false
+        return activeTaskDetail == nil
     }
 
     public func matchesActiveWorkTaskSession(_ sessionId: String) -> Bool {
@@ -227,7 +224,8 @@ public final class PmWorkTasksViewModel {
     }
 
     public var activeTaskDetail: PmWorkTaskDetail? {
-        guard let detail = selectedDetail, let task = activeTask, detail.task.id == task.id else {
+        guard let detail = selectedDetail, let task = activeTask,
+              detail.task.id == task.id, detail.task.sessionId == task.sessionId else {
             return nil
         }
         return detail
@@ -422,7 +420,6 @@ public final class PmWorkTasksViewModel {
         loadGeneration &+= 1
         let gen = loadGeneration
         isLoading = true
-        loadError = nil
         loadFailureKind = nil
         self.isFeatureDisabled = false
         isScopeDenied = false
@@ -453,6 +450,10 @@ public final class PmWorkTasksViewModel {
             isMismatchedOwner = false
             isScopeDenied = false
             loadFailureKind = nil
+            if loadError != nil && isWorkTaskSession {
+                selectedDetail = nil
+            }
+            loadError = nil
             view = fetched
             if !isWorkTaskSession, let count = fetched.pm?.answerCount {
                 seenStore.recordSeen(
@@ -578,7 +579,6 @@ public final class PmWorkTasksViewModel {
         detailGeneration &+= 1
         let gen = detailGeneration
         isLoadingDetail = true
-        detailError = nil
         defer {
             if detailGeneration == gen {
                 isLoadingDetail = false
@@ -593,6 +593,7 @@ public final class PmWorkTasksViewModel {
                   activeCurrentSessionId == currentSessionId else {
                 return
             }
+            detailError = nil
             selectedDetail = detail
             if activeIsWorkTaskSession && detail.attempts.contains(where: { $0.sessionId == currentSessionId }) {
                 isPastAttempt = true

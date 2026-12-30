@@ -502,14 +502,7 @@ class PmWorkTasksViewModel @Inject constructor(
         val ctxGen = contextGeneration
         val reqListGen = ++listGeneration
         refreshJob?.cancel()
-        _state.update {
-            it.copy(
-                isLoading = true,
-                loadError = null,
-                loadErrorCode = null,
-                loadErrorHttpStatus = null,
-            )
-        }
+        _state.update { it.copy(isLoading = true) }
         refreshJob = viewModelScope.launch {
             val result = repository.listWorkTasks(parent)
             if (!isCurrentListRequest(host, parent, project, ctxGen, reqListGen)) return@launch

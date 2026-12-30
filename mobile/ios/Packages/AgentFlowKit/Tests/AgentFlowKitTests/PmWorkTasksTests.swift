@@ -831,16 +831,19 @@ final class PmWorkTasksTests: XCTestCase {
         )
         XCTAssertEqual(model.needsReviewCount, baseList.tasks.filter { $0.status == .needsReview }.count + 1)
 
-        await model.load(
-            hostId: "h1",
-            authContextKey: "auth-a",
-            expectedProjectId: "project-1",
-            pmSessionId: "session-pm",
-            currentSessionId: "session-mail",
-            isWorkTaskSession: true,
-            repository: fakeRepo,
-            allowLoad: true
-        )
+        func refresh() async {
+            await model.load(
+                hostId: "h1",
+                authContextKey: "auth-a",
+                expectedProjectId: "project-1",
+                pmSessionId: "session-pm",
+                currentSessionId: "session-mail",
+                isWorkTaskSession: true,
+                repository: fakeRepo,
+                allowLoad: true
+            )
+        }
+        await refresh()
         XCTAssertNotNil(model.detailError)
         XCTAssertTrue(model.isWorkSessionWriteLocked)
 
@@ -850,13 +853,31 @@ final class PmWorkTasksTests: XCTestCase {
         XCTAssertFalse(model.isWorkSessionWriteLocked)
         XCTAssertTrue(model.matchesActiveWorkTaskSession("session-mail"))
         XCTAssertFalse(model.matchesActiveWorkTaskSession("session-other"))
+
+        var locks: [Bool] = []
+        await fakeRepo.inspectFetch { locks.append(model.isWorkSessionWriteLocked) }
+        await refresh()
+        XCTAssertEqual(locks, [false, false])
+        await fakeRepo.setDetailResult(.failure(DomainError.networkFailure("detail timeout")))
+        await refresh()
+        XCTAssertTrue(model.isWorkSessionWriteLocked)
+        await fakeRepo.setDetailResult(.success(sendDetail))
+        locks.removeAll()
+        await refresh()
+        XCTAssertEqual(locks, [true, true])
+        XCTAssertFalse(model.isWorkSessionWriteLocked)
     }
 }
 
 private actor FakePmWorkTasksRepository: PmWorkTasksRepository {
     private var listResult: Result<PmWorkTasksView, Error>
     private var detailResult: Result<PmWorkTaskDetail, Error>
+    private var duringFetch: (@MainActor @Sendable () -> Void)?
     private(set) var fetchListCount = 0
+
+    func inspectFetch(_ check: @escaping @MainActor @Sendable () -> Void) {
+        duringFetch = check
+    }
     private(set) var pauseCount = 0
     private(set) var resumeCount = 0
 
@@ -877,12 +898,14 @@ private actor FakePmWorkTasksRepository: PmWorkTasksRepository {
     }
 
     func fetchWorkTasks(sessionId: String) async throws -> PmWorkTasksView {
+        await duringFetch?()
         fetchListCount += 1
         return try listResult.get()
     }
 
     func fetchWorkTaskDetail(sessionId: String, taskId: String) async throws -> PmWorkTaskDetail {
-        try detailResult.get()
+        await duringFetch?()
+        return try detailResult.get()
     }
 
     func pauseWorkTask(sessionId: String, taskId: String) async throws -> PmWorkTask {

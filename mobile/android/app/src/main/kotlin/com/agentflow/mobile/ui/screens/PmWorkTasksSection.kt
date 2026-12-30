@@ -171,6 +171,7 @@ fun PmWorkTasksBackBar(
     onPause: () -> Unit,
     onResume: () -> Unit,
     modifier: Modifier = Modifier,
+    isUnverified: Boolean = false,
     showListToggle: Boolean = false,
     taskCount: Int = 0,
     onOpenList: (() -> Unit)? = null,
@@ -230,10 +231,10 @@ fun PmWorkTasksBackBar(
                         }
                     }
                 }
-                if (isPastAttempt) {
-                    StatusPill("지난 시도 · 읽기 전용", StatusTone.IDLE)
-                } else if (task != null) {
-                    PmWorkTaskStatusLabel(task.status)
+                when {
+                    isPastAttempt -> StatusPill("지난 시도 · 읽기 전용", StatusTone.IDLE)
+                    isUnverified -> StatusPill("확인 중 · 읽기 전용", StatusTone.IDLE)
+                    task != null -> PmWorkTaskStatusLabel(task.status)
                 }
             }
             Row(
@@ -247,7 +248,7 @@ fun PmWorkTasksBackBar(
                         modifier = Modifier.testTag("pm-work-tasks-toggle"),
                     )
                 }
-                if (!isPastAttempt && task != null && (canPause || canResume)) {
+                if (!isPastAttempt && !isUnverified && task != null && (canPause || canResume)) {
                     Box {
                         IconButton(
                             onClick = { menuOpen = true },
@@ -517,6 +518,7 @@ fun PmWorkTaskDetailHeaderCard(
     onOpenPastAttempt: ((WorkTaskAttempt) -> Unit)? = null,
     detailError: String? = null,
     onRetryDetail: (() -> Unit)? = null,
+    isUnverified: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -528,6 +530,12 @@ fun PmWorkTaskDetailHeaderCard(
             NoticeBox(
                 title = "지난 시도 · 읽기 전용",
                 body = "앞 시도의 대화는 읽기만 할 수 있습니다. 새 말·답·멈춤·이어 가기는 할 수 없습니다.",
+                tone = NoticeTone.INFO,
+            )
+        } else if (isUnverified) {
+            NoticeBox(
+                title = "상태 확인 중 · 읽기 전용",
+                body = "작업 상태를 확인하는 중이거나 확인할 수 없어 읽기 전용입니다.",
                 tone = NoticeTone.INFO,
             )
         }
@@ -580,7 +588,7 @@ fun PmWorkTaskDetailHeaderCard(
 
         val openRequest = detail?.request
         val completedResult = detail?.result
-        if (!isPastAttempt && openRequest != null) {
+        if (!isPastAttempt && !isUnverified && openRequest != null) {
             WorkTaskRequestCard(
                 request = openRequest,
                 disabledReason = disabledReason,

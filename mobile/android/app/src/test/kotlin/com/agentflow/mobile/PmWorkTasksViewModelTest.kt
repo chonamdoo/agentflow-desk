@@ -401,12 +401,13 @@ class PmWorkTasksViewModelTest {
 
     @Test
     fun initialListFailureKeepsAvailabilityForRetryRecovery() = runTest(dispatcher) {
+        val retryDeferred = CompletableDeferred<Result<WorkTaskListSnapshot>>()
         var attempt = 0
         val repo = FakeRepo(
             listHandler = {
                 attempt += 1
                 if (attempt == 1) Result.failure(IllegalStateException("network_down"))
-                else Result.success(listSnapshot(revision = "rev-ok"))
+                else retryDeferred.await()
             },
         )
         val vm = PmWorkTasksViewModel(repo)
@@ -418,7 +419,12 @@ class PmWorkTasksViewModelTest {
         assertEquals("network_down", vm.state.value.loadError)
 
         vm.refresh()
+        assertTrue(vm.state.value.isLoading)
+        assertEquals("network_down", vm.state.value.loadError)
+
+        retryDeferred.complete(Result.success(listSnapshot(revision = "rev-ok")))
         advanceUntilIdle()
+        assertFalse(vm.state.value.isLoading)
         assertNull(vm.state.value.loadError)
         assertEquals("rev-ok", vm.state.value.snapshot?.revision)
     }

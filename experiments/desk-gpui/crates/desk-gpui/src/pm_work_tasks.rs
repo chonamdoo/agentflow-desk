@@ -85,6 +85,7 @@ pub struct PmWorkTaskActionError {
     pub code: Option<String>,
     pub should_refresh: bool,
     pub is_read_only_device: bool,
+    pub blocks_list_writes: bool,
 }
 
 impl PmWorkTaskActionError {
@@ -94,6 +95,7 @@ impl PmWorkTaskActionError {
             code: None,
             should_refresh: false,
             is_read_only_device: false,
+            blocks_list_writes: false,
         }
     }
 
@@ -226,11 +228,26 @@ impl PmWorkTaskActionError {
                 false,
             ),
         };
+        let blocks_list_writes = is_read_only_device
+            || err.is_forbidden()
+            || matches!(
+                code.as_deref(),
+                Some(
+                    "capability_unavailable"
+                        | "owner_required"
+                        | "forbidden"
+                        | "work_tasks_not_found"
+                        | "work_task_not_found"
+                        | "work_session_archived"
+                        | "project_archived"
+                )
+            );
         Self {
             message,
             code,
             should_refresh,
             is_read_only_device,
+            blocks_list_writes,
         }
     }
 }
@@ -344,7 +361,7 @@ pub fn choice_option_previews(req: &WorkTaskRequestDetail) -> Vec<WorkTaskChoice
             let content = matched
                 .and_then(|item| item.get("content"))
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
                 .map(ToString::to_string);
             WorkTaskChoicePreview {
                 id: opt.id.clone(),
@@ -371,6 +388,7 @@ pub struct PmWorkTasksUiState {
     pub detail_in_flight_key: Option<(String, WorkTaskDetailSyncKey)>,
     pub last_detail_sync_key: Option<(String, WorkTaskDetailSyncKey)>,
     pub error: Option<String>,
+    pub error_blocks_writes: bool,
     pub busy_task_id: Option<String>,
     pub action_error: Option<String>,
     pub device_read_only: bool,
@@ -400,6 +418,7 @@ impl PmWorkTasksUiState {
         self.detail_in_flight_key = None;
         self.last_detail_sync_key = None;
         self.error = None;
+        self.error_blocks_writes = false;
         self.busy_task_id = None;
         self.action_error = None;
         self.device_read_only = false;
@@ -500,6 +519,18 @@ impl PmWorkTasksUiState {
         false
     }
 
+    pub fn has_verified_active_task_list_for(&self, sid: &str) -> bool {
+        let Some(list) = self.list.as_ref() else {
+            return false;
+        };
+        self.parent_session_id.as_deref() == Some(list.session_id.as_str())
+            && self.project_id.as_deref() == Some(list.project_id.as_str())
+            && list
+                .tasks
+                .iter()
+                .any(|task| task.session_id.as_deref() == Some(sid))
+    }
+
     pub fn task_session_read_only_reason(
         &self,
         sid: &str,
@@ -514,19 +545,20 @@ impl PmWorkTasksUiState {
                 "Past attempts are read-only.",
             ));
         }
-        if self.error.is_some() {
+        let verified_active = self.has_verified_active_task_list_for(sid);
+        if self.error_blocks_writes || (self.error.is_some() && !verified_active) {
             return Some(lang.text(
                 "작업 상태를 확인하지 못해 읽기 전용이에요.",
                 "Task state unavailable; read-only until refreshed.",
             ));
         }
-        if self.loading || self.list.is_none() {
+        if !verified_active && (self.loading || self.list.is_none()) {
             return Some(lang.text(
                 "작업 상태를 확인하는 중이라 잠시 읽기 전용이에요.",
                 "Checking task state; temporarily read-only.",
             ));
         }
-        if self.task_for_session(sid).is_none() {
+        if !verified_active {
             return Some(lang.text(
                 "최신 작업 시도가 아니므로 읽기 전용이에요.",
                 "Not the latest task attempt; read-only.",
@@ -563,6 +595,7 @@ impl PmWorkTasksUiState {
         self.detail_in_flight_key = None;
         self.last_detail_sync_key = None;
         self.error = None;
+        self.error_blocks_writes = false;
         self.busy_task_id = None;
         self.action_error = None;
         self.sheet_open = false;
@@ -585,6 +618,7 @@ impl PmWorkTasksUiState {
             self.detail_loading = false;
             self.detail_in_flight_key = None;
             self.last_detail_sync_key = None;
+            self.error_blocks_writes = false;
             self.busy_task_id = None;
             self.filter = PmWorkTaskFilter::All;
             self.sheet_open = false;
@@ -715,16 +749,19 @@ impl PmWorkTasksUiState {
             Ok(list) => {
                 if list.session_id != parent_session_id {
                     self.error = Some("응답 대상 PM 대화가 일치하지 않아요.".to_string());
+                    self.error_blocks_writes = true;
                     return true;
                 }
                 if let Some(expected_pid) = self.project_id.as_deref()
                     && list.project_id != expected_pid
                 {
                     self.error = Some("응답 프로젝트가 현재 프로젝트와 달라요.".to_string());
+                    self.error_blocks_writes = true;
                     return true;
                 }
                 self.project_id = Some(list.project_id.clone());
                 self.error = None;
+                self.error_blocks_writes = false;
                 let answer_count = list.pm.answer_count;
                 if let Some((detail_id, detail)) = self.detail.as_mut()
                     && let Some(list_task) = list.tasks.iter().find(|t| t.id == *detail_id)
@@ -748,6 +785,9 @@ impl PmWorkTasksUiState {
             Err(err) => {
                 if err.is_read_only_device {
                     self.device_read_only = true;
+                }
+                if err.blocks_list_writes {
+                    self.error_blocks_writes = true;
                 }
                 self.error = Some(err.message);
                 true
@@ -927,10 +967,17 @@ impl PmWorkTasksUiState {
         if matches!(request.request_type.as_str(), "send" | "send_check") {
             return request.send_content().is_some();
         }
-        if request.request_type == "result" && !request.options.is_empty() {
-            let previews = choice_option_previews(request);
-            return previews.len() == request.options.len()
-                && previews.iter().all(|p| p.content.is_some());
+        if request.request_type == "result" {
+            if !request.options.is_empty() {
+                let previews = choice_option_previews(request);
+                return previews.len() == request.options.len()
+                    && previews.iter().all(|p| p.content.is_some());
+            }
+            return request
+                .content
+                .get("content")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
         }
         true
     }
@@ -971,6 +1018,7 @@ impl PmWorkTasksUiState {
 pub struct PmWorkTaskListCallbacks {
     pub on_select_filter: Arc<dyn Fn(PmWorkTaskFilter, &mut Window, &mut App) + 'static>,
     pub on_open_task: Arc<dyn Fn(String, String, &mut Window, &mut App) + 'static>,
+    pub on_retry: Arc<dyn Fn(&mut Window, &mut App) + 'static>,
 }
 
 pub fn render_pm_work_task_list_panel(
@@ -1076,15 +1124,34 @@ pub fn render_pm_work_task_list_panel(
     root = root.child(filter_bar);
 
     if let Some(err) = state.error.as_deref() {
-        return root.child(
-            div()
-                .px(px(space::S1_5U))
-                .py(px(space::S2U))
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .text_color(rgb(palette.failed))
-                .child(err.to_string()),
-        );
+        let on_retry = Arc::clone(&callbacks.on_retry);
+        let error_box = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(space::S1_5U))
+            .py(px(space::S2U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S1_5U))
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.failed))
+                    .child(err.to_string()),
+            )
+            .child(div().flex().items_center().child(action_button(
+                "pm-work-tasks-retry-btn",
+                lang.text("다시 시도", "Retry"),
+                false,
+                !state.loading,
+                palette,
+                move |window, cx| on_retry(window, cx),
+            )));
+        root = root.child(error_box);
+        if state.list.is_none() {
+            return root;
+        }
     }
 
     if state.loading && state.list.is_none() {
@@ -1833,7 +1900,18 @@ pub fn render_pm_work_task_decision_card(
                         .text_color(rgb(palette.fg))
                         .child(body.to_string()),
                 );
+            } else {
+                card = card.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.failed))
+                        .child(lang.text(
+                            "승인할 본문을 확인하지 못해 승인할 수 없어요.",
+                            "Cannot approve without review content.",
+                        )),
+                );
             }
+            let approve_enabled = enabled && body.is_some();
             let tid = detail.task.id.clone();
             let rid = req.id.clone();
             let sid = task_session_id.clone().unwrap_or_default();
@@ -1851,7 +1929,7 @@ pub fn render_pm_work_task_decision_card(
                         "pm-result-approve-btn",
                         lang.text("승인", "Approve"),
                         true,
-                        enabled,
+                        approve_enabled,
                         palette,
                         move |window, cx| {
                             on_ok(
@@ -2360,6 +2438,61 @@ mod tests {
                 .task_session_read_only_reason("session-old-copy", NaraDisplayLang::Ko)
                 .is_some()
         );
+
+        let (_, _, lseq3) =
+            state.begin_list_load("session-pm".to_string(), Some("project-1".to_string()));
+        assert!(
+            state
+                .task_session_read_only_reason("session-copy", NaraDisplayLang::Ko)
+                .is_none()
+        );
+        assert!(
+            state
+                .task_session_read_only_reason("session-old-copy", NaraDisplayLang::Ko)
+                .is_some()
+        );
+        assert!(state.accept_list(
+            c,
+            &p,
+            lseq3,
+            Err(PmWorkTaskActionError::plain("timeout")),
+            false,
+        ));
+        assert!(
+            state
+                .task_session_read_only_reason("session-copy", NaraDisplayLang::Ko)
+                .is_none()
+        );
+        assert!(
+            state
+                .task_session_read_only_reason("session-old-copy", NaraDisplayLang::Ko)
+                .is_some()
+        );
+
+        let hard_err = PmWorkTaskActionError::from_desk_error(
+            &DeskError::HttpStatus {
+                status: 403,
+                message: json!({ "error": { "code": "owner_required", "message": "denied" } })
+                    .to_string(),
+            },
+            NaraDisplayLang::Ko,
+        );
+        assert!(hard_err.blocks_list_writes);
+        let (_, _, lseq4) =
+            state.begin_list_load("session-pm".to_string(), Some("project-1".to_string()));
+        assert!(state.accept_list(c, &p, lseq4, Err(hard_err), false));
+        assert!(
+            state
+                .task_session_read_only_reason("session-copy", NaraDisplayLang::Ko)
+                .is_some()
+        );
+        let (_, _, _lseq5) =
+            state.begin_list_load("session-pm".to_string(), Some("project-1".to_string()));
+        assert!(
+            state
+                .task_session_read_only_reason("session-copy", NaraDisplayLang::Ko)
+                .is_some()
+        );
     }
 
     #[test]
@@ -2617,7 +2750,7 @@ mod tests {
             &req,
         ));
 
-        let mut missing_content = req;
+        let mut missing_content = req.clone();
         missing_content.content["options"][1]
             .as_object_mut()
             .expect("opt obj")
@@ -2628,6 +2761,36 @@ mod tests {
             Some("session-poster"),
             Some("session-poster"),
             &missing_content,
+        ));
+
+        let mut whitespace_content = req;
+        whitespace_content.content["options"][1]["content"] = json!("   \n\t ");
+        assert!(!state.can_send_task_decision(
+            Some(&caps),
+            normal_guard(),
+            Some("session-poster"),
+            Some("session-poster"),
+            &whitespace_content,
+        ));
+
+        let approval_open: WorkTaskDetailResponse =
+            serde_json::from_value(doc["details"]["approvalOpen"].clone()).expect("approvalOpen");
+        let approval_req = approval_open.request.expect("approval request");
+        assert!(state.can_send_task_decision(
+            Some(&caps),
+            normal_guard(),
+            Some("session-copy"),
+            Some("session-copy"),
+            &approval_req,
+        ));
+        let mut blank_approval = approval_req;
+        blank_approval.content["content"] = json!("   ");
+        assert!(!state.can_send_task_decision(
+            Some(&caps),
+            normal_guard(),
+            Some("session-copy"),
+            Some("session-copy"),
+            &blank_approval,
         ));
     }
 }

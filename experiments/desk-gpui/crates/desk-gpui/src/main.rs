@@ -14618,6 +14618,20 @@ impl DeskApp {
                 self.pm_work_tasks_state
                     .pending_decisions
                     .remove(&request_id);
+                let finish_err = match &result {
+                    Ok(()) => None,
+                    Err(err) => Some(err.message.clone()),
+                };
+                self.pm_work_question_drafts.finish_work_task_request(
+                    &task_session_id,
+                    &request_id,
+                    finish_err,
+                );
+                if let Err(err) = &result
+                    && err.is_read_only_device
+                {
+                    self.pm_work_tasks_state.device_read_only = true;
+                }
                 if self.pm_work_tasks_state.parent_session_id.as_deref()
                     != Some(parent_session_id.as_str())
                 {
@@ -14626,8 +14640,6 @@ impl DeskApp {
                 }
                 match result {
                     Ok(()) => {
-                        self.pm_work_question_drafts
-                            .finish_work_task_request(&task_session_id, &request_id, None);
                         self.pm_work_tasks_state.action_error = None;
                         let pid = self.pm_work_tasks_state.project_id.clone();
                         let (c, p, seq) = self
@@ -14648,14 +14660,6 @@ impl DeskApp {
                         }
                     }
                     Err(err) => {
-                        if err.is_read_only_device {
-                            self.pm_work_tasks_state.device_read_only = true;
-                        }
-                        self.pm_work_question_drafts.finish_work_task_request(
-                            &task_session_id,
-                            &request_id,
-                            Some(err.message.clone()),
-                        );
                         self.pm_work_tasks_state.action_error = Some(err.message);
                         if err.should_refresh
                             && let Some((dc, dp, dtid, dseq)) =
@@ -27272,6 +27276,7 @@ impl DeskApp {
     ) -> gpui::Stateful<gpui::Div> {
         let app_filter = cx.entity();
         let app_open = cx.entity();
+        let app_retry = cx.entity();
         pm_work_tasks::render_pm_work_task_list_panel(
             &self.pm_work_tasks_state,
             self.active_session_id.as_deref(),
@@ -27287,6 +27292,27 @@ impl DeskApp {
                 on_open_task: Arc::new(move |task_id, task_sid, _, cx| {
                     app_open.update(cx, |this, cx| {
                         this.open_pm_work_task(task_id, task_sid, cx);
+                    });
+                }),
+                on_retry: Arc::new(move |_, cx| {
+                    app_retry.update(cx, |this, cx| {
+                        let Some(parent_sid) =
+                            this.pm_work_tasks_state.parent_session_id.clone()
+                        else {
+                            return;
+                        };
+                        let pid = this.pm_work_tasks_state.project_id.clone();
+                        let (c, p, seq) = this
+                            .pm_work_tasks_state
+                            .begin_list_load(parent_sid.clone(), pid);
+                        this.backend
+                            .load_pm_work_tasks(c, p, seq, this.display_lang);
+                        if let Some(active_sid) = this.active_session_id.clone()
+                            && active_sid != parent_sid
+                        {
+                            this.sync_pm_work_task_read_only_lock(&active_sid, cx);
+                        }
+                        cx.notify();
                     });
                 }),
             },
