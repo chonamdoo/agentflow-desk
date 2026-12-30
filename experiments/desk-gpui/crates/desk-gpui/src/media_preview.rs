@@ -538,9 +538,13 @@ fn average_areas<const CHANNELS: usize>(
 }
 
 fn shrink_to_inline_card(decoded: DynamicImage) -> RgbaImage {
+    let scale = (INLINE_THUMB_CARD_WIDTH_PX * INLINE_THUMB_PIXEL_SCALE / decoded.width() as f32)
+        .min(INLINE_THUMB_STAGE_HEIGHT_PX * INLINE_THUMB_PIXEL_SCALE / decoded.height() as f32);
+    shrink_by(decoded, scale)
+}
+
+pub(crate) fn shrink_by(decoded: DynamicImage, scale: f32) -> RgbaImage {
     let (width, height) = (decoded.width(), decoded.height());
-    let scale = (INLINE_THUMB_CARD_WIDTH_PX * INLINE_THUMB_PIXEL_SCALE / width as f32)
-        .min(INLINE_THUMB_STAGE_HEIGHT_PX * INLINE_THUMB_PIXEL_SCALE / height as f32);
     if scale >= 1.0 {
         return decoded.into_rgba8();
     }

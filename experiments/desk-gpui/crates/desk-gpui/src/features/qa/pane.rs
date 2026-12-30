@@ -31,7 +31,8 @@ use super::state::{
 };
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::{
-    INLINE_THUMB_STAGE_HEIGHT_PX, MAX_DECODE_ALLOC_BYTES, MAX_IMAGE_DIMENSION,
+    INLINE_THUMB_PIXEL_SCALE, INLINE_THUMB_STAGE_HEIGHT_PX, MAX_DECODE_ALLOC_BYTES,
+    MAX_IMAGE_DIMENSION, shrink_by,
 };
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, dashed_unfilled_pill,
@@ -2060,9 +2061,10 @@ fn decode_artifact_preview(
         limited.limits(limits);
         match limited.decode() {
             Ok(decoded) => {
-                let mut pixels = decoded.into_rgba8();
-                let (width, height) = pixels.dimensions();
+                let (width, height) = (decoded.width(), decoded.height());
                 if width > 0 && height > 0 {
+                    let stage_height = INLINE_THUMB_STAGE_HEIGHT_PX * INLINE_THUMB_PIXEL_SCALE;
+                    let mut pixels = shrink_by(decoded, stage_height / height as f32);
                     for pixel in pixels.as_chunks_mut::<4>().0 {
                         pixel.swap(0, 2);
                     }
@@ -2450,6 +2452,37 @@ mod tests {
                 assert_eq!((width, height), (2, 2));
             }
             other => panic!("expected Image preview, got {other:?}"),
+        }
+
+        let mut wide_bytes = Vec::new();
+        image::RgbImage::from_fn(2000, 400, |x, _| {
+            image::Rgb(if x < 1000 {
+                [200, 120, 40]
+            } else {
+                [10, 20, 30]
+            })
+        })
+        .write_to(&mut Cursor::new(&mut wide_bytes), ImageFormat::Png)
+        .expect("encode wide png");
+        let wide_download = QaArtifactDownload {
+            bytes: wide_bytes,
+            ..img_download
+        };
+        match decode_artifact_preview(&wide_download, "") {
+            QaArtifactPreviewState::Image {
+                image,
+                width,
+                height,
+                ..
+            } => {
+                assert_eq!((width, height), (2000, 400));
+                let size = image.size(0);
+                assert_eq!((size.width.0, size.height.0), (1240, 248));
+                let pixels = image.as_bytes(0).expect("preview pixels");
+                assert_eq!(pixels[..4], [40, 120, 200, 255]);
+                assert_eq!(pixels[pixels.len() - 4..], [30, 20, 10, 255]);
+            }
+            other => panic!("expected wide Image preview, got {other:?}"),
         }
 
         let bin_download = QaArtifactDownload {
