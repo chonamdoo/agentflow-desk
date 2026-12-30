@@ -25,7 +25,7 @@ import {
   TextSearch,
   Workflow,
 } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Hotkey } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { useSettings } from "@/components/settings/settings-ui";
@@ -52,6 +52,12 @@ import { toggleSidebarRespectingMirror } from "@/stores/live-surface";
 import { useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
 import { PaletteTranscripts, paletteFilter } from "./palette-transcripts";
+import {
+  measurePaletteRow,
+  usePaletteWindow,
+  useRankedRows,
+  windowGroupProps,
+} from "./palette-window";
 import { ProjectTile } from "./sidebar/project-group";
 
 const SETTINGS = [
@@ -66,17 +72,10 @@ const SETTINGS = [
   "about",
 ] as const;
 
-function Row({
-  icon,
-  label,
-  hint,
-  badge,
-  keys,
-  onSelect,
-  value,
-  disabled,
-  testId,
-}: {
+const GO_TO_CHUNK = 26;
+const SESSION_CHUNK = 50;
+
+type RowProps = {
   icon: ReactNode;
   label: string;
   hint?: string;
@@ -86,7 +85,9 @@ function Row({
   value?: string;
   disabled?: boolean;
   testId?: string;
-}) {
+};
+
+function Row({ icon, label, hint, badge, keys, onSelect, value, disabled, testId }: RowProps) {
   return (
     <CommandItem
       onSelect={onSelect}
@@ -275,20 +276,108 @@ function CommandPaletteContent({
     setLanguage(next);
     update({ appearance: { language: next } });
   };
-  const projectName = (id: string | null) => data?.projects.find((p) => p.id === id)?.name;
+  const projectNames = useMemo(
+    () => new Map(data?.projects.map((p) => [p.id, p.name])),
+    [data?.projects],
+  );
+  const workSessions = useMemo(
+    () =>
+      (data?.sessions ?? []).filter(isWorkSession).map((session) => {
+        const project = session.projectId ? projectNames.get(session.projectId) : undefined;
+        const label = session.title ?? session.purpose;
+        return {
+          id: session.id,
+          session,
+          project,
+          label,
+          value: `${label} ${session.workKey} ${project ?? ""}${session.archivedAt ? " archived" : ""}`,
+        };
+      }),
+    [data?.sessions, projectNames],
+  );
   const oldestWaiting = data?.inbox
     .filter((item) => item.status === "open")
     .slice()
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))[0];
 
+  const goToRows: (RowProps & { id: string })[] = [
+    {
+      id: "inbox",
+      icon: <ShieldCheck />,
+      label: t("nav.inbox"),
+      keys: "inbox",
+      onSelect: run(() => navigate({ to: "/inbox" })),
+    },
+    {
+      id: "bots",
+      icon: <Cpu />,
+      label: t("nav.bots"),
+      hint: t("palette.botsHint"),
+      value: "bots workspace needs you approvals estop",
+      onSelect: run(() => navigate({ to: "/bots" })),
+    },
+    {
+      id: "studios",
+      icon: <Layers />,
+      label: t("nav.studios"),
+      value: "studios backup verify bot command recipes vault",
+      onSelect: run(() => navigate({ to: "/studios" })),
+    },
+    {
+      id: "health-studio",
+      icon: <Activity />,
+      label: t("nav.healthStudio"),
+      value: "health studio bot skill oncall repro hill climb",
+      onSelect: run(() => navigate({ to: "/health-studio" })),
+    },
+    {
+      id: "channels",
+      icon: <MessageSquare />,
+      label: t("nav.channels"),
+      hint: t("palette.channelsHint"),
+      value: "channels telegram slack discord whatsapp webhooks pairings",
+      onSelect: run(() => navigate({ to: "/channels" })),
+    },
+    {
+      id: "search",
+      icon: <TextSearch />,
+      label: t("palette.searchTranscripts"),
+      hint: t("palette.searchTranscriptsHint"),
+      value: "search transcripts find messages commands",
+      onSelect: run(() => navigate({ to: "/search" })),
+    },
+    ...(data?.projects ?? []).map((p) => ({
+      id: `project:${p.id}`,
+      icon: <ProjectTile project={p} />,
+      label: p.name,
+      hint: t("palette.projectHome"),
+      onSelect: run(() => navigate({ to: "/projects/$projectId", params: { projectId: p.id } })),
+    })),
+    ...(data?.projects ?? [])
+      .filter((p) => isFactoryMode(p.autonomyMode))
+      .map((p) => ({
+        id: `factory-view:${p.id}`,
+        icon: <MonitorPlay />,
+        label: t("palette.factoryView", { name: p.name }),
+        hint: t("palette.factoryViewHint"),
+        value: `factory view ${p.name} pipeline full screen`,
+        onSelect: run(() =>
+          navigate({ to: "/projects/$projectId/factory/view", params: { projectId: p.id } }),
+        ),
+      })),
+  ];
+  const goTo = useRankedRows(goToRows, search, GO_TO_CHUNK);
+  const sessions = useRankedRows(workSessions, search, SESSION_CHUNK);
+  const { onScroll, onKeyDown } = usePaletteWindow({ goTo: goTo.grow, sessions: sessions.grow });
+
   return (
-    <Command filter={paletteFilter}>
+    <Command filter={paletteFilter} onKeyDown={onKeyDown}>
       <CommandInput
         placeholder={t("palette.placeholder")}
         value={search}
         onValueChange={onSearchChange}
       />
-      <CommandList className="max-h-[min(440px,60dvh)]">
+      <CommandList ref={measurePaletteRow} onScroll={onScroll} className="max-h-[min(440px,60dvh)]">
         <CommandEmpty>{t("palette.empty")}</CommandEmpty>
         {oldestWaiting && (
           <CommandGroup heading={t("palette.groupNeedsYou")}>
@@ -303,86 +392,25 @@ function CommandPaletteContent({
             />
           </CommandGroup>
         )}
-        <CommandGroup heading={t("palette.groupGoTo")}>
-          <Row
-            icon={<ShieldCheck />}
-            label={t("nav.inbox")}
-            keys="inbox"
-            onSelect={run(() => navigate({ to: "/inbox" }))}
-          />
-          <Row
-            icon={<Cpu />}
-            label={t("nav.bots")}
-            hint={t("palette.botsHint")}
-            value="bots workspace needs you approvals estop"
-            onSelect={run(() => navigate({ to: "/bots" }))}
-          />
-          <Row
-            icon={<Layers />}
-            label={t("nav.studios")}
-            value="studios backup verify bot command recipes vault"
-            onSelect={run(() => navigate({ to: "/studios" }))}
-          />
-          <Row
-            icon={<Activity />}
-            label={t("nav.healthStudio")}
-            value="health studio bot skill oncall repro hill climb"
-            onSelect={run(() => navigate({ to: "/health-studio" }))}
-          />
-          <Row
-            icon={<MessageSquare />}
-            label={t("nav.channels")}
-            hint={t("palette.channelsHint")}
-            value="channels telegram slack discord whatsapp webhooks pairings"
-            onSelect={run(() => navigate({ to: "/channels" }))}
-          />
-          <Row
-            icon={<TextSearch />}
-            label={t("palette.searchTranscripts")}
-            hint={t("palette.searchTranscriptsHint")}
-            value="search transcripts find messages commands"
-            onSelect={run(() => navigate({ to: "/search" }))}
-          />
-          {data?.projects.map((p) => (
-            <Row
-              key={p.id}
-              icon={<ProjectTile project={p} />}
-              label={p.name}
-              hint={t("palette.projectHome")}
-              onSelect={run(() =>
-                navigate({ to: "/projects/$projectId", params: { projectId: p.id } }),
-              )}
-            />
+        <CommandGroup heading={t("palette.groupGoTo")} {...windowGroupProps("goTo", goTo.rest)}>
+          {goTo.mounted.map(({ id, ...row }) => (
+            <Row key={id} {...row} />
           ))}
-          {data?.projects
-            .filter((p) => isFactoryMode(p.autonomyMode))
-            .map((p) => (
-              <Row
-                key={`factory-view:${p.id}`}
-                icon={<MonitorPlay />}
-                label={t("palette.factoryView", { name: p.name })}
-                hint={t("palette.factoryViewHint")}
-                value={`factory view ${p.name} pipeline full screen`}
-                onSelect={run(() =>
-                  navigate({
-                    to: "/projects/$projectId/factory/view",
-                    params: { projectId: p.id },
-                  }),
-                )}
-              />
-            ))}
         </CommandGroup>
-        <CommandGroup heading={t("palette.groupSessions")}>
-          {data?.sessions.filter(isWorkSession).map((s) => (
+        <CommandGroup
+          heading={t("palette.groupSessions")}
+          {...windowGroupProps("sessions", sessions.rest)}
+        >
+          {sessions.mounted.map(({ id, session, project, label, value }) => (
             <Row
-              key={s.id}
-              value={`${s.title ?? s.purpose} ${s.workKey} ${projectName(s.projectId) ?? ""}${s.archivedAt ? " archived" : ""}`}
-              icon={<StatusDot status={s.status} />}
-              label={s.title ?? s.purpose}
-              hint={projectName(s.projectId)}
-              badge={s.archivedAt ? t("palette.archived") : undefined}
+              key={id}
+              value={value}
+              icon={<StatusDot status={session.status} />}
+              label={label}
+              hint={project}
+              badge={session.archivedAt ? t("palette.archived") : undefined}
               onSelect={run(() =>
-                navigate({ to: "/sessions/$sessionId", params: { sessionId: s.id } }),
+                navigate({ to: "/sessions/$sessionId", params: { sessionId: id } }),
               )}
             />
           ))}
