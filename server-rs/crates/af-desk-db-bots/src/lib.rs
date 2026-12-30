@@ -25,6 +25,7 @@ pub type SpillOversizedToolEventsFn =
     fn(&Connection, &str, &str, &mut [Value]) -> Result<bool, DbError>;
 pub type ExpireSessionToolApprovalsOnEstopFn =
     fn(&Connection, &str) -> Result<Vec<String>, DbError>;
+pub type SyncItemSearchByIdFn = fn(&Connection, &str, &str) -> Result<(), DbError>;
 
 #[derive(Clone, Copy)]
 pub struct BotsDeps {
@@ -44,6 +45,7 @@ pub struct BotsDeps {
     pub record_stop_for_estop: fn(&Connection, &str) -> Result<(), DbError>,
     pub revoke_pending_personal_actions_on_estop: fn(&Connection, i64) -> Result<(), DbError>,
     pub expire_pending_session_tool_approvals_on_estop: ExpireSessionToolApprovalsOnEstopFn,
+    pub sync_item_search_by_id: SyncItemSearchByIdFn,
     pub verify_connector_owner: fn(&Connection, &str) -> Result<(), DbError>,
     pub protected_login_dirs: Option<ProtectedLoginDirs>,
 }

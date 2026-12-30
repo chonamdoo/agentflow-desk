@@ -15,8 +15,11 @@ pub use af_desk_db_base::storage_maintenance::{
     reconcile_staged_memory_tombstones, tombstone_if_bot_conversation_purging,
     vacuum_into_verified_from_path, verify_sqlite_snapshot_readonly,
 };
-use af_desk_db_core::now_millis;
-use rusqlite::Connection;
+pub use af_desk_db_core::{
+    ITEM_SEARCH_BACKFILL_BATCH_ROWS, ItemSearchBackfillOutcome, ItemSearchBackfillState,
+};
+use af_desk_db_core::{now_millis, with_write_tx};
+use rusqlite::{Connection, params};
 
 use crate::migrate::{DbError, DeskDb};
 
@@ -186,5 +189,125 @@ impl DeskDb {
 
     pub fn vacuum_into_verified(&self, target_path: &Path) -> Result<VerifiedBackupMeta, DbError> {
         BaseDb(&self.handle).vacuum_into_verified(target_path)
+    }
+
+    pub fn item_search_backfill_state(&self) -> Result<Option<ItemSearchBackfillState>, DbError> {
+        self.with_read_conn(af_desk_db_core::read_bigram_backfill_state_on_conn)
+    }
+
+    pub fn try_run_item_search_backfill_batch(
+        &self,
+        batch_limit: usize,
+    ) -> Result<Option<ItemSearchBackfillOutcome>, DbError> {
+        let cap = batch_limit.clamp(1, 2_000);
+        self.try_with_conn_maintenance(|conn| {
+            let Some(state) = af_desk_db_core::read_bigram_backfill_state_on_conn(conn)? else {
+                return Ok(ItemSearchBackfillOutcome {
+                    indexed_rows: 0,
+                    unindexed_upper_rowid: 0,
+                    target_rowid: 0,
+                    done: true,
+                });
+            };
+            if state.done {
+                return Ok(ItemSearchBackfillOutcome {
+                    indexed_rows: 0,
+                    unindexed_upper_rowid: state.unindexed_upper_rowid,
+                    target_rowid: state.target_rowid,
+                    done: true,
+                });
+            }
+            with_write_tx(conn, |tx| {
+                let Some(cur) = af_desk_db_core::read_bigram_backfill_state_on_conn(tx)? else {
+                    return Ok(ItemSearchBackfillOutcome {
+                        indexed_rows: 0,
+                        unindexed_upper_rowid: 0,
+                        target_rowid: 0,
+                        done: true,
+                    });
+                };
+                if cur.done {
+                    return Ok(ItemSearchBackfillOutcome {
+                        indexed_rows: 0,
+                        unindexed_upper_rowid: cur.unindexed_upper_rowid,
+                        target_rowid: cur.target_rowid,
+                        done: true,
+                    });
+                }
+                let mut rows_stmt = tx.prepare(
+                    "SELECT i.rowid, i.kind, i.data, isrc.text
+                     FROM items i
+                     LEFT JOIN item_search isrc
+                       ON isrc.session_id = i.session_id AND isrc.item_id = i.id
+                     WHERE i.rowid <= ?1
+                     ORDER BY i.rowid DESC
+                     LIMIT ?2",
+                )?;
+                let batch = rows_stmt
+                    .query_map(params![cur.unindexed_upper_rowid, cap as i64], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(rows_stmt);
+                if batch.is_empty() {
+                    tx.execute(
+                        "UPDATE item_search_bigram_state
+                         SET unindexed_upper_rowid = 0, done = 1
+                         WHERE id = 1",
+                        [],
+                    )?;
+                    return Ok(ItemSearchBackfillOutcome {
+                        indexed_rows: 0,
+                        unindexed_upper_rowid: 0,
+                        target_rowid: cur.target_rowid,
+                        done: true,
+                    });
+                }
+                let mut oldest_rowid = cur.unindexed_upper_rowid;
+                let fetched_rows = batch.len();
+                let mut indexed_rows = 0usize;
+                let mut indexed_chars = 0usize;
+                let mut stopped_by_char_cap = false;
+                for (rowid, kind, raw_data, indexed_text) in batch {
+                    let text = match indexed_text {
+                        Some(t) => t,
+                        None => crate::read::extract_item_search_text_from_raw(&kind, &raw_data),
+                    };
+                    let text_chars = text.len();
+                    if indexed_rows > 0
+                        && indexed_chars.saturating_add(text_chars)
+                            > af_desk_db_core::ITEM_SEARCH_BACKFILL_MAX_CHARS
+                    {
+                        stopped_by_char_cap = true;
+                        break;
+                    }
+                    let folded = af_desk_db_core::validation::fold_text_for_search(&text);
+                    af_desk_db_core::replace_bigram_row_on_conn(tx, rowid, &folded, true)?;
+                    oldest_rowid = rowid;
+                    indexed_rows += 1;
+                    indexed_chars = indexed_chars.saturating_add(text_chars);
+                }
+                let next_upper = oldest_rowid.saturating_sub(1);
+                let finished = next_upper <= 0 || (fetched_rows < cap && !stopped_by_char_cap);
+                let stored_upper = if finished { 0 } else { next_upper };
+                tx.execute(
+                    "UPDATE item_search_bigram_state
+                     SET unindexed_upper_rowid = ?1, done = ?2
+                     WHERE id = 1",
+                    params![stored_upper, i64::from(finished)],
+                )?;
+                Ok(ItemSearchBackfillOutcome {
+                    indexed_rows,
+                    unindexed_upper_rowid: stored_upper,
+                    target_rowid: cur.target_rowid,
+                    done: finished,
+                })
+            })
+        })
     }
 }
