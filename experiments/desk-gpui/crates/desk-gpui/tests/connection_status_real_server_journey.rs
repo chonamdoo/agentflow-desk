@@ -57,7 +57,14 @@ impl Journey {
 
     fn start_server(&self) -> Result<(), String> {
         let mut child = Command::new(crate::test_server_bin::af_desk_server_bin())
-            .args(["--host", "127.0.0.1", "--port", &self.port.to_string()])
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &self.port.to_string(),
+                "--instance-id",
+                "conn-journey-instance",
+            ])
             .arg("--data-dir")
             .arg(self.root.join("data"))
             .arg("--lock-home")
@@ -103,6 +110,19 @@ impl Journey {
     fn cleanup(&self) {
         self.stop_server();
         let _ = std::fs::remove_dir_all(&self.root);
+    }
+
+    fn health_identity(&self) -> Option<Arc<str>> {
+        let address = format!("127.0.0.1:{}", self.port);
+        let mut stream = TcpStream::connect(&address).ok()?;
+        stream.set_read_timeout(Some(WAIT)).ok()?;
+        write!(stream, "GET /api/health HTTP/1.0\r\nHost: {address}\r\n\r\n").ok()?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).ok()?;
+        let (_, body) = reply.split_once("\r\n\r\n")?;
+        let json: Value = serde_json::from_str(body).ok()?;
+        let id = json["instanceId"].as_str().filter(|s| !s.is_empty())?;
+        Some(Arc::from(format!("local-instance:{id}")))
     }
 
     fn post(&self, path: &str, body: &Value) -> Value {
@@ -211,6 +231,232 @@ fn seconds_after(start: NaiveTime, end: NaiveTime) -> i64 {
     (end - start).num_seconds().rem_euclid(24 * 60 * 60)
 }
 
+async fn capture_connection_frames(
+    screen: &mut Screen<'_>,
+    stage: &str,
+    expect_reconnect_btn: bool,
+    expect_offline_hint: bool,
+) -> Result<(), String> {
+    #[cfg(not(feature = "gallery-observe"))]
+    {
+        let _ = (screen, stage, expect_reconnect_btn, expect_offline_hint);
+        return Ok(());
+    }
+    #[cfg(feature = "gallery-observe")]
+    {
+        let Some(folder) = std::env::var_os("AF_GPUI_CAPTURE_DIR").map(PathBuf::from) else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(&folder).map_err(|err| err.to_string())?;
+        let original = screen
+            .window
+            .update(screen.cx, |_, w, _| w.viewport_size())
+            .map_err(|err| err.to_string())?;
+        let original_mode = screen
+            .app
+            .read_with(screen.cx, |app, _| app.theme_mode)
+            .map_err(|err| err.to_string())?;
+        let saved_reconnecting = screen
+            .app
+            .read_with(screen.cx, |app, _| app.surface_state.connection.reconnecting)
+            .map_err(|err| err.to_string())?;
+        let want_reconnecting = stage == "connecting";
+        for (width, height) in [(400, 380), (1440, 900), (1920, 1080)] {
+            let wanted = size(px(width as f32), px(height as f32));
+            screen
+                .window
+                .update(screen.cx, |_, w, _| w.resize(wanted))
+                .map_err(|err| err.to_string())?;
+            screen
+                .wait_for("capture resize", |_, _| true)
+                .await?;
+            for _ in 0..8 {
+                let reached = screen
+                    .window
+                    .update(screen.cx, |_, w, _| w.viewport_size() == wanted)
+                    .map_err(|err| err.to_string())?;
+                if reached {
+                    break;
+                }
+                screen
+                    .cx
+                    .background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
+            }
+            for (theme, mode) in [
+                ("dark", crate::theme::ThemeMode::Dark),
+                ("light", crate::theme::ThemeMode::Light),
+            ] {
+                screen
+                    .app
+                    .update(screen.cx, |app, cx| {
+                        app.set_theme_mode(mode, cx);
+                    })
+                    .map_err(|err| err.to_string())?;
+                screen
+                    .cx
+                    .background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                if want_reconnecting {
+                    screen
+                        .app
+                        .update(screen.cx, |app, _| {
+                            app.surface_state.connection.connected = false;
+                            app.surface_state.connection.reconnecting = true;
+                        })
+                        .map_err(|err| err.to_string())?;
+                }
+                let rect = |b: Bounds<gpui::Pixels>| {
+                    [
+                        f32::from(b.origin.x),
+                        f32::from(b.origin.y),
+                        f32::from(b.size.width),
+                        f32::from(b.size.height),
+                    ]
+                };
+                let (w, h, mut bytes, rows, has_btn, has_hint, has_dup) = screen
+                    .window
+                    .update(screen.cx, |_, win, cx| {
+                        win.refresh();
+                        win.observe_begin();
+                        win.draw(cx).clear();
+                        let nodes = win.observe_take();
+                        let visible = |id: &str| {
+                            nodes.iter().any(|n| {
+                                n.id.as_deref() == Some(id)
+                                    && n.bounds.size.width > px(0.)
+                                    && n.bounds.size.height > px(0.)
+                            })
+                        };
+                        let has_btn = visible("disconnect-banner-reconnect-btn");
+                        let has_hint = visible("composer-offline-hint");
+                        let has_dup = visible("retry-server-btn");
+                        let rows = nodes
+                            .into_iter()
+                            .filter(|n| n.id.is_some() || n.text.is_some())
+                            .map(|n| {
+                                json!({
+                                    "id": n.id,
+                                    "bounds": rect(n.bounds),
+                                    "clip": rect(n.clip),
+                                    "text": n.text.as_ref().map(|t| t.text.clone()),
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        let (w, h, bytes) = win
+                            .observe_render_image()
+                            .expect("capture Metal frame");
+                        (w, h, bytes, rows, has_btn, has_hint, has_dup)
+                    })
+                    .map_err(|err| err.to_string())?;
+                same(
+                    &format!("{stage} {width}x{height} {theme} reconnect btn"),
+                    has_btn,
+                    expect_reconnect_btn,
+                )?;
+                same(
+                    &format!("{stage} {width}x{height} {theme} offline hint"),
+                    has_hint,
+                    expect_offline_hint,
+                )?;
+                same(
+                    &format!("{stage} {width}x{height} {theme} no duplicate retry-server-btn"),
+                    has_dup,
+                    false,
+                )?;
+                for p in bytes.chunks_exact_mut(4) {
+                    p.swap(0, 2);
+                }
+                let name = format!("conn-{stage}-{width}x{height}-{theme}");
+                image::save_buffer(
+                    folder.join(format!("{name}.png")),
+                    &bytes,
+                    w,
+                    h,
+                    image::ColorType::Rgba8,
+                )
+                .map_err(|err| err.to_string())?;
+                std::fs::write(
+                    folder.join(format!("{name}.json")),
+                    serde_json::to_vec(&rows).map_err(|err| err.to_string())?,
+                )
+                .map_err(|err| err.to_string())?;
+                println!("CONN_FRAME {name} {w}x{h}");
+            }
+        }
+        screen
+            .app
+            .update(screen.cx, |app, cx| {
+                app.set_theme_mode(original_mode, cx);
+                if want_reconnecting {
+                    app.surface_state.connection.reconnecting = saved_reconnecting;
+                }
+            })
+            .map_err(|err| err.to_string())?;
+        screen
+            .window
+            .update(screen.cx, |_, w, _| w.resize(original))
+            .map_err(|err| err.to_string())?;
+        screen.draw()?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "gallery-observe")]
+fn click_observed_element(screen: &mut Screen<'_>, id: &str) -> Result<(), String> {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+
+    screen
+        .window
+        .update(screen.cx, |_, win, cx| -> Result<(), String> {
+            win.refresh();
+            win.observe_begin();
+            win.draw(cx).clear();
+            let nodes = win.observe_take();
+            let node = nodes
+                .iter()
+                .find(|n| {
+                    n.id.as_deref() == Some(id)
+                        && n.bounds.size.width > px(0.)
+                        && n.bounds.size.height > px(0.)
+                })
+                .ok_or_else(|| format!("{id} not visible to click"))?;
+            let center = node.bounds.center();
+            let modifiers = Modifiers::default();
+            win.observe_dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: center,
+                    pressed_button: None,
+                    modifiers,
+                }),
+                cx,
+            );
+            win.observe_dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: center,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            win.observe_dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: center,
+                    modifiers,
+                    click_count: 1,
+                }),
+                cx,
+            );
+            Ok(())
+        })
+        .map_err(|err| err.to_string())?
+}
+
 async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), String> {
     journey.stop_server();
     screen
@@ -218,11 +464,157 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
             !app.surface_state.connection.connected
         })
         .await?;
+    let initial_reconnecting = screen
+        .app
+        .read_with(screen.cx, |app, _| app.surface_state.connection.reconnecting)
+        .map_err(|err| err.to_string())?;
+    same(
+        "first disconnect enters reconnecting phase before first auto-retry fails",
+        initial_reconnecting,
+        true,
+    )?;
+    #[cfg(feature = "gallery-observe")]
+    screen
+        .window
+        .update(screen.cx, |_, win, cx| -> Result<(), String> {
+            win.refresh();
+            win.observe_begin();
+            win.draw(cx).clear();
+            let nodes = win.observe_take();
+            let has_visible = |id: &str| {
+                nodes.iter().any(|n| {
+                    n.id.as_deref() == Some(id)
+                        && n.bounds.size.width > px(0.)
+                        && n.bounds.size.height > px(0.)
+                })
+            };
+            if has_visible("disconnect-banner-reconnect-btn") {
+                return Err("disconnect-banner-reconnect-btn shown while first auto-retry is connecting".to_string());
+            }
+            if !has_visible("composer-offline-hint") {
+                return Err("composer-offline-hint missing while reconnecting".to_string());
+            }
+            Ok(())
+        })
+        .map_err(|err| err.to_string())??;
     let shown = screen.shown()?;
     same("the header", shown.header, "다시 연결 중…")?;
     same("the bottom bar", shown.bottom, "다시 연결 중…")?;
     if shown.band.is_none() {
         return Err("the red band is missing".to_string());
+    }
+    let settled_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (connected, reconnecting) = screen
+            .app
+            .read_with(screen.cx, |app, _| {
+                (
+                    app.surface_state.connection.connected,
+                    app.surface_state.connection.reconnecting,
+                )
+            })
+            .map_err(|err| err.to_string())?;
+        if !connected && !reconnecting {
+            break;
+        }
+        if Instant::now() >= settled_deadline {
+            return Err(format!(
+                "timed out waiting for first auto-retry failure: connected={connected} reconnecting={reconnecting}"
+            ));
+        }
+        screen
+            .cx
+            .background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+    println!("FIRST_AUTO_RETRY_FAILED manual reconnect button active");
+    for cycle in 0..3 {
+        screen
+            .app
+            .update(screen.cx, |app, cx| {
+                app.handle_backend_msg(
+                    crate::backend::BackendMsg::RealtimeConnectionChanged(
+                        desk_protocol::ConnectionState::Connecting,
+                    ),
+                    &Arc::new(Mutex::new(None)),
+                    cx,
+                );
+                app.handle_backend_msg(
+                    crate::backend::BackendMsg::RealtimeConnectionChanged(
+                        desk_protocol::ConnectionState::Disconnected,
+                    ),
+                    &Arc::new(Mutex::new(None)),
+                    cx,
+                );
+            })
+            .map_err(|err| err.to_string())?;
+        let reconnecting = screen
+            .app
+            .read_with(screen.cx, |app, _| app.surface_state.connection.reconnecting)
+            .map_err(|err| err.to_string())?;
+        same(
+            &format!("auto-retry cycle {cycle} keeps reconnecting=false"),
+            reconnecting,
+            false,
+        )?;
+    }
+    let soak_deadline = Instant::now() + Duration::from_millis(1800);
+    let mut samples = 0usize;
+    while Instant::now() < soak_deadline {
+        let reconnecting = screen
+            .app
+            .read_with(screen.cx, |app, _| app.surface_state.connection.reconnecting)
+            .map_err(|err| err.to_string())?;
+        same("background auto-retry keeps manual button without flicker", reconnecting, false)?;
+        #[cfg(feature = "gallery-observe")]
+        screen
+            .window
+            .update(screen.cx, |_, win, cx| -> Result<(), String> {
+                win.refresh();
+                win.observe_begin();
+                win.draw(cx).clear();
+                let nodes = win.observe_take();
+                let visible = |id: &str| {
+                    nodes.iter().any(|n| {
+                        n.id.as_deref() == Some(id)
+                            && n.bounds.size.width > px(0.)
+                            && n.bounds.size.height > px(0.)
+                    })
+                };
+                if !visible("disconnect-banner-reconnect-btn") {
+                    return Err("disconnect-banner-reconnect-btn flickered off during auto-retry".to_string());
+                }
+                if !visible("composer-offline-hint") {
+                    return Err("composer-offline-hint missing during auto-retry".to_string());
+                }
+                if visible("retry-server-btn") {
+                    return Err("duplicate retry-server-btn rendered while disconnected".to_string());
+                }
+                Ok(())
+            })
+            .map_err(|err| err.to_string())??;
+        samples += 1;
+        screen
+            .cx
+            .background_executor()
+            .timer(Duration::from_millis(60))
+            .await;
+    }
+    println!("AUTO_RETRY_NO_FLICKER samples={samples}");
+    capture_connection_frames(screen, "connecting", false, true).await?;
+    capture_connection_frames(screen, "failed", true, true).await?;
+    #[cfg(feature = "gallery-observe")]
+    {
+        click_observed_element(screen, "disconnect-banner-reconnect-btn")?;
+        screen
+            .wait_for("manual reconnect failure to restore button", |app, _| {
+                !app.surface_state.connection.connected
+                    && !app.surface_state.connection.reconnecting
+                    && app.server_error.is_some()
+            })
+            .await?;
+        println!("MANUAL_RETRY_DOWN_RETURNED_TO_BUTTON");
     }
     let disconnect_line = screen
         .app
@@ -251,33 +643,6 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
         thread_can_send_offline,
         false,
     )?;
-    #[cfg(feature = "gallery-observe")]
-    screen
-        .window
-        .update(screen.cx, |_, win, cx| -> Result<(), String> {
-            win.refresh();
-            win.observe_begin();
-            win.draw(cx).clear();
-            let nodes = win.observe_take();
-            let has_visible = |id: &str| {
-                nodes.iter().any(|n| {
-                    n.id.as_deref() == Some(id)
-                        && n.bounds.size.width > px(0.)
-                        && n.bounds.size.height > px(0.)
-                })
-            };
-            if !has_visible("disconnect-banner-reconnect-btn") {
-                return Err("disconnect-banner-reconnect-btn not rendered on screen".to_string());
-            }
-            if !has_visible("composer-offline-hint") {
-                return Err("composer-offline-hint not rendered on screen".to_string());
-            }
-            if has_visible("retry-server-btn") {
-                return Err("duplicate retry-server-btn banner rendered while disconnected".to_string());
-            }
-            Ok(())
-        })
-        .map_err(|err| err.to_string())??;
     let sidebar_connected = screen
         .app
         .read_with(screen.cx, |app, cx| app.task_pane.read(cx).connected)
@@ -378,22 +743,51 @@ fn band_clock(screen: &Screen<'_>, started: NaiveTime) -> Result<(), String> {
     Ok(())
 }
 
-async fn back_online(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), String> {
-    journey.start_server()?;
-    screen
-        .wait_for("the app to come back", |app, _| !app.reconnecting())
-        .await?;
-    same("the screen", screen.shown()?, connected())?;
-    let (thread_connected, can_start_new_work) = screen
+async fn back_online(screen: &mut Screen<'_>, journey: &Journey, draft: &str) -> Result<(), String> {
+    let scope_before = screen
         .app
-        .update(screen.cx, |app, cx| {
-            let connected = app.thread_pane.read(cx).connected;
-            let started = app.begin_new_project_task(None, None, cx);
-            (connected, started)
+        .read_with(screen.cx, |app, _| {
+            format!("{:?}", app.project_home_drafts.current_scope())
         })
         .map_err(|err| err.to_string())?;
+    journey.start_server()?;
+    let id_after = journey.health_identity();
+    #[cfg(feature = "gallery-observe")]
+    click_observed_element(screen, "disconnect-banner-reconnect-btn")?;
+    screen
+        .wait_for("the app to come back", |app, _| {
+            !app.reconnecting()
+                && app.surface_state.connection.connected
+                && !app.project_home_drafts.is_awaiting_scope_confirmation()
+        })
+        .await?;
+    same("the screen", screen.shown()?, connected())?;
+    let (thread_connected, can_start_new_work, composer_before_settle, kept_draft, scope_after) =
+        screen
+            .app
+            .update(screen.cx, |app, cx| {
+                let (connected, before) = {
+                    let pane = app.thread_pane.read(cx);
+                    (pane.connected, pane.composer.text().to_string())
+                };
+                app.settle_thread_draft_owner(None, cx);
+                let after = app.thread_pane.read(cx).composer.text().to_string();
+                let scope_after = format!("{:?}", app.project_home_drafts.current_scope());
+                let started = app.begin_new_project_task(None, None, cx);
+                (connected, started, before, after, scope_after)
+            })
+            .map_err(|err| err.to_string())?;
+    println!(
+        "DRAFT_CHECK composer_before_settle={composer_before_settle:?} after_settle={kept_draft:?} scope_before={scope_before} scope_after={scope_after} id_after={id_after:?}"
+    );
     same("thread pane connected after reconnect", thread_connected, true)?;
     same("new work restored after reconnect", can_start_new_work, true)?;
+    if kept_draft != draft {
+        return Err(format!(
+            "draft preserved without auto-send: {kept_draft:?} != {draft:?} (before_settle={composer_before_settle:?} scope_before={scope_before} scope_after={scope_after} id_after={id_after:?})"
+        ));
+    }
+    capture_connection_frames(screen, "recovered", false, false).await?;
     let stale = screen.with_app(|app| app.server_error.clone())?;
     same("the message from the lost connection", stale, None)?;
     let (stale_usage_refresh, stale_usage_report) = screen.with_app(|app| {
@@ -556,16 +950,10 @@ async fn first_run_af_guidance_respects_local_remote_and_scope(
     )
 }
 
+#[cfg(feature = "gallery-observe")]
 async fn keyboard_single_activation_and_hover_tooltips(
     screen: &mut Screen<'_>,
 ) -> Result<(), String> {
-    #[cfg(not(feature = "gallery-observe"))]
-    {
-        let _ = screen;
-        return Ok(());
-    }
-    #[cfg(feature = "gallery-observe")]
-    {
         use gpui::{
             Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
             MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PlatformInput, Render,
@@ -817,10 +1205,16 @@ async fn keyboard_single_activation_and_hover_tooltips(
                     win.observe_begin();
                     win.draw(cx).clear();
                     let nodes = win.observe_take();
+                    let mut hovered = Vec::new();
                     for id in ["header-work-panel-btn", "header-toggle-overview-btn"] {
-                        let Some(node) = nodes.iter().find(|n| n.id.as_deref() == Some(id)) else {
-                            continue;
-                        };
+                        let node = nodes
+                            .iter()
+                            .find(|n| {
+                                n.id.as_deref() == Some(id)
+                                    && n.bounds.size.width > px(0.)
+                                    && n.bounds.size.height > px(0.)
+                            })
+                            .ok_or_else(|| format!("{id} missing while checking hover on {label}"))?;
                         win.observe_dispatch_event(
                             PlatformInput::MouseMove(MouseMoveEvent {
                                 position: node.bounds.center(),
@@ -830,8 +1224,9 @@ async fn keyboard_single_activation_and_hover_tooltips(
                             cx,
                         );
                         win.draw(cx).clear();
+                        hovered.push(id);
                     }
-                    println!("HOVER_OK {label}");
+                    println!("HOVER_OK {label} hovered={hovered:?}");
                     Ok(())
                 })
                 .map_err(|err| err.to_string())??;
@@ -858,7 +1253,6 @@ async fn keyboard_single_activation_and_hover_tooltips(
             })
             .map_err(|err| err.to_string())?;
         Ok(())
-    }
 }
 
 async fn run_journey(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), String> {
@@ -868,6 +1262,20 @@ async fn run_journey(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), S
         })
         .await?;
     same("the first screen", screen.shown()?, connected())?;
+    let draft = "keep-this-draft-after-reconnect";
+    screen
+        .app
+        .update(screen.cx, |app, cx| {
+            let connection_gen = app.backend.connection_generation();
+            app.apply_verified_draft_scope(connection_gen, true, cx);
+            app.thread_pane.update(cx, |pane, cx| {
+                pane.composer.clear();
+                pane.composer.restore_if_empty(draft);
+                cx.notify();
+            });
+            app.settle_thread_draft_owner(None, cx);
+        })
+        .map_err(|err| err.to_string())?;
     let started = Local::now().time();
     let outcomes = [
         (
@@ -880,7 +1288,7 @@ async fn run_journey(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), S
         ),
         (
             "the restored connection on every place",
-            back_online(screen, journey).await,
+            back_online(screen, journey, draft).await,
         ),
         (
             "plain words for a conversation status",
@@ -890,11 +1298,14 @@ async fn run_journey(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), S
             "first-run af guidance respects local, remote, and scope.json",
             first_run_af_guidance_respects_local_remote_and_scope(screen, journey).await,
         ),
+        #[cfg(feature = "gallery-observe")]
         (
             "keyboard enter/space single activation and hover tooltips",
             keyboard_single_activation_and_hover_tooltips(screen).await,
         ),
     ];
+    #[cfg(not(feature = "gallery-observe"))]
+    println!("SKIP keyboard enter/space single activation and hover tooltips (requires --features gallery-observe)");
     let mut lost = 0;
     for (what, outcome) in outcomes {
         match outcome {
@@ -943,15 +1354,28 @@ pub fn run() {
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(runtime, ui_tx));
     let base_url = format!("http://127.0.0.1:{}", journey.port);
-    backend.connect_client(
+    let initial_identity = journey.health_identity();
+    let initial_mode = ConnectionMode::Local {
+        is_standalone: true,
+        identity: initial_identity,
+    };
+    backend.connect_client_with_mode(
         DeskClient::new(DeskConfig::new(&base_url, HOST_TOKEN).expect("config")).expect("client"),
+        initial_mode.clone(),
     );
     let bench = Arc::new(Mutex::new(BenchTracker::start_from(
         Instant::now(),
         None,
         None,
     )));
-    let args = <Args as clap::Parser>::parse_from(["desk-gpui"]);
+    let args = <Args as clap::Parser>::parse_from([
+        "desk-gpui",
+        "--url",
+        &base_url,
+        "--token",
+        HOST_TOKEN,
+        "--no-autostart",
+    ]);
     let completed = Arc::new(AtomicBool::new(false));
     let completed_in_app = Arc::clone(&completed);
     let journey_in_app = Arc::clone(&journey);
@@ -982,10 +1406,7 @@ pub fn run() {
                                 bench,
                                 ui_rx,
                                 None,
-                                ConnectionMode::Local {
-                                    is_standalone: true,
-                                    identity: None,
-                                },
+                                initial_mode.clone(),
                                 Some(HostMode::Normal),
                                 None,
                             )

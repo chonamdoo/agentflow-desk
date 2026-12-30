@@ -3177,6 +3177,58 @@ pub(crate) enum FoldableRightPanel {
     Overview,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ReconnectUiPhase {
+    #[default]
+    Idle,
+    AutoFirstBackoff,
+    AutoTrying,
+    AutoFailed,
+    ManualTrying,
+}
+
+impl ReconnectUiPhase {
+    fn on_connected(&mut self) -> bool {
+        *self = Self::Idle;
+        false
+    }
+
+    fn on_manual_start(&mut self) -> bool {
+        *self = Self::ManualTrying;
+        true
+    }
+
+    fn on_explicit_failure(&mut self) -> bool {
+        *self = Self::AutoFailed;
+        false
+    }
+
+    fn on_realtime_connecting(&mut self) -> bool {
+        match *self {
+            Self::Idle | Self::AutoFirstBackoff | Self::AutoTrying => {
+                *self = Self::AutoTrying;
+                true
+            }
+            Self::AutoFailed => false,
+            Self::ManualTrying => true,
+        }
+    }
+
+    fn on_realtime_disconnected(&mut self) -> bool {
+        match *self {
+            Self::Idle | Self::AutoFirstBackoff => {
+                *self = Self::AutoFirstBackoff;
+                true
+            }
+            Self::AutoTrying | Self::AutoFailed => {
+                *self = Self::AutoFailed;
+                false
+            }
+            Self::ManualTrying => true,
+        }
+    }
+}
+
 pub struct DeskApp {
     args: Args,
     pub(crate) task_pane: Entity<TaskListPane>,
@@ -3197,6 +3249,7 @@ pub struct DeskApp {
     latest_connectors: Vec<ExternalConnectorStatus>,
     latest_gate: ConnectorGateState,
     surface_state: SurfaceState,
+    reconnect_ui_phase: ReconnectUiPhase,
     connection_mode: ConnectionMode,
     cloud_registry_path: Option<std::path::PathBuf>,
     cloud_hosts_registry: CloudHostsRegistry,
@@ -3678,7 +3731,7 @@ impl DeskApp {
             }
         }
         self.server_error = None;
-        self.surface_state.connection.reconnecting = true;
+        self.surface_state.connection.reconnecting = self.reconnect_ui_phase.on_manual_start();
         self.backend.retry_discovery(self.args.clone());
         cx.notify();
     }
@@ -4172,7 +4225,7 @@ impl DeskApp {
             (retry_args.remote_attach_port != 0).then_some(retry_args.remote_attach_port);
         self.remote_attach_progress =
             Some(RemoteAttachProgress::checking_destination(dest).with_remote_port(remote_port));
-        self.surface_state.connection.reconnecting = true;
+        self.surface_state.connection.reconnecting = self.reconnect_ui_phase.on_manual_start();
 
         let (ev_tx, ev_rx) = async_channel::unbounded::<RemoteAttachAttemptEvent>();
         let ui_tx = self.backend.ui_tx.clone();
@@ -6951,6 +7004,7 @@ impl DeskApp {
             latest_connectors: Vec::new(),
             latest_gate: ConnectorGateState::default(),
             surface_state,
+            reconnect_ui_phase: ReconnectUiPhase::default(),
             connection_mode: initial_connection_mode,
             cloud_registry_path,
             cloud_hosts_registry,
@@ -10541,6 +10595,7 @@ impl DeskApp {
 
     fn handle_transport_closed(&mut self, reason: impl Into<String>, cx: &mut Context<Self>) {
         self.surface_state.on_transport_closed(reason);
+        self.surface_state.connection.reconnecting = self.reconnect_ui_phase.on_explicit_failure();
         self.reset_external_bots_on_disconnect(cx);
     }
 
@@ -12483,6 +12538,7 @@ impl DeskApp {
                 self.apply_verified_draft_scope(generation, false, cx);
                 self.host_came_back();
                 self.surface_state.on_heartbeat_ok(clock_now());
+                self.surface_state.connection.reconnecting = self.reconnect_ui_phase.on_connected();
                 self.sync_factory_stop(cx);
                 if let Some(mode) = initial_host_mode {
                     self.surface_state.set_host_mode(mode, is_remote, None);
@@ -12811,6 +12867,7 @@ impl DeskApp {
                     self.backend.refresh_snapshot();
                 }
                 self.surface_state.on_heartbeat_ok(clock_now());
+                self.surface_state.connection.reconnecting = self.reconnect_ui_phase.on_connected();
                 if was_disconnected && self.usage_overlay.open {
                     self.refresh_usage_overlay(cx);
                 }
@@ -12894,6 +12951,8 @@ impl DeskApp {
                             cx.notify();
                         });
                         self.surface_state.on_heartbeat_ok(clock_now());
+                        self.surface_state.connection.reconnecting =
+                            self.reconnect_ui_phase.on_connected();
                         if was_disconnected && self.usage_overlay.open {
                             self.refresh_usage_overlay(cx);
                         }
@@ -13027,7 +13086,11 @@ impl DeskApp {
                         }
                     }
                     ConnectionState::Disconnected => {
-                        let was_reconnecting = self.surface_state.connection.reconnecting;
+                        let next_phase = {
+                            let mut phase = self.reconnect_ui_phase;
+                            let reconnecting = phase.on_realtime_disconnected();
+                            (phase, reconnecting)
+                        };
                         self.mcp_marketplace_pane.update(cx, |pane, cx| {
                             pane.connected = false;
                             pane.busy_install_id = None;
@@ -13041,7 +13104,8 @@ impl DeskApp {
                             crate::banners::format_disconnect_reason_ko("realtime disconnected"),
                             cx,
                         );
-                        self.surface_state.connection.reconnecting = was_reconnecting;
+                        self.reconnect_ui_phase = next_phase.0;
+                        self.surface_state.connection.reconnecting = next_phase.1;
                         self.home_project_request_state.dismiss();
                         self.pending_target_suggestion = None;
                         self.factory_stop
@@ -13067,7 +13131,8 @@ impl DeskApp {
                             .update(cx, |pane, cx| pane.clear_login_again_opening(cx));
                     }
                     ConnectionState::Connecting => {
-                        self.surface_state.connection.reconnecting = true;
+                        self.surface_state.connection.reconnecting =
+                            self.reconnect_ui_phase.on_realtime_connecting();
                     }
                 }
                 let is_connected = self.surface_state.connection.connected;
@@ -35876,6 +35941,32 @@ fn sort_project_tasks_by_pin(tasks: &mut [ProjectTaskItem], base_orders: &HashMa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_ui_phase_keeps_manual_button_after_first_auto_retry_failure() {
+        let mut phase = ReconnectUiPhase::default();
+        assert!(phase.on_realtime_disconnected());
+        assert_eq!(phase, ReconnectUiPhase::AutoFirstBackoff);
+        assert!(phase.on_realtime_connecting());
+        assert_eq!(phase, ReconnectUiPhase::AutoTrying);
+        assert!(!phase.on_realtime_disconnected());
+        assert_eq!(phase, ReconnectUiPhase::AutoFailed);
+        for _ in 0..5 {
+            assert!(!phase.on_realtime_connecting());
+            assert_eq!(phase, ReconnectUiPhase::AutoFailed);
+            assert!(!phase.on_realtime_disconnected());
+            assert_eq!(phase, ReconnectUiPhase::AutoFailed);
+        }
+        assert!(phase.on_manual_start());
+        assert_eq!(phase, ReconnectUiPhase::ManualTrying);
+        assert!(phase.on_realtime_disconnected());
+        assert_eq!(phase, ReconnectUiPhase::ManualTrying);
+        assert!(!phase.on_explicit_failure());
+        assert_eq!(phase, ReconnectUiPhase::AutoFailed);
+        assert!(phase.on_manual_start());
+        assert!(!phase.on_connected());
+        assert_eq!(phase, ReconnectUiPhase::Idle);
+    }
 
     #[test]
     fn rooms_list_tombstones_archived_rooms_before_filtering() {
