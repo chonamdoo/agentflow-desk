@@ -132,7 +132,17 @@ export function useSettings(): {
       if (patch.appearance?.language !== undefined && change && seq > change.savedSeq) {
         change.savedSeq = seq;
         change.confirmed = next.appearance.language;
-        if (change.failed) restoreLanguage(queryClient, change);
+        if (change.failed) {
+          const pendingRead = queryClient.isFetching({ queryKey: snapshotKey }) > 0;
+          if (pendingRead) {
+            await queryClient.cancelQueries({ queryKey: snapshotKey });
+            if (languageMutationByClient.get(queryClient) !== change || change.savedSeq !== seq)
+              return;
+            clearSnapshotCoalesce(client);
+          }
+          restoreLanguage(queryClient, change);
+          if (pendingRead) await queryClient.refetchQueries({ queryKey: snapshotKey });
+        }
       }
       if (!isLatestSettingsMutationSeq(queryClient, seq)) return;
       const staleTheme = getThemeRuntimeMeta().choiceGeneration !== themeGeneration;
@@ -145,7 +155,13 @@ export function useSettings(): {
       ]);
       clearSnapshotCoalesce(client);
       if (!isLatestSettingsMutationSeq(queryClient, seq)) return;
-      if (change?.seq === seq) change.snapshotLanguage = next.appearance.language;
+      if (
+        change &&
+        change.savedSeq === change.seq &&
+        change.confirmed === next.appearance.language
+      ) {
+        change.snapshotLanguage = change.confirmed;
+      }
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
         if (!s) return s;
         if (staleTheme) {

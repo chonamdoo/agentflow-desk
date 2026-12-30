@@ -784,22 +784,39 @@ describe("useSettings mutation sequence", () => {
     expect(JSON.parse(localStorage.getItem("agentflow.locale") ?? "{}").state.language).toBe("ko");
   });
 
-  it("keeps a delayed success after the latest save failed and refreshed the old language", async () => {
-    const { queryClient, en, update, english, korean, settled } = await languageSettings();
-    const saving = Promise.withResolvers<Settings>();
-    update.mockReturnValueOnce(saving.promise).mockRejectedValueOnce(new Error("rejected"));
-    fireEvent.click(english);
-    fireEvent.click(korean);
-    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
-    await settled(1);
-    expect(document.documentElement.lang).toBe("ko");
-    await act(async () => saving.resolve(en));
-    await settled();
-    expect(document.documentElement.lang).toBe("en");
-    expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.settings.appearance.language).toBe(
-      "en",
-    );
-  });
+  it.each(["before", "after"])(
+    "keeps a successful language when a failed save refreshes %s it",
+    async (when) => {
+      const { queryClient, base, ko, en, snapshot, update, english, korean, settled } =
+        await languageSettings();
+      const saving = Promise.withResolvers<Settings>();
+      const stale = Promise.withResolvers<Snapshot>();
+      snapshot
+        .mockClear()
+        .mockReturnValueOnce(stale.promise)
+        .mockResolvedValue({ ...base, settings: en });
+      update.mockReturnValueOnce(saving.promise).mockRejectedValueOnce(new Error("rejected"));
+      fireEvent.click(english);
+      fireEvent.click(korean);
+      await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(snapshot).toHaveBeenCalledOnce());
+      if (when === "before") {
+        await act(async () => stale.resolve({ ...base, settings: ko }));
+        await settled(1);
+      }
+      expect(document.documentElement.lang).toBe("ko");
+      await act(async () => saving.resolve(en));
+      if (when === "after") {
+        await waitFor(() => expect(document.documentElement.lang).toBe("en"));
+        await act(async () => stale.resolve({ ...base, settings: ko }));
+      }
+      await settled();
+      expect(document.documentElement.lang).toBe("en");
+      expect(queryClient.getQueryData<Snapshot>(snapshotKey)?.settings.appearance.language).toBe(
+        "en",
+      );
+    },
+  );
 
   it("restores the local language if no server snapshot has arrived", async () => {
     const { update, english, settled } = await languageSettings(true);
