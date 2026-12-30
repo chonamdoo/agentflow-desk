@@ -53,6 +53,10 @@ if (mode === "approvals" && args.length > 1) {
   console.error(JSON.stringify({ scope: "approvals", fullCheckPassed: false, error: "approvals는 추가 인자를 받지 않습니다." }));
   process.exit(1);
 }
+if (mode === "onboarding" && (args.length > 2 || query)) {
+  console.error(JSON.stringify({ scope: "onboarding", fullCheckPassed: false, error: "onboarding은 추가 인자를 받지 않습니다." }));
+  process.exit(1);
+}
 if (mode === "focused" && args.length > 2) {
   console.error(JSON.stringify({ scope: "focused-screen", fullCheckPassed: false, error: "focused는 화면명 하나만 지정할 수 있습니다." }));
   process.exit(1);
@@ -1381,7 +1385,7 @@ try {
     const matrix = [
       ["mac", null, ["400x380", "960x720", "1440x900", "1920x1080"], scenes.filter(scene => scene !== "onboardExtras")],
       ["web", null, ["500x288", "1440x900", "1920x1080"], scenes],
-      ["phone", "web", ["390x844"], ["onboardTools", "onboardExtras", "onboardProject", "onboardSaveError"]],
+      ["phone", "web", ["390x844", "320x480", "568x320"], scenes],
     ];
     const openScene = async (page, platform, device, screen, size, theme) => {
       const url = new URL(target);
