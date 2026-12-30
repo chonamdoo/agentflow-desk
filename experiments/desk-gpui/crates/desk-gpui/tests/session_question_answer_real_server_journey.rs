@@ -2711,37 +2711,36 @@ async fn verify_min_window_project_thread_frames(
             "r2-wheel setup invalid: inner={inner_app_max:.1} outer={stack_max_wheel:.1}"
         ));
     }
-    let wheel_snap = capture_min_frame(window, "r2-400x380-wheel-check", qa_dir, cx)?;
-    let app_center = wheel_snap
-        .require("thread-pending-approvals-scroll", "r2-wheel")
-        .map(|n| gpui::point(n.bounds.center().x, n.bounds.center().y))?;
+    let outer_start = -stack_max_wheel / 2.0;
     app_entity
         .update(cx, |app, cx| {
             app.thread_pane.update(cx, |pane, cx| {
                 pane.approvals_scroll_handle
                     .set_offset(gpui::point(px(0.0), px(-10.0)));
                 pane.stacked_cards_scroll_handle
-                    .set_offset(gpui::point(px(0.0), px(0.0)));
+                    .set_offset(gpui::point(px(0.0), px(outer_start)));
                 cx.notify();
             });
         })
         .map_err(|e| e.to_string())?;
     settle_min_window(window, cx)?;
+    let wheel_snap = capture_min_frame(window, "r2-400x380-wheel-check", qa_dir, cx)?;
+    let app_center = wheel_snap
+        .require("thread-pending-approvals-scroll", "r2-wheel")
+        .map(|n| gpui::point(n.bounds.center().x, n.bounds.center().y))?;
     send_wheel(window, app_center, 30.0, cx)?;
-    let outer_after_app_wheel = app_entity
+    let (approvals_after_y, outer_after_app_wheel) = app_entity
         .read_with(cx, |app, cx| {
-            f32::from(
-                app.thread_pane
-                    .read(cx)
-                    .stacked_cards_scroll_handle
-                    .offset()
-                    .y,
+            let pane = app.thread_pane.read(cx);
+            (
+                f32::from(pane.approvals_scroll_handle.offset().y),
+                f32::from(pane.stacked_cards_scroll_handle.offset().y),
             )
         })
         .map_err(|e| e.to_string())?;
-    if outer_after_app_wheel.abs() > 0.5 {
+    if approvals_after_y.abs() > 0.5 || (outer_after_app_wheel - outer_start).abs() > 0.5 {
         return Err(format!(
-            "r2-wheel: inner approvals wheel leaked to outer stack ({outer_after_app_wheel:.1})"
+            "r2-wheel: expected isolated approvals scroll (inner={approvals_after_y:.1} outer={outer_after_app_wheel:.1} start={outer_start:.1})"
         ));
     }
 
@@ -2749,7 +2748,7 @@ async fn verify_min_window_project_thread_frames(
         .update(cx, |app, cx| {
             app.thread_pane.update(cx, |pane, cx| {
                 pane.stacked_cards_scroll_handle
-                    .set_offset(gpui::point(px(0.0), px(-stack_max_wheel)));
+                    .set_offset(gpui::point(px(0.0), px(outer_start)));
                 pane.question_dock
                     .scroll_handle(&dock_key)
                     .set_offset(gpui::point(px(0.0), px(0.0)));
@@ -2774,10 +2773,9 @@ async fn verify_min_window_project_thread_frames(
             })
         })
         .map_err(|e| e.to_string())?;
-    if q_after_y >= -0.5 || (outer_after_q_wheel + stack_max_wheel).abs() > 0.5 {
+    if q_after_y >= -0.5 || (outer_after_q_wheel - outer_start).abs() > 0.5 {
         return Err(format!(
-            "r2-q-wheel: expected isolated qdock scroll (q_y={q_after_y:.1} outer_y={outer_after_q_wheel:.1} outer_base={:.1})",
-            -stack_max_wheel
+            "r2-q-wheel: expected isolated qdock scroll (q_y={q_after_y:.1} outer_y={outer_after_q_wheel:.1} outer_base={outer_start:.1})"
         ));
     }
 
