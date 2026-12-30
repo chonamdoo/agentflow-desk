@@ -175,8 +175,9 @@ use crate::backend::{
 };
 use crate::banners::{
     REMOTE_LOCAL_ONLY_BADGE, collect_unavailable_capabilities, render_abort_request_banner,
-    render_disconnect_banner, render_host_mode_banner, render_remote_attach_card_with_local_switch,
-    render_remote_local_only_badge, render_surface_capability_banner, render_vm_runtime_notice,
+    render_connection_status_line_for_lang, render_host_mode_banner,
+    render_remote_attach_card_with_local_switch, render_remote_local_only_badge,
+    render_surface_capability_banner, render_vm_runtime_notice,
 };
 use crate::bench::BenchTracker;
 use crate::bot_import_views::AddBotImportHandlers;
@@ -2835,14 +2836,6 @@ pub(crate) fn resolve_pending_auth_expired_sessions(
     marked
 }
 
-pub(crate) fn home_start_fresh_button_label(starting_fresh: bool) -> &'static str {
-    if starting_fresh {
-        "초기화 중…"
-    } else {
-        "새 대화"
-    }
-}
-
 pub(crate) fn is_pm_blocking_inbox_kind(kind: &str) -> bool {
     matches!(kind.trim(), "question" | "approval")
 }
@@ -2873,10 +2866,6 @@ fn header_notification_dot(id: &'static str, color: u32) -> gpui::Stateful<gpui:
         .size(px(space::legacy::PX6_5))
         .rounded_full()
         .bg(rgb(color))
-}
-
-fn studios_think_entry_visible() -> bool {
-    false
 }
 
 pub(crate) fn classify_provider_availability(
@@ -3188,6 +3177,58 @@ pub(crate) enum FoldableRightPanel {
     Overview,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ReconnectUiPhase {
+    #[default]
+    Idle,
+    AutoFirstBackoff,
+    AutoTrying,
+    AutoFailed,
+    ManualTrying,
+}
+
+impl ReconnectUiPhase {
+    fn on_connected(&mut self) -> bool {
+        *self = Self::Idle;
+        false
+    }
+
+    fn on_manual_start(&mut self) -> bool {
+        *self = Self::ManualTrying;
+        true
+    }
+
+    fn on_explicit_failure(&mut self) -> bool {
+        *self = Self::AutoFailed;
+        false
+    }
+
+    fn on_realtime_connecting(&mut self) -> bool {
+        match *self {
+            Self::Idle | Self::AutoFirstBackoff | Self::AutoTrying => {
+                *self = Self::AutoTrying;
+                true
+            }
+            Self::AutoFailed => false,
+            Self::ManualTrying => true,
+        }
+    }
+
+    fn on_realtime_disconnected(&mut self) -> bool {
+        match *self {
+            Self::Idle | Self::AutoFirstBackoff => {
+                *self = Self::AutoFirstBackoff;
+                true
+            }
+            Self::AutoTrying | Self::AutoFailed => {
+                *self = Self::AutoFailed;
+                false
+            }
+            Self::ManualTrying => true,
+        }
+    }
+}
+
 pub struct DeskApp {
     args: Args,
     pub(crate) task_pane: Entity<TaskListPane>,
@@ -3208,6 +3249,7 @@ pub struct DeskApp {
     latest_connectors: Vec<ExternalConnectorStatus>,
     latest_gate: ConnectorGateState,
     surface_state: SurfaceState,
+    reconnect_ui_phase: ReconnectUiPhase,
     connection_mode: ConnectionMode,
     cloud_registry_path: Option<std::path::PathBuf>,
     cloud_hosts_registry: CloudHostsRegistry,
@@ -3365,6 +3407,7 @@ pub struct DeskApp {
     settings_navigation_scroll: ScrollHandle,
     project_overview: Option<(String, ProjectDetail)>,
     project_overview_scroll: ScrollHandle,
+    project_chrome_scroll: ScrollHandle,
     project_archive_focus: FocusHandle,
     settings_focus: FocusHandle,
     pending_settings_focus: bool,
@@ -3515,6 +3558,8 @@ pub struct DeskApp {
     project_task_base_orders: HashMap<String, HashMap<String, usize>>,
     project_detail_context_menu: Option<(String, bool, gpui::Point<gpui::Pixels>)>,
     project_detail_context_menu_focus: FocusHandle,
+    project_detail_context_menu_return_focus: Option<FocusHandle>,
+    project_detail_context_menu_scroll: ScrollHandle,
     is_standalone_server: bool,
 }
 
@@ -3689,6 +3734,7 @@ impl DeskApp {
             }
         }
         self.server_error = None;
+        self.surface_state.connection.reconnecting = self.reconnect_ui_phase.on_manual_start();
         self.backend.retry_discovery(self.args.clone());
         cx.notify();
     }
@@ -4182,6 +4228,7 @@ impl DeskApp {
             (retry_args.remote_attach_port != 0).then_some(retry_args.remote_attach_port);
         self.remote_attach_progress =
             Some(RemoteAttachProgress::checking_destination(dest).with_remote_port(remote_port));
+        self.surface_state.connection.reconnecting = self.reconnect_ui_phase.on_manual_start();
 
         let (ev_tx, ev_rx) = async_channel::unbounded::<RemoteAttachAttemptEvent>();
         let ui_tx = self.backend.ui_tx.clone();
@@ -4492,7 +4539,6 @@ impl DeskApp {
         let task_schedule_tx = backend.ui_tx.clone();
         let task_health_studio_tx = backend.ui_tx.clone();
         let task_open_search_tx = backend.ui_tx.clone();
-        let task_open_notifications_tx = backend.ui_tx.clone();
         let task_open_projects_tx = backend.ui_tx.clone();
         let task_open_update_tx = backend.ui_tx.clone();
         let task_stop_tx = backend.ui_tx.clone();
@@ -4503,6 +4549,7 @@ impl DeskApp {
         let task_room_tx = backend.ui_tx.clone();
         let task_create_room_tx = backend.ui_tx.clone();
         let task_toggle_pin_tx = backend.ui_tx.clone();
+        let task_fresh_app = cx.weak_entity();
         let task_pane = cx.new(|cx| {
             let mut pane = TaskListPane::new(
                 cx,
@@ -4605,8 +4652,13 @@ impl DeskApp {
             pane.set_on_open_search(Arc::new(move || {
                 let _ = task_open_search_tx.try_send(BackendMsg::OpenGlobalSearch);
             }));
-            pane.set_on_open_notifications(Arc::new(move || {
-                let _ = task_open_notifications_tx.try_send(BackendMsg::NavigateConfirm);
+            pane.set_on_start_fresh_home(Arc::new(move |_, cx| {
+                let _ = task_fresh_app.update(cx, |this, cx| {
+                    this.start_fresh_home_conversation(cx);
+                });
+            }));
+            pane.set_on_toggle_sidebar(Arc::new(|window, cx| {
+                window.dispatch_action(Box::new(ToggleSidebar), cx);
             }));
             pane.set_on_open_projects(Arc::new(move || {
                 let _ = task_open_projects_tx.try_send(BackendMsg::OpenProjectPicker);
@@ -6955,6 +7007,7 @@ impl DeskApp {
             latest_connectors: Vec::new(),
             latest_gate: ConnectorGateState::default(),
             surface_state,
+            reconnect_ui_phase: ReconnectUiPhase::default(),
             connection_mode: initial_connection_mode,
             cloud_registry_path,
             cloud_hosts_registry,
@@ -7113,6 +7166,7 @@ impl DeskApp {
             settings_navigation_scroll: ScrollHandle::new(),
             project_overview: None,
             project_overview_scroll: ScrollHandle::new(),
+            project_chrome_scroll: ScrollHandle::new(),
             project_archive_focus: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
             pending_settings_focus: false,
@@ -7277,6 +7331,8 @@ impl DeskApp {
             project_task_base_orders: HashMap::new(),
             project_detail_context_menu: None,
             project_detail_context_menu_focus: cx.focus_handle(),
+            project_detail_context_menu_return_focus: None,
+            project_detail_context_menu_scroll: ScrollHandle::new(),
             is_standalone_server: initial_is_standalone,
         };
 
@@ -8679,6 +8735,8 @@ impl DeskApp {
         let body_max_height_px =
             thread_question_body_max_height_px(viewport_height, active_questions.len())
                 - notice_height_px / active_questions.len().max(1) as f32;
+        let compact_fallback_dock =
+            viewport_height < theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX;
         for meta in active_questions {
             let transcript_item = self
                 .thread_transcript_user_questions
@@ -8702,13 +8760,35 @@ impl DeskApp {
                 cx,
             ));
         }
+        let inner = if compact_fallback_dock {
+            div().w_full().flex_shrink_0().child(
+                div()
+                    .id("thread-question-dock-compact-scroll")
+                    .w_full()
+                    .max_h(px(ui_components::nara::question_dock_max_card_height_px(
+                        viewport_height,
+                    )))
+                    .overflow_y_scroll()
+                    .child(inner),
+            )
+        } else {
+            inner
+        };
         Some(
             div()
                 .w_full()
                 .flex_shrink_0()
                 .px(px(space::S4U))
-                .pt(px(space::S2U))
-                .pb(px(space::S2U))
+                .pt(px(if compact_fallback_dock {
+                    space::S1U
+                } else {
+                    space::S2U
+                }))
+                .pb(px(if compact_fallback_dock {
+                    space::S1U
+                } else {
+                    space::S2U
+                }))
                 .child(inner),
         )
     }
@@ -10545,6 +10625,7 @@ impl DeskApp {
 
     fn handle_transport_closed(&mut self, reason: impl Into<String>, cx: &mut Context<Self>) {
         self.surface_state.on_transport_closed(reason);
+        self.surface_state.connection.reconnecting = self.reconnect_ui_phase.on_explicit_failure();
         self.reset_external_bots_on_disconnect(cx);
     }
 
@@ -10677,16 +10758,21 @@ impl DeskApp {
         if !is_general {
             self.backend.load_session_git_status(sid.to_string(), g_gen);
         }
-        if let Some(path) = open_file {
-            if let Some(pid) = resolve_thread_new_task_project_id(
-                Some(sid),
-                &self.sessions_meta,
-                self.active_project_id.as_deref(),
-            ) {
-                self.start_file_viewer_open(pid, path, false, cx);
-            } else {
-                let c_gen = self.file_content_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                self.backend.read_session_file(sid.to_string(), path, c_gen);
+        if let Some(target) = open_file {
+            match target {
+                diff_pane::FileOpenTarget::Project(path) => {
+                    if let Some(pid) = resolve_thread_new_task_project_id(
+                        Some(sid),
+                        &self.sessions_meta,
+                        self.active_project_id.as_deref(),
+                    ) {
+                        self.start_file_viewer_open(pid, path, false, cx);
+                    }
+                }
+                diff_pane::FileOpenTarget::Session(path) => {
+                    let c_gen = self.file_content_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.backend.read_session_file(sid.to_string(), path, c_gen);
+                }
             }
         }
     }
@@ -12487,6 +12573,7 @@ impl DeskApp {
                 self.apply_verified_draft_scope(generation, false, cx);
                 self.host_came_back();
                 self.surface_state.on_heartbeat_ok(clock_now());
+                self.surface_state.connection.reconnecting = self.reconnect_ui_phase.on_connected();
                 self.sync_factory_stop(cx);
                 if let Some(mode) = initial_host_mode {
                     self.surface_state.set_host_mode(mode, is_remote, None);
@@ -12815,6 +12902,7 @@ impl DeskApp {
                     self.backend.refresh_snapshot();
                 }
                 self.surface_state.on_heartbeat_ok(clock_now());
+                self.surface_state.connection.reconnecting = self.reconnect_ui_phase.on_connected();
                 if was_disconnected && self.usage_overlay.open {
                     self.refresh_usage_overlay(cx);
                 }
@@ -12878,6 +12966,7 @@ impl DeskApp {
             }
             BackendMsg::RealtimeConnectionChanged(conn_state) => {
                 self.thread_pane.update(cx, |pane, cx| {
+                    pane.connected = matches!(conn_state, ConnectionState::Open);
                     pane.set_subagents_connected(matches!(conn_state, ConnectionState::Open));
                     cx.notify();
                 });
@@ -12897,6 +12986,8 @@ impl DeskApp {
                             cx.notify();
                         });
                         self.surface_state.on_heartbeat_ok(clock_now());
+                        self.surface_state.connection.reconnecting =
+                            self.reconnect_ui_phase.on_connected();
                         if was_disconnected && self.usage_overlay.open {
                             self.refresh_usage_overlay(cx);
                         }
@@ -13030,6 +13121,11 @@ impl DeskApp {
                         }
                     }
                     ConnectionState::Disconnected => {
+                        let next_phase = {
+                            let mut phase = self.reconnect_ui_phase;
+                            let reconnecting = phase.on_realtime_disconnected();
+                            (phase, reconnecting)
+                        };
                         self.mcp_marketplace_pane.update(cx, |pane, cx| {
                             pane.connected = false;
                             pane.busy_install_id = None;
@@ -13043,6 +13139,8 @@ impl DeskApp {
                             crate::banners::format_disconnect_reason_ko("realtime disconnected"),
                             cx,
                         );
+                        self.reconnect_ui_phase = next_phase.0;
+                        self.surface_state.connection.reconnecting = next_phase.1;
                         self.home_project_request_state.dismiss();
                         self.pending_target_suggestion = None;
                         self.factory_stop
@@ -13056,6 +13154,12 @@ impl DeskApp {
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.clear_all_failover_notices();
                             pane.on_work_items_connection_reset();
+                            if pane.error_message.as_deref().is_some_and(|err| {
+                                !crate::banners::is_actionable_connection_error(err)
+                                    || err.to_ascii_lowercase().contains("transport error")
+                            }) {
+                                pane.error_message = None;
+                            }
                             cx.notify();
                         });
                         self.mobile_pairing_view.update(cx, |view, cx| {
@@ -13067,7 +13171,10 @@ impl DeskApp {
                         self.thread_pane
                             .update(cx, |pane, cx| pane.clear_login_again_opening(cx));
                     }
-                    ConnectionState::Connecting => {}
+                    ConnectionState::Connecting => {
+                        self.surface_state.connection.reconnecting =
+                            self.reconnect_ui_phase.on_realtime_connecting();
+                    }
                 }
                 let is_connected = self.surface_state.connection.connected;
                 self.qa_pane.update(cx, |pane, cx| {
@@ -13385,10 +13492,62 @@ impl DeskApp {
                 } else if Self::is_room_auth_revoked_error(&err) {
                     self.clear_turn_rails_on_auth_loss(false, None, cx);
                 }
+                let formatted = crate::banners::format_connection_error_ko(&err);
                 self.task_pane.update(cx, |pane, cx| {
-                    pane.error_message = Some(crate::banners::format_connection_error_ko(&err));
+                    pane.error_message = Some(formatted);
                     cx.notify();
                 });
+            }
+            BackendMsg::RealtimeStartFailed { connection, error } => {
+                if connection != generation {
+                    return;
+                }
+                if Self::is_auth_locked_reason(&error) {
+                    self.clear_turn_rails_on_auth_loss(true, None, cx);
+                } else if Self::is_room_auth_revoked_error(&error) {
+                    self.clear_turn_rails_on_auth_loss(false, None, cx);
+                }
+                let formatted = crate::banners::format_connection_error_ko(&error);
+                let is_plain_disconnect =
+                    !crate::banners::is_actionable_connection_error(&formatted);
+                if is_plain_disconnect && self.surface_state.connection.connected {
+                    self.server_error = Some(formatted.clone());
+                    self.handle_transport_closed(formatted.clone(), cx);
+                    self.qa_pane.update(cx, |pane, cx| {
+                        pane.connected = false;
+                        cx.notify();
+                    });
+                    self.mcp_marketplace_pane.update(cx, |pane, cx| {
+                        pane.connected = false;
+                        pane.busy_install_id = None;
+                        cx.notify();
+                    });
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.on_work_items_connection_reset();
+                        if pane.error_message.as_deref().is_some_and(|msg| {
+                            !crate::banners::is_actionable_connection_error(msg)
+                                || msg.to_ascii_lowercase().contains("transport error")
+                        }) {
+                            pane.error_message = None;
+                        }
+                        cx.notify();
+                    });
+                    self.sync_diff_pane_guard_context(cx);
+                    self.sync_thread_work_items_writable(cx);
+                    self.sync_pre_send_readiness_slot(cx);
+                    self.sync_swarm_submit_guard();
+                }
+                let hide_sidebar_duplicate =
+                    is_plain_disconnect && !self.surface_state.connection.connected;
+                self.task_pane.update(cx, |pane, cx| {
+                    pane.error_message = if hide_sidebar_duplicate {
+                        None
+                    } else {
+                        Some(formatted)
+                    };
+                    cx.notify();
+                });
+                cx.notify();
             }
             BackendMsg::RealtimeConnectionBound => {}
             BackendMsg::RealtimeGapResynced => {
@@ -15442,6 +15601,9 @@ impl DeskApp {
                         let should_wipe_html = Self::is_room_auth_revoked_error(&err)
                             || crate::banners::has_http_status_token(&err_lower, "401")
                             || crate::banners::has_http_status_token(&err_lower, "404");
+                        let formatted = crate::banners::format_connection_error_ko(&err);
+                        let suppress_disconnect_card = !self.surface_state.connection.connected
+                            && !crate::banners::is_actionable_connection_error(&formatted);
                         self.thread_pane.update(cx, |pane, cx| {
                             if should_wipe_html {
                                 pane.wipe_session_html();
@@ -15449,7 +15611,11 @@ impl DeskApp {
                             pane.loading = false;
                             pane.awaiting_turn_confirmation = false;
                             pane.sync_working_timer(cx);
-                            pane.error_message = Some(err);
+                            pane.error_message = if suppress_disconnect_card {
+                                None
+                            } else {
+                                Some(formatted)
+                            };
                             cx.notify();
                         });
                     }
@@ -24373,6 +24539,9 @@ impl DeskApp {
     }
 
     fn toggle_diff_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !overview_rail::holds_conversation(self.center_mode) {
+            return;
+        }
         if !self.right_panel.diff_open && self.is_active_context_general() {
             return;
         }
@@ -25119,7 +25288,7 @@ impl DeskApp {
             viewport_height,
         ) == overview_rail::OverviewPlacement::Side
         {
-            theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+            theme::nara_layout::thread_dock_width_px(viewport_width)
         } else {
             theme::nara_layout::ZERO_PX
         };
@@ -25152,7 +25321,7 @@ impl DeskApp {
                     viewport_height,
                 ) == overview_rail::OverviewPlacement::Side
                 {
-                    theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+                    theme::nara_layout::thread_dock_width_px(viewport_width)
                 } else {
                     theme::nara_layout::ZERO_PX
                 };
@@ -25253,11 +25422,11 @@ impl DeskApp {
         };
         let header_status = self.header_status(cx);
         let status_indicator = match header_status {
-            HeaderStatus::EmergencyStop | HeaderStatus::Reconnecting => {
+            HeaderStatus::EmergencyStop => {
                 let (glyph, label, tone) = header_status.spec();
                 Some(status_pill(palette, glyph, label, tone).flex_shrink_0())
             }
-            HeaderStatus::Running | HeaderStatus::Ready => None,
+            HeaderStatus::Reconnecting | HeaderStatus::Running | HeaderStatus::Ready => None,
         };
 
         let rail_width = self.workspace_rail_width(viewport_width);
@@ -25294,7 +25463,7 @@ impl DeskApp {
             .min_w_0()
             .flex_1()
             .overflow_hidden()
-            .child(sidebar_toggle)
+            .when(!sidebar_open, |row| row.child(sidebar_toggle))
             .child(
                 div()
                     .id("header-title")
@@ -25370,6 +25539,8 @@ impl DeskApp {
                                     .is_some_and(|reg_err| reg_err == err)
                                 {
                                     err.to_string()
+                                } else if crate::banners::is_actionable_connection_error(err) {
+                                    crate::banners::format_connection_error_ko(err)
                                 } else {
                                     format!(
                                         "연결이 끊겼어요 · {}",
@@ -25603,9 +25774,7 @@ impl DeskApp {
             let bound = project_home_starters::DraftConnectionScope::Bound(scope_id.clone());
             let mut drafts = std::mem::take(&mut self.project_home_drafts);
             let cleared = self.thread_pane.update(cx, |pane, cx| {
-                if pane
-                    .wipe_session_html_if_connection_scope_changed(Some(scope_id.as_ref()))
-                {
+                if pane.wipe_session_html_if_connection_scope_changed(Some(scope_id.as_ref())) {
                     cx.notify();
                 }
                 let cleared = drafts.on_connection_scope_changed(
@@ -27233,6 +27402,31 @@ impl DeskApp {
             ))
     }
 
+    fn should_use_compact_project_chrome(&self, viewport_height: f32, cx: &gpui::App) -> bool {
+        if viewport_height < theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX {
+            return true;
+        }
+        let project_id = self.active_project().map(|p| p.id.as_str());
+        let is_general_project = self.is_project_general(project_id);
+        let (effective_project_tab, _) =
+            resolve_project_tab_for_mode(self.project_tab, is_general_project);
+        let has_detail = self
+            .project_overview
+            .as_ref()
+            .filter(|(id, _)| Some(id.as_str()) == project_id)
+            .is_some();
+        if effective_project_tab != ProjectTab::Chat || has_detail {
+            return false;
+        }
+        let pane = self.thread_pane.read(cx);
+        let has_q = pane.question_dock.active_payload.is_some();
+        let has_a = !pane.approval_cards().is_empty();
+        (viewport_height < theme::dim::legacy::D600 && (has_q || has_a))
+            || (viewport_height < theme::nara_layout::SIDEBAR_FOOTER_FOLD_HEIGHT_PX
+                && has_q
+                && has_a)
+    }
+
     fn render_project_body(
         &self,
         palette: &'static ThemePalette,
@@ -27259,7 +27453,8 @@ impl DeskApp {
             .and_then(|pid| self.af_compositions_by_project.get(pid))
             .map(|c| c.customs.len())
             .unwrap_or(0);
-        let tab_bar = project_header_bar::render_project_header_tab_bar(
+        let compact_project_chrome = self.should_use_compact_project_chrome(viewport_height, cx);
+        let tab_bar = project_header_bar::render_project_header_tab_bar_compact(
             project_header_bar::ProjectHeaderBarProps {
                 palette,
                 lang: self.display_lang,
@@ -27346,6 +27541,7 @@ impl DeskApp {
                 }),
             },
             None,
+            compact_project_chrome,
         );
 
         let detail = self
@@ -27353,6 +27549,7 @@ impl DeskApp {
             .as_ref()
             .filter(|(id, _)| Some(id) == self.active_project_id.as_ref())
             .map(|(_, detail)| *detail);
+        let mut compact_target_bar: Option<gpui::AnyElement> = None;
         let content = match (project.as_ref().zip(detail), effective_project_tab) {
             (Some((current, section)), _) => {
                 self.render_project_overview(current, section, palette, cx)
@@ -27495,7 +27692,11 @@ impl DeskApp {
                                 )),
                         );
                     }
-                    chat_col = chat_col.child(target_bar);
+                    if compact_project_chrome {
+                        compact_target_bar = Some(target_bar.into_any_element());
+                    } else {
+                        chat_col = chat_col.child(target_bar);
+                    }
                     self.sync_swarm_submit_guard();
                     let swarm_matches_project = self.active_project_id.as_deref()
                         == Some(current_project.id.as_str())
@@ -28117,6 +28318,10 @@ impl DeskApp {
                                         MouseButton::Right,
                                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                                             cx.stop_propagation();
+                                            this.project_detail_context_menu_return_focus =
+                                                window.focused(cx);
+                                            this.project_detail_context_menu_scroll
+                                                .set_offset(gpui::point(px(0.0), px(0.0)));
                                             this.project_detail_context_menu = Some((
                                                 sid_ctx.clone(),
                                                 is_task_pinned,
@@ -28306,119 +28511,100 @@ impl DeskApp {
                     let project_ctx_menu =
                         self.project_detail_context_menu.clone().map(|(menu_sid, menu_pinned, pos)| {
                             let lang = self.display_lang;
-                            let sid_click = menu_sid.clone();
-                            let sid_key = menu_sid;
                             let next_pinned = !menu_pinned;
                             let label = if menu_pinned {
                                 lang.text("고정 해제", "Unpin")
                             } else {
                                 lang.text("고정하기", "Pin")
                             };
-                            div()
-                                .id("project-detail-context-backdrop")
-                                .absolute()
-                                .inset_0()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                            let app_entity = cx.entity().clone();
+                            let action: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)> =
+                                std::rc::Rc::new(move |window, cx| {
+                                    let sid = menu_sid.clone();
+                                    app_entity.update(cx, |this, cx| {
                                         this.project_detail_context_menu = None;
+                                        if let Some(ret) =
+                                            this.project_detail_context_menu_return_focus.take()
+                                        {
+                                            ret.focus(window);
+                                        }
+                                        let _ = this.backend.ui_tx.try_send(
+                                            BackendMsg::RequestToggleSessionPin {
+                                                session_id: sid,
+                                                pinned: next_pinned,
+                                            },
+                                        );
                                         cx.notify();
-                                    }),
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.project_detail_context_menu = None;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .id("project-detail-context-menu")
-                                        .occlude()
-                                        .absolute()
-                                        .top(pos.y.min(px(crate::theme::dim::legacy::D540)))
-                                        .left(px(space::S4U))
-                                        .min_w(px(crate::theme::dim::legacy::D140))
-                                        .p(px(space::S1U))
-                                        .rounded(px(radius::MD))
-                                        .bg(rgb(palette.surface_card))
-                                        .border_1()
-                                        .border_color(rgba(palette.line2))
-                                        .shadow(palette.lift_2())
-                                        .child(
-                                            div()
-                                                .id("project-detail-context-pin")
-                                                .w_full()
-                                                .px(px(space::S2U))
-                                                .py(px(space::S1_5U))
-                                                .rounded(px(radius::SM))
-                                                .track_focus(&self.project_detail_context_menu_focus)
-                                                .tab_index(0)
-                                                .focus(|s| s.bg(rgba(palette.hov)))
-                                                .hover(|s| s.bg(rgba(palette.hov)))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(space::S2U))
-                                                .text_size(px(type_scale::XS2))
-                                                .text_color(rgb(palette.fg))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .on_key_down(cx.listener(
-                                                    move |this, ev: &KeyDownEvent, _, cx| {
-                                                        match ev.keystroke.key.as_str() {
-                                                            "enter" | "space" => {
-                                                                cx.stop_propagation();
-                                                                this.project_detail_context_menu =
-                                                                    None;
-                                                                let _ = this.backend.ui_tx.try_send(
-                                                                    BackendMsg::RequestToggleSessionPin {
-                                                                        session_id: sid_key.clone(),
-                                                                        pinned: next_pinned,
-                                                                    },
-                                                                );
-                                                                cx.notify();
-                                                            }
-                                                            "escape" => {
-                                                                cx.stop_propagation();
-                                                                this.project_detail_context_menu =
-                                                                    None;
-                                                                cx.notify();
-                                                            }
-                                                            _ => {}
-                                                        }
-                                                    },
-                                                ))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.project_detail_context_menu = None;
-                                                    let _ = this.backend.ui_tx.try_send(
-                                                        BackendMsg::RequestToggleSessionPin {
-                                                            session_id: sid_click.clone(),
-                                                            pinned: next_pinned,
-                                                        },
-                                                    );
-                                                    cx.notify();
-                                                }))
-                                                .child(icon_svg(
-                                                    IconName::Pin,
-                                                    space::S3U,
-                                                    Hsla::from(rgb(palette.fg2)),
-                                                ))
-                                                .child(label),
-                                        ),
-                                )
+                                    });
+                                });
+                            let item = crate::selectable_text::context_menu_item_styled(
+                                "project-detail-context-pin",
+                                label,
+                                None,
+                                true,
+                                false,
+                                palette,
+                                action,
+                            )
+                            .track_focus(&self.project_detail_context_menu_focus)
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                if ev.keystroke.key.as_str() == "escape" {
+                                    cx.stop_propagation();
+                                    this.project_detail_context_menu = None;
+                                    if let Some(ret) =
+                                        this.project_detail_context_menu_return_focus.take()
+                                    {
+                                        ret.focus(window);
+                                    }
+                                    cx.notify();
+                                }
+                            }));
+                            let popover = crate::selectable_text::context_menu_scroll_container(
+                                "project-detail-context-menu",
+                                viewport_height,
+                                &self.project_detail_context_menu_scroll,
+                                palette,
+                            )
+                            .occlude()
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.project_detail_context_menu = None;
+                                this.project_detail_context_menu_return_focus = None;
+                                cx.notify();
+                            }))
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                if ev.keystroke.key.as_str() == "escape" {
+                                    cx.stop_propagation();
+                                    this.project_detail_context_menu = None;
+                                    if let Some(ret) =
+                                        this.project_detail_context_menu_return_focus.take()
+                                    {
+                                        ret.focus(window);
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(item);
+                            gpui::deferred(
+                                gpui::anchored()
+                                    .position(pos)
+                                    .snap_to_window_with_margin(px(space::S2U))
+                                    .child(popover),
+                            )
+                            .with_priority(1)
                         });
 
                     render_fill_column_clip()
                         .relative()
-                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                             if this.project_detail_context_menu.is_some()
                                 && ev.keystroke.key.as_str() == "escape"
                             {
                                 this.project_detail_context_menu = None;
+                                if let Some(ret) =
+                                    this.project_detail_context_menu_return_focus.take()
+                                {
+                                    ret.focus(window);
+                                }
                                 cx.stop_propagation();
                                 cx.notify();
                             }
@@ -28434,6 +28620,129 @@ impl DeskApp {
                 .child(self.qa_pane.clone()),
         };
 
+        let general_notice =
+            visible_general_tab_notice(&self.general_tab_notice, self.active_project_id.as_deref())
+                .map(ToOwned::to_owned)
+                .map(|notice| {
+                    div()
+                        .id("general-project-tab-notice")
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(space::S4U))
+                        .py(px(space::S1_5U))
+                        .bg(rgb(palette.s2))
+                        .border_b_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg2))
+                                .child(notice),
+                        )
+                        .child(
+                            div()
+                                .id("general-project-tab-notice-dismiss")
+                                .px(px(space::S1_5U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::SM))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(palette.hov)))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.general_tab_notice = None;
+                                    cx.notify();
+                                }))
+                                .child(self.display_lang.text("닫기", "Dismiss")),
+                        )
+                });
+        let chip_row_inner = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .when(!compact_project_chrome, |el| el.flex_wrap())
+            .when(compact_project_chrome, |el| el.flex_nowrap())
+            .items_center()
+            .gap(px(space::S2U))
+            .px(px(space::S4U))
+            .py(px(space::S1U))
+            .when_some(layout_probe.as_ref(), |el, probe| {
+                el.on_children_prepainted(project_home_starters::record_children(
+                    probe,
+                    &[
+                        "project-overview",
+                        "project-environment",
+                        "project-connections",
+                        "project-manager",
+                    ],
+                ))
+            })
+            .children(
+                [
+                    ("project-overview", "개요", ProjectDetail::Overview),
+                    (
+                        "project-environment",
+                        "환경 설정",
+                        ProjectDetail::Environment,
+                    ),
+                    ("project-connections", "연결", ProjectDetail::Connections),
+                    ("project-manager", "담당 PM", ProjectDetail::Manager),
+                ]
+                .into_iter()
+                .map(|(id, title, section)| {
+                    ui_components::render_pill_toggle_button(
+                        id,
+                        title,
+                        detail == Some(section),
+                        palette,
+                    )
+                    .tab_index(0)
+                    .when(detail != Some(section), |button| {
+                        button.focus(|s| s.bg(rgb(palette.s3)))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_project_detail(section, cx);
+                    }))
+                    .on_key_down(cx.listener(
+                        move |this, event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                this.show_project_detail(section, cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                }),
+            )
+            .child(
+                self.render_project_archive_button("project-archive", palette, cx)
+                    .track_focus(&self.project_archive_focus),
+            )
+            .child(
+                ui_components::render_secondary_button("project-switch", "프로젝트 전환", palette)
+                    .border_color(crate::theme::transparent())
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.pick_project(ProjectPicker::Switch, cx)),
+                    ),
+            );
+        let vm_notice = self.connection_mode.remote_destination().map(|dest| {
+            render_vm_runtime_notice(
+                "프로젝트 PM",
+                dest,
+                self.surface_state.host_mode.mode,
+                palette,
+            )
+        });
+        let tab_bar_probed = tab_bar.when_some(layout_probe.as_ref(), |el, probe| {
+            el.on_children_prepainted(project_home_starters::record_children(
+                probe,
+                &["project-tabs"],
+            ))
+        });
+
         let mut col = div()
             .flex_1()
             .min_w_0()
@@ -28441,140 +28750,41 @@ impl DeskApp {
             .h_full()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .child(tab_bar.when_some(layout_probe.as_ref(), |el, probe| {
-                el.on_children_prepainted(project_home_starters::record_children(
-                    probe,
-                    &["project-tabs"],
-                ))
-            }))
-            .when_some(
-                visible_general_tab_notice(
-                    &self.general_tab_notice,
-                    self.active_project_id.as_deref(),
-                )
-                .map(ToOwned::to_owned),
-                |el, notice| {
-                    el.child(
-                        div()
-                            .id("general-project-tab-notice")
-                            .w_full()
-                            .flex_shrink_0()
-                            .px(px(space::S4U))
-                            .py(px(space::S1_5U))
-                            .bg(rgb(palette.s2))
-                            .border_b_1()
-                            .border_color(rgba(palette.line))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.fg2))
-                                    .child(notice),
-                            )
-                            .child(
-                                div()
-                                    .id("general-project-tab-notice-dismiss")
-                                    .px(px(space::S1_5U))
-                                    .py(px(space::S0_5U))
-                                    .rounded(px(radius::SM))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgba(palette.hov)))
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.fg3))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.general_tab_notice = None;
-                                        cx.notify();
-                                    }))
-                                    .child(self.display_lang.text("닫기", "Dismiss")),
-                            ),
-                    )
-                },
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S2U))
-                    .px(px(space::S4U))
-                    .py(px(space::S1U))
-                    .when_some(layout_probe.as_ref(), |el, probe| {
-                        el.on_children_prepainted(project_home_starters::record_children(
-                            probe,
-                            &[
-                                "project-overview",
-                                "project-environment",
-                                "project-connections",
-                                "project-manager",
-                            ],
-                        ))
-                    })
-                    .children(
-                        [
-                            ("project-overview", "개요", ProjectDetail::Overview),
-                            (
-                                "project-environment",
-                                "환경 설정",
-                                ProjectDetail::Environment,
-                            ),
-                            ("project-connections", "연결", ProjectDetail::Connections),
-                            ("project-manager", "담당 PM", ProjectDetail::Manager),
-                        ]
-                        .into_iter()
-                        .map(|(id, title, section)| {
-                            ui_components::render_pill_toggle_button(
-                                id,
-                                title,
-                                detail == Some(section),
-                                palette,
-                            )
-                            .tab_index(0)
-                            .when(detail != Some(section), |button| {
-                                button.focus(|s| s.bg(rgb(palette.s3)))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.show_project_detail(section, cx);
-                            }))
-                            .on_key_down(cx.listener(
-                                move |this, event: &KeyDownEvent, _, cx| {
-                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                        this.show_project_detail(section, cx);
-                                        cx.stop_propagation();
-                                    }
-                                },
-                            ))
-                        }),
-                    )
-                    .child(
-                        self.render_project_archive_button("project-archive", palette, cx)
-                            .track_focus(&self.project_archive_focus),
-                    )
-                    .child(
-                        ui_components::render_secondary_button(
-                            "project-switch",
-                            "프로젝트 전환",
-                            palette,
-                        )
-                        .border_color(crate::theme::transparent())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.pick_project(ProjectPicker::Switch, cx)
-                        })),
-                    ),
-            );
+            .overflow_hidden();
 
-        if let Some(dest) = self.connection_mode.remote_destination() {
-            col = col.child(render_vm_runtime_notice(
-                "프로젝트 PM",
-                dest,
-                self.surface_state.host_mode.mode,
-                palette,
-            ));
+        let host_notice_in_chrome = compact_project_chrome
+            .then(|| self.render_host_notice_banner(workspace_width, palette, cx))
+            .flatten();
+        if compact_project_chrome {
+            let chrome_scroll = div()
+                .id("project-chrome-scroll")
+                .w_full()
+                .flex_shrink_0()
+                .max_h(px(component_size::CONTROL_MD))
+                .track_scroll(&self.project_chrome_scroll)
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .child(tab_bar_probed)
+                .children(host_notice_in_chrome)
+                .children(general_notice)
+                .child(
+                    div()
+                        .id("project-chip-row-scroll")
+                        .w_full()
+                        .flex_shrink_0()
+                        .overflow_x_scroll()
+                        .child(chip_row_inner),
+                )
+                .children(vm_notice)
+                .children(compact_target_bar);
+            col = col.child(chrome_scroll);
+        } else {
+            col = col
+                .child(tab_bar_probed)
+                .children(general_notice)
+                .child(chip_row_inner)
+                .children(vm_notice);
         }
 
         col.child(content)
@@ -30750,6 +30960,7 @@ impl DeskApp {
 
     pub(crate) fn resolve_host_notice_center_width(
         workspace_width: f32,
+        viewport_width: f32,
         fold_tier: ui_components::nara::NaraDesktopTier,
         workflow_drawer_open: bool,
         show_diff_drawer: bool,
@@ -30782,7 +30993,7 @@ impl DeskApp {
             };
         }
         if overview_side {
-            return (workspace_width - theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX)
+            return (workspace_width - theme::nara_layout::thread_dock_width_px(viewport_width))
                 .max(theme::nara_layout::ZERO_PX);
         }
         workspace_width
@@ -31028,7 +31239,7 @@ impl DeskApp {
             viewport_width,
             self.workspace_rail_width(viewport_width)
                 + if overview == overview_rail::OverviewPlacement::Side {
-                    theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+                    theme::nara_layout::thread_dock_width_px(viewport_width)
                 } else {
                     theme::nara_layout::ZERO_PX
                 },
@@ -31152,6 +31363,7 @@ impl DeskApp {
             || active_right_panel == ActiveRightPanel::LiveSurface;
         let host_center_width = Self::resolve_host_notice_center_width(
             workspace_width,
+            viewport_width,
             fold_tier,
             workflow_drawer_open,
             show_diff_drawer,
@@ -31159,7 +31371,23 @@ impl DeskApp {
             overview == overview_rail::OverviewPlacement::Side,
         );
         let mut center = center;
-        if let Some(banner) = self.render_host_notice_banner(host_center_width, palette, cx) {
+        let host_notice_in_project_chrome = self.center_mode == CenterMode::Project
+            && self.should_use_compact_project_chrome(viewport_height, cx);
+        if !host_notice_in_project_chrome
+            && let Some(banner) = self.render_host_notice_banner(host_center_width, palette, cx)
+        {
+            let banner = if viewport_height < theme::nara_layout::NARA_COMPACT_MIN_HEIGHT_PX {
+                div()
+                    .id("host-notice-compact-scroll")
+                    .w_full()
+                    .flex_shrink_0()
+                    .max_h(px(component_size::CONTROL_MD))
+                    .overflow_y_scroll()
+                    .child(banner)
+                    .into_any_element()
+            } else {
+                banner
+            };
             center = render_fill_column().child(banner).child(center);
         }
         if let Some(progress) = progress {
@@ -31341,14 +31569,13 @@ impl DeskApp {
                 p.set_menu_suppressed(modals_open);
             });
             let can_expand = fold_tier == ui_components::nara::NaraDesktopTier::Wide;
-            let mirror_expanded =
-                can_expand && self.live_surface_panel.read(cx).state.expanded;
+            let mirror_expanded = can_expand && self.live_surface_panel.read(cx).state.expanded;
             let panel = self
                 .live_surface_panel
                 .update(cx, |p, cx| p.render_right_panel(palette, can_expand, cx))
                 .into_any_element();
             let overview_w = if overview == overview_rail::OverviewPlacement::Side {
-                theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+                theme::nara_layout::thread_dock_width_px(viewport_width)
             } else {
                 theme::nara_layout::ZERO_PX
             };
@@ -31578,23 +31805,28 @@ impl DeskApp {
                     )
                 }
             };
-            let stack_height =
-                (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
-                    .max(theme::nara_layout::ZERO_PX);
-            let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
-            let overview_card = self.render_overview(
-                confirm_count,
-                viewport_height,
-                None,
-                pip_collapsed,
-                palette,
-                cx,
-            );
             let mirror_overview_placement =
                 if fold_tier == ui_components::nara::NaraDesktopTier::Wide && !mirror_expanded {
                     overview
                 } else {
                     overview_rail::OverviewPlacement::Hidden
+                };
+            let overview_card =
+                if mirror_overview_placement != overview_rail::OverviewPlacement::Hidden {
+                    let stack_height =
+                        (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
+                            .max(theme::nara_layout::ZERO_PX);
+                    let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
+                    self.render_overview(
+                        confirm_count,
+                        viewport_height,
+                        None,
+                        pip_collapsed,
+                        palette,
+                        cx,
+                    )
+                } else {
+                    div()
                 };
             return render_fill_row_clip()
                 .relative()
@@ -31602,30 +31834,43 @@ impl DeskApp {
                     with_mirror,
                     overview_card,
                     mirror_overview_placement,
+                    viewport_width,
+                    palette,
                 ));
         }
 
-        let stack_height = (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
-            .max(theme::nara_layout::ZERO_PX);
-        let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
-        let pip = if show_overview_pip {
-            self.live_surface_panel
-                .update(cx, |p, cx| p.render_pip(pip_collapsed, palette, cx))
-                .map(IntoElement::into_any_element)
+        let overview_card = if overview != overview_rail::OverviewPlacement::Hidden {
+            let stack_height =
+                (viewport_height - theme::nara_layout::HEADER_HEIGHT_PX - space::S4U)
+                    .max(theme::nara_layout::ZERO_PX);
+            let pip_collapsed = stack_height <= theme::nara_layout::PIP_MIN_STACK_HEIGHT_PX;
+            let pip = if show_overview_pip {
+                self.live_surface_panel
+                    .update(cx, |p, cx| p.render_pip(pip_collapsed, palette, cx))
+                    .map(IntoElement::into_any_element)
+            } else {
+                None
+            };
+            self.render_overview(
+                confirm_count,
+                viewport_height,
+                pip,
+                pip_collapsed,
+                palette,
+                cx,
+            )
         } else {
-            None
+            div()
         };
-        let overview_card = self.render_overview(
-            confirm_count,
-            viewport_height,
-            pip,
-            pip_collapsed,
-            palette,
-            cx,
-        );
         render_fill_row_clip()
             .relative()
-            .child(Self::place_overview(center, overview_card, overview))
+            .child(Self::place_overview(
+                center,
+                overview_card,
+                overview,
+                viewport_width,
+                palette,
+            ))
     }
 
     fn total_working_count(&self) -> usize {
@@ -31722,7 +31967,7 @@ impl DeskApp {
         )
     }
 
-    fn shell_footer_layout(&self, viewport_width: f32, confirm_count: usize) -> ShellFooterLayout {
+    fn shell_footer_layout(&self, viewport_width: f32, _confirm_count: usize) -> ShellFooterLayout {
         let mut meters = self.provider_accounts_state.status_bar_meters();
         let rail_width = self.workspace_rail_width(viewport_width);
         let models_open = self.settings_open
@@ -31740,17 +31985,7 @@ impl DeskApp {
         } else {
             Vec::new()
         };
-        let footer_height = status_bar_height(
-            self.reconnecting()
-                || self.connection_mode.is_remote()
-                || self.bots_estop
-                || self.surface_state.show_quarantine_banner()
-                || self.surface_state.show_boot_hold_banner()
-                || self.refreshing_usage,
-            confirm_count,
-            self.total_working_count(),
-            !meters.is_empty(),
-        );
+        let footer_height = 0.;
         ShellFooterLayout {
             rail_width,
             models_open,
@@ -32257,25 +32492,15 @@ fn should_render_server_error_banner(
     if cloud_hosts_load_error.is_some_and(|reg_err| reg_err == server_error) {
         return true;
     }
+    if crate::banners::is_actionable_connection_error(server_error) {
+        return true;
+    }
     if disconnect_reason.is_some_and(|reason| reason == server_error) {
         return false;
     }
     server_error != DISCONNECTED_NEW_TASK_ERROR
         && server_error
             != crate::banners::format_connection_error_ko("Not connected to Nara server")
-}
-
-fn status_bar_height(
-    has_notice: bool,
-    confirm_count: usize,
-    working_count: usize,
-    has_meters: bool,
-) -> f32 {
-    if has_notice || confirm_count > 0 || working_count > 0 || has_meters {
-        STATUS_BAR_HEIGHT_PX
-    } else {
-        0.
-    }
 }
 
 fn resolve_thread_new_task_project_id(
@@ -33006,6 +33231,10 @@ impl Render for DeskApp {
                 cx,
             );
         });
+        let app_connected = self.surface_state.connection.connected;
+        self.thread_pane.update(cx, |pane, _| {
+            pane.connected = app_connected;
+        });
         let palette = ThemePalette::for_mode(self.theme_mode);
         let confirm_count = self.inbox_pane.read(cx).actionable_count();
         let viewport_width: f32 = window.viewport_size().width.into();
@@ -33033,13 +33262,23 @@ impl Render for DeskApp {
             .overflow_hidden()
             .child(self.render_top_header(viewport_width, palette, confirm_count, cx));
 
-        let disconnect_banner_shown = if let Some(banner) =
-            render_disconnect_banner(&self.surface_state.connection, palette, {
+        let host_label = self
+            .active_host_profile()
+            .map(|p| p.label.clone())
+            .or_else(|| self.active_host_destination().map(str::to_string));
+        let disconnect_banner_shown = if let Some(banner) = render_connection_status_line_for_lang(
+            &self.surface_state.connection,
+            host_label.as_deref(),
+            self.surface_state.connection.reconnecting,
+            self.display_lang,
+            palette,
+            {
                 let ui_tx = self.backend.ui_tx.clone();
                 move || {
                     let _ = ui_tx.try_send(BackendMsg::RetryRemoteAttach);
                 }
-            }) {
+            },
+        ) {
             workspace_col = workspace_col.child(banner);
             true
         } else {
@@ -33589,6 +33828,9 @@ impl Render for DeskApp {
                 }
                 if this.project_detail_context_menu.is_some() && event.keystroke.key == "escape" {
                     this.project_detail_context_menu = None;
+                    if let Some(ret) = this.project_detail_context_menu_return_focus.take() {
+                        ret.focus(window);
+                    }
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -33785,7 +34027,7 @@ impl Render for DeskApp {
                             this.last_viewport_height,
                         ) == overview_rail::OverviewPlacement::Side
                         {
-                            theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+                            theme::nara_layout::thread_dock_width_px(viewport_width)
                         } else {
                             theme::nara_layout::ZERO_PX
                         };
@@ -34545,6 +34787,10 @@ pub fn run() -> Result<()> {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(
+                        px(theme::nara_layout::MAIN_WINDOW_MIN_WIDTH_PX),
+                        px(theme::nara_layout::MAIN_WINDOW_MIN_HEIGHT_PX),
+                    )),
                     titlebar: Some(platform_titlebar_options()),
                     ..Default::default()
                 },
@@ -35839,10 +36085,7 @@ fn apply_slot_collapse_if_unowned(
     false
 }
 
-fn sort_project_tasks_by_pin(
-    tasks: &mut [ProjectTaskItem],
-    base_orders: &HashMap<String, usize>,
-) {
+fn sort_project_tasks_by_pin(tasks: &mut [ProjectTaskItem], base_orders: &HashMap<String, usize>) {
     tasks.sort_by(|a, b| {
         task_pane::compare_pinned_at_desc_id_asc(
             a.pinned_at.as_deref(),
@@ -35863,6 +36106,32 @@ fn sort_project_tasks_by_pin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_ui_phase_keeps_manual_button_after_first_auto_retry_failure() {
+        let mut phase = ReconnectUiPhase::default();
+        assert!(phase.on_realtime_disconnected());
+        assert_eq!(phase, ReconnectUiPhase::AutoFirstBackoff);
+        assert!(phase.on_realtime_connecting());
+        assert_eq!(phase, ReconnectUiPhase::AutoTrying);
+        assert!(!phase.on_realtime_disconnected());
+        assert_eq!(phase, ReconnectUiPhase::AutoFailed);
+        for _ in 0..5 {
+            assert!(!phase.on_realtime_connecting());
+            assert_eq!(phase, ReconnectUiPhase::AutoFailed);
+            assert!(!phase.on_realtime_disconnected());
+            assert_eq!(phase, ReconnectUiPhase::AutoFailed);
+        }
+        assert!(phase.on_manual_start());
+        assert_eq!(phase, ReconnectUiPhase::ManualTrying);
+        assert!(phase.on_realtime_disconnected());
+        assert_eq!(phase, ReconnectUiPhase::ManualTrying);
+        assert!(!phase.on_explicit_failure());
+        assert_eq!(phase, ReconnectUiPhase::AutoFailed);
+        assert!(phase.on_manual_start());
+        assert!(!phase.on_connected());
+        assert_eq!(phase, ReconnectUiPhase::Idle);
+    }
 
     #[test]
     fn rooms_list_tombstones_archived_rooms_before_filtering() {
@@ -36313,18 +36582,18 @@ mod tests {
             Some("registry-err"),
             Some("registry-err")
         ));
-        assert_eq!(status_bar_height(false, 0, 0, false), 0.);
-        for (notice, inbox, working, meters) in [
-            (true, 0, 0, false),
-            (false, 1, 0, false),
-            (false, 0, 1, false),
-            (false, 0, 0, true),
-        ] {
-            assert_eq!(
-                status_bar_height(notice, inbox, working, meters),
-                STATUS_BAR_HEIGHT_PX
-            );
-        }
+        assert!(should_render_server_error_banner(
+            true,
+            "local nara server failed to start (log: /tmp/nara.log)",
+            Some("local nara server failed to start (log: /tmp/nara.log)"),
+            None
+        ));
+        assert!(should_render_server_error_banner(
+            true,
+            "HTTP error 401 unauthorized",
+            Some("HTTP error 401 unauthorized"),
+            None
+        ));
     }
 
     #[test]
@@ -37907,11 +38176,6 @@ mod tests {
         assert!(!should_leave_bots_mode_after_delete(
             true, false, false, None
         ));
-    }
-
-    #[test]
-    fn studios_think_entry_is_hidden_while_scope_unfinalized() {
-        assert!(!studios_think_entry_visible());
     }
 
     #[test]

@@ -524,4 +524,251 @@ final class NaraUsageSheetTests: XCTestCase {
         XCTAssertEqual(NaraUsageFormatters.tokenCount(20_000), "2만")
         XCTAssertEqual(NaraUsageFormatters.tokenCount(1_250_000), "125만")
     }
+
+    func testAccountBreakdownDecodesServerFieldsAndHandlesAbsentOrUnpricedHonesty() throws {
+        let reportJSON = """
+        {
+          "timezone": "Asia/Seoul",
+          "days": ["2026-12-23", "2026-12-24"],
+          "totals": {"costUsd": 2.0, "totalTokens": 25000},
+          "series": {},
+          "billing": {},
+          "byAccount": [
+            {"key":"claude:acc-a","provider":"claude","accountId":"acc-a","label":"개인","totals":{"totalTokens":20000,"resolvedCostUsd":2.0,"costStatus":"reported","turns":3}},
+            {"key":"claude:acc-b","provider":"claude","accountId":"acc-b","label":"업무","totals":{"totalTokens":5000,"costStatus":"unknown","unpricedTurns":2,"turns":2}}
+          ],
+          "dailyByAccount": [
+            {"date":"2026-12-23","provider":"claude","accountId":"acc-a","label":"개인","totals":{"totalTokens":12000,"resolvedCostUsd":1.5,"costStatus":"reported","turns":2}},
+            {"date":"2026-12-24","provider":"claude","accountId":"acc-a","label":"개인","totals":{"totalTokens":8000,"resolvedCostUsd":0.5,"costStatus":"reported","turns":1}},
+            {"date":"2026-12-24","provider":"claude","accountId":"acc-b","label":"업무","totals":{"totalTokens":5000,"costStatus":"unknown","unpricedTurns":2,"turns":2}},
+            {"date":"2026-12-01","provider":"claude","accountId":"acc-a","label":"개인","totals":{"totalTokens":99000,"resolvedCostUsd":9.0,"costStatus":"reported","turns":3}}
+          ]
+        }
+        """.data(using: .utf8)!
+        let limitsJSON = """
+        {
+          "windows": [],
+          "summary": {
+            "entries": [
+              {"provider":"claude","accountId":"acc-a","displayName":"Claude","accountLabel":"개인","state":"ok","validity":"valid"},
+              {"provider":"claude","accountId":"acc-b","displayName":"Claude","accountLabel":"업무","state":"ok","validity":"valid"}
+            ]
+          }
+        }
+        """.data(using: .utf8)!
+        let overview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: reportJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: limitsJSON),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        let tokensResult = NaraUsageAccountBreakdown.compute(
+            overview: overview,
+            isTokens: true,
+            selectedProvider: "claude",
+            sliceLabels: ["2026-12-23", "2026-12-24"],
+            hasAllDays: true,
+            isFullRange: true
+        )
+        XCTAssertEqual(tokensResult.rows, [
+            .init(label: "개인", value: "2만"),
+            .init(label: "업무", value: "5,000")
+        ])
+        let costResult = NaraUsageAccountBreakdown.compute(
+            overview: overview,
+            isTokens: false,
+            selectedProvider: "claude",
+            sliceLabels: ["2026-12-23", "2026-12-24"],
+            hasAllDays: true,
+            isFullRange: true
+        )
+        XCTAssertEqual(costResult.rows, [
+            .init(label: "개인", value: "$2.00"),
+            .init(label: "업무", value: "가격 모름")
+        ])
+        XCTAssertEqual(costResult.totalLabel, "확인된 비용 $2.00")
+        XCTAssertTrue(costResult.hasPartialUnpriced)
+
+        let emptyDailyReportJSON = """
+        {
+          "timezone": "UTC",
+          "days": ["2026-12-24"],
+          "totals": {"costUsd": 1.25, "totalTokens": 3000},
+          "series": {},
+          "billing": {},
+          "byAccount": [
+            {"key":"claude:acc-a","provider":"claude","accountId":"acc-a","label":"default","totals":{"totalTokens":3000,"costUsd":1.25,"costStatus":"partial","unpricedTurns":1,"turns":2}},
+            {"key":"claude:acc-z","provider":"claude","accountId":"acc-z","label":"무료","totals":{"totalTokens":1000,"costUsd":0.0,"costStatus":"partial","unpricedTurns":1,"turns":2}}
+          ],
+          "dailyByAccount": []
+        }
+        """.data(using: .utf8)!
+        let fallbackOverview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: emptyDailyReportJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: Data(#"{"windows":[],"summary":{"entries":[]}}"#.utf8)),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        let directory = ProviderDirectory([ProviderEntry(id: ProviderId("claude"), displayName: "Claude")])
+        let fallbackCost = NaraUsageAccountBreakdown.compute(
+            overview: fallbackOverview,
+            isTokens: false,
+            selectedProvider: nil,
+            sliceLabels: ["2026-12-24"],
+            hasAllDays: true,
+            isFullRange: true,
+            providers: directory
+        )
+        XCTAssertEqual(fallbackCost.rows, [
+            .init(label: "Claude · 내 계정", value: "$1.25 (일부)"),
+            .init(label: "Claude · 무료", value: "$0.00 (일부)")
+        ])
+        XCTAssertEqual(fallbackCost.totalLabel, "확인된 비용 $1.25")
+        XCTAssertTrue(fallbackCost.hasPartialUnpriced)
+        let narrowEmptyFallback = NaraUsageAccountBreakdown.compute(
+            overview: fallbackOverview,
+            isTokens: false,
+            selectedProvider: nil,
+            sliceLabels: ["2026-12-24"],
+            hasAllDays: true,
+            isFullRange: false,
+            providers: directory
+        )
+        XCTAssertTrue(narrowEmptyFallback.rows.isEmpty)
+        XCTAssertEqual(narrowEmptyFallback.emptyMessage, "이 기간의 계정별 집계 정보가 없어요.")
+        XCTAssertFalse(
+            NaraUsageMetricsNotice.shouldShowEmptyNote(
+                matchingSeriesEmpty: true,
+                hasSelectedProvider: true,
+                accountRowsEmpty: fallbackCost.rows.isEmpty
+            )
+        )
+        XCTAssertTrue(
+            NaraUsageMetricsNotice.shouldShowPartialHint(
+                isTokens: false,
+                bodyHasPartial: true,
+                accountHasPartial: true
+            )
+        )
+        XCTAssertFalse(
+            NaraUsageMetricsNotice.shouldShowPartialHint(
+                isTokens: true,
+                bodyHasPartial: true,
+                accountHasPartial: true
+            )
+        )
+
+        let oldReportJSON = #"{"timezone":"UTC","days":["2026-12-24"],"totals":{"costUsd":0,"totalTokens":0},"series":{},"billing":{}}"#.data(using: .utf8)!
+        let oldOverview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: oldReportJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: limitsJSON),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        XCTAssertNil(oldOverview.byAccount)
+        XCTAssertNil(oldOverview.dailyByAccount)
+        let oldResult = NaraUsageAccountBreakdown.compute(
+            overview: oldOverview,
+            isTokens: true,
+            selectedProvider: "claude",
+            sliceLabels: ["2026-12-24"],
+            hasAllDays: true,
+            isFullRange: true
+        )
+        XCTAssertTrue(oldResult.rows.isEmpty)
+        XCTAssertEqual(oldResult.emptyMessage, "계정별 집계 정보가 없어요.")
+    }
+
+    func testHiddenModelsParityMatrixMatchesCrossPlatformRules() throws {
+        let settingsJSON = """
+        {
+          "models": {
+            "hidden": {"Codex": ["GPT-5.4-MINI", " "]}
+          }
+        }
+        """.data(using: .utf8)!
+        let preferences = try XCTUnwrap(try JSONDecoder().decode(DeskSettingsDTO.self, from: settingsJSON).models).domain
+        let modelKeep = ComposerModel(
+            accountId: "acc-1",
+            provider: "codex",
+            model: "gpt-5.4",
+            label: "GPT-5.4"
+        )
+        let modelA1 = ComposerModel(
+            accountId: "acc-1",
+            provider: "codex",
+            model: "gpt-5.4-mini",
+            label: "GPT-5.4 Mini"
+        )
+        let modelA2 = ComposerModel(
+            accountId: "acc-2",
+            provider: "codex",
+            model: "gpt-5.4-mini",
+            label: "GPT-5.4 Mini"
+        )
+        let catalog = [modelKeep, modelA1, modelA2]
+
+        struct Case {
+            var selected: ComposerModel? = nil
+            var currentModel: String? = nil
+            var currentProvider: String? = nil
+            var currentAccountId: String? = nil
+            let expected: [String]
+        }
+
+        let cases: [Case] = [
+            Case(expected: ["acc-1:gpt-5.4"]),
+            Case(selected: modelA1, expected: ["acc-1:gpt-5.4", "acc-1:gpt-5.4-mini"]),
+            Case(
+                currentModel: "gpt-5.4-mini",
+                currentProvider: "CODEX",
+                currentAccountId: "acc-2",
+                expected: ["acc-1:gpt-5.4", "acc-2:gpt-5.4-mini"]
+            ),
+            Case(
+                currentModel: "gpt-5.4-mini",
+                currentProvider: "codex",
+                expected: ["acc-1:gpt-5.4", "acc-1:gpt-5.4-mini", "acc-2:gpt-5.4-mini"]
+            ),
+            Case(
+                currentModel: "gpt-5.4 mini",
+                expected: ["acc-1:gpt-5.4", "acc-1:gpt-5.4-mini", "acc-2:gpt-5.4-mini"]
+            ),
+            Case(
+                currentModel: "GPT-5.4-MINI",
+                currentProvider: "other",
+                expected: ["acc-1:gpt-5.4"]
+            )
+        ]
+
+        for entry in cases {
+            let actual = preferences.filteringHiddenModels(
+                in: catalog,
+                selected: entry.selected,
+                currentModel: entry.currentModel,
+                currentProvider: entry.currentProvider,
+                currentAccountId: entry.currentAccountId
+            ).map { "\($0.accountId):\($0.model)" }
+            XCTAssertEqual(actual, entry.expected)
+        }
+
+        let hostA = ProviderDirectoryScope(
+            ConnectionState(
+                profiles: [RemoteHostProfile(id: "host-a", label: "A", baseURL: URL(string: "https://a.example")!, environmentId: "env-a")],
+                activeProfileId: "host-a"
+            )
+        )
+        let hostB = ProviderDirectoryScope(
+            ConnectionState(
+                profiles: [RemoteHostProfile(id: "host-b", label: "B", baseURL: URL(string: "https://b.example")!, environmentId: "env-b")],
+                activeProfileId: "host-b"
+            )
+        )
+        var cache = ComposerModelPreferenceCache()
+        cache.store(preferences, for: hostA)
+        XCTAssertEqual(cache.preferences(for: hostA), preferences)
+        XCTAssertEqual(cache.preferences(for: hostB), .empty)
+        cache.clearIfDifferent(from: hostB)
+        XCTAssertEqual(cache.preferences(for: hostA), .empty)
+    }
 }

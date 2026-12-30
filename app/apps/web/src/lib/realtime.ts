@@ -34,7 +34,8 @@ import {
 import { invalidateGithubQueries } from "@/lib/github-checks";
 import { pmWorkTasksKeys, type WorkTaskListResponse } from "@/lib/pm-work-tasks";
 import { useBotConversationStopStore } from "@/stores/bot-conversation-stop";
-import { purgePersistedComposerDrafts } from "@/stores/composer";
+import { useBotDraftStore } from "@/stores/bot-drafts";
+import { discardPersistedComposerDrafts, purgePersistedComposerDrafts } from "@/stores/composer";
 import {
   getComposerDraftAuthEpoch,
   useComposerDraftAuthEpoch,
@@ -348,14 +349,26 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   let projectionRetryDelay = 500;
   const limitedTurns = new Map<string, string>();
 
+  type IdentityState = "unverified" | "known" | "unknown" | "invalid";
   const identity = client.draftIdentity;
   let identityRequest: AbortController | undefined;
   let retryIdentity = false;
+  let identityState: IdentityState =
+    identity && conn().draftScope && conn().draftScope?.origin === identity.origin
+      ? "known"
+      : "unverified";
+  let knownHostInstanceId: string | null = null;
+  let knownUnknownFingerprint: string | null = null;
 
   const suspendDrafts = () => {
     identityRequest?.abort();
     retryIdentity = false;
     useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
+  };
+
+  const purgeIdentityDrafts = () => {
+    purgePersistedComposerDrafts();
+    useBotDraftStore.getState().purgeAll();
   };
 
   const verifyDrafts = async (expectedInstance?: string) => {
@@ -391,10 +404,52 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         retryIdentity = true;
         return;
       }
-      if (!verified || verified.scope.origin !== identity.origin) {
-        purgePersistedComposerDrafts();
+      if (!verified) {
+        identityState = "invalid";
+        knownHostInstanceId = null;
+        knownUnknownFingerprint = null;
+        purgeIdentityDrafts();
         useConnectionStore.setState({ checkingDrafts: false });
         return;
+      }
+      if ("unknown" in verified) {
+        const instanceChanged =
+          knownHostInstanceId !== null && knownHostInstanceId !== verified.instanceId;
+        const fingerprintChanged =
+          knownUnknownFingerprint !== null && knownUnknownFingerprint !== verified.fingerprint;
+        const shouldPurge =
+          identityState === "known" ||
+          identityState === "invalid" ||
+          instanceChanged ||
+          fingerprintChanged;
+        identityState = "unknown";
+        knownHostInstanceId = verified.instanceId;
+        knownUnknownFingerprint = verified.fingerprint;
+        if (shouldPurge) {
+          purgeIdentityDrafts();
+        } else {
+          discardPersistedComposerDrafts();
+        }
+        useConnectionStore.setState({
+          hostInstanceId: verified.instanceId,
+          checkingDrafts: false,
+        });
+        return;
+      }
+      if (verified.scope.origin !== identity.origin) {
+        identityState = "invalid";
+        knownHostInstanceId = null;
+        knownUnknownFingerprint = null;
+        purgeIdentityDrafts();
+        useConnectionStore.setState({ checkingDrafts: false });
+        return;
+      }
+      const mustPurge = identityState === "unknown" || identityState === "invalid";
+      identityState = "known";
+      knownHostInstanceId = verified.instanceId;
+      knownUnknownFingerprint = null;
+      if (mustPurge) {
+        purgeIdentityDrafts();
       }
       useConnectionStore.setState({
         draftScope: verified.scope,
@@ -415,7 +470,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   if (identity) {
     if (conn().draftScope && conn().draftScope?.origin !== identity.origin) {
-      purgePersistedComposerDrafts();
+      purgeIdentityDrafts();
     }
     useConnectionStore.setState({ auth: "unknown", draftScope: null, checkingDrafts: true });
   }
@@ -423,10 +478,17 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     if (!identity || stopped) return;
     if (next.auth !== "ok" || next.hostOriginExpired) {
       identityRequest?.abort();
+      if (next.auth === "unauthorized") {
+        identityState = "unverified";
+        knownHostInstanceId = null;
+        knownUnknownFingerprint = null;
+      }
       return;
     }
     if (restartInProgress) return;
-    const hostChanged = next.hostInstanceId !== prev.hostInstanceId && next.hostInstanceId !== null;
+    const priorHost = prev.hostInstanceId ?? knownHostInstanceId;
+    const hostChanged =
+      priorHost !== null && next.hostInstanceId !== null && next.hostInstanceId !== priorHost;
     const recovered =
       next.lastHealthyAt !== prev.lastHealthyAt && (prev.disconnected || retryIdentity);
     if ((hostChanged && next.draftScope === prev.draftScope) || recovered) {

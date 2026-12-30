@@ -505,25 +505,48 @@ pub fn purge_session_batch_on_conn(
     cap: usize,
     now_ms: i64,
 ) -> Result<(usize, bool), DbError> {
-    let indexed = conn.execute(
+    let has_bigram = af_desk_db_core::has_bigram_index_on_conn(conn)?;
+    let mut del_search_stmt = conn.prepare(
         "DELETE FROM item_search
-         WHERE rowid IN (SELECT rowid FROM item_search WHERE session_id = ?1 LIMIT ?2)",
-        params![session_id, cap as i64],
+         WHERE rowid IN (SELECT rowid FROM item_search WHERE session_id = ?1 LIMIT ?2)
+         RETURNING item_id",
     )?;
-    if indexed > 0 {
-        return Ok((indexed, false));
+    let deleted_search = del_search_stmt
+        .query_map(params![session_id, cap as i64], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(del_search_stmt);
+    if !deleted_search.is_empty() {
+        if has_bigram {
+            let mut item_rowid_stmt = conn.prepare_cached(
+                "SELECT rowid FROM items WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+            )?;
+            for item_id in &deleted_search {
+                if let Some(rowid) = item_rowid_stmt
+                    .query_row(params![session_id, item_id], |r| r.get::<_, i64>(0))
+                    .optional()?
+                {
+                    af_desk_db_core::delete_bigram_row_on_conn(conn, rowid)?;
+                }
+            }
+        }
+        return Ok((deleted_search.len(), false));
     }
     let mut stmt = conn.prepare(
         "DELETE FROM items
          WHERE rowid IN (SELECT rowid FROM items WHERE session_id = ?1 LIMIT ?2)
-         RETURNING id",
+         RETURNING rowid, id",
     )?;
-    let deleted_ids = stmt
-        .query_map(params![session_id, cap as i64], |r| r.get::<_, String>(0))?
+    let deleted_items = stmt
+        .query_map(params![session_id, cap as i64], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
-    let deleted = deleted_ids.len();
-    for item_id in &deleted_ids {
+    let deleted = deleted_items.len();
+    for (item_rowid, item_id) in &deleted_items {
+        if has_bigram {
+            af_desk_db_core::delete_bigram_row_on_conn(conn, *item_rowid)?;
+        }
         conn.execute(
             "DELETE FROM tool_output_blobs
              WHERE owner_kind = 'item' AND owner_id = ?1

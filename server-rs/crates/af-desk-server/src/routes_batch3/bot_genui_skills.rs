@@ -936,8 +936,11 @@ impl HostTextOnlyModelExecutor {
                     Box::pin(async move { launch(command).await })
                 }
             });
+            let disabled_providers =
+                af_desk_db::settings::disabled_providers_from_settings(&one_shot_settings);
             let handles = TurnHandles {
                 provider_label: &pid,
+                disabled_providers: &disabled_providers,
                 heartbeat_interval,
                 usage_sink: None,
                 file_sink: None,

@@ -5,15 +5,16 @@ use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::theme::{ThemePalette, nara_layout, space};
 use crate::ui_components::nara::{
     ConversationFilter, FilterCapsuleCounts, HostPressureKind, HostResourcesSnapshot, NaraAskCard,
-    NaraCalItem, NaraDisplayLang, NaraDockPanel, NaraFlowStep, NaraFormRow, NaraHead, NaraHistRow,
-    NaraInputBar, NaraMessage, NaraNote, NaraNumCard, NaraOutputTile, NaraPartId, NaraPickMenu,
-    NaraPipSpec, NaraRow, NaraRunLine, NaraSentRow, NaraSheet, NaraShellFrame, NaraSiftCard,
-    NaraStopControl, NaraViewFrame, PartState, RowState, RunningServerItem, ServerSourceKind,
-    host_resource_notice_copy, nara_ask, nara_cal, nara_dock, nara_filter_capsule_grid, nara_flow,
-    nara_form, nara_head, nara_hist, nara_host_notice_bar, nara_host_notice_box, nara_input,
-    nara_msg, nara_note, nara_num, nara_out, nara_pick, nara_row, nara_rstack_with_pip, nara_run,
+    NaraCalItem, NaraConnectionLineState, NaraDisplayLang, NaraDockPanel, NaraFlowStep,
+    NaraFormRow, NaraHead, NaraHistRow, NaraInputBar, NaraMessage, NaraNote, NaraNumCard,
+    NaraOutputTile, NaraPartId, NaraPickMenu, NaraPipSpec, NaraRow, NaraRunLine, NaraSentRow,
+    NaraSheet, NaraShellFrame, NaraSiftCard, NaraStopControl, NaraViewFrame, PartState, RowState,
+    RunningServerItem, ServerSourceKind, host_resource_notice_copy, nara_ask, nara_cal,
+    nara_connection_line_for_lang, nara_dock, nara_filter_capsule_grid, nara_flow, nara_form,
+    nara_head, nara_hist, nara_host_notice_bar, nara_host_notice_box, nara_input, nara_msg,
+    nara_note, nara_num, nara_out, nara_pick, nara_row, nara_rstack_with_pip, nara_run,
     nara_running_servers_section, nara_sent, nara_sheet, nara_shell, nara_sift, nara_stop,
-    nara_view,
+    nara_thread_dock, nara_toggle_switch, nara_view,
 };
 
 const PARTS_SOURCES: &[&str] = &[
@@ -122,6 +123,40 @@ fn build_parts_showcase(
             palette,
         )
         .h(px(nara_layout::HOST_BAR_HEIGHT_PX + space::S7U));
+        let conn_line_state = match state {
+            PartState::Waiting | PartState::Running => NaraConnectionLineState::Reconnecting {
+                host_name: Some("이 Mac".into()),
+                received_until: Some("10:12:00".into()),
+            },
+            _ => NaraConnectionLineState::Disconnected {
+                received_until: Some("10:12:00".into()),
+                reconnect_label: "다시 연결".into(),
+            },
+        };
+        let conn_line_demo =
+            nara_connection_line_for_lang(&conn_line_state, NaraDisplayLang::Ko, palette, None);
+        let switch_demo = div()
+            .flex()
+            .items_center()
+            .gap(px(space::S2U))
+            .child(nara_toggle_switch(
+                "gallery-nara-pin-on",
+                true,
+                true,
+                palette,
+            ))
+            .child(nara_toggle_switch(
+                "gallery-nara-pin-off",
+                false,
+                false,
+                palette,
+            ));
+        let dock_demo = nara_thread_dock(
+            div().child("스레드 도크").into_any_element(),
+            nara_layout::THREAD_DOCK_WIDTH_MIN_PX,
+            palette,
+        )
+        .h(px(nara_layout::HOST_BAR_HEIGHT_PX + space::S6U));
         let steps = [
             NaraFlowStep {
                 label: "준비".into(),
@@ -350,6 +385,9 @@ fn build_parts_showcase(
                 },
                 palette,
             ))
+            .child(conn_line_demo)
+            .child(switch_demo)
+            .child(dock_demo)
             .child(nara_stop(
                 NaraStopControl {
                     scope_label: "이 작업".into(),

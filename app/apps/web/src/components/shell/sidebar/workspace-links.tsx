@@ -1,13 +1,12 @@
 import { Link } from "@tanstack/react-router";
 import {
-  Bell,
   Calendar,
+  Inbox,
   Layers,
   Link2,
   type LucideIcon,
   MessagesSquare,
   Search,
-  ShieldCheck,
   Sparkles,
   SquarePen,
   Users,
@@ -16,7 +15,7 @@ import type { ReactNode } from "react";
 import { isImeComposingEvent } from "@/components/af/af-task-navigation";
 import { Hotkey } from "@/components/common/bits";
 import { useI18n } from "@/lib/i18n";
-import { formatCombo, shortcut } from "@/lib/shortcuts";
+import { formatCombo, formatComboParts, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { Logo } from "../logo";
 import { NavRow } from "./nav-row";
@@ -28,7 +27,6 @@ export function SidebarBrand({
   children?: ReactNode;
   isDrawer?: boolean;
 }) {
-  const { t } = useI18n();
   return (
     <div
       className={cn(
@@ -40,14 +38,6 @@ export function SidebarBrand({
       <span className="min-w-0 flex-1 truncate text-[length:var(--t-title)] leading-tight font-semibold tracking-[-0.02em] text-foreground">
         Nara
       </span>
-      <Link
-        to="/inbox"
-        aria-label={t("nav.notifications")}
-        data-testid="sidebar-notifications-btn"
-        className="grid size-8 shrink-0 place-items-center rounded-[var(--r-md)] text-[var(--fg3)] outline-none transition-colors hover:bg-[var(--hov)] hover:text-[var(--fg)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-solid focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] pointer-coarse:size-11"
-      >
-        <Bell className="size-4" />
-      </Link>
       {children}
     </div>
   );
@@ -58,11 +48,13 @@ export function SidebarFilter({
   setFilter,
   hideShortcut = false,
   onBlurEmpty,
+  inputRef,
 }: {
   filter: string;
   setFilter: (value: string) => void;
   hideShortcut?: boolean;
   onBlurEmpty?: () => void;
+  inputRef?: (node: HTMLInputElement | null) => void;
 }) {
   const { t } = useI18n();
   return (
@@ -71,6 +63,7 @@ export function SidebarFilter({
         <Search className="size-4" />
       </span>
       <input
+        ref={inputRef}
         type="search"
         data-testid="sidebar-filter-input"
         className="min-w-0 flex-1 self-stretch border-0 bg-transparent pr-2 text-[length:var(--t-ui)] shadow-none caret-[var(--fg)] outline-none"
@@ -186,16 +179,18 @@ export function WorkspaceLinks({ totalConfirmCount = 0 }: { totalConfirmCount?: 
       icon: <WorkspaceIcon icon={Search} />,
       label: t("nav.search"),
       testId: "sidebar-search-btn",
+      hotkey: formatComboParts(shortcut("palette").combo).join(" "),
     },
     {
       to: "/inbox",
-      icon: <WorkspaceIcon icon={ShieldCheck} data-testid="sidebar-inbox" />,
+      icon: <WorkspaceIcon icon={Inbox} data-testid="sidebar-inbox" />,
       label: t("nav.inbox"),
       testId: undefined,
+      hotkey: undefined,
     },
   ] as const;
 
-  return entries.map(({ to, icon, label, testId }) => (
+  return entries.map(({ to, icon, label, testId, ...rest }) => (
     <NavRow
       key={to}
       href={to}
@@ -206,6 +201,14 @@ export function WorkspaceLinks({ totalConfirmCount = 0 }: { totalConfirmCount?: 
         {icon}
       </span>
       <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
+      {"hotkey" in rest && rest.hotkey && (
+        <span
+          aria-hidden="true"
+          className="ml-auto shrink-0 font-mono text-[length:var(--t-2xs)] tracking-wider text-[var(--fg4)] max-md:hidden pointer-coarse:hidden"
+        >
+          {rest.hotkey}
+        </span>
+      )}
       {to === "/inbox" && totalConfirmCount > 0 && (
         <span
           data-testid="sidebar-inbox-total-badge"

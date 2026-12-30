@@ -4,9 +4,8 @@ use super::{card_panel, gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::selectable_text::{
     ChatTextSelection, SelectableText, context_menu_container, context_menu_danger_item,
-    context_menu_disabled_item, context_menu_divider, context_menu_header, context_menu_human_item,
-    context_menu_item, context_menu_section_label, context_menu_toggle_item, make_block_id,
-    render_copy_chip,
+    context_menu_disabled_item, context_menu_divider, context_menu_human_item, context_menu_item,
+    context_menu_section_label, context_menu_toggle_item, make_block_id, render_copy_chip,
 };
 use crate::theme::{ThemePalette, space};
 
@@ -18,7 +17,7 @@ const LONG_MENU_REASON: &str =
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SelectableText, SOURCES;
     "typical", Typical, typical, || sv(&[SAMPLE_PROSE, "✓ 복사됨", "복사"]), None;
-    "dense", Dense, dense, || sv(&["메시지 작업", "후속 작업", "작업 중 삭제 불가"]), None;
+    "dense", Dense, dense, || sv(&["선택 영역", "후속 작업", "작업 중 삭제 불가"]), None;
     "long-text", LongText, long_text, || sv(&[LONG_PROSE, LONG_MENU_REASON]), None;
 );
 
@@ -79,7 +78,6 @@ fn build_view(
         if show_menu {
             let menu = context_menu_container("gallery-ctx-menu", palette)
                 .flex_shrink_0()
-                .child(context_menu_header("메시지 작업", Some("msg-01"), palette))
                 .child(context_menu_section_label("선택 영역", palette))
                 .child(context_menu_item(
                     "ctx-copy",

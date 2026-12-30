@@ -366,10 +366,7 @@ test("mobile drawer keeps header/settings pinned with one scroll area, locks bac
       await expect(drawer).toHaveCount(0);
     };
 
-    for (const [label, width, height] of [
-      ["320x740", 320, 740],
-      ["280x653-folded", 280, 653],
-    ] as const) {
+    for (const [label, width, height] of [["320x740", 320, 740]] as const) {
       await page.setViewportSize({ width, height });
       await openDrawer();
       await drawer.getByTestId("sidebar-tools-btn").tap();

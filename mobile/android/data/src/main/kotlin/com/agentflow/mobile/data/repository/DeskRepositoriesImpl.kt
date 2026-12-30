@@ -11,12 +11,14 @@ import com.agentflow.mobile.core.model.ApprovalLifecycleState
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.ApprovalReadFailureKind
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.HostSessionKey
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.TextFidelity
 import com.agentflow.mobile.core.model.runSuspendCatching
 import com.agentflow.mobile.core.model.toSessionKey
@@ -76,14 +78,17 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.SerializationException
+import retrofit2.Response
 
 internal class SharedSnapshotFetcher<K : Any, C, V>(
     private val workScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
     private val maxCacheEntries: Int = MAX_ETAG_CACHE_ENTRIES,
+    private val maxCacheBytes: Long = Long.MAX_VALUE,
 ) {
-    private class CachedEntry<C>(
+    class CachedEntry<C>(
         val etag: String,
         val value: C,
+        val weightBytes: Long,
     )
 
     private class Flight<K : Any, V>(
@@ -122,13 +127,20 @@ internal class SharedSnapshotFetcher<K : Any, C, V>(
         etagCache[key]?.value
     }
 
-    fun storeEtag(key: K, expectedEpoch: Long, etag: String, value: C) {
+    fun readCachedEntry(key: K, expectedEpoch: Long): CachedEntry<C>? = synchronized(lock) {
+        if (currentEpoch != expectedEpoch) return@synchronized null
+        etagCache[key]
+    }
+
+    fun storeEtag(key: K, expectedEpoch: Long, etag: String, value: C, weightBytes: Long = 0L) {
         val cleanEtag = etag.trim()
         if (cleanEtag.isEmpty()) return
         synchronized(lock) {
             if (currentEpoch != expectedEpoch) return
-            etagCache[key] = CachedEntry(etag = cleanEtag, value = value)
-            while (etagCache.size > maxCacheEntries) {
+            etagCache.remove(key)
+            if (weightBytes > maxCacheBytes) return
+            etagCache[key] = CachedEntry(etag = cleanEtag, value = value, weightBytes = weightBytes)
+            while (etagCache.size > maxCacheEntries || etagCache.values.sumOf { it.weightBytes } > maxCacheBytes) {
                 val eldest = etagCache.entries.iterator()
                 if (!eldest.hasNext()) break
                 eldest.next()
@@ -230,6 +242,50 @@ internal class SharedSnapshotFetcher<K : Any, C, V>(
     companion object {
         const val MAX_ETAG_CACHE_ENTRIES: Int = 4
     }
+}
+
+@Singleton
+class SessionDetailCache @Inject constructor(private val registry: ActiveHostRegistry) {
+    internal data class Key(val binding: HostBinding, val sessionId: String)
+
+    internal val details = SharedSnapshotFetcher<Key, ProjectSessionDetail, Unit>(maxCacheBytes = MAX_DETAIL_BYTES)
+    internal val cardStates = SharedSnapshotFetcher<HostBinding, Map<String, CardState>, Unit>(maxCacheEntries = 1)
+
+    init {
+        registry.addInvalidationListener {
+            details.invalidate()
+            cardStates.invalidate()
+        }
+    }
+
+    internal fun binding(): HostBinding? = registry.snapshot()?.binding
+
+    companion object {
+        const val MAX_DETAIL_BYTES: Long = 16L * 1024L * 1024L
+    }
+}
+
+internal suspend fun <K : Any, D, C> SharedSnapshotFetcher<K, C, Unit>.revalidate(
+    key: K?,
+    fetch: suspend () -> Response<D>,
+    fetchIfNoneMatch: suspend (String) -> Response<D>,
+    weigh: (Response<D>) -> Long = { 0L },
+    decode: (Response<D>) -> C,
+): C {
+    if (key == null) return decode(fetch())
+    val epoch = currentEpoch()
+    val cached = readCachedEntry(key, epoch)
+    val first = if (cached == null) fetch() else fetchIfNoneMatch(cached.etag)
+    val notModified = cached != null && first.code() == 304
+    if (cached != null && notModified && currentEpoch() == epoch) return cached.value
+    val response = if (notModified) fetch() else first
+    val etag = response.headers()["ETag"]?.takeIf {
+        it.isNotBlank() && response.isSuccessful && !response.raw().cacheControl.noStore
+    }
+    if (etag == null) clearEtagEntry(key)
+    val value = decode(response)
+    if (etag != null) storeEtag(key, epoch, etag, value, weigh(response))
+    return value
 }
 
 @Singleton
@@ -564,6 +620,15 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     followupsEnabled = snapBody.settings?.followups?.enabled ?: true,
                     followupsSendOnClick = snapBody.settings?.followups?.sendOnClick ?: false,
                     favoriteModels = snapBody.settings?.models?.favorites.orEmpty().mapNotNull(::favoriteModelOf).toSet(),
+                    modelPreferences = com.agentflow.mobile.core.model.ModelPreferences(
+                        hidden = snapBody.settings?.models?.hidden.orEmpty().entries
+                            .mapNotNull { (provider, ids) ->
+                                val cleanProvider = provider.trim().lowercase()
+                                val cleanIds = ids.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                                if (cleanProvider.isEmpty() || cleanIds.isEmpty()) null else cleanProvider to cleanIds
+                            }
+                            .toMap(),
+                    ),
                     approvalFeedState = approvalFeedState,
                     parallelReviewAvailable = parallelReviewAvailable,
                     sideChatAvailable = sideChatAvailable,

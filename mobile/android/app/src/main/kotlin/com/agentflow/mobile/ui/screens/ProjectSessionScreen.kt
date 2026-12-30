@@ -1543,6 +1543,7 @@ fun ProjectSessionScreen(
                 voiceContext = listOf(session?.projectId, scope),
                 currentModel = session?.model,
                 currentProvider = session?.provider,
+                currentAccountId = session?.accountId,
                 selectedModel = state.selectedModel,
                 currentServiceTier = session?.serviceTier,
                 showModelPicker = true,

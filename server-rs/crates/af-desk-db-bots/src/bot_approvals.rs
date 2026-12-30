@@ -1109,6 +1109,7 @@ impl BotsDb<'_> {
                          WHERE session_id = ?1 AND id = ?2 AND kind = 'user_question'",
                         params![sid, item_id, item_status, updated_item_data, now],
                     )?;
+                    (self.deps.sync_item_search_by_id)(&tx, sid, &item_id)?;
                     append_event_on_conn(
                         tx,
                         Some(sid),
@@ -1289,6 +1290,7 @@ impl BotsDb<'_> {
              VALUES (?1, ?2, ?3, ?4, ?5, 'user_question', 'in_progress', ?6, ?7, ?7)",
             params![sid, item_id, thread_id, tid, next_pos, item_data_str, now],
         )?;
+        (self.deps.sync_item_search_by_id)(&tx, sid, &item_id)?;
         tx.execute(
             "INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, project_id, session_id, thread_id, item_id, request_id, attempts, created_at, updated_at) \
              VALUES (?1, 'question', 'open', 'high', 'needs_you', ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9)",

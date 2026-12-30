@@ -40,6 +40,62 @@ public struct ModelServiceTier: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+public struct ModelPreferences: Hashable, Sendable {
+    public static let empty = ModelPreferences()
+
+    public let hidden: [String: [String]]
+
+    public init(hidden: [String: [String]] = [:]) {
+        self.hidden = hidden
+    }
+
+    public func filteringHiddenModels(
+        in models: [ComposerModel],
+        selected: ComposerModel? = nil,
+        currentModel: String? = nil,
+        currentProvider: String? = nil,
+        currentAccountId: String? = nil
+    ) -> [ComposerModel] {
+        guard !hidden.isEmpty, !models.isEmpty else { return models }
+        var normalizedHidden: [String: Set<String>] = [:]
+        for (provider, ids) in hidden {
+            let key = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { continue }
+            let cleanIds = ids
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+            if !cleanIds.isEmpty {
+                normalizedHidden[key, default: []].formUnion(cleanIds)
+            }
+        }
+        let cleanCurrentModel = currentModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCurrentProvider = currentProvider?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCurrentAccount = currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selectedProvider = selected?.provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        return models.filter { option in
+            let providerKey = option.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let modelKey = option.model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard let hiddenIds = normalizedHidden[providerKey], hiddenIds.contains(modelKey) else {
+                return true
+            }
+            if let selected, !selected.isDefaultReset,
+               selected.accountId == option.accountId,
+               selected.model.caseInsensitiveCompare(option.model) == .orderedSame,
+               selectedProvider.map({ $0.isEmpty || option.provider.caseInsensitiveCompare($0) == .orderedSame }) ?? true {
+                return true
+            }
+            if let cleanCurrentModel, !cleanCurrentModel.isEmpty,
+               (option.model.caseInsensitiveCompare(cleanCurrentModel) == .orderedSame ||
+                option.label.caseInsensitiveCompare(cleanCurrentModel) == .orderedSame),
+               cleanCurrentProvider.map({ $0.isEmpty || option.provider.caseInsensitiveCompare($0) == .orderedSame }) ?? true,
+               cleanCurrentAccount.map({ $0.isEmpty || option.accountId == $0 }) ?? true {
+                return true
+            }
+            return false
+        }
+    }
+}
+
 public struct ComposerModel: Decodable, Hashable, Sendable {
     public static let defaultModelId = "default"
 

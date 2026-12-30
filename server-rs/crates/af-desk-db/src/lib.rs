@@ -74,6 +74,7 @@ mod restart_cut;
 mod role_sessions;
 pub mod room_summary;
 pub mod rooms;
+pub use af_desk_db_core::search_index;
 pub mod self_improvement;
 pub mod session_cli_processes;
 pub mod session_flow;
@@ -421,6 +422,7 @@ impl DeskDb {
                     personal_connections::actions::revoke_pending_personal_actions_on_estop_on_tx,
                 expire_pending_session_tool_approvals_on_estop:
                     expire_pending_session_tool_approvals_on_estop_adapter,
+                sync_item_search_by_id: write_sessions::sync_item_search_by_id_on_conn,
                 verify_connector_owner: personal_connections::verify_connector_owner,
                 protected_login_dirs: self.protected_login_dirs,
             },

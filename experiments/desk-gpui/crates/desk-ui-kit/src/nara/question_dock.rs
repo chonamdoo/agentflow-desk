@@ -3,14 +3,14 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Div, ElementId, FontWeight, Hsla, InteractiveElement, MouseButton, ParentElement,
-    ScrollHandle, Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
-    rgb, rgba,
+    ScrollHandle, ScrollWheelEvent, Stateful, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder, px, rgb, rgba,
 };
 use serde_json::Value;
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    ThemeMode, ThemePalette, border, component_size, nara_layout, opacity, radius, space,
+    ThemeMode, ThemePalette, border, component_size, dim, nara_layout, opacity, radius, space,
     type_scale,
 };
 
@@ -753,15 +753,42 @@ pub fn classify_respond_close(
     }
 }
 
+pub fn question_dock_max_card_height_px(window_height: f32) -> f32 {
+    if !window_height.is_finite() || window_height <= 0.0 {
+        return nara_layout::QUESTION_DOCK_MAX_HEIGHT_PX;
+    }
+    if window_height <= nara_layout::LANDSCAPE_COMPACT_MAX_HEIGHT_PX {
+        let reserved = nara_layout::HEADER_HEIGHT_PX
+            + nara_layout::CONNECTION_LINE_HEIGHT_PX
+            + component_size::COMPOSER_MIN_HEIGHT
+            + space::S7U;
+        return (window_height - reserved)
+            .min(nara_layout::QUESTION_DOCK_SHORT_MAX_HEIGHT_PX)
+            .max(nara_layout::QUESTION_DOCK_COLLAPSED_HEIGHT_PX);
+    }
+    (window_height * nara_layout::QUESTION_DOCK_MAX_HEIGHT_RATIO)
+        .min(nara_layout::QUESTION_DOCK_MAX_HEIGHT_PX)
+        .max(nara_layout::QUESTION_DOCK_COLLAPSED_HEIGHT_PX)
+}
+
+pub fn should_stop_scroll_wheel_propagation(scroll: &ScrollHandle, dy: f32) -> bool {
+    let max_h = f32::from(scroll.max_offset().height);
+    if max_h <= 0.0 || dy.abs() <= f32::EPSILON {
+        return false;
+    }
+    let cur_y = f32::from(scroll.offset().y);
+    let prev_y = (cur_y - dy).clamp(-max_h, 0.0);
+    (dy > 0.0 && prev_y < -0.5) || (dy < 0.0 && prev_y > -max_h + 0.5)
+}
+
 pub fn question_dock_max_body_height_px(window_height: f32) -> f32 {
     if !window_height.is_finite() || window_height <= 0.0 {
         return nara_layout::QUESTION_DOCK_MAX_HEIGHT_PX
             - nara_layout::QUESTION_DOCK_HEADER_RESERVE_PX;
     }
     if window_height <= nara_layout::LANDSCAPE_COMPACT_MAX_HEIGHT_PX {
-        let available = (window_height - nara_layout::QUESTION_DOCK_SHORT_CHROME_RESERVE_PX)
-            .min(nara_layout::QUESTION_DOCK_SHORT_MAX_HEIGHT_PX);
-        return (available - nara_layout::QUESTION_DOCK_COMPOSER_MIN_HEIGHT_PX)
+        let card_budget = question_dock_max_card_height_px(window_height);
+        return (card_budget - nara_layout::QUESTION_DOCK_HEADER_RESERVE_PX)
             .max(nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX);
     }
     let card_budget = (window_height * nara_layout::QUESTION_DOCK_MAX_HEIGHT_RATIO)
@@ -909,12 +936,20 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
     let card_focus_for_submit = props.card_focus_handle.cloned();
     let input_focus_for_well = props.input_focus_handle.cloned();
 
+    let card_scroll = props.window_height.is_finite()
+        && props.window_height > 0.0
+        && props.window_height < nara_layout::NARA_COMPACT_MIN_HEIGHT_PX;
+    let action_btn_size = if card_scroll {
+        component_size::CONTROL_SM
+    } else {
+        component_size::CONTROL_MD
+    };
     let submit_label = question_dock_submit_label(current_index, total);
     let on_submit = props.callbacks.on_submit.clone();
     let submit_btn = div()
         .id(ElementId::Name(format!("qdock-submit-{slug}").into()))
         .flex_shrink_0()
-        .min_h(px(component_size::CONTROL_MD))
+        .min_h(px(action_btn_size))
         .px(px(space::S4U))
         .rounded(px(radius::PILL))
         .flex()
@@ -957,7 +992,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
             div()
                 .id(ElementId::Name(format!("qdock-stop-{slug}").into()))
                 .flex_shrink_0()
-                .size(px(component_size::CONTROL_MD))
+                .size(px(action_btn_size))
                 .rounded(px(radius::PILL))
                 .flex()
                 .items_center()
@@ -1044,7 +1079,11 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
             let header = div()
                 .id(ElementId::Name(format!("qdock-header-{slug}").into()))
                 .w_full()
-                .min_h(px(nara_layout::QUESTION_DOCK_ROW_MIN_HEIGHT_PX))
+                .min_h(px(if card_scroll {
+                    component_size::CONTROL_SM
+                } else {
+                    nara_layout::QUESTION_DOCK_ROW_MIN_HEIGHT_PX
+                }))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -1075,6 +1114,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                         true,
                         palette,
                     )
+                    .when(card_scroll, |el| el.size(px(component_size::CONTROL_SM)))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
                         if let Some(fh) = &card_focus_for_collapse {
@@ -1150,9 +1190,17 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                 let option_row = div()
                     .id(ElementId::Name(format!("qdock-opt-{slug}-{opt_ix}").into()))
                     .w_full()
-                    .min_h(px(nara_layout::QUESTION_DOCK_ROW_MIN_HEIGHT_PX))
+                    .min_h(px(if card_scroll {
+                        component_size::CONTROL_SM
+                    } else {
+                        nara_layout::QUESTION_DOCK_ROW_MIN_HEIGHT_PX
+                    }))
                     .px(px(space::S2U))
-                    .py(px(space::S2U))
+                    .py(px(if card_scroll {
+                        space::S0_5U
+                    } else {
+                        space::S2U
+                    }))
                     .rounded(px(radius::MD))
                     .flex()
                     .items_start()
@@ -1202,15 +1250,35 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                 options_col = options_col.child(option_row);
             }
 
-            let mut body_col = div()
-                .id(ElementId::Name(format!("qdock-body-{slug}").into()))
-                .w_full()
-                .max_h(px(max_body_h))
-                .overflow_y_scroll()
-                .track_scroll(props.scroll_handle)
-                .flex()
-                .flex_col()
-                .gap(px(space::S2U))
+            let max_card_height = question_dock_max_card_height_px(props.window_height);
+            let body_col = if card_scroll {
+                div()
+                    .id(ElementId::Name(format!("qdock-body-{slug}").into()))
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1U))
+            } else {
+                let body_scroll = props.scroll_handle.clone();
+                div()
+                    .id(ElementId::Name(format!("qdock-body-{slug}").into()))
+                    .w_full()
+                    .min_h(px(nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX))
+                    .max_h(px(max_body_h))
+                    .overflow_y_scroll()
+                    .track_scroll(props.scroll_handle)
+                    .on_scroll_wheel(move |event: &ScrollWheelEvent, _, cx| {
+                        let dy = f32::from(event.delta.pixel_delta(px(type_scale::LH_BODY)).y);
+                        if should_stop_scroll_wheel_propagation(&body_scroll, dy) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2U))
+            };
+            let mut body_col = body_col
                 .when(current_index == 0, |col| {
                     col.when_some(payload.title.as_ref(), |c, title| {
                         c.child(
@@ -1253,15 +1321,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                         .child(err.clone()),
                 );
             }
-            if props.lock == QuestionDockEditLock::Offline {
-                body_col = body_col.child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .line_height(px(type_scale::LH_XS2))
-                        .text_color(rgb(palette.fg3))
-                        .child(QUESTION_OFFLINE_NOTICE_KO),
-                );
-            } else if props.lock == QuestionDockEditLock::ReadOnly {
+            if props.lock == QuestionDockEditLock::ReadOnly {
                 body_col = body_col.child(
                     div()
                         .text_size(px(type_scale::XS2))
@@ -1275,7 +1335,12 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                 .id(ElementId::Name(format!("qdock-footer-{slug}").into()))
                 .w_full()
                 .flex_shrink_0()
-                .pt(px(space::S1_5U))
+                .when(card_scroll, |el| el.min_h(px(component_size::CONTROL_SM)))
+                .pt(px(if card_scroll {
+                    space::S0_5U
+                } else {
+                    space::S1_5U
+                }))
                 .flex()
                 .items_center()
                 .gap(px(space::S2U))
@@ -1286,6 +1351,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                             ElementId::Name(format!("qdock-prev-{slug}").into()),
                             palette,
                         )
+                        .when(card_scroll, |el| el.min_h(px(component_size::CONTROL_SM)))
                         .on_mouse_down(
                             MouseButton::Left,
                             move |_, window, cx| {
@@ -1315,7 +1381,7 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                 .child(submit_btn);
 
             let fh_card_hit = card_focus_for_card.clone();
-            div()
+            let card_base = div()
                 .id(ElementId::Name(format!("qdock-card-{slug}").into()))
                 .when_some(card_focus_for_card, |el, fh| el.track_focus(&fh))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -1325,41 +1391,92 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
                     }
                 })
                 .w_full()
+                .when(card_scroll, |el| {
+                    el.flex_shrink_0().max_h(px(max_card_height))
+                })
+                .when(!card_scroll, |el| el.flex_shrink())
+                .min_h(px(nara_layout::ZERO_PX))
                 .rounded(px(radius::XL))
                 .bg(rgb(palette.nara_lift()))
                 .px(px(space::S4U))
-                .pt(px(space::S1U))
-                .pb(px(space::S3U))
+                .pt(px(if card_scroll {
+                    space::S0_5U
+                } else {
+                    space::S1U
+                }))
+                .pb(px(if card_scroll { space::S1U } else { space::S3U }))
                 .flex()
                 .flex_col()
-                .gap(px(space::S2U))
-                .child(header)
-                .child(body_col)
-                .when(q.allow_free_text, |el| {
-                    let fh_well = input_focus_for_well.clone();
-                    el.child(
-                        div()
-                            .id(ElementId::Name(format!("qdock-well-{slug}").into()))
-                            .w_full()
-                            .min_h(px(nara_layout::QUESTION_DOCK_COMPOSER_MIN_HEIGHT_PX))
-                            .rounded(px(radius::MD))
-                            .bg(rgb(well_bg))
-                            .px(px(space::S3U))
-                            .py(px(space::S2U))
-                            .when_some(fh_well, |w, fh| {
-                                let fh_click = fh.clone();
-                                w.track_focus(&fh).on_mouse_down(
-                                    MouseButton::Left,
-                                    move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        fh_click.focus(window);
-                                    },
-                                )
+                .gap(px(if card_scroll {
+                    space::S0_5U
+                } else {
+                    space::S2U
+                }))
+                .child(header);
+            let well_el = q.allow_free_text.then(|| {
+                let fh_well = input_focus_for_well.clone();
+                div()
+                    .id(ElementId::Name(format!("qdock-well-{slug}").into()))
+                    .w_full()
+                    .flex_shrink_0()
+                    .min_h(px(nara_layout::QUESTION_DOCK_COMPOSER_MIN_HEIGHT_PX))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(well_bg))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .when_some(fh_well, |w, fh| {
+                        let fh_click = fh.clone();
+                        w.track_focus(&fh)
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
+                                fh_click.focus(window);
                             })
-                            .child(props.composer_input_slot),
-                    )
-                })
-                .child(footer)
+                    })
+                    .child(props.composer_input_slot)
+            });
+            if card_scroll {
+                let region_scroll = props.scroll_handle.clone();
+                let mut scroll_region = div()
+                    .id(ElementId::Name(format!("qdock-scroll-{slug}").into()))
+                    .w_full()
+                    .flex_shrink()
+                    .min_h(px(
+                        nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX + space::S2U
+                    ))
+                    .max_h(px(nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX
+                        + space::S4U
+                        + space::S0_5U))
+                    .overflow_y_scroll()
+                    .track_scroll(props.scroll_handle)
+                    .on_scroll_wheel(move |event: &ScrollWheelEvent, _, cx| {
+                        let dy = f32::from(event.delta.pixel_delta(px(type_scale::LH_BODY)).y);
+                        if should_stop_scroll_wheel_propagation(&region_scroll, dy) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1U))
+                    .child(body_col);
+                if let Some(well) = well_el {
+                    scroll_region = scroll_region.child(well);
+                }
+                card_base.child(scroll_region).child(footer)
+            } else if props.window_height.is_finite()
+                && props.window_height > 0.0
+                && props.window_height < dim::legacy::D600
+            {
+                if let Some(well) = well_el {
+                    body_col = body_col.child(well);
+                }
+                card_base.child(body_col).child(footer)
+            } else {
+                let mut card = card_base.child(body_col);
+                if let Some(well) = well_el {
+                    card = card.child(well);
+                }
+                card.child(footer)
+            }
         }
     } else {
         div().id(ElementId::Name(format!("qdock-empty-{slug}").into()))
@@ -1367,7 +1484,9 @@ pub fn render_question_dock(props: QuestionDockRenderProps<'_>) -> Div {
 
     div()
         .w_full()
-        .flex_shrink_0()
+        .when(card_scroll, |el| el.flex_shrink_0())
+        .when(!card_scroll, |el| el.flex_shrink())
+        .min_h(px(nara_layout::ZERO_PX))
         .flex()
         .flex_col()
         .child(card_section)
@@ -1684,10 +1803,21 @@ mod tests {
     #[test]
     fn short_viewport_caps_body_height_leaving_composer_space() {
         let short = question_dock_max_body_height_px(390.0);
+        let short_card = question_dock_max_card_height_px(380.0);
         let normal = question_dock_max_body_height_px(900.0);
         assert!(short <= nara_layout::QUESTION_DOCK_SHORT_MAX_HEIGHT_PX);
         assert!(short >= nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX);
+        assert!(
+            short_card
+                + component_size::COMPOSER_MIN_HEIGHT
+                + nara_layout::HEADER_HEIGHT_PX
+                + nara_layout::CONNECTION_LINE_HEIGHT_PX
+                + space::S7U
+                <= 380.0,
+            "card {short_card} + chrome + composer must fit inside 380px viewport"
+        );
         assert!(normal > short);
+        assert!(normal >= nara_layout::QUESTION_DOCK_BODY_MIN_HEIGHT_PX * 2.0);
     }
 
     #[test]

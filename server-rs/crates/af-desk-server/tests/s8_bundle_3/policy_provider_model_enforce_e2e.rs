@@ -1662,26 +1662,63 @@ async fn mc_owner_only_allowlist_auto_enroll_on_provider_enable_and_account_defa
 
 #[tokio::test]
 async fn snapshot_and_preflight_match_policy_for_all_execution_slots() {
+    use std::collections::BTreeSet;
+
+    use af_desk_db::KNOWN_PROVIDER_IDS;
+    use af_desk_server::providers::{ReadOnlySupport, SupportedProvider};
     use af_policy::{
         AccountCandidate, AllowlistEntry, AutonomyInput, AutonomyLevel, ElevationGrant,
         ModelResolutionInput, PolicyDecision, PolicyInput, PolicyModelTarget, StopInput,
     };
-    let providers = ["claude", "codex", "agy"];
+    let providers = SupportedProvider::ALL;
+    let active_provider_set: BTreeSet<&str> = providers.iter().map(|p| p.id()).collect();
+    assert_eq!(active_provider_set.len(), providers.len());
+    let retired_providers: BTreeSet<&str> = KNOWN_PROVIDER_IDS
+        .iter()
+        .copied()
+        .filter(|id| !active_provider_set.contains(id))
+        .collect();
+    for retired in &retired_providers {
+        assert!(
+            SupportedProvider::from_id(retired).is_err(),
+            "retired provider must not resolve as active: {retired}"
+        );
+    }
     let model = "matrix-model";
     let account = af_desk_server::policy_shadow::IMPLICIT_DEFAULT_ACCOUNT;
     let allowlist: Vec<_> = providers
         .iter()
         .map(|p| AllowlistEntry {
-            provider: p.to_string(),
+            provider: p.id().to_string(),
             model: model.into(),
             account: account.into(),
         })
         .collect();
-    let fx = ProviderPolicyFx::start_with_settings(DEFAULT_FAKE_SCRIPT, Some(json!({
-        "providers": {"allowlist": allowlist, "defaultModels": {"claude":model,"codex":model,"agy":model}},
-        "autonomy": {"default":"auto","ownerCap":"auto"},
-        "automations":{"enabled":true}
-    }))).await;
+    let default_models: serde_json::Map<String, Value> = providers
+        .iter()
+        .map(|p| (p.id().to_string(), json!(model)))
+        .collect();
+    let expected_surfaces = [
+        ("session", AutonomyLevel::WorkspaceAuto),
+        ("bot", AutonomyLevel::ReadOnly),
+        ("room", AutonomyLevel::ReadOnly),
+        ("automation", AutonomyLevel::Supervised),
+        ("workflow", AutonomyLevel::ReadOnly),
+        ("swarm", AutonomyLevel::ReadOnly),
+    ];
+    let expected_surface_set: BTreeSet<&str> = expected_surfaces
+        .iter()
+        .map(|(surface, _)| *surface)
+        .collect();
+    let fx = ProviderPolicyFx::start_with_settings(
+        DEFAULT_FAKE_SCRIPT,
+        Some(json!({
+            "providers": {"allowlist": allowlist, "defaultModels": default_models},
+            "autonomy": {"default":"auto","ownerCap":"auto"},
+            "automations":{"enabled":true}
+        })),
+    )
+    .await;
     let protected = fx.repo.join(".git");
     let (status, preview) = fx
         .req(
@@ -1725,23 +1762,38 @@ async fn snapshot_and_preflight_match_policy_for_all_execution_slots() {
         let (status, snapshot) = fx.req(Method::GET, "/api/snapshot", None).await;
         assert_eq!(status, StatusCode::OK);
         let matrix = &snapshot["executionMatrix"];
-        assert_eq!(matrix.as_object().expect("matrix").len(), 3);
+        let matrix_obj = matrix.as_object().expect("matrix");
+        let actual_matrix_providers: BTreeSet<&str> =
+            matrix_obj.keys().map(String::as_str).collect();
+        assert_eq!(actual_matrix_providers.len(), matrix_obj.len());
+        for retired in &retired_providers {
+            assert!(
+                !actual_matrix_providers.contains(retired),
+                "retired provider must not appear in executionMatrix: {retired}"
+            );
+        }
+        assert_eq!(
+            actual_matrix_providers, active_provider_set,
+            "executionMatrix providers mismatch"
+        );
         let seq = fx.db().head_seq().expect("read sequence");
         let settings_path = fx.root.join("data/settings.json");
         let settings_before = fs::read(&settings_path).expect("read settings");
-        for provider in providers {
+        for supported in providers {
+            let provider = supported.id();
+            let slots_obj = matrix[provider].as_object().expect("provider slots");
+            let actual_surfaces: BTreeSet<&str> = slots_obj.keys().map(String::as_str).collect();
             assert_eq!(
-                matrix[provider].as_object().expect("provider slots").len(),
-                6
+                actual_surfaces, expected_surface_set,
+                "executionMatrix slots mismatch for {provider}"
             );
-            for (surface, requested) in [
-                ("session", AutonomyLevel::WorkspaceAuto),
-                ("bot", AutonomyLevel::ReadOnly),
-                ("room", AutonomyLevel::ReadOnly),
-                ("automation", AutonomyLevel::Supervised),
-                ("workflow", AutonomyLevel::ReadOnly),
-                ("swarm", AutonomyLevel::ReadOnly),
-            ] {
+            let read_only_supported = match supported.descriptor().capabilities.read_only {
+                ReadOnlySupport::Native => true,
+                ReadOnlySupport::Locked(spec) => {
+                    snapshot["capabilities"]["items"][spec.capability.id()]["state"] == "available"
+                }
+            };
+            for (surface, requested) in expected_surfaces {
                 let model_input = ModelResolutionInput {
                     provider: provider.into(),
                     requested_model: None,
@@ -1754,13 +1806,10 @@ async fn snapshot_and_preflight_match_policy_for_all_execution_slots() {
                     backup_accounts: Vec::new(),
                     backup_switch_enabled: false,
                 };
-                let target = if provider == "agy"
-                    && snapshot["capabilities"]["items"]["providers.agy_read_only"]["state"]
-                        != "available"
-                {
-                    PolicyModelTarget::ProviderWithoutReadOnly(model_input)
-                } else {
+                let target = if read_only_supported {
                     PolicyModelTarget::Provider(model_input)
+                } else {
+                    PolicyModelTarget::ProviderWithoutReadOnly(model_input)
                 };
                 let decision = af_policy::effective_policy(&PolicyInput {
                     stop: StopInput {

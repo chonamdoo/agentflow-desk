@@ -26,6 +26,7 @@ export function EmptyState({
 }) {
   return (
     <div
+      data-empty-state=""
       className={cn(
         "flex flex-col items-center justify-center gap-2.5 p-8 text-center",
         tone &&
@@ -34,6 +35,7 @@ export function EmptyState({
       )}
     >
       <div
+        data-empty-state-icon=""
         className={cn(
           "mb-1 flex items-center justify-center [&_svg]:size-4.5",
           !tone &&
@@ -46,6 +48,7 @@ export function EmptyState({
         {icon}
       </div>
       <p
+        data-empty-state-title=""
         className={cn(
           "text-fg",
           tone
@@ -57,6 +60,7 @@ export function EmptyState({
       </p>
       {children && (
         <div
+          data-empty-state-body=""
           className={cn(
             "text-fg3",
             tone

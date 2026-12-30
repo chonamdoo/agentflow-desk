@@ -5,13 +5,11 @@ import {
   ChevronDown,
   ChevronRight,
   Ellipsis,
-  Link2,
   MessagesSquare,
   Monitor,
   Search,
   Shield,
   ShieldCheck,
-  Square,
 } from "lucide-react";
 import { type ReactNode, type RefObject, useId, useLayoutEffect, useRef, useState } from "react";
 import { Hotkey } from "@/components/common/bits";
@@ -425,7 +423,6 @@ export function BotsUnifiedHeader({
                   openPalette(true, actionsTriggerRef.current);
                 }}
               >
-                <Search aria-hidden="true" />
                 <span className="min-w-0 flex-1">{t("nav.search")}</span>
               </DropdownMenuItem>
               {view === "list" ? (
@@ -483,13 +480,11 @@ export function BotsUnifiedHeader({
                 <>
                   <DropdownMenuItem asChild>
                     <Link to="/settings/$section" params={{ section: "network" }}>
-                      <Monitor aria-hidden="true" />
                       <span className="min-w-0 flex-1">{t("ambient.deviceSettings")}</span>
                     </Link>
                   </DropdownMenuItem>
                   <DropdownMenuItem asChild>
                     <Link to="/channels">
-                      <Link2 aria-hidden="true" />
                       <span className="min-w-0 flex-1">{t("ambient.channelSettings")}</span>
                     </Link>
                   </DropdownMenuItem>
@@ -498,10 +493,10 @@ export function BotsUnifiedHeader({
               <DropdownMenuSeparator />
               <DropdownMenuItem
                 data-testid="ambient-estop-btn"
+                variant="destructive"
                 onSelect={openEstopDialog}
-                className="text-[var(--halt-ink)] max-md:min-h-[var(--sz-control-lg)]"
+                className="max-md:min-h-[var(--sz-control-lg)]"
               >
-                <Square aria-hidden="true" className="size-3 fill-current" />
                 <span>{estopActive ? t("ambient.releaseEstop") : t("ambient.estop")}</span>
               </DropdownMenuItem>
             </DropdownMenuContent>

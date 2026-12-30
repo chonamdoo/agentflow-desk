@@ -1,8 +1,22 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
 use serde_json::{Value, json};
+
+pub fn filter_revoked_network_devices(net: &mut Value, revoked_ids: &HashSet<String>) {
+    if revoked_ids.is_empty() {
+        return;
+    }
+    if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
+        arr.retain(|dev| {
+            dev.get("id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| !revoked_ids.contains(id))
+        });
+    }
+}
 
 pub fn sanitize_network_response(mut net: Value) -> Value {
     if let Some(obj) = net.as_object_mut() {

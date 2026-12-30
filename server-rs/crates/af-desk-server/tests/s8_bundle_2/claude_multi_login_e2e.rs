@@ -692,18 +692,121 @@ async fn claude_multi_account_a_b_restart_concurrent_and_individual_logout() {
         "completed"
     );
 
-    let (st_a_after_logout, _) = http_req(
+    let (_, before_a_fail) =
+        http_req(port2, Method::GET, &format!("/api/sessions/{sid_a}"), None).await;
+    let turns_before_a_fail = before_a_fail["turns"].as_array().unwrap().len();
+    assert_eq!(turns_before_a_fail, 2);
+    let turn_log_before_a_fail = fs::read_to_string(&turn_counter)
+        .expect("turn log before logout reject")
+        .lines()
+        .count();
+
+    for attempt in 0..2 {
+        let (st_a_after_logout, body_a_after_logout) = http_req(
+            port2,
+            Method::POST,
+            &format!("/api/sessions/{sid_a}/messages"),
+            Some(json!({ "text": "A should fail after logout" })),
+        )
+        .await;
+        assert_eq!(
+            st_a_after_logout,
+            StatusCode::CONFLICT,
+            "attempt {attempt}: {body_a_after_logout}"
+        );
+        assert_eq!(
+            body_a_after_logout["error"]["code"], "account_login_required",
+            "attempt {attempt}: {body_a_after_logout}"
+        );
+    }
+    let (_, after_a_reject) =
+        http_req(port2, Method::GET, &format!("/api/sessions/{sid_a}"), None).await;
+    assert_eq!(
+        after_a_reject["turns"].as_array().unwrap().len(),
+        turns_before_a_fail,
+        "rejected sends must create 0 turns"
+    );
+    assert_eq!(
+        fs::read_to_string(&turn_counter)
+            .expect("turn log after logout reject")
+            .lines()
+            .count(),
+        turn_log_before_a_fail,
+        "rejected sends must invoke 0 CLI turns"
+    );
+
+    fs::write(
+        dir_a.join("state.json"),
+        json!({
+            "loggedIn": true,
+            "authMethod": "claude.ai",
+            "apiProvider": "firstParty",
+            "subscriptionType": "pro",
+            "accountUuid": "uuid-a",
+            "email": "alpha@example.test",
+            "orgId": "org-alpha",
+            "configDirectory": dir_a.display().to_string(),
+            "loginExpiresAt": "2099-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .expect("rewrite state a for reauth");
+    let (st_reprobe_a, reprobe_a) = http_req(
+        port2,
+        Method::POST,
+        "/api/provider-accounts/acc-a/probe?refresh=manual",
+        Some(json!({ "refresh": "manual" })),
+    )
+    .await;
+    assert_eq!(st_reprobe_a, StatusCode::OK, "reprobe A: {reprobe_a}");
+    assert_eq!(reprobe_a["ok"], true, "{reprobe_a}");
+    assert_eq!(reprobe_a["status"]["verificationState"], "verified");
+    let (_, after_reauth_a) =
+        http_req(port2, Method::GET, &format!("/api/sessions/{sid_a}"), None).await;
+    assert_eq!(
+        after_reauth_a["turns"].as_array().unwrap().len(),
+        turns_before_a_fail,
+        "reauth must not auto-create or auto-send rejected turns"
+    );
+    assert_eq!(
+        fs::read_to_string(&turn_counter)
+            .expect("turn log after reauth")
+            .lines()
+            .count(),
+        turn_log_before_a_fail,
+        "reauth must trigger 0 auto-resent CLI turns"
+    );
+
+    let (st_a_reauth, send_a_reauth) = http_req(
         port2,
         Method::POST,
         &format!("/api/sessions/{sid_a}/messages"),
-        Some(json!({ "text": "A should fail after logout" })),
+        Some(json!({ "text": "after reauth A" })),
     )
     .await;
-    assert_eq!(st_a_after_logout, StatusCode::OK);
-    let done_a_fail = wait_for_session_turn_done(port2, &sid_a, 3).await;
-    let last_a = done_a_fail["turns"].as_array().unwrap().last().unwrap();
-    assert_eq!(last_a["status"], "failed");
-    assert_eq!(last_a["error"]["code"], "account_login_required");
+    assert_eq!(
+        st_a_reauth,
+        StatusCode::OK,
+        "A after reauth failed: {send_a_reauth}"
+    );
+    let done_a_reauth = wait_for_session_turn_done(port2, &sid_a, 3).await;
+    assert_eq!(
+        done_a_reauth["turns"].as_array().unwrap().last().unwrap()["status"],
+        "completed"
+    );
+    let items_a_reauth = serde_json::to_string(&done_a_reauth["items"]).expect("json a reauth");
+    assert!(
+        items_a_reauth.contains("reply-from-acctA"),
+        "items_a_reauth={items_a_reauth}"
+    );
+    assert_eq!(
+        fs::read_to_string(&turn_counter)
+            .expect("turn log after reauth send")
+            .lines()
+            .count(),
+        turn_log_before_a_fail + 1,
+        "reauth send must run exactly 1 CLI turn without duplicates"
+    );
 
     server2.shutdown();
 }

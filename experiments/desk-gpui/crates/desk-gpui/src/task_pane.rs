@@ -849,6 +849,9 @@ pub struct TaskListPane {
     pub session_pin_purposes: BTreeMap<String, String>,
     known_pinned_session_ids: BTreeSet<String>,
     sidebar_context_menu: Option<SidebarContextMenu>,
+    sidebar_context_menu_focus: FocusHandle,
+    sidebar_context_menu_return_focus: Option<FocusHandle>,
+    sidebar_context_menu_scroll: ScrollHandle,
     on_toggle_session_pin: Option<Arc<dyn Fn(String, bool) + Send + Sync>>,
     pub conversation_filter: ConversationFilter,
     pub unread_session_ids: BTreeSet<String>,
@@ -878,7 +881,8 @@ pub struct TaskListPane {
     callbacks: SidebarCallbacks,
     on_select_health_studio: Option<NavClickHandler>,
     on_open_search: Option<NavClickHandler>,
-    on_open_notifications: Option<NavClickHandler>,
+    on_start_fresh_home: Option<Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
+    on_toggle_sidebar: Option<Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>>,
     on_open_projects: Option<NavClickHandler>,
     search_nav_active: bool,
     on_toggle_stop: Option<NavClickHandler>,
@@ -918,6 +922,9 @@ impl TaskListPane {
             session_pin_purposes: BTreeMap::new(),
             known_pinned_session_ids: BTreeSet::new(),
             sidebar_context_menu: None,
+            sidebar_context_menu_focus: cx.focus_handle(),
+            sidebar_context_menu_return_focus: None,
+            sidebar_context_menu_scroll: ScrollHandle::new(),
             on_toggle_session_pin: None,
             conversation_filter: ConversationFilter::All,
             unread_session_ids: BTreeSet::new(),
@@ -948,7 +955,8 @@ impl TaskListPane {
             callbacks,
             on_select_health_studio: None,
             on_open_search: None,
-            on_open_notifications: None,
+            on_start_fresh_home: None,
+            on_toggle_sidebar: None,
             on_open_projects: None,
             search_nav_active: false,
             on_toggle_stop: None,
@@ -979,8 +987,18 @@ impl TaskListPane {
         self.on_open_search = Some(handler);
     }
 
-    pub fn set_on_open_notifications(&mut self, handler: NavClickHandler) {
-        self.on_open_notifications = Some(handler);
+    pub fn set_on_start_fresh_home(
+        &mut self,
+        handler: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>,
+    ) {
+        self.on_start_fresh_home = Some(handler);
+    }
+
+    pub fn set_on_toggle_sidebar(
+        &mut self,
+        handler: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>,
+    ) {
+        self.on_toggle_sidebar = Some(handler);
     }
 
     pub fn set_on_open_projects(&mut self, handler: NavClickHandler) {
@@ -1016,13 +1034,18 @@ impl TaskListPane {
         session_id: String,
         pinned: bool,
         position: Point<Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sidebar_context_menu_return_focus = window.focused(cx);
+        self.sidebar_context_menu_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         self.sidebar_context_menu = Some(SidebarContextMenu::Session {
             session_id,
             pinned,
             position,
         });
+        self.sidebar_context_menu_focus.focus(window);
         cx.notify();
     }
 
@@ -1030,10 +1053,27 @@ impl TaskListPane {
         &mut self,
         bot_id: String,
         position: Point<Pixels>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sidebar_context_menu_return_focus = window.focused(cx);
+        self.sidebar_context_menu_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         self.sidebar_context_menu = Some(SidebarContextMenu::Bot { bot_id, position });
+        self.sidebar_context_menu_focus.focus(window);
         cx.notify();
+    }
+
+    fn close_sidebar_context_menu(&mut self, window: &mut Window, restore_focus: bool) {
+        self.sidebar_context_menu = None;
+        let ret = self.sidebar_context_menu_return_focus.take();
+        if restore_focus {
+            if let Some(handle) = ret {
+                handle.focus(window);
+            } else {
+                self.focus_handle.focus(window);
+            }
+        }
     }
 
     pub fn set_on_open_update_notice(&mut self, handler: NavClickHandler) {
@@ -1462,10 +1502,10 @@ impl TaskListPane {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         if self.sidebar_context_menu.is_some() && ks.key.as_str() == "escape" {
-            self.sidebar_context_menu = None;
+            self.close_sidebar_context_menu(window, true);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -2043,17 +2083,14 @@ impl TaskListPane {
     pub(crate) fn sidebar_shell(&self) -> gpui::Div {
         let palette = ThemePalette::for_mode(self.theme_mode);
         let brand_header_pad_left = if crate::theme::TRAFFIC_LIGHT_INSET_PX > nara_layout::ZERO_PX {
-            crate::theme::TRAFFIC_LIGHT_INSET_PX + space::S0_5U
+            crate::theme::TRAFFIC_LIGHT_INSET_PX + space::S3_5U
         } else {
             space::S2U
         };
-        let on_notifications = self
-            .on_open_notifications
-            .clone()
-            .unwrap_or_else(|| self.callbacks.on_select_confirm.clone());
-        let has_notifications = self.confirm_count > 0;
-        let bell_btn = div()
-            .id("sidebar-notifications-btn")
+        let on_toggle_sidebar = self.on_toggle_sidebar.clone();
+        let collapse_label = UiCopyKey::ShellSidebarCollapse.text(self.display_lang);
+        let collapse_btn = div()
+            .id("sidebar-collapse-btn")
             .tab_index(0)
             .size(px(component_size::CONTROL_MD))
             .flex_shrink_0()
@@ -2061,31 +2098,23 @@ impl TaskListPane {
             .flex()
             .items_center()
             .justify_center()
-            .relative()
             .cursor_pointer()
             .hover(|s| s.bg(rgba(palette.hov)))
             .focus(|s| s.bg(rgba(palette.sel)))
-            .on_click(move |_, _, _| on_notifications())
-            .child(icon_svg(
-                IconName::Bell,
-                component_size::ICON_MD,
-                Hsla::from(rgb(if has_notifications {
-                    palette.fg2
-                } else {
-                    palette.fg3
-                })),
+            .tooltip(crate::ui_components::build_room_hint_tooltip(
+                collapse_label,
+                palette,
             ))
-            .when(has_notifications, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(space::S2U))
-                        .right(px(space::S2U))
-                        .size(px(space::S1_5U))
-                        .rounded_full()
-                        .bg(rgb(palette.nara_mine())),
-                )
-            });
+            .on_click(move |_, window, cx| {
+                if let Some(handler) = on_toggle_sidebar.as_ref() {
+                    handler(window, cx);
+                }
+            })
+            .child(icon_svg(
+                IconName::PanelLeft,
+                component_size::ICON_MD,
+                Hsla::from(rgb(palette.fg3)),
+            ));
         let brand_header = div()
             .id("sidebar-brand-header")
             .h(px(nara_layout::HEADER_HEIGHT_PX))
@@ -2129,7 +2158,7 @@ impl TaskListPane {
                                     .child("Nara"),
                             ),
                     )
-                    .child(bell_btn),
+                    .child(collapse_btn),
             );
 
         div()
@@ -2139,6 +2168,8 @@ impl TaskListPane {
             .size_full()
             .overflow_hidden()
             .bg(palette.sidebar_bg())
+            .border_r_1()
+            .border_color(rgba(palette.line))
             .child(brand_header)
     }
 
@@ -2286,6 +2317,12 @@ impl TaskListPane {
                 self.callbacks.on_select_schedule.clone(),
             ),
         ];
+        if let Some(on_fresh) = self.on_start_fresh_home.clone() {
+            tool_items.push(crate::ui_components::choice_menu::Entry {
+                label: UiCopyKey::ShellStartFreshHome.text(lang).into(),
+                action: Rc::new(move |window, cx| on_fresh(window, cx)),
+            });
+        }
         if let Some(on_health) = self.on_select_health_studio.clone() {
             tool_items.push(entry(UiCopyKey::ShellHealthStudio.text(lang), on_health));
         }
@@ -2312,12 +2349,13 @@ impl TaskListPane {
             palette,
         };
         let settings_probe = self.layout_probe.clone();
-        let settings = render_primary_sidebar_row(
+        let settings = render_primary_sidebar_row_with_shortcut(
             "sidebar-footer-settings",
             IconName::Settings,
             UiCopyKey::ShellSettings.text(lang),
             settings_active,
             None,
+            Some("⌘ ,"),
             palette,
         )
         .when_some(self.update_notice_version.as_deref(), |el, _version| {
@@ -2431,7 +2469,9 @@ impl TaskListPane {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down));
 
-        if let Some(err) = &self.error_message {
+        if let Some(err) = &self.error_message
+            && (self.connected || crate::banners::is_actionable_connection_error(err))
+        {
             root = root.child(
                 div()
                     .flex_shrink_0()
@@ -2471,23 +2511,25 @@ impl TaskListPane {
             .pt(px(space::S1U))
             .pb(px(space::S2U))
             .child(
-                render_primary_sidebar_row(
+                render_primary_sidebar_row_with_shortcut(
                     "sidebar-nav-new",
-                    IconName::Pencil,
+                    IconName::SquarePen,
                     UiCopyKey::SidebarNewChat.text(lang),
                     false,
                     None,
+                    Some("⌘ N"),
                     palette,
                 )
                 .on_click(move |_, _, _| on_new()),
             )
             .child(
-                render_primary_sidebar_row(
+                render_primary_sidebar_row_with_shortcut(
                     "sidebar-nav-search",
                     IconName::Search,
                     UiCopyKey::SidebarSearch.text(lang),
                     self.search_nav_active,
                     None,
+                    Some("⌘ K"),
                     palette,
                 )
                 .on_click(move |_, _, _| {
@@ -2499,7 +2541,7 @@ impl TaskListPane {
             .child(
                 render_primary_sidebar_row(
                     "sidebar-nav-confirm",
-                    IconName::Shield,
+                    IconName::Inbox,
                     UiCopyKey::ShellConfirm.text(lang),
                     confirm_active,
                     (confirm_count > 0)
@@ -2582,7 +2624,7 @@ impl TaskListPane {
                     .into_any_element()
             };
 
-            let ctx_menu = self.render_sidebar_context_menu(palette, cx);
+            let ctx_menu = self.render_sidebar_context_menu(window, palette, cx);
             return root
                 .child(
                     render_fill_column_clip()
@@ -2741,12 +2783,13 @@ impl TaskListPane {
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.open_session_context_menu(
                                     sid_ctx.clone(),
                                     true,
                                     ev.position,
+                                    window,
                                     cx,
                                 );
                             }),
@@ -2857,6 +2900,7 @@ impl TaskListPane {
         }
 
         let bots_lang = self.display_lang;
+        let on_add_bot_header = on_add_bot.clone();
         flat_nav = flat_nav.child(probe_single_child(
             self.layout_probe.clone(),
             "sidebar-bots-header",
@@ -2866,15 +2910,41 @@ impl TaskListPane {
                 .flex_shrink_0()
                 .mt(px(density.section_top_margin_px))
                 .px(px(space::S2U))
-                .py(px(space::S1U))
+                .py(px(space::S0_5U))
                 .flex()
                 .items_center()
+                .justify_between()
                 .child(
                     div()
                         .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg3))
                         .child(bots_lang.text("봇", "Bots")),
+                )
+                .child(
+                    div()
+                        .id("sidebar-add-bot-btn")
+                        .tab_index(0)
+                        .flex_shrink_0()
+                        .px(px(space::S1_5U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::MD))
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1U))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(palette.hov)).text_color(rgb(palette.fg)))
+                        .focus(|s| s.bg(rgba(palette.sel)).text_color(rgb(palette.fg)))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .on_click(move |_, _, _| on_add_bot_header())
+                        .child(icon_svg(
+                            IconName::Plus,
+                            component_size::ICON_SM,
+                            Hsla::from(rgb(palette.fg3)),
+                        ))
+                        .child(UiCopyKey::ShellNewBot.text(bots_lang)),
                 ),
         ));
 
@@ -2884,7 +2954,7 @@ impl TaskListPane {
             let flush_cell =
                 |cell: AnyElement, rows: &mut Vec<Vec<AnyElement>>, cur: &mut Vec<AnyElement>| {
                     cur.push(cell);
-                    if cur.len() == 3 {
+                    if cur.len() == 4 {
                         rows.push(std::mem::take(cur));
                     }
                 };
@@ -2965,9 +3035,9 @@ impl TaskListPane {
                     .gap(px(space::S1U))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            this.open_bot_context_menu(bot_id_ctx.clone(), ev.position, cx);
+                            this.open_bot_context_menu(bot_id_ctx.clone(), ev.position, window, cx);
                         }),
                     )
                     .on_click(move |_, _, _| on_bot(bot_id.clone()))
@@ -3013,44 +3083,8 @@ impl TaskListPane {
                 };
                 flush_cell(wrapped, &mut bot_grid_rows, &mut current_row);
             }
-            let new_bot_cell = div()
-                .id("sidebar-add-bot-btn")
-                .flex_1()
-                .min_w_0()
-                .py(px(space::S2U))
-                .px(px(space::S1U))
-                .rounded(px(radius::MD))
-                .hover(|s| s.bg(rgba(palette.hov)))
-                .cursor_pointer()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(space::S1U))
-                .on_click(move |_, _, _| on_add_bot())
-                .child(
-                    div()
-                        .size(px(component_size::CONTROL_MD))
-                        .rounded_full()
-                        .bg(rgb(palette.s2))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon_svg(
-                            IconName::Plus,
-                            component_size::ICON_MD,
-                            Hsla::from(rgb(palette.fg3)),
-                        )),
-                )
-                .child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg2))
-                        .child(bots_lang.text("새 봇", "New bot")),
-                )
-                .into_any_element();
-            flush_cell(new_bot_cell, &mut bot_grid_rows, &mut current_row);
             if !current_row.is_empty() {
-                while current_row.len() < 3 {
+                while current_row.len() < 4 {
                     current_row.push(div().flex_1().min_w_0().into_any_element());
                 }
                 bot_grid_rows.push(current_row);
@@ -3538,12 +3572,13 @@ impl TaskListPane {
                     .when(can_pin, |el| {
                         el.on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.open_session_context_menu(
                                     sid_ctx.clone(),
                                     false,
                                     ev.position,
+                                    window,
                                     cx,
                                 );
                             }),
@@ -3663,7 +3698,7 @@ impl TaskListPane {
             ),
         };
 
-        let ctx_menu = self.render_sidebar_context_menu(palette, cx);
+        let ctx_menu = self.render_sidebar_context_menu(window, palette, cx);
 
         root.child(body).child(footer).children(ctx_menu)
     }
@@ -3672,157 +3707,113 @@ impl TaskListPane {
 impl TaskListPane {
     fn render_sidebar_context_menu(
         &self,
+        window: &Window,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
+    ) -> Option<gpui::AnyElement> {
+        let viewport_h = f32::from(window.viewport_size().height);
         self.sidebar_context_menu.clone().map(|menu| {
             let lang = self.display_lang;
-            let (pos_y, item_el) = match menu {
+            let entity = cx.entity().clone();
+            let (position, item_el) = match menu {
                 SidebarContextMenu::Session {
                     session_id,
                     pinned,
                     position,
                 } => {
-                    let sid = session_id.clone();
-                    let sid_key = session_id;
                     let next_pinned = !pinned;
                     let label = if pinned {
                         lang.text("고정 해제", "Unpin")
                     } else {
                         lang.text("고정하기", "Pin")
                     };
-                    let item = div()
-                        .id("sidebar-session-context-pin")
-                        .w_full()
-                        .px(px(space::S2U))
-                        .py(px(space::S1_5U))
-                        .rounded(px(radius::SM))
-                        .focusable()
-                        .tab_index(0)
-                        .focus(|s| s.bg(rgba(palette.hov)))
-                        .hover(|s| s.bg(rgba(palette.hov)))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2U))
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    let e = entity.clone();
+                    let action: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)> =
+                        std::rc::Rc::new(move |window, cx| {
+                            let sid = session_id.clone();
+                            e.update(cx, |this, cx| {
+                                this.close_sidebar_context_menu(window, true);
+                                this.request_toggle_pin(sid, next_pinned, cx);
+                            });
+                        });
+                    let item = crate::selectable_text::context_menu_item_styled(
+                        "sidebar-session-context-pin",
+                        label,
+                        None,
+                        true,
+                        false,
+                        palette,
+                        action,
+                    )
+                    .track_focus(&self.sidebar_context_menu_focus)
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        if ev.keystroke.key.as_str() == "escape" {
                             cx.stop_propagation();
-                        })
-                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                            match ev.keystroke.key.as_str() {
-                                "enter" | "space" => {
-                                    cx.stop_propagation();
-                                    this.request_toggle_pin(sid_key.clone(), next_pinned, cx);
-                                }
-                                "escape" => {
-                                    cx.stop_propagation();
-                                    this.sidebar_context_menu = None;
-                                    cx.notify();
-                                }
-                                _ => {}
-                            }
-                        }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.request_toggle_pin(sid.clone(), next_pinned, cx);
-                        }))
-                        .child(icon_svg(
-                            IconName::Pin,
-                            space::S3U,
-                            Hsla::from(rgb(palette.fg2)),
-                        ))
-                        .child(label)
-                        .into_any_element();
-                    (position.y, item)
+                            this.close_sidebar_context_menu(window, true);
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element();
+                    (position, item)
                 }
                 SidebarContextMenu::Bot { bot_id, position } => {
-                    let bid = bot_id.clone();
-                    let bid_key = bot_id;
-                    let item = div()
-                        .id("sidebar-bot-context-delete")
-                        .w_full()
-                        .px(px(space::S2U))
-                        .py(px(space::S1_5U))
-                        .rounded(px(radius::SM))
-                        .focusable()
-                        .tab_index(0)
-                        .focus(|s| s.bg(rgba(palette.hov)))
-                        .hover(|s| s.bg(rgba(palette.hov)))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2U))
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.failed))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    let e = entity.clone();
+                    let action: std::rc::Rc<dyn Fn(&mut Window, &mut gpui::App)> =
+                        std::rc::Rc::new(move |window, cx| {
+                            let bid = bot_id.clone();
+                            e.update(cx, |this, cx| {
+                                this.close_sidebar_context_menu(window, true);
+                                this.handle_bot_delete_click(&bid, cx);
+                            });
+                        });
+                    let item = crate::selectable_text::context_menu_item_styled(
+                        "sidebar-bot-context-delete",
+                        lang.text("봇 삭제", "Delete bot"),
+                        None,
+                        true,
+                        true,
+                        palette,
+                        action,
+                    )
+                    .track_focus(&self.sidebar_context_menu_focus)
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        if ev.keystroke.key.as_str() == "escape" {
                             cx.stop_propagation();
-                        })
-                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                            match ev.keystroke.key.as_str() {
-                                "enter" | "space" => {
-                                    cx.stop_propagation();
-                                    this.sidebar_context_menu = None;
-                                    this.handle_bot_delete_click(&bid_key, cx);
-                                }
-                                "escape" => {
-                                    cx.stop_propagation();
-                                    this.sidebar_context_menu = None;
-                                    cx.notify();
-                                }
-                                _ => {}
-                            }
-                        }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.sidebar_context_menu = None;
-                            this.handle_bot_delete_click(&bid, cx);
-                        }))
-                        .child(icon_svg(
-                            IconName::Trash,
-                            space::S3U,
-                            Hsla::from(rgb(palette.failed)),
-                        ))
-                        .child(lang.text("봇 삭제", "Delete bot"))
-                        .into_any_element();
-                    (position.y, item)
+                            this.close_sidebar_context_menu(window, true);
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element();
+                    (position, item)
                 }
             };
-            div()
-                .id("sidebar-session-context-backdrop")
-                .absolute()
-                .inset_0()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.sidebar_context_menu = None;
-                        cx.notify();
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, _, _, cx| {
-                        this.sidebar_context_menu = None;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .id("sidebar-session-context-menu")
-                        .occlude()
-                        .absolute()
-                        .top(pos_y.min(px(crate::theme::dim::legacy::D540)))
-                        .left(px(space::S2U))
-                        .min_w(px(crate::theme::dim::legacy::D140))
-                        .p(px(space::S1U))
-                        .rounded(px(radius::MD))
-                        .bg(rgb(palette.surface_card))
-                        .border_1()
-                        .border_color(rgba(palette.line2))
-                        .shadow(palette.lift_2())
-                        .child(item_el),
-                )
+            let popover = crate::selectable_text::context_menu_scroll_container(
+                "sidebar-session-context-menu",
+                viewport_h,
+                &self.sidebar_context_menu_scroll,
+                palette,
+            )
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                this.close_sidebar_context_menu(window, false);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key.as_str() == "escape" {
+                    cx.stop_propagation();
+                    this.close_sidebar_context_menu(window, true);
+                    cx.notify();
+                }
+            }))
+            .child(item_el);
+            gpui::deferred(
+                gpui::anchored()
+                    .position(position)
+                    .snap_to_window_with_margin(px(space::S2U))
+                    .child(popover),
+            )
+            .with_priority(1)
+            .into_any_element()
         })
     }
 }
@@ -3922,6 +3913,18 @@ pub(crate) fn render_primary_sidebar_row(
     badge: Option<(String, StatusTone)>,
     palette: &'static ThemePalette,
 ) -> gpui::Stateful<gpui::Div> {
+    render_primary_sidebar_row_with_shortcut(id, icon, label, active, badge, None, palette)
+}
+
+pub(crate) fn render_primary_sidebar_row_with_shortcut(
+    id: &'static str,
+    icon: IconName,
+    label: impl Into<SharedString>,
+    active: bool,
+    badge: Option<(String, StatusTone)>,
+    shortcut: Option<&'static str>,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
     let icon_color = if active {
         rgb(palette.fg)
     } else {
@@ -4009,6 +4012,16 @@ pub(crate) fn render_primary_sidebar_row(
                 })
                 .text_color(count_color)
                 .child(count_text),
+        );
+    } else if let Some(hint) = shortcut {
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg4))
+                .child(hint),
         );
     }
 
@@ -4744,9 +4757,15 @@ fn render_sidebar_project_task_row(
             let is_pinned = is_session_pinned(task.pinned_at.as_deref());
             el.on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    this.open_session_context_menu(sid_ctx.clone(), is_pinned, ev.position, cx);
+                    this.open_session_context_menu(
+                        sid_ctx.clone(),
+                        is_pinned,
+                        ev.position,
+                        window,
+                        cx,
+                    );
                 }),
             )
         })
@@ -5216,12 +5235,13 @@ fn render_task_row(
                 .when_some(pin_meta.clone(), |el, (sid_ctx, is_pinned)| {
                     el.on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             this.open_session_context_menu(
                                 sid_ctx.clone(),
                                 is_pinned,
                                 ev.position,
+                                window,
                                 cx,
                             );
                         }),

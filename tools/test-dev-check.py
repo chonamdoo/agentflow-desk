@@ -2391,6 +2391,7 @@ class GpuiObserveGate(unittest.TestCase):
         cases = [
             ["-p", "desk-gpui", "--test", "settings_pane_layout", "--no-run", "--", "--nocapture"],
             ["-p", "desk-gpui", "--test=settings_pane_layout", "--no-run"],
+            ["-p", "desk-gpui", "--test", "file_read_boundary_real_server_journey", "--no-run"],
             ["-p", "desk-gpui", "--tests"],
             ["-p", "desk-gpui"],
             [],

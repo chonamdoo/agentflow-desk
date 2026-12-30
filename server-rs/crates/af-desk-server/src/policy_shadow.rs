@@ -3094,6 +3094,66 @@ pub fn account_belongs_to_other_provider_on_db(
     account_kind_belongs_to_other_provider(&norm_provider, &kind)
 }
 
+fn is_host_login_alias(norm_provider: &str, id: &str) -> bool {
+    id.eq_ignore_ascii_case("default")
+        || (crate::capability::Capability::for_direct_api_runtime(norm_provider).is_none()
+            && (id.strip_prefix("default:") == Some(norm_provider)
+                || crate::providers::SupportedProvider::from_id(norm_provider)
+                    .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(id))))
+}
+
+fn classify_account_auth_conflict(
+    account: &Value,
+    account_id: &str,
+    norm_provider: &str,
+) -> Option<(&'static str, &'static str)> {
+    let availability =
+        crate::bot_account_gate::check_bot_availability(Some(account), account_id, norm_provider)
+            .ok()?;
+    if matches!(
+        availability,
+        af_desk_db::bot_policy::ExternalBotAvailability::SubscriptionSuspended { .. }
+    ) {
+        return None;
+    }
+    let is_unsupported = account
+        .get("verificationState")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.eq_ignore_ascii_case("unsupported"))
+        || account
+            .get("isolationStatus")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.eq_ignore_ascii_case("unsupported"));
+    if is_unsupported {
+        return Some((
+            "account_multi_login_unsupported",
+            "This account does not support isolated multi-account execution",
+        ));
+    }
+    if !matches!(
+        availability,
+        af_desk_db::bot_policy::ExternalBotAvailability::AuthExpired
+    ) {
+        return None;
+    }
+    let failure_class = account
+        .get("failureClass")
+        .or_else(|| account.get("failure_class"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    match failure_class.as_deref() {
+        Some("account_org_mismatch") => Some((
+            "account_identity_unverified",
+            "This account identity is not verified yet",
+        )),
+        Some("cli_auth_expired" | "auth_required") => Some((
+            "account_login_required",
+            "This account requires login before starting a turn",
+        )),
+        _ => None,
+    }
+}
+
 pub fn is_requested_account_ready_on_db(
     db: &DeskDb,
     requested_provider: &str,
@@ -3119,24 +3179,80 @@ pub fn is_requested_account_ready_on_db(
             Ok(crate::bot_account_gate::usable_account(Some(&account), id, &norm_provider).is_ok())
         }
         Ok(None) => {
-            let is_host_login_alias = id.eq_ignore_ascii_case("default")
-                || (crate::capability::Capability::for_direct_api_runtime(&norm_provider)
-                    .is_none()
-                    && (id.strip_prefix("default:") == Some(norm_provider.as_str())
-                        || crate::providers::SupportedProvider::from_id(&norm_provider)
-                            .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(id))));
-            if is_host_login_alias && let Some(dir) = db.data_dir() {
+            let host_alias = is_host_login_alias(&norm_provider, id);
+            if host_alias && let Some(dir) = db.data_dir() {
                 return Ok(crate::bot_account_gate::ensure_default_account_usable(
                     dir,
                     &norm_provider,
                 )
                 .is_ok());
             }
-            Ok(is_host_login_alias)
+            Ok(host_alias)
         }
         Err(crate::bot_account_gate::AccountGateError::Blocked(_)) => Ok(false),
         Err(crate::bot_account_gate::AccountGateError::Db(err)) => Err(err),
     }
+}
+
+pub fn session_account_auth_conflict_on_db(
+    db: &DeskDb,
+    requested_provider: &str,
+    requested_account: Option<&str>,
+) -> Option<(&'static str, &'static str)> {
+    if crate::capability::misc::resolve_explicit_bool_setting(
+        db.data_dir(),
+        None,
+        "/providers/multiAccountLogin",
+    ) == Some(false)
+    {
+        return None;
+    }
+    let norm_provider = normalize_provider_key(requested_provider);
+    if norm_provider.is_empty() {
+        return None;
+    }
+    let trimmed = requested_account.map(str::trim).filter(|s| !s.is_empty());
+    let (account, account_id) = match trimmed {
+        None => {
+            let dir = db.data_dir()?;
+            let account =
+                crate::bot_account_gate::load_default_account_with_probe(dir, &norm_provider)
+                    .ok()?;
+            let probe_id = crate::bot_account_gate::default_account_probe_id(&norm_provider);
+            (account, probe_id)
+        }
+        Some(id) => match crate::bot_account_gate::load_account_with_probe(db, db.data_dir(), id) {
+            Ok(Some(account)) => (account, id.to_string()),
+            Ok(None) if is_host_login_alias(&norm_provider, id) => {
+                let dir = db.data_dir()?;
+                let account =
+                    crate::bot_account_gate::load_default_account_with_probe(dir, &norm_provider)
+                        .ok()?;
+                let probe_id = crate::bot_account_gate::default_account_probe_id(&norm_provider);
+                (account, probe_id)
+            }
+            Ok(None) | Err(_) => return None,
+        },
+    };
+    classify_account_auth_conflict(&account, &account_id, &norm_provider)
+}
+
+pub fn stop_deny_db_error_for_account(
+    db: &DeskDb,
+    requested_provider: &str,
+    requested_account: Option<&str>,
+    reason: PolicyDenyReason,
+) -> DbError {
+    if reason == PolicyDenyReason::AccountUnavailable
+        && let Some((code, message)) =
+            session_account_auth_conflict_on_db(db, requested_provider, requested_account)
+    {
+        return DbError::Conflict {
+            code,
+            message: message.to_string(),
+        };
+    }
+    stop_deny_db_error(reason)
 }
 
 pub fn account_row_exists(db: &DeskDb, account_id: &str) -> bool {
@@ -3920,6 +4036,185 @@ mod tests {
             )
             .expect("stored foreign sentinel")
         );
+    }
+
+    #[test]
+    fn session_account_auth_conflict_distinguishes_login_mismatch_and_unavailable() {
+        let dir = tempfile_dir::TempDir::new("auth-conflict");
+        let db_path = dir.path.join("agentflow.db");
+        let db = DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        for (id, enabled) in [
+            ("acc-login", true),
+            ("acc-mismatch", true),
+            ("acc-unsupported", true),
+            ("acc-iso-unsupported", true),
+            ("acc-disabled", false),
+            ("acc-archived", true),
+            ("acc-billing", true),
+            ("acc-stale", true),
+        ] {
+            db.create_provider_account(&json!({
+                "id": id,
+                "providerKind": "claude",
+                "label": id,
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "enabled": enabled,
+            }))
+            .expect("create account");
+        }
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE provider_accounts SET archived_at = '2026-12-30T00:00:00Z' WHERE id = 'acc-archived'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("archive account");
+        let probes = json!({
+            "acc-login": {
+                "authState": "needs_login",
+                "verificationState": "needs_login",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 1,
+                "failureClass": "cli_auth_expired",
+            },
+            "acc-mismatch": {
+                "authState": "error",
+                "verificationState": "unverified",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 1,
+                "failureClass": "account_org_mismatch",
+            },
+            "acc-unsupported": {
+                "authState": "needs_login",
+                "verificationState": "unsupported",
+                "isolationStatus": "unsupported",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 1,
+                "failureClass": "cli_auth_expired",
+            },
+            "acc-iso-unsupported": {
+                "authState": "needs_login",
+                "verificationState": "needs_login",
+                "isolationStatus": "unsupported",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 1,
+                "failureClass": "cli_auth_expired",
+            },
+            "acc-disabled": {
+                "authState": "needs_login",
+                "verificationState": "needs_login",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 1,
+                "failureClass": "cli_auth_expired",
+            },
+            "acc-archived": {
+                "authState": "error",
+                "verificationState": "unverified",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 1,
+                "failureClass": "account_org_mismatch",
+            },
+            "acc-billing": {
+                "authState": "error",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 1,
+                "failureClass": "billing_inactive",
+            },
+            "acc-stale": {
+                "authState": "needs_login",
+                "verificationState": "needs_login",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 0,
+                "failureClass": "cli_auth_expired",
+            },
+            "default:claude": {
+                "authState": "needs_login",
+                "verificationState": "needs_login",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 0,
+                "failureClass": "cli_auth_expired",
+            },
+            "default:codex": {
+                "authState": "error",
+                "verificationState": "unverified",
+                "lastCheckedAt": "2026-12-30T00:00:00Z",
+                "authGeneration": 0,
+                "failureClass": "account_org_mismatch",
+            },
+        });
+        std::fs::write(
+            dir.path.join("provider-account-probes.json"),
+            serde_json::to_vec(&probes).expect("encode probes"),
+        )
+        .expect("write probes");
+
+        assert_eq!(
+            super::session_account_auth_conflict_on_db(&db, "claude", Some("acc-login"))
+                .map(|(code, _)| code),
+            Some("account_login_required")
+        );
+        assert_eq!(
+            super::session_account_auth_conflict_on_db(&db, "claude", Some("acc-mismatch"))
+                .map(|(code, _)| code),
+            Some("account_identity_unverified")
+        );
+        for id in ["acc-unsupported", "acc-iso-unsupported"] {
+            assert_eq!(
+                super::session_account_auth_conflict_on_db(&db, "claude", Some(id))
+                    .map(|(code, _)| code),
+                Some("account_multi_login_unsupported"),
+                "id={id}"
+            );
+        }
+        for id in [None, Some("default"), Some("default:claude")] {
+            assert_eq!(
+                super::session_account_auth_conflict_on_db(&db, "claude", id).map(|(code, _)| code),
+                Some("account_login_required"),
+                "host alias={id:?}"
+            );
+        }
+        assert_eq!(
+            super::session_account_auth_conflict_on_db(&db, "codex", None).map(|(code, _)| code),
+            Some("account_identity_unverified")
+        );
+        for id in ["acc-disabled", "acc-archived", "acc-billing", "acc-stale"] {
+            assert_eq!(
+                super::session_account_auth_conflict_on_db(&db, "claude", Some(id)),
+                None,
+                "id={id}"
+            );
+        }
+        assert_eq!(
+            super::session_account_auth_conflict_on_db(&db, "claude", Some("acc-missing")),
+            None
+        );
+        assert_eq!(
+            super::session_account_auth_conflict_on_db(&db, "codex", Some("acc-login")),
+            None
+        );
+
+        std::fs::write(
+            dir.path.join("settings.json"),
+            serde_json::to_vec(&json!({ "providers": { "multiAccountLogin": false } }))
+                .expect("encode settings"),
+        )
+        .expect("write settings");
+        assert_eq!(
+            super::session_account_auth_conflict_on_db(&db, "claude", Some("acc-login")),
+            None
+        );
+        assert_eq!(
+            super::session_account_auth_conflict_on_db(&db, "claude", Some("acc-unsupported")),
+            None
+        );
+        assert_eq!(
+            super::session_account_auth_conflict_on_db(&db, "claude", None),
+            None
+        );
+        let _ = db.close();
     }
 
     mod tempfile_dir {
