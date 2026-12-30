@@ -257,11 +257,10 @@ describe("Direct bot prompt boundaries", () => {
 
   it.each([
     { prompt: "direct request", lock: { checkingDrafts: true } },
-    { prompt: "/pause", lock: { checkingDrafts: true } },
-    { prompt: "/resume", lock: { hostMode: "quarantine" as const } },
-    { prompt: "/pause", lock: { hostMode: "adopting" as const } },
+    { prompt: "follow-up note", lock: { hostMode: "quarantine" as const } },
+    { prompt: "/status", lock: { hostMode: "adopting" as const } },
     { prompt: "/status", lock: { hostMode: "boot-hold" as const } },
-    { prompt: "/resume", lock: { disconnected: true } },
+    { prompt: "offline request", lock: { disconnected: true } },
     { prompt: "/skills", lock: { disconnected: true } },
   ])("blocks $prompt during $lock without consuming the prompt", ({ prompt, lock }) => {
     const { input, submit, form, onRunBot, onToggleBotState } = renderBotPrompt();
@@ -280,12 +279,20 @@ describe("Direct bot prompt boundaries", () => {
   });
 
   it("checks browser connectivity at submit even before the offline event arrives", () => {
-    const { input, form, onToggleBotState } = renderBotPrompt();
-    setComposerText(input, "/pause");
+    const { input, form, onRunBot, onToggleBotState } = renderBotPrompt();
     vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    setComposerText(input, "offline request");
     fireEvent.submit(form);
+    expect(onRunBot).not.toHaveBeenCalled();
     expect(onToggleBotState).not.toHaveBeenCalled();
-    expect(readComposerText(input)).toBe("/pause");
+    expect(readComposerText(input)).toBe("offline request");
+
+    setComposerText(input, "/status");
+    fireEvent.submit(form);
+    expect(onRunBot).not.toHaveBeenCalled();
+    expect(onToggleBotState).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("bot-status-summary-panel")).toBeNull();
+    expect(readComposerText(input)).toBe("/status");
   });
 
   it("hides the prompt and overwrite preview while verifying, then resumes only same-owner work", () => {
