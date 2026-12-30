@@ -651,8 +651,16 @@ data class FollowupsSettingsDto(
 )
 
 @Serializable
+data class CustomModelDto(
+    val id: String = "",
+    val label: String? = null,
+)
+
+@Serializable
 data class ModelsSettingsDto(
     val favorites: List<JsonObject> = emptyList(),
+    val hidden: Map<String, List<String>> = emptyMap(),
+    val custom: Map<String, List<CustomModelDto>> = emptyMap(),
 )
 
 @Serializable
@@ -1286,6 +1294,30 @@ data class UsageReportDto(
     val topSessions: List<UsageSessionRowRefDto> = emptyList(),
     val billing: Map<String, String> = emptyMap(),
     val byDay: List<UsageBucketDto> = emptyList(),
+    val byAccount: List<UsageAccountBucketDto>? = null,
+    val dailyByAccount: List<UsageDailyAccountRowDto>? = null,
+)
+
+@Serializable
+data class UsageAccountBucketDto(
+    val key: String = "",
+    val hostId: String? = null,
+    val provider: String = "",
+    val accountId: String = "",
+    val label: String = "",
+    val accountSource: String? = null,
+    val totals: UsageTotalsDto = UsageTotalsDto(),
+)
+
+@Serializable
+data class UsageDailyAccountRowDto(
+    val date: String = "",
+    val hostId: String? = null,
+    val provider: String = "",
+    val accountId: String = "",
+    val label: String = "",
+    val accountSource: String? = null,
+    val totals: UsageTotalsDto = UsageTotalsDto(),
 )
 
 @Serializable

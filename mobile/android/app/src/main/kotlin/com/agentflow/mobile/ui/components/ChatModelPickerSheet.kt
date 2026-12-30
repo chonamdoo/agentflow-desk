@@ -140,6 +140,8 @@ internal class FavoriteModelsSource(
 
 internal val LocalFavoriteModels = compositionLocalOf<FavoriteModelsSource?> { null }
 
+internal val LocalModelPreferences = compositionLocalOf<com.agentflow.mobile.core.model.ModelPreferences?> { null }
+
 internal class ModelRefreshAction(
     val label: String,
     val busy: Boolean,
@@ -255,6 +257,7 @@ internal fun ChatModelPickerContent(
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
     val favorites = LocalFavoriteModels.current
+    val modelPreferences = LocalModelPreferences.current ?: com.agentflow.mobile.core.model.ModelPreferences.EMPTY
     val onPickerVisibilityChanged = favorites?.onPickerVisibilityChanged
     DisposableEffect(onPickerVisibilityChanged) {
         onPickerVisibilityChanged?.invoke(true)
@@ -273,7 +276,18 @@ internal fun ChatModelPickerContent(
     }
     var query by remember { mutableStateOf("") }
     var pickedTab by remember { mutableStateOf<String?>(null) }
-    val choices = result?.getOrNull().orEmpty()
+    val rawChoices = result?.getOrNull().orEmpty()
+    val choices = remember(rawChoices, modelPreferences, selected, currentModel, currentProvider, currentAccountId) {
+        val withCustom = applyCustomModels(rawChoices, modelPreferences.custom)
+        filterHiddenModels(
+            models = withCustom,
+            hidden = modelPreferences.hidden,
+            selected = selected,
+            currentModel = currentModel,
+            currentProvider = currentProvider,
+            currentAccountId = currentAccountId,
+        )
+    }
     val groups = remember(choices, providers) { groupModelsByProvider(choices, providers) }
     val defaultModel = currentModel?.trim()?.takeIf { it.isNotEmpty() }
     val matchedDefault = remember(choices, defaultModel, currentProvider, currentAccountId) {

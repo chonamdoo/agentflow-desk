@@ -564,6 +564,34 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     followupsEnabled = snapBody.settings?.followups?.enabled ?: true,
                     followupsSendOnClick = snapBody.settings?.followups?.sendOnClick ?: false,
                     favoriteModels = snapBody.settings?.models?.favorites.orEmpty().mapNotNull(::favoriteModelOf).toSet(),
+                    modelPreferences = com.agentflow.mobile.core.model.ModelPreferences(
+                        hidden = snapBody.settings?.models?.hidden.orEmpty().entries
+                            .mapNotNull { (provider, ids) ->
+                                val cleanProvider = provider.trim().lowercase()
+                                val cleanIds = ids.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                                if (cleanProvider.isEmpty() || cleanIds.isEmpty()) null else cleanProvider to cleanIds
+                            }
+                            .toMap(),
+                        custom = snapBody.settings?.models?.custom.orEmpty().entries
+                            .mapNotNull { (provider, entries) ->
+                                val cleanProvider = provider.trim().lowercase()
+                                val cleanEntries = entries
+                                    .mapNotNull { dto ->
+                                        val id = dto.id.trim()
+                                        if (id.isEmpty()) {
+                                            null
+                                        } else {
+                                            com.agentflow.mobile.core.model.CustomModelEntry(
+                                                id = id,
+                                                label = dto.label?.trim()?.takeIf { it.isNotEmpty() },
+                                            )
+                                        }
+                                    }
+                                    .distinctBy { it.id }
+                                if (cleanProvider.isEmpty() || cleanEntries.isEmpty()) null else cleanProvider to cleanEntries
+                            }
+                            .toMap(),
+                    ),
                     approvalFeedState = approvalFeedState,
                     parallelReviewAvailable = parallelReviewAvailable,
                     sideChatAvailable = sideChatAvailable,

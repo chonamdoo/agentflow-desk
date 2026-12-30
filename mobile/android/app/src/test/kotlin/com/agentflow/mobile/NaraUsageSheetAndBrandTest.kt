@@ -68,6 +68,8 @@ import com.agentflow.mobile.core.model.ProviderEntry
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.SubscriptionLimit
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.model.UsageAccountBucket
+import com.agentflow.mobile.core.model.UsageDailyAccountRow
 import com.agentflow.mobile.core.model.UsageProviderEntry
 import com.agentflow.mobile.core.model.UsageSeriesItem
 import com.agentflow.mobile.core.model.UsageSnapshot
@@ -1304,6 +1306,83 @@ class NaraUsageSheetAndBrandTest {
             }
         }
         compose.onAllNodesWithText("사용량").assertCountEquals(1)
+    }
+
+    @Test
+    fun accountBreakdownAggregatesDailySliceAndAvoidsFakeZeroForUnpricedOrOldServer() {
+        val today = LocalDate.of(2026, 12, 24)
+        val nowMs = today.atTime(12, 0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val withAccounts = multiAccountSnapshot().copy(
+            allDays = listOf("2026-12-22", "2026-12-23", "2026-12-24"),
+            dailyByAccount = listOf(
+                UsageDailyAccountRow(
+                    date = "2026-12-23",
+                    provider = "claude",
+                    accountId = "acc-a",
+                    label = "개인",
+                    totals = UsageTokenTotals(totalTokens = 12_000L, resolvedCostUsd = 1.5, costStatus = "reported", turns = 2),
+                ),
+                UsageDailyAccountRow(
+                    date = "2026-12-24",
+                    provider = "claude",
+                    accountId = "acc-a",
+                    label = "개인",
+                    totals = UsageTokenTotals(totalTokens = 8_000L, resolvedCostUsd = 0.5, costStatus = "reported", turns = 1),
+                ),
+                UsageDailyAccountRow(
+                    date = "2026-12-24",
+                    provider = "claude",
+                    accountId = "acc-b",
+                    label = "업무",
+                    totals = UsageTokenTotals(totalTokens = 5_000L, costStatus = "unknown", unpricedTurns = 2, turns = 2),
+                ),
+                UsageDailyAccountRow(
+                    date = "2026-12-01",
+                    provider = "claude",
+                    accountId = "acc-a",
+                    label = "개인",
+                    totals = UsageTokenTotals(totalTokens = 99_000L, resolvedCostUsd = 9.0, costStatus = "reported", turns = 3),
+                ),
+            ),
+        )
+        val tokensComputed = computeUsageReportSection(
+            snapshot = withAccounts,
+            tab = NaraUsageTab.TOKENS,
+            range = NaraUsageRange.WEEK,
+            selectedProviderId = "claude",
+            nowEpochMs = nowMs,
+        )
+        assertEquals(
+            listOf("개인" to "2만", "업무" to "5,000"),
+            tokensComputed.accountCard?.rows?.map { it.label to it.valueText },
+        )
+        val costComputed = computeUsageReportSection(
+            snapshot = withAccounts,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.WEEK,
+            selectedProviderId = "claude",
+            nowEpochMs = nowMs,
+        )
+        assertEquals(
+            listOf("개인" to "$2.00", "업무" to "가격 모름"),
+            costComputed.accountCard?.rows?.map { it.label to it.valueText },
+        )
+        assertNull(costComputed.accountEmptyMessage)
+
+        val oldServerSnapshot = multiAccountSnapshot().copy(
+            allDays = listOf("2026-12-24"),
+            byAccount = null,
+            dailyByAccount = null,
+        )
+        val oldServerComputed = computeUsageReportSection(
+            snapshot = oldServerSnapshot,
+            tab = NaraUsageTab.TOKENS,
+            range = NaraUsageRange.WEEK,
+            selectedProviderId = "claude",
+            nowEpochMs = nowMs,
+        )
+        assertNull(oldServerComputed.accountCard)
+        assertEquals("계정별 집계 정보가 없어요.", oldServerComputed.accountEmptyMessage)
     }
 
     private fun captureView(view: View): Bitmap {

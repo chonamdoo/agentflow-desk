@@ -59,8 +59,8 @@ import kotlin.math.roundToLong
 
 enum class NaraUsageTab(val label: String) {
     LIMITS("한도"),
-    COST("비용"),
     TOKENS("토큰"),
+    COST("비용"),
 }
 
 enum class NaraUsageRange(val label: String, val days: Int) {

@@ -150,6 +150,78 @@ internal fun groupModelsByProvider(
         .map { (provider, items) -> provider to items }
 }
 
+internal fun applyCustomModels(
+    models: List<ChatModelOption>,
+    custom: Map<String, List<com.agentflow.mobile.core.model.CustomModelEntry>>,
+): List<ChatModelOption> {
+    if (custom.isEmpty() || models.isEmpty()) return models
+    val normalizedCustom = custom.entries
+        .associate { (provider, entries) -> provider.trim().lowercase() to entries }
+    val seenAccounts = LinkedHashMap<Pair<String, String>, ChatModelOption>()
+    val listedIdsByAccount = HashMap<Pair<String, String>, MutableSet<String>>()
+    models.forEach { option ->
+        val key = option.provider.trim().lowercase() to option.accountId
+        seenAccounts.putIfAbsent(key, option)
+        listedIdsByAccount.getOrPut(key) { mutableSetOf() }.add(option.model)
+    }
+    val appended = mutableListOf<ChatModelOption>()
+    seenAccounts.forEach { (key, base) ->
+        val extras = normalizedCustom[key.first].orEmpty()
+        if (extras.isEmpty()) return@forEach
+        val existingIds = listedIdsByAccount[key].orEmpty()
+        extras.forEach { entry ->
+            val id = entry.id.trim()
+            if (id.isEmpty() || id in existingIds) return@forEach
+            val label = entry.label?.trim()?.takeIf { it.isNotEmpty() } ?: id
+            appended.add(
+                ChatModelOption(
+                    accountId = base.accountId,
+                    provider = base.provider,
+                    model = id,
+                    label = label,
+                    providerLabel = base.providerLabel,
+                    efforts = base.efforts,
+                    defaultEffort = base.defaultEffort,
+                ),
+            )
+        }
+    }
+    return if (appended.isEmpty()) models else models + appended
+}
+
+internal fun filterHiddenModels(
+    models: List<ChatModelOption>,
+    hidden: Map<String, List<String>>,
+    selected: ChatModelOption? = null,
+    currentModel: String? = null,
+    currentProvider: String? = null,
+    currentAccountId: String? = null,
+): List<ChatModelOption> {
+    if (hidden.isEmpty() || models.isEmpty()) return models
+    val normalizedHidden = hidden.entries
+        .associate { (provider, ids) -> provider.trim().lowercase() to ids.map { it.trim() }.toSet() }
+    val matchedCurrent = currentModel?.trim()?.takeIf { it.isNotEmpty() }?.let { target ->
+        resolveScopedModelOption(
+            choices = models,
+            targetModel = target,
+            targetProvider = currentProvider,
+            targetAccountId = currentAccountId,
+            matchLabel = true,
+        )
+    }
+    return models.filter { option ->
+        val hiddenIds = normalizedHidden[option.provider.trim().lowercase()].orEmpty()
+        if (option.model !in hiddenIds) return@filter true
+        val isSelected = selected != null &&
+            selected.accountId == option.accountId &&
+            selected.model == option.model
+        val isMatchedCurrent = matchedCurrent != null &&
+            matchedCurrent.accountId == option.accountId &&
+            matchedCurrent.model == option.model
+        isSelected || isMatchedCurrent
+    }
+}
+
 internal fun resolveScopedModelOption(
     choices: List<ChatModelOption>,
     targetModel: String?,

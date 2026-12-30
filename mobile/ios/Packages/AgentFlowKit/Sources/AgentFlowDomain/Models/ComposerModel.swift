@@ -40,6 +40,128 @@ public struct ModelServiceTier: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+public struct CustomModelEntry: Hashable, Sendable {
+    public let id: String
+    public let label: String?
+
+    public init(id: String, label: String? = nil) {
+        self.id = id
+        self.label = label
+    }
+}
+
+public struct ModelPreferences: Hashable, Sendable {
+    public static let empty = ModelPreferences()
+
+    public let hidden: [String: [String]]
+    public let custom: [String: [CustomModelEntry]]
+
+    public init(
+        hidden: [String: [String]] = [:],
+        custom: [String: [CustomModelEntry]] = [:]
+    ) {
+        self.hidden = hidden
+        self.custom = custom
+    }
+
+    public func applyingCustomModels(to models: [ComposerModel]) -> [ComposerModel] {
+        guard !custom.isEmpty, !models.isEmpty else { return models }
+        let normalizedCustom = Dictionary(
+            custom.map { ($0.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), $0.value) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        struct AccountKey: Hashable {
+            let provider: String
+            let accountId: String
+        }
+        var accountOrder: [AccountKey] = []
+        var baseByAccount: [AccountKey: ComposerModel] = [:]
+        var listedIdsByAccount: [AccountKey: Set<String>] = [:]
+        for model in models {
+            let key = AccountKey(
+                provider: model.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                accountId: model.accountId
+            )
+            if baseByAccount[key] == nil {
+                accountOrder.append(key)
+                baseByAccount[key] = model
+            }
+            listedIdsByAccount[key, default: []].insert(model.model)
+        }
+        var appended: [ComposerModel] = []
+        for key in accountOrder {
+            guard let base = baseByAccount[key],
+                  let extras = normalizedCustom[key.provider], !extras.isEmpty else {
+                continue
+            }
+            let existingIds = listedIdsByAccount[key] ?? []
+            for entry in extras {
+                let id = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !id.isEmpty, !existingIds.contains(id) else { continue }
+                let trimmedLabel = entry.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = (trimmedLabel?.isEmpty == false) ? trimmedLabel! : id
+                appended.append(
+                    ComposerModel(
+                        accountId: base.accountId,
+                        provider: base.provider,
+                        model: id,
+                        label: label,
+                        providerLabel: base.providerLabel,
+                        efforts: base.efforts,
+                        defaultEffort: base.defaultEffort
+                    )
+                )
+            }
+        }
+        return appended.isEmpty ? models : models + appended
+    }
+
+    public func filteringHiddenModels(
+        in models: [ComposerModel],
+        selected: ComposerModel? = nil,
+        currentModel: String? = nil,
+        currentProvider: String? = nil,
+        currentAccountId: String? = nil
+    ) -> [ComposerModel] {
+        guard !hidden.isEmpty, !models.isEmpty else { return models }
+        let normalizedHidden = Dictionary(
+            hidden.map {
+                (
+                    $0.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                    Set($0.value.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                )
+            },
+            uniquingKeysWith: { first, second in first.union(second) }
+        )
+        let trimmedCurrent = currentModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedProvider = currentProvider?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAccount = currentAccountId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return models.filter { option in
+            let providerKey = option.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard let hiddenIds = normalizedHidden[providerKey], hiddenIds.contains(option.model) else {
+                return true
+            }
+            if let selected, !selected.isDefaultReset,
+               selected.accountId == option.accountId, selected.model == option.model {
+                return true
+            }
+            if let trimmedCurrent, !trimmedCurrent.isEmpty,
+               option.model.caseInsensitiveCompare(trimmedCurrent) == .orderedSame {
+                let providerMatches = trimmedProvider.map {
+                    $0.isEmpty || option.provider.caseInsensitiveCompare($0) == .orderedSame
+                } ?? true
+                let accountMatches = trimmedAccount.map {
+                    $0.isEmpty || option.accountId == $0
+                } ?? true
+                if providerMatches && accountMatches {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+}
+
 public struct ComposerModel: Decodable, Hashable, Sendable {
     public static let defaultModelId = "default"
 

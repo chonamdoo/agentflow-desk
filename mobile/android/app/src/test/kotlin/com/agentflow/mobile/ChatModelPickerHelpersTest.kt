@@ -1,8 +1,11 @@
 package com.agentflow.mobile
 
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.CustomModelEntry
 import com.agentflow.mobile.core.model.ModelServiceTier
 import com.agentflow.mobile.ui.components.activeServiceTiers
+import com.agentflow.mobile.ui.components.applyCustomModels
+import com.agentflow.mobile.ui.components.filterHiddenModels
 import com.agentflow.mobile.ui.components.formatEffortLabelKo
 import com.agentflow.mobile.ui.components.formatEffectiveServiceTierSuffixKo
 import com.agentflow.mobile.ui.components.formatProviderDisplayName
@@ -242,5 +245,55 @@ class ChatModelPickerHelpersTest {
         )
         assertEquals(providerBNoTier, reconciledMissing)
         assertTrue(activeServiceTiers(reconciledMissing).isEmpty())
+    }
+
+    @Test
+    fun customModelsAppendWithoutOverridingListedAndHiddenKeepsActiveSelection() {
+        val listedA = ChatModelOption(
+            accountId = "acc-1",
+            provider = "codex",
+            model = "gpt-5.4",
+            label = "GPT-5.4",
+            providerLabel = "Codex",
+            efforts = listOf("low", "high"),
+            defaultEffort = "high",
+        )
+        val listedB = ChatModelOption(
+            accountId = "acc-1",
+            provider = "codex",
+            model = "gpt-5.4-mini",
+            label = "GPT-5.4 Mini",
+            providerLabel = "Codex",
+            efforts = listOf("low"),
+        )
+        val withCustom = applyCustomModels(
+            models = listOf(listedA, listedB),
+            custom = mapOf(
+                "Codex" to listOf(
+                    CustomModelEntry(id = "gpt-5.4", label = "Should Not Override"),
+                    CustomModelEntry(id = "gpt-custom", label = "My Custom"),
+                    CustomModelEntry(id = "  "),
+                ),
+            ),
+        )
+        assertEquals(listOf("gpt-5.4", "gpt-5.4-mini", "gpt-custom"), withCustom.map { it.model })
+        assertEquals("GPT-5.4", withCustom.first().label)
+        assertEquals("My Custom", withCustom.last().label)
+        assertEquals(listOf("low", "high"), withCustom.last().efforts)
+        assertEquals("high", withCustom.last().defaultEffort)
+        assertEquals("Codex", withCustom.last().providerLabel)
+
+        val visibleWithoutSelection = filterHiddenModels(
+            models = withCustom,
+            hidden = mapOf("codex" to listOf("gpt-5.4-mini", "gpt-custom")),
+        )
+        assertEquals(listOf("gpt-5.4"), visibleWithoutSelection.map { it.model })
+
+        val visibleWithSelection = filterHiddenModels(
+            models = withCustom,
+            hidden = mapOf("codex" to listOf("gpt-5.4-mini")),
+            selected = listedB,
+        )
+        assertEquals(listOf("gpt-5.4", "gpt-5.4-mini", "gpt-custom"), visibleWithSelection.map { it.model })
     }
 }

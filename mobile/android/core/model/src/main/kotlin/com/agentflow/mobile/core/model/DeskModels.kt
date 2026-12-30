@@ -589,6 +589,22 @@ data class ChatModelOption(
 @Immutable
 data class FavoriteModel(val provider: String, val model: String)
 
+@Immutable
+data class CustomModelEntry(
+    val id: String,
+    val label: String? = null,
+)
+
+@Immutable
+data class ModelPreferences(
+    val hidden: Map<String, List<String>> = emptyMap(),
+    val custom: Map<String, List<CustomModelEntry>> = emptyMap(),
+) {
+    companion object {
+        val EMPTY = ModelPreferences()
+    }
+}
+
 data class DeskSnapshot(
     val serverVersion: String,
     val generatedAt: String,
@@ -614,6 +630,7 @@ data class DeskSnapshot(
     val followupsEnabled: Boolean = true,
     val followupsSendOnClick: Boolean = false,
     val favoriteModels: Set<FavoriteModel> = emptySet(),
+    val modelPreferences: ModelPreferences = ModelPreferences.EMPTY,
     val knownSessionIds: Set<String>? = null,
     val sessionsCheckpointsAvailable: Boolean = false,
     val sessionsPromoteAvailable: Boolean = false,

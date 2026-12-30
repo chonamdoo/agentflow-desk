@@ -577,8 +577,17 @@ struct ComposerModelPicker: View {
             .task(id: realtimeSignals.providersRevision) {
                 do {
                     let loaded = try await repository.fetchComposerModels(for: target)
-                    models = loaded
-                    if let reconciled = ComposerModelFormatters.reconcileSelection(selection, catalog: loaded) {
+                    let preferences = (try? await repository.fetchModelPreferences()) ?? .empty
+                    let withCustom = preferences.applyingCustomModels(to: loaded)
+                    let visible = preferences.filteringHiddenModels(
+                        in: withCustom,
+                        selected: selection,
+                        currentModel: currentModel,
+                        currentProvider: currentProvider,
+                        currentAccountId: currentAccountId
+                    )
+                    models = visible
+                    if let reconciled = ComposerModelFormatters.reconcileSelection(selection, catalog: withCustom) {
                         selection = reconciled
                     }
                 } catch DomainError.serverRefused(let code, _) where code == "http_404" {

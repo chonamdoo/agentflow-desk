@@ -524,4 +524,130 @@ final class NaraUsageSheetTests: XCTestCase {
         XCTAssertEqual(NaraUsageFormatters.tokenCount(20_000), "2만")
         XCTAssertEqual(NaraUsageFormatters.tokenCount(1_250_000), "125만")
     }
+
+    func testAccountBreakdownDecodesServerFieldsAndHandlesAbsentOrUnpricedHonesty() throws {
+        let reportJSON = """
+        {
+          "timezone": "Asia/Seoul",
+          "days": ["2026-12-23", "2026-12-24"],
+          "totals": {"costUsd": 2.0, "totalTokens": 25000},
+          "series": {},
+          "billing": {},
+          "byAccount": [
+            {"key":"claude:acc-a","provider":"claude","accountId":"acc-a","label":"개인","totals":{"totalTokens":20000,"resolvedCostUsd":2.0,"costStatus":"reported","turns":3}},
+            {"key":"claude:acc-b","provider":"claude","accountId":"acc-b","label":"업무","totals":{"totalTokens":5000,"costStatus":"unknown","unpricedTurns":2,"turns":2}}
+          ],
+          "dailyByAccount": [
+            {"date":"2026-12-23","provider":"claude","accountId":"acc-a","label":"개인","totals":{"totalTokens":12000,"resolvedCostUsd":1.5,"costStatus":"reported","turns":2}},
+            {"date":"2026-12-24","provider":"claude","accountId":"acc-a","label":"개인","totals":{"totalTokens":8000,"resolvedCostUsd":0.5,"costStatus":"reported","turns":1}},
+            {"date":"2026-12-24","provider":"claude","accountId":"acc-b","label":"업무","totals":{"totalTokens":5000,"costStatus":"unknown","unpricedTurns":2,"turns":2}},
+            {"date":"2026-12-01","provider":"claude","accountId":"acc-a","label":"개인","totals":{"totalTokens":99000,"resolvedCostUsd":9.0,"costStatus":"reported","turns":3}}
+          ]
+        }
+        """.data(using: .utf8)!
+        let limitsJSON = """
+        {
+          "windows": [],
+          "summary": {
+            "entries": [
+              {"provider":"claude","accountId":"acc-a","displayName":"Claude","accountLabel":"개인","state":"ok","validity":"valid"},
+              {"provider":"claude","accountId":"acc-b","displayName":"Claude","accountLabel":"업무","state":"ok","validity":"valid"}
+            ]
+          }
+        }
+        """.data(using: .utf8)!
+        let overview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: reportJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: limitsJSON),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        let tokensResult = NaraUsageAccountBreakdown.compute(
+            overview: overview,
+            isTokens: true,
+            selectedProvider: "claude",
+            sliceLabels: ["2026-12-23", "2026-12-24"],
+            hasAllDays: true,
+            isFullRange: true
+        )
+        XCTAssertEqual(tokensResult.rows, [
+            .init(label: "개인", value: "2만"),
+            .init(label: "업무", value: "5,000")
+        ])
+        let costResult = NaraUsageAccountBreakdown.compute(
+            overview: overview,
+            isTokens: false,
+            selectedProvider: "claude",
+            sliceLabels: ["2026-12-23", "2026-12-24"],
+            hasAllDays: true,
+            isFullRange: true
+        )
+        XCTAssertEqual(costResult.rows, [
+            .init(label: "개인", value: "$2.00"),
+            .init(label: "업무", value: "가격 모름")
+        ])
+
+        let oldReportJSON = #"{"timezone":"UTC","days":["2026-12-24"],"totals":{"costUsd":0,"totalTokens":0},"series":{},"billing":{}}"#.data(using: .utf8)!
+        let oldOverview = SurfaceMapper.usage(
+            report: try JSONDecoder().decode(UsageReportDTO.self, from: oldReportJSON),
+            limits: try JSONDecoder().decode(UsageLimitsDTO.self, from: limitsJSON),
+            budgets: try JSONDecoder().decode(UsageBudgetsDTO.self, from: Data(#"{"budgets":[]}"#.utf8)),
+            projectNames: [:]
+        )
+        XCTAssertNil(oldOverview.byAccount)
+        XCTAssertNil(oldOverview.dailyByAccount)
+        let oldResult = NaraUsageAccountBreakdown.compute(
+            overview: oldOverview,
+            isTokens: true,
+            selectedProvider: "claude",
+            sliceLabels: ["2026-12-24"],
+            hasAllDays: true,
+            isFullRange: true
+        )
+        XCTAssertTrue(oldResult.rows.isEmpty)
+        XCTAssertEqual(oldResult.emptyMessage, "계정별 집계 정보가 없어요.")
+    }
+
+    func testModelPreferencesDecodeAndApplyCustomAndHiddenRules() throws {
+        let settingsJSON = """
+        {
+          "models": {
+            "hidden": {"Codex": ["gpt-5.4-mini", " "]},
+            "custom": {"Codex": [{"id": "gpt-5.4", "label": "Ignore"}, {"id": "gpt-custom", "label": "My Custom"}]}
+          }
+        }
+        """.data(using: .utf8)!
+        let preferences = try XCTUnwrap(try JSONDecoder().decode(DeskSettingsDTO.self, from: settingsJSON).models).domain
+        let listedA = ComposerModel(
+            accountId: "acc-1",
+            provider: "codex",
+            model: "gpt-5.4",
+            label: "GPT-5.4",
+            providerLabel: "Codex",
+            efforts: ["low", "high"],
+            defaultEffort: "high"
+        )
+        let listedB = ComposerModel(
+            accountId: "acc-1",
+            provider: "codex",
+            model: "gpt-5.4-mini",
+            label: "GPT-5.4 Mini",
+            providerLabel: "Codex"
+        )
+        let withCustom = preferences.applyingCustomModels(to: [listedA, listedB])
+        XCTAssertEqual(withCustom.map(\.model), ["gpt-5.4", "gpt-5.4-mini", "gpt-custom"])
+        XCTAssertEqual(withCustom.first?.label, "GPT-5.4")
+        XCTAssertEqual(withCustom.last?.label, "My Custom")
+        XCTAssertEqual(withCustom.last?.efforts, ["low", "high"])
+        XCTAssertEqual(withCustom.last?.defaultEffort, "high")
+
+        XCTAssertEqual(
+            preferences.filteringHiddenModels(in: withCustom).map(\.model),
+            ["gpt-5.4", "gpt-custom"]
+        )
+        XCTAssertEqual(
+            preferences.filteringHiddenModels(in: withCustom, selected: listedB).map(\.model),
+            ["gpt-5.4", "gpt-5.4-mini", "gpt-custom"]
+        )
+    }
 }

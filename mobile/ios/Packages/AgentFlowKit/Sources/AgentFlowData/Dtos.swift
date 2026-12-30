@@ -3421,22 +3421,73 @@ public struct FollowupsSettingsDTO: Codable, Sendable {
     }
 }
 
+public struct CustomModelDTO: Codable, Sendable {
+    public let id: String
+    public let label: String?
+
+    public init(id: String, label: String? = nil) {
+        self.id = id
+        self.label = label
+    }
+}
+
+public struct ModelsSettingsDTO: Codable, Sendable {
+    public let hidden: [String: [String]]?
+    public let custom: [String: [CustomModelDTO]]?
+
+    public init(hidden: [String: [String]]? = nil, custom: [String: [CustomModelDTO]]? = nil) {
+        self.hidden = hidden
+        self.custom = custom
+    }
+
+    public var domain: ModelPreferences {
+        var cleanHidden: [String: [String]] = [:]
+        for (provider, ids) in hidden ?? [:] {
+            let key = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            var seen = Set<String>()
+            let values = ids.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+            if !key.isEmpty && !values.isEmpty {
+                cleanHidden[key] = values
+            }
+        }
+        var cleanCustom: [String: [CustomModelEntry]] = [:]
+        for (provider, entries) in custom ?? [:] {
+            let key = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            var seen = Set<String>()
+            let values: [CustomModelEntry] = entries.compactMap { entry in
+                let id = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !id.isEmpty, seen.insert(id).inserted else { return nil }
+                let label = entry.label?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return CustomModelEntry(id: id, label: (label?.isEmpty == false) ? label : nil)
+            }
+            if !key.isEmpty && !values.isEmpty {
+                cleanCustom[key] = values
+            }
+        }
+        return ModelPreferences(hidden: cleanHidden, custom: cleanCustom)
+    }
+}
+
 public struct DeskSettingsDTO: Codable, Sendable {
     public let providers: ProvidersSettingsDTO?
     public let mobile: MobileSettingsDTO?
     public let compaction: CompactionSettingsDTO?
     public let followups: FollowupsSettingsDTO?
+    public let models: ModelsSettingsDTO?
 
     public init(
         providers: ProvidersSettingsDTO? = nil,
         mobile: MobileSettingsDTO? = nil,
         compaction: CompactionSettingsDTO? = nil,
-        followups: FollowupsSettingsDTO? = nil
+        followups: FollowupsSettingsDTO? = nil,
+        models: ModelsSettingsDTO? = nil
     ) {
         self.providers = providers
         self.mobile = mobile
         self.compaction = compaction
         self.followups = followups
+        self.models = models
     }
 }
 
