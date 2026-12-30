@@ -745,4 +745,162 @@ final class StateJourneyRealServerUITests: XCTestCase {
         XCTAssertEqual(status, 200)
         return ((body["bots"] as? [[String: Any]]) ?? []).count
     }
+
+    @MainActor
+    func testUsageCostMatchesRealServerAndSwitchesRangeAndProviderFilter() throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        let serverURLString = try XCTUnwrap(env["AFDESK_SERVER_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let ownerToken = try XCTUnwrap(env["AFDESK_OWNER_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let today = Date()
+        let fromDate = calendar.date(byAdding: .day, value: -61, to: today) ?? today
+        func dayString(_ date: Date) -> String {
+            let c = calendar.dateComponents([.year, .month, .day], from: date)
+            return String(format: "%04d-%02d-%02d", c.year ?? 1970, c.month ?? 1, c.day ?? 1)
+        }
+        let (reportStatus, reportBody) = try sendJSONRequest(
+            method: "GET",
+            urlString: "\(serverURLString)/api/usage/report?from=\(dayString(fromDate))&to=\(dayString(today))",
+            token: ownerToken
+        )
+        XCTAssertEqual(reportStatus, 200)
+
+        let uri = try mintPairUri(baseURLString: serverURLString, ownerToken: ownerToken, scope: "mobile:standard")
+        let app = XCUIApplication()
+        app.launchArguments += ["-AppleLanguages", "(ko)", "-AppleLocale", "ko_KR"]
+        app.launch()
+        app.open(try XCTUnwrap(URL(string: uri)))
+        _ = completePairingFlow(app)
+
+        let drawer = app.buttons["home-drawer-button"].firstMatch
+        XCTAssertTrue(drawer.waitForExistence(timeout: 12))
+        drawer.tap()
+        let usageRow = app.descendants(matching: .any)["home-drawer-usage"].firstMatch
+        XCTAssertTrue(usageRow.waitForExistence(timeout: 10))
+        usageRow.tap()
+
+        XCTAssertTrue(app.descendants(matching: .any)["nara-usage-sheet"].waitForExistence(timeout: 10))
+        let costTab = app.buttons["nara-usage-tab-cost"].firstMatch
+        XCTAssertTrue(costTab.waitForExistence(timeout: 8))
+        costTab.tap()
+
+        let days = (reportBody["days"] as? [String]) ?? []
+        let todayStr = dayString(today)
+        let weekday = calendar.component(.weekday, from: today)
+        let mondayOffset = (weekday + 5) % 7
+        let weekStartStr = dayString(calendar.date(byAdding: .day, value: -mondayOffset, to: today) ?? today)
+        let monthComponents = calendar.dateComponents([.year, .month], from: today)
+        let monthStartStr = String(format: "%04d-%02d-01", monthComponents.year ?? 1970, monthComponents.month ?? 1)
+
+        func usdString(_ value: Double) -> String {
+            let cents = (value * 100).rounded() / 100
+            let whole = Int(cents)
+            let fraction = Int(((cents - Double(whole)) * 100).rounded())
+            var digits = String(whole)
+            var grouped = ""
+            while digits.count > 3 {
+                grouped = "," + digits.suffix(3) + grouped
+                digits = String(digits.dropLast(3))
+            }
+            return "$\(digits)\(grouped).\(String(format: "%02d", fraction))"
+        }
+
+        func expectedAccounts(from startStr: String, providerFilter: String?) -> [(known: Double, hasKnown: Bool, hasUnpriced: Bool)] {
+            let sliceDays = Set(days.filter { $0 >= startStr && $0 <= todayStr })
+            let isFullRange = days.isEmpty || sliceDays.count == days.count
+            var grouped: [String: (known: Double, hasKnown: Bool, hasUnpriced: Bool)] = [:]
+            func record(provider: String, accountId: String, totals: [String: Any]) {
+                if let providerFilter, provider.lowercased() != providerFilter.lowercased() { return }
+                let key = "\(provider.lowercased()):\(accountId)"
+                var entry = grouped[key] ?? (0.0, false, false)
+                let status = ((totals["costStatus"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let unpricedTurns = (totals["unpricedTurns"] as? Int) ?? 0
+                let turns = (totals["turns"] as? Int) ?? 0
+                let resolved = totals["resolvedCostUsd"] as? Double
+                let rawCost = totals["costUsd"] as? Double
+                let unpriced = status == "unknown" || status == "partial" || unpricedTurns > 0
+                if let resolved, resolved.isFinite {
+                    entry.known += resolved
+                    entry.hasKnown = true
+                    if unpriced { entry.hasUnpriced = true }
+                } else if unpriced {
+                    if let rawCost, rawCost.isFinite, (rawCost > 0 || (status != "unknown" && turns > unpricedTurns)) {
+                        entry.known += rawCost
+                        entry.hasKnown = true
+                    }
+                    entry.hasUnpriced = true
+                } else if let rawCost, rawCost.isFinite, (turns > 0 || rawCost > 0) {
+                    entry.known += rawCost
+                    entry.hasKnown = true
+                } else if turns > 0 {
+                    entry.hasUnpriced = true
+                }
+                grouped[key] = entry
+            }
+            let daily = (reportBody["dailyByAccount"] as? [[String: Any]]) ?? []
+            if !daily.isEmpty {
+                for row in daily {
+                    let date = (row["date"] as? String) ?? ""
+                    if !days.isEmpty && !sliceDays.contains(date) { continue }
+                    if let totals = row["totals"] as? [String: Any] {
+                        record(provider: (row["provider"] as? String) ?? "", accountId: (row["accountId"] as? String) ?? "", totals: totals)
+                    }
+                }
+            } else if isFullRange {
+                let byAccount = (reportBody["byAccount"] as? [[String: Any]]) ?? []
+                for row in byAccount {
+                    if let totals = row["totals"] as? [String: Any] {
+                        record(provider: (row["provider"] as? String) ?? "", accountId: (row["accountId"] as? String) ?? "", totals: totals)
+                    }
+                }
+            }
+            return Array(grouped.values)
+        }
+
+        func assertExpectedCost(startStr: String, providerFilter: String?) {
+            let accounts = expectedAccounts(from: startStr, providerFilter: providerFilter)
+            let card = app.descendants(matching: .any)["nara-usage-account-breakdown"].firstMatch
+            if accounts.isEmpty {
+                XCTAssertFalse(card.exists, "Expected no account breakdown card when server has no rows for range")
+                XCTAssertTrue(app.descendants(matching: .any)["nara-usage-sheet"].exists)
+                return
+            }
+            XCTAssertTrue(card.waitForExistence(timeout: 8))
+            let anyKnown = accounts.contains(where: \.hasKnown)
+            let anyUnpriced = accounts.contains(where: \.hasUnpriced)
+            let sumKnown = accounts.reduce(0.0) { $0 + $1.known }
+            let expectedHeadline = anyKnown && anyUnpriced
+                ? "확인된 비용 \(usdString(sumKnown))"
+                : (anyKnown ? usdString(sumKnown) : "가격을 몰라요")
+            XCTAssertTrue(app.staticTexts[expectedHeadline].waitForExistence(timeout: 5), "Expected account headline '\(expectedHeadline)'")
+            let expectedBody = anyKnown ? usdString(sumKnown) : "가격을 몰라요"
+            XCTAssertTrue(app.staticTexts[expectedBody].waitForExistence(timeout: 5), "Expected body headline '\(expectedBody)'")
+        }
+
+        for (rangeId, startStr) in [("day", todayStr), ("week", weekStartStr), ("month", monthStartStr)] {
+            let rangeBtn = app.buttons["nara-usage-range-\(rangeId)"].firstMatch
+            XCTAssertTrue(rangeBtn.waitForExistence(timeout: 8))
+            rangeBtn.tap()
+            assertExpectedCost(startStr: startStr, providerFilter: nil)
+        }
+
+        let series = reportBody["series"] as? [String: Any]
+        let providers = (series?["provider"] as? [[String: Any]]) ?? []
+        if let firstProvider = providers.first?["key"] as? String, !firstProvider.isEmpty {
+            let filterToggle = app.buttons["nara-usage-filter-toggle"].firstMatch
+            XCTAssertTrue(filterToggle.waitForExistence(timeout: 5))
+            filterToggle.tap()
+            XCTAssertTrue(app.descendants(matching: .any)["nara-usage-filter-chips"].waitForExistence(timeout: 5))
+            let providerChip = app.buttons["nara-usage-filter-provider-\(firstProvider.lowercased())"].firstMatch
+            XCTAssertTrue(providerChip.waitForExistence(timeout: 5))
+            providerChip.tap()
+            assertExpectedCost(startStr: monthStartStr, providerFilter: firstProvider)
+            let allChip = app.buttons["nara-usage-filter-provider-all"].firstMatch
+            XCTAssertTrue(allChip.waitForExistence(timeout: 5))
+            allChip.tap()
+            assertExpectedCost(startStr: monthStartStr, providerFilter: nil)
+        }
+    }
 }

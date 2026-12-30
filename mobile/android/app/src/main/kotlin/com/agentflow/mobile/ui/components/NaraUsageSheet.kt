@@ -637,7 +637,7 @@ internal fun computeUsageReportSection(
     val fallbackHasUnpriced = filteredProviders.isEmpty() && (
         tokenTotalsStatus == "partial" ||
             tokenTotalsStatus == "unknown" ||
-            (snapshot.tokenTotals?.unpricedTurns ?: 0L) > 0L ||
+            (snapshot.tokenTotals?.unpricedTurns ?: 0) > 0 ||
             accountBreakdown.unpricedProviders.isNotEmpty()
         )
     val fallbackAllUnpriced = isCost &&
