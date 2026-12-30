@@ -13,7 +13,17 @@ import {
   ShieldCheck,
   Square,
 } from "lucide-react";
-import { type ReactNode, type RefObject, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type RefCallback,
+  type RefObject,
+  useCallback,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { isImeComposingEvent } from "@/components/af/af-task-navigation";
 import { Hotkey } from "@/components/common/bits";
 import {
   TodayUsageLink,
@@ -52,7 +62,7 @@ export interface BotsUnifiedHeaderProps {
   readonly viewOnly?: boolean;
   readonly lastDispatchedTicket: string | null;
   readonly estopButton: ReactNode;
-  readonly statusMenuRef: (menu: HTMLElement | null) => void;
+  readonly statusMenuRef: RefCallback<HTMLElement>;
   readonly openCreateRoomTriggerRef: RefObject<HTMLButtonElement | null>;
   readonly actionsTriggerRef?: RefObject<HTMLButtonElement | null>;
   readonly openingDialogRef?: RefObject<boolean>;
@@ -63,6 +73,16 @@ export interface BotsUnifiedHeaderProps {
 }
 
 const ROOM_DISABLED_REASON = "봇이 2개 이상 있어야 그룹 대화를 만들 수 있어요";
+
+function positionStatusPopover(details: HTMLDetailsElement) {
+  const summary = details.querySelector("summary");
+  const panel = details.querySelector<HTMLElement>("[data-status-popover]");
+  if (!summary || !panel) return;
+  const rect = summary.getBoundingClientRect();
+  const maxTop = Math.max(4, window.innerHeight - panel.offsetHeight - 4);
+  panel.style.top = `${Math.round(Math.min(Math.max(4, rect.bottom + 4), maxTop))}px`;
+  panel.style.right = `${Math.round(Math.max(8, window.innerWidth - rect.right))}px`;
+}
 
 export function BotsUnifiedHeader({
   view,
@@ -149,6 +169,39 @@ export function BotsUnifiedHeader({
   };
 
   const stackHeaderRows = estopActive || view === "bot";
+
+  const statusPopoverRef = useCallback(
+    (node: HTMLDetailsElement | null) => {
+      if (!node) return;
+      const innerCleanup = statusMenuRef(node);
+      const onPointerDown = (event: PointerEvent) => {
+        if (node.open && event.target instanceof Node && !node.contains(event.target)) {
+          node.open = false;
+        }
+      };
+      const summary = node.querySelector("summary");
+      const onSummaryClick = () => {
+        queueMicrotask(() => {
+          if (node.open) positionStatusPopover(node);
+        });
+      };
+      const reposition = () => {
+        if (node.open) positionStatusPopover(node);
+      };
+      summary?.addEventListener("click", onSummaryClick);
+      document.addEventListener("pointerdown", onPointerDown);
+      window.addEventListener("scroll", reposition, true);
+      window.addEventListener("resize", reposition);
+      return () => {
+        summary?.removeEventListener("click", onSummaryClick);
+        document.removeEventListener("pointerdown", onPointerDown);
+        window.removeEventListener("scroll", reposition, true);
+        window.removeEventListener("resize", reposition);
+        innerCleanup?.();
+      };
+    },
+    [statusMenuRef],
+  );
 
   return (
     <div
@@ -542,7 +595,26 @@ export function BotsUnifiedHeader({
             {estopButton}
           </>
         ) : (
-          <details ref={statusMenuRef} className="group relative ml-auto text-right">
+          <details
+            ref={statusPopoverRef}
+            className="group ml-auto text-right"
+            onToggle={(event) => {
+              if (event.currentTarget.open) positionStatusPopover(event.currentTarget);
+            }}
+            onKeyDown={(event) => {
+              if (
+                event.key === "Escape" &&
+                !event.defaultPrevented &&
+                !isImeComposingEvent(event) &&
+                event.currentTarget.open
+              ) {
+                event.preventDefault();
+                event.stopPropagation();
+                event.currentTarget.open = false;
+                event.currentTarget.querySelector("summary")?.focus();
+              }
+            }}
+          >
             <Button
               asChild
               variant="ghost"
@@ -560,7 +632,12 @@ export function BotsUnifiedHeader({
                 />
               </summary>
             </Button>
-            <div className="mt-[var(--s2u)]">{estopButton}</div>
+            <div
+              data-status-popover=""
+              className="fixed z-50 w-auto rounded-[var(--r-lg)] border border-line bg-s3 p-[var(--s2u)] shadow-[var(--lift-3)]"
+            >
+              {estopButton}
+            </div>
           </details>
         )}
       </div>
