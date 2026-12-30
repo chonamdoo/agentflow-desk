@@ -1004,7 +1004,7 @@ impl DeskClient {
         }
         let url = self.config.http_url("api/health")?;
         let host = self.config.host_header_value()?;
-        get_unauthenticated_json(&self.http, url, &host).await
+        get_unauthenticated_json(&build_loopback_http_client(false)?, url, &host).await
     }
 
     /// Calls `GET /api/host/status`.
@@ -6600,8 +6600,9 @@ mod tests {
         31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 74, 206, 79, 73, 85, 178, 82, 42, 201, 207, 78,
         205, 139, 47, 74, 45, 3, 210, 41, 74, 181, 0, 235, 27, 240, 147, 24, 0, 0, 0,
     ];
-    const GZIPPED_ZEROS_START: [u8; 24] = [
-        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 193, 49, 1, 0, 0, 0, 194, 160, 245, 79, 109, 12, 31,
+    const GZIPPED_ZEROS_START: [u8; 25] = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 193, 49, 1, 0, 0, 0, 194, 160, 245, 79, 109, 12,
+        31, 160,
     ];
 
     async fn serve_replies(
@@ -6654,6 +6655,7 @@ mod tests {
             plain(),
             plain(),
             plain(),
+            plain(),
         ])
         .await;
         let expected = json!({ "items": ["one", "two"] });
@@ -6667,6 +6669,7 @@ mod tests {
         assert_eq!(plain_reply, expected);
 
         let _ = DeskClient::probe_health(&base_url).await;
+        let _ = remote.health().await;
         remote
             .authorized_stream_request(Method::GET, remote.config().http_url("api/stream").unwrap())
             .unwrap()
@@ -6684,6 +6687,7 @@ mod tests {
         for (request, (line, asks)) in requests.iter().zip([
             ("get /api/items ", true),
             ("get /api/items ", false),
+            ("get /api/health ", false),
             ("get /api/health ", false),
             ("get /api/stream ", false),
             ("post /api/auth/device/exchange ", false),
