@@ -1157,20 +1157,13 @@ pub fn render_onboarding(
     };
     let text_button =
         |label| PageButton::new(label, PageButtonKind::Text, PageButtonSize::Page, idle);
-    let (next_id, next_label, next_action) = match state.step {
-        SetupStep::Tools => (
-            "setup-next-btn",
-            "다음",
-            SetupAction::GoTo(SetupStep::Project),
-        ),
-        SetupStep::Project if state.project.is_some() || state.existing_projects > 0 => {
-            ("setup-start-btn", "시작하기", SetupAction::Complete)
-        }
-        SetupStep::Project => (
-            "setup-add-project-btn",
-            "프로젝트 추가",
-            SetupAction::AddProject,
-        ),
+    let primary_button = |label| {
+        PageButton::new(
+            if idle { label } else { "저장 중…" },
+            PageButtonKind::Primary,
+            PageButtonSize::Page,
+            idle,
+        )
     };
     let notice = state.save_failure().map(|error| {
         let (title, reason) = if compact {
@@ -1242,17 +1235,28 @@ pub fn render_onboarding(
                     send(SetupAction::Skip),
                 )
             }),
-            primary: render_page_button(
-                next_id,
-                PageButton::new(
-                    if idle { next_label } else { "저장 중…" },
-                    PageButtonKind::Primary,
-                    PageButtonSize::Page,
-                    idle,
+            primary: match state.step {
+                SetupStep::Tools => render_page_button(
+                    "setup-next-btn",
+                    primary_button("다음"),
+                    palette,
+                    send(SetupAction::GoTo(SetupStep::Project)),
                 ),
-                palette,
-                send(next_action),
-            ),
+                SetupStep::Project if state.project.is_some() || state.existing_projects > 0 => {
+                    render_page_button(
+                        "setup-start-btn",
+                        primary_button("시작하기"),
+                        palette,
+                        send(SetupAction::Complete),
+                    )
+                }
+                SetupStep::Project => render_page_button(
+                    "setup-add-project-btn",
+                    primary_button("프로젝트 추가"),
+                    palette,
+                    send(SetupAction::AddProject),
+                ),
+            },
         },
         scroll_handle,
         compact,
