@@ -4,10 +4,18 @@ use crate::error::DbError;
 
 pub const MAX_SEARCH_ROWID: i64 = i64::MAX / 2;
 pub const ITEM_SEARCH_BACKFILL_BATCH_ROWS: usize = 250;
+pub const ITEM_SEARCH_BACKFILL_MAX_CHARS: usize = 250_000;
 pub const ITEM_SEARCH_SCOPED_FTS_PROBE_LIMIT: usize = 256;
 pub const MAX_QUERY_BIGRAMS: usize = 64;
+pub const MAX_QUERY_TRIGRAMS: usize = 64;
 
 const BASE36: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchIndexKind {
+    Bigram,
+    Trigram,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ItemSearchBackfillState {
@@ -65,6 +73,24 @@ fn collect_unique_bigrams(folded_text: &str, out: &mut Vec<u64>) {
     }
 }
 
+fn collect_ascii_trigrams(folded_text: &str, out: &mut Vec<[u8; 3]>) {
+    let bytes = folded_text.as_bytes();
+    let mut run_start = 0usize;
+    let mut idx = 0usize;
+    while idx <= bytes.len() {
+        let is_alnum = idx < bytes.len() && bytes[idx].is_ascii_alphanumeric();
+        if !is_alnum {
+            if idx - run_start >= 3 {
+                for start in run_start..=(idx - 3) {
+                    out.push([bytes[start], bytes[start + 1], bytes[start + 2]]);
+                }
+            }
+            run_start = idx + 1;
+        }
+        idx += 1;
+    }
+}
+
 pub fn encode_bigram_doc(folded_text: &str) -> String {
     let mut grams = Vec::with_capacity(folded_text.len().min(512));
     collect_unique_bigrams(folded_text, &mut grams);
@@ -79,6 +105,26 @@ pub fn encode_bigram_doc(folded_text: &str) -> String {
             out.push(' ');
         }
         push_base36(&mut out, *gram);
+    }
+    out
+}
+
+pub fn encode_trigram_doc(folded_text: &str) -> String {
+    let mut grams = Vec::with_capacity(folded_text.len().min(512));
+    collect_ascii_trigrams(folded_text, &mut grams);
+    if grams.is_empty() {
+        return String::new();
+    }
+    grams.sort_unstable();
+    grams.dedup();
+    let mut out = String::with_capacity(grams.len() * 4);
+    for (idx, gram) in grams.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push(gram[0] as char);
+        out.push(gram[1] as char);
+        out.push(gram[2] as char);
     }
     out
 }
@@ -108,9 +154,46 @@ pub fn build_bigram_match_expr(terms: &[String]) -> Option<String> {
     Some(out)
 }
 
+pub fn build_trigram_match_expr(terms: &[String]) -> Option<String> {
+    if !terms.iter().all(|t| t.is_ascii()) {
+        return None;
+    }
+    let mut grams = Vec::new();
+    for term in terms {
+        collect_ascii_trigrams(term, &mut grams);
+    }
+    if grams.is_empty() {
+        return None;
+    }
+    grams.sort_unstable();
+    grams.dedup();
+    if grams.len() > MAX_QUERY_TRIGRAMS {
+        grams.truncate(MAX_QUERY_TRIGRAMS);
+    }
+    let mut out = String::with_capacity(grams.len() * 6);
+    for (idx, gram) in grams.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push('"');
+        out.push(gram[0] as char);
+        out.push(gram[1] as char);
+        out.push(gram[2] as char);
+        out.push('"');
+    }
+    Some(out)
+}
+
 pub fn has_bigram_index_on_conn(conn: &Connection) -> Result<bool, DbError> {
     let mut stmt = conn.prepare_cached(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'item_search_bigram_fts' LIMIT 1",
+    )?;
+    Ok(stmt.query_row([], |_| Ok(())).optional()?.is_some())
+}
+
+pub fn has_trigram_index_on_conn(conn: &Connection) -> Result<bool, DbError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'item_search_trigram_fts' LIMIT 1",
     )?;
     Ok(stmt.query_row([], |_| Ok(())).optional()?.is_some())
 }
@@ -148,6 +231,11 @@ pub fn delete_bigram_row_on_conn(conn: &Connection, item_rowid: i64) -> Result<(
     };
     let mut stmt = conn.prepare_cached("DELETE FROM item_search_bigram_fts WHERE rowid = ?1")?;
     stmt.execute(params![inv_rowid])?;
+    if has_trigram_index_on_conn(conn)? {
+        let mut tri_stmt =
+            conn.prepare_cached("DELETE FROM item_search_trigram_fts WHERE rowid = ?1")?;
+        tri_stmt.execute(params![inv_rowid])?;
+    }
     Ok(())
 }
 
@@ -170,6 +258,20 @@ pub fn replace_bigram_row_on_conn(
         let mut ins_stmt = conn
             .prepare_cached("INSERT INTO item_search_bigram_fts (rowid, grams) VALUES (?1, ?2)")?;
         ins_stmt.execute(params![inv_rowid, grams])?;
+    }
+    if has_trigram_index_on_conn(conn)? {
+        if delete_first {
+            let mut del_tri =
+                conn.prepare_cached("DELETE FROM item_search_trigram_fts WHERE rowid = ?1")?;
+            del_tri.execute(params![inv_rowid])?;
+        }
+        let tri_grams = encode_trigram_doc(folded_text);
+        if !tri_grams.is_empty() {
+            let mut ins_tri = conn.prepare_cached(
+                "INSERT INTO item_search_trigram_fts (rowid, grams) VALUES (?1, ?2)",
+            )?;
+            ins_tri.execute(params![inv_rowid, tri_grams])?;
+        }
     }
     Ok(())
 }

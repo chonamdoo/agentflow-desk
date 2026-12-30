@@ -1965,10 +1965,20 @@ impl DeskDb {
                 next_cursor: None,
             });
         }
-        let match_expr = if matcher.has_literal_fallback() {
-            None
+        let (match_expr, prefer_trigram) = if matcher.has_literal_fallback() {
+            (None, false)
+        } else if let Some(tri) = af_desk_db_core::build_trigram_match_expr(matcher.terms()) {
+            (Some(tri), true)
         } else {
+            (
+                af_desk_db_core::build_bigram_match_expr(matcher.terms()),
+                false,
+            )
+        };
+        let fallback_bigram_expr = if prefer_trigram {
             af_desk_db_core::build_bigram_match_expr(matcher.terms())
+        } else {
+            None
         };
 
         self.with_search_conn(|conn| {
@@ -2078,6 +2088,55 @@ impl DeskDb {
                 ))
             };
 
+            let fetch_rowids_in_order = |rowids: &[i64],
+                                         visit: &mut dyn FnMut(
+                (
+                    i64,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                ),
+            )
+                -> Result<bool, DbError>|
+             -> Result<bool, DbError> {
+                const FETCH_CHUNK: usize = 64;
+                for chunk in rowids.chunks(FETCH_CHUNK) {
+                    let mut clauses = base_clauses.clone();
+                    let mut args = base_args.clone();
+                    let mut placeholders = Vec::with_capacity(chunk.len());
+                    for rid in chunk {
+                        args.push(SqlValue::Integer(*rid));
+                        placeholders.push(format!("?{}", args.len()));
+                    }
+                    clauses.push(format!("i.rowid IN ({})", placeholders.join(", ")));
+                    let sql = format!(
+                        "SELECT i.rowid, i.session_id, i.id, isrc.text,
+                                CASE WHEN isrc.text IS NULL THEN i.data END,
+                                i.thread_id, i.kind, s.root_thread_id, s.project_id
+                         FROM items i
+                         JOIN sessions s ON s.id = i.session_id
+                         LEFT JOIN item_search isrc
+                           ON isrc.session_id = i.session_id AND isrc.item_id = i.id
+                         WHERE {}
+                         ORDER BY i.rowid DESC",
+                        clauses.join(" AND ")
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let rows = stmt.query_map(params_from_iter(args), read_row)?;
+                    for row in rows {
+                        if visit(row?)? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            };
+
             let run_scan = |lower_exclusive: Option<i64>,
                             upper_inclusive: Option<i64>,
                             visit: &mut dyn FnMut(
@@ -2104,6 +2163,22 @@ impl DeskDb {
                     args.push(SqlValue::Integer(lower));
                     clauses.push(format!("i.rowid > ?{}", args.len()));
                 }
+                if scope.session_id.is_none() {
+                    let id_sql = format!(
+                        "SELECT i.rowid
+                         FROM items i
+                         JOIN sessions s ON s.id = i.session_id
+                         WHERE {}
+                         ORDER BY i.rowid DESC",
+                        clauses.join(" AND ")
+                    );
+                    let mut id_stmt = conn.prepare(&id_sql)?;
+                    let rowids: Vec<i64> = id_stmt
+                        .query_map(params_from_iter(args), |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    drop(id_stmt);
+                    return fetch_rowids_in_order(&rowids, visit);
+                }
                 let sql = format!(
                     "SELECT i.rowid, i.session_id, i.id, isrc.text,
                             CASE WHEN isrc.text IS NULL THEN i.data END,
@@ -2126,8 +2201,24 @@ impl DeskDb {
                 Ok(false)
             };
 
-            let narrowed_scope =
-                scope.session_id.is_some() || scope.project_id.is_some() || scope.role.is_some();
+            let narrowed_scope = scope.session_id.is_some()
+                || scope.project_id.is_some()
+                || scope.role.is_some()
+                || scope.restricted_scope;
+
+            let use_trigram = prefer_trigram && af_desk_db_core::has_trigram_index_on_conn(conn)?;
+            let effective_expr = if use_trigram {
+                match_expr.as_deref()
+            } else if prefer_trigram {
+                fallback_bigram_expr.as_deref()
+            } else {
+                match_expr.as_deref()
+            };
+            let fts_table = if use_trigram {
+                "item_search_trigram_fts"
+            } else {
+                "item_search_bigram_fts"
+            };
 
             let run_fts = |expr: &str,
                            lower_exclusive: Option<i64>,
@@ -2152,8 +2243,9 @@ impl DeskDb {
                 let max_inv_exc =
                     lower_exclusive.and_then(af_desk_db_core::to_inverted_search_rowid);
                 if narrowed_scope {
-                    let probe_limit = af_desk_db_core::ITEM_SEARCH_SCOPED_FTS_PROBE_LIMIT + 1;
-                    let mut p_clauses = vec!["item_search_bigram_fts MATCH ?1".to_string()];
+                    let probe_cap = af_desk_db_core::ITEM_SEARCH_SCOPED_FTS_PROBE_LIMIT;
+                    let probe_limit = probe_cap + 1;
+                    let mut p_clauses = vec![format!("{fts_table} MATCH ?1")];
                     let mut p_args: Vec<SqlValue> = vec![SqlValue::Text(expr.to_owned())];
                     if let Some(min_exc) = min_inv_exc {
                         p_args.push(SqlValue::Integer(min_exc));
@@ -2165,7 +2257,7 @@ impl DeskDb {
                     }
                     p_args.push(SqlValue::Integer(probe_limit as i64));
                     let p_sql = format!(
-                        "SELECT f.rowid FROM item_search_bigram_fts f
+                        "SELECT f.rowid FROM {fts_table} f
                          WHERE {}
                          ORDER BY f.rowid ASC
                          LIMIT ?{}",
@@ -2180,46 +2272,29 @@ impl DeskDb {
                     if inv_ids.is_empty() {
                         return Ok(false);
                     }
-                    if inv_ids.len() >= probe_limit {
-                        return run_scan(lower_exclusive, upper_inclusive, visit);
+                    let overflowed = inv_ids.len() >= probe_limit;
+                    let check_count = inv_ids.len().min(probe_cap);
+                    let item_rowids: Vec<i64> = inv_ids[..check_count]
+                        .iter()
+                        .map(|inv_id| af_desk_db_core::MAX_SEARCH_ROWID - *inv_id)
+                        .collect();
+                    let stopped = fetch_rowids_in_order(&item_rowids, visit)?;
+                    if stopped || !overflowed {
+                        return Ok(stopped);
                     }
-                    let mut clauses = base_clauses.clone();
-                    let mut args = base_args.clone();
-                    let mut placeholders = Vec::with_capacity(inv_ids.len());
-                    for inv_id in inv_ids {
-                        args.push(SqlValue::Integer(
-                            af_desk_db_core::MAX_SEARCH_ROWID - inv_id,
-                        ));
-                        placeholders.push(format!("?{}", args.len()));
+                    let oldest_checked = item_rowids[item_rowids.len() - 1];
+                    let tail_upper = oldest_checked.saturating_sub(1);
+                    if lower_exclusive.is_some_and(|l| tail_upper <= l) || tail_upper <= 0 {
+                        return Ok(false);
                     }
-                    clauses.push(format!("i.rowid IN ({})", placeholders.join(", ")));
-                    let sql = format!(
-                        "SELECT i.rowid, i.session_id, i.id, isrc.text,
-                                CASE WHEN isrc.text IS NULL THEN i.data END,
-                                i.thread_id, i.kind, s.root_thread_id, s.project_id
-                         FROM items i
-                         JOIN sessions s ON s.id = i.session_id
-                         LEFT JOIN item_search isrc
-                           ON isrc.session_id = i.session_id AND isrc.item_id = i.id
-                         WHERE {}
-                         ORDER BY i.rowid DESC",
-                        clauses.join(" AND ")
-                    );
-                    let mut stmt = conn.prepare(&sql)?;
-                    let rows = stmt.query_map(params_from_iter(args), read_row)?;
-                    for row in rows {
-                        if visit(row?)? {
-                            return Ok(true);
-                        }
-                    }
-                    return Ok(false);
+                    return run_scan(lower_exclusive, Some(tail_upper), visit);
                 }
                 let mut clauses = base_clauses.clone();
                 let mut args = base_args.clone();
                 args.push(SqlValue::Integer(af_desk_db_core::MAX_SEARCH_ROWID));
                 let inv_idx = args.len();
                 args.push(SqlValue::Text(expr.to_owned()));
-                clauses.push(format!("item_search_bigram_fts MATCH ?{}", args.len()));
+                clauses.push(format!("{fts_table} MATCH ?{}", args.len()));
                 if let Some(min_exc) = min_inv_exc {
                     args.push(SqlValue::Integer(min_exc));
                     clauses.push(format!("f.rowid > ?{}", args.len()));
@@ -2232,7 +2307,7 @@ impl DeskDb {
                     "SELECT i.rowid, i.session_id, i.id, isrc.text,
                             CASE WHEN isrc.text IS NULL THEN i.data END,
                             i.thread_id, i.kind, s.root_thread_id, s.project_id
-                     FROM item_search_bigram_fts f
+                     FROM {fts_table} f
                      JOIN items i ON i.rowid = (?{inv_idx} - f.rowid)
                      JOIN sessions s ON s.id = i.session_id
                      LEFT JOIN item_search isrc
@@ -2252,7 +2327,7 @@ impl DeskDb {
             };
 
             let state = af_desk_db_core::read_bigram_backfill_state_on_conn(conn)?;
-            match (match_expr.as_deref(), state) {
+            match (effective_expr, state) {
                 (Some(expr), Some(st)) if st.done => {
                     let upper = cursor.map(|c| c.saturating_sub(1));
                     let _ = run_fts(expr, None, upper, &mut visit_row)?;

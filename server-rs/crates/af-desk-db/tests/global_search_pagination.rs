@@ -1125,6 +1125,10 @@ fn bigram_index_matches_full_scan_for_random_multilingual_queries_and_detects_co
             "DELETE FROM item_search_bigram_fts WHERE rowid = ?1",
             [inv_rowid],
         )?;
+        conn.execute(
+            "DELETE FROM item_search_trigram_fts WHERE rowid = ?1",
+            [inv_rowid],
+        )?;
         Ok(())
     })
     .expect("corrupt index");
@@ -1751,6 +1755,7 @@ fn bigram_index_scoped_common_query_matches_full_scan_and_paginates() {
                 session_id: scope.session_id,
                 role: scope.role,
                 exclude_archived: scope.exclude_archived,
+                restricted_scope: scope.restricted_scope,
             };
             let page = db
                 .search_transcripts(q, page_scope, 17, cursor)
@@ -1807,4 +1812,215 @@ fn bigram_index_scoped_common_query_matches_full_scan_and_paginates() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn trigram_and_bigram_exact_256_257_boundary_char_cap_and_restricted_scope() {
+    let mig_dir = af_desk_db::test_support::migrations_dir();
+    let db = DeskDb::open_in_memory(Some(&mig_dir)).expect("open in-memory db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+             VALUES ('p1', 'local', 'Alpha', 'alpha', '/tmp/alpha', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+             VALUES ('p2', 'local', 'Beta', 'beta', '/tmp/beta', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed projects");
+    let (s1, _) = db
+        .create_session(
+            &json!({ "projectId": "p1", "provider": "claude", "cwd": "/tmp/alpha" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create s1");
+    let (s2, _) = db
+        .create_session(
+            &json!({ "projectId": "p2", "provider": "claude", "cwd": "/tmp/beta" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create s2");
+
+    let mut p1_tri_256 = Vec::new();
+    let mut p1_kr_256 = Vec::new();
+    for idx in 0..256usize {
+        let sid = if idx % 2 == 0 { &s1.id } else { &s2.id };
+        let text = format!("entry {idx} RESTOR_BOUND_256 경계값");
+        let item = db
+            .append_session_turn_message(
+                sid,
+                "messages",
+                &json!({ "text": text }),
+                TurnOrigin::Host,
+            )
+            .expect("append 256");
+        let iid = item["itemId"].as_str().expect("itemId").to_string();
+        if idx % 2 == 0 {
+            p1_tri_256.push(iid.clone());
+            p1_kr_256.push(iid);
+        }
+    }
+    p1_tri_256.reverse();
+    p1_kr_256.reverse();
+
+    let collect_scoped = |q: &str,
+                          scope: af_desk_db::TranscriptSearchScope<'_>,
+                          allow_p1_only: bool|
+     -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cursor: Option<i64> = None;
+        for _ in 0..20 {
+            let page_scope = af_desk_db::TranscriptSearchScope {
+                project_id: scope.project_id,
+                session_id: scope.session_id,
+                role: scope.role,
+                exclude_archived: scope.exclude_archived,
+                restricted_scope: scope.restricted_scope,
+            };
+            let page = db
+                .search_transcripts_scoped(q, page_scope, 25, cursor, |proj| {
+                    !allow_p1_only || proj == Some("p1")
+                })
+                .expect("scoped search");
+            for h in &page.hits {
+                out.push(h.item_id.clone());
+            }
+            match page.next_cursor {
+                Some(raw) => cursor = Some(raw.parse::<i64>().expect("cursor")),
+                None => break,
+            }
+        }
+        out
+    };
+
+    assert_eq!(
+        collect_scoped(
+            "RESTOR_BOUND_256",
+            af_desk_db::TranscriptSearchScope {
+                project_id: Some("p1"),
+                ..Default::default()
+            },
+            false
+        ),
+        p1_tri_256
+    );
+    assert_eq!(
+        collect_scoped(
+            "경계값",
+            af_desk_db::TranscriptSearchScope {
+                project_id: Some("p1"),
+                ..Default::default()
+            },
+            false
+        ),
+        p1_kr_256
+    );
+    assert_eq!(
+        collect_scoped(
+            "RESTOR_BOUND_256",
+            af_desk_db::TranscriptSearchScope {
+                restricted_scope: true,
+                ..Default::default()
+            },
+            true
+        ),
+        p1_tri_256
+    );
+
+    let extra_257 = db
+        .append_session_turn_message(
+            &s1.id,
+            "messages",
+            &json!({ "text": "entry 257 RESTOR_BOUND_256 경계값" }),
+            TurnOrigin::Host,
+        )
+        .expect("append 257");
+    let id_257 = extra_257["itemId"].as_str().expect("id_257").to_string();
+    let mut p1_tri_257 = vec![id_257.clone()];
+    p1_tri_257.extend(p1_tri_256);
+    let mut p1_kr_257 = vec![id_257];
+    p1_kr_257.extend(p1_kr_256);
+
+    assert_eq!(
+        collect_scoped(
+            "RESTOR_BOUND_256",
+            af_desk_db::TranscriptSearchScope {
+                project_id: Some("p1"),
+                ..Default::default()
+            },
+            false
+        ),
+        p1_tri_257
+    );
+    assert_eq!(
+        collect_scoped(
+            "경계값",
+            af_desk_db::TranscriptSearchScope {
+                project_id: Some("p1"),
+                ..Default::default()
+            },
+            false
+        ),
+        p1_kr_257
+    );
+    assert_eq!(
+        collect_scoped(
+            "RESTOR_BOUND_256",
+            af_desk_db::TranscriptSearchScope {
+                restricted_scope: true,
+                ..Default::default()
+            },
+            true
+        ),
+        p1_tri_257
+    );
+
+    let big_body = "a".repeat(16_000);
+    for idx in 0..25usize {
+        db.append_session_turn_message(
+            &s1.id,
+            "messages",
+            &json!({ "text": format!("BIGCAP_{idx} {big_body}") }),
+            TurnOrigin::Host,
+        )
+        .expect("append big doc");
+    }
+    db.with_conn(|conn| {
+        let max_rowid: i64 = conn.query_row("SELECT MAX(rowid) FROM items", [], |r| r.get(0))?;
+        conn.execute_batch(
+            "DELETE FROM item_search_bigram_fts; DELETE FROM item_search_trigram_fts;",
+        )?;
+        conn.execute(
+            "UPDATE item_search_bigram_state SET unindexed_upper_rowid = ?1, target_rowid = ?1, done = 0 WHERE id = 1",
+            [max_rowid],
+        )?;
+        Ok(())
+    })
+    .expect("reset for char cap backfill");
+    let first = db
+        .try_run_item_search_backfill_batch(250)
+        .expect("backfill char cap batch")
+        .expect("conn available");
+    assert!(first.indexed_rows < 25, "char cap must split big docs");
+    assert!(!first.done);
+    let mut guard = 0usize;
+    loop {
+        guard += 1;
+        let step = db
+            .try_run_item_search_backfill_batch(250)
+            .expect("continue char cap backfill")
+            .expect("conn available");
+        if step.done {
+            break;
+        }
+        assert!(guard < 30);
+    }
+    let big_hit = db
+        .search_transcripts("BIGCAP_0", Default::default(), 10, None)
+        .expect("find earliest big doc after backfill");
+    assert_eq!(big_hit.hits.len(), 1);
 }

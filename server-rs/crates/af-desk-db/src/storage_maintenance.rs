@@ -269,18 +269,31 @@ impl DeskDb {
                     });
                 }
                 let mut oldest_rowid = cur.unindexed_upper_rowid;
-                let indexed_rows = batch.len();
+                let fetched_rows = batch.len();
+                let mut indexed_rows = 0usize;
+                let mut indexed_chars = 0usize;
+                let mut stopped_by_char_cap = false;
                 for (rowid, kind, raw_data, indexed_text) in batch {
                     let text = match indexed_text {
                         Some(t) => t,
                         None => crate::read::extract_item_search_text_from_raw(&kind, &raw_data),
                     };
+                    let text_chars = text.len();
+                    if indexed_rows > 0
+                        && indexed_chars.saturating_add(text_chars)
+                            > af_desk_db_core::ITEM_SEARCH_BACKFILL_MAX_CHARS
+                    {
+                        stopped_by_char_cap = true;
+                        break;
+                    }
                     let folded = af_desk_db_core::validation::fold_text_for_search(&text);
                     af_desk_db_core::replace_bigram_row_on_conn(tx, rowid, &folded, true)?;
                     oldest_rowid = rowid;
+                    indexed_rows += 1;
+                    indexed_chars = indexed_chars.saturating_add(text_chars);
                 }
                 let next_upper = oldest_rowid.saturating_sub(1);
-                let finished = next_upper <= 0 || indexed_rows < cap;
+                let finished = next_upper <= 0 || (fetched_rows < cap && !stopped_by_char_cap);
                 let stored_upper = if finished { 0 } else { next_upper };
                 tx.execute(
                     "UPDATE item_search_bigram_state

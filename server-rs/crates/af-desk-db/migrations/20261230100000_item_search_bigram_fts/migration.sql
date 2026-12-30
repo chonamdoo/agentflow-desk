@@ -6,6 +6,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS `item_search_bigram_fts` USING fts5(
 	tokenize='ascii'
 );
 --> statement-breakpoint
+CREATE VIRTUAL TABLE IF NOT EXISTS `item_search_trigram_fts` USING fts5(
+	`grams`,
+	content='',
+	contentless_delete=1,
+	detail='none',
+	tokenize='ascii'
+);
+--> statement-breakpoint
 CREATE TABLE IF NOT EXISTS `item_search_bigram_state` (
 	`id` integer PRIMARY KEY CHECK (`id` = 1),
 	`unindexed_upper_rowid` integer NOT NULL,
