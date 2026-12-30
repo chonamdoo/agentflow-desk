@@ -2582,7 +2582,11 @@ try {
         await waitFrames(frame);
         await setFrameSize(500, 288);
         await waitFrames(frame);
-        assert.equal(await frame.locator(".replyBody").evaluate(el => el.scrollTop), 30, `manual cross600 st=30 ${theme}`);
+        const stAfter = await frame.locator("body").evaluate(b => {
+          const rb = b.ownerDocument.querySelector(".replyBody");
+          return getComputedStyle(rb).display === "contents" ? b.ownerDocument.querySelector(".replyScroll").scrollTop : rb.scrollTop;
+        });
+        assert.equal(stAfter, 30, `manual cross600 st=30 ${theme}`);
       }
       const url = new URL("Nara-설정-비교.html", catalog);
       url.search = new URLSearchParams({ screen: "answerLong", platform: "mac", layout: "b", size: "344x882", theme }).toString();
