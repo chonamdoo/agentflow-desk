@@ -12,7 +12,7 @@
 - `factory_loop_output.txt`: `factory_loop_model`의 출력이다.
 - `src/bin/failover_model.rs`: 복수 계정 페일오버 안 B 및 추천 비전환 상태 기계(`F1`–`F8`, 구독 자동 전환 금지 `#2063`, 추천의 실행 중 전환 금지 `#2408`, 변이 14개)다(`SPEC/CONTRACTS.md` §26.7·§30.4, `ADR-0028`, `ADR-0035`, #322, #668, #2063, #2408).
 - `failover_output.txt`: `failover_model`의 출력이다.
-- `src/bin/session_failover_model.rs`: 세션 복수 계정 페일오버 및 새 작업 추천 격리 상태 기계(`F1`–`F9` + `POST /api/sessions/:id/switch-account`, `AccountChanged` 재시드, 구독 자동 전환 금지 `#2063`, `allBackupsLimited`, 사용량 한도 자동 재시도 펜스 `F8`, 교차 제공자 새 작업 추천 격리·자동 재시도 차단 `F9` `#2408`, 변이 21개)다(`SPEC/CONTRACTS.md` §26.7, `ADR-0028`, `s26-7` PR 2b, #2063, #2408).
+- `src/bin/session_failover_model.rs`: 세션 복수 계정 페일오버 및 새 작업 추천 격리 상태 기계(`F1`–`F9` + `POST /api/sessions/:id/switch-account`, `AccountChanged` 재시드, 구독 자동 전환 금지 `#2063`, `allBackupsLimited`, 사용량 한도 자동 재시도 펜스 `F8`, 교차 제공자 새 작업 추천 격리·자동 재시도 차단 `F9` `#2408`, 변이 26개)와 음성 인식 목적지 하위 모델(`voice_stt`, `V1`–`V8`, 변이 11개, §29 #4732)다(`SPEC/CONTRACTS.md` §26.7, `ADR-0028`, `s26-7` PR 2b, #2063, #2408).
 - `session_failover_output.txt`: `session_failover_model`의 출력이다.
 - `src/bin/resume_reseed_model.rs`: 1:1 봇 `--resume` 선행 삭제(pre-clear)·에포크 펜스·`TurnOrderRegistry` 직렬화·재시드 프로토콜(모델 1: `V1`–`V7`, 변이 8개)과 무상태 `visual_decision` 교차 모델(모델 2: `through_seq` 결합, 변이 5개)이다.
 - `src/bin/stream_fanout_model.rs`: 실시간 스트림 팬아웃(구독-선행 리플레이·페이지 배출·Lagged 복구), 단조 `estop_epoch`, `TerminalProgressGate`, 유한 봇 세마포어 4개 상태 기계(변이 18개)다.
@@ -264,9 +264,9 @@ cargo test --locked --manifest-path design/model/Cargo.toml --bin session_failov
 | 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
 |---|---|---|---|---|---|
 | 1 | 세션 복수 계정 페일오버 상태 기계(구독 자동 전환 금지 `#2063`, 무지정 `switch-account`·`autoSwitchOnLimit=true` 승격·`retryPrompt` 자동 이전 차단, `AccountChanged` 1회 재시드·동시 전환 identity 가드 및 `--resume` 교차 계정 누수 차단, `allBackupsLimited` 즉시 중단 및 DB 오류·커밋 전 오발행 금지) | 82,489 | 221,747 | F1–F9 (반례 0) | 26 / 26 |
-| 2 | 음성 인식 요청의 처리 위치와 저장값, 키 유무, 설정 조회 실패(#4732) | 560조합 | 해당 없음 | V1–V8 (반례 0) | 6 / 6 |
+| 2 | 음성 인식 요청의 처리 위치와 저장값, 키 유무, 설정 조회 실패(#4732) | 1,680조합 | 해당 없음 | V1–V8 (반례 0) | 11 / 11 |
 
-2번은 `src/bin/session_failover_model/voice_stt.rs`에서 `#4732` 승인 규칙을 검사한다. 변경 전 기준선 모델에서 목적지를 생략한 음성 요청은 560조합 중 36개 조합이 키가 있어 외부 전송으로 이어졌고(`V1`), 키가 없는 36개 조합은 오류 응답이 달랐다(`V8`). 변경 후 모델은 반례 0건이며 고장 변이 6종을 모두 검출한다. 실제 서버 적용 여부는 `#4733`의 수락 시험에서 확인한다.
+2번은 `src/bin/session_failover_model/voice_stt.rs`에서 #4732의 요청 5종, 저장·조회 상태 7종, 두 제공자의 키 조합 4종, 로컬 실행 상태 3종, 호출 권한 4종을 검사한다. 변경 전에는 목적지를 생략한 요청 중 108개 조합이 외부 전송으로 이어졌고(`V1`), 108개는 키 부재로 다른 오류를 반환했다(`V8`). 변경 후에는 반례가 없고 고장 변이 11종을 모두 검출한다. 정상 형식의 음성과 수신 가능한 모의 제공자를 전제로 한다. 음성 검증과 통신 오류는 §29의 기존 응답을 유지한다. #4733에서 서버 동작을 검증한다.
 
 - #1462: CLI가 성공했지만 커밋 전에 실패하는 `live_progress_persist_failed` 경로는 턴을 실패로 끝내고 `provider.failover` 알림을 내지 않으며 `session_account_reseed` 표지를 소비하지 않는다(변이 `mut_f4_notice_on_persist_failure` F4, `mut_f7_persist_failure_consumes_reseed` F7). 한 번 인용 블록과 `ContextThresholdExceeded`는 `--resume` 토큰을 버리는 재시드로 넣었고, 계정 재시드 표지가 있으면 `AccountChanged`가 앞선다. 인용 턴은 새 토큰을 저장하지 않는다. 사용량 한도 자동 재시도는 예약 뒤 estop이 켜지거나, af 결속이 아닌 세션에서 estop epoch가 바뀌거나, scope·project가 정지되면 턴을 시작하지 않는다(`F8`, 변이 `mut_f8_retry_ignores_estop`, `mut_f8_retry_ignores_policy_stop`).
 

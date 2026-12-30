@@ -55,13 +55,18 @@ mut_f9_headroom_session_auth_retransmit 추천 적용 세션 인증 오류 뒤 �
     기대 성질 F9: 나옴
 
 == 모델 #4732: 음성 STT 목적지 명시 및 생략 호환(V1~V8, 로컬 실패 외부 폴백 0) ==
-변경 전 기준선(voice.rs) 조합 560  목적지 위반 36  오류 불일치 36  기대 V1: 나옴
-설계(#4732 Option A, 모든 불변식 활성)       조합      560  반례 0
+변경 전 기준선(voice.rs) 조합 1680  목적지 위반 108  오류 불일치 108  기대 V1·V8: 나옴
+설계(#4732 Option A, 모든 불변식 활성)       조합     1680  반례 0
 -- 변이(#4732): 지정한 성질의 반례가 나와야 한다
-mut_v1_fallback_on_browser 생략+browser 저장 시 외부 폴백 조합      560  위반        36  기대 V1: 나옴
-mut_v1_fallback_on_read_error 생략+설정 읽기 오류 시 외부 폴백 조합      560  위반        12  기대 V1: 나옴
-mut_v1_fallback_on_saved_cloud 생략+외부 저장값으로 자동 외부 전송 조합      560  위반        24  기대 V1: 나옴
-mut_v2_fallback_on_local_fail 로컬 실패 시 외부 폴백 조합      560  위반        24  기대 V2: 나옴
-mut_v3_skip_key_check 외부 명시 요청에서 키 부재 검사 생략 조합      560  위반        84  기대 V3: 나옴
-mut_v5_allow_readonly mobile:readonly POST /api/stt 허용 조합      560  위반       140  기대 V5: 나옴
+mut_v1_fallback_on_unconfirmed 생략+browser·미기재·비정상 값 저장 시 외부 폴백 조합     1680  위반       108  기대 V1: 나옴
+mut_v1_fallback_on_read_error 생략+설정 읽기 오류 시 외부 폴백 조합     1680  위반        36  기대 V1: 나옴
+mut_v1_fallback_on_saved_cloud 생략+외부 저장값으로 자동 외부 전송 조합     1680  위반        72  기대 V1: 나옴
+mut_v2_fallback_on_local_fail 로컬 실패 시 외부 폴백 조합     1680  위반        96  기대 V2: 나옴
+mut_v3_skip_key_check 외부 명시 요청에서 키 부재 검사 생략 조합     1680  위반       252  기대 V3: 나옴
+mut_v5_allow_readonly mobile:readonly POST /api/stt 허용 조합     1680  위반       420  기대 V5: 나옴
+mut_v3_use_other_key 다른 제공자의 키로 폴백 조합     1680  위반       126  기대 V3: 나옴
+mut_v4_wrong_provider 명시한 곳과 다른 제공자에게 전송 조합     1680  위반       126  기대 V4: 나옴
+mut_v6_ignore_local 준비된 로컬 인식 거절 조합     1680  위반        96  기대 V6: 나옴
+mut_v7_accept_invalid 미지원 요청 수락 조합     1680  위반       252  기대 V7: 나옴
+mut_v8_swallow_read_error 조회 실패를 미지정으로 처리 조합     1680  위반        36  기대 V8: 나옴
 결과: 기대대로

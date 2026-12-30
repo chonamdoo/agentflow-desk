@@ -2623,11 +2623,11 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
     | 요청 `engine` | 서버 설정 조회 / `voice.dictation.engine` | 키 유무(`ServerVault`) | 허용 결과 및 오류 | 외부 모의 제공자 수신 |
     |---|---|---|---|---|
-    | `local` 명시 | 무관(읽기 실패여도 목적지는 `local` 확정; 생략된 `model`/`language`만 안전 기본값·미지정 사용) | 무관 | 로컬 `whisper-cli` 실행(SHA-256 통과 시 `200`, 미설치·해시 불일치·실패 시 `503` `local_unavailable` 등). **로컬 실패 시 외부 폴백 금지** | `0`건 |
-    | `elevenlabs` \| `openai` 명시 | 무관(기존 키·권한 조건 유지) | 있음 | 명시한 해당 외부 제공자로만 전송(`200`, 오류 시 `502 voice_auth`/`voice_upstream`). 다른 제공자 폴백 금지 | `1`건(명시 제공자만) |
+    | `local` 명시 | 무관(읽기 실패여도 목적지는 `local` 확정; 생략된 `model`/`language`만 안전 기본값·미지정 사용) | 무관 | 로컬 `whisper-cli`로 처리한다. 성공 `200`, 런타임·모델 미설치나 해시 불일치 `503`, 실행 실패·시간 초과 `502 local_stt_failed`, 알 수 없는 모델 `400 unknown_model`, 잘못된 오디오·크기·형식은 기존 `400`/`413`/`415`를 유지한다. **로컬 실패 시 외부 폴백 금지** | `0`건 |
+    | `elevenlabs` \| `openai` 명시 | 무관(기존 키·권한 조건 유지) | 있음 | 명시한 해당 외부 제공자로만 전송(`200`, 연결·시간 초과 등은 `502 voice_unreachable`, 제공자 거절·실패는 `502 voice_auth`/`voice_upstream`). 다른 제공자 폴백 금지 | 정상 수신 시험 `1`건(명시 제공자만). 연결 실패 시 미수신 가능 |
     | `elevenlabs` \| `openai` 명시 | 무관 | 없음 | `409 missing_api_key` | `0`건 |
     | 미지원 값(`browser`, 빈 문자열 `""`, 미등록 ID 등) 또는 URL 해석 뒤 `engine`이 두 번 이상 지정된 요청 | 무관 | 무관 | `400 invalid_engine` | `0`건 |
-    | **생략** | 정상 읽기 + `voice.dictation.engine == "local"` | 무관 | 구형 로컬 호출자 호환: 로컬 `whisper-cli`로만 처리(실패 시 `503`, **외부 폴백 금지**) | `0`건 |
+    | **생략** | 정상 읽기 + `voice.dictation.engine == "local"` | 무관 | 구형 로컬 호출자 호환: 로컬 `whisper-cli`로만 처리한다. 오류 코드는 `local` 명시 행과 같다. **외부 폴백 금지** | `0`건 |
     | **생략** | 정상 읽기 + `browser` · 미기재(신규 기본값 포함) · `elevenlabs` · `openai` · 비정상 값 | 무관(키 있어도 거절) | `400 stt_engine_required` | `0`건 |
     | **생략** | 설정 파일 읽기·파싱·스키마 오류(`try_read_settings_json` 실패) | 무관(키 있어도 거절) | `503 settings_unreadable`(설정 파일 덮어쓰기 금지, 기본값·외부 폴백 금지) | `0`건 |
 
