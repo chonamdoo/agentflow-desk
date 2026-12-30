@@ -8,6 +8,7 @@ import {
 } from "node:http";
 import { type AddressInfo, connect as netConnect, type Socket } from "node:net";
 import { join } from "node:path";
+import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { expectComposerValue } from "./support/composer";
@@ -96,7 +97,19 @@ async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
             upRes.on("end", () => {
               if (upRes.statusCode === 200) {
                 try {
-                  const parsed = JSON.parse(Buffer.concat(resChunks).toString("utf8")) as {
+                  const rawRes = Buffer.concat(resChunks);
+                  const encoding = String(upRes.headers["content-encoding"] ?? "")
+                    .trim()
+                    .toLowerCase();
+                  const decodedRes =
+                    encoding === "gzip" || encoding === "x-gzip"
+                      ? gunzipSync(rawRes)
+                      : encoding === "deflate"
+                        ? inflateSync(rawRes)
+                        : encoding === "br"
+                          ? brotliDecompressSync(rawRes)
+                          : rawRes;
+                  const parsed = JSON.parse(decodedRes.toString("utf8")) as {
                     queueItem?: { queueId?: string };
                     message?: { messageId?: string };
                   };

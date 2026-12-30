@@ -1947,10 +1947,7 @@ function ScopedBotsPage({
   const statusMenuRef = useCallback((menu: HTMLElement | null) => {
     if (!menu) return;
     const target = menu instanceof HTMLDetailsElement ? menu.querySelector("summary") : menu;
-    if (
-      (restoreStatusFocus.current === "menu" || restoreStatusFocus.current === "toggle") &&
-      document.activeElement === document.body
-    ) {
+    if (restoreStatusFocus.current === "menu" && document.activeElement === document.body) {
       target?.focus();
     }
     return () => {
