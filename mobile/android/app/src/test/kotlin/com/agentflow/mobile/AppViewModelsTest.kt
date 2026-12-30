@@ -104,6 +104,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -1316,6 +1317,70 @@ class AppViewModelsTest {
 
             assertFalse(vm.state.value.connectionLost)
             assertFalse(vm.state.value.resultIsError)
+        } finally {
+            vm.setVisible(false)
+            runCurrent()
+        }
+    }
+
+    @Test
+    fun briefingViewModelClearsAccountIdWhenSessionChangesBeforeDetailLoadsOrFails() = runTest(mainDispatcher) {
+        val gate = kotlinx.coroutines.CompletableDeferred<Result<ProjectSessionDetail>>()
+        val repo = object : TestQuickInstructionRepository {
+            override suspend fun resolveSession(): Result<ProjectSessionSummary> = Result.success(
+                ProjectSessionSummary(
+                    sessionId = "sess-a",
+                    projectId = "home",
+                    title = "홈 A",
+                    status = "idle",
+                    provider = "codex",
+                    accountId = "acc-a",
+                    model = "gpt-5.4",
+                ),
+            )
+
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                if (sessionId == "sess-b") {
+                    gate.await()
+                } else {
+                    Result.success(
+                        ProjectSessionDetail(
+                            session = ProjectSessionSummary(
+                                sessionId = sessionId,
+                                projectId = "home",
+                                title = "홈 A",
+                                status = "idle",
+                                provider = "codex",
+                                accountId = "acc-a",
+                                model = "gpt-5.4",
+                            ),
+                            messages = emptyList<ProjectSessionMessage>().toImmutableList(),
+                        ),
+                    )
+                }
+
+            override suspend fun send(
+                sessionId: String?,
+                text: String,
+                selection: ChatModelOption?,
+            ): Result<HomeInstructionReceipt> = Result.success(HomeInstructionReceipt("running", sessionId))
+        }
+        val vm = BriefingViewModel(repo)
+        try {
+            vm.setVisible(true)
+            vm.syncSession(connected = true, snapshotSessionId = "sess-a")
+            runCurrent()
+            assertEquals("acc-a", vm.state.value.currentAccountId)
+
+            vm.syncSession(connected = true, snapshotSessionId = "sess-b")
+            assertEquals("sess-b", vm.state.value.sessionId)
+            assertNull(vm.state.value.currentProvider)
+            assertNull(vm.state.value.currentAccountId)
+
+            gate.complete(Result.failure(IOException("timeout")))
+            runCurrent()
+            assertEquals("sess-b", vm.state.value.sessionId)
+            assertNull(vm.state.value.currentAccountId)
         } finally {
             vm.setVisible(false)
             runCurrent()

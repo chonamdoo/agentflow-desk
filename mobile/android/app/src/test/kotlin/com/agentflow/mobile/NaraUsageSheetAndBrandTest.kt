@@ -1428,6 +1428,39 @@ class NaraUsageSheetAndBrandTest {
         )
         assertNull(oldServerComputed.accountCard)
         assertEquals("계정별 집계 정보가 없어요.", oldServerComputed.accountEmptyMessage)
+
+        val unknownWithoutUnpricedTurns = multiAccountSnapshot().copy(
+            allDays = listOf("2026-12-24"),
+            dailyByAccount = listOf(
+                UsageDailyAccountRow(
+                    date = "2026-12-24",
+                    provider = "claude",
+                    accountId = "acc-u",
+                    label = "미산정",
+                    totals = UsageTokenTotals(
+                        totalTokens = 2_000L,
+                        costUsd = 0.0,
+                        resolvedCostUsd = null,
+                        costStatus = "unknown",
+                        unpricedTurns = 0,
+                        turns = 2,
+                    ),
+                ),
+            ),
+        )
+        val unknownCostComputed = computeUsageReportSection(
+            snapshot = unknownWithoutUnpricedTurns,
+            tab = NaraUsageTab.COST,
+            range = NaraUsageRange.WEEK,
+            selectedProviderId = "claude",
+            nowEpochMs = nowMs,
+        )
+        assertEquals(
+            listOf("미산정" to "가격 모름"),
+            unknownCostComputed.accountCard?.rows?.map { it.label to it.valueText },
+        )
+        assertEquals("가격을 몰라요", unknownCostComputed.accountCard?.headlineText)
+        assertFalse(unknownCostComputed.hasPartialUnpriced)
     }
 
     private fun captureView(view: View): Bitmap {

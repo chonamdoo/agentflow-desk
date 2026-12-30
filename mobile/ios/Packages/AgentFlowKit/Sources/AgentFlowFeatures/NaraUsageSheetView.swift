@@ -148,7 +148,7 @@ public enum NaraUsageAccountBreakdown {
                     agg.hasUnpriced = true
                 }
             } else if unpriced {
-                if let rawCost = totals.costUsd, rawCost.isFinite, (rawCost > 0 || totals.turns > totals.unpricedTurns) {
+                if let rawCost = totals.costUsd, rawCost.isFinite, status != "unknown", (rawCost > 0 || totals.turns > totals.unpricedTurns) {
                     agg.knownCost += rawCost
                     agg.hasKnownCost = true
                 }
@@ -240,7 +240,28 @@ public enum NaraUsageAccountBreakdown {
     }
 }
 
+public struct NaraUsageSliceCostState: Equatable, Sendable {
+    public let hasUnpricedActivity: Bool
+    public let hasKnownCost: Bool
+    public let isPartial: Bool
+    public let isUnpriced: Bool
+}
+
 public enum NaraUsageMetricsNotice {
+    public static func sliceCostState(
+        isTokens: Bool,
+        hasUnpricedActivity: Bool,
+        hasKnownCost: Bool
+    ) -> NaraUsageSliceCostState {
+        let activeUnpriced = !isTokens && hasUnpricedActivity
+        return NaraUsageSliceCostState(
+            hasUnpricedActivity: activeUnpriced,
+            hasKnownCost: hasKnownCost,
+            isPartial: activeUnpriced && hasKnownCost,
+            isUnpriced: activeUnpriced && !hasKnownCost
+        )
+    }
+
     public static func shouldShowEmptyNote(
         matchingSeriesEmpty: Bool,
         hasSelectedProvider: Bool,
@@ -985,7 +1006,12 @@ public struct NaraUsageContentView: View {
                 || overview.unpricedTurnCount > 0
             let showEarlyFallback = matchingSeries.isEmpty && selectedProvider == nil && overview.fullDailyLabels.isEmpty
             let fallbackCost = overview.resolvedCostUsd ?? overview.totalCostUsd
-            let fallbackPartial = !isTokens && overviewHasUnpriced && fallbackCost > 0
+            let fallbackHasKnownCost = overview.resolvedCostUsd != nil || (overview.costStatus != "unknown" && fallbackCost > 0)
+            let fallbackCostState = NaraUsageMetricsNotice.sliceCostState(
+                isTokens: isTokens,
+                hasUnpricedActivity: overviewHasUnpriced,
+                hasKnownCost: fallbackHasKnownCost
+            )
             let accountResult = NaraUsageAccountBreakdown.compute(
                 overview: overview,
                 isTokens: isTokens,
@@ -1000,7 +1026,7 @@ public struct NaraUsageContentView: View {
                     return false
                 }
                 if showEarlyFallback {
-                    return fallbackPartial
+                    return fallbackCostState.isPartial
                 }
                 let sliceTotal: Double = {
                     if slice.currentIndices.isEmpty { return 0 }
@@ -1022,7 +1048,14 @@ public struct NaraUsageContentView: View {
                         guard let summary = seriesSummaries[series.id] else { return false }
                         return summary.isUnpriced || summary.isPartial
                     }
-                return hasUnpriced && sliceTotal > 0
+                let hasSliceKnownCost = matchingSeries.isEmpty
+                    ? (sliceTotal > 0)
+                    : matchingSeries.contains { seriesSummaries[$0.id]?.hasKnownCost == true }
+                return NaraUsageMetricsNotice.sliceCostState(
+                    isTokens: isTokens,
+                    hasUnpricedActivity: hasUnpriced,
+                    hasKnownCost: hasSliceKnownCost
+                ).isPartial
             }()
 
             if matchingSeries.isEmpty && selectedProvider != nil {
@@ -1034,7 +1067,7 @@ public struct NaraUsageContentView: View {
                     NaraNote(message: "여기에는 아직 사용 기록이 없어요.", tone: .neutral)
                 }
             } else if showEarlyFallback {
-                let fallbackUnpriced = !isTokens && overviewHasUnpriced && fallbackCost <= 0
+                let fallbackUnpriced = fallbackCostState.isUnpriced
                 let fallbackTotal = isTokens
                     ? NaraUsageFormatters.tokenCount(overview.totalTokens ?? 0)
                     : (fallbackUnpriced ? "가격을 몰라요" : UsageFormat.usd(fallbackCost))
@@ -1100,8 +1133,16 @@ public struct NaraUsageContentView: View {
                         return summary.isUnpriced || summary.isPartial
                     }
                 }()
-                let isSlicePartial = !isTokens && hasSliceUnpricedActivity && totalValue > 0
-                let isSliceUnpriced = !isTokens && hasSliceUnpricedActivity && totalValue <= 0
+                let hasSliceKnownCost = matchingSeries.isEmpty
+                    ? (totalValue > 0)
+                    : matchingSeries.contains { seriesSummaries[$0.id]?.hasKnownCost == true }
+                let sliceCostState = NaraUsageMetricsNotice.sliceCostState(
+                    isTokens: isTokens,
+                    hasUnpricedActivity: hasSliceUnpricedActivity,
+                    hasKnownCost: hasSliceKnownCost
+                )
+                let isSlicePartial = sliceCostState.isPartial
+                let isSliceUnpriced = sliceCostState.isUnpriced
                 let isPreviousSliceUnpriced: Bool = {
                     if isTokens || slice.previousIndices.isEmpty { return false }
                     if matchingSeries.isEmpty {

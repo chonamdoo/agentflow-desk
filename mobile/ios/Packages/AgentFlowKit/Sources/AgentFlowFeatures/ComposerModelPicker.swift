@@ -539,6 +539,49 @@ struct ComposerModelPreferenceCache: Equatable {
     }
 }
 
+struct ComposerModelLoadState: Equatable {
+    private(set) var activeScope: ProviderDirectoryScope?
+    private(set) var models: [ComposerModel]?
+    private(set) var error: String?
+
+    mutating func reset() {
+        activeScope = nil
+        models = nil
+        error = nil
+    }
+
+    mutating func beginLoad(scope: ProviderDirectoryScope?) {
+        if activeScope != scope {
+            models = nil
+        }
+        activeScope = scope
+        error = nil
+    }
+
+    @discardableResult
+    mutating func applySuccess(scope: ProviderDirectoryScope?, models: [ComposerModel]) -> Bool {
+        guard activeScope == scope else { return false }
+        self.models = models
+        self.error = nil
+        return true
+    }
+
+    @discardableResult
+    mutating func applyNotFound(scope: ProviderDirectoryScope?) -> Bool {
+        guard activeScope == scope else { return false }
+        self.models = []
+        self.error = nil
+        return true
+    }
+
+    @discardableResult
+    mutating func applyFailure(scope: ProviderDirectoryScope?, message: String) -> Bool {
+        guard activeScope == scope else { return false }
+        self.error = message
+        return true
+    }
+}
+
 private struct ComposerModelTaskKey: Equatable {
     let scope: ProviderDirectoryScope?
     let target: ComposerModelTarget
@@ -561,9 +604,8 @@ struct ComposerModelPicker: View {
     @Environment(\.deskRealtimeSignals) private var realtimeSignals
     @Environment(\.providerDirectoryScope) private var connectionScope
     @State private var presented = false
-    @State private var models: [ComposerModel]?
+    @State private var loadState = ComposerModelLoadState()
     @State private var preferenceCache = ComposerModelPreferenceCache()
-    @State private var error: String?
 
     var body: some View {
         let chipTitle = ComposerModelFormatters.chipTitle(
@@ -575,8 +617,7 @@ struct ComposerModelPicker: View {
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty }
         Button {
-            models = nil
-            error = nil
+            loadState.reset()
             presented = true
         } label: {
             ComposerModelControlLabel(
@@ -600,8 +641,8 @@ struct ComposerModelPicker: View {
                 currentServiceTier: currentServiceTier,
                 autonomy: autonomy,
                 selection: $selection,
-                models: models,
-                error: error,
+                models: loadState.models,
+                error: loadState.error,
                 onClose: { presented = false }
             )
             .presentationDetents([.height(560), .large])
@@ -618,6 +659,7 @@ struct ComposerModelPicker: View {
             ) {
                 let requestScope = connectionScope
                 preferenceCache.clearIfDifferent(from: requestScope)
+                loadState.beginLoad(scope: requestScope)
                 do {
                     async let modelsTask = repository.fetchComposerModels(for: target)
                     async let preferencesTask: ModelPreferences? = {
@@ -641,15 +683,16 @@ struct ComposerModelPicker: View {
                         currentProvider: currentProvider,
                         currentAccountId: currentAccountId
                     )
-                    models = visible
+                    loadState.applySuccess(scope: requestScope, models: visible)
                     if let reconciled = ComposerModelFormatters.reconcileSelection(selection, catalog: loaded) {
                         selection = reconciled
                     }
                 } catch DomainError.serverRefused(let code, _) where code == "http_404" {
-                    models = []
+                    guard !Task.isCancelled, connectionScope == requestScope else { return }
+                    loadState.applyNotFound(scope: requestScope)
                 } catch {
-                    if !Task.isCancelled {
-                        self.error = UserFacingCopy.errorMessageKo(error)
+                    if !Task.isCancelled, connectionScope == requestScope {
+                        loadState.applyFailure(scope: requestScope, message: UserFacingCopy.errorMessageKo(error))
                     }
                 }
             }

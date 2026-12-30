@@ -3167,6 +3167,7 @@ class BriefingViewModel internal constructor(
                 mutableState.value = current.copy(
                     sessionId = snapshotSessionId,
                     currentProvider = null,
+                    currentAccountId = null,
                     selectedModel = if (current.sessionId != null) null else current.selectedModel,
                 )
             }

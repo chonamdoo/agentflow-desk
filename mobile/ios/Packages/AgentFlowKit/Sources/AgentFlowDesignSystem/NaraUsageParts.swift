@@ -220,12 +220,20 @@ public struct NaraUsageSeriesSliceSummary: Equatable, Sendable {
     public let tokens: Int
     public let isUnpriced: Bool
     public let isPartial: Bool
+    public let hasKnownCost: Bool
 
-    public init(costUsd: Double, tokens: Int, isUnpriced: Bool, isPartial: Bool = false) {
+    public init(
+        costUsd: Double,
+        tokens: Int,
+        isUnpriced: Bool,
+        isPartial: Bool = false,
+        hasKnownCost: Bool? = nil
+    ) {
         self.costUsd = costUsd
         self.tokens = tokens
         self.isUnpriced = isUnpriced
         self.isPartial = isPartial
+        self.hasKnownCost = hasKnownCost ?? (!isUnpriced && costUsd > 0)
     }
 
     public static func evaluate(
@@ -234,11 +242,12 @@ public struct NaraUsageSeriesSliceSummary: Equatable, Sendable {
     ) -> NaraUsageSeriesSliceSummary {
         var cost = 0.0
         var tokens = 0
+        var hasKnownCost = false
         var hasUnpricedActivity = false
         let hasDailyResolved = !series.dailyResolvedCostUsd.isEmpty
 
         if indices.isEmpty {
-            return NaraUsageSeriesSliceSummary(costUsd: 0, tokens: 0, isUnpriced: false, isPartial: false)
+            return NaraUsageSeriesSliceSummary(costUsd: 0, tokens: 0, isUnpriced: false, isPartial: false, hasKnownCost: false)
         }
 
         for index in indices {
@@ -249,14 +258,19 @@ public struct NaraUsageSeriesSliceSummary: Equatable, Sendable {
                 let resolved = index < series.dailyResolvedCostUsd.count ? series.dailyResolvedCostUsd[index] : nil
                 if let resolved {
                     cost += resolved
+                    hasKnownCost = true
                 } else if dayRawCost > 0 {
                     cost += dayRawCost
+                    hasKnownCost = true
                     hasUnpricedActivity = true
                 } else if dayTokens > 0 {
                     hasUnpricedActivity = true
                 }
             } else {
                 cost += dayRawCost
+                if dayRawCost > 0 {
+                    hasKnownCost = true
+                }
             }
         }
 
@@ -265,13 +279,14 @@ public struct NaraUsageSeriesSliceSummary: Equatable, Sendable {
             && (tokens > 0 || cost > 0)
 
         let anyUnpriced = hasUnpricedActivity || legacyUnpriced
-        let isPartial = anyUnpriced && cost > 0
-        let isUnpriced = anyUnpriced && cost <= 0
+        let isPartial = anyUnpriced && hasKnownCost
+        let isUnpriced = anyUnpriced && !hasKnownCost
         return NaraUsageSeriesSliceSummary(
             costUsd: cost,
             tokens: tokens,
             isUnpriced: isUnpriced,
-            isPartial: isPartial
+            isPartial: isPartial,
+            hasKnownCost: hasKnownCost
         )
     }
 }
