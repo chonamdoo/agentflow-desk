@@ -2335,6 +2335,7 @@ mod tests {
         let sessions = vec![
             make_session("s-1", "One", "codex", &nested, "running", None),
             make_session("s-2", "Two", "claude", &nested, "running", None),
+            make_session("s-3", "Three", "agy", &nested, "running", None),
         ];
         let scan =
             || detect_project_worktree_conflicts("proj-1", &repo, Some("main"), &sessions, true);
@@ -2342,8 +2343,11 @@ mod tests {
         let first = scan();
         assert!(!nested.exists());
         assert!(first.unmeasured.is_empty(), "{:?}", first.unmeasured);
-        assert_eq!(first.conflicts.len(), 1);
-        assert_eq!(first.conflicts[0].overlapping_paths, vec!["probe.txt"]);
+        assert_eq!(first.conflicts.len(), 3);
+        for pair in &first.conflicts {
+            assert_eq!(pair.overlapping_paths, vec!["probe.txt"]);
+            assert_eq!(pair.overlapping_count, 1);
+        }
 
         let second = scan();
         let reasons: Vec<&str> = second
@@ -2351,7 +2355,7 @@ mod tests {
             .iter()
             .map(|entry| entry.reason.as_str())
             .collect();
-        assert_eq!(reasons, vec!["worktree_missing", "worktree_missing"]);
+        assert_eq!(reasons, vec!["worktree_missing"; 3]);
     }
 
     #[cfg(unix)]
