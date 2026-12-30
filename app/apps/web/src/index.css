@@ -5922,6 +5922,26 @@
     }
   }
 
+  [data-e810-shell="true"][data-keyboard-open="true"][data-phone-landscape="true"]:has(
+      [data-testid="thread-body-below-header"]
+    )
+    .nara-foot-wrap:has([data-testid="dictation-toolbar"]) {
+    padding-block: 0;
+  }
+
+  [data-e810-shell="true"][data-keyboard-open="true"][data-phone-landscape="true"]
+    .voice-composer
+    .message-box:has([data-testid="dictation-toolbar"]) {
+    padding-block: var(--s1u);
+  }
+
+  [data-e810-shell="true"][data-keyboard-open="true"][data-phone-landscape="true"]
+    .voice-composer
+    .message-box:has([data-testid="dictation-toolbar"])
+    .message-body {
+    padding-block: var(--s1u);
+  }
+
   @media (max-height: 480px) {
     [data-e810-shell="true"]:has([data-testid="thread-body-below-header"])
       [data-thread-empty-scroll="true"] {
