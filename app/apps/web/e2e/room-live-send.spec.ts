@@ -276,7 +276,7 @@ function controlTabKeys(browserName: string) {
 }
 
 for (const [width, height] of [
-  [320, 320],
+  [568, 320],
   [390, 844],
   [1440, 900],
 ] as const) {

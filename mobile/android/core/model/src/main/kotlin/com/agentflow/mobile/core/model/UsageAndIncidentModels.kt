@@ -236,6 +236,26 @@ data class UsageProviderEntry(
     val manualRefreshAllowed: Boolean = false,
 )
 
+data class UsageAccountBucket(
+    val key: String,
+    val hostId: String? = null,
+    val provider: String,
+    val accountId: String,
+    val label: String,
+    val accountSource: String? = null,
+    val totals: UsageTokenTotals,
+)
+
+data class UsageDailyAccountRow(
+    val date: String,
+    val hostId: String? = null,
+    val provider: String,
+    val accountId: String,
+    val label: String,
+    val accountSource: String? = null,
+    val totals: UsageTokenTotals,
+)
+
 data class UsageSnapshot(
     val rangeLabel: String,
     val timezone: String,
@@ -258,6 +278,8 @@ data class UsageSnapshot(
     val modelSeries: List<UsageSeriesItem> = emptyList(),
     val allDays: List<String> = emptyList(),
     val dailyTotals: Map<String, UsageTokenTotals> = emptyMap(),
+    val byAccount: List<UsageAccountBucket>? = null,
+    val dailyByAccount: List<UsageDailyAccountRow>? = null,
 )
 
 enum class IncidentVisibility {

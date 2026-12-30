@@ -1,0 +1,357 @@
+.naraMenuDemoRoot {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  background: var(--bg);
+  color: var(--fg);
+  z-index: 40;
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+}
+
+.naraMenuDemoSide {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 10px;
+  background: var(--base);
+  border-right: 1px solid var(--line);
+  min-width: 0;
+  overflow-y: auto;
+}
+
+.naraMenuDemoHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 6px;
+}
+
+.naraMenuDemoTitle {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg3);
+  margin: 0;
+}
+
+.naraMenuDemoPlus {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--fg2);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.naraMenuDemoRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  min-height: 34px;
+  min-width: 0;
+  color: var(--fg2);
+}
+
+.naraMenuDemoRow[data-active="true"] {
+  background: var(--sel);
+  color: var(--fg);
+}
+
+.naraMenuDemoRowMain {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.naraMenuDemoRowName {
+  font-size: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.naraMenuDemoBadge {
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--s2);
+  color: var(--fg3);
+  flex: none;
+}
+
+.naraMenuTrigger {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--fg3);
+  font-size: 16px;
+  line-height: 1;
+  flex: none;
+}
+
+.naraMenuTrigger:hover,
+.naraMenuTrigger[aria-expanded="true"] {
+  background: var(--hov);
+  color: var(--fg);
+}
+
+.naraMenuDemoMain {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 24px;
+  gap: 14px;
+}
+
+.naraMenuMsgCard {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  max-width: 680px;
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: var(--r3);
+  background: var(--s1);
+  border: 1px solid var(--line);
+}
+
+.naraMenuMsgBody {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.naraMenuMsgBody strong {
+  font-size: 13px;
+  color: var(--fg3);
+  font-weight: 600;
+}
+
+.naraMenuMsgBody p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--fg);
+}
+
+.naraFirstProjectCenter {
+  margin: auto;
+  max-width: 420px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 16px;
+}
+
+.naraFirstProjectCenter h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--fg);
+  letter-spacing: -0.02em;
+}
+
+.naraFirstProjectCenter p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--fg3);
+}
+
+.naraFirstProjectActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.naraFirstProjectBtn {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 600;
+  background: var(--s2);
+  color: var(--fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.naraFirstProjectBtn.primary {
+  background: var(--solid);
+  color: var(--ink);
+}
+
+.naraPopupBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: transparent;
+}
+
+.naraPopupMenu {
+  position: fixed;
+  z-index: 100;
+  width: 224px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--s1);
+  color: var(--fg);
+  border: 1px solid var(--edge);
+  border-radius: 9px;
+  padding: 5px 0;
+  box-shadow: var(--sh2);
+  font: 14px/20px -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+}
+
+.naraPopupGroup {
+  padding: 4px 13px 2px;
+  font-size: 12px;
+  color: var(--fg4);
+  font-weight: 500;
+  user-select: none;
+}
+
+.naraPopupSep {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 5px 13px;
+}
+
+.naraPopupItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: calc(100% - 10px);
+  min-height: 28px;
+  height: 28px;
+  margin: 0 5px;
+  padding: 0 8px;
+  border-radius: 5px;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 400;
+  color: var(--fg);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.naraPopupItem:hover:not(:disabled),
+.naraPopupItem:focus:not(:disabled),
+.naraPopupItem:focus-visible:not(:disabled) {
+  background: var(--s3);
+  color: var(--fg);
+  outline: none;
+}
+
+.naraPopupItem:disabled {
+  color: var(--fg4);
+  opacity: 0.55;
+  cursor: default;
+}
+
+.naraPopupItem[data-destructive="true"] {
+  color: var(--red);
+}
+
+.naraPopupItem[data-destructive="true"]:hover:not(:disabled),
+.naraPopupItem[data-destructive="true"]:focus:not(:disabled) {
+  color: var(--red);
+  background: var(--s3);
+}
+
+.naraPopupLabel {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.naraPopupMeta {
+  flex: none;
+  font-size: 13px;
+  color: var(--fg3);
+  white-space: nowrap;
+}
+
+.naraPopupStatus {
+  font-size: 12px;
+  color: var(--fg3);
+  margin-top: auto;
+  min-height: 18px;
+}
+
+@media (max-width: 599px) {
+  .naraMenuDemoRoot {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .naraMenuDemoSide {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    padding: 8px 10px;
+    max-height: 46vh;
+  }
+
+  .naraMenuDemoMain {
+    padding: 12px;
+  }
+}
+
+.naraMenuDemoRoot[data-phone="1"] .naraMenuTrigger,
+.naraMenuDemoRoot[data-phone="1"] .naraMenuDemoPlus,
+.naraMenuDemoRoot[data-phone="1"] .naraFirstProjectBtn {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.naraMenuDemoRoot[data-android="1"] .naraMenuTrigger,
+.naraMenuDemoRoot[data-android="1"] .naraMenuDemoPlus,
+.naraMenuDemoRoot[data-android="1"] .naraFirstProjectBtn {
+  min-width: 48px;
+  min-height: 48px;
+}
+
+.naraPopupMenu[data-phone="1"] .naraPopupItem {
+  min-height: 44px;
+  height: auto;
+  padding-block: 10px;
+}
+
+.naraPopupMenu[data-android="1"] .naraPopupItem {
+  min-height: 48px;
+  height: auto;
+  padding-block: 12px;
+}

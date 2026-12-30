@@ -10,7 +10,15 @@ import { useProjectArchived, useSession } from "@/lib/queries";
 import { mayCallBot } from "@/lib/usage-limit";
 import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
-import { useUiStore } from "@/stores/ui";
+import { type AccountBlockedCode, useUiStore } from "@/stores/ui";
+
+export function isAccountBlockedCode(code: string | null | undefined): code is AccountBlockedCode {
+  return (
+    code === "account_unavailable" ||
+    code === "account_login_required" ||
+    code === "account_identity_unverified"
+  );
+}
 
 function explicitAccountId(accountId: string | null | undefined): string | null {
   const trimmed = accountId?.trim();
@@ -21,6 +29,7 @@ function isUsableAccount(
   accounts: readonly ProviderAccountWithStatus[],
   provider: string,
   accountId: string,
+  code: AccountBlockedCode = "account_unavailable",
 ): boolean {
   return accounts.some(
     ({ account, status }) =>
@@ -28,7 +37,8 @@ function isUsableAccount(
       !isBillingInactive({ status }) &&
       account.enabled &&
       account.archivedAt === null &&
-      account.providerKind === provider,
+      account.providerKind === provider &&
+      (code === "account_unavailable" || status.verificationState === "verified"),
   );
 }
 
@@ -38,11 +48,11 @@ export function reportAccountUnavailable(
   accountId: string | null | undefined,
   error: unknown,
 ): boolean {
-  if (!(error instanceof ApiRequestError) || error.code !== "account_unavailable") {
+  if (!(error instanceof ApiRequestError) || !isAccountBlockedCode(error.code)) {
     return false;
   }
   void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
-  useUiStore.getState().setAccountBlocked(sessionId, accountId ?? null);
+  useUiStore.getState().setAccountBlocked(sessionId, accountId ?? null, error.code);
   return true;
 }
 
@@ -52,6 +62,7 @@ export function useAccountBlocked(
   const blocked = useUiStore((s) => s.accountBlocked[session.id]);
   const matches = blocked !== undefined && blocked.accountId === (session.accountId ?? null);
   const blockedId = matches ? explicitAccountId(blocked.accountId) : null;
+  const code = blocked?.code ?? "account_unavailable";
   const accountsQuery = useProviderAccountsList({
     enabled: blockedId !== null,
     refetchOnMount: "always",
@@ -65,7 +76,7 @@ export function useAccountBlocked(
     !accountsQuery.isFetching &&
     !accountsQuery.isError &&
     accountsQuery.dataUpdatedAt > blocked.at &&
-    isUsableAccount(accounts, session.provider, blockedId)
+    isUsableAccount(accounts, session.provider, blockedId, code)
   ) {
     return false;
   }
@@ -75,6 +86,7 @@ export function useAccountBlocked(
 export function useChatAccountUnavailableForTurn(
   sessionId: string,
   turnId: string | null | undefined,
+  code: AccountBlockedCode = "account_unavailable",
 ): boolean {
   const session = useSession(sessionId);
   const archived = useProjectArchived(session?.projectId);
@@ -87,22 +99,31 @@ export function useChatAccountUnavailableForTurn(
   }).data?.accounts;
   if (!active || !session || accounts === undefined) return false;
   const chosen = explicitAccountId(session.accountId);
-  if (chosen) return !isUsableAccount(accounts, session.provider, chosen);
+  if (chosen) return !isUsableAccount(accounts, session.provider, chosen, code);
   if (session.accountId?.trim().startsWith("default:")) return false;
   return !calledBot;
 }
 
-export function AccountUnavailableNotice({ sessionId }: { sessionId: string }) {
+export function AccountUnavailableNotice({
+  sessionId,
+  code,
+}: {
+  sessionId: string;
+  code?: AccountBlockedCode;
+}) {
   const { t } = useI18n();
   const navigate = useNavigate();
   const inMainView = useLayoutStore((s) => s.activeRightSessionId === sessionId);
   const requestAccountPicker = useUiStore((s) => s.requestAccountPicker);
+  const storedCode = useUiStore((s) => s.accountBlocked[sessionId]?.code);
+  const effectiveCode = code ?? storedCode ?? "account_unavailable";
   const provider = useSession(sessionId)?.provider;
   const accounts = useProviderAccountsList({
     refetchOnMount: "always",
     refetchOnWindowFocus: "always",
   }).data?.accounts;
   const noneOn =
+    effectiveCode === "account_unavailable" &&
     provider !== undefined &&
     accounts !== undefined &&
     !accounts.some(
@@ -112,6 +133,14 @@ export function AccountUnavailableNotice({ sessionId }: { sessionId: string }) {
         !isBillingInactive({ status }) &&
         account.providerKind === provider,
     );
+  const messageKey =
+    effectiveCode === "account_login_required"
+      ? "providers.err.loginRequired"
+      : effectiveCode === "account_identity_unverified"
+        ? "providers.err.identityUnverified"
+        : noneOn
+          ? "account.none"
+          : "account.unavailable";
   const pick = () => {
     if (inMainView) requestAccountPicker(sessionId);
     else void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
@@ -123,9 +152,7 @@ export function AccountUnavailableNotice({ sessionId }: { sessionId: string }) {
       data-tone="failed"
       className="flex flex-wrap items-center justify-end gap-[var(--s2u)] rounded-[var(--r-lg)] bg-[var(--card)] px-[var(--s3u)] py-[var(--s2u)] text-sm shadow-[var(--lift-1)]"
     >
-      <span className="min-w-0 basis-full break-keep sm:flex-1 sm:basis-0">
-        {t(noneOn ? "account.none" : "account.unavailable")}
-      </span>
+      <span className="min-w-0 basis-full break-keep sm:flex-1 sm:basis-0">{t(messageKey)}</span>
       {noneOn ? (
         <>
           <Button asChild size="sm" className="pointer-coarse:min-h-11">

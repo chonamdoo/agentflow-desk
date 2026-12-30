@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./design/ui/agentflow/assets/agentflow.svg" width="88" height="88" alt="Nara 앱 아이콘" />
   <h1>Nara</h1>
-  <p>코딩 에이전트 세션, 1:1·멀티 봇 협업, 작업 흐름(DAG), 코드 변경(diff) 검토, 모바일 연결을 한 창에서 다루는 macOS 네이티브 앱</p>
+  <p>AI와 나눈 대화, 바뀐 파일, 실행 화면, 확인할 요청을 한 창에서 다루는 macOS 네이티브 앱</p>
   <p>
     <a href="https://github.com/chonamdoo/agentflow/releases/download/v0.7.14/AgentFlow-0.7.14-apple-silicon.dmg">
       <img src="./docs/assets/download-macos-button.svg" width="264" height="52" alt="Download for macOS" />
@@ -23,7 +23,7 @@
   <p>
     <a href="#화면-미리보기">화면 미리보기</a> |
     <a href="#빠른-시작">빠른 시작</a> |
-    <a href="#주요-기능-v0714">주요 기능</a> |
+    <a href="#주요-기능">주요 기능</a> |
     <a href="#저장소-구성과-기술-스택">기술 스택</a> |
     <a href="#브랜치와-기여-규칙">기여 규칙</a> |
     <a href="#다운로드와-무결성-확인">다운로드</a>
@@ -32,42 +32,60 @@
 
 ---
 
-**Nara**는 프로젝트 코딩 세션, 1:1 봇과 그룹 대화방, 작업 흐름(DAG) 편집기, 변경(diff) 검토, 승인 대기열을 한 화면에 모은 macOS 데스크톱 앱입니다.
+**Nara**는 프로젝트 대화, 봇과 그룹 대화, 변경 파일 검토, Android·iOS·브라우저 실행 화면, 확인할 요청을 한 화면에 모은 macOS 데스크톱 앱입니다. 같은 서버를 웹, Android, iOS 앱에서도 씁니다.
 
-Metal과 CoreText 기반 Rust GPUI 클라이언트에 단독 Rust 서버(`af-desk-server`)를 함께 묶어 배포합니다. Node.js나 별도 런타임을 설치하지 않아도 앱을 열면 로컬 SQLite 상태와 실행 서버가 바로 시작됩니다. 코딩 실행 상태는 `af` CLI 동사만 변경하고 완료는 `run.done`으로 판정하며, 파일 수정과 외부 발송처럼 부작용이 있는 작업은 `확인` 화면에서 사용자가 승인한 뒤에만 실행합니다.
+홈 화면은 없습니다. 앱을 열면 마지막에 보던 대화가 열리고, 대화가 없으면 새 대화가 열립니다.
 
 ## 화면 미리보기
 
+> 아래 그림은 네 앱이 따르는 [Nara 시안](./docs/design/nara/README.md)을 찍은 것이며, 이름과 숫자는 예시입니다. 실제 앱과 다른 점은 [시안 점검표](./docs/design/nara/SETTINGS-REVIEW.md)에 있습니다. 배포본 `v0.7.14`(2026-12-04)는 이 시안을 적용하기 전에 만들어 화면이 다릅니다. 새 화면은 [소스에서 빌드](#2-소스에서-빌드-및-실행)해 확인합니다.
+
 <table>
   <tr>
-    <td align="center">
-      <img src="./docs/assets/01-desktop-home.jpg" alt="다크 모드 홈과 프로젝트 작업 공간" />
-      <br /><sub><b>1. 홈과 작업 공간 (다크 모드)</b><br />왼쪽 탐색 막대에서 홈, 확인, 작업 흐름, 운영 점검, 프로젝트, 1:1 봇과 그룹 대화를 오가고 가운데에서 작업을 지시합니다.</sub>
+    <td align="center" colspan="2">
+      <img src="./docs/assets/nara-desktop-thread.jpg" alt="왼쪽 목록, 가운데 대화, 오른쪽 스레드로 나뉜 Nara 데스크톱 화면" />
+      <br /><sub><b>1. 대화와 스레드</b><br />왼쪽에서 봇과 프로젝트 대화를 고르고, 가운데에서 일을 맡깁니다. 오른쪽 <code>스레드</code>에서 진행 단계, 결과, 할 일, 변경 파일, 이슈 · PR을 봅니다.</sub>
     </td>
   </tr>
   <tr>
-    <td align="center">
-      <img src="./docs/assets/02-desktop-group-rooms.jpg" alt="다크 모드 멀티 봇 그룹 대화와 체인 보안 원장" />
-      <br /><sub><b>2. 멀티 봇 그룹 대화와 보안 원장 (다크 모드)</b><br />여러 봇이 이어받아 협업하는 그룹 대화 상태, 6대 무한 반복 방지 조건, 체인 보안 원장을 한 화면에서 확인합니다.</sub>
+    <td align="center" width="50%">
+      <img src="./docs/assets/nara-desktop-live-screen.jpg" alt="대화 옆에 열린 Android 에뮬레이터 실행 화면" />
+      <br /><sub><b>2. 실행 화면</b><br />Android 에뮬레이터, iOS 시뮬레이터, Chrome을 대화 옆에서 보고 다룹니다.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/assets/nara-desktop-review.jpg" alt="작업 패널에서 변경 파일을 검토하는 화면" />
+      <br /><sub><b>3. 작업 패널</b><br />변경 파일 검토, 파일, 터미널, 브라우저, 별도 질문을 대화 옆에 엽니다.</sub>
     </td>
   </tr>
   <tr>
-    <td align="center">
-      <img src="./docs/assets/03-desktop-workflow-dag.jpg" alt="다크 모드 딥 드릴 1:1 봇과 승인 · 예약 제어" />
-      <br /><sub><b>3. 딥 드릴 1:1 봇과 승인 · 예약 제어 (다크 모드)</b><br />Pass 1 질문 정제 후 Pass 2 검증으로 답하는 딥 드릴 대화, 확인 기준 전환, 예약 스케줄 확인을 바로 조작합니다.</sub>
+    <td align="center" width="50%">
+      <img src="./docs/assets/nara-desktop-usage.jpg" alt="계정별 남은 한도를 보여 주는 사용량 창" />
+      <br /><sub><b>4. 사용량</b><br />한도, 토큰, 비용을 프로바이더별이나 계정별로 비교합니다.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/assets/nara-desktop-accounts.jpg" alt="설정의 프로바이더와 계정 화면" />
+      <br /><sub><b>5. 프로바이더와 계정</b><br />설정에서 프로바이더마다 여러 계정을 등록하고 모델과 실행 설정을 바꿉니다.</sub>
     </td>
   </tr>
 </table>
 
 <table align="center">
   <tr>
-    <td align="center" width="320">
-      <img src="./docs/assets/04-mobile-home.jpg" width="280" alt="다크 모드 모바일 동반 앱 홈 화면" />
-      <br /><sub><b>4. 모바일 동반 앱 홈 (다크 모드)</b><br />Android·iOS 네이티브 앱에서 연결된 Mac의 작업 입력, 확인, 프로젝트, 봇 탭을 바로 오갑니다.</sub>
+    <td align="center" width="25%">
+      <img src="./docs/assets/nara-mobile-chat.jpg" width="200" alt="모바일 대화 탭" />
+      <br /><sub><b>6. 대화</b></sub>
     </td>
-    <td align="center" width="320">
-      <img src="./docs/assets/05-mobile-quick-nav.jpg" width="280" alt="다크 모드 모바일 빠른 이동과 QR 기기 연결" />
-      <br /><sub><b>5. 모바일 빠른 이동과 QR 연결 (다크 모드)</b><br />프로젝트, 모바일 QA, 알림, 전체 봇 멈춤, 설정, QR 스캔 기기 연결을 한 시트에서 엽니다.</sub>
+    <td align="center" width="25%">
+      <img src="./docs/assets/nara-mobile-confirm.jpg" width="200" alt="모바일 확인 탭" />
+      <br /><sub><b>7. 확인</b></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="./docs/assets/nara-mobile-thread.jpg" width="200" alt="모바일 스레드 화면" />
+      <br /><sub><b>8. 스레드</b></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="./docs/assets/nara-mobile-usage.jpg" width="200" alt="모바일 사용량 화면" />
+      <br /><sub><b>9. 사용량</b></sub>
     </td>
   </tr>
 </table>
@@ -76,8 +94,9 @@ Metal과 CoreText 기반 Rust GPUI 클라이언트에 단독 Rust 서버(`af-des
 
 - **단독 Rust 서버와 네이티브 GPUI**: 데스크톱 UI(`desk-gpui`)와 로컬 서버(`af-desk-server`)를 Rust로 통합했습니다. 로컬 작업 기록과 설정은 `~/.agentflow-desk`에 저장되며, 앱에 들어가거나 제품이 실행 중에 부르는 Python은 두지 않습니다. 예외는 VM 배포 스크립트(`deploy/vm/`)에 남은 인라인 `python3`이며, Rust로 옮길 예정입니다([ADR-0019 §2.2](./docs/adr/0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md)). 개발·시험용 스크립트만 [ADR-0019](./docs/adr/0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md)의 목록에 있습니다.
 - **실행과 승인의 분리**: 파일 변경, 스펙 확정, 메일·메신저 발송처럼 되돌리기 어려운 작업은 `확인` 화면에 승인 카드로 모입니다. QA 자동 테스트가 통과해도 사용자의 승인 없이는 병합이나 완료 처리로 넘어가지 않습니다.
-- **공통 `딥 드릴` 2단계 실행과 그룹 호출 상한**: 1:1 봇과 그룹 대화 입력창 모두에서 `딥 드릴` 토글을 켜고 끌 수 있습니다. Pass 1(`NoTools`)에서 질문을 정제한 뒤 Pass 2를 실행하며, 그룹 대화는 체인당 2-pass를 최대 1회로 제한해 호출 폭증과 이중 재작성을 막습니다.
+- **`딥 드릴` 2단계 실행과 그룹 호출 상한**: Pass 1(`NoTools`)에서 질문을 정제한 뒤 Pass 2를 실행하며, 그룹 대화는 체인당 2-pass를 최대 1회로 제한해 호출 폭증과 이중 재작성을 막습니다.
 - **데스크톱과 네이티브 모바일 연동**: macOS에서 실행 중인 작업을 Android(Kotlin + Jetpack Compose)와 iOS(Swift + SwiftUI) 동반 앱에서 Tailscale HTTPS(`https://*.ts.net`)로 조회하고 승인합니다.
+- **화면 기준 하나**: 웹, Mac, Android, iOS는 [`docs/design/nara/`](./docs/design/nara/README.md)의 시안과 공통 부품 21개를 따릅니다. 화면을 바꾸는 절차는 [ADR-0008 §3.5](./docs/adr/0008-design-system-ssot-and-shared-components.md#35-ui-변경-운영-절차)에 있습니다.
 
 ## 빠른 시작
 
@@ -87,7 +106,7 @@ Metal과 CoreText 기반 Rust GPUI 클라이언트에 단독 Rust 서버(`af-des
 
 1. [Releases (`v0.7.14`)](https://github.com/chonamdoo/agentflow/releases/tag/v0.7.14)에서 `AgentFlow-0.7.14-apple-silicon.dmg`를 내려받아 `AgentFlow.app`을 `응용 프로그램(Applications)` 폴더로 옮깁니다.
 2. Apple Developer ID 서명·공증(Notarization)과 `.app`/`.dmg` 이중 스테이플링을 완료한 빌드이므로 별도 우회 명령 없이 바로 실행할 수 있습니다.
-3. 앱을 열고 AI 제공자 계정을 연결한 뒤, 프로젝트를 추가하거나 `그룹 대화 +`에서 기본 팀 파이프라인 5종 중 하나를 선택해 첫 작업을 시작합니다.
+3. 앱을 열고 AI 제공자 계정을 연결한 뒤, 프로젝트를 추가해 첫 작업을 시작합니다.
 
 ### 2. 소스에서 빌드 및 실행
 
@@ -102,7 +121,7 @@ sh experiments/desk-gpui/scripts/bundle-macos-app.sh
 open experiments/desk-gpui/dist/AgentFlow.app
 ```
 
-웹 개발 서버(`pnpm -C app dev`)를 쓸 때는 따로 띄우는 `af-desk-server`에 `--allowed-origin http://localhost:5173`을 더해야 실시간 연결(`/ws`)이 됩니다. 두 서버의 install-token도 같아야 하므로 서버의 `--home`에 `app/apps/web/vite.config.ts`의 `devHome` 폴더를 지정합니다. 토큰 파일이 없으면 서버가 만들고, 토큰이 다르면 요청이 `401`로 거절되어 "Open AgentFlow from the terminal link" 화면이 뜹니다.
+웹 개발 서버(`pnpm -C app dev`)를 쓸 때는 따로 띄우는 `af-desk-server`에 `--allowed-origin http://localhost:5173`을 더해야 실시간 연결(`/ws`)이 됩니다. 두 서버의 install-token도 같아야 하므로 서버의 `--home`에 `app/apps/web/vite.config.ts`의 `devHome` 폴더를 지정합니다. 토큰 파일이 없으면 서버가 만들고, 토큰이 다르면 요청이 `401`로 거절되어 "Open Nara from the terminal link" 화면이 뜹니다.
 
 주요 테스트와 린트 명령은 다음과 같습니다.
 
@@ -328,36 +347,59 @@ python3 tools/reclaim-merged.py --pr 1716 --apply
 - 두 값 중 하나만 있으면 켜지지 않습니다. SHA-256은 16진수 64자여야 합니다.
 - `whisper-cli`를 업데이트하면 SHA-256이 달라집니다. 2번부터 다시 합니다.
 
-## 주요 기능 (v0.7.14)
+## 주요 기능
+
+`main` 소스 기준입니다. 배포본 `v0.7.14`에는 없는 기능이 있습니다.
+
+### 화면별 기능
+
+| 화면 | 할 수 있는 일 |
+|---|---|
+| **왼쪽 목록** | `새 대화`, `검색`, `확인`, 봇, 프로젝트별 대화를 오갑니다. `사용량`과 `설정`은 목록 아래에 있습니다. |
+| **대화** | 답변에 붙은 HTML 결과를 `미리 보기`와 `원문`으로 봅니다. `바로가기`로 지난 질문을 찾고, 표시해 둔 질문만 거릅니다. AI의 질문에는 입력창 위 카드에서 답합니다. |
+| **스레드** | 실행 컴퓨터와 진행 단계를 맨 위에 보여 줍니다. 실행 중인 서버, 결과, 할 일, 변경 파일, 이슈 · PR, 실행 화면, 백그라운드 작업을 엽니다. 대화를 고정하거나 다른 기기에서 이어 봅니다. |
+| **작업 패널** | `검토`, `파일`, `터미널`, `브라우저`, `별도 질문`, `백그라운드 작업`을 대화 옆에 엽니다. |
+| **실행 화면** | Android 에뮬레이터, iOS 시뮬레이터, Chrome을 앱 안에서 보고 다룹니다. 화면을 닫아도 기기 전원, 대화, 쓰던 글은 그대로 남습니다. 읽기 전용이면 조작 버튼을 숨깁니다. |
+| **확인** | 기기 연결 승인, 변경 파일 검토, 외부 발송처럼 사람이 정할 일을 모읍니다. |
+| **사용량** | `한도`, `토큰`, `비용`을 프로바이더별이나 계정별로 보여 줍니다. 한도는 남은 양과 초기화 시각으로 적습니다. |
+| **설정** | 계정, 모델, 권한, 작업 흐름, 예약, 코드 리뷰, 연결, 봇, 기기를 한 창에서 바꿉니다. |
+| **모바일** | 아래 탭은 `대화`, `확인`, `프로젝트` 세 개입니다. 봇, 사용량, 설정은 왼쪽 메뉴에서 엽니다. |
+
+### 세부 기능
 
 | 영역 | 동작과 범위 |
 |---|---|
+| **설치형 구독 CLI 4종** | Claude, Codex, Antigravity, Grok Build를 계정별로 연결합니다. |
 | **미지원 모델 자동 폴백 · `@봇`/`다시 하기` 맥락 보존** | 구버전·미지원 모델(예: Codex 미지원 모델)을 사전 검증해 자동 폴백하고 `unsupported_model` 응답 시 1회 무부작용 복구를 실행합니다. `@봇 멘션`·`다시 하기` 실행 시 입력창 선택 모델과 PNG/파일 첨부 원형을 그대로 보존하며, 실패·`@봇` 턴 이후 모델을 전환해도 직전 대화·첨부 맥락을 이어받습니다. |
-| **즉시 세션 삭제 · 전 화면 실시간 UI 동기화** | 프로젝트 하위 대화 삭제 시 0ms 낙관적 즉시 닫기와 worktree 정리 전 WS 즉시 푸시를 적용했습니다. 봇 승인 배지·그룹방 카드·자동화/예약·운영 점검·MCP 마켓플레이스·설정 롤백·WS 재연결 및 웹 SPA 딥링크/아카이브 세션 계약을 정렬하고, 프로젝트 상단 탭 바 `프로젝트 제거` 버튼 잘림 수정과 [`docs/qa/regression-scenarios.md`](./docs/qa/regression-scenarios.md) 회귀 체크리스트를 추가했습니다. |
-| **`응답 말투` 5종 선택기와 빈 `INSTRUCTIONS.md`** | `쉬운 설명·간결체`(기본값, 숨김 ELI5 + ASD-STE100), `실용·핵심형`, `친근·협업형`, `직접 입력`, `사용 안 함` 5종 응답 말투를 `설정 → 일반`, `에이전트 구성`, 웹 UI에서 동일하게 관리합니다. 기본 `INSTRUCTIONS.md`는 빈 스타터로 시작하며, 추가 지침은 선택한 숨김 말투와 함께 Claude·Codex·Antigravity에 공통 적용되고 CLI 수동 동기화 정리도 지원합니다. |
+| **응답 말투와 공통 지침** | 응답 말투는 `쉬운 설명 · 간결체`(기본값), `실용 · 핵심형`, `친근 · 협업형`, `직접 입력`, `사용 안 함` 가운데 고릅니다. `INSTRUCTIONS.md`는 비어 있는 상태로 시작합니다. 여기에 적은 지침은 응답 말투와 함께 Claude, Codex, Antigravity에 적용됩니다. |
 | **프로젝트 규칙과 번들 스킬** | 프로젝트의 `.agent-flow/INSTRUCTIONS.md`에 실패 조건과 기대 동작을 짧게 적습니다. 예를 들어 “전송 함수가 실패를 반환하거나 예외를 던지면 완료 기록을 남기지 않는다”라고 적습니다. Nara 세션에서 일반 원칙 8개와 점검 10개가 필요하면 메시지 맨 앞에 `/skill:coding-and-review-principles`를 쓰거나 `startMeta.pinnedSkills`에 `coding-and-review-principles`를 지정합니다. 작업 폴더와 요청에 따라 `database-design` 등 관련 스킬은 계속 자동으로 선택합니다. |
 | **`운영 점검` (봇·스킬 관리)** | `봇·스킬 상태`, `문제 재현`, `스킬 자동 개선` 3개 탭으로 봇 실행 상태, 장애 재현 절차, 스킬 개선 이력을 한 화면에서 점검합니다. macOS GPUI, Android, iOS에 동일한 한국어 용어를 적용했습니다. |
-| **오토 컴팩션 내성 `할 일` 원장과 3프로바이더 Todo MCP** | SQLite 기반 세션별 `할 일` 원장(`session_work_items`)과 GPUI 체크리스트 바를 제공합니다. 수동 `/compact`나 CLI 오토 컴팩션 뒤에도 미완료 작업과 원문 제약을 복원하며, Claude·Codex·Antigravity 세션에 세션 범위 MCP(`afdesk_work_items`)를 자동 연결합니다. 완료 확정(`verified_done`)은 검증 근거(`evidence_ref`)와 사용자 경로에서만 허용합니다. |
-| **프로젝트 작업 공간과 보조 패널** | `대화`, `작업 · PR`, `QA`, `팩토리 · 장애` 탭으로 프로젝트 작업을 관리합니다. 오른쪽 보조 패널에서 파일 트리(`폴더`), 세션·커밋 전 코드 변경(`변경`), 로컬 웹 미리보기(`브라우저`), `Git · 터미널`을 대화와 나란히 확인합니다. |
-| **1:1 봇과 멀티 봇 그룹 대화** | 봇마다 역할, 지시문, 기본 모델, 4단계 승인 수준을 지정합니다. 그룹 대화는 `파이프라인`(순서대로 이어받기), `스탠드업`(차례대로 보고), `코디네이터`(조정자 분배) 방식을 지원합니다. 등록된 봇이 0개여도 기본 팀 파이프라인 5종을 고르면 필요한 봇을 자동 생성해 대화방을 엽니다. |
+| **대화 압축과 할 일** | `할 일`은 대화마다 SQLite(`session_work_items`)에 저장합니다. 대화를 압축한 뒤에도 끝나지 않은 일과 원래 조건을 되살립니다. Claude, Codex, Antigravity 대화에는 전용 MCP(`afdesk_work_items`)를 연결합니다. 완료 확정(`verified_done`)은 검증 근거(`evidence_ref`)와 사용자 경로에서만 허용합니다. |
+| **봇과 그룹 대화** | 봇은 `템플릿`, `직접 작성`, `내 봇 복제`, `가져오기`로 만듭니다. 봇마다 역할, 지시문, 기본 모델, 승인 수준을 정합니다. 그룹 대화는 `이어달리기`(순서대로 이어받기), `현황 모으기`(차례대로 보고), `조정`(조정자가 나누기) 가운데 고릅니다. |
 | **글쓰기** | 봇 갤러리에서 글쓰기를 찾아 추가하세요. 메모를 보내 생각을 정리하거나 원고를 붙여 넣고 “처음 읽고 막히는 곳만 짚어 줘”라고 요청할 수 있습니다. 퇴고할 때는 말투를 살린 수정안과 원문을 비교합니다. |
 | **빠른 봇 프리셋 20종과 지시문 동기화** | `딥 드릴`, `코딩`, `UI 디자인`, `QA 검증`, `시장조사`, `회귀 테스트 수호`, `코드 단순화 감사`, `기획·의사결정 검증` 등 20종 빠른 프리셋을 제공하며, 기존 봇 지시문을 최신 템플릿에 맞춰 동기화할 수 있습니다. |
-| **공통 `딥 드릴` 토글과 그룹 정책** | 모든 1:1 봇과 그룹 대화 입력창에 `딥 드릴` 토글을 제공합니다. 일반 봇과 그룹 대화는 기본 OFF, 전용 `딥 드릴` 프리셋과 예약 스케줄은 기본 ON으로 시작합니다. 스케줄·감시 전용 봇은 그룹 대화 초대 대상에서 자동으로 제외됩니다. |
+| **`딥 드릴`** | Mac과 휴대폰 앱의 봇·그룹 대화 입력창에서 켜고 끕니다. 질문을 먼저 다듬고 그다음에 실행하므로 모델을 두 번 씁니다. 스케줄·감시 전용 봇은 그룹 대화에 초대할 수 없습니다. |
 | **작업 흐름(DAG) 편집기** | `기본 개발 흐름`, `버그 수정`, `리팩터링`, `조사 보고서`, `문서 작성`, `병렬 작업`, `복합 오케스트레이션` 등 내장 흐름을 단계 그래프와 YAML 원문으로 편집하고, 단계마다 다른 AI 제공자와 모델을 지정합니다. |
-| **전역 스케줄 허브와 자연어 일정** | 데스크톱과 Android·iOS에서 예약 루틴을 한 화면에 모아 관리합니다. 자연어 일정 입력, 요일 선택기, 루틴별 `딥 드릴` ON/OFF 설정을 지원합니다. |
-| **로컬·모바일 QA와 기기 제어** | PR을 만들기 전에도 로컬 웹 브라우저, Android 에뮬레이터, iOS 시뮬레이터에서 기기 상태 확인, 부팅·종료 보호, 화면 캡처를 실행합니다. iOS 시뮬레이터는 부팅·앱 실행·화면 캡처까지 지원하며 터치 자동 입력은 지원하지 않습니다. |
-| **다중 AI 계정과 OAuth 재로그인** | 여러 AI 제공자 계정의 할당량 창을 확인하고 한도 도달 시 자동 전환(failover) 규칙을 설정합니다. 인증이 만료된 계정은 설정 화면에서 격리 재로그인 명령을 복사하거나 터미널로 바로 열 수 있습니다. |
+| **예약** | 문장으로 일정을 적으면 칸을 채웁니다. 새 일정은 일시정지 상태로 등록되고, 다음 3회 실행 시각을 미리 보여 줍니다. |
+| **로컬·모바일 QA와 기기 제어** | PR을 만들기 전에도 로컬 웹 브라우저, Android 에뮬레이터, iOS 시뮬레이터에서 기기 상태 확인, 부팅·종료 보호, 화면 캡처를 실행합니다. iOS 시뮬레이터의 터치와 글 입력은 Mac에 `idb`가 있을 때만 됩니다. |
+| **다중 계정과 자동 전환** | 프로바이더마다 여러 계정을 등록하고 남은 한도를 비교합니다. 한도에 닿았을 때의 자동 전환은 처음에 꺼져 있습니다. 켜면 같은 프로바이더의 내 계정끼리만 바꿉니다. 휴대폰에서 시작한 작업은 자동으로 전환하지 않습니다. 인증이 만료된 계정은 설정에서 다시 로그인합니다. |
 | **외부 채널과 Tailscale 모바일 연결** | Slack, Telegram, Discord, WhatsApp, Gmail, IMAP/SMTP를 외부 포트 개방 없이 연결하고 읽기·초안과 실제 발송 승인을 분리합니다. 모바일 동반 앱은 Tailscale Serve(`https://*.ts.net`)와 1회용 QR 코드로 페어링합니다. |
 
-### 원클릭 기본 팀 파이프라인 5종
+### 그룹 대화 시작 틀 9종
 
-| 팀 파이프라인 | 진행 방식 | 참여 봇 구성 |
+Mac 앱에서 그룹 대화를 만들 때 고릅니다. 참여 봇이 정해진 틀은 없는 봇을 함께 만듭니다.
+
+| 시작 틀 | 진행 방식 | 참여 봇 |
 |---|---|---|
-| **신사업·기능 검증 파이프라인** | 파이프라인 | 시장조사 봇 → 레드팀 검증 봇 → UI 디자인 봇 |
-| **아이디어 → PRD → 구현 리뷰 파이프라인** | 파이프라인 | 스펙 초안 봇 → 아키텍처·보안 비평 봇 → 구현·태스크 분해 봇 |
-| **UI/UX 시안 교차 고도화 루프** | 파이프라인 | UI 디자인 봇 ↔ 사용성·접근성 비평 봇 |
-| **고객 피드백 → 우선순위 → 릴리스 기획 회의** | 스탠드업 | 피드백 요약 봇, 지원·버그 분류 봇, 제품 전략(PM) 봇 |
-| **런칭 전 최종 점검실 (Go / No-Go)** | 스탠드업 | QA 검증 봇, 보안·운영 리스크 봇, 출시 판정(PM) 봇 |
+| **신사업·기능 검증 파이프라인** | 이어달리기 | 시장조사 봇 → 레드팀 검증 봇 → UI 디자인 봇 |
+| **아이디어 → PRD → 구현 리뷰 파이프라인** | 이어달리기 | 스펙 초안 봇 → 아키텍처·보안 비평 봇 → 구현·태스크 분해 봇 |
+| **UI/UX 시안 교차 고도화 루프** | 이어달리기 | UI 디자인 봇 ↔ 사용성·접근성 비평 봇 |
+| **아이템 발굴 → PRD → 심플 앱/웹 빌드** | 이어달리기 | 아이템 발굴 봇 → 심플 MVP 기획 봇 → 심플 앱/웹 빌더 봇 → QA·출시 검증 봇 |
+| **버그 조사 → 코딩 → 릴리스** | 이어달리기 | 직접 고름 |
+| **모바일 QA · 수정 연계** | 이어달리기 | 직접 고름 |
+| **고객 피드백 → 우선순위 → 릴리스 기획 회의** | 현황 모으기 | 피드백 요약 봇, 지원·버그 분류 봇, 제품 전략(PM) 봇 |
+| **런칭 전 최종 점검실 (Go / No-Go)** | 현황 모으기 | QA 검증 봇, 보안·운영 리스크 봇, 출시 판정(PM) 봇 |
+| **주간 리뷰** | 현황 모으기 | 직접 고름 |
 
 ## 저장소 구성과 기술 스택
 
@@ -369,7 +411,8 @@ python3 tools/reclaim-merged.py --pr 1716 --apply
 | `mobile/android/` | Android 네이티브 동반 앱 | Kotlin, Jetpack Compose |
 | `mobile/ios/` | iOS 네이티브 동반 앱 | Swift, SwiftUI |
 | `native/computer-use-macos/` | macOS 컴퓨터 사용 도구(`AgentFlowComputerUse`). GPUI `.app` 번들에 들어간다 | Swift |
-| `docs/adr/` | 아키텍처 결정 기록 (`ADR-0001`~`ADR-0025`, 색인 `docs/adr/README.md`) | Markdown |
+| `docs/design/nara/` | 네 앱이 따르는 화면 시안, 공통 부품 규칙, 시안 검사 | HTML, JavaScript |
+| `docs/adr/` | 아키텍처 결정 기록 (`ADR-0001`~`ADR-0044`, 색인 `docs/adr/README.md`) | Markdown |
 | `skills/` | 번들 스킬 패키지와 버전 잠금 파일(`skills.lock.json`) | Markdown, JSON |
 
 ## 브랜치와 기여 규칙
@@ -410,6 +453,7 @@ shasum -a 256 AgentFlow-0.7.14-apple-silicon.dmg
 ## 문서와 라이선스
 
 - 개발·기여 규칙: [`AGENTS.md`](./AGENTS.md), [`REVIEW.md`](./REVIEW.md)
+- 화면 시안: [`docs/design/nara/README.md`](./docs/design/nara/README.md), [`PARTS.md`](./docs/design/nara/PARTS.md)
 - 핵심 정책 문서: [`docs/adr/0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md`](./docs/adr/0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md), [`docs/adr/0021-bot-and-room-deep-drill-policy.md`](./docs/adr/0021-bot-and-room-deep-drill-policy.md), [`docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md`](./docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md), [`docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md`](./docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md)
 - 서드파티 고지: [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)
 - 라이선스: **MIT** 또는 **Apache-2.0** 듀얼 라이선스

@@ -1,4 +1,5 @@
 import { type MouseEvent, type PointerEvent, useRef, useState } from "react";
+import { useTooltipDisabled } from "@/components/ui/tooltip";
 
 /**
  * A tooltip that a click or a tap opens too, not only mouse hover and keyboard focus (the
@@ -7,19 +8,32 @@ import { type MouseEvent, type PointerEvent, useRef, useState } from "react";
  * element inside `TooltipTrigger asChild`.
  */
 export function useTapTooltip() {
+  const disabled = useTooltipDisabled();
   const [open, setOpen] = useState(false);
+  if (disabled && open) {
+    setOpen(false);
+  }
+  const effectiveOpen = disabled ? false : open;
   // The pointer behind the next click, and whether the tooltip was showing when it went down
   // (the primitive closes it on pointer down, before the click arrives).
   const press = useRef<{ type: string; wasOpen: boolean } | null>(null);
   return {
-    root: { open, onOpenChange: setOpen },
+    root: { open: effectiveOpen, onOpenChange: setOpen },
     trigger: {
       onPointerDown: (e: PointerEvent) => {
-        press.current = { type: e.pointerType, wasOpen: open };
+        if (disabled) {
+          press.current = null;
+          return;
+        }
+        press.current = { type: e.pointerType, wasOpen: effectiveOpen };
       },
       onClick: (e: MouseEvent) => {
         // Keep the primitive from closing it on click; decide here instead.
         e.preventDefault();
+        if (disabled) {
+          press.current = null;
+          return;
+        }
         const p = press.current;
         press.current = null;
         if (!p) setOpen((o) => !o);

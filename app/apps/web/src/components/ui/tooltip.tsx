@@ -6,8 +6,23 @@ import * as React from "react";
 
 const TooltipDisabledContext = React.createContext(false);
 
-function TooltipDisabledProvider({ children }: { children: React.ReactNode }) {
-  return <TooltipDisabledContext.Provider value={true}>{children}</TooltipDisabledContext.Provider>;
+function TooltipDisabledProvider({
+  disabled = true,
+  children,
+}: {
+  disabled?: boolean;
+  children: React.ReactNode;
+}) {
+  const inherited = React.useContext(TooltipDisabledContext);
+  return (
+    <TooltipDisabledContext.Provider value={inherited || disabled}>
+      {children}
+    </TooltipDisabledContext.Provider>
+  );
+}
+
+function useTooltipDisabled() {
+  return React.useContext(TooltipDisabledContext);
 }
 
 function TooltipProvider({
@@ -23,9 +38,31 @@ function TooltipProvider({
   );
 }
 
-function Tooltip({ open, ...props }: React.ComponentProps<typeof TooltipPrimitive.Root>) {
+function Tooltip({
+  open,
+  defaultOpen,
+  onOpenChange,
+  ...props
+}: React.ComponentProps<typeof TooltipPrimitive.Root>) {
   const disabled = React.useContext(TooltipDisabledContext);
-  return <TooltipPrimitive.Root data-slot="tooltip" open={disabled ? false : open} {...props} />;
+  const [uncontrolledOpen, setUncontrolledOpen] = React.useState(defaultOpen ?? false);
+  const isControlled = open !== undefined;
+  if (disabled && !isControlled && uncontrolledOpen) {
+    setUncontrolledOpen(false);
+  }
+  const effectiveOpen = disabled ? false : isControlled ? open : uncontrolledOpen;
+  return (
+    <TooltipPrimitive.Root
+      data-slot="tooltip"
+      open={effectiveOpen}
+      onOpenChange={(next) => {
+        if (disabled) return;
+        if (!isControlled) setUncontrolledOpen(next);
+        onOpenChange?.(next);
+      }}
+      {...props}
+    />
+  );
 }
 
 function TooltipTrigger({ ...props }: React.ComponentProps<typeof TooltipPrimitive.Trigger>) {
@@ -38,6 +75,8 @@ function TooltipContent({
   children,
   ...props
 }: React.ComponentProps<typeof TooltipPrimitive.Content>) {
+  const disabled = React.useContext(TooltipDisabledContext);
+  if (disabled) return null;
   return (
     <TooltipPrimitive.Portal>
       <TooltipPrimitive.Content
@@ -56,4 +95,11 @@ function TooltipContent({
   );
 }
 
-export { Tooltip, TooltipContent, TooltipDisabledProvider, TooltipProvider, TooltipTrigger };
+export {
+  Tooltip,
+  TooltipContent,
+  TooltipDisabledProvider,
+  TooltipProvider,
+  TooltipTrigger,
+  useTooltipDisabled,
+};

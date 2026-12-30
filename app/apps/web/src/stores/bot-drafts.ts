@@ -607,18 +607,31 @@ useConnectionStore.subscribe((next, prev) => {
 });
 
 let verifiedScope = useConnectionStore.getState().draftScope;
+let settledUnknown = false;
 useConnectionStore.subscribe((next, prev) => {
   if (next.auth !== "ok") {
     verifiedScope = null;
+    settledUnknown = false;
     return;
   }
   const settled = next.draftScope !== null || (prev.checkingDrafts && !next.checkingDrafts);
-  if (!settled || next.draftScope === verifiedScope) return;
-  const changed =
-    verifiedScope !== null &&
-    (next.draftScope === null || !sameDraftScope(verifiedScope, next.draftScope));
+  if (!settled) return;
+  if (next.draftScope === null) {
+    if (verifiedScope !== null) {
+      verifiedScope = null;
+      useBotDraftStore.getState().purgeAll();
+    }
+    settledUnknown = true;
+    return;
+  }
+  if (
+    settledUnknown ||
+    (verifiedScope !== null && !sameDraftScope(verifiedScope, next.draftScope))
+  ) {
+    useBotDraftStore.getState().purgeAll();
+  }
+  settledUnknown = false;
   verifiedScope = next.draftScope;
-  if (changed) useBotDraftStore.getState().purgeAll();
 });
 
 useConnectionStore.subscribe((next, prev) => {

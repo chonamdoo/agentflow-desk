@@ -565,6 +565,19 @@ pub mod nara_layout {
     pub const NARA_DRAWER_GUTTER_PX: f32 = space::legacy::PX56;
     pub const NARA_MEDIUM_OVERLAY_RATIO: f32 = 0.6;
     pub const NARA_SIDEBAR_DRAWER_MAX_WIDTH_PX: f32 = 304.0;
+    pub const THREAD_DOCK_WIDTH_MIN_PX: f32 = 282.0;
+    pub const THREAD_DOCK_WIDTH_MAX_PX: f32 = 326.0;
+    pub const THREAD_DOCK_WIDTH_RATIO: f32 = 0.21;
+    pub const CONNECTION_LINE_HEIGHT_PX: f32 = 40.0;
+    pub const SWITCH_WIDTH_PX: f32 = 38.0;
+    pub const SWITCH_HEIGHT_PX: f32 = 22.0;
+    pub const SWITCH_KNOB_PX: f32 = 18.0;
+    pub const HEADER_THREAD_BUTTON_HEIGHT_PX: f32 = 34.0;
+
+    pub fn thread_dock_width_px(viewport_width: f32) -> f32 {
+        (viewport_width * THREAD_DOCK_WIDTH_RATIO)
+            .clamp(THREAD_DOCK_WIDTH_MIN_PX, THREAD_DOCK_WIDTH_MAX_PX)
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ShellBreakpoint {

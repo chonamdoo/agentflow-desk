@@ -1162,10 +1162,31 @@ impl DeskDb {
         })
     }
 
-    pub fn disconnect_all_mobile_devices_and_hold(&self) -> Result<bool, DbError> {
+    pub fn disconnect_all_mobile_devices_and_hold(
+        &self,
+        known_device_ids: &[String],
+    ) -> Result<bool, DbError> {
+        let normalized: Vec<String> = known_device_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(ToString::to_string)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                for device_id in &normalized {
+                    tx.execute(
+                        "INSERT INTO mobile_device_state (device_id, state, revoked_at)
+                         VALUES (?1, 'revoked', ?2)
+                         ON CONFLICT(device_id) DO UPDATE SET
+                            state = 'revoked',
+                            revoked_at = COALESCE(mobile_device_state.revoked_at, excluded.revoked_at)",
+                        params![device_id, now],
+                    )?;
+                }
                 tx.execute(
                     "UPDATE mobile_device_state
                      SET state = 'revoked',

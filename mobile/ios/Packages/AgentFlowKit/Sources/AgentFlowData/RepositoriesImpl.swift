@@ -1377,6 +1377,16 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         return catalog.models
     }
 
+    public func fetchModelPreferences() async throws -> ModelPreferences {
+        let (profile, token) = try await activeContext()
+        let settings: DeskSettingsDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/settings",
+            bearerToken: token
+        )
+        return settings.models?.domain ?? .empty
+    }
+
     public func sendBotPrompt(botId: String, prompt: String, model: ComposerModel? = nil) async throws -> String? {
         try await sendBotPrompt(botId: botId, prompt: prompt, model: model, attachments: [])
     }

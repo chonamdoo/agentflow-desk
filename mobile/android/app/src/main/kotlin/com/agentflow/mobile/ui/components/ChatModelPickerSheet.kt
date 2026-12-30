@@ -140,12 +140,32 @@ internal class FavoriteModelsSource(
 
 internal val LocalFavoriteModels = compositionLocalOf<FavoriteModelsSource?> { null }
 
+internal val LocalModelPreferences = compositionLocalOf<com.agentflow.mobile.core.model.ModelPreferences?> { null }
+
 internal class ModelRefreshAction(
     val label: String,
     val busy: Boolean,
     val enabled: Boolean,
     val onRefresh: () -> Unit,
 )
+
+internal fun formatDefaultModelCaption(defaultModel: String?, currentEffort: String?): String =
+    defaultModel?.takeIf { it.isNotBlank() }?.let {
+        val label = listOfNotNull(it.trim(), currentEffort?.trim()?.takeIf(String::isNotEmpty)).joinToString(" · ")
+        "호스트 기본 설정 ($label)"
+    } ?: "일에 맞춰 골라요"
+
+internal fun resolveActiveDefaultOption(
+    matchedDefault: ChatModelOption,
+    currentEffort: String?,
+    currentServiceTier: String?,
+): ChatModelOption {
+    val effort = currentEffort?.trim()?.lowercase()
+        ?.takeIf { candidate -> matchedDefault.efforts.any { it.equals(candidate, ignoreCase = true) } }
+    val tier = normalizeServiceTierId(currentServiceTier)
+        ?.takeIf { candidate -> activeServiceTiers(matchedDefault).any { it.id.trim().equals(candidate, ignoreCase = true) } }
+    return matchedDefault.copy(effort = effort ?: matchedDefault.effort, serviceTier = tier)
+}
 
 internal fun ChatModelOption.favoriteKey(): FavoriteModel = FavoriteModel(provider.trim().lowercase(), model.trim())
 
@@ -249,12 +269,14 @@ internal fun ChatModelPickerContent(
     backContentDescription: String = "닫기",
     currentProvider: String? = null,
     currentAccountId: String? = null,
+    currentEffort: String? = null,
     currentServiceTier: String? = null,
     showServiceTier: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val providers = LocalProviderDirectory.current
     val favorites = LocalFavoriteModels.current
+    val modelPreferences = LocalModelPreferences.current ?: com.agentflow.mobile.core.model.ModelPreferences.EMPTY
     val onPickerVisibilityChanged = favorites?.onPickerVisibilityChanged
     DisposableEffect(onPickerVisibilityChanged) {
         onPickerVisibilityChanged?.invoke(true)
@@ -273,7 +295,17 @@ internal fun ChatModelPickerContent(
     }
     var query by remember { mutableStateOf("") }
     var pickedTab by remember { mutableStateOf<String?>(null) }
-    val choices = result?.getOrNull().orEmpty()
+    val rawChoices = result?.getOrNull().orEmpty()
+    val choices = remember(rawChoices, modelPreferences, selected, currentModel, currentProvider, currentAccountId) {
+        filterHiddenModels(
+            models = rawChoices,
+            hidden = modelPreferences.hidden,
+            selected = selected,
+            currentModel = currentModel,
+            currentProvider = currentProvider,
+            currentAccountId = currentAccountId,
+        )
+    }
     val groups = remember(choices, providers) { groupModelsByProvider(choices, providers) }
     val defaultModel = currentModel?.trim()?.takeIf { it.isNotEmpty() }
     val matchedDefault = remember(choices, defaultModel, currentProvider, currentAccountId) {
@@ -324,16 +356,10 @@ internal fun ChatModelPickerContent(
         tab == FAVORITES_TAB -> "즐겨찾기"
         else -> railProviders.firstOrNull { it.first == tab }?.second.orEmpty()
     }
-    val activeOption = remember(selected, matchedDefault, choices, currentServiceTier) {
+    val activeOption = remember(selected, matchedDefault, choices, currentEffort, currentServiceTier) {
         when {
             selected != null -> activeModelOption(selected, choices)
-            matchedDefault != null -> {
-                val tier = normalizeServiceTierId(currentServiceTier)
-                    ?.takeIf { candidate ->
-                        activeServiceTiers(matchedDefault).any { it.id.trim().equals(candidate, ignoreCase = true) }
-                    }
-                matchedDefault.copy(serviceTier = tier)
-            }
+            matchedDefault != null -> resolveActiveDefaultOption(matchedDefault, currentEffort, currentServiceTier)
             else -> null
         }
     }
@@ -376,7 +402,7 @@ internal fun ChatModelPickerContent(
                     item(key = "default-model") {
                         ModelRadioRow(
                             title = "자동",
-                            caption = defaultModel?.let { "호스트 기본 설정 ($it)" } ?: "일에 맞춰 골라요",
+                            caption = formatDefaultModelCaption(defaultModel, currentEffort),
                             selected = selected == null,
                             isDefault = !hasConcreteDefault,
                             onClick = { onSelectModel(null) },

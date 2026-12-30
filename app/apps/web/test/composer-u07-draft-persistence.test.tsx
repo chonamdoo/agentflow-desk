@@ -15,6 +15,7 @@ import { httpAuthApi, httpDraftIdentity, httpNetworkApi } from "@/lib/api/networ
 import { snapshotKey } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
 import { NewSessionPage } from "@/routes/new-session";
+import { useBotDraftStore } from "@/stores/bot-drafts";
 import {
   COMPOSER_SCOPED_DRAFT_STORAGE_KEY,
   type ComposerAttachment,
@@ -24,7 +25,9 @@ import {
   MAX_PERSISTED_ATTACHMENT_BYTES,
   MAX_PERSISTED_ATTACHMENTS_PER_DRAFT,
   newSessionDraftKey,
+  peekFailedDraftClientMessageId,
   purgePersistedComposerDrafts,
+  recordFailedDraftSend,
   restoreFailedDraft,
   useComposerStore,
 } from "@/stores/composer";
@@ -1381,5 +1384,276 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
       expect(statusCalls).toBeGreaterThan(statusBefore);
       expect(tailscaleCalls).toBeGreaterThan(tailscaleBefore);
     });
+  });
+
+  it("keeps auth epoch and in-session draft when /api/network returns 403 from the start, without re-verifying on initial hostInstanceId", async () => {
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    const key = "s-restricted";
+    const staleRaw = sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY);
+    expect(staleRaw).toBeNull();
+    sessionStorage.setItem(
+      COMPOSER_SCOPED_DRAFT_STORAGE_KEY,
+      JSON.stringify({
+        v: 2,
+        ...scope,
+        drafts: { [key]: { text: "stale owner draft", attachments: [] } },
+        newSessions: {},
+      }),
+    );
+    let onConnChange: ((state: "connecting" | "open" | "closed") => void) | undefined;
+    const read = vi.fn(async () => ({
+      unknown: true as const,
+      instanceId: "boot-a",
+      fingerprint: "fp-a",
+    }));
+    const queryClient = new QueryClient();
+    useConnectionStore.setState({ auth: "unknown", draftScope: null, hostInstanceId: null });
+    const epochBefore = getComposerDraftAuthEpoch();
+    const stop = startRealtime(
+      {
+        ...client,
+        draftIdentity: { origin: scope.origin, read },
+        getSnapshot: async () => snapshot,
+        onConnectionChange: (listener) => {
+          onConnChange = listener;
+          listener("open");
+          return () => {
+            onConnChange = undefined;
+          };
+        },
+      },
+      queryClient,
+    );
+    try {
+      await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(getComposerDraftAuthEpoch()).toBe(epochBefore);
+      expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+      expect(getDraft(useComposerStore.getState(), key).text).toBe("");
+      expect(useConnectionStore.getState().draftScope).toBeNull();
+
+      useComposerStore.getState().setText(key, "in-session restricted draft");
+      recordFailedDraftSend(key, {
+        fingerprint: "fp-restricted-msg",
+        clientMessageId: "cmid-restricted-1",
+        epoch: epochBefore,
+      });
+      onConnChange?.("closed");
+      onConnChange?.("open");
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
+      expect(getComposerDraftAuthEpoch()).toBe(epochBefore);
+      expect(getDraft(useComposerStore.getState(), key).text).toBe("in-session restricted draft");
+      expect(peekFailedDraftClientMessageId(key, "fp-restricted-msg", epochBefore)).toBe(
+        "cmid-restricted-1",
+      );
+    } finally {
+      stop();
+      queryClient.clear();
+    }
+  });
+
+  it("purges drafts and bumps auth epoch when a known device transitions to 403 or when a 403 device sees a different host instance or fingerprint", async () => {
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    const key = "s-restricted-purge";
+    let readResult:
+      | { scope: DraftScope; instanceId: string }
+      | { unknown: true; instanceId: string; fingerprint: string } = {
+      scope,
+      instanceId: "boot-a",
+    };
+    let onConnChange: ((state: "connecting" | "open" | "closed") => void) | undefined;
+    const read = vi.fn(async () => readResult);
+    const queryClient = new QueryClient();
+    useConnectionStore.setState({ auth: "unknown", draftScope: null, hostInstanceId: null });
+    const stop = startRealtime(
+      {
+        ...client,
+        draftIdentity: { origin: scope.origin, read },
+        getSnapshot: async () => snapshot,
+        onConnectionChange: (listener) => {
+          onConnChange = listener;
+          listener("open");
+          return () => {
+            onConnChange = undefined;
+          };
+        },
+      },
+      queryClient,
+    );
+    try {
+      await waitFor(() => expect(useConnectionStore.getState().draftScope).toEqual(scope));
+      useComposerStore.getState().setText(key, "known device secret");
+      const epochKnown = getComposerDraftAuthEpoch();
+
+      readResult = { unknown: true, instanceId: "boot-a", fingerprint: "fp-a" };
+      onConnChange?.("closed");
+      onConnChange?.("open");
+      await waitFor(() => expect(getComposerDraftAuthEpoch()).toBeGreaterThan(epochKnown));
+      await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
+      expect(useConnectionStore.getState().draftScope).toBeNull();
+      expect(getDraft(useComposerStore.getState(), key).text).toBe("");
+      expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+
+      useComposerStore.getState().setText(key, "fp-a draft");
+      const botHandleFpA = useBotDraftStore.getState().issueHandle("bot-fp");
+      useBotDraftStore.getState().writeDraft(botHandleFpA, "fp-a bot draft", 1);
+      const epochFpA = getComposerDraftAuthEpoch();
+      readResult = { unknown: true, instanceId: "boot-a", fingerprint: "fp-b" };
+      onConnChange?.("closed");
+      onConnChange?.("open");
+      await waitFor(() => expect(getComposerDraftAuthEpoch()).toBeGreaterThan(epochFpA));
+      await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
+      expect(getDraft(useComposerStore.getState(), key).text).toBe("");
+      expect(useBotDraftStore.getState().readDraft(botHandleFpA)).toBeUndefined();
+      expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+
+      useComposerStore.getState().setText(key, "boot-a draft");
+      const epochBootA = getComposerDraftAuthEpoch();
+      readResult = { unknown: true, instanceId: "boot-b", fingerprint: "fp-b" };
+      useConnectionStore.getState().markHealthy(Date.now(), { instanceId: "boot-b" });
+      await waitFor(() => expect(getComposerDraftAuthEpoch()).toBeGreaterThan(epochBootA));
+      await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
+      expect(getDraft(useComposerStore.getState(), key).text).toBe("");
+      expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+    } finally {
+      stop();
+      queryClient.clear();
+    }
+  });
+
+  it.each(["boot-a", "boot-b"])(
+    "purges composer, new-session, and 1:1 bot drafts and bumps epoch on 403 -> verified transition (%s)",
+    async (nextInstanceId) => {
+      const client = createMockClient();
+      const snapshot = await client.getSnapshot();
+      const key = "s-403-to-verified";
+      const projectId = "proj-403-to-verified";
+      let readResult:
+        | { scope: DraftScope; instanceId: string }
+        | { unknown: true; instanceId: string; fingerprint: string }
+        | null = {
+        unknown: true,
+        instanceId: "boot-a",
+        fingerprint: "fp-a",
+      };
+      let onConnChange: ((state: "connecting" | "open" | "closed") => void) | undefined;
+      const read = vi.fn(async () => readResult);
+      const queryClient = new QueryClient();
+      useConnectionStore.setState({ auth: "unknown", draftScope: null, hostInstanceId: null });
+      const stop = startRealtime(
+        {
+          ...client,
+          draftIdentity: { origin: scope.origin, read },
+          getSnapshot: async () => snapshot,
+          onConnectionChange: (listener) => {
+            onConnChange = listener;
+            listener("open");
+            return () => {
+              onConnChange = undefined;
+            };
+          },
+        },
+        queryClient,
+      );
+      try {
+        await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
+        useComposerStore.getState().setText(key, "restricted-only composer draft");
+        useNewSessionStore.getState().setWorkKey(projectId, "issue:403");
+        const botHandle = useBotDraftStore.getState().issueHandle("bot-a");
+        useBotDraftStore.getState().writeDraft(botHandle, "restricted-only bot draft", 1);
+        const epochBefore = getComposerDraftAuthEpoch();
+        const botEpochBefore = useBotDraftStore.getState().authEpoch;
+
+        readResult = { scope, instanceId: nextInstanceId };
+        if (nextInstanceId !== "boot-a") {
+          useConnectionStore.getState().markHealthy(Date.now(), { instanceId: nextInstanceId });
+        } else {
+          onConnChange?.("closed");
+          onConnChange?.("open");
+        }
+        await waitFor(() => expect(useConnectionStore.getState().draftScope).toEqual(scope));
+        expect(getComposerDraftAuthEpoch()).toBeGreaterThan(epochBefore);
+        expect(useBotDraftStore.getState().authEpoch).toBeGreaterThan(botEpochBefore);
+        expect(getDraft(useComposerStore.getState(), key).text).toBe("");
+        expect(useNewSessionStore.getState().drafts[projectId]).toBeUndefined();
+        expect(useBotDraftStore.getState().readDraft(botHandle)).toBeUndefined();
+        expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+      } finally {
+        stop();
+        queryClient.clear();
+      }
+    },
+  );
+
+  it("purges drafts and bumps epoch on invalid -> 403 and on startRealtime restart from a known scope to 403", async () => {
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    const key = "s-invalid-to-403";
+    let readResult:
+      | { scope: DraftScope; instanceId: string }
+      | { unknown: true; instanceId: string; fingerprint: string }
+      | null = null;
+    let onConnChange: ((state: "connecting" | "open" | "closed") => void) | undefined;
+    const read = vi.fn(async () => readResult);
+    const queryClient = new QueryClient();
+    useConnectionStore.setState({ auth: "unknown", draftScope: null, hostInstanceId: null });
+    const stopFirst = startRealtime(
+      {
+        ...client,
+        draftIdentity: { origin: scope.origin, read },
+        getSnapshot: async () => snapshot,
+        onConnectionChange: (listener) => {
+          onConnChange = listener;
+          listener("open");
+          return () => {
+            onConnChange = undefined;
+          };
+        },
+      },
+      queryClient,
+    );
+    try {
+      await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
+      useComposerStore.getState().setText(key, "invalid-period draft");
+      const botHandleInvalid = useBotDraftStore.getState().issueHandle("bot-invalid");
+      useBotDraftStore.getState().writeDraft(botHandleInvalid, "invalid-period bot draft", 1);
+      const epochInvalid = getComposerDraftAuthEpoch();
+
+      readResult = { unknown: true, instanceId: "boot-b", fingerprint: "fp-b" };
+      onConnChange?.("closed");
+      onConnChange?.("open");
+      await waitFor(() => expect(getComposerDraftAuthEpoch()).toBeGreaterThan(epochInvalid));
+      await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
+      expect(getDraft(useComposerStore.getState(), key).text).toBe("");
+      expect(useBotDraftStore.getState().readDraft(botHandleInvalid)).toBeUndefined();
+      expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+    } finally {
+      stopFirst();
+    }
+
+    useConnectionStore.setState({ auth: "ok", draftScope: scope, hostInstanceId: "boot-a" });
+    useComposerStore.getState().setText(key, "known-before-restart");
+    const epochKnownRestart = getComposerDraftAuthEpoch();
+    readResult = { unknown: true, instanceId: "boot-a", fingerprint: "fp-a" };
+    const stopSecond = startRealtime(
+      {
+        ...client,
+        draftIdentity: { origin: scope.origin, read },
+        getSnapshot: async () => snapshot,
+      },
+      queryClient,
+    );
+    try {
+      await waitFor(() => expect(getComposerDraftAuthEpoch()).toBeGreaterThan(epochKnownRestart));
+      await waitFor(() => expect(useConnectionStore.getState().checkingDrafts).toBe(false));
+      expect(getDraft(useComposerStore.getState(), key).text).toBe("");
+      expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+    } finally {
+      stopSecond();
+      queryClient.clear();
+    }
   });
 });

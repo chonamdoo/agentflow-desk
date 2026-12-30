@@ -611,6 +611,7 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(unauth_status["authenticated"], false);
+    assert!(unauth_status.get("deviceId").is_none());
 
     let (st, proxy_only_denied) = send_http_with_headers(
         ingress_port,
@@ -680,6 +681,7 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(auth_status_ok["authenticated"], true);
+    assert_eq!(auth_status_ok["deviceId"], exchange["sessionId"]);
 
     let (st, ws_ticket_resp) = send_http_with_headers(
         ingress_port,
@@ -1974,6 +1976,7 @@ async fn mobile_device_persistence_atomicity_serialization_and_500_on_write_erro
     );
 
     let (target_id, target_token) = sessions[0].clone();
+    let (other_id, other_token) = sessions[1].clone();
 
     let mut readonly_dir = fs::metadata(&data_dir).expect("stat").permissions();
     readonly_dir.set_mode(0o555);
@@ -2021,7 +2024,7 @@ async fn mobile_device_persistence_atomicity_serialization_and_500_on_write_erro
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(revoke_one_fail["error"]["code"], "storage_write_failed");
 
-    let (st, snap_still_valid) = send_http_with_headers(
+    let (st, snap_target_blocked) = send_http_with_headers(
         port,
         "GET",
         "/api/snapshot",
@@ -2031,8 +2034,63 @@ async fn mobile_device_persistence_atomicity_serialization_and_500_on_write_erro
         None,
     )
     .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(snap_target_blocked["error"]["code"], "unauthorized");
+
+    let (st, snap_other_valid) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&other_token),
+        &[],
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(snap_still_valid.get("seq").is_some());
+    assert!(snap_other_valid.get("seq").is_some());
+
+    let (st, net_after_one) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/network",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let net_ids: Vec<&str> = net_after_one["devices"]
+        .as_array()
+        .expect("network devices")
+        .iter()
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    assert_eq!(net_ids.len(), 7);
+    assert!(!net_ids.contains(&target_id.as_str()));
+    assert!(net_ids.contains(&other_id.as_str()));
+
+    let (st, mobile_after_one) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/mobile/devices",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mobile_ids: Vec<&str> = mobile_after_one["devices"]
+        .as_array()
+        .expect("mobile devices")
+        .iter()
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    assert_eq!(mobile_ids.len(), 7);
+    assert!(!mobile_ids.contains(&target_id.as_str()));
+    assert!(mobile_ids.contains(&other_id.as_str()));
 
     let (st, revoke_all_fail) = send_http_with_headers(
         port,
@@ -2047,18 +2105,20 @@ async fn mobile_device_persistence_atomicity_serialization_and_500_on_write_erro
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(revoke_all_fail["error"]["code"], "storage_write_failed");
 
-    let (st, snap_still_valid_2) = send_http_with_headers(
-        port,
-        "GET",
-        "/api/snapshot",
-        None,
-        Some(&target_token),
-        &[],
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(snap_still_valid_2.get("seq").is_some());
+    for token in [&target_token, &other_token] {
+        let (st, snap_blocked) =
+            send_http_with_headers(port, "GET", "/api/snapshot", None, Some(token), &[], None)
+                .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(snap_blocked["error"]["code"], "unauthorized");
+    }
+
+    for path in ["/api/network", "/api/mobile/devices"] {
+        let (st, body) =
+            send_http_with_headers(port, "GET", path, None, Some(TEST_TOKEN), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["devices"].as_array().map(Vec::len), Some(0));
+    }
 
     let mut writable_dir = fs::metadata(&data_dir).expect("stat").permissions();
     writable_dir.set_mode(0o755);
@@ -2075,7 +2135,7 @@ async fn mobile_device_persistence_atomicity_serialization_and_500_on_write_erro
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(revoke_one_ok["revoked"], true);
+    assert_eq!(revoke_one_ok["revoked"], false);
 
     let (st, snap_after_revoke) = send_http_with_headers(
         port,
@@ -2090,7 +2150,724 @@ async fn mobile_device_persistence_atomicity_serialization_and_500_on_write_erro
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_eq!(snap_after_revoke["error"]["code"], "unauthorized");
 
+    for path in ["/api/network", "/api/mobile/devices"] {
+        let (st, body) =
+            send_http_with_headers(port, "GET", path, None, Some(TEST_TOKEN), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["devices"].as_array().map(Vec::len), Some(0));
+    }
+
     srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn revoked_devices_hidden_across_lists_restart_and_reregistration_on_write_error() {
+    let root = temp_dir("revoked-lists-restart");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+
+    let pair_phone = |port: u16, device_id: &str, name: &str, bio_key: Option<&str>| {
+        let device_id = device_id.to_string();
+        let name = name.to_string();
+        let bio_key = bio_key.map(ToString::to_string);
+        async move {
+            let (st, pair_resp) = send_http_with_headers(
+                port,
+                "POST",
+                "/api/network/mobile-pair",
+                None,
+                Some(TEST_TOKEN),
+                &[],
+                Some(&json!({ "scope": "mobile:standard", "allowLoopback": true })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let code = pair_resp["code"].as_str().expect("code").to_string();
+            let mut payload = json!({
+                "code": code,
+                "deviceId": device_id,
+                "deviceName": name,
+                "platform": "ios",
+            });
+            if let Some(key) = bio_key {
+                payload["biometricPublicKey"] = json!(key);
+            }
+            let (st, ex_resp) = send_http_with_headers(
+                port,
+                "POST",
+                "/api/auth/pair/exchange",
+                None,
+                None,
+                &[],
+                Some(&payload),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "exchange failed: {ex_resp}");
+            (
+                ex_resp["sessionId"]
+                    .as_str()
+                    .expect("sessionId")
+                    .to_string(),
+                ex_resp["sessionToken"]
+                    .as_str()
+                    .expect("sessionToken")
+                    .to_string(),
+            )
+        }
+    };
+
+    let listed_device_ids = |port: u16, path: &'static str| async move {
+        let (st, body) =
+            send_http_with_headers(port, "GET", path, None, Some(TEST_TOKEN), &[], None).await;
+        assert_eq!(st, StatusCode::OK, "GET {path} failed: {body}");
+        let mut ids: Vec<String> = body["devices"]
+            .as_array()
+            .expect("devices array")
+            .iter()
+            .map(|d| d["id"].as_str().expect("device id").to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server 1");
+    let port = srv.port();
+
+    let mut phones = Vec::new();
+    for idx in 0..4 {
+        let bio = (idx == 0).then_some("test-pub-key-old");
+        phones.push(
+            pair_phone(
+                port,
+                &format!("virt-phone-{idx}"),
+                &format!("Phone {idx}"),
+                bio,
+            )
+            .await,
+        );
+    }
+
+    for (idx, (_, tok)) in phones.iter().take(2).enumerate() {
+        let (st, body) = send_http_with_headers(
+            port,
+            "POST",
+            "/api/mobile/push-token",
+            None,
+            Some(tok),
+            &[],
+            Some(&json!({ "platform": "apns", "token": format!("push-tok-{idx}") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "push-token {idx} failed: {body}");
+    }
+
+    let mut expected_after_single: Vec<String> =
+        phones[1..].iter().map(|(id, _)| id.clone()).collect();
+    expected_after_single.sort();
+
+    let mut readonly_dir = fs::metadata(&data_dir).expect("stat").permissions();
+    readonly_dir.set_mode(0o555);
+    fs::set_permissions(&data_dir, readonly_dir).expect("chmod readonly");
+
+    let (st, revoke_one_err) = send_http_with_headers(
+        port,
+        "DELETE",
+        &format!("/api/network/devices/{}", phones[0].0),
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(revoke_one_err["error"]["code"], "storage_write_failed");
+
+    let (st, _) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&phones[0].1),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    for (_, tok) in &phones[1..] {
+        let (st, _) =
+            send_http_with_headers(port, "GET", "/api/snapshot", None, Some(tok), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    assert_eq!(
+        listed_device_ids(port, "/api/network").await,
+        expected_after_single
+    );
+    assert_eq!(
+        listed_device_ids(port, "/api/mobile/devices").await,
+        expected_after_single
+    );
+
+    let (st, bio_revoked) = send_http_with_headers(
+        port,
+        "POST",
+        "/api/mobile/biometric-key",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({
+            "deviceId": phones[0].0,
+            "biometricPublicKey": "test-pub-key-new",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "bio_revoked: {bio_revoked}");
+    assert_eq!(bio_revoked["error"]["code"], "device_not_found");
+
+    let (st, bio_del_revoked) = send_http_with_headers(
+        port,
+        "DELETE",
+        "/api/mobile/biometric-key",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "deviceId": phones[0].0 })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "bio_del_revoked: {bio_del_revoked}"
+    );
+    assert_eq!(bio_del_revoked["error"]["code"], "device_not_found");
+
+    srv.shutdown().await;
+    let mut writable_dir = fs::metadata(&data_dir).expect("stat").permissions();
+    writable_dir.set_mode(0o755);
+    fs::set_permissions(&data_dir, writable_dir).expect("chmod writable");
+
+    let mut persisted_before_restart: Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join("remote-access.json")).expect("read remote-access"),
+    )
+    .expect("parse remote-access");
+    assert_eq!(
+        persisted_before_restart["devices"].as_array().map(Vec::len),
+        Some(4)
+    );
+
+    let legacy_id = "legacy-no-db-row".to_string();
+    let legacy_token = "cds_legacy_secret_token_no_db_row_0123456789".to_string();
+    let legacy_exp = (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+    persisted_before_restart["devices"]
+        .as_array_mut()
+        .expect("devices array")
+        .push(json!({
+            "id": legacy_id,
+            "tokenHash": af_desk_db::write::sha256_lower_hex(legacy_token.as_bytes()),
+            "expiresAt": legacy_exp,
+            "scope": "mobile:standard",
+            "boundHost": format!("127.0.0.1:{port}"),
+            "label": "Legacy Phone",
+            "platform": "ios",
+        }));
+    fs::write(
+        data_dir.join("remote-access.json"),
+        serde_json::to_string_pretty(&persisted_before_restart).expect("serialize legacy"),
+    )
+    .expect("write remote-access with legacy");
+
+    let mut restart_cfg = test_config(&data_dir, &lock_dir);
+    restart_cfg.port = port;
+    let srv: RunningServer = spawn_server(restart_cfg, None)
+        .await
+        .expect("spawn server 2");
+    let port = srv.port();
+
+    let (st, _) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&phones[0].1),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    for (_, tok) in phones[1..]
+        .iter()
+        .map(|(id, tok)| (id, tok))
+        .chain(std::iter::once((&legacy_id, &legacy_token)))
+    {
+        let (st, _) =
+            send_http_with_headers(port, "GET", "/api/snapshot", None, Some(tok), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let mut expected_with_legacy = expected_after_single.clone();
+    expected_with_legacy.push(legacy_id.clone());
+    expected_with_legacy.sort();
+    assert_eq!(
+        listed_device_ids(port, "/api/network").await,
+        expected_with_legacy
+    );
+    assert_eq!(
+        listed_device_ids(port, "/api/mobile/devices").await,
+        expected_with_legacy
+    );
+
+    let persisted_after_boot_2: Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join("remote-access.json")).expect("read remote-access 2"),
+    )
+    .expect("parse remote-access 2");
+    let mut persisted_ids_2: Vec<String> = persisted_after_boot_2["devices"]
+        .as_array()
+        .expect("devices array 2")
+        .iter()
+        .map(|d| d["id"].as_str().expect("id").to_string())
+        .collect();
+    persisted_ids_2.sort();
+    assert_eq!(persisted_ids_2, expected_with_legacy);
+
+    let db = af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), None).expect("open db");
+    let push_ids: Vec<String> = db
+        .list_mobile_push_tokens()
+        .expect("list push tokens")
+        .into_iter()
+        .map(|entry| entry.device_id)
+        .collect();
+    assert!(!push_ids.contains(&phones[0].0));
+    assert!(push_ids.contains(&phones[1].0));
+    drop(db);
+
+    let reregistered = pair_phone(port, "virt-phone-0", "Phone 0", Some("test-pub-key-new")).await;
+    let (st, _) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&reregistered.1),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&phones[0].1),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let mut expected_with_rereg = expected_with_legacy.clone();
+    expected_with_rereg.push(reregistered.0.clone());
+    expected_with_rereg.sort();
+    assert_eq!(
+        listed_device_ids(port, "/api/network").await,
+        expected_with_rereg
+    );
+    assert_eq!(
+        listed_device_ids(port, "/api/mobile/devices").await,
+        expected_with_rereg
+    );
+
+    let mut readonly_dir = fs::metadata(&data_dir).expect("stat").permissions();
+    readonly_dir.set_mode(0o555);
+    fs::set_permissions(&data_dir, readonly_dir).expect("chmod readonly 2");
+
+    let (st, pair_conflict_code) = send_http_with_headers(
+        port,
+        "POST",
+        "/api/network/mobile-pair",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "scope": "mobile:standard", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let conflict_code = pair_conflict_code["code"]
+        .as_str()
+        .expect("conflict code")
+        .to_string();
+    let (st, conflict_resp) = send_http_with_headers(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        None,
+        &[],
+        Some(&json!({
+            "code": conflict_code,
+            "deviceId": "virt-phone-0",
+            "deviceName": "Phone 0",
+            "platform": "ios",
+            "biometricPublicKey": "test-pub-key-conflict-ro",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "conflict_resp: {conflict_resp}");
+    assert_eq!(conflict_resp["error"]["code"], "pairing_key_changed");
+    let (st, _) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&reregistered.1),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert!(
+        !listed_device_ids(port, "/api/network")
+            .await
+            .contains(&reregistered.0)
+    );
+    assert!(
+        !listed_device_ids(port, "/api/mobile/devices")
+            .await
+            .contains(&reregistered.0)
+    );
+
+    let (st, revoke_all_err) = send_http_with_headers(
+        port,
+        "DELETE",
+        "/api/network/devices",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(revoke_all_err["error"]["code"], "storage_write_failed");
+
+    for (_, tok) in phones
+        .iter()
+        .chain(std::iter::once(&reregistered))
+        .chain(std::iter::once(&(legacy_id.clone(), legacy_token.clone())))
+    {
+        let (st, _) =
+            send_http_with_headers(port, "GET", "/api/snapshot", None, Some(tok), &[], None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    assert!(listed_device_ids(port, "/api/network").await.is_empty());
+    assert!(
+        listed_device_ids(port, "/api/mobile/devices")
+            .await
+            .is_empty()
+    );
+
+    srv.shutdown().await;
+    let mut restart_cfg_ro = test_config(&data_dir, &lock_dir);
+    restart_cfg_ro.port = port;
+    let ro_boot_err = spawn_server(restart_cfg_ro, None)
+        .await
+        .err()
+        .expect("readonly data_dir blocks server.json write on restart");
+    assert_eq!(
+        ro_boot_err
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::PermissionDenied),
+        "unexpected readonly restart error: {ro_boot_err}"
+    );
+
+    let mut writable_dir = fs::metadata(&data_dir).expect("stat").permissions();
+    writable_dir.set_mode(0o755);
+    fs::set_permissions(&data_dir, writable_dir).expect("chmod writable 2");
+
+    let persisted_before_restart_3: Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join("remote-access.json")).expect("read remote-access 3"),
+    )
+    .expect("parse remote-access 3");
+    assert!(
+        persisted_before_restart_3["devices"]
+            .as_array()
+            .expect("devices 3")
+            .iter()
+            .any(|d| d["id"].as_str() == Some(legacy_id.as_str()))
+    );
+
+    let mut restart_cfg_2 = test_config(&data_dir, &lock_dir);
+    restart_cfg_2.port = port;
+    let srv: RunningServer = spawn_server(restart_cfg_2, None)
+        .await
+        .expect("spawn server 3");
+    let port = srv.port();
+
+    for (_, tok) in phones
+        .iter()
+        .chain(std::iter::once(&reregistered))
+        .chain(std::iter::once(&(legacy_id.clone(), legacy_token.clone())))
+    {
+        let (st, _) =
+            send_http_with_headers(port, "GET", "/api/snapshot", None, Some(tok), &[], None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    assert!(listed_device_ids(port, "/api/network").await.is_empty());
+    assert!(
+        listed_device_ids(port, "/api/mobile/devices")
+            .await
+            .is_empty()
+    );
+
+    let persisted_after_boot_3: Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join("remote-access.json")).expect("read remote-access 4"),
+    )
+    .expect("parse remote-access 4");
+    assert_eq!(
+        persisted_after_boot_3["devices"].as_array().map(Vec::len),
+        Some(0)
+    );
+
+    let fresh = pair_phone(port, "virt-phone-fresh", "Fresh Phone", None).await;
+    let (st, _) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&fresh.1),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        listed_device_ids(port, "/api/network").await,
+        vec![fresh.0.clone()]
+    );
+    assert_eq!(
+        listed_device_ids(port, "/api/mobile/devices").await,
+        vec![fresh.0.clone()]
+    );
+
+    let mut readonly_dir = fs::metadata(&data_dir).expect("stat").permissions();
+    readonly_dir.set_mode(0o555);
+    fs::set_permissions(&data_dir, readonly_dir).expect("chmod readonly 3");
+    let (st, revoke_fresh_err) = send_http_with_headers(
+        port,
+        "DELETE",
+        &format!("/api/network/devices/{}", fresh.0),
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(revoke_fresh_err["error"]["code"], "storage_write_failed");
+
+    let mut writable_dir = fs::metadata(&data_dir).expect("stat").permissions();
+    writable_dir.set_mode(0o755);
+    fs::set_permissions(&data_dir, writable_dir).expect("chmod writable 3");
+    let (st, put_net) = send_http_with_headers(
+        port,
+        "PUT",
+        "/api/network",
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        Some(&json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "PUT /api/network failed: {put_net}");
+    assert_eq!(put_net["devices"].as_array().map(Vec::len), Some(0));
+
+    let persisted_after_put: Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join("remote-access.json")).expect("read remote-access 5"),
+    )
+    .expect("parse remote-access 5");
+    assert!(
+        persisted_after_put["devices"]
+            .as_array()
+            .expect("devices 5")
+            .iter()
+            .any(|d| d["id"].as_str() == Some(fresh.0.as_str()))
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn server_boot_defers_remote_access_cleanup_when_file_is_immutable() {
+    struct ImmutableGuard(PathBuf);
+    impl Drop for ImmutableGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("chflags")
+                .args(["nouchg"])
+                .arg(&self.0)
+                .status();
+        }
+    }
+
+    let root = temp_dir("boot-defer-immutable");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+
+    let pair_phone = |port: u16, device_id: &str| {
+        let device_id = device_id.to_string();
+        async move {
+            let (st, pair_resp) = send_http_with_headers(
+                port,
+                "POST",
+                "/api/network/mobile-pair",
+                None,
+                Some(TEST_TOKEN),
+                &[],
+                Some(&json!({ "scope": "mobile:standard", "allowLoopback": true })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let code = pair_resp["code"].as_str().expect("code").to_string();
+            let (st, ex_resp) = send_http_with_headers(
+                port,
+                "POST",
+                "/api/auth/pair/exchange",
+                None,
+                None,
+                &[],
+                Some(&json!({
+                    "code": code,
+                    "deviceId": device_id,
+                    "deviceName": device_id,
+                    "platform": "ios",
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "exchange failed: {ex_resp}");
+            (
+                ex_resp["sessionId"]
+                    .as_str()
+                    .expect("sessionId")
+                    .to_string(),
+                ex_resp["sessionToken"]
+                    .as_str()
+                    .expect("sessionToken")
+                    .to_string(),
+            )
+        }
+    };
+
+    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server 1");
+    let port = srv.port();
+    let revoked_phone = pair_phone(port, "imm-revoked").await;
+    let active_phone = pair_phone(port, "imm-active").await;
+
+    let remote_access_path = data_dir.join("remote-access.json");
+    let uchg_status = std::process::Command::new("chflags")
+        .args(["uchg"])
+        .arg(&remote_access_path)
+        .status()
+        .expect("run chflags uchg");
+    assert!(uchg_status.success(), "chflags uchg failed: {uchg_status}");
+    let _guard = ImmutableGuard(remote_access_path.clone());
+
+    let (st, revoke_err) = send_http_with_headers(
+        port,
+        "DELETE",
+        &format!("/api/network/devices/{}", revoked_phone.0),
+        None,
+        Some(TEST_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(revoke_err["error"]["code"], "storage_write_failed");
+
+    srv.shutdown().await;
+
+    let mut srv_opt = None;
+    for attempt in 0..20 {
+        let mut restart_cfg = test_config(&data_dir, &lock_dir);
+        restart_cfg.port = port;
+        match spawn_server(restart_cfg, None).await {
+            Ok(s) => {
+                srv_opt = Some(s);
+                break;
+            }
+            Err(err)
+                if attempt < 19
+                    && err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => {
+                panic!("boot must succeed when only remote-access.json is immutable: {err}")
+            }
+        }
+    }
+    let srv: RunningServer = srv_opt.expect("restarted server");
+    let port = srv.port();
+
+    let server_json: Value = serde_json::from_str(
+        &fs::read_to_string(data_dir.join("server.json")).expect("read server.json"),
+    )
+    .expect("parse server.json");
+    assert_eq!(server_json["port"].as_u64(), Some(u64::from(port)));
+
+    let (st, _) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&revoked_phone.1),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = send_http_with_headers(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&active_phone.1),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for path in ["/api/network", "/api/mobile/devices"] {
+        let (st, body) =
+            send_http_with_headers(port, "GET", path, None, Some(TEST_TOKEN), &[], None).await;
+        assert_eq!(st, StatusCode::OK);
+        let ids: Vec<&str> = body["devices"]
+            .as_array()
+            .expect("devices array")
+            .iter()
+            .filter_map(|d| d["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec![active_phone.0.as_str()]);
+    }
+
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(&remote_access_path).expect("read remote-access"))
+            .expect("parse remote-access");
+    assert_eq!(persisted["devices"].as_array().map(Vec::len), Some(2));
+
+    srv.shutdown().await;
+    drop(_guard);
     let _ = fs::remove_dir_all(&root);
 }
 

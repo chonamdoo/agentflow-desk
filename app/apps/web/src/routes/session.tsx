@@ -13,8 +13,6 @@ import { useHomeProjectRequestController } from "@/components/orchestration/home
 import { PmWorkTasksPanel } from "@/components/orchestration/pm-work-tasks-panel";
 import { RoleChat, roleDraftKey, useRoleSession } from "@/components/orchestration/role-chat";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
-import { RequestHeading } from "@/components/request-example";
-import { SuggestionGrid } from "@/components/suggestion-grid";
 import { ThreadView } from "@/components/thread/thread-view";
 import { forkOriginText, isHandoff, isReview, isSideChat } from "@/lib/fork-origin";
 import { useI18n } from "@/lib/i18n";
@@ -28,10 +26,12 @@ export function OrchestratorChatView({
   sessionId,
   focusItemId,
   headerEnd,
+  hideHeader = false,
 }: {
   sessionId?: string;
   focusItemId?: string;
   headerEnd?: ReactNode;
+  hideHeader?: boolean;
 }) {
   const { lang } = useI18n();
   const session = useRoleSession("orchestrator", null);
@@ -46,6 +46,7 @@ export function OrchestratorChatView({
       key={effectiveSessionId ?? "orchestrator-new"}
       kind="orchestrator"
       projectId={null}
+      hideHeader={hideHeader}
       headerEnd={headerEnd}
       focusItemId={focusItemId}
       homeController={controller}
@@ -76,35 +77,6 @@ export function OrchestratorChatView({
               testIdPrefix="home-materials"
             />
           )}
-          <RequestHeading
-            title={lang === "ko" ? "무엇을 할까요?" : "What should we work on?"}
-            subtitle={
-              lang === "ko"
-                ? "말로 적으면 돼요. 코딩이 아니어도 괜찮아요."
-                : "Just describe it in plain words. It doesn't have to be code."
-            }
-          />
-          <SuggestionGrid
-            draftKey={draftKey}
-            isComposing={isComposing}
-            items={[
-              {
-                text:
-                  lang === "ko"
-                    ? "저장할 때 앱이 죽는 원인 찾기"
-                    : "Find why the app crashes on save",
-                testId: "starter-writing",
-              },
-              {
-                text: lang === "ko" ? "이번 주 미납 정리하기" : "Organize overdue items this week",
-                testId: "starter-todo",
-              },
-              {
-                text: lang === "ko" ? "10분 영상으로 줄이기" : "Trim video down to 10 minutes",
-                testId: "starter-video",
-              },
-            ]}
-          />
         </>
       )}
     />
@@ -117,7 +89,7 @@ function ForkedEmpty({ origin }: { origin: ForkOrigin }) {
   const { upTo } = forkOriginText(origin);
   if (isSideChat(origin)) {
     return (
-      <EmptyState icon={<MessageSquareText />} title="곁대화" className="flex-1">
+      <EmptyState icon={<MessageSquareText />} title="곁대화" className="my-auto shrink-0">
         <Link
           to="/sessions/$sessionId"
           params={{ sessionId: sourceId }}
@@ -132,7 +104,7 @@ function ForkedEmpty({ origin }: { origin: ForkOrigin }) {
   }
   if (isReview(origin)) {
     return (
-      <EmptyState icon={<ScanSearch />} title="검토 대화" className="flex-1">
+      <EmptyState icon={<ScanSearch />} title="검토 대화" className="my-auto shrink-0">
         <Link
           to="/sessions/$sessionId"
           params={{ sessionId: sourceId }}
@@ -147,7 +119,7 @@ function ForkedEmpty({ origin }: { origin: ForkOrigin }) {
   }
   if (isHandoff(origin)) {
     return (
-      <EmptyState icon={<ArrowRightLeft />} title="이어받은 대화" className="flex-1">
+      <EmptyState icon={<ArrowRightLeft />} title="이어받은 대화" className="my-auto shrink-0">
         <Link
           to="/sessions/$sessionId"
           params={{ sessionId: sourceId }}
@@ -161,7 +133,7 @@ function ForkedEmpty({ origin }: { origin: ForkOrigin }) {
     );
   }
   return (
-    <EmptyState icon={<GitFork />} title="갈래 대화" className="flex-1">
+    <EmptyState icon={<GitFork />} title="갈래 대화" className="my-auto shrink-0">
       <Link
         to="/sessions/$sessionId"
         params={{ sessionId: sourceId }}
@@ -215,7 +187,11 @@ export function SessionPage({
   const empty = forkedFrom ? (
     <ForkedEmpty origin={forkedFrom} />
   ) : (
-    <EmptyState icon={<MessageSquareDashed />} title={t("session.empty.title")} className="flex-1">
+    <EmptyState
+      icon={<MessageSquareDashed />}
+      title={t("session.empty.title")}
+      className="my-auto shrink-0"
+    >
       {t(everyday ? "session.empty.everyday" : "session.empty.agent")}
     </EmptyState>
   );

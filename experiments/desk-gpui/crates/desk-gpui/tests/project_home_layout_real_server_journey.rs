@@ -462,12 +462,29 @@ fn assert_product_header(nodes: &[gpui::observe::ObservedNode], stage: &str, wid
         );
         index
     };
+    let sidebar_toggle_id = if nodes
+        .iter()
+        .any(|node| node.id.as_deref() == Some("header-toggle-sidebar-btn"))
+    {
+        "header-toggle-sidebar-btn"
+    } else {
+        "sidebar-collapse-btn"
+    };
     let mut edge = px(0.);
+    if sidebar_toggle_id == "sidebar-collapse-btn" {
+        let _ = control(sidebar_toggle_id);
+    } else {
+        let part = &nodes[control(sidebar_toggle_id)];
+        assert!(
+            edge <= part.bounds.left(),
+            "overlap with {sidebar_toggle_id} in {stage} at {width}"
+        );
+        edge = part.bounds.right();
+    }
     for id in [
-        "header-toggle-sidebar-btn",
         "header-title",
+        "header-work-panel-btn",
         "header-toggle-overview-btn",
-        "header-more-btn",
     ] {
         let part = &nodes[control(id)];
         assert!(
@@ -1556,7 +1573,7 @@ async fn capture_product(
     std::fs::create_dir_all(&folder).expect("create evidence directory");
     let original = window.update(cx, |_, w, _| w.viewport_size()).unwrap();
     let original_mode = app.read_with(cx, |app, _| app.theme_mode).unwrap();
-    for (width, height) in [(1280, 800), (1440, 900), (900, 640), (640, 640)] {
+    for (width, height) in [(400, 380), (960, 720), (1440, 900), (1920, 1080)] {
         let wanted = size(px(width as f32), px(height as f32));
         window.update(cx, |_, w, _| w.resize(wanted)).unwrap();
         wait_for_ui(cx, app, "capture target resize", |cx| {
@@ -1910,7 +1927,7 @@ async fn assert_empty_project_layout(
         let tabs = visible("project-tabs");
         let problem = visible("project-starter-problem-session-row");
         let overview = if width > crate::theme::nara_layout::BREAKPOINT_OVERLAY_MAX_PX {
-            crate::theme::nara_layout::OVERVIEW_RAIL_WIDTH_PX
+            crate::theme::nara_layout::thread_dock_width_px(width)
         } else {
             0.
         };
@@ -2372,7 +2389,10 @@ async fn assert_settings_layout(
     let search_focused = window
         .update(cx, |_, w, cx| {
             app.read_with(cx, |app, cx| {
-                app.settings_search_input.read(cx).focus_handle.is_focused(w)
+                app.settings_search_input
+                    .read(cx)
+                    .focus_handle
+                    .is_focused(w)
             })
         })
         .unwrap_or(false);
@@ -2384,7 +2404,10 @@ async fn assert_settings_layout(
     })
     .expect("check inline settings search focus");
     app.update(cx, |app, cx| {
-        app.choose_settings_page(crate::SettingsPage::Native(crate::settings_pane::SettingsTab::General), cx);
+        app.choose_settings_page(
+            crate::SettingsPage::Native(crate::settings_pane::SettingsTab::General),
+            cx,
+        );
     })
     .expect("open general detail on narrow viewport");
     settle_and_draw(cx, window).await;

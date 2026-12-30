@@ -588,6 +588,25 @@ impl CodexAccountCoordinator {
         slot.auth_generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    pub fn sync_generation(&self, data_dir: &Path, account_id: &str, generation: i64) {
+        let target = generation.max(1);
+        let slot = self.get_slot(data_dir, account_id);
+        slot.auth_generation.fetch_max(target, Ordering::AcqRel);
+        if let Ok(mut bound) = slot.bound_identity.lock()
+            && let Some(ref mut b) = *bound
+            && b.auth_generation < target
+        {
+            b.auth_generation = target;
+        }
+        if let Ok(mut last) = slot.last_result.lock()
+            && let Some((ref mut cached_gen, ref mut res)) = *last
+            && *cached_gen < target
+        {
+            *cached_gen = target;
+            res.auth_generation = target;
+        }
+    }
+
     pub fn clear_account_state(&self, data_dir: &Path, account_id: &str) {
         let slot = self.get_slot(data_dir, account_id);
         slot.auth_generation.fetch_add(1, Ordering::AcqRel);

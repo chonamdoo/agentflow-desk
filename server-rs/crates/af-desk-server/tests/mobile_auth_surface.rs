@@ -233,6 +233,12 @@ async fn t6_password_sign_in_route_is_gone_and_not_exempt_from_auth() {
 
     let (st, status) = send_http(port, "GET", "/api/auth/status", None, None).await;
     assert_eq!(st, StatusCode::OK, "auth status stays public: {status}");
+    assert!(status.get("deviceId").is_none());
+
+    let (st, owner_status) =
+        send_http(port, "GET", "/api/auth/status", Some(TEST_TOKEN), None).await;
+    assert_eq!(st, StatusCode::OK, "owner auth status: {owner_status}");
+    assert!(owner_status.get("deviceId").is_none());
 
     server.stop().await;
 }

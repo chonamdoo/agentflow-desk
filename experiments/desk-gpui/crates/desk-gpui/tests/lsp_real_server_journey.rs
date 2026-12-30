@@ -237,7 +237,7 @@ fn host() -> (Fixture, DeskClient, String) {
         .read_line(&mut line)
         .unwrap();
     let ready: Value = serde_json::from_str(&line).unwrap();
-    let url = ready["url"].as_str().unwrap();
+    let url = ready["url"].as_str().unwrap().to_owned();
     let project = Command::new("curl")
         .args([
             "--disable",
@@ -1065,6 +1065,8 @@ fn check_tree_and_viewer_caches(
             files: vec![SessionGitStatusFile {
                 path: "cache_probe.rs".to_string(),
                 status: "??".to_string(),
+                session_path: Some("cache_probe.rs".to_string()),
+                project_path: Some("cache_probe.rs".to_string()),
             }],
         });
         let t3 = assert_tree_matches(view);
@@ -1078,6 +1080,8 @@ fn check_tree_and_viewer_caches(
                 files: vec![DiffFile {
                     path: LINKED_FILE.to_string(),
                     previous_path: None,
+                    session_path: Some(LINKED_FILE.to_string()),
+                    project_path: Some(LINKED_FILE.to_string()),
                     change: DiffChange::Modify,
                     additions: 1,
                     deletions: 0,

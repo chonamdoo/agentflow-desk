@@ -21,6 +21,11 @@ export interface VisibleQuestion {
   requestId: string;
 }
 
+export type AccountBlockedCode =
+  | "account_unavailable"
+  | "account_login_required"
+  | "account_identity_unverified";
+
 interface UiState {
   paletteOpen: boolean;
   paletteReturnFocus: HTMLElement | null;
@@ -33,7 +38,9 @@ interface UiState {
   stopAllOpen: boolean;
   usageOverlayOpen: boolean;
   accountPickerRequest: { sessionId: string; n: number } | null;
-  accountBlocked: Readonly<Record<string, { accountId: string | null; at: number }>>;
+  accountBlocked: Readonly<
+    Record<string, { accountId: string | null; at: number; code?: AccountBlockedCode }>
+  >;
   /** The sidebar drawer on phones and tablets. */
   navOpen: boolean;
   mobileSubpageOpen: boolean;
@@ -53,7 +60,11 @@ interface UiState {
   setStopAllOpen: (open: boolean) => void;
   setUsageOverlayOpen: (open: boolean) => void;
   requestAccountPicker: (sessionId: string) => void;
-  setAccountBlocked: (sessionId: string, accountId: string | null | undefined) => void;
+  setAccountBlocked: (
+    sessionId: string,
+    accountId: string | null | undefined,
+    code?: AccountBlockedCode,
+  ) => void;
   setNavOpen: (open: boolean) => void;
   setMobileSubpageOpen: (open: boolean) => void;
   setSidebarFilterPending: (pending: boolean) => void;
@@ -133,12 +144,21 @@ export const useUiStore = create<UiState>()((set, get) => ({
     set((s) => ({
       accountPickerRequest: { sessionId, n: (s.accountPickerRequest?.n ?? 0) + 1 },
     })),
-  setAccountBlocked: (sessionId, accountId) =>
+  setAccountBlocked: (sessionId, accountId, code) =>
     set((s) => {
       const { [sessionId]: _previous, ...rest } = s.accountBlocked;
       return {
         accountBlocked:
-          accountId === undefined ? rest : { ...rest, [sessionId]: { accountId, at: Date.now() } },
+          accountId === undefined
+            ? rest
+            : {
+                ...rest,
+                [sessionId]: {
+                  accountId,
+                  at: Date.now(),
+                  ...(code ? { code } : {}),
+                },
+              },
       };
     }),
   setNavOpen: (navOpen) => set({ navOpen }),

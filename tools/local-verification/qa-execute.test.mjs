@@ -547,6 +547,9 @@ test('catalog changes run the current screens and hold a broken prototype indepe
   const {cwd,commit,run}=setup(t)
   const dir='docs/design/nara/'
   const path=dir+'Nara-설정-비교.html'
+  const callsDir=mkdtempSync(join(tmpdir(),'qa-catalog-calls-'))
+  t.after(()=>rmSync(callsDir,{recursive:true,force:true}))
+  const callsLog=join(callsDir,'calls.log')
   const base=seedWebBase(commit,{
     [dir+'components.html']:'<body>ok</body>',
     [dir+'index.html']:'<body>index</body>',
@@ -554,23 +557,55 @@ test('catalog changes run the current screens and hold a broken prototype indepe
     [dir+'check.mjs']:"if (process.argv[2] !== 'composer') process.exit(1)\n",
     'docs/qa/desk-feature-map.md':'| row |',
     [dir+'check-feature-links.mjs']:`
-      import {readFileSync} from 'node:fs'
+      import {appendFileSync,readFileSync} from 'node:fs'
       const ok=readFileSync('${path}','utf8').includes('working')
-      const [, ,mode,query]=process.argv
+      const argv=process.argv.slice(2)
+      const [mode,query]=argv
+      appendFileSync('${callsLog}', JSON.stringify(argv)+'\\n')
+      if ((mode==='sizes'||mode==='approvals')&&argv.length>1) process.exit(1)
       const matched=query==='894행'
       console.log(JSON.stringify(mode==='pair' ?
         {matched:Number(matched),targetVisible:matched,errors:0} :
         {checks:{rows:1,links:1,screens:1,requests:1},failures:ok?[]:[{rule:'screens',kind:'empty'}]}))
     `
   })
+  const readCalls = () => existsSync(callsLog) ? readFileSync(callsLog, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+  const resetCalls = () => rmSync(callsLog, { force: true })
   const working=commit(path,'<body>working</body>')
   const pass=run(working,{base})
   assert.deepEqual([pass.result.state,pass.result.targets],['passed',['design-catalog']])
+  assert.ok(readCalls().every(argv => !argv.includes('')))
   installFakeWebRuntime(cwd)
+  resetCalls()
   const script=commit(dir+'composer.js','const composer = true\n')
-  assert.deepEqual(run(script,{base:working}).result.targets,['design-catalog'])
+  const composerRun=run(script,{base:working})
+  assert.deepEqual([composerRun.result.state,composerRun.result.targets],['passed',['design-catalog']])
+  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['sizes'])))
+  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
+  assert.ok(readCalls().every(argv => !argv.includes('')))
+  resetCalls()
+  const approvalsScript=commit(dir+'thread-approvals.js','const panel = true\n')
+  const approvalsRun=run(approvalsScript,{base:script})
+  assert.deepEqual(approvalsRun.result.targets,['design-catalog'])
+  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['approvals'])))
+  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
+  assert.ok(readCalls().every(argv => !argv.includes('')))
+  resetCalls()
+  const menuScript=commit(dir+'popup-menus.js','const menus = true\n')
+  const menuScriptRun=run(menuScript,{base:approvalsScript})
+  assert.deepEqual([menuScriptRun.result.state,menuScriptRun.result.targets],['passed',['design-catalog']])
+  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused','menus'])))
+  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
+  assert.ok(readCalls().every(argv => !argv.includes('')))
+  resetCalls()
+  const menuStyle=commit(dir+'popup-menus.css','.naraPopupMenu { display: block }\n')
+  const menuStyleRun=run(menuStyle,{base:menuScript})
+  assert.deepEqual([menuStyleRun.result.state,menuStyleRun.result.targets],['passed',['design-catalog']])
+  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused','menus'])))
+  assert.ok(readCalls().some(argv => JSON.stringify(argv) === JSON.stringify(['focused'])))
+  assert.ok(readCalls().every(argv => !argv.includes('')))
   const style=commit(dir+'composer.css','.voiceComposer { display: grid }\n')
-  const shared=run(style,{base:script})
+  const shared=run(style,{base:menuStyle})
   assert.deepEqual([shared.result.state,shared.result.targets],['passed',['design-catalog','design-preview']])
   for (const kind of ['tokens','spacing']) {
     const token='app/apps/web/src/styles/generated-'+kind+'.css'

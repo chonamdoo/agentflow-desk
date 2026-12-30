@@ -420,6 +420,8 @@ fn measure_diff_workbench_git_sync_and_turns(
             files: vec![SessionGitStatusFile {
                 path: "src/lib.rs".to_string(),
                 status: "M ".to_string(),
+                session_path: Some("src/lib.rs".to_string()),
+                project_path: Some("src/lib.rs".to_string()),
             }],
         });
         cx.notify();
@@ -452,6 +454,8 @@ fn measure_diff_workbench_git_sync_and_turns(
                 files: vec![DiffFile {
                     path: "src/lib.rs".to_string(),
                     previous_path: None,
+                    session_path: Some("src/lib.rs".to_string()),
+                    project_path: Some("src/lib.rs".to_string()),
                     change: DiffChange::Modify,
                     additions: 2,
                     deletions: 1,
@@ -7338,6 +7342,8 @@ fn measure_all_secondary_screens(
                 files: vec![SessionGitStatusFile {
                     path: "crates/desk-gpui/src/agent_config_pane.rs".to_string(),
                     status: "M".to_string(),
+                    session_path: None,
+                    project_path: None,
                 }],
             }),
             vec![GithubIssueRecord {
