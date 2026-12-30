@@ -27,7 +27,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.say.failed": "예약 문장을 읽지 못했어요. 다시 누르거나 아래 칸을 직접 채우세요.",
   "bots.pauseTitle": "봇 일시 정지",
   "bots.pauseScope":
-    "{name}의 다음 실행을 멈춥니다. 대기 중인 승인·요청은 무효 또는 거절되며, 진행 중인 답변을 멈추려면 대화의 답변 중단을 누르세요. 다른 봇과 예약 설정은 그대로 유지됩니다.",
+    "{name}의 다음 실행을 멈춥니다. 대기 중인 승인·요청은 무효 또는 거절되며, 진행 중인 답변을 멈추려면 대화의 답변 멈추기를 누르세요. 다른 봇과 예약 설정은 그대로 유지됩니다.",
   "bots.pauseAction": "봇 일시 정지",
   "bots.archiveTitle": "봇 삭제",
   "bots.archiveScope":

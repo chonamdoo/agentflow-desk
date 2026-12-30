@@ -251,7 +251,9 @@ function CommandPaletteContent({
   onSearchChange: (search: string) => void;
 }) {
   const { data } = useSnapshot();
-  const estopActive = useBotsStatus().data?.estop === true;
+  const botsStatus = useBotsStatus();
+  const estopActive = botsStatus.data?.estop === true;
+  const estopUnavailable = botsStatus.isError;
   const utilityModelAvailable = isCapabilityAvailable(data?.capabilities, "settings.utility_model");
   const visibleSettings = utilityModelAvailable
     ? SETTINGS
@@ -423,13 +425,13 @@ function CommandPaletteContent({
                 }),
             )}
           />
-          {estopActive ? (
+          {estopActive || estopUnavailable ? (
             <Row
               testId="palette-global-estop"
               icon={<Square className="fill-current text-[var(--failed,var(--status-failed))]" />}
-              label={t("ambient.releaseEstop")}
-              hint={t("stopAll.activeTitle")}
-              value="global estop emergency stop release halt all bots"
+              label={t(estopActive ? "ambient.releaseEstop" : "stopAll.statusFailed")}
+              hint={t(estopActive ? "stopAll.activeTitle" : "stopAll.retry")}
+              value="global estop emergency stop release retry halt all bots"
               onSelect={run(() => useUiStore.getState().setStopAllOpen(true))}
             />
           ) : null}

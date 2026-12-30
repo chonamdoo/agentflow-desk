@@ -572,6 +572,7 @@ export interface BotWorkspaceProps {
   onDeleteBot?: (botId: string) => void;
   readonly focusBotTrigger?: number;
   readonly initialOpenSettings?: boolean;
+  readonly onInitialSettingsConsumed?: () => void;
   readonly botRuns?: readonly BotRunSummaryRow[];
   readonly botMessages?: readonly BotChatMessageRow[];
   readonly hasOlderMessages?: boolean;
@@ -1954,6 +1955,7 @@ export function BotWorkspace({
   onDeleteBot,
   focusBotTrigger,
   initialOpenSettings = false,
+  onInitialSettingsConsumed,
   botRuns = [],
   botMessages = [],
   hasOlderMessages = false,
@@ -2101,15 +2103,16 @@ export function BotWorkspace({
     controlledRoomId ?? null,
   );
   const [inspectorOpen, setInspectorOpen] = useState(initialOpenSettings);
-  const prevInitialOpenSettingsRef = useRef(initialOpenSettings);
+  const prevInitialOpenSettingsRef = useRef(false);
   useLayoutEffect(() => {
     const changed = initialOpenSettings && !prevInitialOpenSettingsRef.current;
     prevInitialOpenSettingsRef.current = initialOpenSettings;
     if (changed) {
       setInspectorOpen(true);
       setInspectorTab("overview");
+      onInitialSettingsConsumed?.();
     }
-  }, [initialOpenSettings]);
+  }, [initialOpenSettings, onInitialSettingsConsumed]);
   const stopDictationRef = useRef<(() => void) | null>(null);
   const stopDictationOnCompact = () => {
     if (!isWideDesktopViewport()) stopDictationRef.current?.();
@@ -5240,7 +5243,7 @@ export function BotWorkspace({
         </DropdownMenuItem>
         {onToggleBotState ? (
           <DropdownMenuItem
-            disabled={viewOnly || disconnected}
+            disabled={viewOnly || disconnected || (estopActive && activeBot.status === "paused")}
             onSelect={() => {
               if (activeBot.status === "paused") {
                 onToggleBotState(activeBot.botId, "active");
@@ -8956,7 +8959,9 @@ export function BotWorkspace({
                     <button
                       type="button"
                       data-testid="inspector-toggle-bot-state"
-                      disabled={viewOnly || disconnected}
+                      disabled={
+                        viewOnly || disconnected || (estopActive && activeBot.status === "paused")
+                      }
                       onClick={() =>
                         activeBot.status === "paused"
                           ? onToggleBotState(activeBot.botId, "active")

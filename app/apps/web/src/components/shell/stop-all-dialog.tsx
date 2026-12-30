@@ -53,7 +53,10 @@ export function StopAllDialog({ live = LIVE_BOTS_STATUS }: { live?: boolean }) {
     const target =
       from instanceof HTMLElement && from.isConnected && from !== document.body
         ? from
-        : document.querySelector<HTMLElement>("[data-opens-stop-all]");
+        : (document.querySelector<HTMLElement>("[data-opens-stop-all]") ??
+          document.querySelector<HTMLElement>(
+            '[data-testid="ambient-actions"], [data-testid="ambient-palette-trigger"], [data-testid="toggle-inspector-btn"], [data-testid="open-create-bot-btn"]',
+          ));
     target?.focus();
   };
 

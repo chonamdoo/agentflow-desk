@@ -336,6 +336,14 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     await estopBtn.press("Enter");
     await expect(statusBar).toHaveCount(0);
     await expect(estopBtn).toHaveCount(0);
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const active = document.activeElement;
+          return Boolean(active && active !== document.body && active !== document.documentElement);
+        }),
+      )
+      .toBe(true);
     await expect(page.getByTestId("bot-thread-view")).toContainText("대기");
     await expect(page.getByTestId("bot-run-prompt-input")).toBeEnabled();
   });

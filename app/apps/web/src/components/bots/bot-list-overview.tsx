@@ -40,6 +40,7 @@ export interface BotListOverviewProps {
   readonly onToggleBotState?: (botId: string, nextState: "active" | "paused") => void;
   readonly onRequestPauseBot?: (botId: string) => void;
   readonly onRequestArchiveBot?: (botId: string) => void;
+  readonly onMenuTriggerChange?: (trigger: HTMLElement | null) => void;
 }
 
 export interface BotsOverviewFooterProps {
@@ -106,13 +107,14 @@ export function BotListOverview({
   onToggleBotState,
   onRequestPauseBot,
   onRequestArchiveBot,
+  onMenuTriggerChange,
 }: BotListOverviewProps) {
   const { t } = useI18n();
   const disconnected = useClientDisconnected();
   const router = useRouter({ warn: false });
   const hasRouter = Boolean(router);
   const [botCtxMenu, setBotCtxMenu] = useState<{
-    bot: BotRosterItem;
+    botId: string;
     x: number;
     y: number;
   } | null>(null);
@@ -304,13 +306,17 @@ export function BotListOverview({
               const activityLine = deriveBotActivityLine(bot, waitingCount);
               const characterState = deriveBotCharacterState(bot.status, bot.computerState);
               const isSelectedBot = selectedBotId === bot.botId;
-              const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
+              const isCtxOpen = botCtxMenu?.botId === bot.botId;
               const rowTestId = isPhone
                 ? `mobile-bot-row-${bot.botId}`
                 : `bot-list-row-${bot.botId}`;
+              const openMenuAtPoint = (el: HTMLElement, x: number, y: number) => {
+                onMenuTriggerChange?.(el);
+                setBotCtxMenu({ botId: bot.botId, x, y });
+              };
               const openMenuAtElement = (el: HTMLElement) => {
                 const rect = el.getBoundingClientRect();
-                setBotCtxMenu({ bot, x: rect.left, y: rect.bottom + 4 });
+                openMenuAtPoint(el, rect.left, rect.bottom + 4);
               };
               const handleRowKeyDown = (event: KeyboardEvent<HTMLElement>) => {
                 if ((event.shiftKey && event.key === "F10") || event.key === "ContextMenu") {
@@ -357,7 +363,7 @@ export function BotListOverview({
                       aria-current={isSelectedBot ? "page" : undefined}
                       onContextMenu={(event) => {
                         event.preventDefault();
-                        setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
+                        openMenuAtPoint(event.currentTarget, event.clientX, event.clientY);
                       }}
                       onKeyDown={handleRowKeyDown}
                       className={cn(ROW_BASE_CLASS, "min-w-0 flex-1")}
@@ -372,7 +378,7 @@ export function BotListOverview({
                       onClick={() => onSelectBot(bot.botId)}
                       onContextMenu={(event) => {
                         event.preventDefault();
-                        setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
+                        openMenuAtPoint(event.currentTarget, event.clientX, event.clientY);
                       }}
                       onKeyDown={handleRowKeyDown}
                       className={cn(ROW_BASE_CLASS, "min-w-0 flex-1")}
@@ -454,48 +460,55 @@ export function BotListOverview({
           </ul>
         </div>
       ) : null}
-      {botCtxMenu ? (
-        <DsContextMenu
-          open
-          x={botCtxMenu.x}
-          y={botCtxMenu.y}
-          entries={buildBotContextMenuEntries({
-            target: {
-              botId: botCtxMenu.bot.botId,
-              name: botCtxMenu.bot.name,
-              autonomyLevel: botCtxMenu.bot.autonomyLevel,
-              paused: botCtxMenu.bot.status === "paused",
-            },
-            t,
-            viewOnly,
-            offline: disconnected,
-            onOpenChat: () => onSelectBot(botCtxMenu.bot.botId),
-            onCopyId: () => {
-              void navigator.clipboard?.writeText(botCtxMenu.bot.botId);
-            },
-            onSetAutonomy: (level) => {
-              onAutonomyChange?.(botCtxMenu.bot.botId, level);
-            },
-            onOpenSettings: () => {
-              if (onOpenBotSettings) onOpenBotSettings(botCtxMenu.bot.botId);
-              else onSelectBot(botCtxMenu.bot.botId);
-            },
-            onTogglePause: () => {
-              if (botCtxMenu.bot.status === "paused") {
-                onToggleBotState?.(botCtxMenu.bot.botId, "active");
-              } else if (onRequestPauseBot) {
-                onRequestPauseBot(botCtxMenu.bot.botId);
-              } else {
-                onToggleBotState?.(botCtxMenu.bot.botId, "paused");
-              }
-            },
-            onDelete: () => {
-              onRequestArchiveBot?.(botCtxMenu.bot.botId);
-            },
-          })}
-          onClose={() => setBotCtxMenu(null)}
-        />
-      ) : null}
+      {botCtxMenu
+        ? (() => {
+            const target = bots.find((item) => item.botId === botCtxMenu.botId);
+            if (!target) return null;
+            return (
+              <DsContextMenu
+                open
+                x={botCtxMenu.x}
+                y={botCtxMenu.y}
+                entries={buildBotContextMenuEntries({
+                  target: {
+                    botId: target.botId,
+                    name: target.name,
+                    autonomyLevel: target.autonomyLevel,
+                    paused: target.status === "paused",
+                  },
+                  t,
+                  viewOnly,
+                  offline: disconnected,
+                  estopActive,
+                  onOpenChat: () => onSelectBot(target.botId),
+                  onCopyId: () => {
+                    void navigator.clipboard?.writeText(target.botId);
+                  },
+                  onSetAutonomy: (level) => {
+                    onAutonomyChange?.(target.botId, level);
+                  },
+                  onOpenSettings: () => {
+                    if (onOpenBotSettings) onOpenBotSettings(target.botId);
+                    else onSelectBot(target.botId);
+                  },
+                  onTogglePause: () => {
+                    if (target.status === "paused") {
+                      onToggleBotState?.(target.botId, "active");
+                    } else if (onRequestPauseBot) {
+                      onRequestPauseBot(target.botId);
+                    } else {
+                      onToggleBotState?.(target.botId, "paused");
+                    }
+                  },
+                  onDelete: () => {
+                    onRequestArchiveBot?.(target.botId);
+                  },
+                })}
+                onClose={() => setBotCtxMenu(null)}
+              />
+            );
+          })()
+        : null}
     </section>
   );
 }

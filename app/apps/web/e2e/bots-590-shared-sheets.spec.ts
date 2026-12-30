@@ -263,6 +263,48 @@ test("bot pause and delete are scoped to the confirmed target and preserve non-t
     );
     await expect(alphaSidebarState).toHaveAttribute("data-bot-state", "IDLE");
 
+    const alphaSidebarLink = page.locator('a[href="/bots/alpha-sheet-bot"]').first();
+    await alphaSidebarLink.click({ button: "right" });
+    await ctxMenu.getByRole("menuitem", { name: "봇 설정" }).click();
+    await expect(page.getByTestId("bot-inspector")).toBeVisible();
+    await expect.poll(() => new URL(page.url()).searchParams.has("settings")).toBe(false);
+    await page.getByTestId("toggle-inspector-btn").click();
+    await expect(page.getByTestId("bot-inspector")).toBeHidden();
+
+    await alphaSidebarLink.click({ button: "right" });
+    await ctxMenu.getByRole("menuitem", { name: "봇 설정" }).click();
+    await expect(page.getByTestId("bot-inspector")).toBeVisible();
+    await expect.poll(() => new URL(page.url()).searchParams.has("settings")).toBe(false);
+    await page.getByTestId("toggle-inspector-btn").click();
+    await expect(page.getByTestId("bot-inspector")).toBeHidden();
+
+    await betaLink.click({ button: "right" });
+    await ctxMenu.getByRole("menuitem", { name: "봇 설정" }).click();
+    await expect(page).toHaveURL(/\/bots\/beta-sheet-bot$/);
+    await expect(page.getByTestId("bot-inspector")).toBeVisible();
+    await page.getByTestId("toggle-inspector-btn").click();
+    await expect(page.getByTestId("bot-inspector")).toBeHidden();
+    await page.reload();
+    await expect(page.getByTestId("bot-inspector")).toBeHidden();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`${server.url}/`);
+    await page.getByTestId("mobile-nav-button").click();
+    const drawer = page.getByTestId("mobile-nav");
+    await expect(drawer).toBeVisible();
+    await drawer.getByTestId("sidebar-bot-menu-btn-beta-sheet-bot").click();
+    await expect(ctxMenu).toBeVisible();
+    await ctxMenu.getByRole("menuitem", { name: "봇 일시 정지" }).click();
+    await expect(sheet).toContainText("beta-sheet-bot");
+    await sheet.getByTestId("bot-pause-confirm").click();
+    await expect(sheet).toBeHidden();
+    await expect(
+      drawer.locator('a[href="/bots/beta-sheet-bot"] [data-bot-state]').first(),
+    ).toHaveAttribute("data-bot-state", "PAUSED");
+    await expect(
+      drawer.locator('a[href="/bots/alpha-sheet-bot"] [data-bot-state]').first(),
+    ).toHaveAttribute("data-bot-state", "IDLE");
+
     const roomsRes = await page.request.get(`${server.url}/api/bots/rooms`, {
       headers: { authorization: `Bearer ${server.token}` },
     });

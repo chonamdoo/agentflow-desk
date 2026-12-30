@@ -6,6 +6,7 @@ export interface BotContextMenuTarget {
   readonly name: string;
   readonly autonomyLevel: number;
   readonly paused: boolean;
+  readonly estopped?: boolean;
   readonly archived?: boolean;
 }
 
@@ -14,6 +15,7 @@ export interface BuildBotContextMenuEntriesArgs {
   readonly t: ReturnType<typeof useI18n>["t"];
   readonly viewOnly: boolean;
   readonly offline?: boolean;
+  readonly estopActive?: boolean;
   readonly onOpenChat: () => void;
   readonly onCopyId: () => void;
   readonly onSetAutonomy: (level: 0 | 1 | 2) => void;
@@ -27,6 +29,7 @@ export function buildBotContextMenuEntries({
   t,
   viewOnly,
   offline = false,
+  estopActive = false,
   onOpenChat,
   onCopyId,
   onSetAutonomy,
@@ -34,12 +37,17 @@ export function buildBotContextMenuEntries({
   onTogglePause,
   onDelete,
 }: BuildBotContextMenuEntriesArgs): DsContextMenuEntry[] {
+  const stopped = target.paused || Boolean(target.estopped);
+  const blockedByEstop = estopActive || Boolean(target.estopped);
   const locked = viewOnly || offline || Boolean(target.archived);
+  const estopLocked = locked || blockedByEstop;
   const disabledReason = viewOnly
     ? t("connection.viewOnlyReadonly")
     : offline
       ? t("botMenu.offline")
       : undefined;
+  const estopDisabledReason =
+    disabledReason ?? (blockedByEstop ? t("stopAll.activeTitle") : undefined);
   const level = target.autonomyLevel;
 
   return [
@@ -62,8 +70,8 @@ export function buildBotContextMenuEntries({
       id: "tier-0",
       label: t("botMenu.confirmAlways"),
       checked: level === 0,
-      disabled: locked,
-      disabledReason,
+      disabled: estopLocked,
+      disabledReason: estopDisabledReason,
       onSelect: () => onSetAutonomy(0),
     },
     {
@@ -71,8 +79,8 @@ export function buildBotContextMenuEntries({
       id: "tier-1",
       label: t("botMenu.confirmRisky"),
       checked: level === 1,
-      disabled: locked,
-      disabledReason,
+      disabled: estopLocked,
+      disabledReason: estopDisabledReason,
       onSelect: () => onSetAutonomy(1),
     },
     {
@@ -80,8 +88,8 @@ export function buildBotContextMenuEntries({
       id: "tier-2",
       label: t("botMenu.confirmAuto"),
       checked: level >= 2,
-      disabled: locked,
-      disabledReason,
+      disabled: estopLocked,
+      disabledReason: estopDisabledReason,
       onSelect: () => onSetAutonomy(2),
     },
     { kind: "separator" },
@@ -94,9 +102,9 @@ export function buildBotContextMenuEntries({
     {
       kind: "item",
       id: "bot-toggle-pause",
-      label: target.paused ? t("botMenu.resume") : t("botMenu.pause"),
-      disabled: locked,
-      disabledReason,
+      label: stopped ? t("botMenu.resume") : t("botMenu.pause"),
+      disabled: stopped ? estopLocked : locked,
+      disabledReason: stopped ? estopDisabledReason : disabledReason,
       onSelect: onTogglePause,
     },
     { kind: "separator" },

@@ -1714,14 +1714,19 @@ function ScopedBotsPage({
     [queryClient, setDispatchError, triggerRefresh],
   );
 
+  const listMenuTriggerRef = useRef<HTMLElement | null>(null);
   const {
     requestPause: requestListPause,
     requestArchive: requestListArchive,
     confirmDialog: listConfirmDialog,
-  } = useBotStateConfirmations((id) => bots.find((item) => item.botId === id)?.name, {
-    pause: (id) => handleToggleBotState(id, "paused"),
-    archive: (id) => handleDeleteBot(id),
-  });
+  } = useBotStateConfirmations(
+    (id) => bots.find((item) => item.botId === id)?.name,
+    {
+      pause: (id) => handleToggleBotState(id, "paused"),
+      archive: (id) => handleDeleteBot(id),
+    },
+    { returnFocusTo: listMenuTriggerRef },
+  );
 
   const genUiSubmitsRef = useRef(new Set<string>());
   const handleSubmitGenUiForm = useCallback(
@@ -2009,11 +2014,33 @@ function ScopedBotsPage({
           arbiterOwner: prev?.arbiterOwner ?? null,
           takeoverState: prev?.takeoverState ?? null,
         }));
+        if (!result.estop) {
+          requestAnimationFrame(() => {
+            if (!mountedRef.current) return;
+            const candidate =
+              ambientActionsTriggerRef.current ??
+              document.querySelector<HTMLElement>(
+                '[data-testid="toggle-inspector-btn"], [data-testid="open-create-bot-btn"], [data-testid="ambient-palette-trigger"]',
+              );
+            candidate?.focus({ preventScroll: true });
+          });
+        }
         triggerRefresh();
       });
     },
     [setDispatchError, status?.estop, triggerRefresh],
   );
+
+  const handleInitialSettingsConsumed = useCallback(() => {
+    const botId = routeBotId || effectiveSelectedBotIdRef.current;
+    if (!botId || !routerRef.current) return;
+    void routerRef.current.navigate({
+      to: "/bots/$botId",
+      params: { botId },
+      search: {},
+      replace: true,
+    });
+  }, [routeBotId]);
 
   const handleCreateBot = useCallback(
     (values: CreateBotFormValues) => {
@@ -2368,6 +2395,7 @@ function ScopedBotsPage({
     onDeleteBot: handleDeleteBot,
     focusBotTrigger: botFocusNonce,
     initialOpenSettings,
+    onInitialSettingsConsumed: handleInitialSettingsConsumed,
     botRuns: effectiveSelectedBotId ? (botRunsByBotId[effectiveSelectedBotId] ?? []) : [],
     botMessages: effectiveSelectedBotId ? (botMessagesByBotId[effectiveSelectedBotId] ?? []) : [],
     hasOlderMessages: effectiveSelectedBotId
@@ -2622,6 +2650,9 @@ function ScopedBotsPage({
                   onToggleBotState={handleToggleBotState}
                   onRequestPauseBot={requestListPause}
                   onRequestArchiveBot={requestListArchive}
+                  onMenuTriggerChange={(el) => {
+                    listMenuTriggerRef.current = el;
+                  }}
                 />
                 {listConfirmDialog}
                 <BotsOverviewFooter

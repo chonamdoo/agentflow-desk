@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { type RefObject, useLayoutEffect, useRef, useState } from "react";
 import { ActionSheetDialog } from "@/components/ui/action-sheet-dialog";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
@@ -15,11 +15,27 @@ interface ConfirmationTarget {
   readonly epoch: number;
 }
 
+const CONFIRM_DIALOG_IDS = {
+  pause: {
+    dialog: "bot-pause-dialog",
+    cancel: "bot-pause-cancel",
+    confirm: "bot-pause-confirm",
+  },
+  archive: {
+    dialog: "bot-archive-dialog",
+    cancel: "bot-archive-cancel",
+    confirm: "bot-archive-confirm",
+  },
+} as const;
+
 export function useBotStateConfirmations(
   resolveName: (botId: string) => string | undefined,
   actions: {
     readonly pause?: (botId: string) => void;
     readonly archive?: (botId: string) => void;
+  },
+  options?: {
+    readonly returnFocusTo?: RefObject<HTMLElement | null>;
   },
 ) {
   const { t } = useI18n();
@@ -88,6 +104,7 @@ export function useBotStateConfirmations(
   }
 
   const isArchive = target?.kind === "archive";
+  const ids = isArchive ? CONFIRM_DIALOG_IDS.archive : CONFIRM_DIALOG_IDS.pause;
   const actionClass = "h-[calc(var(--sz-control-lg)-var(--s2u))] px-[var(--s3u)]";
   const confirmDialog = (
     <ActionSheetDialog
@@ -95,8 +112,9 @@ export function useBotStateConfirmations(
       onOpenChange={(next) => {
         if (!next) setTarget(null);
       }}
-      testId={isArchive ? "bot-archive-dialog" : "bot-pause-dialog"}
+      testId={ids.dialog}
       title={t(isArchive ? "bots.archiveTitle" : "bots.pauseTitle")}
+      returnFocusTo={options?.returnFocusTo}
       contentClassName="[&_[data-slot=dialog-header]]:items-center [&_[data-slot=dialog-header]]:py-[var(--s3_5u)] [&_[data-slot=dialog-close]]:h-[calc(var(--sz-control-lg)-var(--s2u))] [&_[data-slot=dialog-close]]:w-[var(--sz-control-lg)]"
       bodyClassName="gap-[var(--s3_5u)] px-[calc(var(--s6u)-var(--s1u)/2)] pt-[calc(var(--s5u)-var(--s1u)/2)] pb-0"
     >
@@ -104,24 +122,49 @@ export function useBotStateConfirmations(
         {t(isArchive ? "bots.archiveScope" : "bots.pauseScope", { name: target?.name ?? "" })}
       </p>
       <div className="flex flex-wrap justify-end gap-[var(--s2u)] border-line border-t pt-[var(--s3u)] pb-[var(--s4u)]">
-        <Button
-          ref={cancelRef}
-          variant="ghost"
-          data-testid={isArchive ? "bot-archive-cancel" : "bot-pause-cancel"}
-          className={actionClass}
-          onClick={() => setTarget(null)}
-        >
-          {t("ambient.cancel")}
-        </Button>
-        <Button
-          variant={isArchive ? "destructive" : "default"}
-          className={actionClass}
-          data-testid={isArchive ? "bot-archive-confirm" : "bot-pause-confirm"}
-          disabled={!open}
-          onClick={confirm}
-        >
-          {t(isArchive ? "bots.archiveAction" : "bots.pauseAction")}
-        </Button>
+        {isArchive ? (
+          <>
+            <Button
+              ref={cancelRef}
+              variant="ghost"
+              data-testid="bot-archive-cancel"
+              className={actionClass}
+              onClick={() => setTarget(null)}
+            >
+              {t("ambient.cancel")}
+            </Button>
+            <Button
+              variant="destructive"
+              className={actionClass}
+              data-testid="bot-archive-confirm"
+              disabled={!open}
+              onClick={confirm}
+            >
+              {t("bots.archiveAction")}
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button
+              ref={cancelRef}
+              variant="ghost"
+              data-testid="bot-pause-cancel"
+              className={actionClass}
+              onClick={() => setTarget(null)}
+            >
+              {t("ambient.cancel")}
+            </Button>
+            <Button
+              variant="default"
+              className={actionClass}
+              data-testid="bot-pause-confirm"
+              disabled={!open}
+              onClick={confirm}
+            >
+              {t("bots.pauseAction")}
+            </Button>
+          </>
+        )}
       </div>
     </ActionSheetDialog>
   );

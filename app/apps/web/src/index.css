@@ -1167,6 +1167,7 @@
   .cm {
     position: fixed;
     z-index: 90;
+    pointer-events: auto;
     inline-size: calc(var(--s6u) * 9);
     max-block-size: calc(100dvh - 2 * var(--s2u));
     overflow-y: auto;

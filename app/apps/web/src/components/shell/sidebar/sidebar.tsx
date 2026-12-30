@@ -21,16 +21,17 @@ import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-char
 import { useAnsweringBotIds } from "@/components/bots/bot-chat-progress";
 import { buildBotContextMenuEntries } from "@/components/bots/bot-menu-entries";
 import { useBotStateConfirmations } from "@/components/bots/bot-pause-dialog";
-import { type BotApiSummaryRow, deleteBot } from "@/components/bots/bots-api";
+import { type BotApiSummaryRow, deleteBot, patchBot } from "@/components/bots/bots-api";
 import { SectionLabel } from "@/components/common/bits";
 import { computeSidebarUsageAlert } from "@/components/nara/usage-overlay-model";
+import { useBotsStatus } from "@/components/shell/bots-status";
 import { Button } from "@/components/ui/button";
 import { DsContextMenu } from "@/components/ui/context-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useRateLimits } from "@/components/usage/api";
-import { serverOrigin, useClient } from "@/lib/api";
+import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { splitPinned } from "@/lib/project-order";
@@ -189,10 +190,11 @@ export function Sidebar({
   const [roomsCollapsed, setRoomsCollapsed] = useState(false);
   const [listFades, setListFades] = useState({ up: false, down: false });
   const [botCtxMenu, setBotCtxMenu] = useState<{
-    bot: BotApiSummaryRow;
+    botId: string;
     x: number;
     y: number;
   } | null>(null);
+  const lastBotMenuTriggerRef = useRef<HTMLElement | null>(null);
 
   const bindFilterEvent = useCallback((node: HTMLElement | null) => {
     if (!node) return;
@@ -266,22 +268,13 @@ export function Sidebar({
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const disconnected = useClientDisconnected();
 
-  const patchSidebarBot = async (botId: string, body: Record<string, unknown>) => {
-    try {
-      const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}`, {
-        method: "PATCH",
-        credentials: "include",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        toast.error(t("botMenu.updateFailed"));
-        return;
-      }
-      await queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
-    } catch {
-      toast.error(t("botMenu.updateFailed"));
+  const patchSidebarBot = async (botId: string, body: Parameters<typeof patchBot>[1]) => {
+    const result = await patchBot(botId, body);
+    if (!result.ok) {
+      toast.error(result.error || t("botMenu.updateFailed"));
+      return;
     }
+    await queryClient.invalidateQueries({ queryKey: SIDEBAR_BOTS_QUERY_KEY });
   };
 
   const archiveSidebarBot = async (botId: string) => {
@@ -298,6 +291,7 @@ export function Sidebar({
   };
 
   const botsQuery = useSidebarBots(enableLiveBots);
+  const estopActive = useBotsStatus(enableLiveBots, 15_000).data?.estop === true;
   const totalConfirmCount = useConfirmCount(enableLiveBots);
   const rateLimits = useRateLimits(enableLiveBots);
   const usageAlert = useMemo(
@@ -315,6 +309,7 @@ export function Sidebar({
         void archiveSidebarBot(id);
       },
     },
+    { returnFocusTo: lastBotMenuTriggerRef },
   );
 
   const fixedOrder = Boolean(data?.af?.projects.length);
@@ -693,11 +688,15 @@ export function Sidebar({
                     const botAccessibleName = stoppedPill
                       ? `${bot.displayName} · ${t("nav.botStatusPaused")}`
                       : bot.displayName;
-                    const isCtxOpen = botCtxMenu?.bot.botId === bot.botId;
+                    const isCtxOpen = botCtxMenu?.botId === bot.botId;
                     const isSelectedBot = routeBotId === bot.botId;
+                    const openMenuAtPoint = (anchor: HTMLElement, x: number, y: number) => {
+                      lastBotMenuTriggerRef.current = anchor;
+                      setBotCtxMenu({ botId: bot.botId, x, y });
+                    };
                     const openMenuFromElement = (anchor: HTMLElement) => {
                       const rect = anchor.getBoundingClientRect();
-                      setBotCtxMenu({ bot, x: rect.left, y: rect.bottom + 4 });
+                      openMenuAtPoint(anchor, rect.left, rect.bottom + 4);
                     };
                     const handleRowKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
                       if ((event.shiftKey && event.key === "F10") || event.key === "ContextMenu") {
@@ -723,7 +722,7 @@ export function Sidebar({
                             title={botAccessibleName}
                             onContextMenu={(event) => {
                               event.preventDefault();
-                              setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
+                              openMenuAtPoint(event.currentTarget, event.clientX, event.clientY);
                             }}
                             onKeyDown={handleRowKeyDown}
                             className="nara-focus-inset flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-[var(--r-md)] px-2 py-1 text-left"
@@ -795,7 +794,7 @@ export function Sidebar({
                           data-ctx-open={isCtxOpen ? "" : undefined}
                           onContextMenu={(event) => {
                             event.preventDefault();
-                            setBotCtxMenu({ bot, x: event.clientX, y: event.clientY });
+                            openMenuAtPoint(event.currentTarget, event.clientX, event.clientY);
                           }}
                           onKeyDown={handleRowKeyDown}
                           className={cn(
@@ -1158,52 +1157,61 @@ export function Sidebar({
           {settingsRow}
         </div>
       )}
-      {botCtxMenu && (
-        <DsContextMenu
-          open
-          x={botCtxMenu.x}
-          y={botCtxMenu.y}
-          entries={buildBotContextMenuEntries({
-            target: {
-              botId: botCtxMenu.bot.botId,
-              name: botCtxMenu.bot.displayName,
-              autonomyLevel: botCtxMenu.bot.autonomyLevel ?? 0,
-              paused: botCtxMenu.bot.state === "paused",
-              archived: botCtxMenu.bot.state === "archived",
-            },
-            t,
-            viewOnly,
-            offline: disconnected,
-            onOpenChat: () => {
-              void navigate({ to: "/bots/$botId", params: { botId: botCtxMenu.bot.botId } });
-            },
-            onCopyId: () => {
-              void navigator.clipboard?.writeText(botCtxMenu.bot.botId);
-            },
-            onSetAutonomy: (level) => {
-              void patchSidebarBot(botCtxMenu.bot.botId, { autonomyLevel: level });
-            },
-            onOpenSettings: () => {
-              void navigate({
-                to: "/bots/$botId",
-                params: { botId: botCtxMenu.bot.botId },
-                search: { settings: true },
-              });
-            },
-            onTogglePause: () => {
-              if (botCtxMenu.bot.state === "paused") {
-                void patchSidebarBot(botCtxMenu.bot.botId, { state: "active" });
-              } else {
-                requestPause(botCtxMenu.bot.botId);
-              }
-            },
-            onDelete: () => {
-              requestArchive(botCtxMenu.bot.botId);
-            },
-          })}
-          onClose={() => setBotCtxMenu(null)}
-        />
-      )}
+      {botCtxMenu &&
+        (() => {
+          const target = bots.find((item) => item.botId === botCtxMenu.botId);
+          if (!target) return null;
+          return (
+            <DsContextMenu
+              open
+              x={botCtxMenu.x}
+              y={botCtxMenu.y}
+              entries={buildBotContextMenuEntries({
+                target: {
+                  botId: target.botId,
+                  name: target.displayName,
+                  autonomyLevel: target.autonomyLevel ?? 0,
+                  paused: target.state === "paused",
+                  estopped: target.state === "estopped",
+                  archived: target.state === "archived",
+                },
+                t,
+                viewOnly,
+                offline: disconnected,
+                estopActive,
+                onOpenChat: () => {
+                  onClose?.();
+                  void navigate({ to: "/bots/$botId", params: { botId: target.botId } });
+                },
+                onCopyId: () => {
+                  void navigator.clipboard?.writeText(target.botId);
+                },
+                onSetAutonomy: (level) => {
+                  void patchSidebarBot(target.botId, { autonomyLevel: level });
+                },
+                onOpenSettings: () => {
+                  onClose?.();
+                  void navigate({
+                    to: "/bots/$botId",
+                    params: { botId: target.botId },
+                    search: { settings: true },
+                  });
+                },
+                onTogglePause: () => {
+                  if (target.state === "paused" || target.state === "estopped") {
+                    void patchSidebarBot(target.botId, { state: "active" });
+                  } else {
+                    requestPause(target.botId);
+                  }
+                },
+                onDelete: () => {
+                  requestArchive(target.botId);
+                },
+              })}
+              onClose={() => setBotCtxMenu(null)}
+            />
+          );
+        })()}
       {confirmDialog}
     </aside>
   );
