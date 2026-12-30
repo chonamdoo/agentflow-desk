@@ -1959,6 +1959,31 @@ const SIDE_CHAT_ACTION_NOTICES: &[&str] = &[
     "The project is archived, so nothing can be added.",
 ];
 
+const ROLE_DEFAULTS_ERROR_PREFIX: &str = "기본 모델을 저장하지 못했습니다. ";
+
+fn format_role_defaults_error_ko(raw: &str) -> String {
+    let detail = crate::banners::classify_connection_error_ko(raw).unwrap_or_else(|| {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("host_boot_hold") {
+            "호스트를 재개한 뒤 다시 시도해 주세요."
+        } else if lower.contains("invalid_provider_id")
+            || crate::banners::has_http_status_token(&lower, "400")
+            || crate::banners::has_http_status_token(&lower, "422")
+        {
+            "설정값을 다시 선택해 주세요."
+        } else {
+            "잠시 뒤 다시 시도해 주세요."
+        }
+    });
+    format!("{ROLE_DEFAULTS_ERROR_PREFIX}{detail}")
+}
+
+fn clear_role_defaults_action_notice(action_notice: &mut Option<(String, bool)>) -> bool {
+    action_notice
+        .take_if(|(text, is_error)| *is_error && text.starts_with(ROLE_DEFAULTS_ERROR_PREFIX))
+        .is_some()
+}
+
 fn clear_side_chat_action_notice(action_notice: &mut Option<(String, bool)>) {
     action_notice.take_if(|(text, _)| SIDE_CHAT_ACTION_NOTICES.contains(&text.as_str()));
 }
@@ -12177,6 +12202,7 @@ impl DeskApp {
     ) {
         let generation = self.backend.connection_generation();
         if self.quota_connection_generation.load(Ordering::Acquire) != generation {
+            clear_role_defaults_action_notice(&mut self.action_notice);
             self.bots_pane.update(cx, |pane, cx| {
                 pane.reset_room_delivery(cx);
                 pane.release_connection_requests(cx);
@@ -13494,22 +13520,21 @@ impl DeskApp {
                 }
             }
             BackendMsg::StateError(err) => {
-                let cleared_stop_guard = self
-                    .thread_pane
-                    .update(cx, |pane, _| pane.clear_queue_stop_pending_on_error());
-                if cleared_stop_guard && let Some(sid) = self.active_session_id.clone() {
-                    self.reload_session_queue(sid, cx);
-                }
-                if Self::is_auth_locked_reason(&err) {
-                    self.clear_turn_rails_on_auth_loss(true, None, cx);
-                } else if Self::is_room_auth_revoked_error(&err) {
-                    self.clear_turn_rails_on_auth_loss(false, None, cx);
-                }
-                let formatted = crate::banners::format_connection_error_ko(&err);
+                self.clean_up_after_state_error(&err, cx);
                 self.task_pane.update(cx, |pane, cx| {
-                    pane.error_message = Some(formatted);
+                    pane.error_message = Some(crate::banners::format_connection_error_ko(&err));
                     cx.notify();
                 });
+            }
+            BackendMsg::RoleDefaultsSaved => {
+                if clear_role_defaults_action_notice(&mut self.action_notice) {
+                    cx.notify();
+                }
+            }
+            BackendMsg::RoleDefaultsFailed(err) => {
+                self.clean_up_after_state_error(&err, cx);
+                self.action_notice = Some((format_role_defaults_error_ko(&err), true));
+                cx.notify();
             }
             BackendMsg::RealtimeStartFailed { connection, error } => {
                 if connection != generation {
@@ -24714,6 +24739,20 @@ impl DeskApp {
             || lower.contains("forbidden")
     }
 
+    fn clean_up_after_state_error(&mut self, err: &str, cx: &mut Context<Self>) {
+        let cleared_stop_guard = self
+            .thread_pane
+            .update(cx, |pane, _| pane.clear_queue_stop_pending_on_error());
+        if cleared_stop_guard && let Some(sid) = self.active_session_id.clone() {
+            self.reload_session_queue(sid, cx);
+        }
+        if Self::is_auth_locked_reason(err) {
+            self.clear_turn_rails_on_auth_loss(true, None, cx);
+        } else if Self::is_room_auth_revoked_error(err) {
+            self.clear_turn_rails_on_auth_loss(false, None, cx);
+        }
+    }
+
     fn clear_turn_rails_on_auth_loss(
         &mut self,
         lock_profile: bool,
@@ -28536,8 +28575,8 @@ impl DeskApp {
                         &self.project_tasks_scroll,
                         body_col,
                     );
-                    let project_ctx_menu =
-                        self.project_detail_context_menu.clone().map(|(menu_sid, menu_pinned, pos)| {
+                    let project_ctx_menu = self.project_detail_context_menu.clone().map(
+                        |(menu_sid, menu_pinned, pos)| {
                             let lang = self.display_lang;
                             let next_pinned = !menu_pinned;
                             let label = if menu_pinned {
@@ -28575,18 +28614,20 @@ impl DeskApp {
                                 action,
                             )
                             .track_focus(&self.project_detail_context_menu_focus)
-                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                                if ev.keystroke.key.as_str() == "escape" {
-                                    cx.stop_propagation();
-                                    this.project_detail_context_menu = None;
-                                    if let Some(ret) =
-                                        this.project_detail_context_menu_return_focus.take()
-                                    {
-                                        ret.focus(window);
+                            .on_key_down(cx.listener(
+                                |this, ev: &KeyDownEvent, window, cx| {
+                                    if ev.keystroke.key.as_str() == "escape" {
+                                        cx.stop_propagation();
+                                        this.project_detail_context_menu = None;
+                                        if let Some(ret) =
+                                            this.project_detail_context_menu_return_focus.take()
+                                        {
+                                            ret.focus(window);
+                                        }
+                                        cx.notify();
                                     }
-                                    cx.notify();
-                                }
-                            }));
+                                },
+                            ));
                             let popover = crate::selectable_text::context_menu_scroll_container(
                                 "project-detail-context-menu",
                                 viewport_height,
@@ -28619,7 +28660,8 @@ impl DeskApp {
                                     .child(popover),
                             )
                             .with_priority(1)
-                        });
+                        },
+                    );
 
                     render_fill_column_clip()
                         .relative()

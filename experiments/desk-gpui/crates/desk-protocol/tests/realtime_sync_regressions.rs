@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use desk_protocol::{
     AfState, AppliedEvent, CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
-    CapabilityUnavailableReason, DeskClient, DeskConfig, HostDeploymentKind,
+    CapabilityUnavailableReason, ConnectionState, DeskClient, DeskConfig, HostDeploymentKind,
     McpMarketplaceCatalogResponse, McpMarketplaceHostKind, McpMarketplaceInstallsResponse, Project,
     ProviderAccountsListResponse, ProviderInfo, RawEventEnvelope, RealtimeClient, RealtimeNotice,
     RealtimeOptions, RunnerConnectionStatus, RunnerState, Session, SessionStatus, Snapshot,
@@ -732,6 +732,163 @@ async fn replace_snapshot_for_epoch_updates_capabilities_below_last_seq_and_bloc
 
     handle.shutdown().await;
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn noop_event_frame_advances_resume_seq_without_waking_state_watchers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let send_next = Arc::new(Notify::new());
+    let send_next_srv = send_next.clone();
+    let tool_event = |seq: u64| {
+        json!({
+            "seq": seq,
+            "sessionId": "sess-a-1",
+            "type": "agent.item.updated",
+            "payload": { "itemId": format!("item-{seq}") },
+            "ts": "2026-12-30T00:00:00.000Z"
+        })
+    };
+    let mut renamed = sample_session("sess-a-1", Some("proj-a"), "pm", "agy");
+    renamed.title = Some("Renamed".to_string());
+    let frames = [
+        json!([tool_event(11), tool_event(12)]),
+        json!([{
+            "seq": 13,
+            "sessionId": "sess-a-1",
+            "type": "session.updated",
+            "payload": { "session": renamed },
+            "ts": "2026-12-30T00:00:01.000Z"
+        }, tool_event(14)]),
+        json!([{
+            "seq": 15,
+            "sessionId": null,
+            "type": "settings.updated",
+            "payload": { "settings": { "language": "en" } },
+            "ts": "2026-12-30T00:00:02.000Z"
+        }]),
+        json!([{
+            "seq": 16,
+            "sessionId": null,
+            "type": "inbox.retried",
+            "payload": {},
+            "ts": "2026-12-30T00:00:03.000Z"
+        }]),
+        json!((17..=1016).map(tool_event).collect::<Vec<_>>()),
+    ];
+
+    let server = tokio::spawn(async move {
+        let body = serde_json::to_string(&sample_snapshot(10, "gpt-5.0", false)).unwrap();
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        socket.write_all(resp.as_bytes()).await.unwrap();
+        drop(socket);
+
+        let hello = json!({
+            "type": "hello",
+            "protocolVersion": 1,
+            "serverVersion": "1.0.0",
+            "seq": 10
+        });
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        ws.send(Message::Text(hello.to_string().into()))
+            .await
+            .unwrap();
+        ws.next().await.unwrap().unwrap();
+        for events in frames {
+            send_next_srv.notified().await;
+            let frame = json!({ "type": "events", "events": events });
+            ws.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        send_next_srv.notified().await;
+        drop(ws);
+
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        ws.send(Message::Text(hello.to_string().into()))
+            .await
+            .unwrap();
+        let subscribe = ws.next().await.unwrap().unwrap();
+        serde_json::from_str::<Value>(subscribe.to_text().unwrap()).unwrap()
+    });
+
+    let client =
+        DeskClient::new(DeskConfig::new(format!("http://{addr}"), TEST_TOKEN).unwrap()).unwrap();
+    let handle = RealtimeClient::with_options(
+        client,
+        RealtimeOptions {
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(50),
+            heartbeat_interval: Duration::from_secs(30),
+            ..RealtimeOptions::default()
+        },
+    )
+    .start()
+    .await
+    .unwrap();
+    let mut state_rx = handle.state();
+    let mut notices = handle.subscribe_notices();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        state_rx.wait_for(|state| state.connection == ConnectionState::Open),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    for (expected_seq, wakes) in [
+        (12, false),
+        (14, true),
+        (15, true),
+        (16, true),
+        (1016, false),
+    ] {
+        send_next.notify_one();
+        let applied_seq = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let RealtimeNotice::EventsApplied { last_seq, .. } =
+                    notices.recv().await.unwrap()
+                {
+                    break last_seq;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(applied_seq, expected_seq);
+        assert_eq!(state_rx.has_changed().unwrap(), wakes, "seq {expected_seq}");
+        let state = state_rx.borrow_and_update();
+        assert_eq!(state.last_seq, expected_seq);
+        assert_eq!(state.snapshot.as_ref().unwrap().seq, expected_seq);
+    }
+    {
+        let state = state_rx.borrow();
+        let snapshot = state.snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.sessions[1].title.as_deref(), Some("Renamed"));
+        assert_eq!(snapshot.settings["language"], "en");
+    }
+
+    send_next.notify_one();
+    let subscribe = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(subscribe["fromSeq"], 1016);
+    handle.shutdown().await;
 }
 
 #[test]
