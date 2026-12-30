@@ -32,6 +32,8 @@ fn git_status(branch: &str, files: usize) -> SessionGitStatusResponse {
         .map(|i| SessionGitStatusFile {
             path: format!("src/file_{i}.rs"),
             status: "M".into(),
+            session_path: Some(format!("src/file_{i}.rs")),
+            project_path: Some(format!("src/file_{i}.rs")),
         })
         .collect();
     SessionGitStatusResponse {

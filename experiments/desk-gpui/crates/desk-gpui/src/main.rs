@@ -10677,16 +10677,21 @@ impl DeskApp {
         if !is_general {
             self.backend.load_session_git_status(sid.to_string(), g_gen);
         }
-        if let Some(path) = open_file {
-            if let Some(pid) = resolve_thread_new_task_project_id(
-                Some(sid),
-                &self.sessions_meta,
-                self.active_project_id.as_deref(),
-            ) {
-                self.start_file_viewer_open(pid, path, false, cx);
-            } else {
-                let c_gen = self.file_content_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                self.backend.read_session_file(sid.to_string(), path, c_gen);
+        if let Some(target) = open_file {
+            match target {
+                diff_pane::FileOpenTarget::Project(path) => {
+                    if let Some(pid) = resolve_thread_new_task_project_id(
+                        Some(sid),
+                        &self.sessions_meta,
+                        self.active_project_id.as_deref(),
+                    ) {
+                        self.start_file_viewer_open(pid, path, false, cx);
+                    }
+                }
+                diff_pane::FileOpenTarget::Session(path) => {
+                    let c_gen = self.file_content_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.backend.read_session_file(sid.to_string(), path, c_gen);
+                }
             }
         }
     }

@@ -703,6 +703,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 - **다른 대화와 비교 (`#3383`).** `POST /api/sessions/:id/diff`의 `kind: "compare"`는 `sessionId` 대화의 마지막 체크포인트와 비교하고 `against`를 싣는다. 다른 프로젝트는 `409 different_project`, 다른 실행기는 `409 different_runner`, 체크포인트가 없으면 `409 no_checkpoints`, 볼 수 없는 대화는 `404 session_not_found`다.
 
+- **파일 읽기 경로 원점 일치 (`#4594`).** `GET /api/sessions/:id/git/status`와 `POST /api/sessions/:id/diff`(실시간·비교·과거 기록)의 각 `files[]` 항목은 기존 `path`(저장소 최상위 상대 경로; 복구·리뷰·위험 브리핑·주석 정책용)를 그대로 유지하고, 서버가 직접 검증한 선택 필드 `sessionPath?: string`과 `projectPath?: string`을 추가로 실을 수 있다. `sessionPath`는 `resolve_session_read_workspace_dir`(별도 워크트리면 해당 워크트리, 아니면 기록된 작업 폴더) 안에서 구성 요소(`Path::components`) 단위 접두사 비교와 심볼릭 링크 미추종·금지 세그먼트 검증을 통과한 실제 정규 파일의 상대 경로다. `projectPath`는 세션에 미보관 등록 프로젝트가 있고, `resolve_session_read_workspace_dir`의 디렉터리 정체성이 `project.path`와 같으며(별도 워크트리 아님), `validate_relative_viewer_path`와 정규 파일 검증을 통과한 상대 경로다. 별도 워크트리 세션은 `projectPath`를 생략하고 `sessions/:id/files/content`로만 연다. 프로젝트 밖, 다른 워크트리, 접두사가 비슷한 형제 폴더(`packages/api` vs `packages/api-v2`), 삭제·디렉터리·심볼릭 링크·금지 경로, 기준이 모호한 과거 기록 상대 경로(하위 폴더 프로젝트)에서는 두 필드를 생략한다. Mac(`desk-gpui`)과 웹(`files-panel`)은 이름 추측·`404` 폴백·로컬 Git 탐색·권한 확대 없이 서버가 내려준 `projectPath`·`sessionPath`만 사용하며 둘 다 없으면 열기를 차단한다.
+
 - **대화 갈라내기 (`#2667`).** `POST /api/sessions/:id/fork`는 새 세션을 위한 전용 git 워크트리(`desk_created`)를 만든다. 원본 세션의 `cwd`, 브랜치, 대화 기록은 바꾸지 않는다.
   - **지원 대상.** git 저장소의 `agent` 세션만 지원한다. git 저장소가 아닌 프로젝트, 일상 대화, `af`에 결속된 세션, 다른 역할의 세션은 `400 fork_unsupported`다. 실행 중이거나 대기 중인 세션은 `409 turn_running`, 원본 워크트리 폴더가 다른 폴더로 교체된 세션은 `409 worktree_identity_mismatch`다.
   - **코드.** `turnId`가 오면 그 턴 끝에 기록한 체크포인트를 복원한다. 체크포인트가 없으면 `404 checkpoint_not_found`, `turnId`가 원본 세션에 속하지 않으면 `400 invalid_request`다. `turnId`가 없으면 추적 파일의 미커밋 변경과 미추적 파일을 포함해 현재 작업 트리를 옮기며, `.gitignore`에 맞는 파일과 서브모듈 내부 변경은 제외한다. 심볼릭 링크는 워크트리 루트 밖으로 벗어나거나 `.git`(대소문자·비가시 유니코드 별칭 및 동일 inode 포함)을 가리키지 않도록 검사하며, 저장소에 이미 추적되거나 체크포인트에 포함된 루트 탈출·연쇄 탈출 심볼릭 링크와 `.git` 별칭은 `409 worktree_setup_failed`로 거절하고 정리한다.
@@ -6089,3 +6091,7 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 ### 2026-12-29 · #4298 원격 기기 권한·티켓·작업 임대 영속 계약
 
 §27.2에 `remote_*` 8개 테이블, `remote.work_lease.{result,expired,unknown}` 이벤트, 복합 PK `(host_id, lease_id)`, `session_id NOT NULL REFERENCES sessions(id)`, `is_af_run_done = 0` 불변식, 발급·시작·제출 공통 권한 재검증, 계획 취소·폐기·키 회전·권한 축소 시 `leased -> cancelled` / `running -> unknown` 전이, 비밀 미저장 규칙, 저장소+허브 계층 범위를 기록했다.
+
+### 2026-12-30 · #4594 저장소 기준 diff·git/status와 파일 읽기 경로 원점 일치
+
+§7.4에 `GET /api/sessions/:id/git/status`와 `POST /api/sessions/:id/diff`(실시간·비교·과거 기록) 응답의 각 `files[]` 항목 선택 필드 `sessionPath`·`projectPath` 계약을 추가했다. 원본 `path`(저장소 최상위 상대 경로)와 기존 권한·복구·리뷰·파일 브라우저는 보존하고, 별도 워크트리 세션은 `projectPath`를 생략해 세션 읽기 경로로만 열며, 프로젝트 밖·유사 접두사 형제·동명 중첩·검증 실패 경로의 추정·폴백을 금지한다.

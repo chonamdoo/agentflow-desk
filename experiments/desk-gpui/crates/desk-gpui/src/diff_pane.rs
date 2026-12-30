@@ -154,9 +154,17 @@ pub struct GitStatusStripSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileOpenTarget {
+    Project(String),
+    Session(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffFileEntry {
     pub path: String,
     pub previous_path: Option<String>,
+    pub session_path: Option<String>,
+    pub project_path: Option<String>,
     pub change: DiffChange,
     pub additions: u64,
     pub deletions: u64,
@@ -167,6 +175,8 @@ pub struct DiffFileEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedFileSummary {
     pub path: String,
+    pub session_path: Option<String>,
+    pub project_path: Option<String>,
     pub change: DiffChange,
     pub additions: u64,
     pub deletions: u64,
@@ -313,6 +323,7 @@ pub struct DiffPane {
     pub git_status: Option<SessionGitStatusResponse>,
     pub git_status_error: Option<String>,
     pub selected_file_path: Option<String>,
+    selected_file_origin: Option<FileOpenTarget>,
     pub loaded_file: Option<SessionFileContentResponse>,
     pub file_loading: bool,
     pub file_error: Option<String>,
@@ -467,6 +478,7 @@ impl DiffPane {
             git_status: None,
             git_status_error: None,
             selected_file_path: None,
+            selected_file_origin: None,
             loaded_file: None,
             file_loading: false,
             file_error: None,
@@ -712,6 +724,7 @@ impl DiffPane {
         self.git_status = None;
         self.git_status_error = None;
         self.selected_file_path = None;
+        self.selected_file_origin = None;
         self.loaded_file = None;
         self.file_loading = false;
         self.file_error = None;
@@ -838,6 +851,8 @@ impl DiffPane {
             .map(|(ix, f)| DiffFileEntry {
                 path: f.path,
                 previous_path: f.previous_path,
+                session_path: f.session_path,
+                project_path: f.project_path,
                 change: f.change,
                 additions: f.additions,
                 deletions: f.deletions,
@@ -981,6 +996,29 @@ impl DiffPane {
         if norm.is_empty() {
             return;
         }
+        let has_separate_worktree = self
+            .worktree_path
+            .as_deref()
+            .is_some_and(|w| !w.trim().is_empty());
+        let target = if self.browser_project.is_some() && !has_separate_worktree {
+            FileOpenTarget::Project(norm)
+        } else {
+            FileOpenTarget::Session(norm)
+        };
+        self.open_file_with_target(target, cx);
+    }
+
+    pub fn open_file_with_target(&mut self, target: FileOpenTarget, cx: &mut Context<Self>) {
+        let norm = match &target {
+            FileOpenTarget::Project(p) | FileOpenTarget::Session(p) => normalize_path(p),
+        };
+        if norm.is_empty() {
+            return;
+        }
+        let target = match target {
+            FileOpenTarget::Project(_) => FileOpenTarget::Project(norm.clone()),
+            FileOpenTarget::Session(_) => FileOpenTarget::Session(norm.clone()),
+        };
         if !self.commit_analysis_draft() {
             cx.notify();
             return;
@@ -988,29 +1026,40 @@ impl DiffPane {
         self.reset_analysis();
         self.set_tab(InspectorTab::Files, cx);
         self.selected_file_path = Some(norm.clone());
+        self.selected_file_origin = Some(target.clone());
         self.loaded_file = None;
         self.invalidate_viewer_lines_cache();
         self.file_loading = true;
         self.file_error = None;
         self.md_preview = is_markdown_path(&norm);
         self.viewer_md_scroll.set_offset(Point::default());
-        if let (Some(project_id), Some(cb)) = (
-            self.browser_project.clone(),
-            self.on_file_viewer_action.as_ref(),
-        ) {
-            let request_generation = self
-                .file_viewer_state
-                .begin_open(project_id.clone(), norm.clone());
-            self.file_loading = false;
-            cb(crate::backend::BackendMsg::FileViewerOpenRequested {
-                project_id,
-                path: norm,
-                request_generation,
-            });
-        } else {
-            self.file_viewer_state.close();
-            if let Some(sid) = self.session_id.clone() {
-                (self.callbacks.on_read_file)(sid, norm);
+        match target {
+            FileOpenTarget::Project(path) => {
+                if let (Some(project_id), Some(cb)) = (
+                    self.browser_project.clone(),
+                    self.on_file_viewer_action.as_ref(),
+                ) {
+                    let request_generation = self
+                        .file_viewer_state
+                        .begin_open(project_id.clone(), path.clone());
+                    self.file_loading = false;
+                    cb(crate::backend::BackendMsg::FileViewerOpenRequested {
+                        project_id,
+                        path,
+                        request_generation,
+                    });
+                } else {
+                    self.file_viewer_state.close();
+                    self.file_loading = false;
+                }
+            }
+            FileOpenTarget::Session(path) => {
+                self.file_viewer_state.close();
+                if let Some(sid) = self.session_id.clone() {
+                    (self.callbacks.on_read_file)(sid, path);
+                } else {
+                    self.file_loading = false;
+                }
             }
         }
         cx.notify();
@@ -1027,6 +1076,7 @@ impl DiffPane {
             cb(crate::backend::BackendMsg::CloseMediaLightbox);
         }
         self.selected_file_path = None;
+        self.selected_file_origin = None;
         self.loaded_file = None;
         self.invalidate_viewer_lines_cache();
         self.file_loading = false;
@@ -1653,12 +1703,22 @@ impl DiffPane {
             .fold((0, 0), |(a, d), f| (a + f.additions, d + f.deletions))
     }
 
-    pub fn pipe_inspector_refresh(&self) -> (DiffScopeChoice, Option<String>, Option<String>) {
-        (
-            self.scope,
-            self.selected_turn_id.clone(),
-            self.selected_file_path.clone(),
-        )
+    pub fn pipe_inspector_refresh(
+        &self,
+    ) -> (DiffScopeChoice, Option<String>, Option<FileOpenTarget>) {
+        let open_target = self.selected_file_origin.clone().or_else(|| {
+            let path = self.selected_file_path.clone()?;
+            let has_separate_worktree = self
+                .worktree_path
+                .as_deref()
+                .is_some_and(|w| !w.trim().is_empty());
+            if self.browser_project.is_some() && !has_separate_worktree {
+                Some(FileOpenTarget::Project(path))
+            } else {
+                Some(FileOpenTarget::Session(path))
+            }
+        });
+        (self.scope, self.selected_turn_id.clone(), open_target)
     }
 
     pub fn trigger_refresh_all(&mut self, cx: &mut Context<Self>) {
@@ -1668,25 +1728,33 @@ impl DiffPane {
         self.error_message = None;
         self.files_error = None;
         (self.callbacks.on_refresh_all)(self.scope, self.selected_turn_id.clone());
-        if let Some(path) = self.selected_file_path.clone() {
-            if let (Some(project_id), Some(cb)) = (
-                self.browser_project.clone(),
-                self.on_file_viewer_action.as_ref(),
-            ) {
-                let request_generation = self
-                    .file_viewer_state
-                    .begin_open(project_id.clone(), path.clone());
-                self.file_loading = false;
-                self.file_error = None;
-                cb(crate::backend::BackendMsg::FileViewerOpenRequested {
-                    project_id,
-                    path,
-                    request_generation,
-                });
-            } else if let Some(sid) = self.session_id.clone() {
-                self.file_loading = true;
-                self.file_error = None;
-                (self.callbacks.on_read_file)(sid, path);
+        if let Some(target) = self.pipe_inspector_refresh().2 {
+            match target {
+                FileOpenTarget::Project(path) => {
+                    if let (Some(project_id), Some(cb)) = (
+                        self.browser_project.clone(),
+                        self.on_file_viewer_action.as_ref(),
+                    ) {
+                        let request_generation = self
+                            .file_viewer_state
+                            .begin_open(project_id.clone(), path.clone());
+                        self.file_loading = false;
+                        self.file_error = None;
+                        cb(crate::backend::BackendMsg::FileViewerOpenRequested {
+                            project_id,
+                            path,
+                            request_generation,
+                        });
+                    }
+                }
+                FileOpenTarget::Session(path) => {
+                    self.file_viewer_state.close();
+                    if let Some(sid) = self.session_id.clone() {
+                        self.file_loading = true;
+                        self.file_error = None;
+                        (self.callbacks.on_read_file)(sid, path);
+                    }
+                }
             }
         }
         cx.notify();
@@ -1707,8 +1775,13 @@ impl DiffPane {
             .collect();
         if self.follow_changes && !newly_added.is_empty() {
             self.highlighted_changed_paths = newly_added.iter().cloned().collect();
-            for path in &newly_added {
-                expand_ancestors(&mut self.expanded_dirs, path);
+            for item in current
+                .iter()
+                .filter(|f| self.highlighted_changed_paths.contains(&f.path))
+            {
+                if let Some(session_path) = item.session_path.as_deref() {
+                    expand_ancestors(&mut self.expanded_dirs, session_path);
+                }
             }
             if let Some(first_new) = newly_added.first() {
                 if let Some(file_ix) = self
@@ -1724,10 +1797,20 @@ impl DiffPane {
                             .scroll_to_item_strict(file.first_row_index, ScrollStrategy::Top);
                     }
                 }
-                let rows = self.cached_tree_rows(&current);
-                if let Some(tree_ix) = rows.iter().position(|r| !r.is_dir && r.path == *first_new) {
-                    self.tree_scroll
-                        .scroll_to_item_strict(tree_ix, ScrollStrategy::Center);
+                let first_session_path = current
+                    .iter()
+                    .find(|f| &f.path == first_new)
+                    .and_then(|f| f.session_path.as_deref())
+                    .map(normalize_path);
+                if let Some(target_tree_path) = first_session_path {
+                    let rows = self.cached_tree_rows(&current);
+                    if let Some(tree_ix) = rows
+                        .iter()
+                        .position(|r| !r.is_dir && r.path == target_tree_path)
+                    {
+                        self.tree_scroll
+                            .scroll_to_item_strict(tree_ix, ScrollStrategy::Center);
+                    }
                 }
             }
         }
@@ -2374,6 +2457,22 @@ pub fn git_status_to_diff_change(code: &str) -> DiffChange {
     }
 }
 
+pub fn resolve_changed_file_open_target(
+    session_path: Option<&str>,
+    project_path: Option<&str>,
+    has_browser_project: bool,
+) -> Option<FileOpenTarget> {
+    if has_browser_project
+        && let Some(p) = project_path.map(normalize_path).filter(|s| !s.is_empty())
+    {
+        return Some(FileOpenTarget::Project(p));
+    }
+    session_path
+        .map(normalize_path)
+        .filter(|s| !s.is_empty())
+        .map(FileOpenTarget::Session)
+}
+
 pub fn merge_changed_files(
     diff_files: &[DiffFileEntry],
     git_files: &[SessionGitStatusFile],
@@ -2387,6 +2486,8 @@ pub fn merge_changed_files(
         }
         out.push(ChangedFileSummary {
             path: norm,
+            session_path: f.session_path.clone(),
+            project_path: f.project_path.clone(),
             change: f.change,
             additions: f.additions,
             deletions: f.deletions,
@@ -2400,6 +2501,8 @@ pub fn merge_changed_files(
         }
         out.push(ChangedFileSummary {
             path: norm,
+            session_path: gf.session_path.clone(),
+            project_path: gf.project_path.clone(),
             change: git_status_to_diff_change(&gf.status),
             additions: 0,
             deletions: 0,
@@ -2629,7 +2732,10 @@ pub fn build_tree_rows(
     let mut changed_map: HashMap<String, DiffChange> = HashMap::new();
     let mut dirty_dirs: HashSet<String> = HashSet::new();
     for c in changed {
-        let norm = normalize_path(&c.path);
+        let Some(raw_session_path) = c.session_path.as_deref() else {
+            continue;
+        };
+        let norm = normalize_path(raw_session_path);
         if norm.is_empty() {
             continue;
         }
@@ -4499,7 +4605,11 @@ impl DiffPane {
         for (ix, file) in changed_files.iter().take(4).enumerate() {
             let tone_hex = change_tone_hex(file.change, palette);
             let (dir, name) = split_file_path(&file.path);
-            let path_for_click = file.path.clone();
+            let open_target = resolve_changed_file_open_target(
+                file.session_path.as_deref(),
+                file.project_path.as_deref(),
+                self.browser_project.is_some(),
+            );
             let is_highlighted = self.highlighted_changed_paths.contains(&file.path);
             let badge_slot = div()
                 .size(px(space::legacy::PX15))
@@ -4522,7 +4632,7 @@ impl DiffPane {
             } else {
                 String::new()
             };
-            let tile = nara_out_with_slots(
+            let mut tile = nara_out_with_slots(
                 NaraOutputTile {
                     name: name.to_string(),
                     creator: dir
@@ -4536,12 +4646,15 @@ impl DiffPane {
                 Some(badge_slot),
                 palette,
             )
-            .id(("summary-changed-file", ix))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(palette.s2)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_file(path_for_click.clone(), cx);
-            }));
+            .id(("summary-changed-file", ix));
+            if let Some(target) = open_target {
+                tile = tile
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_file_with_target(target.clone(), cx);
+                    }));
+            }
 
             list = list.child(tile);
         }
@@ -6937,6 +7050,8 @@ mod tests {
         let entries = sample_entries();
         let changed = vec![ChangedFileSummary {
             path: "src/ui/panel.rs".to_string(),
+            session_path: Some("src/ui/panel.rs".to_string()),
+            project_path: Some("src/ui/panel.rs".to_string()),
             change: DiffChange::Modify,
             additions: 4,
             deletions: 1,
@@ -6970,6 +7085,8 @@ mod tests {
         let entries = sample_entries();
         let changed = vec![ChangedFileSummary {
             path: "src/ui/panel.rs".to_string(),
+            session_path: Some("src/ui/panel.rs".to_string()),
+            project_path: Some("src/ui/panel.rs".to_string()),
             change: DiffChange::Add,
             additions: 12,
             deletions: 0,
@@ -7005,6 +7122,8 @@ mod tests {
         let diff_files = vec![DiffFileEntry {
             path: "src/main.rs".to_string(),
             previous_path: None,
+            session_path: Some("src/main.rs".to_string()),
+            project_path: Some("src/main.rs".to_string()),
             change: DiffChange::Modify,
             additions: 3,
             deletions: 1,
@@ -7015,14 +7134,20 @@ mod tests {
             SessionGitStatusFile {
                 path: "src/main.rs".to_string(),
                 status: "M".to_string(),
+                session_path: Some("src/main.rs".to_string()),
+                project_path: Some("src/main.rs".to_string()),
             },
             SessionGitStatusFile {
                 path: "notes.md".to_string(),
                 status: "??".to_string(),
+                session_path: Some("notes.md".to_string()),
+                project_path: Some("notes.md".to_string()),
             },
             SessionGitStatusFile {
                 path: "old.txt".to_string(),
                 status: "D".to_string(),
+                session_path: None,
+                project_path: None,
             },
         ];
 
@@ -7203,6 +7328,8 @@ mod tests {
             DiffFileEntry {
                 path: "crates/desk-gpui/src/diff_pane.rs".to_string(),
                 previous_path: None,
+                session_path: None,
+                project_path: None,
                 change: DiffChange::Modify,
                 additions: 40,
                 deletions: 12,
@@ -7212,6 +7339,8 @@ mod tests {
             DiffFileEntry {
                 path: "crates/desk-gpui/src/new_name.rs".to_string(),
                 previous_path: Some("crates/desk-gpui/src/LegacyBar.rs".to_string()),
+                session_path: None,
+                project_path: None,
                 change: DiffChange::Rename,
                 additions: 1,
                 deletions: 1,
@@ -7243,18 +7372,26 @@ mod tests {
                 SessionGitStatusFile {
                     path: "staged_only.rs".to_string(),
                     status: "M ".to_string(),
+                    session_path: None,
+                    project_path: None,
                 },
                 SessionGitStatusFile {
                     path: "both.rs".to_string(),
                     status: "MM".to_string(),
+                    session_path: None,
+                    project_path: None,
                 },
                 SessionGitStatusFile {
                     path: "unstaged_only.rs".to_string(),
                     status: " M".to_string(),
+                    session_path: None,
+                    project_path: None,
                 },
                 SessionGitStatusFile {
                     path: "untracked.rs".to_string(),
                     status: "??".to_string(),
+                    session_path: None,
+                    project_path: None,
                 },
             ],
         };
@@ -7262,6 +7399,8 @@ mod tests {
             DiffFileEntry {
                 path: "staged_only.rs".to_string(),
                 previous_path: None,
+                session_path: None,
+                project_path: None,
                 change: DiffChange::Modify,
                 additions: 15,
                 deletions: 4,
@@ -7271,6 +7410,8 @@ mod tests {
             DiffFileEntry {
                 path: "both.rs".to_string(),
                 previous_path: None,
+                session_path: None,
+                project_path: None,
                 change: DiffChange::Modify,
                 additions: 5,
                 deletions: 2,
@@ -7392,6 +7533,8 @@ mod tests {
         let mut diff_files = vec![DiffFileEntry {
             path: "src/main.rs".to_string(),
             previous_path: None,
+            session_path: Some("src/main.rs".to_string()),
+            project_path: Some("src/main.rs".to_string()),
             change: DiffChange::Modify,
             additions: 1,
             deletions: 0,
@@ -7444,6 +7587,8 @@ mod tests {
         diff_files.push(DiffFileEntry {
             path: "README.md".to_string(),
             previous_path: None,
+            session_path: Some("README.md".to_string()),
+            project_path: Some("README.md".to_string()),
             change: DiffChange::Modify,
             additions: 3,
             deletions: 1,
@@ -7467,6 +7612,8 @@ mod tests {
         git_files.push(SessionGitStatusFile {
             path: "src/ui/panel.rs".to_string(),
             status: "??".to_string(),
+            session_path: Some("src/ui/panel.rs".to_string()),
+            project_path: Some("src/ui/panel.rs".to_string()),
         });
         rev = rev.wrapping_add(1);
         let after_git = check(
@@ -7608,6 +7755,8 @@ mod tests {
         let entries = sample_entries();
         let changed = vec![ChangedFileSummary {
             path: "src/ui/panel.rs".to_string(),
+            session_path: Some("src/ui/panel.rs".to_string()),
+            project_path: Some("src/ui/panel.rs".to_string()),
             change: DiffChange::Modify,
             additions: 4,
             deletions: 2,
@@ -7633,5 +7782,77 @@ mod tests {
             content.lines().collect::<Vec<_>>()
         );
         assert!(Arc::ptr_eq(&v_first, &v_hit));
+    }
+
+    #[test]
+    fn open_target_uses_only_server_verified_paths_and_separates_worktree() {
+        assert_eq!(
+            resolve_changed_file_open_target(Some("src/lib.rs"), Some("src/lib.rs"), true),
+            Some(FileOpenTarget::Project("src/lib.rs".to_string()))
+        );
+        assert_eq!(
+            resolve_changed_file_open_target(Some("src/lib.rs"), None, true),
+            Some(FileOpenTarget::Session("src/lib.rs".to_string()))
+        );
+        assert_eq!(
+            resolve_changed_file_open_target(Some("src/lib.rs"), Some("src/lib.rs"), false),
+            Some(FileOpenTarget::Session("src/lib.rs".to_string()))
+        );
+        assert_eq!(resolve_changed_file_open_target(None, None, true), None);
+        assert_eq!(resolve_changed_file_open_target(None, None, false), None);
+    }
+
+    #[test]
+    fn tree_rows_match_session_path_only_and_ignore_unverified_repo_paths() {
+        let entries = vec![
+            SessionFileEntry {
+                path: "src/lib.rs".to_string(),
+                kind: "file".to_string(),
+                size_bytes: Some(10),
+            },
+            SessionFileEntry {
+                path: "packages/api/src/lib.rs".to_string(),
+                kind: "file".to_string(),
+                size_bytes: Some(20),
+            },
+        ];
+        let changed = vec![
+            ChangedFileSummary {
+                path: "packages/api/packages/api/src/lib.rs".to_string(),
+                session_path: Some("packages/api/src/lib.rs".to_string()),
+                project_path: Some("packages/api/src/lib.rs".to_string()),
+                change: DiffChange::Modify,
+                additions: 1,
+                deletions: 0,
+                stats_measured: true,
+            },
+            ChangedFileSummary {
+                path: "packages/api-v2/src/lib.rs".to_string(),
+                session_path: None,
+                project_path: None,
+                change: DiffChange::Modify,
+                additions: 2,
+                deletions: 0,
+                stats_measured: true,
+            },
+        ];
+        let expanded = HashSet::from([
+            "src".to_string(),
+            "packages".to_string(),
+            "packages/api".to_string(),
+            "packages/api/src".to_string(),
+        ]);
+        let rows = build_tree_rows(&entries, &changed, &expanded, "", false);
+        assert!(
+            rows.iter()
+                .any(|r| r.path == "packages/api/src/lib.rs" && r.dirty)
+        );
+        assert!(rows.iter().any(|r| r.path == "src/lib.rs" && !r.dirty));
+        assert!(!rows.iter().any(|r| r.path.contains("api-v2")));
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.path == "packages/api/packages/api/src/lib.rs")
+        );
     }
 }

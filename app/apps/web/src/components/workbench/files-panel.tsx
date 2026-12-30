@@ -100,6 +100,21 @@ function decodeGitQuotedPath(raw: string): string {
   return new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(bytes));
 }
 
+type ChangedFileOpenTarget = { origin: "project" | "session"; path: string };
+
+function resolveChangedFileOpenTarget(
+  item: { sessionPath?: string; projectPath?: string },
+  canUseProjectFilesApi: boolean,
+): ChangedFileOpenTarget | null {
+  if (canUseProjectFilesApi && item.projectPath) {
+    return { origin: "project", path: item.projectPath };
+  }
+  if (item.sessionPath) {
+    return { origin: "session", path: item.sessionPath };
+  }
+  return null;
+}
+
 function parseGitStatusPath(
   raw: string,
   pathEncoding?: "raw" | "git-quoted",
@@ -381,6 +396,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const archived = useProjectArchived(session?.projectId);
   const canAttach = session?.role === "agent" && !archived;
   const [selected, setSelected] = useState<string | null>(null);
+  const [selectedOrigin, setSelectedOrigin] = useState<"project" | "session" | null>(null);
   const [execGuardPath, setExecGuardPath] = useState<string | null>(null);
   const [confirmedExecKey, setConfirmedExecKey] = useState<string | null>(null);
   const [revealedDir, setRevealedDir] = useState<{ path: string; seq: number } | null>(null);
@@ -429,13 +445,14 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const isSelectedExecutable = Boolean(
     selected && (selectedServerExec === true || isExecutableFile(selected, selectedServerExec)),
   );
+  const effectiveProjectApi = canUseProjectFilesApi && selectedOrigin !== "session";
   const useRichViewer = Boolean(
-    selected && canUseProjectFilesApi && (isSelectedRichExt || !isSelectedConfirmedNonExecutable),
+    selected && effectiveProjectApi && (isSelectedRichExt || !isSelectedConfirmedNonExecutable),
   );
   const needsWorktreeExecGate = Boolean(
     selected &&
       session &&
-      !canUseProjectFilesApi &&
+      !effectiveProjectApi &&
       list.data &&
       confirmedExecKey !== `${sessionId}:${selected}` &&
       (isSelectedExecutable || !selectedFileEntry),
@@ -444,7 +461,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     selected &&
       session &&
       !useRichViewer &&
-      (canUseProjectFilesApi
+      (effectiveProjectApi
         ? !isSelectedRichExt && isSelectedConfirmedNonExecutable
         : Boolean(list.data) && !needsWorktreeExecGate),
   );
@@ -553,6 +570,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       attachAttemptRef.current += 1;
       lastHandledFileSeqRef.current = 0;
       setSelected(null);
+      setSelectedOrigin(null);
       setConfirmedExecKey(null);
       setRevealedDir(null);
       setSearchQuery("");
@@ -569,6 +587,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     if (openFileRequest && openFileRequest.seq !== lastHandledFileSeqRef.current) {
       lastHandledFileSeqRef.current = openFileRequest.seq;
       setSelected(openFileRequest.path);
+      setSelectedOrigin(null);
       setConfirmedExecKey(null);
       setMdMode("preview");
       setFocus(null);
@@ -582,49 +601,48 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
 
   useEffect(() => {
     if (!git.data) return;
-    const normalizedEntries = git.data.files.map((f) => parseGitStatusPath(f.path, pathEncoding));
-    const currentKeys = normalizedEntries
-      .map((p) => (p.isDir ? `${p.normalizedPath}/` : p.normalizedPath))
-      .filter(Boolean);
+    const verifiedPaths = git.data.files.flatMap((f) => (f.sessionPath ? [f.sessionPath] : []));
     if (seenChangedRef.current === null) {
-      seenChangedRef.current = new Set(currentKeys);
+      seenChangedRef.current = new Set(verifiedPaths);
       return;
     }
     const prev = seenChangedRef.current;
-    const addedFiles = normalizedEntries
-      .filter((p) => !p.isDir && Boolean(p.normalizedPath) && !prev.has(p.normalizedPath))
-      .map((p) => p.normalizedPath);
-    seenChangedRef.current = new Set(currentKeys);
+    const addedFiles = verifiedPaths.filter((p) => !prev.has(p));
+    seenChangedRef.current = new Set(verifiedPaths);
     if (followChanges && addedFiles.length > 0) {
-      const nextPath = addedFiles[addedFiles.length - 1];
-      if (nextPath) {
-        setSelected(nextPath);
+      const nextItem = git.data.files.find(
+        (f) => f.sessionPath === addedFiles[addedFiles.length - 1],
+      );
+      const target = nextItem
+        ? resolveChangedFileOpenTarget(nextItem, canUseProjectFilesApi)
+        : null;
+      if (target) {
+        setSelected(target.path);
+        setSelectedOrigin(target.origin);
         setConfirmedExecKey(null);
         setMdMode("preview");
       }
     }
-  }, [git.data, pathEncoding, followChanges]);
+  }, [git.data, canUseProjectFilesApi, followChanges]);
 
   const changedFiles = git.data?.files ?? [];
   const decodedGitFiles = useMemo(
     () =>
       git.data?.files.flatMap((f) => {
-        const parsed = parseGitStatusPath(f.path, pathEncoding);
-        if (parsed.isDir || !parsed.normalizedPath) return [];
-        return [{ ...f, path: parsed.normalizedPath }];
+        if (!f.sessionPath) return [];
+        return [{ ...f, path: f.sessionPath }];
       }),
-    [git.data?.files, pathEncoding],
+    [git.data?.files],
   );
   const gitMetaByPath = useMemo(() => {
     const map = new Map<string, { letter: GitChangeLetter; colorClass: string }>();
     for (const f of changedFiles) {
-      const parsed = parseGitStatusPath(f.path, pathEncoding);
-      if (parsed.normalizedPath) {
-        map.set(parsed.normalizedPath, gitChangeMeta(f.status));
+      if (f.sessionPath) {
+        map.set(f.sessionPath, gitChangeMeta(f.status));
       }
     }
     return map;
-  }, [changedFiles, pathEncoding]);
+  }, [changedFiles]);
 
   const tree = useMemo(
     () => (list.data ? buildFileTree(list.data.entries, decodedGitFiles) : []),
@@ -725,28 +743,34 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     }
   };
 
-  const openFilePreview = (path: string, opts?: { confirmExec?: boolean }) => {
+  const openFilePreview = (
+    path: string,
+    opts?: { confirmExec?: boolean; origin?: "project" | "session" | null },
+  ) => {
     setSelected(path);
+    setSelectedOrigin(opts?.origin ?? null);
     setConfirmedExecKey(opts?.confirmExec ? `${sessionId}:${path}` : null);
     setMdMode("preview");
     setFocus(null);
   };
 
-  const selectFile = (path: string) => {
+  const selectFile = (path: string, origin?: "project" | "session" | null) => {
     if (path.endsWith("/")) {
       const dirPath = path.replace(/\/+$/, "");
       if (dirPath) revealDir(dirPath);
       return;
     }
     if (isExecutableFile(path, serverExecByPath.get(path))) {
+      setSelectedOrigin(origin ?? null);
       setExecGuardPath(path);
       return;
     }
-    openFilePreview(path);
+    openFilePreview(path, { origin: origin ?? null });
   };
 
   const navigateTo = (path: string, line: number) => {
     setSelected(path);
+    setSelectedOrigin(null);
     setConfirmedExecKey(null);
     setMdMode("code");
     setFocus({ path, line });
@@ -855,6 +879,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
                 setGalleryMode("off");
               } else {
                 setSelected(null);
+                setSelectedOrigin(null);
                 setConfirmedExecKey(null);
                 setGalleryMode("grid");
               }
@@ -885,25 +910,36 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
                   item.path,
                   pathEncoding,
                 );
+                const openTarget = isDir
+                  ? null
+                  : resolveChangedFileOpenTarget(item, canUseProjectFilesApi);
                 const meta = gitChangeMeta(item.status);
                 const displayName = name || normalizedPath || item.path;
+                const isActiveItem = isDir
+                  ? revealedDir?.path === normalizedPath
+                  : Boolean(openTarget && selected === openTarget.path);
                 return (
                   <button
                     key={item.path}
                     type="button"
+                    disabled={!isDir && !openTarget}
                     data-changed-kind={isDir ? "dir" : "file"}
                     data-changed-path={isDir ? `${normalizedPath}/` : normalizedPath || item.path}
-                    onClick={() =>
-                      isDir
-                        ? normalizedPath && revealDir(normalizedPath)
-                        : selectFile(normalizedPath || item.path)
-                    }
+                    data-open-origin={openTarget?.origin}
+                    data-open-path={openTarget?.path}
+                    onClick={() => {
+                      if (isDir) {
+                        if (normalizedPath) revealDir(normalizedPath);
+                      } else if (openTarget) {
+                        selectFile(openTarget.path, openTarget.origin);
+                      }
+                    }}
                     className={cn(
-                      "flex w-full items-center gap-1.5 rounded-[var(--r-sm)] px-1.5 py-1 text-left text-xs hover:bg-[var(--s3,var(--accent))]",
-                      (isDir
-                        ? revealedDir?.path === normalizedPath
-                        : selected === (normalizedPath || item.path)) &&
-                        "bg-[var(--s3,var(--accent))]",
+                      "flex w-full items-center gap-1.5 rounded-[var(--r-sm)] px-1.5 py-1 text-left text-xs",
+                      isDir || openTarget
+                        ? "hover:bg-[var(--s3,var(--accent))]"
+                        : "cursor-not-allowed opacity-60",
+                      isActiveItem && "bg-[var(--s3,var(--accent))]",
                     )}
                   >
                     <span
@@ -1133,6 +1169,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
               onCancelExecutable={() => {
                 setConfirmedExecKey(null);
                 setSelected(null);
+                setSelectedOrigin(null);
               }}
               onAllowExecutable={viewerState.allowExecutableRead}
               onDownload={() => void viewerState.downloadCurrent()}
@@ -1156,6 +1193,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
               onCancelExecutable={() => {
                 setConfirmedExecKey(null);
                 setSelected(null);
+                setSelectedOrigin(null);
               }}
               onAllowExecutable={() => setConfirmedExecKey(`${sessionId}:${selected}`)}
             />
@@ -1242,7 +1280,10 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
         onClose={() => setExecGuardPath(null)}
         onViewContent={() => {
           if (execGuardPath) {
-            openFilePreview(execGuardPath, { confirmExec: !canUseProjectFilesApi });
+            openFilePreview(execGuardPath, {
+              confirmExec: !effectiveProjectApi,
+              origin: selectedOrigin,
+            });
           }
         }}
       />
