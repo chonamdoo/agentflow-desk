@@ -1032,13 +1032,18 @@ impl Batch2State {
             })
     }
 
-    pub fn verify_cds_token_for_host(&self, token: &str, request_host: &str) -> Option<String> {
+    pub fn verify_cds_session_for_host(
+        &self,
+        token: &str,
+        request_host: &str,
+    ) -> Option<VerifiedMobileSession> {
         let session = self.verify_cds_token(token)?;
-        if hosts_match(&session.bound_host, request_host) {
-            Some(session.scope)
-        } else {
-            None
-        }
+        hosts_match(&session.bound_host, request_host).then_some(session)
+    }
+
+    pub fn verify_cds_token_for_host(&self, token: &str, request_host: &str) -> Option<String> {
+        self.verify_cds_session_for_host(token, request_host)
+            .map(|session| session.scope)
     }
 
     pub fn live_mobile_device_ids(&self) -> std::collections::HashSet<String> {

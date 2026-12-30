@@ -333,7 +333,19 @@ pub async fn handle(
     }
 
     if path == "/auth/status" && *method == Method::GET {
-        let payload = if ctx.tailscale_ingress_host.is_some() {
+        let request_host = ctx.tailscale_ingress_host.or(ctx.csp_host);
+        let current_mobile_device_id = if ctx.attach_session.is_none()
+            && (ctx.tailscale_ingress_host.is_none() || ctx.tailscale_authenticated)
+        {
+            ctx.bearer_token
+                .zip(request_host)
+                .and_then(|(token, host)| ctx.state.verify_cds_session_for_host(token, host))
+                .filter(|session| crate::http_primitives::is_valid_mobile_scope(&session.scope))
+                .map(|session| session.session_id)
+        } else {
+            None
+        };
+        let mut payload = if ctx.tailscale_ingress_host.is_some() {
             json!({
                 "authenticated": ctx.tailscale_authenticated,
                 "signedIn": ctx.tailscale_authenticated,
@@ -352,6 +364,11 @@ pub async fn handle(
         } else {
             json!({ "authenticated": true, "mode": "loopback" })
         };
+        if let Some(device_id) = current_mobile_device_id
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("deviceId".to_string(), json!(device_id));
+        }
         return Some(json_response_opts(
             StatusCode::OK,
             &payload,

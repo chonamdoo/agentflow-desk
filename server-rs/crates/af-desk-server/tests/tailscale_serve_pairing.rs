@@ -611,6 +611,7 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(unauth_status["authenticated"], false);
+    assert!(unauth_status.get("deviceId").is_none());
 
     let (st, proxy_only_denied) = send_http_with_headers(
         ingress_port,
@@ -680,6 +681,7 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(auth_status_ok["authenticated"], true);
+    assert_eq!(auth_status_ok["deviceId"], exchange["sessionId"]);
 
     let (st, ws_ticket_resp) = send_http_with_headers(
         ingress_port,
