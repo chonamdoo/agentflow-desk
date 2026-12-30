@@ -4876,7 +4876,34 @@
   }
 
   @media (min-width: 1180px) {
-    [data-nara-stack-host="true"] [data-nara-content-slot="true"] [data-chat-header="true"] ~ * {
+    [data-nara-stack-host="true"]:has(.nara-rstack > :is(.nara-ov0, .nara-pip.w, .nara-pip.mn))
+      [data-nara-content-slot="true"]
+      [data-chat-header="true"]
+      ~ :is(
+        [data-testid="thread-body-below-header"],
+        [data-testid="home-target-bar"],
+        [data-testid="role-chat-starters"],
+        .role-chat-composer-wrap
+      ) {
+      padding-right: calc(var(--nara-rstack-w) + var(--s6u));
+    }
+
+    [data-nara-stack-host="true"]:has(.nara-rstack > .nara-pip:first-child:not(.w, .mn))
+      [data-nara-content-slot="true"]
+      [data-chat-header="true"]
+      ~ :is(
+        [data-testid="thread-body-below-header"],
+        [data-testid="home-target-bar"],
+        [data-testid="role-chat-starters"],
+        .role-chat-composer-wrap
+      ) {
+      padding-right: calc(var(--nara-pip-w) + var(--s6u));
+    }
+
+    [data-testid="new-session"][data-nara-stack-host="true"]
+      [data-nara-content-slot="true"]
+      [data-chat-header="true"]
+      ~ * {
       padding-right: calc(var(--nara-rstack-w) + var(--s6u));
     }
   }
