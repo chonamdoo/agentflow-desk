@@ -352,6 +352,10 @@ pub enum BackendMsg {
     HeartbeatAck,
     HeartbeatMissed,
     RealtimeConnectionChanged(ConnectionState),
+    RealtimeStartFailed {
+        connection: u64,
+        error: String,
+    },
     HostStatusLoaded {
         connection: u64,
         resync_epoch: u64,
@@ -1772,6 +1776,7 @@ impl BackendMsg {
         matches!(
             self,
             Self::ThreadLoaded { .. }
+                | Self::RealtimeStartFailed { .. }
                 | Self::WorkItemsUpdated { .. }
                 | Self::WorkItemHistoryLoaded { .. }
                 | Self::HostResumeResult(_)
@@ -1936,6 +1941,10 @@ impl BackendMsg {
             | Self::OpenRenameAliasModal(generation, _)
             | Self::CloseAddAccountModal(generation)
             | Self::ServerReady { generation, .. }
+            | Self::RealtimeStartFailed {
+                connection: generation,
+                ..
+            }
             | Self::HostStatusLoaded {
                 connection: generation,
                 ..
@@ -16605,7 +16614,12 @@ async fn start_realtime_with_policy(
                     continue;
                 }
                 if rt_gen.load(Ordering::Acquire) == expected_gen && !tx.is_closed() {
-                    let _ = tx.send(BackendMsg::StateError(err.to_string())).await;
+                    let _ = tx
+                        .send(BackendMsg::RealtimeStartFailed {
+                            connection: expected_gen,
+                            error: err.to_string(),
+                        })
+                        .await;
                 }
                 return;
             }
@@ -20705,8 +20719,11 @@ Idle: 2
 
         start_realtime_with_policy(client_401, rt_slot.clone(), rt_gen.clone(), 1, tx, policy)
             .await;
-        let msg = rx.recv().await.expect("StateError on 401");
-        assert!(matches!(msg, BackendMsg::StateError(_)));
+        let msg = rx.recv().await.expect("RealtimeStartFailed on 401");
+        assert!(matches!(
+            msg,
+            BackendMsg::RealtimeStartFailed { connection: 1, .. }
+        ));
         assert_eq!(calls_401.load(Ordering::SeqCst), 1);
         task_401.abort();
 
@@ -20724,8 +20741,11 @@ Idle: 2
         let err_msg = rx2
             .recv()
             .await
-            .expect("StateError after exhausted retries");
-        assert!(matches!(err_msg, BackendMsg::StateError(_)));
+            .expect("RealtimeStartFailed after exhausted retries");
+        assert!(matches!(
+            err_msg,
+            BackendMsg::RealtimeStartFailed { connection: 1, .. }
+        ));
         assert_eq!(calls_503.load(Ordering::SeqCst), 3);
         task_503.abort();
 

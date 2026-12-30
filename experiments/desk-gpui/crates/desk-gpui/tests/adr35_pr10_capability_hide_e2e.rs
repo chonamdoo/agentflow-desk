@@ -69,6 +69,7 @@ fn spawn_real_server(label: &str) -> TempServer {
         .env("PATH", "/usr/bin:/bin")
         .env("AFDESK_HOME", &home)
         .env("AFDESK_TOKEN", &server.token)
+        .env("AFDESK_TEST", "1")
         .env("AFDESK_ISOLATED_BIN_DIR", &empty_bin)
         .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .args(["--host", "127.0.0.1", "--port", "0", "--attach-port", "0"])
@@ -241,7 +242,7 @@ fn real_server_snapshot_reports_adr35_section5_capability_states() {
 }
 
 #[test]
-fn real_server_saves_delegate_af_and_rejects_ai_and_review_runs() {
+fn real_server_saves_workflows_and_parks_ai_and_review_handoffs() {
     let srv = spawn_real_server("workflows");
     let rt = current_thread_runtime();
     let client = desk_client(&srv);
@@ -286,23 +287,35 @@ fn real_server_saves_delegate_af_and_rejects_ai_and_review_runs() {
             saved.push((kind, created.workflow_id, name, step));
         }
 
-        for (_, workflow_id, name, _) in saved
+        let mut started = Vec::new();
+        for (kind, workflow_id, name, _) in saved
             .iter()
             .filter(|(kind, ..)| *kind != WorkflowStepKind::DelegateAf)
         {
-            let error = client
+            let run = client
                 .run_bot_workflow(&bot.bot_id, workflow_id)
                 .await
-                .expect_err("ai and review workflows must not run");
-            let desk_protocol::DeskError::HttpStatus { status, .. } = &error else {
-                panic!("{name}: {error}");
+                .expect("start workflow");
+            assert_eq!(&run.workflow_id, workflow_id, "{name}");
+            assert_eq!(run.bot_id, bot.bot_id, "{name}");
+            assert_eq!(run.status, "WAITING_HANDOFF", "{name}");
+            assert_eq!((run.step_count, run.completed_steps), (1, 0), "{name}");
+            let trace = client
+                .get_workflow_run_steps(&run.workflow_run_id)
+                .await
+                .expect("read workflow handoff");
+            let [handoff] = trace.handoffs.as_slice() else {
+                panic!("{name}: expected one handoff, got {:?}", trace.handoffs);
             };
-            assert_eq!(*status, 422, "{name}: {error}");
-            assert_eq!(
-                error.api_error_code().as_deref(),
-                Some("workflow_step_unavailable"),
-                "{name}: {error}"
-            );
+            assert_eq!(handoff.workflow_run_id, run.workflow_run_id, "{name}");
+            assert_eq!(handoff.kind, kind.wire_value(), "{name}");
+            assert_eq!(handoff.step_index, 0, "{name}");
+            if *kind == WorkflowStepKind::Review {
+                assert_eq!(trace.workflow_run.status, "WAITING_HANDOFF", "{name}");
+                assert_eq!(handoff.state, "dispatched", "{name}");
+                assert!(handoff.result.is_none(), "{name}");
+            }
+            started.push(run.workflow_run_id);
         }
 
         let definitions = client
@@ -328,7 +341,11 @@ fn real_server_saves_delegate_af_and_rejects_ai_and_review_runs() {
         }
 
         let runs = client.list_workflow_runs().await.expect("list runs");
-        assert!(runs.is_empty(), "unexpected runs: {runs:?}");
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        for run in runs {
+            assert!(started.contains(&run.workflow_run_id), "{run:?}");
+            assert_eq!(run.completed_steps, 0, "{run:?}");
+        }
     });
 }
 

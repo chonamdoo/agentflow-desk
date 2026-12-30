@@ -59,8 +59,10 @@ import com.agentflow.mobile.core.model.QaPlatform
 import com.agentflow.mobile.core.model.QaResumeAnchor
 import com.agentflow.mobile.domain.mvi.ConnectionUiEffect
 import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
+import com.agentflow.mobile.domain.mvi.FirstRunPairingPolicy
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
+import com.agentflow.mobile.domain.mvi.PairingStep
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.SavedConversationRef
@@ -225,6 +227,7 @@ fun AgentFlowAppShell(
     incomingQaAnchor: QaResumeAnchor? = null,
     onQaAnchorConsumed: () -> Unit = {},
     incomingNotificationRoute: com.agentflow.mobile.core.model.NotificationDeepLinkGateState.ReadyToRoute? = null,
+    hasPendingNotificationDeepLink: Boolean = false,
     onNotificationTargetConsumed: () -> Unit = {},
     onRequestBiometric: (title: String, subtitle: String, onResult: (Boolean) -> Unit) -> Unit,
     devicePrefs: DevicePrefs? = null,
@@ -488,18 +491,23 @@ fun AgentFlowAppShell(
     fun pop() = dispatch(ShellAction.Back)
     fun selectTab(tab: TopLevelTab) = dispatch(ShellAction.SelectTab(tab))
 
+    var firstRunPairingEvaluated by rememberSaveable { mutableStateOf(false) }
+    var firstRunPairingActive by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(incomingPairingUri) {
         if (!incomingPairingUri.isNullOrBlank()) {
-            connectionViewModel.handleIncomingDeepLink(incomingPairingUri)
+            firstRunPairingEvaluated = true
             backStack.clear()
             backStack.add(AppDestination.Home)
             backStack.add(AppDestination.Pairing)
+            connectionViewModel.handleIncomingDeepLink(incomingPairingUri)
             onPairingUriConsumed()
         }
     }
 
     LaunchedEffect(incomingQaAnchor) {
         val anchor = incomingQaAnchor ?: return@LaunchedEffect
+        firstRunPairingEvaluated = true
+        firstRunPairingActive = false
         val target = AppDestination.QaDetail(
             afRun = anchor.afRun,
             requestId = anchor.requestId,
@@ -519,6 +527,8 @@ fun AgentFlowAppShell(
 
     LaunchedEffect(incomingNotificationRoute) {
         val route = incomingNotificationRoute ?: return@LaunchedEffect
+        firstRunPairingEvaluated = true
+        firstRunPairingActive = false
         val target = route.request.target
         val qaTarget = (target as? com.agentflow.mobile.core.model.NotificationDeepLinkTarget.QaDetail)?.anchor?.let { anchor ->
             AppDestination.QaDetail(
@@ -566,11 +576,19 @@ fun AgentFlowAppShell(
     LaunchedEffect(connectionViewModel) {
         connectionViewModel.effects.collect { effect ->
             if (effect is ConnectionUiEffect.Notify) {
-                snackbarHostState.currentSnackbarData?.dismiss()
-                snackbarHostState.showAgentFlowSnackbar(
-                    message = effect.message,
-                    tone = if (effect.isError) SnackbarTone.ERROR else SnackbarTone.SUCCESS,
-                )
+                val liveState = connectionViewModel.state.value
+                val onPairing = backStack.lastOrNull() == AppDestination.Pairing
+                val shownInlineOnPairing = effect.isError &&
+                    onPairing &&
+                    liveState.pairingStep == PairingStep.ENTRY &&
+                    liveState.errorMessage == effect.message
+                if (!shownInlineOnPairing) {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    snackbarHostState.showAgentFlowSnackbar(
+                        message = effect.message,
+                        tone = if (effect.isError) SnackbarTone.ERROR else SnackbarTone.SUCCESS,
+                    )
+                }
             }
         }
     }
@@ -740,6 +758,58 @@ fun AgentFlowAppShell(
     }
     var restoredHostId by rememberSaveable { mutableStateOf<String?>(null) }
     var homeEngagedHostId by rememberSaveable { mutableStateOf<String?>(null) }
+    val closePairing: () -> Unit = {
+        if (firstRunPairingActive && connectionState.activeProfile == null && connectionState.profiles.isEmpty() && activeHost == null) {
+            resolvedDevicePrefs.setSkippedFirstRunPairing(true)
+        }
+        firstRunPairingActive = false
+        connectionViewModel.restartPairing()
+        homeViewModel.refresh()
+        pop()
+    }
+    LaunchedEffect(
+        connectionState.hasLoadedProfiles,
+        connectionState.profiles,
+        connectionState.activeProfile,
+        activeHost,
+        incomingPairingUri,
+        incomingQaAnchor,
+        incomingNotificationRoute,
+        hasPendingNotificationDeepLink,
+        currentKey,
+    ) {
+        if (!connectionState.hasLoadedProfiles) return@LaunchedEffect
+        if (connectionState.profiles.isNotEmpty() || connectionState.activeProfile != null || activeHost != null) {
+            resolvedDevicePrefs.setEverRegisteredHost(true)
+            firstRunPairingEvaluated = true
+            firstRunPairingActive = false
+            return@LaunchedEffect
+        }
+        val hasPendingDeepLink = incomingPairingUri != null ||
+            incomingQaAnchor != null ||
+            incomingNotificationRoute != null ||
+            hasPendingNotificationDeepLink ||
+            connectionState.pendingPairingConfirmation != null
+        if (hasPendingDeepLink) {
+            firstRunPairingEvaluated = true
+            return@LaunchedEffect
+        }
+        if (FirstRunPairingPolicy.shouldAutoPresent(
+                hasLoadedProfiles = connectionState.hasLoadedProfiles,
+                profilesIsEmpty = connectionState.profiles.isEmpty(),
+                hasActiveProfile = connectionState.activeProfile != null || activeHost != null,
+                hasEverRegistered = resolvedDevicePrefs.hasEverRegisteredHost(),
+                hasSkippedFirstRun = resolvedDevicePrefs.hasSkippedFirstRunPairing(),
+                hasEvaluatedThisLaunch = firstRunPairingEvaluated,
+                hasPendingDeepLink = hasPendingDeepLink,
+                isPairingOpen = currentKey == AppDestination.Pairing,
+            )
+        ) {
+            firstRunPairingEvaluated = true
+            firstRunPairingActive = true
+            backStack.add(AppDestination.Pairing)
+        }
+    }
     val engageHome = {
         activeHost?.id?.let { hostId ->
             homeEngagedHostId = hostId
@@ -1196,7 +1266,13 @@ fun AgentFlowAppShell(
             ) {
             NavDisplay(
                 backStack = backStack,
-                onBack = { pop() },
+                onBack = {
+                    if (backStack.lastOrNull() == AppDestination.Pairing) {
+                        closePairing()
+                    } else {
+                        pop()
+                    }
+                },
                 modifier = Modifier.fillMaxSize(),
                 entryProvider = entryProvider {
                 entry<AppDestination.Home> {
@@ -3056,6 +3132,14 @@ fun AgentFlowAppShell(
                         installedAppVersion = appReleaseUpdateState.installedBuild.versionName,
                         availableAppVersion = appReleaseUpdateState.availableRelease?.versionName,
                         onOpenAppUpdates = { push(AppDestination.AppUpdates) },
+                        showSkipAction = firstRunPairingActive,
+                        onSkip = {
+                            resolvedDevicePrefs.setSkippedFirstRunPairing(true)
+                            firstRunPairingActive = false
+                            connectionViewModel.restartPairing()
+                            homeViewModel.refresh()
+                            pop()
+                        },
                         actions = PairingActions(
                             onUpdateInput = { connectionViewModel.dispatch(ConnectionUiIntent.UpdatePairingInput(it)) },
                             onStage = connectionViewModel::stagePairingPayload,
@@ -3073,11 +3157,8 @@ fun AgentFlowAppShell(
                             onLoadDevices = devicesViewModel::load,
                             onRevokeCurrentDevice = devicesViewModel::revokeCurrent,
                             onRegisterBiometric = devicesViewModel::registerBiometricKey,
-                            onClose = {
-                                connectionViewModel.restartPairing()
-                                homeViewModel.refresh()
-                                pop()
-                            },
+                            onClearError = { connectionViewModel.dispatch(ConnectionUiIntent.ClearPairingError) },
+                            onClose = closePairing,
                         ),
                     )
                 }

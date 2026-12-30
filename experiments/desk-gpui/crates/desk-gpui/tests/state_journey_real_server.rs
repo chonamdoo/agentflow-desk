@@ -532,19 +532,29 @@ exit 0\n",
     Ok(())
 }
 
+const PROVIDERS: [(&str, &str); 3] = [
+    ("claude", "claude-sonnet-4-6"),
+    ("codex", "gpt-5.4"),
+    ("agy", "gemini-4-neon"),
+];
+
 fn seed_provider_settings(data_dir: &Path, bin_dir: &Path) -> Result<(), String> {
+    let custom_models: serde_json::Map<String, Value> = PROVIDERS
+        .into_iter()
+        .map(|(provider, model)| (provider.to_owned(), json!([{ "id": model }])))
+        .collect();
     let settings = json!({
         "setupCompleted": true,
         "setup": { "completed": true },
+        "models": { "custom": custom_models },
         "providers": {
             "claude": { "path": bin_dir.join("claude").display().to_string() },
             "codex": { "path": bin_dir.join("codex").display().to_string() },
             "agy": { "path": bin_dir.join("agy").display().to_string() },
-            "allowlist": [
-                { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" },
-                { "provider": "codex", "model": "gpt-5.4", "account": "default" },
-                { "provider": "agy", "model": "gemini-4-neon", "account": "default" }
-            ]
+            "roles": { "agent": { "provider": "agy", "model": "gemini-4-neon" } },
+            "allowlist": PROVIDERS.map(|(provider, model)| {
+                json!({ "provider": provider, "model": model, "account": "default" })
+            })
         }
     });
     let payload = serde_json::to_string_pretty(&settings)

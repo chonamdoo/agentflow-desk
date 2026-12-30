@@ -279,7 +279,7 @@ object PairingUriParser {
     fun parse(rawPayload: String): PairingParseResult {
         val trimmed = rawPayload.trim()
         if (trimmed.isEmpty()) {
-            return PairingParseResult.Failure("페어링 데이터가 비어 있습니다")
+            return PairingParseResult.Failure("연결 주소가 비어 있습니다")
         }
         if (trimmed.startsWith("{")) {
             return parseJsonPayload(trimmed)
@@ -289,14 +289,14 @@ object PairingUriParser {
 
     private fun parseUriPayload(rawUri: String): PairingParseResult {
         val uri = runCatching { URI(rawUri) }.getOrElse {
-            return PairingParseResult.Failure("페어링 URI를 해석할 수 없습니다")
+            return PairingParseResult.Failure("연결 주소를 읽을 수 없습니다")
         }
         val scheme = uri.scheme?.lowercase()
         val authority = uri.host?.lowercase()
         val isAgentFlowPair = scheme == "agentflow" && authority == "pair"
         val isAfdeskPair = scheme == "afdesk-pair" && (authority == "v1" || authority.isNullOrEmpty())
         if (!isAgentFlowPair && !isAfdeskPair) {
-            return PairingParseResult.Failure("지원하지 않는 페어링 스킴입니다: ${uri.scheme.orEmpty()}")
+            return PairingParseResult.Failure("지원하지 않는 연결 주소 방식입니다: ${uri.scheme.orEmpty()}")
         }
 
         val params = parseQueryParams(uri.rawQuery.orEmpty())
@@ -316,7 +316,7 @@ object PairingUriParser {
 
     private fun parseJsonPayload(rawJson: String): PairingParseResult {
         val obj = runCatching { json.decodeFromString(JsonObject.serializer(), rawJson) }.getOrElse {
-            return PairingParseResult.Failure("QR JSON 페이로드 형식이 올바르지 않습니다")
+            return PairingParseResult.Failure("QR 연결 정보 형식이 올바르지 않습니다")
         }
         fun field(name: String): String? = obj[name]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         return buildPayload(
@@ -355,7 +355,7 @@ object PairingUriParser {
     ): PairingParseResult {
         val secret = tokenOrCode?.trim().orEmpty()
         if (secret.isEmpty()) {
-            return PairingParseResult.Failure("페어링 코드 또는 토큰이 누락되었습니다")
+            return PairingParseResult.Failure("연결 코드 또는 세션 토큰이 없습니다")
         }
 
         val preferredEndpoint = tailscaleHost?.takeIf { it.isNotBlank() }

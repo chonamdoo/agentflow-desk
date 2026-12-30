@@ -169,6 +169,7 @@ class MainActivity : FragmentActivity() {
                                 pendingPairingUri = deepLinkGate.state.pendingPairingUri
                             },
                             incomingNotificationRoute = readyRoute,
+                            hasPendingNotificationDeepLink = gate !is NotificationDeepLinkGateState.Idle,
                             onNotificationTargetConsumed = {
                                 readyRoute?.let {
                                     notificationDeepLinkViewModel.onRouteConsumed(it.request.deliveryId)

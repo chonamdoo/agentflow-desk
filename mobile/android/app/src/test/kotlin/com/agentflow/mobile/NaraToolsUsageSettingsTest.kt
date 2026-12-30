@@ -474,6 +474,47 @@ class NaraToolsUsageSettingsTest {
     }
 
     @Test
+    fun pairingOtherFailureOmitsDuplicateHeadlineInNaraNote() {
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(320.dp).height(740.dp)) {
+                    PairingScreen(
+                        state = ConnectionUiState(
+                            pairingStep = PairingStep.FAILED,
+                            pairingFailure = PairingFailure(PairingFailureReason.OTHER, "Mac의 환경 ID를 확인하지 못했습니다"),
+                        ),
+                        actions = PairingActions(
+                            onUpdateInput = {},
+                            onStage = {},
+                            onConfirmQrSummary = {},
+                            onCodesMatch = {},
+                            onCodesDiffer = {},
+                            onConnect = {},
+                            onFinishPermissions = {},
+                            onRestart = {},
+                            onRetry = {},
+                            onUpdateManualName = {},
+                            onUpdateManualHost = {},
+                            onUpdateManualToken = {},
+                            onSubmitManual = {},
+                            onClose = {},
+                            onLoadDevices = {},
+                            onRevokeCurrentDevice = {},
+                            onRegisterBiometric = {},
+                        ),
+                        devices = Loadable.Idle,
+                        nowMs = 1_765_000_000_000L,
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("연결하지 못했습니다").assertIsDisplayed()
+        compose.onAllNodesWithText("연결하지 못했어요").assertCountEquals(0)
+        compose.onNodeWithTag("nara-part-note").assertIsDisplayed()
+        compose.onNodeWithText("Mac의 환경 ID를 확인하지 못했습니다").assertIsDisplayed()
+    }
+
+    @Test
     fun budgetDialogDismissWhileSavingClosesSheetAndPreservesFailureNote() {
         val controller = NaraSheetController()
         val deferred = CompletableDeferred<Result<String>>()

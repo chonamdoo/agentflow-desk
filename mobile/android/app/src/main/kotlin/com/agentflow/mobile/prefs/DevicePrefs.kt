@@ -136,6 +136,18 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
         prefs.edit().putString("host_pressure_hide:$hostId", record).apply()
     }
 
+    fun hasEverRegisteredHost(): Boolean = prefs.getBoolean("first_run_ever_registered", false)
+
+    fun setEverRegisteredHost(value: Boolean) {
+        prefs.edit().putBoolean("first_run_ever_registered", value).apply()
+    }
+
+    fun hasSkippedFirstRunPairing(): Boolean = prefs.getBoolean("first_run_pairing_skipped", false)
+
+    fun setSkippedFirstRunPairing(value: Boolean) {
+        prefs.edit().putBoolean("first_run_pairing_skipped", value).apply()
+    }
+
     private fun update(key: String, value: Boolean, transform: (DevicePrefsState) -> DevicePrefsState) {
         prefs.edit().putBoolean(key, value).apply()
         mutable.value = transform(mutable.value)

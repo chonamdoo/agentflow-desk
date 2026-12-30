@@ -282,23 +282,23 @@ public enum PairingParseError: Error, Sendable, Equatable, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .invalidURI:
-            return "Invalid pairing URI format."
+            return "연결 주소 형식이 올바르지 않습니다."
         case .unsupportedScheme(let scheme):
-            return "Unsupported pairing scheme: \(scheme)."
+            return "지원하지 않는 연결 주소 방식입니다: \(scheme)."
         case .missingHost:
-            return "Pairing URI is missing a host."
+            return "연결 주소에 호스트가 없습니다."
         case .invalidHostURL(let host):
-            return "Invalid Nara host URL: \(host)."
+            return "올바르지 않은 호스트 주소입니다: \(host)."
         case .externalHostNotAllowed(let host):
-            return "Public external host is not allowed for Nara pairing: \(host)."
+            return "외부 공개 주소로는 연결할 수 없습니다: \(host)."
         case .insecureSchemeRequiredHTTPS(let host):
-            return "HTTPS is required for this Nara host: \(host)."
+            return "이 호스트는 보안 연결(HTTPS)이 필요합니다: \(host)."
         case .invalidEndpointComponents(let host):
-            return "Base host URL must not contain userinfo, query, or fragment: \(host)."
+            return "호스트 주소에 사용자 정보, 쿼리 또는 프래그먼트를 넣을 수 없습니다: \(host)."
         case .invalidAgUiTemplate(let template):
-            return "Invalid AG-UI stream template path: \(template)."
+            return "지원하지 않는 스트림 경로 형식입니다: \(template)."
         case .missingCredential:
-            return "Pairing URI is missing a pairing code or bearer token."
+            return "연결 코드 또는 세션 토큰이 없습니다."
         }
     }
 }
@@ -504,6 +504,28 @@ public struct ServerHealth: Codable, Sendable, Equatable {
         self.uptimeSec = uptimeSec
         self.instanceId = instanceId
         self.hostMode = hostMode
+    }
+}
+
+public enum FirstRunPairingPolicy {
+    public static func shouldAutoPresent(
+        hasLoadedProfiles: Bool,
+        profilesIsEmpty: Bool,
+        hasActiveProfile: Bool,
+        hasEverRegistered: Bool,
+        hasSkippedFirstRun: Bool,
+        hasEvaluatedThisLaunch: Bool,
+        hasPendingDeepLink: Bool,
+        isPairingPresented: Bool
+    ) -> Bool {
+        hasLoadedProfiles
+            && profilesIsEmpty
+            && !hasActiveProfile
+            && !hasEverRegistered
+            && !hasSkippedFirstRun
+            && !hasEvaluatedThisLaunch
+            && !hasPendingDeepLink
+            && !isPairingPresented
     }
 }
 

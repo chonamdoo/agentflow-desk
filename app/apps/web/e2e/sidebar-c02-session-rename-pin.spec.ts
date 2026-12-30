@@ -34,6 +34,15 @@ async function waitAnimationsSettled(page: Page) {
   });
 }
 
+async function platformModKey(page: Page): Promise<"Meta" | "Control"> {
+  const isApple = await page.evaluate(() => {
+    const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+    const candidate = nav.userAgentData?.platform || nav.platform || nav.userAgent || "";
+    return /Mac|iPhone|iPad|iPod/i.test(candidate);
+  });
+  return isApple ? "Meta" : "Control";
+}
+
 async function openMobileDrawerIfNeeded(page: Page, isTouch: boolean) {
   if (!isTouch) return;
   const drawerClose = page.getByTestId("mobile-nav-close");
@@ -42,6 +51,14 @@ async function openMobileDrawerIfNeeded(page: Page, isTouch: boolean) {
     if (await drawerClose.isVisible().catch(() => false)) return;
   }
   const openBtn = page.getByTestId("mobile-nav-button");
+  if (
+    new URL(page.url()).pathname.startsWith("/projects/") &&
+    !(await openBtn.isVisible().catch(() => false))
+  ) {
+    const backBtn = page.getByTestId("mobile-back-button");
+    await expect(backBtn).toBeVisible({ timeout: 10_000 });
+    await backBtn.tap();
+  }
   await expect(openBtn).toBeVisible({ timeout: 10_000 });
   await openBtn.tap();
   await expect(drawerClose).toBeVisible({ timeout: 10_000 });
@@ -296,18 +313,34 @@ test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, 
           })
           .toBe(expectedPinnedAfter);
 
+        const modKey = await platformModKey(page);
         if (!surface.isTouch) {
           await page.getByTestId("sidebar-add-project-btn").hover();
         }
         await activateControl(page.getByTestId("sidebar-project-filter-btn"), surface.isTouch);
         const filterInput = page.getByTestId("sidebar-filter-input");
         await expect(filterInput).toBeVisible({ timeout: 10_000 });
+        await expect(filterInput).toBeFocused({ timeout: 10_000 });
         await filterInput.fill(projectName);
         await expect(taskLink).toBeVisible();
         await filterInput.fill("");
 
         const searchBtn = page.getByTestId("sidebar-search-btn");
         await activateControl(searchBtn, surface.isTouch);
+        await expect(page).toHaveURL(/\/search(?:\?|$)/);
+        await expect(page.getByRole("searchbox").first()).toBeVisible();
+        await expect(page.getByTestId(`search-recent-row-${sessionId}`)).toContainText(
+          renamedTitle,
+        );
+        await page.goBack();
+        await expect(page).toHaveURL(/\/(projects|new)/);
+        if (surface.isTouch) {
+          await expect(page.getByTestId("mobile-nav-button")).toBeVisible();
+        } else {
+          await expect(page.getByRole("tablist").first()).toBeVisible();
+        }
+
+        await page.keyboard.press(`${modKey}+k`);
         const paletteInput = page.locator("[cmdk-input]").first();
         await expect(paletteInput).toBeVisible({ timeout: 10_000 });
         await paletteInput.fill(renamedTitle);
@@ -325,6 +358,10 @@ test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, 
         await activateControl(renamedMenuBtn, surface.isTouch);
         const archiveItem = page.getByRole("menuitem", { name: "보관" });
         await activateControl(archiveItem, surface.isTouch);
+        await activateControl(
+          page.getByRole("alertdialog").getByRole("button", { name: "보관하기" }),
+          surface.isTouch,
+        );
         await expect(taskLink).toHaveCount(0, { timeout: 15_000 });
 
         await page.goto(`${server.url}/projects/${encodeURIComponent(projectId)}?tab=work`, {
@@ -335,7 +372,9 @@ test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, 
         await activateControl(archivedTab, surface.isTouch);
         await expect(page.getByText(renamedTitle).first()).toBeVisible({ timeout: 15_000 });
 
-        const loadMoreBtn = page.getByRole("button", { name: /Load more|더 보기/i }).first();
+        const loadMoreBtn = page
+          .getByTestId("project-section-conversations")
+          .getByRole("button", { name: /^(Load more|더 보기)$/i });
         await expect(loadMoreBtn).toBeVisible({ timeout: 10_000 });
         const beforePage2Links = await page.locator('a[href*="/sessions/"]').count();
         await activateControl(loadMoreBtn, surface.isTouch);
@@ -369,12 +408,15 @@ test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, 
           renamedTitle,
           { timeout: 15_000 },
         );
-        const pinnedSectionVisibleAfterReload = await page
+        const pinnedRegionAfterReload = page
           .getByTestId("app-sidebar")
-          .getByText("고정됨", { exact: true })
-          .isVisible()
-          .catch(() => false);
-        expect(pinnedSectionVisibleAfterReload).toBe(expectedPinnedAfter);
+          .getByRole("region", { name: "고정된 프로젝트" });
+        if (expectedPinnedAfter) {
+          await expect(pinnedRegionAfterReload).toBeVisible({ timeout: 15_000 });
+        } else {
+          await expect(pinnedRegionAfterReload).toHaveCount(0, { timeout: 15_000 });
+        }
+        const pinnedSectionVisibleAfterReload = expectedPinnedAfter;
 
         let liveOfflineReconnectVerified = false;
         if (provider === "claude") {
@@ -390,12 +432,12 @@ test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, 
             }
           }
           await surface.ctx.setOffline(true);
-          const offlineLocator = page.getByText(/오프라인|연결 끊김|Offline/i).first();
+          const offlineLocator = page.getByTestId("host-disconnect-banner");
           await expect(offlineLocator).toBeVisible({ timeout: 15_000 });
           await surface.ctx.setOffline(false);
           await expect(offlineLocator).toHaveCount(0, { timeout: 20_000 });
           if (!surface.isTouch) {
-            await expect(page.getByText(/연결됨|Connected/i).first()).toBeVisible({
+            await expect(page.getByTestId("statusbar-connection")).toBeHidden({
               timeout: 20_000,
             });
           }
@@ -414,12 +456,14 @@ test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, 
             renamedTitle,
             { timeout: 15_000 },
           );
-          const pinnedAfterReconnect = await page
+          const pinnedRegionAfterReconnect = page
             .getByTestId("app-sidebar")
-            .getByText("고정됨", { exact: true })
-            .isVisible()
-            .catch(() => false);
-          expect(pinnedAfterReconnect).toBe(expectedPinnedAfter);
+            .getByRole("region", { name: "고정된 프로젝트" });
+          if (expectedPinnedAfter) {
+            await expect(pinnedRegionAfterReconnect).toBeVisible({ timeout: 15_000 });
+          } else {
+            await expect(pinnedRegionAfterReconnect).toHaveCount(0, { timeout: 15_000 });
+          }
           liveOfflineReconnectVerified = true;
         }
 
@@ -458,6 +502,84 @@ test("C02 (#861): 6-cell wide(fine)/touch(coarse) x 3 providers real UI rename, 
 
       await page.close();
     }
+
+    const preRestartPage = await wideCtx.newPage();
+    await preRestartPage.goto(`${server.url}/projects/${encodeURIComponent(projectId)}?tab=work`, {
+      waitUntil: "domcontentloaded",
+    });
+    await assertUnlocked(preRestartPage);
+    const snapBeforeRestart = await fetch(`${server.url}/api/snapshot`, { headers: authHeaders });
+    expect(snapBeforeRestart.status).toBe(200);
+    const beforeRestartJson = (await snapBeforeRestart.json()) as {
+      projects?: { id: string; pinned?: boolean }[];
+    };
+    if (!beforeRestartJson.projects?.find((x) => x.id === projectId)?.pinned) {
+      await preRestartPage
+        .getByTestId("app-sidebar")
+        .getByRole("link", { name: projectName })
+        .first()
+        .hover();
+      await activateControl(
+        preRestartPage.getByRole("button", { name: `${projectName} actions` }).first(),
+        false,
+      );
+      await activateControl(preRestartPage.getByRole("menuitem", { name: "고정" }).first(), false);
+    }
+    await expect
+      .poll(async () => {
+        const snapRes = await fetch(`${server.url}/api/snapshot`, { headers: authHeaders });
+        const snap = (await snapRes.json()) as {
+          projects?: { id: string; pinned?: boolean }[];
+        };
+        return snap.projects?.find((x) => x.id === projectId)?.pinned === true;
+      })
+      .toBe(true);
+    await expect(
+      preRestartPage.getByTestId("app-sidebar").getByRole("region", { name: "고정된 프로젝트" }),
+    ).toBeVisible({ timeout: 15_000 });
+    await preRestartPage.close();
+
+    await server.restart();
+    const restartHeaders = {
+      authorization: `Bearer ${server.token}`,
+      "content-type": "application/json",
+    };
+    const restartPage = await wideCtx.newPage();
+    await restartPage.goto(
+      `${server.url}/auth/callback?token=${encodeURIComponent(server.token)}`,
+      { waitUntil: "domcontentloaded" },
+    );
+    await restartPage.goto(`${server.url}/projects/${encodeURIComponent(projectId)}?tab=work`, {
+      waitUntil: "domcontentloaded",
+    });
+    await assertUnlocked(restartPage);
+    const snapAfterRestart = await fetch(`${server.url}/api/snapshot`, { headers: restartHeaders });
+    expect(snapAfterRestart.status).toBe(200);
+    const restartJson = (await snapAfterRestart.json()) as {
+      projects?: { id: string; pinned?: boolean }[];
+      sessions?: { id: string; title?: string | null; archivedAt?: string | null }[];
+    };
+    const restartedProject = (restartJson.projects ?? []).find((x) => x.id === projectId);
+    expect(restartedProject?.pinned).toBe(true);
+    for (const cell of cellResults) {
+      const sid = String(cell.sessionId);
+      const expectedTitle = String(cell.renamedTitle);
+      const persisted = (restartJson.sessions ?? []).find((s) => s.id === sid);
+      expect(persisted?.title, sid).toBe(expectedTitle);
+      expect(persisted?.archivedAt ?? null, sid).toBeNull();
+      const restartedTaskLink = restartPage.getByTestId(`sidebar-project-task-${sid}`);
+      if (!(await restartedTaskLink.isVisible().catch(() => false))) {
+        const toggle = restartPage.getByTestId(`sidebar-project-toggle-${projectId}`);
+        if (await toggle.isVisible().catch(() => false)) {
+          await activateControl(toggle, false);
+        }
+      }
+      await expect(restartedTaskLink).toContainText(expectedTitle, { timeout: 15_000 });
+    }
+    await expect(
+      restartPage.getByTestId("app-sidebar").getByRole("region", { name: "고정된 프로젝트" }),
+    ).toBeVisible({ timeout: 15_000 });
+    await restartPage.close();
 
     if (evidDir) {
       writeFileSync(

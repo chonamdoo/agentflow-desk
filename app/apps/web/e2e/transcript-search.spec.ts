@@ -100,11 +100,9 @@ test("switches project, role and query without retaining previous results or loc
   expect((await (await response).json()).hits).toHaveLength(3);
   await expect(rows).toHaveCount(3);
   const chips = page.getByTestId("search-location-chips");
-  await chips.getByRole("button", { name: /Prompt/ }).click();
-  await expect(chips.getByRole("button", { name: /Prompt/ })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
+  const promptChip = chips.getByRole("button", { name: /^(?:요청|Prompt) · 3$/ });
+  await promptChip.click();
+  await expect(promptChip).toHaveAttribute("aria-pressed", "true");
   const cdp = await delayResponses(page);
   const select = async (name: RegExp, option: string | RegExp, key: string, value: string) => {
     await page.getByRole("combobox", { name }).click();
@@ -120,10 +118,9 @@ test("switches project, role and query without retaining previous results or loc
   };
   await select(/프로젝트|Project/, project.name, "projectId", project.id);
   await expect(rows).toHaveCount(2);
-  await expect(chips.getByRole("button", { name: /전체 위치|All locations/ })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
+  await expect(
+    chips.getByRole("button", { name: /^(?:전체 위치|All locations) · 2$/ }),
+  ).toHaveAttribute("aria-pressed", "true");
   await expect(results).not.toContainText("other986");
   await select(/역할|Role/, /프로젝트 대화|Project chat/, "role", "pm");
   await expect(rows).toHaveCount(1);
